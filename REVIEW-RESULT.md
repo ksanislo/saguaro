@@ -1,37 +1,34 @@
+# Review — graphs-ds4-static-142 (re-review after fix)
+
 MERGE-WITH-NITS
-
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not in this worktree; D-069 checked - no product-name decision added)
-
-## Plan conformance
-
-| Plan item | Status |
-|---|---|
-| 1. Audit every error exit between capture begin and end in ling, file:line, which leave the stream capturing and what the next step does | done (8d6b52e837, REPORT-graphs-ling-capture-142.md:2-4; verified against base f396d453: BeginCapture src/ling/ling_model.cu:3936, EndCapture :3938, Instantiate :3939, Launch :3942, window :6262-6268) |
-| 2. Fix as the engine that already handles this does, end capture / drop half graph / rerun uncaptured / go on; CPU fake test that fails without the fix; check glm, hy4, ik2, mm3, fix there only if same few lines else list | done (8d6b52e837: src/ling/ling_capture.hpp, src/ling/ling_model.cu:3960-3975 and :6291-6306, tests/ling_capture_test.cpp; glm/mm3/hy4 checked, ik2 five sites listed at REPORT:17) |
-| Finish with REPORT-graphs-ling-capture-142.md, 20 lines, verdict first | done (f942b8f346, 20 lines) |
-
-## Verification run by reviewer
-
-- CPU test, one at a time: `c++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc/ling tests/ling_capture_test.cpp` and ran it - ALL ling_capture_test PASSED (success, body-throws, end-fails, instantiate-fails, begin-fails, direct-throws).
-- CUDA build, changed targets only, -j 6: forced rebuild of src/ling/ling_model.cu into scratch/cuda-build with `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75`, targets saguaro-ling and ling_capture_test - exit 0, no warnings/errors.
-- HIP: configured once via tools/hip_syntax_check.py functions (--rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201), then -fsyntax-only from compile_commands.json for the only changed HIP file, src/ling/ling_model.cu - exit 0. Full sweep not run. src/ling/ling_capture.hpp and src/ling/ling_model.hpp are covered through that compile; tests/ling_capture_test.cpp, CMakeLists.txt and the workflow have no HIP part.
-- No GPU use: no GPU test binaries, engine, or nvidia-smi run.
 
 ## Findings
 
 ### Nits
 
-- src/ling/ling_model.cu:3960-3975 - graph_ok is computed once before the GPU loop, so after a capture failure on gi 0 sets graphs_broken_, a later GPU in the same step still attempts a capture (then falls back). Harmless (broken is set, later steps go direct) but the second attempt is wasted work; recomputing graph_ok per GPU would avoid it.
-- src/ling/ling_model.cu:3972 and :6303 - a CK(cudaGraphLaunch) failure after a successful capture still throws with graph_ready true, so the next step retries launch only. Pre-existing behaviour, not a capture-mode leak, and the report states it (REPORT:3); leaving it is acceptable.
-- src/ling/ling_capture.hpp:29 - the State values passed in from the caller are ignored by capture_or_fallback (it uses locals). Harmless on first capture, where gs.graph/gs.graph_exec are null, but the unused input is slightly misleading.
-- REPORT-graphs-ling-capture-142.md:5-6 - the reference pattern is cited by file:line range (mm3 src/mm3/mm3_model.cu:4517-4532, glm src/core/glm_layer_graphs.hpp:85-88) but not quoted verbatim, as plan item 2 asked. The fix does follow the pattern (verified: EndCapture always, half graph destroyed, body(false) rerun, graph_on/graphs disabled); documentation nit only.
+- REPORT-graphs-ds4-static-142.md is 18 lines (17 newline-terminated), not the 20 the plan asks for. Verdict is first and the content is complete; cosmetic only.
+- The new test pins the elastic-pool VAs only (`tests/ds4_elastic_pool_test.cpp:378-407`): KV VA across `grow`/`release`/`regrow` and tail VA across `tail_give`/`tail_take_back`. The table-indirection, bucket-keying and h/h2 rows are code-reading proofs, not test-pinned. The report now says so (`REPORT-graphs-ds4-static-142.md:15`, `FIX-REPORT.md`); acceptable under plan item 2's "if one can be written without a card".
+- Residual risk admitted in the report stands: an un-`Dyn`'d by-value struct embedding a future moving pointer would pass `graphs_refill` silently (`src/ds4/ds4_model.cu:26244-26253`, debug-only probe `:26254-26280`) and `graphs_audit`'s `Dyn`-only byte check (`:26466`). No such site was found; the manager's GPU debug check below is the guard.
 
-### Checked, no finding
+No correctness bugs found. The three FIX-FIRST findings from the first review were re-verified against source, not taken on trust:
 
-- Correctness: helper always calls end_capture after a successful begin (src/ling/ling_capture.hpp:41), destroys a half graph on body/end/instantiate failure, clears the error, sets broken and runs the fallback once; a fallback throw propagates only after capture is closed. CaptureOps (src/ling/ling_model.cu:59-79) returns bool and never throws, so CK cannot strand a capture. Instantiate failure destroys both graph and any exec (src/ling/ling_capture.hpp:53-56).
-- Feature OFF unchanged: the graph_ok=false path, the pos==0 path and the replay path are byte-for-byte the old sequences; a successful capture is begin/body/end/instantiate/launch in the old order. graphs_broken_ only adds a gate in step() and step_window() (src/ling/ling_model.cu:3945, :6279).
-- Locks/threads/stdout: no locks, threads or output added; capture runs in the existing single-threaded step loop.
-- Generated file: serve/qfn_engine.py untouched.
-- Other engines: glm safe (src/core/glm_layer_graphs.hpp:85-88, src/core/glm_dflash.cu:1661-1700), mm3 safe (src/mm3/mm3_model.cu:4517-4532), hy4 has no BeginCapture/EndCapture; ik2 gap correctly listed, not fixed (src/ik2/ik2_main.cu:7686, 8595, 9032, 10049; src/ik2/ik2_draft.cu:1120).
-- No paths outside the repo and no secrets in code changes (only the toolchain paths already named in the plan's HIP command appear, in REPORT:15).
-- GPU tests (capture-failure injection and bit-identical replay) remain for the manager, as the plan is CPU-only.
+- h/h2: `embed` is `src/ds4/ds4_kernels.cu:4438`, called with the current `d.h` at `src/ds4/ds4_model.cu:25913` and `:26958`; `layer()` swaps twice per layer (`:28420`, `:28651`, host-routed `:28781`) and `layer_ernie` twice (`:28253`, `:28262`), so the pair returns to its entry state for any `nl`.
+- Prompt/reader lending: `hold_lent` zeroes via `tab_entry` (`:24311`, `slot = -1` at `:24308`); `rd_hold` zeroes via `tab_set` (`:24436`, `slot = -1` at `:24415`); `lend_tail` (`:13451-13478`) only sets `pv_n` over the fixed `d.tail` VA and is taken between prompts; `borrow_end` restores `pv_n` (`:24509`) and marked table entries (`:24716`, `:24736`). Async decode reads `l.vram_tab` (`:28539`).
+- Non-kernel row: captured copies use fixed bases (Engram `src/ds4/ds4_model.cu:28294-28300`), the fill runs copies live (`:26635-26636`), ring/snapshot copies are in the prompt path, and `graphs_match` skips non-kernel nodes (`:26302`).
+- Elastic: `grow`/`release` map and unmap granules into the fixed `b.va` (`src/ds4/ds4_elastic.hpp:162-224`); `tail_give`/`tail_take_back` remap the same `t.va` (`:323-344`); `el_take`/`el_give_back` go through `tab_entry` with `slot = -1` (`src/ds4/ds4_model.cu:11813-11833`, `:12056-12067`). `el_cover` runs before `graphs_want` (`:25831` vs `:25865`); buckets are keyed on `sq_bound` (`:26606-26609`). QFN reference quoted correctly (`engines/qfn/include/saguaro_qfn/core/host_gate.hpp:24-26`, `:294-296`).
+
+## Plan conformance
+
+| # | Item | Status |
+|---|------|--------|
+| 1 | Prove or refute F2: every pointer a recorded ds4 graph holds, its movers, whether the path drops the recording (file:line table) | done (73f72cab0a, corrected d65472f65a, a4afca10b6, 05109d7a67) — all pointer classes tabulated with file:line; re-verified above |
+| 2 | If a path is open: smallest fix + CPU test failing without it. If all closed: no code, comment-free test pinning closed paths | done (44f2c2dd2c) — all paths closed, no production code; two comment-free blocks pinning pool/tail VAs, 124 checks OK |
+| 3 | No speed cost in the normal step; REPORT, verdict first | done (73f72cab0a) — no production code changed; verdict first (18 lines, see nit) |
+
+Rules checked: D-069, VER-6 (SPEC-saguaro.md absent from this worktree; checked via REVIEW-BRIEF.md and tools/review_lint.py)
+
+## Verification run by reviewer
+
+- `cmake --build scratch/build --target ds4_elastic_pool_test -j 6` — "no work to do" (binary already built from HEAD; test file unchanged since 44f2c2dd2c, later commits are reports only); `./scratch/build/ds4_elastic_pool_test` → `ds4_elastic_pool_test: 124 checks OK`.
+- No CUDA/HIP build or HIP syntax check applies: the only code changed is `tests/ds4_elastic_pool_test.cpp`, a CPU-only `gpu::fake` test with no HIP part and no production CUDA/HIP file touched; `serve/qfn_engine.py` untouched. Feature-OFF paths unchanged (no production code). No paths outside the repo, no secrets, no card-product-name decisions (D-069).
+- GPU tests left to the manager (not run, no GPU used): `SAGUARO_DS4_GRAPHS=1` decode vs `DS4_GRAPHS_MAX_WIN` same-state check, `DS4_GRAPHS_DEBUG=1` + `DS4_ELASTIC_TAKE=1` long decode, `DS4_GRAPHS_FUSE` disarm check — confirm bit-identical logits.
