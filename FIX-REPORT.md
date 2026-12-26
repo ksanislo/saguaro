@@ -1,47 +1,69 @@
-# Fix report — nc-read-ram-142
+# Fix report: issue-52-tools-142 (review FIX-FIRST)
 
-Against `REVIEW-RESULT.md` (diff `5c01fdd70afaad2246f61ed565cf73f5cacaefe7..HEAD`,
-review commit `8a24fb1c82`). One FIX-FIRST finding; no nits were listed in the review.
+Each fix was committed separately, each commit ending with
+`Reported-by: Bg983HjPD992 (#52)`. No GPU was used: no CUDA/HIP test
+binaries, no engine, no `nvidia-smi` load. The diff is Python only
+(`tools/qfn/kl.py`, `tools/qfn/speed.py`, `serve/qfn_engine.py`, and
+tests), so no CUDA or HIP check applies.
 
 ## Findings
 
-### FIX-FIRST 1 — Data race on `MoeJob::err` when partial streaming runs
+### High — `tools/qfn/kl.py:380`: greedy `BT` read the slot, not the token
 
-Fixed (`d960d23ec0`).
+Fixed (`cd063ad`). `l.split()[1]` became `l.split()[2]` (`BT <slot>
+<token>`, as `serve/qfn_engine.py:2511` and the fake already emit), so
+`meta.json`'s `greedy` entries record tokens instead of `0` for every
+entry. Added the missing fake-engine case: `KlGreedyRun` in
+`tools/test_speed_kl_fake_engine.py` runs `kl.cmd_run --greedy 3
+--greedy-only` against the fake and asserts `tokens == [100, 101, 102]`.
+The fake now streams `BT` before `BDONE`, as the engine does (previously
+`BDONE` came first, so a greedy loop would have stopped before any `BT`).
 
-`models/nemochonk/model/nc_model.cpp`:
-- `MoeJob` (`:110-113`): the single `std::exception_ptr err` became two slots,
-  `lane_err` (written only by the lane work) and `stream_err` (written only by the
-  stream thread). Both are reset in `moe_start` (`:1880`).
-- Lane work catch (`:2069`): writes `j.lane_err`.
-- `stream_in` (`:2123`): the stream thread captures `&j.stream_err`.
-- `moe_finish` (`:2161-2162`): joins both threads first, then rethrows `lane_err`
-  if set, else `stream_err`. Each exception is now preserved without a concurrent
-  write, and the rethrow order is deterministic.
+### Low — `serve/qfn_engine.py`: malformed `BRA` waited instead of refusing
 
-No other code used `j.err` (grep-checked); the behaviour when only one side
-throws is unchanged, and the OFF path is unchanged apart from which slot a
-failure lands in.
+Fixed (`ddd49da`). `parse_bra_line` still returns `None` for a short
+`BRA` or a flag other than `0`/`1` (the shared parser's contract), but
+`_admission_wait` now returns `{"start": False, "why": ...}` in exactly
+those cases, as the inlined code did for any `f[2:3] != ["1"]`. A `BRA`
+whose slot alone does not parse still yields a heartbeat and waits,
+which is the new parser's stricter case and was not part of the
+behaviour change. Pinned by `AdmissionMalformedBra` in
+`serve/test_qfn_batch_stats.py` (short line, unknown flag, `0` flag,
+unparsable slot).
 
-### Nits
+### Low — `tools/qfn/speed.py:206`: `prompt_tok_s` from `len(ids)`, not `BRA`
 
-None listed in the review; nothing to fix.
+Fixed (`c30a2a2`). `prompt_tok_s` now uses `bra["prompt"] - bra["reused"]`
+(the parser-measured count stored as `prompt_tokens`), not
+`len(ids) - bra["reused"]`. The fake engine now reports `prompt` two
+over `len(ids)`, so the test pins the distinction (`prompt_tok_s` 40.0,
+`prompt` 4, `prompt_tokens` 6).
 
-## Verification (CPU only, no GPU)
+### Low — `tools/qfn/speed.py:190-193`: malformed `BDONE` left no trace
 
-- `cmake --build scratch/build --target nemochonk_model_place_fake_test -j6` — clean.
-- `ctest -R '^nemochonk_model_place_fake_test$'` — passed.
-- `ctest -R '^nemochonk_model_place_fake_test_stream_partial$'` — passed.
-- `ctest -R '^nemochonk_model_place_fake_test_split_1$'` — passed.
-- CUDA: `scratch/build-cuda` (`-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`,
-  `MAYA_ENABLE_CUDA=ON`), `nc_model.cpp.o` deleted and rebuilt,
-  `cmake --build scratch/build-cuda --target nemochonk_model -j6` — clean.
-- HIP: no changed file has a HIP part (only `nc_model.cpp`, a host `.cpp`; no
-  `.cu`/`.hip`/`.cuh` touched), so no HIP syntax check applies.
+Fixed (`c30a2a2`). A `BDONE` that `parse_bdone_line` rejects still ends
+the ask with `done`/`te` set (unchanged degradation: no decode figures,
+sweep prints `None`, `--record` refuses on a no-figure run), but the run
+record now carries `bdone_malformed` with the offending line. Pinned by
+`test_a_malformed_bdone_is_surfaced_in_the_run_record` (decode figures
+absent, `BRA` prompt figures still land).
 
-## GPU work left for the manager (not run here)
+## Tests run (one at a time, CPU / fake-engine only)
 
-Unchanged by this fix; still the A/B runs listed in `REPORT-nc-read-ram-142.md:103-113`:
-`NEMOCHONK_STREAM_PARTIAL=1` vs off on the P40 and the RX 9070 XT (gfx1201) —
-read wall time, `stream_copies`/`stream_partial`, logits unchanged; also with
-`NEMOCHONK_LANE_SPLIT=1` and `NEMOCHONK_MOE_READ` on/off.
+`/opt/llm/saguaro/.venv/bin/python -m unittest <module>`:
+
+- `tools.test_speed_kl_fake_engine` — 6 OK (was 4; +greedy, +malformed BDONE)
+- `tools.test_kl_compare` — 6 OK
+- `tools.test_setting_measurements` — 21 OK
+- `tools.test_kl_settings_file` — 18 OK
+- `serve.test_qfn_batch_stats` — 13 OK (was 9; +malformed BRA)
+
+## Left to the manager (GPU, not run here)
+
+- `tools/qfn/speed.py` sweep against the real engine (`--batch 1` /
+  `BGEN` / `BRA` / `BDONE` figures and `--record`).
+- `tools/qfn/kl.py run --greedy` against the real engine (`meta.json`
+  `greedy` tokens from `BT` lines).
+- Real-engine coverage of the `BRA` refusal paths restored in
+  `_admission_wait` (malformed `BRA` is unreachable from the real
+  engine, which only emits `BRA <slot> 0|1 ...`).
