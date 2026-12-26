@@ -3676,17 +3676,20 @@ Verifier::HostGateSet Verifier::host_gates_rows(const int* rows, int S) const {
 
 bool Verifier::host_grow_solo(int64_t end_cell, std::string& err) {
     if (ss_ == nullptr || ss_->qsa_states == nullptr) return true;
-    end_cell = std::min(end_cell, ss_->max_cells);   // (host-small-141 point 3: never ask past the K/V's end - the same cap host_grow_rows and mtp.cpp's host_backed_grow put on their asks; prelaunch's window may sit at the very last cell, so pos0 + T + 1 can run one past the limit)
     for (int64_t i = ss_->qsa_ord0; i < ss_->qsa_ord0 + ss_->qsa_alloc; ++i) {
         const QsaState& st = ss_->qsa_states[i];
         if (st.host_gate == nullptr) continue;
-        if (strata::core::host_backed_covers(st.host_gate, end_cell)) continue;
+        // qfn-ask-cap-142 (B6, B7): never ask past the K/V's end - cap_host_grow_ask at this state's
+        // max_cells (not the session's figure); prelaunch's window may sit at the very last cell, so
+        // pos0 + T + 1 can run one past the limit.  Per state, so each grow asks only its own bound.
+        const int64_t capped = strata::program::window_plan::cap_host_grow_ask(end_cell, st.max_cells);
+        if (strata::core::host_backed_covers(st.host_gate, capped)) continue;
         // grow first (qsa_host_grow takes the pool gate exclusive and is a cheap no-op once covered)
-        if (!qsa_host_grow(st, end_cell) || !qsa_host_write_covers(st, end_cell)) {
+        if (!qsa_host_grow(st, capped) || !qsa_host_write_covers(st, capped)) {
             // (fix-host-grow-need (rc2c-nits-141 B5): the words are host_grow's kRefusalMarker - the one copy
             //  refused_grow matches and this message carries, so a rewording cannot quietly drop the match)
             err = std::string("verify: a ") + std::string(strata::core::host_grow::kRefusalMarker) +
-                  " for the window's rows (cell " + std::to_string(end_cell) + "; the ring recorded the bound failure)";
+                  " for the window's rows (cell " + std::to_string(capped) + "; the ring recorded the bound failure)";
             return false;
         }
     }
@@ -3699,8 +3702,8 @@ bool Verifier::host_grow_rows(const int* rows, int S, const int64_t* pos, std::s
         if (sx == nullptr || sx->qsa_states == nullptr) continue;
         // fix-host-grow-need: the ask is window_plan.hpp's launch_end_cell - the ONE figure the pump sizes a
         // slot's need from (generate.cpp's slot_grow_or_end) - so the grow before the window backs what the
-        // launch asks.  host-small-141 point 3: the ask is host_grow_end_cell, that figure CAPPED at the
-        // conversation's own limit (sx->max_cells, which session_init sized to --max-context), exactly as the
+        // launch asks.  qfn-ask-cap-142 (B6, B7): capped per state below by cap_host_grow_ask at the
+        // state's max_cells (session_init sizes every state in a session to --max-context), exactly as the
         // pump's slot_need is capped.  At the very end of the context an UNCAPPED ask runs past the K/V's end
         // (a row's widest window reaches max_t_ past it); qsa_host_grow is then refused by the arena's bound
         // and the pump holds the slot on the refusal to its 120 s memory end instead of the verdict's `length`
@@ -3708,10 +3711,11 @@ bool Verifier::host_grow_rows(const int* rows, int S, const int64_t* pos, std::s
         // that stays short for such a row is still the ring's bound-fail event and a refused window - the pump
         // holds the slot on it (host_grow::refused_grow matches kRefusalMarker, which this message carries -
         // rc2c-nits-141 B5: the one copy, so the match cannot drift), never the engine.
-        const int64_t end_cell = strata::program::window_plan::host_grow_end_cell(pos[t], max_t_, sx->max_cells);
+        const int64_t raw_end_cell = strata::program::window_plan::launch_end_cell(pos[t], max_t_);
         for (int64_t i = sx->qsa_ord0; i < sx->qsa_ord0 + sx->qsa_alloc; ++i) {
             const QsaState& st = sx->qsa_states[i];
             if (st.host_gate == nullptr) continue;
+            const int64_t end_cell = strata::program::window_plan::cap_host_grow_ask(raw_end_cell, st.max_cells);
             if (strata::core::host_backed_covers(st.host_gate, end_cell)) continue;
             if (!qsa_host_grow(st, end_cell) || !qsa_host_write_covers(st, end_cell)) {
                 err = "verify: slot " + std::to_string(rows[t]) + "'s " +

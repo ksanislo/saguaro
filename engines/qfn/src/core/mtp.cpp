@@ -2422,7 +2422,9 @@ DraftTiming g_dt;
 // shared give takes the pool gate exclusive) and refuse the round if the copy still cannot cover them.
 bool MtpDrafter::host_backed_grow(int64_t end_cell, std::string& err) {
     if (st_.host_gate == nullptr) return true;   // pinned whole: always covered
-    end_cell = std::min(end_cell, st_.max_cells);   // (nothing is written past the K/V's end)
+    // qfn-ask-cap-142 (B6, B7): the one cap (window_plan.hpp's cap_host_grow_ask) at this state's max_cells -
+    // nothing is written past the K/V's end; the same rule the verifier's asks use.
+    end_cell = strata::program::window_plan::cap_host_grow_ask(end_cell, st_.max_cells);
     if (st_.host_gate->backed.load(std::memory_order_relaxed) >= end_cell) return true;
     qsa_host_grow(st_, end_cell);
     if (st_.host_gate->backed.load(std::memory_order_relaxed) < end_cell) {

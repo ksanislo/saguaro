@@ -72,18 +72,24 @@ inline int64_t launch_end_cell(int64_t pos, int max_t) { return pos + max_t + 1;
 /// (mtp.cpp's stage_round and chain_launch ask this very figure).
 inline int64_t drafter_end_cell(int64_t pos, int max_t) { return pos + max_t + 2; }
 
-/// The end cell a host-grow ASK uses for a row at `pos`: launch_end_cell, capped at the conversation's own
-/// limit - the state's max_cells, which session_init sizes to --max-context (generate.cpp's every call passes
-/// o.max_context).  host-small-141 point 3: the pump sizes a slot's need from slot_need below, CAPPED at
-/// max_context, so the slot is backed only to the limit; an UNCAPPED launch_end_cell ask at the very end of
-/// the context runs past that (a row's widest window reaches max_t past it), and verify.cpp's qsa_host_grow
-/// is refused by the arena's bound ("host copy is not backed") - which the pump holds the slot on to its
-/// 120 s memory end instead of the verdict's `length` (CTX-2).  The drafter's ask is capped the same way
-/// (mtp.cpp's host_backed_grow: min(end_cell, max_cells), "nothing is written past the K/V's end").  The cap
-/// binds only at the very end of the context: a row whose launch_end_cell is already <= max_context asks on
-/// unchanged, so it never lowers a legitimate ask.
+/// The one cap every host-grow ASK uses: `min(end_cell, max_cells)`, the conversation's own limit - the
+/// state's max_cells, which session_init sizes to --max-context (generate.cpp's every call passes
+/// o.max_context), not a pool or slot figure.  qfn-ask-cap-142 (B6, B7): both asks go through this - the
+/// verifier's (verify.cpp's host_grow_rows / host_grow_solo) and the drafter's (mtp.cpp's host_backed_grow).
+/// The pump sizes a slot's need from slot_need below, CAPPED at the limit, so the slot is backed only to the
+/// limit; an UNCAPPED ask at the very end of the context runs past that (a row's widest window reaches max_t
+/// past it), and qsa_host_grow is refused by the arena's bound ("host copy is not backed") - which the pump
+/// holds the slot on to its 120 s memory end instead of the verdict's `length` (CTX-2).  The cap binds only
+/// at the very end of the context: an ask already <= max_cells goes on unchanged, so it never lowers a
+/// legitimate ask.  Pure: no GPU, no environment read.
+inline int64_t cap_host_grow_ask(int64_t end_cell, int64_t max_cells) {
+    return std::min(end_cell, max_cells);
+}
+
+/// The end cell a host-grow ASK uses for a row at `pos`: launch_end_cell, capped by cap_host_grow_ask at the
+/// conversation's own limit (the state's max_cells; see there).
 inline int64_t host_grow_end_cell(int64_t pos, int max_t, int64_t max_context) {
-    return std::min(launch_end_cell(pos, max_t), max_context);
+    return cap_host_grow_ask(launch_end_cell(pos, max_t), max_context);
 }
 
 /// The cells a slot must have backed before its next window: what the verifier and then the drafter may ask from its
