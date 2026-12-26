@@ -1,0 +1,11 @@
+# REPORT-second-looks-142
+1. Read-only job: no code change, no build, no test run, no card run (the plan's own rule); nothing to lint or typecheck.
+2. Changed: docs/research/SECOND-LOOKS-142.md (new, 150 lines - the plan's cap) + this report, committed on saguaro/q1-second-looks-142.
+3. Verdicts: q1-host-honest-141 MERGE (nits), q1-gl-grow-fail-141 MERGE, q1-replaced-picture-slot-141 MERGE (no REVIEW-RESULT on the branch), q1-host-wait-shortfall-142 FIX FIRST, q1-gates-small-141 MERGE (nits).
+4. The FIX FIRST fault: 9e94366b78 rewrote the host's give/take-back log lines but left serve/test_model_host.py:984,996 asserting the old wording - the fake-card test goes red; the branch also has no REPORT, no review, and the new switch is undocumented.
+5. New faults the branches' own reviews missed: B1 the Responses API also 400s now (serve/responses.py:284) and model_host.py:415 precedes the alive() check; B2 DevBufT/WorkT are copyable next to a destructor (double-free on copy); B5 the two disk-full shell blocks disagree on KiB vs MiB and only the MiB one is tested.
+6. No branch's PLAN file is in the tree (house exclude), so plan conformance was judged from commit messages, each branch's REPORT, and the reviews' plan tables; noted in the doc.
+7. Tests run: none - the plan names no test module and forbids builds; each branch's own report/review lists its suites and results (B2's reviewer reproduced its test failing without the fix; B4's broken assertions were found by reading, not running).
+8. GPU tests left to the manager (listed in the doc): B1's 30B --devices 0 start on CUDA+HIP builds and a CPU-only refusal; B2's live growth refusal and the sm_61 build (blocked on a CUDA 12.x host, its BLOCKED.md); B3's two same-size-different-picture chats with --session-dir; B4's serve.test_model_host after the F1 fix; B5's live needle miss and real-docker room check.
+9. HIP/CUDA: no build run here (read-only plan); only B2 (models/glimmer) and B3 (engines/qfn) touch GPU-compiled files and their own reports/reviews already ran the HIP sweep clean and (B2) an sm_75 build.
+10. Open questions: whether B4's log-wording change should be reverted or the two test regexes updated (manager's call); whether B1's logprobs 400 needs a DIVERGENCE.md entry update at merge; whether the ik2 slot_persist port (token-only) ever needs pictures.
