@@ -82,10 +82,17 @@ Confirmed intended - kept, no code change.
 
 ## Finding 5 (Low): test_setup_mm3's rewritten tree test dropped two row-text pins
 
-Noted, no change - the review records that both invariants are still pinned by sibling tests in the same
-module (the EXL3 experimental warning on AMD at tools/test_setup_mm3.py:46,457; the HIP "does not say text
-only" note at :47), so nothing is lost.  Re-adding them to the tree-display test would duplicate pins the
+Noted, no change - the review records that the HIP "does not say text only" invariant is still pinned by a
+sibling test (test_amd's check_hip_pc(text_only=False) at tools/test_setup_mm3.py:54, its docstring at
+:47), so nothing is lost there.  Re-adding the pins to the tree-display test would duplicate pins the
 review itself calls not a loss; the module passes as it stands (38 OK, re-run here).
+
+Correction (round 2, the re-review's finding 2): the round-1 citation for the experimental warning
+(":46,457") was inaccurate - :46 is a docstring, the warn patch at :458 is a no-op (it pins "not refused",
+not the marker's absence) and test_amd asserts said == [] at :55 - so the negative pin "mm3's menu row
+does not say experimental" had no direct pin in the module (GLM's equivalent is pinned at
+tools/test_maya_models.py:92,472).  Round 2 re-adds the pin on the tree's rows in test_amd_quants_offered
+(38 OK with it); the invariant is directly pinned again.
 
 ## Plan item 4 - the test list, re-run after the fix (one module per command, CPU only)
 
