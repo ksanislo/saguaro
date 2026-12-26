@@ -1,0 +1,17 @@
+# graphs-ds4-static-142 - verdict: F2 refuted as a stale-pointer hazard; no production code changed
+Refill is pointer-blind (ds4_model.cu:26244-26253 checks grid/block/smem only; pointer drift is debug-only, :26254-26280), but no static pointer a recorded window can replay can move under it:
+Pointer class | Where it lives | Mover / drop
+Weights, Dev workspace, host pins (h_emb/h_eg/h_part) | dalloc/halloc once at load: ds4_model.cu:5422, 5734 | none in a run; freed only in ~Impl :3157
+KV / index rows | elastic reservation VA, fixed: ds4_elastic.hpp:111-128 (add), :162-203 (grow maps into b.va) | grow/release only unmap granules, VA stands (:204-224); el_cover runs before graphs_want (:25831)
+Per-conversation win/c_kv/ckv/ik | one set per seq at load (:11330-11376); seq_point swaps sets (:12491-12506) | bucket keyed on sq_bound (:26606-26609); same seq, same pointers
+Expert tail / cache slots | tail VA fixed: ds4_elastic.hpp:290-332 (tail_give/take_back remap same t.va) | el_take/el_give_back (:11752, :11995) change only contents: slot=-1 and vram_tab entry via host cudaMemcpy (:24242-24249), read device-side at replay; no graph drop needed
+Experts in plan / XpSlot tables | device-side tables (plan_ptr, d_slot) read at replay | xp_map/xp_clear (:15925, :28643) update contents outside the graph
+Ring slots, sequences, positions, row counts | Dyn sites, re-fed every replay: ds4_pdl.cuh:102-108; sites ds4_kernels.cu:4340+, ds4_gguf.cu:1976+, ds4_pcie.cuh:152
+h/h2 residual pair | the one real drift: std::swap per layer (:28420, :28651) flips static args on odd nl | closed by self-consistency: embed overwrites the start buffer (:4439) and every baked read/write pair follows capture's sequence; no host code reads d.h between windows
+Non-kernel nodes (copies, events) | skipped by graphs_match (:26302) | fixed Dev/halloc pointers, sizes from T, bucket keyed on T (:26606); host-routed D2H copies (:28666) never captured (graphs_want needs async, :26103)
+Load of another model | graphs live in Impl; one Model::load per process (ds4_main.cpp:5758) | ~Impl frees allocs and buckets together
+QFN reference (read first): engines/qfn/include/saguaro_qfn/core/host_gate.hpp:24-26, 294-296 - epoch bumped on unregister/re-register, replay refused on stale epoch. Not ported: ds4 has no host-base remap for a graph to go stale on; an epoch would only re-capture the self-consistent h/h2 drift.
+Changed: tests/ds4_elastic_pool_test.cpp only - two comment-free blocks pinning add/tail VAs across grow, release, regrow, tail_give, tail_take_back (commit 44f2c2dd2c).
+Tests run (CPU only, no GPU): cmake -DMAYA_BUILD_TESTS=ON -G Ninja scratch/build; ds4_elastic_pool_test: 124 checks OK. No production code, so no HIP/CUDA build; test is CPU-only (gpu::fake).
+GPU tests for the manager: SAGUARO_DS4_GRAPHS=1 decode vs DS4_GRAPHS_MAX_WIN same-state check (docs/SETTINGS.md:1516), DS4_GRAPHS_DEBUG=1 + DS4_ELASTIC_TAKE=1 long decode, and DS4_GRAPHS_FUSE disarm check - confirm bit-identical logits.
+Open questions: none blocking. Residual risk: an un-Dyn'd by-value struct embedding a future moving pointer would pass refill silently - graphs_audit's Dyn-only byte check (:26466) shares the blind spot.
