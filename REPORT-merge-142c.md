@@ -14,10 +14,9 @@ branches left them, off/default as before).
 
 - `saguaro/q1-gate-disk-full-142` — skipped. No `REVIEW-RESULT.md` at the tip, so it does not say
   MERGE or MERGE-WITH-NITS.
-- `saguaro/q1-relief-reader-fence-142` — skipped. No `REVIEW-RESULT.md` at the tip, so it does not
-  say MERGE or MERGE-WITH-NITS.
-- `saguaro/q1-shared-openings-142` (plan name without `-gl`) — already contained in HEAD; the
-  eligible branch is `saguaro/q1-shared-openings-gl-142` (MERGE-WITH-NITS), merged below.
+- `saguaro/q1-relief-reader-fence-142` was initially skipped on a false premise (no
+  `REVIEW-RESULT.md` at the tip); the fix pass merged it — see its per-branch entry below.
+  The eligible branch is `saguaro/q1-shared-openings-gl-142` (MERGE-WITH-NITS), merged below.
 
 ## Per-branch outcome
 
@@ -64,6 +63,24 @@ branches left them, off/default as before).
   `engines/qfn/src/program/generate.cpp` OK (957 warning lines, none errors); the other changed
   files have no HIP entry (headers, Metal-only sources, tests — MAYA_BUILD_TESTS=OFF in the HIP
   configure), so no HIP check applies to them.
+- `saguaro/q1-relief-reader-fence-142` — merged (52fd149d19) in the fix pass after the
+  `REVIEW-RESULT.md` for this merge flagged the skip as a false premise: its tip
+  `8a4b163a5e` carries `REVIEW-RESULT.md` saying `MERGE-WITH-NITS` and was not an ancestor
+  of HEAD. Only conflict was `REVIEW-RESULT.md` add/add, resolved by keeping the incoming
+  review (prior merges' pattern); `CMakeLists.txt` and `generate.cpp` auto-merged cleanly.
+  No switch/default change: the fence replaces the guessed `SAGUARO_KV_RELIEF_GRACE_MS`
+  sleep (now removed) with a reader-driven wait, and faults 2/3 change only return
+  values/messages on failure paths. Tests: `relief_fence_test` PASS (0.66 s, incl. the
+  `copy_blob` storm); `granule_arena_test` and `granule_arena_lock_test` PASS;
+  `tools.test_repeatable_switches` 5 OK; `serve.test_legacy_env_warn` 18 OK;
+  `tools.test_check_env_ban` 13 OK; `names_check.py --check` and `check_env_ban.py` OK.
+  HIP `-fsyntax-only` (configured once, gfx1201): `expert_source.cpp`, `peer_experts.cpp`,
+  `remote_experts.cpp`, `remote_expert_opt.cu`, `prefill.cpp`, `generate.cpp`,
+  `src/mm3/mm3_model.cu`, `src/core/glm_model.cu`, `src/hy4/hy4_model.cu` — all rc 0;
+  `reader_fence.hpp` and the CPU test have no HIP part of their own (covered via the TUs
+  above). CUDA compile-only (nvcc 13.1, `-j 6`): `maya-mm3` rc 0 and `saguaro-qfn`
+  (qfn standalone) rc 0. Full CPU ctest and tools suite re-run after this merge — see
+  Final verification.
 - Merge fixes: (c2137f0ac9) `tools/card_tests/rc2_window/switches.json` evidence pins drifted by
   the nc-ram-experts insertion (NEMOCHONK_GDP_ROLLBACK 2312→2456) and the pre-existing
   GLM_TP_FUSE pin (411→256, already failing on base 142b); the switch-table test now passes.
@@ -75,18 +92,23 @@ branches left them, off/default as before).
 
 - serve/ Python tests, 6 alphabetical parts (159 modules, one part at a time): 2923 tests,
   2823 passed, 91 skipped, 15 failed (12 failures + 3 errors) — all 15 in `serve.test_stop`,
-  the same set as in merge-142b; no merged branch touched `serve/test_stop.py`.
+  the same set as in merge-142b; no merged branch touched `serve/test_stop.py`. This
+  count predates the relief-reader-fence fix merge, which touched only
+  `serve/env_switches.py` (one removed switch line); its named module
+  `serve.test_legacy_env_warn` (18 OK) was re-run after that merge.
 - tools/ Python tests, `tools/run_tests.py` (parallel default, one module at a time per worker):
-  5269 tests, 5170 ok, 94 skipped, 5 failed before the merge fixes. After the fixes and the
-  cleanup commit: remaining failures are (a) `tools.test_setup_preview` 2 sub-failures
+  5269 tests, 5170 ok, 94 skipped, 5 failed — unchanged by the relief-reader-fence fix
+  merge (re-run in full after it). The 5 are: `tools.test_setup_preview` 2 sub-failures
   (`test_every_model_over_its_own_folder`, glimmer `model_dir`/`gguf_dir` — the same 2 reported
-  as pre-existing on base in merge-142b, verified failing identically there), and
-  (b) `tools.test_repo_tidy.test_no_task_files_tracked`, which flags the merge REPORT files
-  themselves (`REPORT-merge-142a.md`, `REPORT-merge-142b.md`, and now this one) by design.
-  The switch-table and win-macros failures are fixed by the merge-fix commits above.
+  as pre-existing on base in merge-142b, verified failing identically there),
+  `tools.test_repo_tidy.test_no_task_files_tracked` (flags the merge REPORT files
+  themselves — `REPORT-merge-142a.md`, `REPORT-merge-142b.md`, and now this one — by design),
+  and `tools.test_rename_upstream` 2 (`RealTree` check over the worktree; no relief-reader-fence
+  file appears in its output). The switch-table and win-macros failures are fixed by the
+  merge-fix commits above.
 - CPU ctest set (`scratch/build-cpu`, CUDA/HIP off, MAYA_BUILD_TESTS=ON, all targets plus the
-  CPU-only EXCLUDE_FROM_ALL test targets built): 244/244 passed (142b had 239; +5 are the
-  nc-ram-experts split ctest entries).
+  CPU-only EXCLUDE_FROM_ALL test targets built): 245/245 passed after the
+  relief-reader-fence fix merge (244 before it; +1 is `relief_fence_test`).
 
 ## What still needs a card (manager)
 
@@ -109,6 +131,16 @@ One list, from every merged branch's report plus the merge-142b carry-over:
   RAM): decode step ms, a 2,000-token read, logits unchanged on the first steps; same A/B on
   RX 9070 XT (gfx1201), single card then two chats; with `NEMOCHONK_LANE_POOL=1` + split, same
   measurements; `NEMOCHONK_LANE_THREADS` sweep (1, 2, 4, all) on the P40 host.
+- relief-reader-fence-142: give-way under decode + prefill + card reads with the new
+  holders (including `expert_hit_run` and K/V evict/refill fills in flight): relief
+  returns bytes, trimmed experts read from the files, take-back restores, no
+  zeroed/wrong weights, no `PROT_NONE` death; fence cost on the hot path and give-up
+  behaviour with a reader slower than the 250 ms cap, including the per-fill event
+  create/record/destroy in `expert_hit_run`; faults 2/3 unreachable by construction on a
+  live path — confirm only that the honest figures do not misreport. Async latch sites
+  still fenced only by serve-thread serialisation (not named in the branch inventory,
+  review nit 1): `generate.cpp` `cp_src` batches and `fill_slot_queued` calls,
+  `evict_experts.cpp` `cudaMemcpyAsync`, `remote_expert_opt.cu` fill+sync.
 - mac-both-review: CUDA + HIP full builds and the 668-file HIP syntax sweep (integration);
   Metal (M2 Max 32 GB): a 446-token chat taking a slot after a 100K one with the arena short
   (K/V trims, drain regrows in steps, no bulk refill while macOS warns); Metal: busy engine at a
@@ -146,8 +178,14 @@ Carried from the branch reports, plus merge decisions made here:
 - mac-both-review: none blocking; drain-off (`SAGUARO_METAL_UNIFIED_DRAIN=0`) arena-regrow after
   a taken trim stays the regrow-start review's open question 3; the busy-wait's `room_ram` label
   is cosmetic.
-- Merge decisions: gate-disk-full and relief-reader-fence skipped for lack of a MERGE /
-  MERGE-WITH-NITS verdict; the `Rig::submit` unification keeps both `lp_top` and `root_doc`;
+- relief-reader-fence-142: merged as `MERGE-WITH-NITS`; the nits stand as the branch left
+  them (no product decision): the reader inventory still omits five async latch sites fenced
+  only by serve-thread serialisation (see the card list above); `hit_fill_holds` are polled
+  only at `expert_hit_run` entry; `ThreadState`'s destructor retires the slot unconditionally
+  (latent only if a slot Mark outlived its issuing thread — no call site does).
+- Merge decisions: gate-disk-full skipped for lack of a MERGE / MERGE-WITH-NITS verdict;
+  relief-reader-fence was wrongly skipped the same way, then merged in the fix pass
+  (52fd149d19) — its tip did say `MERGE-WITH-NITS`; the `Rig::submit` unification keeps both `lp_top` and `root_doc`;
   `sample_logprobs_test`'s `near`→`lp_near` rename is a merge fix, not a test weakening.
 - From merge-142a: 61/64 MiB NUMA split (capture which pages moved and whether balancing was
   enabled); `--only` + `--skip-steps` both present; ling's ik2 capture gap (five sites) listed,
