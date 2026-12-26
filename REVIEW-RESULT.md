@@ -1,39 +1,41 @@
 MERGE-WITH-NITS
 
-Rules checked: none touched (SPEC-saguaro.md is not in this worktree; D-069 checked: no card-name decisions in the diff).
+# Review: turn-reuse-stop-142 (9cb6cab422..HEAD)
+
+Rules checked: none touched
 
 ## Plan conformance
 
-| # | Plan item (PLAN-longctx-needle-words-142.md:4-6, ref/FOLLOWUPS-141.md:129) | Status |
-|---|---|---|
-| 1 | On a miss, print and save the answer and history | done (base 314fb8da11; tools/qwen4/long_ctx_check.py:391-409, 446) |
-| 2 | Ask again live on a miss | done (base 314fb8da11; tools/qwen4/long_ctx_check.py:438-454) |
-| 3 | Ask again on a fresh server on a miss | done (base 314fb8da11; gate fixed by 5c8a6620d1, tools/qwen4/long_ctx_check.py:426-435, 787) |
-| 4 | Tell a refusal from lost context | done (5c8a6620d1, tools/qwen4/long_ctx_check.py:375, 412-423) |
-| 5 | Plant a plain project fact, not a secret-looking plant; fix gate callers' wording | done (plant in base 314fb8da11; callers f206a5d4a7, tools/nemochonk/nc_g2.py:24,103,118 and tools/nemochonk/nc_cards.py:11,511,528) |
-| 6 | Fake-server tests: right answer, refusal, lost needle, wrong needle, a server that ends | done (pre-existing plus 136d28a494: tools/qwen4/test_long_ctx_check.py:766, 774, 789, 806, 814) |
-| 7 | REPORT-longctx-needle-words-142.md: what changed (file:line), test counts, what still needs a card | done (51aa70fb29) |
+| # | Item | Status |
+|---|------|--------|
+| 1 | Prove or disprove with a test: streaming and not, end by stop token, by max_tokens, by a tool call, by a client that leaves | done (ff64cdd2ec, cea0c4e4ef) - 8 tests in step 1, 9 total; stop streaming/collected, max_tokens, tool-call, client-leaves x2, engine-direct break-on-EOS |
+| 2 | Say what is lost (does the next turn read the answer again? how many tokens?) with a test on the fake engine that counts reused tokens | done (cea0c4e4ef) - `LossCounting` in serve/test_qfn_turn_reuse_stop.py:300-337: unspliced common prefix stops at `len(ids1)`, spliced `reused == len(ids1) + len(seq) - 1` |
+| 3 | Fix it with the smallest change; the rule which answer may be put back must not change | done (2291560100) - `StrataEngine._remember_turn` at serve/qfn_engine.py:2727 extracts the BDONE branch verbatim; called from the BDONE branch at :3123 and the finally EOS path at :3161-3166; `TurnReuse.remember`/`splice` untouched |
+| Finish | REPORT-turn-reuse-stop-142.md: what changed (file:line), tests with counts, what still needs a card | done (b7fcb3dace) - card items listed at REPORT-turn-reuse-stop-142.md:69-80 |
+
+Pre-fix failure counts (REPORT-turn-reuse-stop-142.md:23, 35, 64) were not re-run by me; the post-fix suites pass and the diff shows `remember()` previously ran only in the BDONE branch, which the close-before-BDONE path skipped.
 
 ## Findings
 
-### Nit
+### Correctness
 
-- The `--prepared-session` ctx-file item still gets only the live retry (tools/qwen4/long_ctx_check.py:811-823); `fresh_retry_due` is used only in `grow_item` (tools/qwen4/long_ctx_check.py:787). The coder flags this as an open question (REPORT-longctx-needle-words-142.md:44-47), with a stated reason (a restart there would be followed by the restore item's restart). This predates the branch and was not one of the two faults the second look listed (docs/research/SECOND-LOOKS-142.md:127-130), so it does not block this change; the manager/Ken should confirm it is intended or extend the gate to it.
+- No double-remember: the finally EOS path at serve/qfn_engine.py:3156 is guarded by `phase == "slot"`, and the BDONE branch sets `phase = "none"` at :3106 before returning, so a drained answer reaches only one site. The `nonfinite` skip at :3164 matches the BDONE branch, which raises before remembering at :3115-3118.
+- Feature-off / unchanged paths: `_remember_turn` returns early on `cancel.is_set()` or a missing `_turn` exactly as the inlined code did; the BDONE branch is otherwise byte-for-byte the old logic (hist derivation at serve/qfn_engine.py:2739-2741). No switch was added, and none was needed.
+- Locks / threads / stdout: `remember()` takes only `TurnReuse.lock` (serve/qfn_engine.py:992), never nested - both call sites hold no lock. No new threads or prints.
+- Generated file: `serve/qfn_engine.py` was edited directly, as the task brief states its generator is gone since 12-05.
+- No paths outside the repo, no secrets, no card-product-name decisions (D-069).
 
-### Checked, no finding
+### Nits
 
-- Fresh-retry gate (tools/qwen4/long_ctx_check.py:426-435): `diag` is only built on a needle-gone first miss (tools/qwen4/long_ctx_check.py:444-454), so the `live_err` branch cannot fire on a pass; a live `finish=length` verdict and a live recall no longer trigger a fresh ask, and a dead live retry now does — exactly the second-look fault (docs/research/SECOND-LOOKS-142.md:129-130).
-- `REFUSAL_RE` (tools/qwen4/long_ctx_check.py:375): "don't know"/"do not know" no longer count as refusals in either spelling; "can't"/"won't"/"unable to" etc. still do. A miss stays a FAIL either way (tools/qwen4/long_ctx_check.py:412-423, 496-499).
-- Pass paths are unchanged: `grow_item` only consults `fresh_retry_due` when `not ok` (tools/qwen4/long_ctx_check.py:787), and `needle_turn_with_live_retry` returns `diag=None` on a pass or a self-diagnosing verdict (tools/qwen4/long_ctx_check.py:444-445). No feature flag is involved.
-- Tests really exercise the change: `test_a_wrong_needle_is_a_miss_and_is_saved` (tools/qwen4/test_long_ctx_check.py:774) asserts the wrong answer, exactly two needle requests, stdout and the saved JSON; `test_a_server_that_ends_after_the_first_miss` (tools/qwen4/test_long_ctx_check.py:789) asserts `live_err`; `test_fresh_retry_due_only_for_needle_gone_or_a_dead_live_retry` (tools/qwen4/test_long_ctx_check.py:806) pins the new gate; the `miss_then_end` FakeServer mode guards `stop()` against a second call (tools/qwen4/test_long_ctx_check.py:544-549). No assertion was weakened; the only changed expectation is the renamed fixture string in tools/nemochonk/test_nc_cards.py:209-210, matching the new success wording.
-- No locks, threads or stdout interleaving are added to production code (the only new thread is the FakeServer shutdown in tests). No generated file was touched (serve/qfn_engine.py unchanged). No paths outside the repo and no secrets in the diff; the remaining "vault code" mentions are historical comments or unrelated tools, not gate callers.
-- Python only: no CUDA or HIP source was touched, so no CUDA build or HIP syntax check applies.
+1. Non-EOS stop ids are still lost: the finally guard uses `EOS_IDS` (serve/qfn_engine.py:723, 3156), but `Service.stop_ids` also includes `< |user|>`, `< |observation|>`, DeepSeek/MiniMax/Hy/ERNIE/Ling/Inkling turn-end tokens (serve/server.py:4770-4793). A consumer breaking on one of those before BDONE still reaches neither `remember()` site. The report discloses the `EOS_IDS` limit at REPORT-turn-reuse-stop-142.md:87-89 but frames it only as a template question; worth a follow-up item, not a blocker for this Qwen-scoped fix.
+2. The "streaming" test at serve/test_qfn_turn_reuse_stop.py:223-231 drains all chunks via `list(chunks)[:None]` (`_ask` at :217) rather than pulling incrementally and closing early. The engine-direct break-and-close test at :164-176 covers that path, so coverage is adequate, but the name overstates it.
+3. `LossCounting`'s docstring (serve/test_qfn_turn_reuse_stop.py:295-296) says the unspliced prefix stops at `len(ids1) - gen_tail`, while the test correctly asserts `common == len(ids1)` at :329. Cosmetic only.
 
-## Tests run (CPU only, one module at a time)
+## Verification run by reviewer (CPU only)
 
-- `tools.qwen4.test_long_ctx_check`: 48 tests OK (43 before, +5 new, matching the coder's report).
-- `tools.nemochonk.test_nc_cards`: 51 tests OK.
-- `test_a_server_that_ends_after_the_first_miss` re-run 20 times: OK each time (no shutdown race observed).
-- `tools/review_lint.py` run on this review: OK.
-
-No GPU, CUDA/HIP test binary, engine or `nvidia-smi` was run. The live card run (real needle miss, print/save and retries on a real server) remains for the manager, as listed in REPORT-longctx-needle-words-142.md:41-43.
+- `serve.test_qfn_turn_reuse_stop` - 9 tests, OK
+- `serve.test_qfn_turn_reuse` - 28 tests, OK
+- `serve.test_qfn_finish_slot` - 2 tests, OK
+- `py_compile` of the three changed Python files - OK
+- CUDA/HIP: not run - the change is Python only (serve/qfn_engine.py, serve/server.py, one test); no CUDA/HIP/C++ files were touched, so there are no changed targets to build and no HIP files to syntax-check.
+- GPU tests: none run, per instructions; the four card items in REPORT-turn-reuse-stop-142.md:69-80 remain for the manager.
