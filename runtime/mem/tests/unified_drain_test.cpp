@@ -1030,6 +1030,39 @@ int main() {
         for (void* p : seat.idle_kv) gf::free_device(p);
         seat.idle_kv.clear();
     }
+    // ---- no warn, but the free share holds the regrow back: the idle K/V gives as under a warn, and the arena goes on ----
+    for (const bool room : {false, true}) {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops({}, 64 * M, true);
+        seat.arena.fill(12);
+        void* p = nullptr;
+        check(gf::malloc_device(&p, 2 * M) == gf::kSuccess, "an idle conversation's K/V");
+        seat.idle_kv.push_back(p);
+        auto run = [&](double from, double to) { for (double t = from; t <= to; t += 1000) seat.tick(t); };
+        seat.running_now = true;
+        seat.pct_now = 22;
+        run(0, 6000);
+        seat.level_now = 1;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false});   // macOS last asked at 22 %
+        run(7000, 30000);
+        seat.level_now = 0;
+        if (room) seat.pct_now = 60;
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 2 * M});
+        run(31000, 66000);
+        if (room) {
+            check(seat.arena.retired() == 0 && seat.drain->kv_yields() == 0, "room enough: the arena is back, the idle K/V stays");
+        } else {
+            check(seat.arena.retired() == 6 && seat.drain->kv_yields() == 0, "held at the warn's share: no step, not yet a minute");
+            run(67000, 67000);
+            check(seat.drain->kv_yields() == 1 && seat.idle_kv.empty(), "a minute short, the warn's time included: the idle K/V gives");
+            seat.pct_now = 34;
+            run(68000, 130000);
+            check(seat.arena.retired() == 0, "its room lets the arena go on, to its size");
+        }
+        for (void* q : seat.idle_kv) gf::free_device(q);
+        seat.idle_kv.clear();
+    }
     for (const int level : {1, 2}) {   // nobody answers beside it, or macOS is critical: not this rule's
         gf::configure(mac_shape());
         Seat seat(3 * M);

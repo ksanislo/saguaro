@@ -179,6 +179,8 @@ inline constexpr uint64_t kUnifiedRegrowWaitMaxMs = 160000;
 // warn still stands kUnifiedWarnKvLookMs later.  Where the warn is another program's, giving does not end it, and every
 // conversation that comes back costs a restore: the wait doubles with each give, up to kUnifiedWarnKvLookMaxMs, also over a
 // warn that ends and returns, and starts over once macOS has not warned for kUnifiedWarnForgetMs.
+// The same while macOS does not warn but the free share holds the regrow back (the warn's share above): on the same Mac the
+// warn ended by itself after 65 s at 22 % free, and the arena stayed 4 GB short for minutes beside an idle chat's K/V.
 inline constexpr uint64_t kUnifiedWarnKvMs = 60000;
 inline constexpr uint64_t kUnifiedWarnKvLookMs = 20000;
 inline constexpr uint64_t kUnifiedWarnKvLookMaxMs = 160000;
@@ -430,10 +432,12 @@ private:
 
     double now() const { return ops_.now_ms ? ops_.now_ms() : tick_ms_; }
 
-    // A warn that lasts, the arena short of its size: the idle K/V of a conversation used longest ago gives back, one at a
+    // A warn that lasts, or no room for the regrow's next step, the arena short of its size: the idle K/V of a conversation used longest ago gives back, one at a
     // time.  Only beside a running answer: the one chat of a single user is not put away between its own turns.
     void lasting_warn(double now_ms) {
-        if (!ops_.level || ops_.level() != 1) {   // (at critical the engine's own give-way takes them, without the wait)
+        const int level = ops_.level ? ops_.level() : -1;
+        const bool held_back = level == 0 && armed_ && short_said_;   // (no room for the next step: attempt() said so last)
+        if (level != 1 && !held_back) {   // (at critical the engine's own give-way takes them, without the wait)
             if (warn_since_ms_ >= 0.0) warn_end_ms_ = now_ms;
             warn_since_ms_ = -1.0;
             return;
@@ -454,10 +458,11 @@ private:
         warn_kv_wait_ms_ = warn_kv_wait_ms_ <= 0.0 ? look : warn_kv_wait_ms_ * 2.0;
         if (warn_kv_wait_ms_ > most) warn_kv_wait_ms_ = most;
         warn_kv_at_ms_ = now_ms + warn_kv_wait_ms_;
-        log("mem.unified_warn_kv{warn_s=" + fmt((now_ms - warn_since_ms_) / 1000.0) + ",freed=" + std::to_string(freed) +
+        log("mem.unified_warn_kv{level=" + std::to_string(level) + ",short_s=" + fmt((now_ms - warn_since_ms_) / 1000.0) +
+            ",freed=" + std::to_string(freed) +
             ",arena_given=" + std::to_string(ops_.arena_given()) + ",wait_s=" + fmt(warn_kv_wait_ms_ / 1000.0) +
-            ",note=macOS's warning lasts: an idle conversation's K/V gave back (saved first; it resumes from the cache or "
-            "the session folder)}");
+            ",note=memory stays short for the arena: an idle conversation's K/V gave back (saved first; it resumes from the "
+            "cache or the session folder)}");
     }
 
     // macOS asks for memory: soon after a regrow step it is the step it answers - the next one waits, twice as long each
