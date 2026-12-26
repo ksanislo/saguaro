@@ -30,7 +30,7 @@ def line(other, kv=16.0, pool=4.0, saves=0.0, swap=0.0) -> str:
 
 def judged(lines, **kw) -> tuple:
     kw.setdefault("platform", "linux")
-    verdict, out = G.judge(G.parse(lines), **kw)
+    verdict, out, _ = G.evaluate(G.parse(lines), **kw)
     return verdict, "\n".join(out)
 
 
@@ -40,30 +40,31 @@ def noisy(level, i) -> float:
 
 class Judge(unittest.TestCase):
     def test_flat_passes(self):
-        v, out = judged([START] + [line(noisy(1.5, i)) for i in range(300)], in_run=True, want=300)
+        v, out = judged([START] + [line(noisy(1.5, i)) for i in range(600)], in_run=True, want=600)
         self.assertEqual(v, "PASS", out)
         self.assertIn("RssAnon + VmSwap", out)
         self.assertIn("K/V copies 16.00 -> 16.00", out)
+        self.assertIn("600 answers", out)                       # (the judge says how many answers it had)
 
     def test_warm_up_then_flat_passes(self):
         # "other" climbs 8 GiB while the known pools fill, then stays
-        rows = [line(noisy(1.5 + 8 * min(i, 60) / 60, i), kv=16 * min(i + 1, 60) / 60) for i in range(300)]
-        v, out = judged(rows, in_run=True, want=300)
+        rows = [line(noisy(1.5 + 8 * min(i, 60) / 60, i), kv=16 * min(i + 1, 60) / 60) for i in range(600)]
+        v, out = judged(rows, in_run=True, want=600)
         self.assertEqual(v, "PASS", out)
 
     def test_steady_growth_fails_on_the_slope(self):
-        # 8 MB an answer: under the level's 4 GiB over 300 answers
-        v, out = judged([line(noisy(21 + i * 8 / 1024, i)) for i in range(300)], in_run=True, want=300)
+        # 8 MB an answer: under the level's 4 GiB over 300 answers (min_slope=0: the rule itself, not the floor)
+        v, out = judged([line(noisy(21 + i * 8 / 1024, i)) for i in range(300)], in_run=True, want=300, min_slope=0)
         self.assertEqual(v, "FAIL")
         self.assertIn("MB an answer over the last half (limit 2)", out)
         self.assertNotIn("above its value after warm-up (limit", out)
         # rc2 on mortar, ~20 MB an answer: both rules
-        v, out = judged([line(noisy(21 + i * 20 / 1024, i)) for i in range(300)], in_run=True, want=300)
+        v, out = judged([line(noisy(21 + i * 20 / 1024, i)) for i in range(300)], in_run=True, want=300, min_slope=0)
         self.assertIn("above its value after warm-up (limit 4); it grows", out)
 
     def test_growth_just_over_and_under_the_slope_limit(self):
         for mb, want in ((1.5, "PASS"), (2.5, "FAIL")):
-            v, out = judged([line(noisy(2 + i * mb / 1024, i)) for i in range(300)])
+            v, out = judged([line(noisy(2 + i * mb / 1024, i)) for i in range(300)], min_slope=0)
             self.assertEqual(v, want, out)
 
     def test_a_jump_that_stays_fails_on_the_level(self):
@@ -72,12 +73,12 @@ class Judge(unittest.TestCase):
         self.assertIn("above its value after warm-up (limit 4)", out)
 
     def test_a_short_spike_is_not_growth(self):
-        v, out = judged([line(noisy(9 if 200 <= i < 205 else 2, i)) for i in range(300)])
+        v, out = judged([line(noisy(9 if 200 <= i < 205 else 2, i)) for i in range(300)], min_slope=0)
         self.assertEqual(v, "PASS", out)
 
     def test_growth_can_not_pass_as_a_long_warm_up(self):
         # the known pools never settle: warm-up still ends at a third, and at 100 answers in a long run
-        rows = [line(2 + i * 20 / 1024, kv=1 + i * 0.05) for i in range(300)]
+        rows = [line(2 + i * 20 / 1024, kv=1 + i * 0.05) for i in range(600)]
         self.assertEqual(G.warm_end(G.parse(rows)[0]), 100)
         self.assertEqual(judged(rows)[0], "FAIL")
         long_run = [line(min(2 + i * 27 / 1024, 28), kv=1 + i * 0.01) for i in range(3000)]
@@ -96,12 +97,12 @@ class Judge(unittest.TestCase):
         self.assertIn("(swap 0.00 -> 5.84)", out)
 
     def test_an_engine_without_vmswap_says_so(self):
-        v, out = judged([line(2, swap=None) for _ in range(300)])
+        v, out = judged([line(2, swap=None) for _ in range(300)], min_slope=0)
         self.assertEqual(v, "PASS")
         self.assertIn("no VmSwap", out)
 
     def test_a_restart_in_the_middle(self):
-        rows = [line(2 + i * 20 / 1024) for i in range(150)] + [START] + [line(2) for _ in range(150)]
+        rows = [line(2 + i * 20 / 1024) for i in range(150)] + [START] + [line(2) for _ in range(600)]
         v, out = judged(rows, in_run=True, want=300)
         self.assertEqual(v, "FAIL")
         self.assertIn("the engine restarted during the run", out)
@@ -124,10 +125,10 @@ class Judge(unittest.TestCase):
         # (rc2c-nits-141 C6, review finding 8: standalone judge over a log whose last start mark settled on no
         #  ledger line - another process's start line, a crash at the log's end.  It judges the last start WITH
         #  lines instead of NOT-RUN "0 ledger lines".)
-        v, out = judged([line(2) for _ in range(300)] + [START])
+        v, out = judged([line(2) for _ in range(600)] + [START])
         self.assertEqual(v, "PASS", out)
         self.assertIn("the log holds 1 engine start", out)
-        self.assertIn("over 300 lines", out)
+        self.assertIn("over 600 lines", out)
 
     def test_a_missing_line_is_no_pass(self):
         v, out = judged(["saguaro batch: slot 1's answer done (stop)\n"], in_run=True, want=300)
