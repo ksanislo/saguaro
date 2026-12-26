@@ -1035,6 +1035,13 @@ if(MAYA_BUILD_TESTS)
   add_executable(claims_test runtime/conv/tests/claims_test.cpp)
   target_link_libraries(claims_test PRIVATE saguaro_conv_claims)
   add_test(NAME claims_test COMMAND claims_test)
+  # Store::settle's three limits (resident, keep / keep_bytes, saved files) name the limit they hit
+  # (runtime/conv/tests/store_test.cpp; no GPU, no CUDA).
+  add_executable(store_test runtime/conv/tests/store_test.cpp runtime/conv/src/store.cpp)
+  target_include_directories(store_test PRIVATE include runtime/conv/include runtime/mem/include
+    runtime/exec/include runtime/sample/include runtime/artifact/include)
+  target_link_libraries(store_test PRIVATE Threads::Threads)
+  add_test(NAME store_test COMMAND store_test)
   # PLAN-rt-experts-residency step 3: the five rules each pinned by a test - never an expert skipped
   # (no Turbo here), a step's experts never dropped while it runs, the same input gives the same
   # placement, a give-up of N bytes frees >= N or says how much it could, and the profile file formats

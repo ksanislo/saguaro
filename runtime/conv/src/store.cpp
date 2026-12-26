@@ -1185,18 +1185,24 @@ void Store::drop(Record& r) {
 }
 
 void Store::settle() {
+    // each limit says so once a pass, and only when something goes for it
     auto lru_idle = [&](Tier t) -> Record* {
         Record* v = nullptr;
         for (Record* r : recs_)
             if (!r->busy && r->tier == t && (!v || r->stamp < v->stamp)) v = r;
         return v;
     };
+    bool said = false;
     for (;;) {
         int dev = 0;
         for (Record* r : recs_) dev += r->tier == Tier::device;
         if (dev <= cfg_.resident) break;
         Record* v = lru_idle(Tier::device);
         if (!v) break;
+        if (!said)
+            std::fprintf(stderr, "[host] conv: %d conversations on the card, %d at most: the least recently used goes to RAM\n",
+                         dev, cfg_.resident);
+        said = true;
         std::string err;
         if (!park(*v, err)) {
             std::fprintf(stderr, "[host] park: %s - the conversation is dropped\n", err.c_str());
@@ -1206,6 +1212,7 @@ void Store::settle() {
     // the conversations in memory (device + host) past `keep`: the LRU idle one goes to its file, or leaves. The
     // files are written beside the running chats, so for the RAM bound they start an eighth early
     const uint64_t soft = cfg_.dir.empty() ? cfg_.keep_bytes : cfg_.keep_bytes - cfg_.keep_bytes / 8;
+    said = false;
     for (;;) {
         int held = 0;
         uint64_t bytes = 0;
@@ -1223,6 +1230,13 @@ void Store::settle() {
         }
         const bool room = !cfg_.keep_bytes || bytes <= soft;
         if ((held <= cfg_.keep && room) || !v || (v->root && room)) break;
+        if (!said && held > cfg_.keep)
+            std::fprintf(stderr, "[host] conv: %d conversations in memory, %d at most: the least recently used leaves it\n",
+                         held, cfg_.keep);
+        else if (!said)
+            std::fprintf(stderr, "[host] conv: %.2f GB of conversations in RAM, %.2f GB at most: the least recently used leaves it\n",
+                         (double) bytes / 1e9, (double) soft / 1e9);
+        said = true;
         leave(*v);
     }
     // the bound itself holds: a disk slower than the chats' growth is waited for
@@ -1237,6 +1251,7 @@ void Store::settle() {
         if (!service(SIZE_MAX)) io_->wait_change(0.01);
     }
     // the files past four times `keep`: the oldest leave (the cross-model LRU of ARCH 10 is the follow-up)
+    said = false;
     for (;;) {
         int files = 0;
         Record* v = nullptr;
@@ -1246,6 +1261,9 @@ void Store::settle() {
             if (!r->busy && !r->fetch && (!v || r->stamp < v->stamp)) v = r;
         }
         if (files <= 4 * cfg_.keep || !v) break;
+        if (!said)
+            std::fprintf(stderr, "[host] conv: %d saved conversations, %d at most: the oldest is deleted\n", files, 4 * cfg_.keep);
+        said = true;
         drop(*v);
     }
 }

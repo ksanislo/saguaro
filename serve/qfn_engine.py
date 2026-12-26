@@ -280,8 +280,8 @@ def clean_stale_session_tmp(session_dir, started: float | None = None) -> int:
         freed += st.st_size
         n += 1
     if n:
-        print(f"[saguaro] sessions: cleaned {n} old .tmp files a killed server left ({freed / 1e9:.1f} GB freed) "
-              f"in {d}", flush=True)
+        print(f"[saguaro] sessions: cleaned {n} of {len(victims)} .tmp files, older than this server's start "
+              f"({freed / 1e9:.1f} GB freed) in {d}", flush=True)
     return freed
 
 # Opt-in SAGUARO_BATCH_WRAP_SPILL=1 (server env or the config's "env"): the tokens the engine generated past a budget's stop

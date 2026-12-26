@@ -293,7 +293,8 @@ int main() {
         tbl.parked.push_back(big({220, 221, 222}, 3));
         const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
         assert(!lines.has("not saved"));   // (no save refused: room made each time)
-        assert(lines.has("removed to stay under the folder's cap"));   // (the eviction says so)
+        assert(lines.has("size cap"));   // (the eviction says so, naming the size limit)
+        assert(lines.has("GB at most"));   // (with the cap's value)
         int files = 0;
         uint64_t bytes = 0;
         for (const auto& de : fs::directory_iterator(d8))
@@ -325,7 +326,8 @@ int main() {
         tbl.parked.push_back(big({220, 221, 222}, 3));
         const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
         assert(!lines.has("not saved"));   // (no save refused: room made each time)
-        assert(lines.has("removed to stay under the folder's cap"));   // (the eviction says so)
+        assert(lines.has("size cap"));   // (the eviction says so, naming the size limit)
+        assert(lines.has("GB at most"));   // (with the cap's value)
         int files = 0;
         uint64_t bytes = 0;
         for (const auto& de : fs::directory_iterator(d8))
@@ -527,6 +529,27 @@ int main() {
             assert(!fs::exists(path2));
         }
         assert(fs::exists(path2));
+    }
+
+    // 11. the age limit at the start scan: an 8-day-old file goes, named with the limit and its age
+    {
+        const fs::path d11 = dir / "age";
+        fs::create_directories(d11);
+        ConvOpts o = opts_for(d11.string());
+        o.days = 7.0;
+        Conv cv = make_conv({300, 301, 302}, 1);
+        std::atomic<bool> none{false};
+        assert(ik2::convs::write_conv_file(o, cv.hist, cv.sig, *cv.payload, "", none));
+        const std::string path = ik2::convs::conv_path(o.dir, cv.hist);
+        assert(fs::exists(path));
+        std::error_code ec;
+        fs::last_write_time(path, fs::file_time_type::clock::now() - std::chrono::hours(24 * 8), ec);
+        assert(!ec);
+        Lines lines;
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        tbl.load_folder();
+        assert(!fs::exists(path) && tbl.parked.empty());
+        assert(lines.has("older than the age limit") && lines.has("7.0 days at most") && lines.has("days since last use"));
     }
 
     fs::remove_all(dir);
