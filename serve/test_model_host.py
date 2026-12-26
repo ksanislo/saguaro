@@ -981,7 +981,7 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertEqual(run(h, self.P1, 16), fake_reference(self.P1, 16), "a second conversation beside it")
         h.close()
         log = self.log.read_text()
-        self.assertRegex(log, r"card 1: the expert cache gave way [\d.]+ MiB")
+        self.assertRegex(log, r"card 1: mem\.give owner=expert cache bytes=\d+ \([\d.]+ MiB\) for_conv=\d+")
         self.assertNotIn("PAST THE PLAN", log)
         # the room back: one conversation kept (the grown one dropped for the next), the quiet point takes it back
         self.log = Path(tempfile.mkdtemp()) / "host.log"
@@ -993,7 +993,7 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertEqual(run(h, self.P2, 16), fake_reference(self.P2, 16), "after the cache took the room back")
         h.close()
         log = self.log.read_text()
-        self.assertRegex(log, r"card 1: the expert cache took back [\d.]+ MiB", log)
+        self.assertRegex(log, r"card 1: mem\.take_back owner=expert cache bytes=\d+ \([\d.]+ MiB\) for_conv=none", log)
         self.assertNotIn("PAST THE PLAN", log)
 
     def test_more_residents_than_rows_park_on_a_full_card(self):
