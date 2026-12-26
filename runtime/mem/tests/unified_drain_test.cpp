@@ -1030,6 +1030,43 @@ int main() {
         for (void* p : seat.idle_kv) gf::free_device(p);
         seat.idle_kv.clear();
     }
+    // ---- the size that brought a warn is forgotten once an idle K/V gave: it was the size beside that K/V ----------------
+    // (M2 Max 32 GB, 12-25: a step at 30 % free, the warn 0.6 s later; the K/V gave, 29 % free, and no step for 5 minutes)
+    for (const bool kv : {false, true}) {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);
+        seat.arena.fill(12);
+        const PressureRequest clear{Where::unified, 0, 0, false, HostCause::none, 40 * M};
+        if (kv) {
+            void* p = nullptr;
+            check(gf::malloc_device(&p, 2 * M) == gf::kSuccess, "an idle conversation's K/V");
+            seat.idle_kv.push_back(p);
+        }
+        auto run = [&](double from, double to) { for (double t = from; t <= to; t += 1000) seat.tick(t); };
+        seat.running_now = true;
+        seat.pct_now = 15;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false});
+        run(0, 6000);
+        seat.pct_now = 30;
+        seat.drain->run(clear);
+        check(seat.arena.retired() == 5, "one step");
+        seat.level_now = 1;
+        seat.pct_now = 20;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 1 * M, false});
+        check(seat.drain->own_warns() == 1 && seat.arena.retired() == 6, "it brings the warn at once, and is given back");
+        run(7000, 67000);
+        check(seat.drain->kv_yields() == (kv ? 1u : 0u), "a minute of warn: the idle K/V, if there is one");
+        seat.level_now = 0;
+        seat.pct_now = 29;
+        seat.drain->run(clear);
+        run(68000, 130000);
+        check(kv ? seat.arena.retired() == 0 : seat.arena.retired() == 6,
+              kv ? "it gave: the arena goes on past that size" : "nothing gave: the arena stays below that size");
+    }
+
     // ---- no warn, but the free share holds the regrow back: the idle K/V gives as under a warn, and the arena goes on ----
     for (const bool room : {false, true}) {
         gf::configure(mac_shape());

@@ -458,6 +458,7 @@ private:
         warn_kv_wait_ms_ = warn_kv_wait_ms_ <= 0.0 ? look : warn_kv_wait_ms_ * 2.0;
         if (warn_kv_wait_ms_ > most) warn_kv_wait_ms_ = most;
         warn_kv_at_ms_ = now_ms + warn_kv_wait_ms_;
+        size_set_ = false;   // (the size that brought a warn was with this K/V in memory: the arena may try it again)
         log("mem.unified_warn_kv{level=" + std::to_string(level) + ",short_s=" + fmt((now_ms - warn_since_ms_) / 1000.0) +
             ",freed=" + std::to_string(freed) +
             ",arena_given=" + std::to_string(ops_.arena_given()) + ",wait_s=" + fmt(warn_kv_wait_ms_ / 1000.0) +
