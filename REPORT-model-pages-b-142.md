@@ -6,17 +6,21 @@ code. Done; six commits, one per page plus this report.
 ## What changed
 
 Five new pages under `docs/models/`, each following ref/glimmer.md's pattern (same headings, same order, plain
-words, 87-99 lines): what the model is, what to know first (machines, pictures/text, one speed line), the licence
+words, 87-103 lines): what the model is, what to know first (machines, pictures/text, one speed line), the licence
 with its notice, the files the setup offers (sizes, the default), where the experts live, context, several cards,
 thinking and sampling, not supported yet, links back to ../MODELS.md and ../../README.md.
 
 | File | Lines | Commit |
 | --- | ---: | --- |
-| docs/models/qwen3.8-flash-next.md | 94 | e0de00da30 |
-| docs/models/qwen4-35b-a3b.md | 99 | cb5423e57e |
+| docs/models/qwen3.8-flash-next.md | 96 | e0de00da30 |
+| docs/models/qwen4-35b-a3b.md | 103 | cb5423e57e |
 | docs/models/inkling-2-mini.md | 88 | 9da482f1d0 |
 | docs/models/ling-3.2-air.md | 87 | 8f9c4fbdeb |
 | docs/models/ernie-5.5-flash.md | 88 | 9b0c1a80e1 |
+
+Lines are `wc -l` after the review fixes (FIX-REPORT.md); the commits are where each page landed. (The first
+report counted qwen3.8-flash-next.md by content lines - 94, the file having no trailing newline - while the other
+four used `wc -l`; now all five are `wc -l`.)
 
 Nothing else was touched: README.md and docs/MODELS.md are untouched (model-pages-link-142 does the links), no text
 was moved or deleted, no engine details carried over (the pages link to SETTINGS.md, TUNING.md, METAL.md,
