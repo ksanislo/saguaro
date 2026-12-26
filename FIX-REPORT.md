@@ -1,80 +1,69 @@
-# FIX-REPORT - merge-142c fix pass
+# Fix report: issue-52-tools-142 (review FIX-FIRST)
 
-Review: ./REVIEW-RESULT.md (commit 291a426332, "Review merge-142c: FIX-FIRST - relief-reader-fence-142 eligible (MERGE-WITH-NITS) but skipped"). CPU/compile only: no GPU test binary, engine, or nvidia-smi was run; no sub-agents were used. Logs and build dirs under scratch/.
+Each fix was committed separately, each commit ending with
+`Reported-by: Bg983HjPD992 (#52)`. No GPU was used: no CUDA/HIP test
+binaries, no engine, no `nvidia-smi` load. The diff is Python only
+(`tools/qfn/kl.py`, `tools/qfn/speed.py`, `serve/qfn_engine.py`, and
+tests), so no CUDA or HIP check applies.
 
 ## Findings
 
-1. **High / FIX-FIRST - H1. Eligible branch skipped on a false premise**
-   (`saguaro/q1-relief-reader-fence-142`, tip `8a4b163a5e`). REPORT-merge-142c.md claimed
-   "No `REVIEW-RESULT.md` at the tip"; verified false: the tip's `REVIEW-RESULT.md` says
-   `MERGE-WITH-NITS`, and `git merge-base --is-ancestor` against HEAD was false, so the
-   reader fence (the fix for the silent-wrong-weights / process-kill fault in
-   `FileExpertSource::relieve_ram_floor`) was absent from HEAD.
+### High — `tools/qfn/kl.py:380`: greedy `BT` read the slot, not the token
 
-   **What changed:** merged with `git merge --no-ff` (52fd149d19). Only conflict was
-   `REVIEW-RESULT.md` add/add, resolved by keeping the incoming review (the pattern of
-   the six earlier merges); `CMakeLists.txt` and `engines/qfn/src/program/generate.cpp`
-   auto-merged cleanly, so both intents are kept. Build/test of what it touches (below)
-   all pass, and `REPORT-merge-142c.md` was updated with a per-branch line, the
-   re-run counts, and the branch's card checks added to the single manager list
-   (6eb128b540). The merged branch's root `REPORT-`/`REVIEW-`/`FIX-REPORT.md` files were
-   then removed in one cleanup commit, per plan step 4.
+Fixed (`cd063ad`). `l.split()[1]` became `l.split()[2]` (`BT <slot>
+<token>`, as `serve/qfn_engine.py:2511` and the fake already emit), so
+`meta.json`'s `greedy` entries record tokens instead of `0` for every
+entry. Added the missing fake-engine case: `KlGreedyRun` in
+`tools/test_speed_kl_fake_engine.py` runs `kl.cmd_run --greedy 3
+--greedy-only` against the fake and asserts `tokens == [100, 101, 102]`.
+The fake now streams `BT` before `BDONE`, as the engine does (previously
+`BDONE` came first, so a greedy loop would have stopped before any `BT`).
 
-   **Checks run (CPU only, one module at a time):**
-   - `relief_fence_test` (scratch/build-cpu, gpu::fake): PASS 0.66 s, including the
-     `copy_blob` storm.
-   - `granule_arena_test` and `granule_arena_lock_test`: PASS.
-   - `tools.test_repeatable_switches` 5 OK; `serve.test_legacy_env_warn` 18 OK;
-     `tools.test_check_env_ban` 13 OK; `names_check.py --check` OK;
-     `check_env_ban.py` OK (3167 reads, all allowlisted).
-   - HIP: configured once via `tools/hip_syntax_check.py`'s `prepare`/`run_configure`
-     (--rocm /data/llm/toolchains/rocm-7.1-syntax --ggml
-     /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201), then `-fsyntax-only`
-     through `compile_commands.json` only for the branch's changed files with an entry:
-     `engines/qfn/src/core/expert_source.cpp`, `peer_experts.cpp`,
-     `remote_experts.cpp`, `remote_expert_opt.cu`, `engines/qfn/src/prefill/prefill.cpp`,
-     `engines/qfn/src/program/generate.cpp`, `src/mm3/mm3_model.cu`,
-     `src/core/glm_model.cu`, `src/hy4/hy4_model.cu` - all rc 0. No HIP part: no entry
-     for the CPU test, and `reader_fence.hpp` is covered through the TUs above. Full
-     668-file sweep not run (integration runs it once).
-   - CUDA compile-only (nvcc 13.1, `-j 6`, no binary run): `maya-mm3` rc 0;
-     `saguaro-qfn` (qfn standalone) rc 0, including the branch's `expert_source.cpp`,
-     `peer_experts.cpp`, `remote_experts.cpp`, `remote_expert_opt.cu`, `prefill.cpp`
-     and `generate.cpp` objects.
-   - Full step-4 re-run after the merge: CPU ctest 245/245 (244 before, +1
-     `relief_fence_test`); `tools/run_tests.py` 5269 tests, 5170 ok, 94 skipped,
-     5 failed - the same totals and set as before the merge (`test_setup_preview` 2,
-     `test_repo_tidy` 1, `test_rename_upstream` 2; no relief-reader-fence file in the
-     rename failure output). The serve/ 6-part count (2923, 15 failed all in
-     `serve.test_stop`) predates this merge, which touched only
-     `serve/env_switches.py` (one removed switch line); its named module
-     `serve.test_legacy_env_warn` was re-run after the merge.
+### Low — `serve/qfn_engine.py`: malformed `BRA` waited instead of refusing
 
-2. **Low / nit - N1. REPORT-merge-142c.md discussed unlisted `saguaro/q1-shared-openings-142`.**
-   **What changed:** the bullet was removed from the Skipped section (6eb128b540); the
-   plan-named `saguaro/q1-shared-openings-gl-142` entry is unchanged.
+Fixed (`ddd49da`). `parse_bra_line` still returns `None` for a short
+`BRA` or a flag other than `0`/`1` (the shared parser's contract), but
+`_admission_wait` now returns `{"start": False, "why": ...}` in exactly
+those cases, as the inlined code did for any `f[2:3] != ["1"]`. A `BRA`
+whose slot alone does not parse still yields a heartbeat and waits,
+which is the new parser's stricter case and was not part of the
+behaviour change. Pinned by `AdmissionMalformedBra` in
+`serve/test_qfn_batch_stats.py` (short line, unknown flag, `0` flag,
+unparsable slot).
 
-3. **Low / nit - N2. No nested non-reentrant lock, no generator/D-069/secret issues.**
-   **Not changed - nothing to fix:** confirmed by inspection of the merged diff (the
-   `std::lock_guard<std::mutex> g(emu)` sites in `nc_model.cpp` guard short sections,
-   not nested); `serve/qfn_engine.py` was not touched by this branch or the fix merge.
-   Recorded here for completeness only.
+### Low — `tools/qfn/speed.py:206`: `prompt_tok_s` from `len(ids)`, not `BRA`
 
-No default was changed by the fix merge: `SAGUARO_KV_RELIEF_GRACE_MS` was removed by the
-branch itself (replaced by the reader-driven wait); `--root-doc`, `NEMOCHONK_LANE_SPLIT`
-and `SAGUARO_METAL_UNIFIED_DRAIN` remain as the earlier merges left them.
+Fixed (`c30a2a2`). `prompt_tok_s` now uses `bra["prompt"] - bra["reused"]`
+(the parser-measured count stored as `prompt_tokens`), not
+`len(ids) - bra["reused"]`. The fake engine now reports `prompt` two
+over `len(ids)`, so the test pins the distinction (`prompt_tok_s` 40.0,
+`prompt` 4, `prompt_tokens` 6).
 
-## Card checks still owed (manager, not run here)
+### Low — `tools/qfn/speed.py:190-193`: malformed `BDONE` left no trace
 
-All checks from REPORT-merge-142c.md's single list stand, now including
-relief-reader-fence-142's: give-way under decode + prefill + card reads with the new
-holders (`expert_hit_run` and K/V evict/refill fills in flight) - relief returns bytes,
-trimmed experts read from the files, take-back restores, no zeroed/wrong weights, no
-`PROT_NONE` death; fence hot-path cost and give-up behaviour past the 250 ms cap,
-including the per-fill event create/record/destroy in `expert_hit_run`; faults 2/3
-unreachable by construction - confirm only that the honest figures do not misreport;
-plus the five async latch sites the branch inventory omits, fenced only by serve-thread
-serialisation (`generate.cpp` `cp_src` batches / `fill_slot_queued`,
-`evict_experts.cpp` `cudaMemcpyAsync`, `remote_expert_opt.cu` fill+sync). No GPU work
-was deferred into this run that could be done CPU-side: TSan for `relief_fence_test`
-was run by the branch's own reviewer (PASS), not re-run here.
+Fixed (`c30a2a2`). A `BDONE` that `parse_bdone_line` rejects still ends
+the ask with `done`/`te` set (unchanged degradation: no decode figures,
+sweep prints `None`, `--record` refuses on a no-figure run), but the run
+record now carries `bdone_malformed` with the offending line. Pinned by
+`test_a_malformed_bdone_is_surfaced_in_the_run_record` (decode figures
+absent, `BRA` prompt figures still land).
+
+## Tests run (one at a time, CPU / fake-engine only)
+
+`/opt/llm/saguaro/.venv/bin/python -m unittest <module>`:
+
+- `tools.test_speed_kl_fake_engine` — 6 OK (was 4; +greedy, +malformed BDONE)
+- `tools.test_kl_compare` — 6 OK
+- `tools.test_setting_measurements` — 21 OK
+- `tools.test_kl_settings_file` — 18 OK
+- `serve.test_qfn_batch_stats` — 13 OK (was 9; +malformed BRA)
+
+## Left to the manager (GPU, not run here)
+
+- `tools/qfn/speed.py` sweep against the real engine (`--batch 1` /
+  `BGEN` / `BRA` / `BDONE` figures and `--record`).
+- `tools/qfn/kl.py run --greedy` against the real engine (`meta.json`
+  `greedy` tokens from `BT` lines).
+- Real-engine coverage of the `BRA` refusal paths restored in
+  `_admission_wait` (malformed `BRA` is unreachable from the real
+  engine, which only emits `BRA <slot> 0|1 ...`).
