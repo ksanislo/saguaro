@@ -111,6 +111,13 @@ std::string capture_stderr(const fs::path& dir, F f) {
 #endif
 }
 
+// The files are written beside the chats: a pass, its files, and the pass that sees them.
+void settled(conv::Store& st) {
+    st.settle();
+    st.wait_io();
+    st.settle();
+}
+
 bool has(const std::string& s, const char* w) { return s.find(w) != std::string::npos; }
 
 }  // namespace
@@ -129,9 +136,7 @@ int main() {
         fs::create_directories(d);
         conv::Store st(s, mem, cfg(d, 1, 2));
         make_records(st, 3);
-        const std::string said = capture_stderr(d, [&] { st.settle(); });
-        st.wait_io();
-        st.service(SIZE_MAX);
+        const std::string said = capture_stderr(d, [&] { settled(st); });
         int device = 0, host = 0, file = 0;
         for (conv::Record* r : st.records())
             if (r->tier == conv::Tier::device) ++device;
@@ -154,9 +159,7 @@ int main() {
             std::string err;
             CHECK(st.park(*r, err), "park: %s", err.c_str());
         }
-        const std::string said = capture_stderr(d, [&] { st.settle(); });
-        st.wait_io();
-        st.service(SIZE_MAX);
+        const std::string said = capture_stderr(d, [&] { settled(st); });
         int file = 0;
         for (conv::Record* r : st.records())
             if (r->tier == conv::Tier::file) ++file;
@@ -171,10 +174,7 @@ int main() {
         fs::create_directories(d);
         conv::Store st(s, mem, cfg(d, 10, 1));
         make_records(st, 6);
-        st.save_all();
-        const std::string said = capture_stderr(d, [&] { st.settle(); });
-        st.wait_io();
-        st.service(SIZE_MAX);
+        const std::string said = capture_stderr(d, [&] { settled(st); });
         CHECK(st.records().size() == 5, "file limit drops one file: %zu", st.records().size());
         CHECK(has(said, "5 saved conversations, 4 at most"), "file line: %s", said.c_str());
     }
