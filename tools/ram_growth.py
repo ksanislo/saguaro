@@ -119,7 +119,7 @@ def measure(rows: list, every: int = 1) -> dict:
 def evaluate(starts: list, *, every: int = 1, in_run: bool = False, want: int = 0,
              platform: str | None = None, min_slope: int | None = SLOPE_MIN_ANSWERS) -> tuple:
     """(verdict, report lines, the two rules' figures or None): judge, and the figures too.  min_slope: the answers
-    a slope verdict needs (None: any number of answers will do); below it the slope rule is refused - NOT-RUN,
+    a slope verdict needs (0: any number of answers will do); below it the slope rule is refused - NOT-RUN,
     never PASS - unless the level rule fails on its own."""
     seen = [s for s in starts if s]
     if not seen:
