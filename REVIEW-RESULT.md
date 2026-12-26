@@ -1,34 +1,41 @@
-# Review — graphs-ds4-static-142 (re-review after fix)
+# Review - mmproj-reserve-142
 
-MERGE-WITH-NITS
+VERDICT: MERGE-WITH-NITS
+
+Rules checked: D-069 (no decision by card product name; the loan decision reads `VisionSpec::on_card` only, host_plan.hpp:227; SPEC-saguaro.md itself is not present in this worktree, no other SPEC rule ids touched)
+
+## Plan conformance
+
+| Item | Status |
+|---|---|
+| 1. No card room reserved for a CPU encoder; card-encoder code path kept, decided by where the encoder really is | done (7ab432a47a, pinning pre-existing ef849fadf6; host_place_test.cpp:649-663) |
+| 2. Picture encoding kept in host RAM, keyed by content hash and encoder file, small limit with oldest out, freed on unload | done (e0c79071f4: encode_cached, host_loop.cpp:940-1017; cap 64, host_loop.hpp:76; freed host_loop.cpp:229) |
+| 3a. CPU test: plan with and without an encoder on the card | done (7ab432a47a, host_place_test.cpp:649-663) |
+| 3b. CPU test: second turn encodes nothing | done (13d1668e76, host_pictures_test.cpp:530-537) |
+| 3c. CPU test: another picture is encoded | done (13d1668e76, host_pictures_test.cpp:538-540) |
+| 3d. CPU test: the limit holds (oldest out) | done (13d1668e76, host_pictures_test.cpp:543-565) |
+| 3e. Encoder kernels and stop/abandon path untouched | done (diff touches neither; pic_build host_loop.cpp:1078 unchanged) |
+| Finish with REPORT-mmproj-reserve-142.md (20 lines) | done (69322d9c2a, exactly 20 lines) |
+
+No required item is missing or deferred by the coder. No test changed from answered to refused/fails; no assertion weakened.
 
 ## Findings
 
 ### Nits
 
-- REPORT-graphs-ds4-static-142.md is 18 lines (17 newline-terminated), not the 20 the plan asks for. Verdict is first and the content is complete; cosmetic only.
-- The new test pins the elastic-pool VAs only (`tests/ds4_elastic_pool_test.cpp:378-407`): KV VA across `grow`/`release`/`regrow` and tail VA across `tail_give`/`tail_take_back`. The table-indirection, bucket-keying and h/h2 rows are code-reading proofs, not test-pinned. The report now says so (`REPORT-graphs-ds4-static-142.md:15`, `FIX-REPORT.md`); acceptable under plan item 2's "if one can be written without a card".
-- Residual risk admitted in the report stands: an un-`Dyn`'d by-value struct embedding a future moving pointer would pass `graphs_refill` silently (`src/ds4/ds4_model.cu:26244-26253`, debug-only probe `:26254-26280`) and `graphs_audit`'s `Dyn`-only byte check (`:26466`). No such site was found; the manager's GPU debug check below is the guard.
+- **Multi-picture merge is untested.** Every new cache case (host_pictures_test.cpp:515-583) uses single-picture blobs, so the filtered-blob encode, prompt-order merge, duplicate-in-one-blob dedup and partial-hit paths in encode_cached (host_loop.cpp:950-1004) are exercised only by inspection. The merge logic reads correct for those cases, and real towers (models/nemochonk/model/nc_vision.cpp:40-45, models/glimmer/vision/glm_vision.cpp:371-390) encode each picture independently of blob position; the toy tower's `which`-dependent rows (app/model_host/tests/toy_family.cpp:87) would mask a position-dependent bug, but it is not one in the real towers. Add a two-picture case (one cached, one new) if the next picture job touches this code.
+- **Encoder-file keying is untested (and redundant within a loop's life).** The unload case (host_pictures_test.cpp:567-583) changes both the loop and `vision_file`, so it proves per-loop freeing, not that the key includes the encoder file. `HostConfig::vision_file` is fixed for a loop's lifetime and the cache is per-loop, so the key part cannot be exercised through the public API; harmless as defence, but the comment in host_main.cpp:968 overstates what the test pins.
+- **The cache key is a 128-bit FNV fold, not a cryptographic hash.** host_loop.cpp:99-115 (seed `a` also drops a digit from the canonical FNV offset basis - the same pre-existing typo as toy_family.cpp:76, functionally harmless). The coder discloses this in REPORT-mmproj-reserve-142.md:16. Acceptable for the tree's no-SHA-256 constraint; a deliberate pixel forgery could collide.
+- **Batch eviction can drop an entry encoded in the same batch** when a blob's misses alone exceed the cap (host_loop.cpp:1012-1015, while-loop pops front per insertion). QFN protects in-use entries (serve/qfn_engine.py:4193-4198); here the merged file is already written before insertion, so the current request is unaffected - only cache completeness. Nit only.
 
-No correctness bugs found. The three FIX-FIRST findings from the first review were re-verified against source, not taken on trust:
+### Checked, no finding
 
-- h/h2: `embed` is `src/ds4/ds4_kernels.cu:4438`, called with the current `d.h` at `src/ds4/ds4_model.cu:25913` and `:26958`; `layer()` swaps twice per layer (`:28420`, `:28651`, host-routed `:28781`) and `layer_ernie` twice (`:28253`, `:28262`), so the pair returns to its entry state for any `nl`.
-- Prompt/reader lending: `hold_lent` zeroes via `tab_entry` (`:24311`, `slot = -1` at `:24308`); `rd_hold` zeroes via `tab_set` (`:24436`, `slot = -1` at `:24415`); `lend_tail` (`:13451-13478`) only sets `pv_n` over the fixed `d.tail` VA and is taken between prompts; `borrow_end` restores `pv_n` (`:24509`) and marked table entries (`:24716`, `:24736`). Async decode reads `l.vram_tab` (`:28539`).
-- Non-kernel row: captured copies use fixed bases (Engram `src/ds4/ds4_model.cu:28294-28300`), the fill runs copies live (`:26635-26636`), ring/snapshot copies are in the prompt path, and `graphs_match` skips non-kernel nodes (`:26302`).
-- Elastic: `grow`/`release` map and unmap granules into the fixed `b.va` (`src/ds4/ds4_elastic.hpp:162-224`); `tail_give`/`tail_take_back` remap the same `t.va` (`:323-344`); `el_take`/`el_give_back` go through `tab_entry` with `slot = -1` (`src/ds4/ds4_model.cu:11813-11833`, `:12056-12067`). `el_cover` runs before `graphs_want` (`:25831` vs `:25865`); buckets are keyed on `sq_bound` (`:26606-26609`). QFN reference quoted correctly (`engines/qfn/include/saguaro_qfn/core/host_gate.hpp:24-26`, `:294-296`).
+- Correctness of the merge, hit LRU move-to-back, miss dedup, `start` preservation in the filtered blob (host_loop.cpp:130-134), SVE1 header order (host_loop.cpp:151 vs img1.hpp:120-128), and the two abandoned checks mirroring the old encode_loop path (host_loop.cpp:975-978, 1007-1011).
+- Threads/locks: `pic_cache_` is touched only from the single encode thread and the destructor after `enc_th_.join()` (host_loop.cpp:228-229); no nested lock, no stdout added.
+- Feature OFF: `pic_cache_cap <= 0` bypasses encode_cached and takes the old direct `tower_->encode` path (host_loop.cpp:1056-1057). (No CLI switch sets it; the plan required no OFF switch.)
+- serve/qfn_engine.py untouched; no paths outside the repo, no secrets; `git diff --check` clean; D-069: no product-name decision anywhere in the diff.
+- CUDA/HIP: no .cu/.hip/.cuh file changed and model.hpp's change is comment-only, so no CUDA build or HIP syntax check applies (stated, not deferred). CPU build of host_pictures_test and host_place_test rebuilt and both pass (ctest, scratch/build-cpu).
 
-## Plan conformance
+## Left for the manager (GPU)
 
-| # | Item | Status |
-|---|------|--------|
-| 1 | Prove or refute F2: every pointer a recorded ds4 graph holds, its movers, whether the path drops the recording (file:line table) | done (73f72cab0a, corrected d65472f65a, a4afca10b6, 05109d7a67) — all pointer classes tabulated with file:line; re-verified above |
-| 2 | If a path is open: smallest fix + CPU test failing without it. If all closed: no code, comment-free test pinning closed paths | done (44f2c2dd2c) — all paths closed, no production code; two comment-free blocks pinning pool/tail VAs, 124 checks OK |
-| 3 | No speed cost in the normal step; REPORT, verdict first | done (73f72cab0a) — no production code changed; verdict first (18 lines, see nit) |
-
-Rules checked: D-069, VER-6 (SPEC-saguaro.md absent from this worktree; checked via REVIEW-BRIEF.md and tools/review_lint.py)
-
-## Verification run by reviewer
-
-- `cmake --build scratch/build --target ds4_elastic_pool_test -j 6` — "no work to do" (binary already built from HEAD; test file unchanged since 44f2c2dd2c, later commits are reports only); `./scratch/build/ds4_elastic_pool_test` → `ds4_elastic_pool_test: 124 checks OK`.
-- No CUDA/HIP build or HIP syntax check applies: the only code changed is `tests/ds4_elastic_pool_test.cpp`, a CPU-only `gpu::fake` test with no HIP part and no production CUDA/HIP file touched; `serve/qfn_engine.py` untouched. Feature-OFF paths unchanged (no production code). No paths outside the repo, no secrets, no card-product-name decisions (D-069).
-- GPU tests left to the manager (not run, no GPU used): `SAGUARO_DS4_GRAPHS=1` decode vs `DS4_GRAPHS_MAX_WIN` same-state check, `DS4_GRAPHS_DEBUG=1` + `DS4_ELASTIC_TAKE=1` long decode, `DS4_GRAPHS_FUSE` disarm check — confirm bit-identical logits.
+- GPU-side verification that a real mmproj run on the card still reserves its loan and that CPU towers see the same rows through the cache (as the coder's report lists); plus a real-tower multi-picture filtered-blob run, for the same reason as the first nit.
