@@ -32,7 +32,10 @@ tools/maya_quants.py (MODEL_DEFAULTS, QFN_QUANTS, ERNIE_QUANTS, IK2_STRATA), sag
 effort maps, and the manifests tools/qfn/download.json, tools/qwen4/models.json, tools/ik2/download.json,
 tools/ling/download.json, tools/ds4/download_ernie55.json. Speeds only from ref/SPEEDS.md and ref/BENCHMARKS.md
 (both identical to the docs/ copies for these five models' cells); each page links ../SPEEDS.md - the ERNIE page
-links ../BENCHMARKS.md, because ERNIE has no SPEEDS.md column (its rows are the community P40 reports there).
+links ../BENCHMARKS.md, because ERNIE has no SPEEDS.md column (its rows are the community P40 reports there). One
+figure is from neither file: the Qwen4 page's "one Tesla T4 with 70 % of them in pinned RAM writes 43.6 tokens/s"
+is docs/MODELS.md's Qwen4 figure (also quoted in SETUP.md and CHANGELOG.md), with its machine; the 1x-Tesla-T4
+Qwen4 cell in SPEEDS.md / BENCHMARKS.md is empty. The page names MODELS.md beside the figure.
 
 ## Text vs code (the code is right; the pages follow the code)
 
