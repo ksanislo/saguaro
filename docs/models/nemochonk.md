@@ -14,9 +14,9 @@ What to know first:
   config as `"mmproj"`. The picture reader for these models runs on the CPU and is very slow; not
   recommended yet.
 - **NVIDIA and AMD.** There is no Mac version.
-- **Not tuned yet.** On 4x Tesla T4 it writes about 22 tokens/s\* with the MXFP4 file, 8\* with Q2_K and about 1\*
-  with unsloth's UD files. **\* Early speeds, not how it will stay:** the performance work comes in the next point
-  release, 1.4.1.
+- **Fast on Turing cards only, so far.** On 4x Tesla T4 it writes about 40 tokens/s for one chat, 54 for two and 65 for
+  four together with the MXFP4 file. On a Tesla P40 with part of the model in RAM it wrote less than 1 token/s; it has
+  not been measured on AMD.
 - **An extra model.** It is no PC's default. Pick NemoChonk in the setup's model list, or run
   `./saguaro.sh --setup --model nemochonk`.
 

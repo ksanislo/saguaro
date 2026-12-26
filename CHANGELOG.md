@@ -11,6 +11,16 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.1 (2026-12-26)
+
+The code of 1.4.1-rc2. What changed since 1.4.0 is listed in the prerelease sections below. In short:
+
+- **Muse Glimmer and NemoChonk Nano run at a usable speed.** On 4x Tesla T4, one chat: Glimmer 42 tokens/s, NemoChonk
+  (MXFP4) 40. Glimmer is also tested on an RX 9070 XT, a Tesla P40 and an M2 Max. NemoChonk is only fast on Turing
+  cards so far.
+- **Long chats give their memory back** when they go idle, on the Mac and on AMD too.
+- **A long prompt no longer stops the other answers** on an NVIDIA PC with too little RAM for the experts.
+
 ### Saguaro 1.4.1-rc2 (prerelease)
 
 - Mac: with little memory free, a chat nobody is using is saved and gives up its memory while an answer runs, also when
