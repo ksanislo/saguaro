@@ -21,7 +21,8 @@ thinking and sampling, not supported yet, links back to ../MODELS.md and ../../R
 Nothing else was touched: README.md and docs/MODELS.md are untouched (model-pages-link-142 does the links), no text
 was moved or deleted, no engine details carried over (the pages link to SETTINGS.md, TUNING.md, METAL.md,
 AMD_SAGUARO.md, WINDOWS.md, P100-TESTING.md, SETUP.md, INKLING2.md, INKLING2-MINI.md, LING.md, ERNIE55.md instead).
-No word "new" and no version history on any page (checked by grep).
+No word "new" and no version history on any of the five pages (checked by grep -w; the ERNIE page's one
+functional use - "its next turn reads only its new tokens" - was reworded after the review, see FIX-REPORT.md).
 
 ## Sources
 
