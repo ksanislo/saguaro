@@ -74,15 +74,6 @@ class HostArgsTest(unittest.TestCase):
         self.assertIn("--draft-fixed", args)
         self.assertEqual(args[args.index("--pick") + 1], "check")
 
-    def test_logprobs_asked_is_refused_before_the_wire(self):
-        # (the host's wire carries no logprobs: generate() refuses, naming the field, before any bgen is sent)
-        e = model_host.ModelHostEngine.__new__(model_host.ModelHostEngine)
-        e._tls = threading.local()
-        e.stop_ids = []
-        for sampling in ({"logprobs": True}, {"logprobs": True, "top_logprobs": 3}, {"top_logprobs": 3}):
-            with self.assertRaisesRegex(ValueError, "logprobs", msg=sampling):
-                list(e.generate([1], 1, sampling, threading.Event()))
-
 
 @unittest.skipIf(sys.platform == "win32", "a shell script as the host")
 class OlderHostTest(unittest.TestCase):

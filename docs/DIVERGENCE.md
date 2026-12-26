@@ -681,11 +681,9 @@ One `serve/server.py` for all engines, plus the browser app in `serve/web`.
    `jobs_put` took away every other place. Where: `jobs_put()` in `serve/server.py`, called from the web path. Switch and default: none. Gain: not measured (a behaviour fix; the check was the live box's
     `bench/saguaro-one/multichat.py`, a script that is not in this repo - every engine streams the other chat during a
     read and cancels only the asked one, ref/PERF-LEDGER.md:95-96).
-4. **A request that asks an engine for logprobs it does not report is refused by name (a 400), and QFN's `/metrics`
-   stopped crashing.** Why: an answer without them looks like a bug to a client that asked; `/health` says beforehand
-   what an engine reports (`capabilities.logprobs`, 0: none). Up to 1.4.1-beta.1 such a request was answered without
-   them. `vram()` was read as a method.
-   Where: `Service.check_request()` and `Service.capabilities()` (`serve/server.py`). Switch and default: none. Gain: not measured
+4. **Engines without logprobs answer instead of failing, and QFN's `/metrics` stopped crashing.** Why: clients ask for
+   logprobs unconditionally; QFN and MiniMax report none, and `vram()` was read as a method.
+   Where: the capabilities note in `Service.capabilities()` (`serve/server.py`). Switch and default: none. Gain: not measured
    (ref/PERF-LEDGER.md:98-100).
 5. **The Saguaro rebrand, with the old names kept where a rename would break something.** Where: the `[saguaro]` log
    prefix (`serve/server.py`, and the engines' lines via `tools/saguaro/rename_log_prefixes.py`), the desert theme

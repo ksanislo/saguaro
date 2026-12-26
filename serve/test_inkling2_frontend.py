@@ -399,10 +399,11 @@ class Serving(unittest.TestCase):
         answer(svc, {"messages": ASK, "max_tokens": 4096})          # (a large limit: the reasoning is left alone)
         self.assertEqual(len(eng.prompts), 1)
 
-    def test_bias_and_logprobs_are_refused(self):   # (an engine whose INFO names neither)
+    def test_bias_is_refused_and_logprobs_left_out(self):   # (an engine whose INFO names neither)
         svc, _, _ = service("x")
-        with self.assertRaisesRegex(ValueError, "logprobs"):
-            svc.check_request({"messages": ASK, "logprobs": True})
+        req = {"messages": ASK, "logprobs": True}
+        svc.check_request(req)
+        self.assertNotIn("logprobs", req)
         with self.assertRaises(ValueError):
             svc.check_request({"messages": ASK, "logit_bias": {"65": 5}})
 

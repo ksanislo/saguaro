@@ -497,10 +497,6 @@ class ModelHostEngine:
         if sampling and bias_api.engine_key(sampling.get("logit_bias")):
             # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
             raise ValueError("logit_bias is not supported by the model host yet")
-        if sampling and (sampling.get("logprobs") is True or sampling.get("top_logprobs") is not None):
-            # (the host's wire carries no logprobs: a request that asks is refused, naming the field, never
-            #  answered without them - the server's check_request refuses first on the HTTP path)
-            raise ValueError("logprobs: the model host does not report logprobs")
         if not self.alive():
             raise self._gone()
         with self._intake:

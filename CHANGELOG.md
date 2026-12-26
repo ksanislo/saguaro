@@ -27,9 +27,6 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 - NemoChonk on two or more GPUs: when a long chat took memory from the experts and gave it back, nearly all of the
   experts' work ended up on one GPU of a pair. Both now share it as they did after loading. Measured on Tesla T4s: the
   busier GPU does 54 % of that work again; it was 92 %.
-- A request for logprobs to a model that does not report them (Qwen, MiniMax, Glimmer, NemoChonk) is now refused with a
-  message that names the field. Before, the answer came without them and did not say so. `/health` shows what a model
-  reports (`capabilities.logprobs`).
 - Glimmer and NemoChonk: a build without GPU support stops at the start when the config names GPUs. Before, it loaded
   the model and read the prompt on one CPU core.
 - Several copies of one model: the Monitor and `/metrics` show the memory and the waiting requests of each copy, and the
