@@ -65,6 +65,13 @@ links ../BENCHMARKS.md, because ERNIE has no SPEEDS.md column (its rows are the 
    serve/web/chat-view.js; hidden only for a QFN from before the skip build). Both Qwen pages carried MODELS.md's
    stale claim and strengthened it ("the page hides the Skip choice" is in no document); their bullets are
    rewritten to what the code does. MODELS.md itself stays untouched (plan item 4).
+8. **Inkling's AMD pick floor (MODELS.md:54, SETUP.md:130, AMD_SAGUARO.md:16).** Those three say the setup
+   recommends Inkling 2 Mini on "one 16-23 GB AMD RDNA 3 / 4 GPU". The code's floor is 12 GB: families/ik2.py's
+   AMD_MIN_GB = 11.0 ("a 12 GB AMD card as the driver reports it") and its amd_unsupported() wants one RDNA 3 / 3.5
+   / 4 card of 12 GB or more, and saguaro.py's pick takes exactly one such card under 24 GB where no QFN quant runs
+   (QFN needs 15 GB or more: families/qfn.py's MIN_VRAM_GB) - so the pick range is 12-23 GB, not 16-23. The page
+   says 12-23 GB, matching its own intro bullet. The three documents are outside this job's scope; AMD_SAGUARO.md's
+   own sentence contradicts the 16 GB floor (a 16 GB card with 96 GB of RAM gets Qwen3.8-Flash-Next there).
 
 ## Tests run and results
 
