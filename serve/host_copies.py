@@ -205,7 +205,7 @@ class _Chat:
 
     def __init__(self, size: int, unread: int, rank=5):
         self.size, self.unread, self.answering, self.since = size, unread, False, time.monotonic()
-        self.rank = rank if isinstance(rank, int) and not isinstance(rank, bool) else 5
+        self.rank = min(9, max(0, rank)) if isinstance(rank, int) and not isinstance(rank, bool) else 5
 
 
 class _Wait:
@@ -215,7 +215,7 @@ class _Wait:
 
     def __init__(self, prompt: bytes, max_new: int, rank, not_on=None, since=None):
         self.prompt, self.max_new, self.not_on = prompt, max_new, not_on
-        self.rank = rank if isinstance(rank, int) and not isinstance(rank, bool) else 5
+        self.rank = min(9, max(0, rank)) if isinstance(rank, int) and not isinstance(rank, bool) else 5
         self.since, self.got, self.placed = since or time.monotonic(), None, threading.Event()
 
     def turn(self, now: float):

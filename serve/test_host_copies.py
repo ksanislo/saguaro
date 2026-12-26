@@ -386,6 +386,12 @@ class LifeTest(unittest.TestCase):
             t.join(10)
         self.assertEqual(a.ran, [1, 4, 2, 6])
 
+    def test_a_rank_is_clamped_to_0_to_9(self):
+        for rank, want in ((-3, 0), (0, 0), (5, 5), (9, 9), (12, 9)):
+            self.assertEqual(hc._Chat(10, 10, rank=rank).rank, want)
+            self.assertEqual(hc._Wait(hc._ids([1] * 9), 9, rank).rank, want)
+        self.assertEqual((hc._Chat(10, 10, rank="high").rank, hc._Wait(hc._ids([1] * 9), 9, True).rank), (5, 5))
+
     def test_a_higher_rank_waiter_is_sent_to_a_full_copy(self):
         e = hc.HostCopies({"copies": [[0], [1]], "parallel": 1}, died=Gone, make=Fake)
         for _ in range(2):                                # copy 0 full of lower-rank chats
