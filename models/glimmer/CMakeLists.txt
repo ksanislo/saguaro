@@ -294,6 +294,14 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glm_graphs_test COMMAND glm_graphs_test)
   set_tests_properties(glm_graphs_test PROPERTIES LABELS glimmer)
 
+  # PLAN-gl-grow-fail-141: a failed growth (DevBufT::ensure / WorkT::owned, the grow() and
+  # ensure_lanes() places) keeps the old buffers, the old cap and live p[] pointers.  Header-only
+  # with an injected failing allocator, so it runs in every build under the glimmer label.
+  add_executable(glm_grow_fail_test tests/glm_grow_fail_test.cpp)
+  target_link_libraries(glm_grow_fail_test PRIVATE glimmer_ref maya_warnings)
+  add_test(NAME glm_grow_fail_test COMMAND glm_grow_fail_test)
+  set_tests_properties(glm_grow_fail_test PROPERTIES LABELS glimmer)
+
   # GL0.5's kernel tests: the synthetic ones (incl. the runtime's sampler over the head's window) need
   # no fixtures; the golden-parity one reads the tiny goldens
   add_executable(glimmer_head_test tests/head_test.cpp)
