@@ -47,7 +47,7 @@ Nothing ran on a card and no engine was started. `saguaro-mm3` stays the default
 - CUDA build (sm_75): `saguaro-mm3` links with the window, `mm3_kv_test` too. With every card hidden these pass: mm3_sampler, mm3_lane_plan,
   mm3_slots, mm3_kv_host_growth, mm3_park, mm3_spec. `mm3_lane_test` cannot run on this machine: CMake builds it for AVX2, the CPUs have
   AVX1 (illegal instruction in its random number generator; none of its files changed here).
-- `saguaro-model` on the CUDA build: still compiling when this was written, not linked yet.
+- `saguaro-model` links on the CUDA build with the MiniMax engine in it (sm_75, 15:51 PST). It was not started.
 
 ## Not proven
 
