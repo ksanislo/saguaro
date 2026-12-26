@@ -1126,7 +1126,17 @@ class SaveRoom(unittest.TestCase):
             self.assertIn("SAGUARO_SESSION_KEEP_FREE_GB", s, name)
             self.assertIn(f"({save} + GATE_KEEP_FREE_GB * 1024) * 1024", s, name)
             self.assertIn("the session saves would be refused", s, name)
+            self.assertIn("disk full at $GATE_SAVE_DIR", s, name)   # (point 3: named as disk full, with the path)
             self.assertLess(s.index("GATE_FREE_KB"), s.index("tools/qwen4/"), name)
+            # the room check runs BEFORE the card hold, so a full disk never reaches its "cards are held"
+            self.assertLess(s.index("GATE_FREE_KB"), s.index("GATE_HOLD_TOKEN=$("), name)   # (the take, not the trap's release)
+
+    def test_disk_full_message_and_detection(self):
+        self.assertEqual(RG.disk_full_message("/beta", 12, 34), "disk full at /beta: 12 MiB free (34 MiB needed)")
+        self.assertEqual(RG.disk_full_message("/beta", 12), "disk full at /beta: 12 MiB free")
+        self.assertTrue(RG.disk_full_in("No space left on device"))
+        self.assertTrue(RG.disk_full_in("ENOSPC"))
+        self.assertFalse(RG.disk_full_in("the cards are held"))
 
     def test_the_steps_without_a_tmp_session_folder_do_not_check(self):
         for name in ("monitor", "page", "load", "soak"):
@@ -1163,6 +1173,7 @@ class SaveRoomPrecheck(unittest.TestCase):
         block = RG.save_room_precheck(512, "/opt/my install", "g4-smoke")
         self.assertIn("df -Pk", block)
         self.assertIn("REFUSED:", block)
+        self.assertIn("disk full at $GATE_SAVE_DIR", block)   # (point 3: disk full, with the path)
         self.assertIn("exit 1", block)
         self.assertIn("GATE_FREE_KB", block)
         self.assertIn("512 MiB", block)                        # (the expected saves)
@@ -1178,6 +1189,7 @@ class SaveRoomPrecheck(unittest.TestCase):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("REFUSED:", r.stdout)
+        self.assertIn("disk full at /", r.stdout)   # (the path is printed, not just "full")
         self.assertIn("g4-saves", r.stdout)
         self.assertIn("MiB free", r.stdout)
         self.assertNotIn("PAST", r.stdout)
@@ -2418,7 +2430,7 @@ class OldCompilerPrecheck(unittest.TestCase):
     checkout, run before any host - and so before any card step - is touched.  The check's own verdict is the
     step's (a failed target refuses the deployment), and no docker - its exit 3 - is NOT-RUN, never a refusal."""
 
-    def _run(self, rc):
+    def _run(self, rc, skip=False):
         calls = []
 
         def fake(cmd):
@@ -2427,7 +2439,7 @@ class OldCompilerPrecheck(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            verdict = RG.old_compiler_precheck(run=fake)
+            verdict = RG.old_compiler_precheck(run=fake, skip=skip)
         return verdict, out.getvalue(), calls
 
     def test_the_command_is_the_tool_with_this_python(self):
@@ -2450,6 +2462,25 @@ class OldCompilerPrecheck(unittest.TestCase):
         verdict, out, _ = self._run(3)
         self.assertEqual(verdict, 0)
         self.assertIn("NOT-RUN", out)
+
+    def test_skip_flag_runs_nothing_and_shows_skipped_not_pass(self):
+        verdict, out, calls = self._run(0, skip=True)
+        self.assertEqual(verdict, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("SKIPPED", out)
+        self.assertIn("not a PASS", out)   # (shown as skipped, never as a pass)
+
+    def test_low_room_skip_is_skipped_not_a_pass(self):
+        verdict, out, _ = self._run(4)
+        self.assertEqual(verdict, 0)
+        self.assertIn("SKIPPED", out)
+        self.assertIn("not a PASS", out)   # (shown as skipped, never as a pass)
+
+    def test_disk_full_is_named_as_disk_full_not_a_build_failure(self):
+        verdict, out, _ = self._run(5)
+        self.assertEqual(verdict, 2)
+        self.assertIn("disk full", out)
+        self.assertNotIn("does not build on an old PC", out)
 
 
 if __name__ == "__main__":

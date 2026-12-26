@@ -45,7 +45,9 @@ case "$1" in
   image)
     if [ -f "{SCRATCH / 'fake-image-missing'}" ]; then exit 1; fi
     exit 0 ;;
-  build) exit 0 ;;
+  build)
+    if [ -f "{SCRATCH / 'fake-build-disk-full'}" ]; then echo "docker: Error response from daemon: no space left on device"; exit 1; fi
+    exit 0 ;;
   run)
     LOGS="{OC.OUT / 'logs'}"
     mkdir -p "$LOGS" "{OC.OUT / 'build' / 'cuda'}"
@@ -93,20 +95,29 @@ esac
     return bin_dir
 
 
-def run_main(bin_dir: Path | None, argv: list, env_extra: dict | None = None) -> tuple:
-    """main()'s (exit code, printed text) with `bin_dir` on PATH's front (None: PATH without any docker)."""
+ROOM_OK = (True, "/var/lib/docker", 100 * 1024 ** 3, OC.IMAGE_MIN_FREE_GB * 1024 ** 3)
+
+
+def run_main(bin_dir: Path | None, argv: list, env_extra: dict | None = None, room=ROOM_OK) -> tuple:
+    """main()'s (exit code, printed text) with `bin_dir` on PATH's front (None: PATH without any docker).
+    The docker data-folder room check is faked with `room` (ROOM_OK by default) so the tests never depend
+    on this box's real free space; pass a short room to pin the skip."""
     old_path = os.environ.get("PATH", "")
     env_backup = dict(os.environ)
+    orig_room = OC.docker_data_room
     # bin_dir None: a PATH with no docker on it at all (the real box HAS docker - the test must not find it)
     os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}" if bin_dir is not None else str(SCRATCH / "empty-bin")
     (SCRATCH / "empty-bin").mkdir(parents=True, exist_ok=True)
     if env_extra:
         os.environ.update(env_extra)
+    if room is not None:
+        OC.docker_data_room = lambda *a, **k: room
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
             rc = OC.main(argv)
     finally:
+        OC.docker_data_room = orig_room
         os.environ.clear()
         os.environ.update(env_backup)
     return rc, buf.getvalue()
@@ -122,7 +133,7 @@ class OldCompilerCheck(unittest.TestCase):
 
     def tearDown(self):
         for f in ("fake-image-missing", "fake-engine-fail", "fake-cpu-fail", "fake-engine-absent",
-                  "fake-docker-calls"):
+                  "fake-build-disk-full", "fake-docker-calls"):
             p = SCRATCH / f
             if p.is_file():
                 p.unlink()
@@ -209,7 +220,57 @@ class OldCompilerCheck(unittest.TestCase):
     def test_first_error_line_falls_back_to_the_first_line(self):
         self.assertEqual(OC.first_error_line("hello\n\nworld"), "hello")
         self.assertEqual(OC.first_error_line("x\nCMake Error at foo.cmake:2 (message):"),
-                         "CMake Error at foo.cmake:2 (message):")
+                          "CMake Error at foo.cmake:2 (message):")
+
+    def test_skip_leaves_the_step_out_as_skipped_not_pass(self):
+        rc, out = run_main(None, ["--skip"])
+        self.assertEqual(rc, OC.EXIT_SKIPPED)
+        self.assertIn("SKIPPED", out)
+        self.assertNotIn("PASS", out)
+        self.assertEqual([ln for ln in out.splitlines() if ln.strip()], [out.strip()])
+
+    def test_low_room_in_dockers_data_folder_skips_before_any_build(self):
+        (SCRATCH / "fake-image-missing").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        short = (False, "/var/lib/docker", 1024 ** 3, OC.IMAGE_MIN_FREE_GB * 1024 ** 3)
+        rc, out = run_main(bin_dir, [], room=short)
+        self.assertEqual(rc, OC.EXIT_SKIPPED)
+        self.assertIn("SKIPPED", out)
+        self.assertIn("/var/lib/docker", out)
+        self.assertIn(f"{OC.IMAGE_MIN_FREE_GB} GB", out)
+        self.assertNotIn("build -t", (SCRATCH / "fake-docker-calls").read_text())
+
+    def test_docker_data_room_reads_the_root_and_the_20_gb_need(self):
+        import types
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="/var/lib/docker\n", stderr="")
+
+        ok, root, free, need = OC.docker_data_room(run=fake_run,
+                                                    usage=lambda p: types.SimpleNamespace(free=21 * 1024 ** 3))
+        self.assertEqual((ok, root, need), (True, "/var/lib/docker", 20 * 1024 ** 3))
+        ok, _r, _f, _n = OC.docker_data_room(run=fake_run,
+                                              usage=lambda p: types.SimpleNamespace(free=19 * 1024 ** 3))
+        self.assertFalse(ok)
+        ok, root, free, need = OC.docker_data_room(
+            run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""))
+        self.assertEqual((ok, root, free), (False, None, None))   # (no folder to check: no blind build)
+
+    def test_disk_full_in_names_no_space_wordings(self):
+        self.assertTrue(OC.disk_full_in("Error: no space left on device"))
+        self.assertTrue(OC.disk_full_in("ENOSPC: disk full"))
+        self.assertFalse(OC.disk_full_in("error: '_Float16' was not declared"))
+
+    def test_a_disk_full_image_build_is_exit_5_not_a_build_failure(self):
+        (SCRATCH / "fake-image-missing").write_text("")
+        (SCRATCH / "fake-build-disk-full").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, out = run_main(bin_dir, [])
+        self.assertEqual(rc, OC.EXIT_DISK_FULL)
+        self.assertIn("disk full", out)
+        self.assertIn("/var/lib/docker", out)
 
 
 if __name__ == "__main__":
