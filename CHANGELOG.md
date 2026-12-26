@@ -25,7 +25,7 @@ The code of 1.4.1-rc2. What changed since 1.4.0 is listed in the prerelease sect
 
 - Mac: with little memory free, a chat nobody is using is saved and gives up its memory while an answer runs, also when
   macOS does not warn, and the model's experts then get back the room they had. Measured on an M2 Max with 32 GB: once
-  long chats were cleared, short answers came back to 87 to 99 % of their speed (1.4.0: about 50 %). While the long chats
+  long chats were cleared, short answers came back to 86 to 99 % of their speed (1.4.0: about 50 %). While the long chats
   stay open, short answers stay slower.
 - Glimmer: when a GPU ran out of memory while a chat grew, the next step could use memory that was already given back.
   The old memory now stays until the new one is there.
