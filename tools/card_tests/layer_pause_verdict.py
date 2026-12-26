@@ -65,19 +65,24 @@ def lp_entries(resp: dict) -> list:
 
 def broken_answer(text: str):
     """Why `text` is a broken answer, or None.  Broken: empty, or one fragment repeated back to back (the
-    degeneration loop) - a fragment of at least 2 characters seen at least 3 times in a row, over at least
-    6 characters."""
+    degeneration loop) - one character at least 6 times in a row, or a fragment of at least 2 characters
+    seen at least 3 times in a row, anywhere in the answer."""
     t = text.replace("\x00", "").strip()
     if not t:
         return "the answer is empty"
     n = len(t)
-    for p in range(1, n // 3 + 1):
-        run, i = 0, n - 1
-        while i >= p and t[i] == t[i - p]:
-            run += 1
-            i -= 1
-        if run >= 2 * p and run >= 6:
-            return f"the answer repeats one fragment over and over ({run} chars at period {p})"
+    run = best = 1
+    for i in range(1, n):
+        run = run + 1 if t[i] == t[i - 1] else 1
+        best = max(best, run)
+    if best >= 6:
+        return f"the answer repeats one character over and over ({best} in a row)"
+    for p in range(2, n // 3 + 1):
+        for i in range(n - 3 * p + 1):
+            f = t[i:i + p]
+            if t[i + p:i + 2 * p] == f and t[i + 2 * p:i + 3 * p] == f:
+                return (f"the answer repeats one fragment over and over "
+                        f"({f!r} three times in a row at char {i})")
     return None
 
 
