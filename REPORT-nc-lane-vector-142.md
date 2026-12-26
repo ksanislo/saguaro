@@ -59,7 +59,9 @@ IQ1_S AVX1; IQ4_XS AVX2 `iq256` plain / AVX1.
 - AVX2 / AVX-512 execution: this PC has AVX only, so those TUs were compile/link-checked
   only. Run `nemochonk_moe_cpu_lane_test` on an AVX2 and an AVX-512 CPU (the bound test
   exercises `iq256x` / `iq512x` / `kq256` there; `tier_identity` and `vs_core` then cover
-  those tiers). The AVX-512 TU's `-ffp-contract=off` and the `iq512x_supported` VPOPCNTDQ
-  check are QFN's, unchanged.
+  those tiers), and re-measure the `q8k_close` bound there first: on AVX1 the bound has
+  only ~1.8x headroom over the worst measured diff, and AVX2 / AVX-512 float order is
+  unmeasured here. The AVX-512 TU's `-ffp-contract=off` is the lane's own (not QFN's) and
+  the `iq512x_supported` VPOPCNTDQ check is QFN's, unchanged.
 - `kq128` on AVX1 for in > 8192 falls back to scalar by design (QFN's `kq128_supported`
   limit); only matters for very long contexts.
