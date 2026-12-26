@@ -8,14 +8,16 @@ Diff reviewed: `git diff d4bdf7d066b56dbd9b8c38fdcde7396418ec57a2..HEAD` — 4 c
 
 ## Plan conformance
 
-- 1. Inventory table (function/area, line range, who does it afterwards) — done (`docs/design/QFN-ON-HOST.md:44-69`).
-- 2. Feature-by-feature host gaps — done (`docs/design/QFN-ON-HOST.md:93-109`), including the correct finding that QFN has no tensor parallel to port (word-boundary `tp_` count in `generate.cpp` is 0; the doc's "No `tp_` anywhere" is loosely worded — 198 substring hits are `mtp_` — but the substance is right).
-- 3. Order of work as one-agent-job units, ≤ ~2,000 moved lines each, builds/passes alone, today's path default until last, parallel-safe named — **missing in part** (see F1, F2).
-- 4. First goal: Qwen4 on one card, all in VRAM, greedy-identical — **missing in part** (see F2: as written it cannot be tested as specified).
-- 5. Risks, worst first, with early signs — done (`docs/design/QFN-ON-HOST.md:184-232`, 8 risks).
-- Design doc `docs/design/QFN-ON-HOST.md` — done (232 lines).
-- First five unit briefs in `docs/design/qfn-host-units/` — done (5 files, each with goal, CPU proof, card test owed, files).
-- `REPORT-qfn-host-plan-143.md` — done.
+| Plan item | Status |
+|---|---|
+| 1. Inventory table (function/area, line range, who does it afterwards) | done (`docs/design/QFN-ON-HOST.md:44-69`) |
+| 2. Feature-by-feature host gaps | done (`docs/design/QFN-ON-HOST.md:93-109`); no tensor parallel to port (word-boundary `tp_` count in `generate.cpp` is 0; "No `tp_` anywhere" is loosely worded — 198 substring hits are `mtp_` — but the substance is right) |
+| 3. Order of work as one-agent-job units, ≤ ~2,000 moved lines each, builds/passes alone, today's path default until last, parallel-safe named | missing in part (see F1, F2) |
+| 4. First goal: Qwen4 on one card, all in VRAM, greedy-identical | missing in part (see F2: as written it cannot be tested as specified) |
+| 5. Risks, worst first, with early signs | done (`docs/design/QFN-ON-HOST.md:184-232`, 8 risks) |
+| Design doc `docs/design/QFN-ON-HOST.md` | done (232 lines) |
+| First five unit briefs in `docs/design/qfn-host-units/` | done (5 files, each with goal, CPU proof, card test owed, files) |
+| `REPORT-qfn-host-plan-143.md` | done |
 
 ## Findings
 
