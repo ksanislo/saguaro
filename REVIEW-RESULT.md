@@ -1,43 +1,33 @@
-# Review: host-idle-order-142
+# Review: host-idle-order-142 (re-review after FIX-FIRST fixes)
 
-FIX-FIRST
+MERGE
 
 Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not present in this worktree; no SPEC rule ids apply to the files changed)
 
 ## Plan conformance (PLAN-host-idle-order-142.md, base cb7477162d)
 
-1. Old chats park before recent ones, oldest (`stamp`) first inside each group, switch OFF until measured — done (2908230eb1): `runtime/conv/src/store.cpp:219-241` (`idle_device_pick`, strict `>` bar at `recent_s`, unstamped = recent), wired into both park paths at `runtime/conv/src/store.cpp:245` and `:1207`; switch `SAGUARO_HOST_RECENT_S` at `app/model_host/host_main.cpp:956-960` (default off, one load log line).
-2. A chat being saved, read or answered is never parked — done for the park paths, but with a scope error (see Major 1): the `busy`/`save`/`fetch` exclusion in `runtime/conv/src/store.cpp:236` applies whether `recent_split` is on or off.
-3. Tests with stamped turn ends: order, exact limit, all recent, all old, switch off changes nothing — done (ee1b08b8c8, 10 new blocks in `runtime/conv/tests/store_test.cpp:206-354`); the "switch off changes nothing" test (`:282-294`) pins only the `stamp` order, not the save/fetch guard — see Major 1.
-4. REPORT with what changed (file:line), tests with counts, what still needs a card — done (a31ca9c8c4). Card items are manager-only (see below); none deferred here.
+1. Chats idle longer than the recent time park before recent ones; oldest first inside each group; agent gaps 5–60 s not idle — done (2908230eb1): `runtime/conv/src/store.cpp:223-242` (`idle_device_pick`, strict `>` bar at `recent_s`, unstamped epoch = recent, `stamp` LRU inside each group), wired into `park_for_room` (`runtime/conv/src/store.cpp:245`) and `settle`'s `--resident` pass (`runtime/conv/src/store.cpp:1209`); switch `SAGUARO_HOST_RECENT_S` at `app/model_host/host_main.cpp:956-960`, default off, one load log line.
+2. A chat being saved, read or answered is never parked — done for the split-on park paths (`runtime/conv/src/store.cpp:238`: `busy` always, plus `save`/`fetch` when `recent_split` is on). The prior FIX-FIRST Major (save/fetch exclusion leaking into the off path) is fixed (0352687375) by gating on `recent_split`, restoring byte-identical off behaviour; the Minor log wording is fixed (f253ed991f, `runtime/conv/src/store.cpp:1211-1217`).
+3. Tests with stamped turn ends: order, exact limit, all recent, all old, switch off changes nothing — done (ee1b08b8c8 + fix 0352687375): 11 new blocks in `runtime/conv/tests/store_test.cpp:203-371` (default, order, all old, all recent, exact 120 s bar, off, off+saving, busy, saving, unstamped, shortfall path).
+4. Finish with REPORT-host-idle-order-142.md: what changed (file:line), tests with counts, what still needs a card — done (a31ca9c8c4, plus FIX-REPORT.md 3fdd1f2368). Card items are manager-only; none deferred here.
 
 ## Findings
 
-### Major — feature OFF is not unchanged: `save` (and `fetch`) exclusion leaks out of the switch
+None outstanding. The two findings from the previous FIX-FIRST review are verified fixed above.
 
-`runtime/conv/src/store.cpp:236` skips `x->save || x->fetch` for every caller of `idle_device_pick`, i.e. also when `recent_split` is off (via `park_for_room` and `settle`'s `--resident` pass). Before this change both predecessors — `lru_idle_device` and `settle`'s `lru_idle` lambda — excluded only `busy`; a saving device record could be picked and `park()` would `claim()` it (`runtime/conv/src/store.cpp:771`). With the switch off, a saving LRU chat now stays on the card and the next LRU chat parks instead: observable behaviour change, contradicting `runtime/conv/include/saguaro/conv/store.hpp:102-104` ("Off: the plain LRU by `stamp`, as before"), `docs/SETTINGS.md:338` and `REPORT-host-idle-order-142.md:27` ("Off (default): the plain least-recently-used order, unchanged"). The new saving test (`runtime/conv/tests/store_test.cpp:324-339`) exercises this only with the split on.
+Checked, no finding:
 
-Fix either way, then pin it: (a) gate the `save`/`fetch` exclusion on `recent_split` so the off path is byte-identical to before, or (b) keep the always-on guard as a deliberate change and correct the header comment, `docs/SETTINGS.md:338` and the REPORT, plus add an off+save test. `fetch` is dead code for this picker in any case — `Store::fetch` only runs for `Tier::file` records (`runtime/conv/src/store.cpp:854`) — so no read test is possible for a device park; say so rather than implying coverage.
-
-### Minor
-
-- `runtime/conv/src/store.cpp:1213`: the `--resident` pass still announces "the least recently used goes to RAM" when the recent split is on and an old, not LRU, chat parks. Wording only; make it switch-aware or drop the claim.
-
-### Checked, no finding
-
-- Picker ordering, strict `>` exact bar, unstamped (epoch `idle_at`) = recent, `self` exclusion, inside-group `stamp` LRU: correct (`runtime/conv/src/store.cpp:225-234`); `stamp` is a unique monotonic tick (`runtime/conv/include/saguaro/conv/store.hpp:255`).
-- `idle_at` is stamped at turn end as claimed (`runtime/sched/src/host_loop.cpp:1521`, `:1562`); `config::kRecentS` (120 s) is reused, not retyped (`runtime/conv/include/saguaro/conv/store.hpp:109`, `include/saguaro/config/tuning_table_generated.hpp:76`).
-- No locks added, no nested acquire, no stdout/stderr interleaving change (only the pre-existing `settle` line and the load-time switch line); `cfg_.clock` is called even when off but is stateless/empty in production and unused by the off branch.
-- `keep`/`keep_bytes` leave pass untouched (`runtime/conv/src/store.cpp:1223-1257`), as the report states; the give-way table (step 1) is untouched.
-- No generated file changed: `serve/qfn_engine.py` and `include/saguaro/config/tuning_table_generated.hpp` are untouched (the latter is only included). No secrets, no paths outside the repo in added lines.
-- No product-name decisions (D-069): no card-name checks anywhere in the diff.
-- HIP/CUDA: no `.cu`/`.hip` file changed and no `.cu` includes `saguaro/conv/store.hpp`, so no HIP syntax check and no CUDA build apply. Verified by diff inspection, not by a manager action.
+- Picker ordering, strict `>` exact bar, unstamped = recent, `self` exclusion, inside-group `stamp` LRU: correct (`runtime/conv/src/store.cpp:225-233`).
+- `idle_at` stamped at turn end as claimed (`runtime/sched/src/host_loop.cpp:1521`, `:1562`); `config::kRecentS` (120 s) reused, not retyped (`runtime/conv/include/saguaro/conv/store.hpp:110`, `include/saguaro/config/tuning_table_generated.hpp:76`).
+- Off path: only the `cfg_.clock` read is added (empty in production, unused by the off branch); exclusion and ordering match the pre-change `lru_idle_device` / `settle` lambda. `fetch` can never fire for a device pick (`Store::fetch` only runs for `Tier::file`, `runtime/conv/src/store.cpp:854-855`); kept for symmetry inside the split-on branch only, as FIX-REPORT.md states.
+- No locks added, no nested acquire, no stdout/stderr interleaving change; `keep`/`keep_bytes` leave pass untouched (`runtime/conv/src/store.cpp:1225-1254`); give-way table untouched.
+- No generated file changed (`serve/qfn_engine.py` and `tuning_table_generated.hpp` untouched); no secrets, no paths outside the repo in added lines; no product-name decisions (D-069).
+- HIP/CUDA: no `.cu`/`.hip` file changed and no `.cu` file includes `saguaro/conv/store.hpp` (grep verified); `store.hpp`, `store.cpp`, `host_main.cpp` and the test are host C++ only, so no HIP syntax check and no CUDA build apply — verified by diff inspection, not deferred to a manager action.
 
 ## Tests run by reviewer (CPU only, plan-named module only)
 
-- `ctest --test-dir scratch/build -R '^store_test$'`: 1/1 passed (0.20 s).
-- Direct `g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread` build of `runtime/conv/tests/store_test.cpp` + `runtime/conv/src/store.cpp` + `runtime/conv/src/session_io.cpp`: rc 0, `store_test: ok`.
-- `cmake --build scratch/build --target saguaro_host -j 6` (includes `app/model_host/host_main.cpp`): built clean.
+- `cmake --build scratch/build --target store_test -j 6` — built clean; `ctest --test-dir scratch/build -R '^store_test$' --output-on-failure` — 1/1 passed (0.20 s).
+- `cmake --build scratch/build --target saguaro_host -j 6` — up to date / built clean (includes `app/model_host/host_main.cpp`); no binary run.
 
 ## Still needs a card (manager only)
 
