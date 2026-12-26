@@ -96,3 +96,22 @@ stated. No CUDA target touched either - nothing to compile.
   this run is on the setup's own .venv python).
 - No GPU test binary, engine or card run was done or is needed from this branch; the manager's card checks
   are unchanged by it (Python-side menu only).
+
+## Addendum (12-26, the fix-142 review): the tree and GLM's UNLISTED hold - disclosed and reconciled
+
+REVIEW-RESULT.md findings 1 and 3: the "UNLISTED ... keep their HEAD call sites" above is true of saguaro.py's
+flat menu, but was silent about the tree - tools/quant_tree.py's GLM table offered unsloth's UD-IQ2_XXS and
+UD-IQ4_XS as front picks, and the unsloth branch listed all four UNLISTED quants, so GLM's A4 hold
+(families/glm.py:22; PLAN-glm-unsloth-prep: never offered, never recommended until part B passes) was defeated
+on the path the model question now takes, and the pin at tools/test_maya_models.py:55 failed (the branch's
+step-4 run had skipped that module - finding 2).
+
+The follow-up commit 638050f2c4 reconciles the two: the tree honours UNLISTED the way the flat menu does.
+The two UD-IQ front picks are dropped; unlisted() (tools/quant_tree.py, read from families/glm.py - the one
+source) filters the four held quants out of the GLM branch leaves (unsloth: 12 -> 8 files) and out of _file_of,
+so no pick, branch file or recommendation names one; tree_rec's glm opts filter UNLISTED like choose_model's
+own candidates (saguaro.py), so "never recommended" holds on the recommendation path too.  Every surface reads
+the same Tree - the text menu, the TUI and the Models page's download list (serve/model_pull.py) - so the hold
+holds on all of them.  Explicit --model / --quant naming still downloads a held quant (A4 keeps that).  The
+plan's item-4 test list was then run in full, one module per command, CPU only: all 16 green, including
+tools/test_maya_models (62 OK, the pin intact).  Finding by finding: FIX-REPORT.md.
