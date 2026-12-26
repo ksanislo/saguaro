@@ -686,6 +686,31 @@ class HostServerTest(unittest.TestCase):
         self.assertEqual(finish, "stop")
         self.assertGreater((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0, 0, usage)
 
+    def test_a_non_streamed_two_turn_chat_with_tools_reports_its_reused_tokens(self):
+        # the non-streamed twin of the streamed one above (opencode's shape: tools in the request, the answer
+        # collected whole): the same drain-path book (serve/model_host.py, 37f9e9e0bd) - without it the turn
+        # that ended at a stop reported the previous request's figures, 0 cached tokens.
+        def ask(messages, **kw):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            c.request("POST", "/v1/chat/completions", json.dumps(
+                {"model": "toy-64", "messages": messages, "max_tokens": 24, "temperature": 0,
+                 "tools": [{"type": "function", "function": {"name": "t", "description": "",
+                                                            "parameters": {"type": "object", "properties": {}}}}],
+                 "chat_template_kwargs": {"enable_thinking": False}, **kw}),
+                {"Content-Type": "application/json"})
+            r = json.loads(c.getresponse().read())
+            m = r["choices"][0]["message"]
+            return (m.get("reasoning_content") or "") + (m.get("content") or ""), r["choices"][0]["finish_reason"], r["usage"]
+        first, _, _ = ask([{"role": "user", "content": "the cached figure"}])
+        second = [{"role": "user", "content": "the cached figure"},
+                  {"role": "assistant", "content": first},
+                  {"role": "user", "content": "and again"}]
+        probe, _, _ = ask(second)                       # the same turn, left to run to its max_tokens
+        out, finish, usage = ask(second, stop=[probe[4:7]])   # the turn ended at a stop, as the drain path sees it
+        self.assertLess(len(out), len(probe))
+        self.assertEqual(finish, "stop")
+        self.assertGreater((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0, 0, usage)
+
     def test_chat(self):
         a = self.chat("hello there")
         self.assertTrue(a)
