@@ -18,7 +18,13 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
-#include <unistd.h>
+#endif
+
+// AMD on Linux: ROCm keeps a range's registration in the driver after hipHostUnregister returned success, and the
+// driver faults the discarded pages in again some ms later (RX 9070 XT, ROCm 7.1; tools/card_tests/host_lock_probe.cpp).
+// So a range given back is also locked, and commit_range opens it again before the next registration.
+#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && defined(__linux__) && !defined(SAGUARO_RANGE_LOCK)
+#define SAGUARO_RANGE_LOCK 1
 #endif
 
 namespace strata::platform {
@@ -48,6 +54,8 @@ inline void release_range(void* p, uint64_t bytes) {
 inline bool commit_range(void* p, uint64_t bytes) {
 #if defined(_WIN32)
     return ::VirtualAlloc(p, (SIZE_T) bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#elif defined(SAGUARO_RANGE_LOCK)
+    return ::mprotect(p, (size_t) bytes, PROT_READ | PROT_WRITE) == 0;   // (discard_range locked it)
 #else
     (void) p, (void) bytes;
     return true;
@@ -62,37 +70,10 @@ inline int discard_range(void* p, uint64_t bytes) {
 #if defined(_WIN32)
     return ::VirtualFree(p, (SIZE_T) bytes, MEM_DECOMMIT) ? 0 : (int) ::GetLastError();
 #else
-    return ::madvise(p, (size_t) bytes, MADV_DONTNEED) == 0 ? 0 : errno;
+#if defined(SAGUARO_RANGE_LOCK)
+    if (::mprotect(p, (size_t) bytes, PROT_NONE) != 0) return errno;
 #endif
-}
-
-/// Give back what is resident again in [p, p + bytes), a range already unregistered and discarded.  Returns the bytes
-/// given back, 0 when nothing was there.  On AMD the driver can still hold a registration for a moment after
-/// hipHostUnregister returned: its restore worker then faults the discarded pages in again.  Reads residency in `step`s
-/// by their first page.
-inline uint64_t discard_lingering(void* p, uint64_t bytes, uint64_t step) {
-#if defined(_WIN32) || defined(__APPLE__)
-    (void) p, (void) bytes, (void) step;
-    return 0;
-#else
-    const uint64_t page = (uint64_t) ::sysconf(_SC_PAGESIZE);
-    uint8_t* const b = (uint8_t*) p;
-    uint64_t gave = 0;
-    for (uint64_t at = 0; at < bytes;) {
-        uint64_t end = at;
-        while (end < bytes) {   // one run of resident steps
-            unsigned char in = 0;
-            if (::mincore(b + end, (size_t) page, &in) != 0 || (in & 1) == 0) break;
-            end += step < bytes - end ? step : bytes - end;
-        }
-        if (end > at) {
-            if (discard_range(b + at, end - at) == 0) gave += end - at;
-            at = end;
-        } else {
-            at += step < bytes - at ? step : bytes - at;
-        }
-    }
-    return gave;
+    return ::madvise(p, (size_t) bytes, MADV_DONTNEED) == 0 ? 0 : errno;
 #endif
 }
 

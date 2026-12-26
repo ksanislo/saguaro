@@ -23446,9 +23446,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             const auto now = Clock::now();
             if (now - park_last < std::chrono::milliseconds(1000)) return;
             park_last = now;
-#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
-            (void) strata::core::qsa_host_discard_again();
-#endif
             // ckpt-usage (Ken 12-07): the hourly summary - what the checkpoints were WRITTEN as (RAM parks, session-file
             // saves, and their bytes) and what they were USED as (the ckpt_use kinds), then the counters start over.
             // Runs with or without the conversation cache (the turn saves and spills do not need it).

@@ -23,6 +23,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   It is now.
 - Qwen: when a very long chat went idle, only the first part of its memory in RAM was given back; the rest stayed taken
   until the chat grew again. The engine now goes on in small steps until all of it is given back.
+- Qwen on AMD: RAM a finished long chat gave back was taken again a moment later, because the driver loaded it once more.
+  It now stays free. Measured on a Radeon RX 9070 XT after a chat of 340,000 tokens: about 3.5 GB.
 - Qwen: near the end of its context, a chat could ask for more memory than its own limit. It no longer does.
 - NemoChonk on two or more GPUs: when a long chat took memory from the experts and gave it back, nearly all of the
   experts' work ended up on one GPU of a pair. Both now share it as they did after loading. Measured on Tesla T4s: the

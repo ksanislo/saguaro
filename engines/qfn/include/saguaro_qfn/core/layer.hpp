@@ -577,9 +577,6 @@ float qsa_rope_yarn_spare_scale();
 /// ... unpinned (and its pages given back) past the steps `cells` cells need, keeping the first step; the state's
 /// device is synchronized first.  Returns the bytes given back.
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells);
-/// Give back again what the driver faulted in after the trims (AMD, see layer.cpp).  Cheap when nothing is due; for a
-/// tick of about a second.  Returns the bytes given back.
-uint64_t qsa_host_discard_again();
 uint64_t qsa_host_backed_bytes(const QsaState& st);
 // ---- P125z2: the elastic host copies' enqueue gate, epoch and backed bound (host_gate.hpp) ----
 // (Review #11 nit 8: the qsa_host_gate_enter/qsa_host_gate_leave pair was dead - the manual pairs became RAII

@@ -731,7 +731,6 @@ struct HostPool {
     bool prefix = false;
     int64_t backed = 0;               // pages every array's prefix covers
     std::vector<uint8_t*> d;          // each array's device base (null: nothing registered)
-    std::vector<uint64_t> given;      // each array's bytes ever given back end here: qsa_host_discard_again looks below
     QsaState* owner = nullptr;        // the state whose `host` follows the prefixes (rewrite on every remap)
     bool fmt_hybrid = false, fmt_q4 = false, fmt_int8 = false;   // kv_per_slot's order for the owner
     // P125z2 Part 1: the pool's gate - enqueues that may touch these bytes cross it for the enqueue only; the
@@ -963,15 +962,6 @@ int64_t host_pieces(const HostPool& p, size_t i, int64_t pages) {
 }
 // P125z2 Part 3: the pool's range events into the silent ring (reserve/pin/unpin; re-registrations log as the
 // unpin+pin pair they are).  Called with g_host_mu held, so the registry - and the index it answers - is stable.
-std::atomic<int> g_host_again{0};                       // qsa_host_discard_again's passes left (0: nothing given back lately)
-std::chrono::steady_clock::time_point g_host_again_at;  // the next pass (under g_host_mu)
-constexpr int kHostAgainPasses = 6;                     // at 1, 2, 4 .. 32 s after the give-back
-void host_given_back(HostPool& p, size_t i, uint64_t end) {   // array i gave bytes back, up to `end`
-    if (p.given.size() != p.per.size()) p.given.assign(p.per.size(), 0);
-    p.given[i] = std::max(p.given[i], end);
-    g_host_again_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    g_host_again = kHostAgainPasses;
-}
 int32_t host_pool_index(const HostPool& p) {
     for (size_t i = 0; i < g_host_pools.size(); ++i)
         if (g_host_pools[i].get() == &p) return (int32_t) i;
@@ -991,7 +981,6 @@ void host_unpin_locked(HostPool& p, int64_t pages) {
             host_arena().forget_registration(p.base + p.off[i]);
     for (size_t i = 0; i < p.per.size(); ++i) {
         const int64_t keep = std::max<int64_t>(1, host_pieces(p, i, pages));
-        if (p.pinned[i] > keep) host_given_back(p, i, (uint64_t) p.pinned[i] * kHostPiece);
         for (; p.pinned[i] > keep; --p.pinned[i]) {
             uint8_t* a = p.base + p.off[i] + (uint64_t) (p.pinned[i] - 1) * kHostPiece;
             (void) cudaHostUnregister(a);
@@ -1139,7 +1128,6 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
             const uint64_t hi = kv_host_prefix_bytes(old_backed, p.per[i], 4096);
             if (hi > lo) {
                 const int de = strata::platform::discard_range(p.base + p.off[i] + lo, hi - lo);
-                host_given_back(p, i, hi);
                 if (de != 0) {
                     refuse_bytes += hi - lo;
                     if (refuse_errno == 0) refuse_errno = de;
@@ -1981,32 +1969,6 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
         // (the pool lock and the card's quiet drop here - the next bounded step is the next round's, and decode
         //  runs between them, as hang-2111 follow-up 2 requires)
     }
-    return gave;
-}
-// AMD: a registration can outlive hipHostUnregister by some tens of ms, and the driver's restore worker then faults
-// the discarded pages in again (RX 9070 XT: every trim step's RssAnon fall was back 40 ms later).  So what was given
-// back is looked at again, a few times; nothing registered or in use lies past the pinned prefix.
-uint64_t qsa_host_discard_again() {
-    if (g_host_again.load(std::memory_order_relaxed) <= 0) return 0;
-    std::lock_guard<std::mutex> lk(g_host_mu);
-    const auto now = std::chrono::steady_clock::now();
-    if (now < g_host_again_at) return 0;
-    if (host_arena_on()) { g_host_again = 0; return 0; }   // (the arena registers ahead of `pinned`)
-    uint64_t gave = 0;
-    for (const auto& up : g_host_pools) {
-        HostPool& p = *up;
-        for (size_t i = 0; i < p.given.size(); ++i) {
-            const uint64_t lo = p.prefix ? kv_host_prefix_bytes(p.backed, p.per[i], 4096)
-                                         : (uint64_t) p.pinned[i] * kHostPiece;
-            if (p.given[i] > lo)
-                gave += strata::platform::discard_lingering(p.base + p.off[i] + lo, p.given[i] - lo, kHostPiece);
-        }
-    }
-    const int left = --g_host_again;
-    g_host_again_at = now + std::chrono::seconds(1ll << (kHostAgainPasses - left));
-    if (va_debug_on())
-        std::fprintf(stderr, "saguaro va: give-back looked at again: %.1f MiB were resident, RssAnon now %.1f MiB, %d passes left\n",
-                     (double) gave / 1048576.0, (double) anon_resident_bytes() / 1048576.0, left);
     return gave;
 }
 uint64_t qsa_host_backed_bytes(const QsaState& st) {
