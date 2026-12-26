@@ -1,40 +1,124 @@
-# Review - shared-openings-gl-142
+# REVIEW-RESULT - nc-ram-experts-142
 
-VERDICT: MERGE-WITH-NITS
+Verdict: MERGE-WITH-NITS
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not present in this worktree; D-069 checked from REVIEW-BRIEF.md - no card-product-name decision in the code; the only product-name mention is the REPORT's note that the CUDA build used sm_75, build-arch only)
+Rules checked: none touched (no plans/arch-next/SPEC-saguaro.md in this worktree)
 
-Reviewed `git diff 9cb6cab422e5c77d7732bc7107d986ccca7850fe..HEAD` (353003b0a5, d327437a65, fee314be94) against PLAN-shared-openings-gl-142.md and REPORT-shared-openings-gl-142.md.
+Re-review of the FIX-FIRST in a580e036d0, against commits 9111c287e5, 65708785e7,
+f5bd22a2b2 and 1ba7093560 on top of cb7477162d7f8b39ad58bb5280c0c967d64b3317.
+No GPU was used: no CUDA/HIP test binary, engine, or nvidia-smi was run.
+
+## Plan conformance (PLAN-nc-ram-experts-142.md)
+
+1. One-step / one-prompt-read trace with file:line + estimates - done, commit 3d45a842e7
+   (models/nemochonk/ref/ram-experts-trace-142.md). The moe_start citation was
+   corrected to nc_model.cpp:1854 in f5bd22a2b2; a few pre-step-3 line numbers
+   elsewhere are stale but traceable (see nits).
+2. QFN comparison - done, same commit. The run_split citation now points at the
+   declaration, engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:252-256
+   (verified in the tree), in the trace, nc_model.cpp:1803 and REPORT:10.
+3. First testable gain behind a switch, bit-identical - done, commits 9134af73d6
+   and 9111c287e5 (nc_model.cpp:1906-2021, NEMOCHONK_LANE_SPLIT, default off).
+4. CPU tests: 1, 2 and many threads; no experts in RAM; all in RAM; nice'd timing -
+   done. The fake test's residency section runs under every ctest arm, and the
+   all-in-RAM case added in 65708785e7 (tests/model_place_fake_test.cpp:371-381,
+   vram_experts=0, default ram_experts=-1) asserts lane_ram > 0, lane_file == 0,
+   resident(0) == 0 and in_ram() == total. Verified directly under split/1:
+   "48 in the RAM tier ... lane RAM 644, lane file 0", 837 checks, 0 failed.
+   The timing is a scratch-only micro-benchmark, stated as one nice'd measurement
+   in REPORT-nc-ram-experts-142.md:45-51 (see nits).
+5. The rest as a short ordered list with estimates - done,
+   REPORT-nc-ram-experts-142.md:57-75.
+Finish / REPORT - done, commits cffda11047 and 1ba7093560 (plus FIX-REPORT.md).
+
+No required item is missing or deferred; no test was weakened or changed from
+"answered" to "refused/fails". The plan's push step is satisfied by the local
+commits (manager pushes).
+
+## Fixes from the previous FIX-FIRST
+
+- All-in-RAM split case - fixed (65708785e7), see item 4 above.
+- Barrier skipped on a pre-try exception in split_worker - fixed (9111c287e5).
+  The worker body is now one outer try (nc_model.cpp:1946-2010): allocations sit
+  inside it, each phase has its own try/catch recording into werr, and the outer
+  catch arrives at any barrier not yet arrived at (arrived1/arrived2 set before
+  each arrive_and_wait, lines 1969 and 1980) before returning. A bad_alloc
+  therefore cannot wedge the pooled or spawned arms.
+- act_quant re-run per 256-row chunk - fixed (9111c287e5), by hoisting: the up
+  activation is quantised once per pick before dispatch (nc_model.cpp:1929-1934);
+  after the first barrier a distributed quant phase quantises each pick's up row
+  exactly once via next_q (nc_model.cpp:1971-1979), separated from the down
+  chunks by a second std::barrier (sync2, line 1939). Chunk loops now read the
+  shared quantisation only.
+- Nits from the previous review - fixed: upbuf comment corrected to "10 MiB a
+  64-row step at 4096 wide" (nc_model.cpp:1922); lane_split_on() and
+  lane_pool_on() use function-local statics (nc_model.cpp:1807, 1822), so the
+  once-only env read and log line are thread-safe; the NEMOCHONK_LANE_THREADS
+  effect on the split-off arm is stated in REPORT-nc-ram-experts-142.md:15-17.
 
 ## Findings
 
-- Medium - `Row::root_tried` broadens the OFF path, not just named cuts. runtime/sched/src/host_loop.cpp:633,649-653: on any `mount_root` failure the row now sets `root_tried`, clears `root_at` and reads anew; the old `short_of_memory()` hold-and-retry at the same place is gone for system roots too. Answers are unchanged (host_loop_test OK, including wait_shortfall_cases), but the OFF behaviour is not byte-identical: a short mount of the ordinary system opening no longer waits for memory, it re-reads. Correctness is preserved and the plan's "too little memory for the copy (then read as today)" is met for named cuts; consider gating the no-retry on a named cut (`cfg_.root_doc && r.req.root_doc >= 0`) to restore the hold for system roots.
-- Low - the named-cut picture rule is untested. runtime/sched/src/host_loop.cpp:499 reuses the existing "a shared opening holds no picture" rule for a named cut, and root_cut's other guards are pinned in app/model_host/tests/host_loop_test.cpp:1490-1498, but no case mounts (or refuses) a cut at/after a picture start, as docs/research/SHARED-OPENINGS.md section 6 names. Low risk - the rule is shared, not new - but the case is worth one fake-model test.
-- Low - the feature is inert end to end until a resolver names the cut. serve/model_host.py:501-503 only forwards a `_root_doc` that nothing in this branch sets (no server-side resolver, as the REPORT's open questions and docs/research/SHARED-OPENINGS.md section 6 follow-ups state). This is outside the plan's "model host only, smallest step", and the setting stays off by default, so it is not a plan miss; the card test needs that driver.
-- Low - the too-little-memory test relies on a magic allocation budget. app/model_host/tests/host_loop_test.cpp:1599-1600 (`alloc_budget = 4`, with a comment spelling out the allocation order) passes on both seats today but is brittle to any change in record creation. A Gate fault that refuses only the mount's growth would pin the same behaviour more directly.
-- Info - CUDA build architecture. The REPORT's sm_75 build (nvcc 13.1 rejects compute_61) is a build-arch choice, not a runtime decision by card name; no code in the diff reads a card's product name.
+### High / Medium
 
-No other findings: `root_cut` (runtime/conv/include/saguaro/conv/root.hpp:35-42) enforces past-leading-run, before-last-turn-boundary and `>= min_root`; `HostLoop::open` (runtime/sched/src/host_loop.cpp:493-499) falls back to `root_scan` on any failure and the picture rule still applies; `Store::find_root`/`mount_root`/`save_root` are untouched, so a mounted root is copied into the new record's own regions only. OFF default is held in all three places (runtime/sched/include/saguaro/sched/host_loop.hpp:72, app/model_host/host_main.cpp:109, serve/model_host.py:81). No generated file was touched (serve/qfn_engine.py, wire codec unchanged), no locks/threads added, no paths outside the repo, no secrets. No test assertion was weakened - the only test diffs are a `submit()` parameter and added cases.
+None.
 
-## Plan conformance
+### Low / nits
 
-| # | Plan item | Status |
-|---|-----------|--------|
-| 1 | Same answer with and without sharing (same rows; rounding only as today's shared system prompt) | done (353003b0a5, d327437a65) - toy_greedy parity asserted for every root_doc case, host and device seats |
-| 2 | Sharer never changes or frees the other's memory; ending, saving and giving memory back tested in both orders | done (d327437a65) - donor gone first, sharer gone first, saved-then-restart, parking cases in root_doc_cases |
-| 3 | Behind a setting, OFF until measured on a card (settings schema and docs) | done (353003b0a5) - `--root-doc` / config `"root_doc"` / `--settings-file` `"root_doc"`, off by default, pinned in tools/test_cfg7_completeness.py:314; docs/models/glimmer.md "Shared openings" |
-| 4 | CPU tests with the fake model: same opening, differs in last token, third chat, first chat gone or saved meanwhile, too little memory for the copy (then read as today) | done (d327437a65) - all five cases in root_doc_cases, run on both seats |
-| 5 | Name the card test: time to first answer for 4 chats with the same 20K document, before and after | done (fee314be94) - named in REPORT-shared-openings-gl-142.md "Step 5" and docs/models/glimmer.md; not run (CPU-only plan) |
-| - | Finish with REPORT-shared-openings-gl-142.md: what changed (file:line), tests with counts, what still needs a card | done (fee314be94) |
+- models/nemochonk/ref/ram-experts-trace-142.md:18-31,44-50 - several
+  pre-step-3 line numbers (work(), stream_in, moe_finish) are stale by ~50-100
+  lines after the split block was inserted. Traceable, but worth a refresh if
+  the trace is cited again.
+- The step-4 timing harness lives only in scratch/lane_timing.cpp (uncommitted),
+  as the report states. Acceptable for a one-measurement A-B, but it cannot be
+  re-run from the branch.
+- nc_model.cpp:2001-2008 - if std::barrier::arrive_and_wait itself threw, the
+  arrived flags (already set) would suppress a second arrival. Not a realistic
+  path (barrier arrival does not fail in practice), and inner phase errors are
+  caught before the barrier, so no action is needed.
 
-## Verification run by the reviewer (CPU only, one module at a time)
+## What I checked
 
-- `cmake --build scratch/build-cpu --target host_loop_test -j 6` (forced recompile of runtime/sched/src/host_loop.cpp and app/model_host/tests/host_loop_test.cpp): rc 0. `scratch/build-cpu/host_loop_test`: OK.
-- `/opt/llm/saguaro/.venv/bin/python -m unittest serve.test_model_host.HostArgsTest serve.test_model_host.OlderHostTest`: 3 tests OK.
-- `/opt/llm/saguaro/.venv/bin/python -m unittest tools.test_cfg7_completeness`: 15 tests OK.
-- CUDA: `cmake --build scratch/build-cuda --target saguaro_host -j 6` with `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`, `-DCMAKE_CUDA_ARCHITECTURES=75` (forced recompile of runtime/sched/src/host_loop.cpp, runtime/serve/src/engine_server.cpp, app/model_host/host_main.cpp): rc 0. No GPU code was run. (One pre-existing unused-function warning in runtime/serve/src/engine_server.cpp:51, untouched by this branch.)
-- HIP: no check needed. No changed file is `.cu`/`.hip` and none includes CUDA/HIP headers or device code; `saguaro_host`'s TUs are plain CXX even under HIP (CMakeLists.txt:3686-3690; the only HIP source is engines/qfn/src/kernels/cuda/sampler.cu). The 668-file HIP sweep was not run.
+- Feature OFF unchanged: with NEMOCHONK_LANE_SPLIT unset, work() falls through
+  to the untouched whole-expert worker (nc_model.cpp:2022ff) - the only removals
+  in the diff are the lane_threads() default formula (preserved when the env var
+  is unset) and the g_lane_pool global, replaced by an equivalent static. The
+  non-rows lane_pick arm and the NEMOCHONK_LANE_POOL dispatch are unchanged.
+  serve/qfn_engine.py is untouched; the diff touches only nc_model.cpp,
+  CMakeLists.txt, model_place_fake_test.cpp and .md files.
+- Split correctness: each (pick, row) is written by exactly one chunk; up
+  chunks write upbuf[i][r0..r1] (nc_model.cpp:1962), down chunks read the whole
+  up row only after sync (line 1970) and write j.slots[i][r0..r1] (line 1994).
+  Row accumulation stays in block order inside lane::up/down, so results are
+  bit-identical - confirmed by the fake test's same(r, ref) checks under all
+  split arms. Worker-local stage/cached_e is safe: host_rows fills the
+  worker-local stage synchronously before the pointers are used.
+- Locks / threads / stdout: no nested lock acquisition; record() takes emu
+  briefly; barrier counts match both arms (spawned: nw-1 threads + the calling
+  thread; pooled: LanePool::dispatch runs the callable once per pool worker,
+  moe_lane_pool.hpp:62,106, and the pool is sized by the same lane_threads(),
+  nc_model.cpp:1888). The only new output is one stderr line at first enable
+  (nc_model.cpp:1810), printed once.
+- No paths outside the repo, no secrets, and no D-069 product-name decision in
+  code (P40 / gfx1201 appear only in docs and estimates).
 
-## Left to the manager (GPU)
+## Verification run (CPU only, nice -n 10, scratch/build, CUDA/HIP off)
 
-- `shared-openings-gl-142` card test: Glimmer, greedy, one card, four chats each beginning with the same 20,000-token document and a different short question, once with `--root-doc` off and once on (same pack, rows, chunk, sampling). Measure time to first answer for the second, third and fourth chats and the tokens read; pass is later chats reading only their questions with answers identical to the off run. Needs a driver that sets `_root_doc` first.
+- Rebuilt nemochonk_model_place_fake_test from HEAD (forced recompile of
+  nc_model.cpp / model_place_fake_test.cpp); other targets were up to date.
+- nemochonk_moe_cpu_lane_test: 3986 checks, 0 failed.
+- nemochonk_lane_pool_test: 81 checks ok.
+- ctest, one at a time: nemochonk_model_place_fake_test,
+  ..._split, ..._split_1, ..._split_2, ..._split_pooled - all Passed.
+
+CUDA / HIP: not run, correctly - the diff changes only host C++ (nc_model.cpp,
+model_place_fake_test.cpp), CMakeLists.txt and docs; no .cu / .hip / .cuh file
+changed, so there is no CUDA target and no HIP -fsyntax-only file set. The
+full hip_syntax_check.py sweep was not run (integration's job).
+
+## GPU tests for the manager (not run here)
+
+From REPORT-nc-ram-experts-142.md:77-85: A/B NEMOCHONK_LANE_SPLIT=1 vs off on
+the P40 (UD-IQ2_XXS, 4,246 experts in RAM) for decode-step ms and a 2,000-token
+read with first-step logits unchanged; the same on the RX 9070 XT (gfx1201),
+single card then two chats; the same with NEMOCHONK_LANE_POOL=1 + split; and a
+NEMOCHONK_LANE_THREADS sweep (1, 2, 4, all) on the P40 host.
