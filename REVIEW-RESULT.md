@@ -1,38 +1,70 @@
-FIX-FIRST
+MERGE
 
-Rules checked: SCHED-9, SCHED-5
+Rules checked: SCHED-9, SCHED-5, ERR-1
+
+Re-review of the fixes to the previous FIX-FIRST (e6c2321dcb): `e0b3354e5d`, `88dd5cd779`, `8f6a8b51d9`,
+`d3f7b40dbd` address every finding. Full branch `1b23fd8..HEAD` re-checked against PLAN-copies-small-142.md and
+REPORT/FIX-REPORT.
 
 ## Plan conformance
 
 | # | Plan item | Status |
 |---|-----------|--------|
-| 1 | copies-rank-room: high-priority waiter in `HostCopies._row` makes room as with one engine | done (73a0d6ce61) |
-| 2 | copies-poison-prompt: a prompt that ends any copy it runs on must not end every copy; refused with a clear message instead of being tried on the next | missing (72bf28108c — mark is not prompt-specific; see Finding 1) |
-| 3 | Without "copies" nothing changes (test) | done (73a0d6ce61, 72bf28108c; `ConfigsTest.test_one_engine_is_as_before` passes, `ModelHostEngine`/`host_args` untouched) |
-| 4 | Report: REPORT-copies-small-142.md, short | done (99bbcab534) |
+| 1 | copies-rank-room: a high-priority waiter in `HostCopies._row` makes room as with one engine | done (73a0d6ce61; copy pinned 88dd5cd779; rank clamped 8f6a8b51d9) |
+| 2 | copies-poison-prompt: a prompt that ends any copy it runs on must not end every copy; refused with a clear message instead of tried on the next | done (72bf28108c; mark narrowed to prefill-only per the previous review's fix instruction, e0b3354e5d) |
+| 3 | Without "copies" nothing changes (test) | done (diff touches only `serve/host_copies.py` + `serve/test_host_copies.py`; `ConfigsTest.test_one_engine_is_as_before` passes) |
+| 4 | One commit a point, each with a test that fails without it; report REPORT-copies-small-142.md, short | done (73a0d6ce61 + 72bf28108c each with a test the report shows failing before; 99bbcab534; FIX-REPORT.md d3f7b40dbd) |
 
 ## Findings
 
-### High
+None. The previous review's five findings are each addressed:
 
-1. Poison mark conflates a prompt-caused failure with a copy-wide/transient step failure, and the test was changed from answered to refused. `serve/host_copies.py:736` marks any `Died` containing "failed a step" (and not "the device failed") on a still-up copy as `poisoned`, and `serve/host_copies.py:688-691` then refuses it with `ValueError` instead of the one retry. But `serve/model_host.py:469-470` renders both `prefill:` and `decode:` failures as that same text, and in `runtime/sched/src/host_loop.cpp:728` a `prefill:` failure ends one row while `runtime/sched/src/host_loop.cpp:1128` and `:1152` fail *every* live row on a `decode:` failure. The changed `test_one_failed_step_of_many_chats_is_one_fault` (`serve/test_host_copies.py:256-291`) exercises exactly that shared-failure case: six different prompts fail together, previously each retried once on the other copy and returned `[5, 6]`, now each is refused and `b.ran == []`. The coder's own report admits this (`REPORT-copies-small-142.md:26`): transient faults are refused too, narrowing deferred. A test changed from "answered" to "refused" is FIX-FIRST per REVIEW-BRIEF.md. Fix: refuse only a per-prompt mark (e.g. `prefill:`), restore the one retry for `decode:`/transient failures, and restore the old assertions — or get a manager decision to keep refusing shared failures.
-2. The new poison test pins the wrong mark. `test_a_step_failure_is_refused_not_tried_on_the_next_copy` (`serve/test_host_copies.py:293-305`) drives the `Fake` failure at `serve/test_host_copies.py:151`, whose text is `decode: no` — the broadcast case in Finding 1 — so it proves refusal of a shared step failure, not refusal of a prompt that ends the copy it runs on. Add a per-prompt (`prefill:`) case and keep a `decode:` case that still retries once.
-
-### Medium
-
-3. Refusal is pre-answer only. `serve/host_copies.py:688` requires `not begun`, so a poisoned step failure after the first yielded token raises the original `Died` (`EngineDied` in production, `serve/server.py:13417,13421`) instead of the clear `ValueError`. Pre-existing for ordinary deaths, but Finding 1's fix should decide whether a begun poisoned request also gets the refusal wording.
-
-### Nits
-
-4. `test_a_higher_rank_waiter_is_sent_to_a_full_copy` second half (`serve/test_host_copies.py:400-405`): it asserts only that `w2` was not placed and copy 0's chat count stayed 1; if `choose()` had picked copy 1 it would pass the same way. Assert the chosen copy (or record `w2.got`/queue) to pin the equal-rank rule on copy 0.
-5. Rank values are type-checked but not range-checked in `serve/host_copies.py:208` and `:218` (pre-existing in `_Wait`); `serve/model_host.py:244` accepts only 0-9. A rank > 9 from sampling would bypass a full copy. Clamp to 0-9 for consistency.
+1. (high, mark conflated prompt and shared faults) Fixed. `serve/host_copies.py:740` marks `poisoned` only on
+   `"failed a step: prefill:"` with the copy still up. Verified against the sources: `serve/model_host.py:469-470`
+   renders `prefill:`/`decode:`/`the device failed:` as `Died("the model host failed a step: ...")`;
+   `runtime/sched/src/host_loop.cpp:728` fails one row on a `prefill:` failure (before `read_done`, so pre-first-token)
+   while `:1127-1128` and `:1151-1152` fail every live row on a `decode:` failure. A device-lost prefill
+   (`end_lost`, host_loop.cpp:729) has `c.up()` false, so it stays a death and retries once, as before.
+   `test_one_failed_step_of_many_chats_is_one_fault` is byte-identical to the base version apart from one comment
+   (assertions `[[5, 6]]` per chat, one fault per round restored) — no weakened assertion.
+2. (high, poison test pinned the wrong mark) Fixed. `Fake.fail_msg` (serve/test_host_copies.py:111) drives the kind;
+   `test_a_prefill_failure_is_refused_not_tried_on_the_next_copy` (serve/test_host_copies.py:281-293) asserts refusal
+   with `b.ran == []` and the copy still up, and a later identical prompt is tried again;
+   `test_a_decode_failure_is_tried_once_more_on_the_next_copy` (serve/test_host_copies.py:295-303) asserts one run on
+   each copy, `[5, 6]`, one recorded fault. Both ran and passed.
+3. (medium, refusal pre-answer only) Decided, no behaviour change: the `not begun` guard stands
+   (serve/host_copies.py:688-693); a begun request keeps the original `Died`, consistent with other begun deaths and
+   sound because a real prefill failure ends the row before its first token (host_loop.cpp:728 precedes `read_done`).
+4. (nit, equal-rank test) Fixed: `test_a_higher_rank_waiter_is_sent_to_a_full_copy`
+   (serve/test_host_copies.py:404-405) now pins the queued chat on copy 0's queue with copy 1's empty.
+5. (nit, rank range) Fixed: `_Chat`/`_Wait` clamp to 0-9, bool/non-int default 5
+   (serve/host_copies.py:208,218), matching `serve/model_host.py:243-244`; `test_a_rank_is_clamped_to_0_to_9` covers
+   both classes and the non-int cases.
 
 ## Checked, no finding
 
-- Rank-room core: `serve/host_copies.py:592-598` carries `_Wait.rank` into `_Chat` and sends a waiter on only when strictly higher than a running chat on its chosen copy, matching SCHED-9's strictly-lower-victim rule (`runtime/sched/include/saguaro/sched/displace.hpp:70-83`); equal/lower waiters take the old `c.queue` path. `serve/test_host_copies.py:390-405` and the updated rank-order test at `:371-388` exercise this.
-- Without "copies": diff touches only `serve/host_copies.py` and `serve/test_host_copies.py` (plus the report); `serve/qfn_engine.py` untouched; no HIP/CUDA files, so no HIP syntax check or CUDA build owed; no GPU/engine/card run was made or needed.
-- Locks/threads: `poisoned` is on the per-thread `self._tls` (`serve/host_copies.py:298,675,736`), reset per attempt and read in `generate` before any lock; no nested acquire added. No secrets, no paths outside the repo.
+- Rank-room core unchanged and correct: `serve/host_copies.py:592-596` sends a waiter on only when some running chat
+  has strictly lower rank, matching SCHED-9's strictly-lower-victim rule
+  (`runtime/sched/include/saguaro/sched/displace.hpp:70-84`); equal/lower waiters take the `c.queue` path. The host's
+  own queue then orders the sent-on waiter, as with one engine.
+- Without "copies": `ModelHostEngine`/`host_args` untouched; `serve/qfn_engine.py` not in the diff; the one-engine
+  test passes.
+- Locks/threads/stdout: `poisoned` is per-thread TLS, reset per attempt (serve/host_copies.py:675), set in `_run`
+  before its lock is taken and read in `generate` before any lock — no nested acquire of a non-reentrant lock.
+  No new print in the poison path; the retry print is pre-existing. No secrets, no paths outside the repo.
+- D-069: no card product name in the diff; ranks come from the request, not the card.
+- HIP/CUDA: the branch changes only Python files (`serve/host_copies.py`, `serve/test_host_copies.py`), so there is
+  no HIP part to syntax-check and no CUDA target touched — neither check is owed (not deferred).
 
-## Tests run (CPU only)
+## Tests run (CPU only, the plan-named module, one at a time)
 
-- `/opt/llm/saguaro/.venv/bin/python -m unittest serve.test_host_copies` — 53 tests OK, 13 skipped (no `MODEL_HOST_TEST_TOY`), matching `REPORT-copies-small-142.md:19-20`. No GPU tests run; toy-backed/live checks remain for the manager as the coder listed.
+- `/opt/llm/saguaro/.venv/bin/python -m unittest serve.test_host_copies` — 55 tests OK, 13 skipped
+  (no built `MODEL_HOST_TEST_TOY`), matching FIX-REPORT.md:38. The restored shared-fault test, both new poison tests,
+  the rank-clamp test and the pinned equal-rank test all ran and passed. No GPU, engine or card run was made.
+- `tools/review_lint.py REVIEW-RESULT.md` — OK.
+
+## GPU tests left to the manager (per instructions, none run here)
+
+- The toy-backed `ToyCopiesTest`/`ServerTest` in `serve/test_host_copies.py` (need a built `saguaro-model-toy`).
+- Live checks: a real `prefill:` step failure refused rather than retried on another copy, and a real `decode:`
+  failure still retried once on another copy.
