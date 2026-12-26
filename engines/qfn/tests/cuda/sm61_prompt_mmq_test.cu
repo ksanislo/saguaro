@@ -1,7 +1,6 @@
 // The kernels of the setting sm61_prompt_mmq against llama.cpp's mul_mat_q, memcmp of whole outputs, both through
 // Context::run as the prompt path calls it: the setting off gives the reference, on the new kernel.  Random and extreme
-// blocks, every token count at which a tile ends, 1 to 16 experts, permuted rows.  Experts read in
-// place are not theirs: mul_mat_q must run them.
+// blocks, every token count at which a tile ends, 1 to 16 experts, permuted rows, experts gathered and in place.
 // Two runs of one kernel would agree too, so the launch counters must show none of the new kernels in the reference and
 // one in the other run, and in the control one flipped bit of one weight must show.  Exit 77 without a P40.
 #include "../prefill/mul_mat_q_scalar.hpp"
@@ -46,10 +45,11 @@ struct Dev {
 
 struct Type { int id; const char* name; };
 static const Type kTypes[] = {
-    {sm61::kQ8_0, "Q8_0"}};
+    {sm61::kQ8_0, "Q8_0"}, {sm61::kQ6_K, "Q6_K"}, {sm61::kQ5_K, "Q5_K"}, {sm61::kQ4_K, "Q4_K"}};
 
 static int64_t launched(int type) {
-    return type == sm61::kQ8_0 ? sm61::launches(Kernel::Q8_0_96) + sm61::launches(Kernel::Q8_0_64) : 0;
+    if (type == sm61::kQ8_0) return sm61::launches(Kernel::Q8_0_96) + sm61::launches(Kernel::Q8_0_64);
+    return sm61::launches(type == sm61::kQ6_K ? Kernel::Q6_K : type == sm61::kQ5_K ? Kernel::Q5_K : Kernel::Q4_K);
 }
 static int64_t launched_any() {
     int64_t n = 0;
@@ -83,7 +83,7 @@ struct Case {
         std::iota(ids.begin(), ids.end(), 0);
         std::shuffle(ids.begin(), ids.end(), rng);
         ids.resize((size_t) (total + mmq::ids_pad() + 1000), 0);
-        w = random_weights(n * c.rows, c.cols, c.extreme, rng);
+        w = random_weights(t.id, n * c.rows, c.cols, c.extreme, rng);
         expert = w.size() / (size_t) n;
         row = expert / (size_t) c.rows;
         dbounds = std::make_unique<Dev>(bounds);
@@ -153,7 +153,7 @@ static std::vector<uint32_t> compare(const Case& k, mmq::Context& ctx, cudaStrea
 // The control: with the lowest bit of one code flipped in weight row 5 of the last expert, float 5 of that expert's
 // outputs changes, and nothing else does
 static bool control(const Case& k, mmq::Context& ctx, cudaStream_t s, const std::vector<uint32_t>& want) {
-    const size_t code = 2;   // after the block's scale
+    const size_t code = k.t.id == sm61::kQ8_0 ? 2 : k.t.id == sm61::kQ6_K ? 0 : k.t.id == sm61::kQ5_K ? 48 : 16;
     std::vector<uint8_t> flipped = k.w;
     flipped[k.expert * (size_t) (k.n - 1) + 5 * k.row + code] ^= 1;
     const std::vector<uint32_t> got = k.run(ctx, s, flipped, true, k.c.in_place);
@@ -173,13 +173,13 @@ static bool scalar_agrees(const Case& k, const std::vector<uint32_t>& want) {
         for (int64_t r = k.bounds[(size_t) z]; r < k.bounds[(size_t) z + 1]; ++r)
             for (int64_t i = 0; i < k.c.rows; ++i) {
                 const Token y{&xq[(size_t) r * 144], k.total};
-                const float v = mul_mat_q_scalar(&k.w[k.expert * (size_t) z + k.row * (size_t) i], k.c.cols, y);
+                const float v = mul_mat_q_scalar(k.t.id, &k.w[k.expert * (size_t) z + k.row * (size_t) i], k.c.cols, y);
                 if (std::memcmp(&v, &want[(size_t) (k.ids[(size_t) r] * k.ld + i)], 4) != 0) return false;
             }
     return true;
 }
 
-// Every way a tile of 64 or 96 tokens, and its groups of 8, can end
+// Every way a tile of 64, 88 or 96 tokens, and its groups of 8, can end
 static const std::vector<int> kEdges = {0, 1, 7, 8, 9, 63, 64, 65, 87, 88, 89, 95, 96, 97, 1000};
 
 static std::vector<Call> calls(std::mt19937& rng) {

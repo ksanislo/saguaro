@@ -966,4 +966,4 @@ type = "bool"
 default = false
 env = false
 rule = "PLAT-1"
-doc = "The prompt path's Q8_0 products (int8 MMQ) on a Tesla P40, bit for bit the same results: false (the default - llama.cpp's mul_mat_q), true - kernels written for this card, for the products whose shapes they cover, mul_mat_q for the rest. On sm_61 a file's Q8_0 dense projections are such products only with sm61_dense_mmq = true. Decided per card: compute 6.1 with 30 SMs. The TITAN Xp and the Quadro P6000 have the same GPU and match too; the speed there is unmeasured. Any other card is unchanged. Decode is unchanged."
+doc = "The prompt path's Q8_0, Q6_K, Q5_K and Q4_K products (int8 MMQ) on a Tesla P40, bit for bit the same results: false (the default - llama.cpp's mul_mat_q), true - kernels written for this card, for the products whose shapes they cover, mul_mat_q for the rest. On sm_61 a file's Q8_0 dense projections are such products only with sm61_dense_mmq = true. Decided per card: compute 6.1 with 30 SMs. The TITAN Xp and the Quadro P6000 have the same GPU and match too; the speed there is unmeasured. Any other card is unchanged. Decode is unchanged."

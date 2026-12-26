@@ -876,7 +876,7 @@ if(SAGUARO_BUILD_TESTS)
   target_compile_definitions(mmq_load_notes_test_hip PRIVATE SAGUARO_USE_HIP SAGUARO_PREFILL_MMQ=1)
 
   # sm61_prompt_mmq (the P40's own prompt MMQ kernels): which cards and products it takes, and its arithmetic - every
-  # sum, and the order of the additions against a scalar mul_mat_q.  Header-only, no GPU
+  # scale with every sum, and the order of the additions against a scalar mul_mat_q.  Header-only, no GPU
   add_executable(sm61_prompt_mmq_gate_test tests/prefill/sm61_prompt_mmq_gate_test.cpp)
   target_include_directories(sm61_prompt_mmq_gate_test PRIVATE include)
   add_test(NAME sm61_prompt_mmq_gate_test COMMAND sm61_prompt_mmq_gate_test)
@@ -3653,20 +3653,25 @@ if(SAGUARO_NATIVE_EXPERTS)
       set_tests_properties(prefill_mmq_tab_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                            ENVIRONMENT "SAGUARO_MMQ_KQ=1;SAGUARO_MMQ_DIRECT=1")
     endif()
-    if(SAGUARO_BUILD_TESTS AND _strata_mmq_tab_on)
+    if(SAGUARO_BUILD_TESTS AND _saguaro_kq_dso AND _strata_mmq_tab_on)
       # sm61_prompt_mmq: its kernels against mul_mat_q, memcmp (exit 77 without a P40) ...
       add_executable(sm61_prompt_mmq_test tests/cuda/sm61_prompt_mmq_test.cu)
       target_link_libraries(sm61_prompt_mmq_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
       target_compile_options(sm61_prompt_mmq_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
       add_test(NAME sm61_prompt_mmq_test COMMAND sm61_prompt_mmq_test)
       set_tests_properties(sm61_prompt_mmq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
-                           ENVIRONMENT "SAGUARO_MMQ_DIRECT=1")
+                           ENVIRONMENT "SAGUARO_MMQ_KQ=1;SAGUARO_MMQ_DIRECT=1")
+      # ... what holding a shared-memory read in its place is worth: a timing, so not a test but a tool to run by hand ...
+      add_executable(sm61_prompt_mmq_reads_bench EXCLUDE_FROM_ALL tests/cuda/sm61_prompt_mmq_reads_bench.cu)
+      target_include_directories(sm61_prompt_mmq_reads_bench PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq})
+      target_compile_options(sm61_prompt_mmq_reads_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+      target_link_libraries(sm61_prompt_mmq_reads_bench PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
       # ... and their registers and stack, read from the built code (no card; exit 77 in a build without sm_61)
       find_package(Python3 COMPONENTS Interpreter QUIET)
       if(Python3_FOUND)
         add_test(NAME sm61_prompt_mmq_registers COMMAND ${Python3_EXECUTABLE}
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/sm61_prompt_mmq_registers.py
-                 ${CMAKE_CUDA_COMPILER} $<TARGET_FILE:strata_mmq>)
+                 ${CMAKE_CUDA_COMPILER} $<TARGET_FILE:strata_mmq> $<TARGET_FILE:saguaro_kq>)
         set_tests_properties(sm61_prompt_mmq_registers PROPERTIES SKIP_RETURN_CODE 77)
       endif()
     endif()
