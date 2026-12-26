@@ -1,48 +1,91 @@
-# FIX-REPORT — nc-lane-vector-142 review fixes
+# FIX-REPORT - nc-ep-layer-142 (review of REVIEW-RESULT.md)
 
-Review: `REVIEW-RESULT.md` (diff `cffda11047..bdfe2566f7`, FIX-FIRST). Every finding
-fixed, one commit each; CPU-only work, no GPU used at any point (no engine, no
-CUDA/HIP test binary, no `nvidia-smi`).
+Every FIX-FIRST finding fixed; all three nits fixed. Two commits:
+`4a0d7fd30a` (both High findings) and `20c39cdaa1` (nits).
 
-| # | Finding | What changed |
-|---|---------|--------------|
-| 1 (High) | AVX-512 detection too weak for the kernels now dispatched (F+BW only; `iq512x_rows`/`iq512_rows` need VBMI/VNNI/F16C, `iq512x_supported()` only checks VPOPCNTDQ); AVX2 path missing F16C | `models/nemochonk/moe/moe_cpu_lane.cpp:124-192` — split the gates: `Cpu` now carries `vec_avx1/vec_avx2/vec_avx512` alongside the MXFP4 `avx1/avx2/avx512`. `detect()` requires for the vector tiers: AVX1: SSSE3+SSE4.2; AVX2: AVX2+FMA+F16C (QFN `cpu_avx2_ok()`); AVX-512: F+BW+VL+ECX VNNI+VBMI+F16C+ZMM state (QFN `cpu_avx512_ok()` + `iq_avx512.cpp`'s F16C `h2f`). VPOPCNTDQ is deliberately not a gate — `iq512x_supported()` re-checks it and the non-x fallback needs no popcount. `vector_tier_for()` now uses the new `vector_tier_ok()` instead of `tier_ok()`, so an F+BW-only CPU falls through to AVX2/AVX1 instead of faulting. MXFP4 tiers keep their weaker, correct gate. Commit `52b93fc4e3`. |
-| 2 (High) | Plan item 4 unmet for Q2_K/IQ3_S (no `vs_core` at `in 768`, no `unaligned()`); report overstated coverage | `models/nemochonk/tests/moe_cpu_lane_test.cpp:482,485,504-505` — added `vs_core(Q2_K/IQ3_S, 768, 256)` and `unaligned(Q2_K)` / `unaligned(IQ3_S)`. All 12 Q8_K types now get `in 768` and `unaligned()`; the report's "all 12 / per type" claim is now true, so the report needed no correction on this point. Commit `468477576c`. |
-| 3 (Medium) | `q8k_close` headroom overstated ("about 10x the measured worst") | `models/nemochonk/tests/moe_cpu_lane_test.cpp:163-172` — restated with the measured numbers: ~1.8x headroom over the 1.1e-3 rel worst at `in 2048`, ~1.3x over the absolute floor at `in 512`; tight on AVX1 and unmeasured for AVX2/AVX-512, re-measure there before trusting it. The bound value (`2e-3 * max(1, \|want\|)`) is unchanged. Also added the re-measure note to `REPORT-nc-lane-vector-142.md:59-66`. Commit `2ad98fe32d`. |
-| 4 (Medium) | Relaxed assertion applied where the scalar row actually runs (Q3_K, fall-throughs) | Exposed the real dispatch: `vector_tier_for(int, uint32_t, size_t)` declared in `models/nemochonk/moe/moe_cpu_lane.hpp:42-48`, defined at lane scope in `models/nemochonk/moe/moe_cpu_lane.cpp:392-404` (was anonymous-namespace only). Tests now gate `q8k_close` on `vector_tier_for(...) != kScalar` — separately for up (`in`) and down (`out`) contractions in `vs_core`, and in `tier_identity` (loop and default-tier check) and `unaligned`. Scalar fall-throughs (Q3_K, `kq128` `in > 8192`, `NEMOCHONK_LANE_VECTOR=0`) are again bit-for-bit enforced. Verified with `NEMOCHONK_LANE_VECTOR=0`: 5738 checks, 0 failed. Commit `6da560191b`. |
-| 5 (Low) | Duplicate-symbol hazard: lane's `iq256_gather_setting` / `cpu_gather_fast_here` strong vs `expert_layout.cpp`'s | `models/nemochonk/moe/moe_cpu_lane.cpp:66,74` — both lane definitions are now `__attribute__((weak))`, so a link taking both `nemochonk_moe` and `strata_kernels_cpu` resolves to QFN's strong versions. Verified with `nm`: both symbols show as `W`. Commit `d40abaeb77`. |
-| 6 (Low) | Misattributed flag: `-ffp-contract=off` "as the root maya_kernels_cpu build does" (QFN's `strata_kernels_cpu` does not set it); "plain form: same bits" wording | `models/nemochonk/CMakeLists.txt:63-70` — flag kept (harmless/conservative, prevents mul+add contraction in that TU) but the comment now says it is the lane's own choice, not QFN's; the plain-form comment now says the plain form matches the plain (non-EX) `iq256_rows`, not ggml's order (`iq256x_rows`). Same loose "same bits" wording fixed at `models/nemochonk/moe/moe_cpu_lane.cpp:321`. Commit `5445ced73a`. |
+## High - plan item 3: no bit-for-bit logits test with the switch ON
 
-No finding was declined. No other nits were left open: the benign
-`extern`+initializer warning at `moe_cpu_lane.cpp:47` pre-dates this review and is
-unrelated to the findings (the `extern "C"` weak table must keep its initializer to
-be filled before `main`); left as-is.
+Fixed. New block in `models/nemochonk/tests/model_place_fake_test.cpp`
+(after the H1 block): `SAGUARO_NC_EP_PER_LAYER=1` set before the `NcModel`
+is built, then the H1 script through `NcModel::give_way` /
+`refill_experts` / `take_back` - EP on and every expert resident at bind,
+`same(..., ref)` at bind, after the give-way, after the refill, and after
+take-back; EP off and every expert back to its owner after the give-way,
+EP on again with the load's split and every expert resident after
+take-back. `NcExperts::ep_per_layer()` (`nc_experts.hpp:121`) is asserted
+true, so the block cannot pass on the legacy path by accident. The
+pre-existing synthetic NcExperts block's stale comment ("pinned by the H1
+block above ... switch off") was corrected to point at this block.
 
-## Verification (CPU only, this worktree)
+Honest limit: the tiny fixture's one 32-slot chunk holds every card-1
+expert, so the NcModel give-way touches all 3 layers and cannot
+discriminate per-layer vs whole-pair. That discrimination stays with the
+synthetic 32-layer NcExperts block; this block proves the switch-ON
+`give_vram` / `ep_on_per_layer` path through NcModel answers bit for bit.
 
-- `cmake --build scratch/build --target nemochonk_moe_cpu_lane_test -j6` — clean
-  (pre-existing `ggml_table_f32_f16` warning only).
-- `nice -n 10 ctest --test-dir scratch/build -R "^nemochonk_moe_cpu_lane_test$"` —
-  **5738 checks, 0 failed** (was 5446; +292 from Finding 2), tiers `scalar avx1`
-  on this Xeon E5-2660 v2, both with vector rows on and with
-  `NEMOCHONK_LANE_VECTOR=0`.
-- CUDA (build only, no GPU run): `cmake -B scratch/build-cuda
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DMAYA_ENABLE_CUDA=ON
-  -DCMAKE_CUDA_ARCHITECTURES=75`, then `cmake --build scratch/build-cuda
-  --target nemochonk_moe -j6` — built and linked.
-- HIP: not run — no file changed by these fixes (or by the branch) has a HIP part
-  (`git diff --name-only bdfe2566f7..HEAD`: `REPORT-nc-lane-vector-142.md`,
-  `models/nemochonk/CMakeLists.txt`, `moe_cpu_lane.{cpp,hpp}`,
-  `tests/moe_cpu_lane_test.cpp` — no `.cu`/`.hip` file), so there is nothing to
-  syntax-check.
+## High - plan item 2, third clause: no recorded-step check under the switch
 
-## Left for the manager (other machine, not a card)
+Fixed as far as gpu::fake allows, and the inherited part is marked here.
 
-- Run `nemochonk_moe_cpu_lane_test` on AVX2 and AVX-512 CPUs — the AVX2/AVX-512
-  rows are compile/link-checked only here (this PC has AVX only). Finding 1's
-  gate is right by inspection against QFN's `cpu_avx2_ok()` / `cpu_avx512_ok()`,
-  but it has not executed there; run it before trusting the dispatch, and
-  re-measure the `q8k_close` bound there first (Finding 3).
-- AVX-512 VPOPCNTDQ-only CPUs (no VL/VNNI/VBMI) will now fall through to AVX2
-  for IQ types by design, matching QFN's own gate — confirm that is acceptable
-  when the first AVX-512 run happens.
+- Added to the switch-ON NcModel block above: `NcModel::can_capture(1, 1)`
+  is asserted false (no step is ever recorded on gpu::fake, so none can be
+  replayed stale), and `NcModel::graph_invalidations()` - new accessor
+  (`models/nemochonk/model/nc_model.hpp`, next to `can_capture`, now
+  public) over `GraphCache::invalidations()` - is asserted to increase
+  after `give_way` and again after `take_back` with the switch on. So a
+  give/take-back under per-layer EP is now exercised at NcModel level
+  through the whole-cache drop, not only via `NcExperts` and the direct
+  `invalidate()` call in `graph_fake_test`.
+- Inherited-unchanged: `models/nemochonk/model/nc_model.cpp`'s
+  give_way / take_back diff is still comments only; the drop is still
+  whole-cache on any move, per-layer or not. Keeping an untouched layer's
+  graph is step 6's scoped invalidation, unchanged by this branch.
+- Not checkable here: an actual recorded graph replayed after a
+  give/take-back needs a GPU backend with capture enabled (capture is
+  gated off, `can_capture` returns false). That stays a card check - see
+  "Still owed" below.
+
+## Nits
+
+- Partner expansion in `ep_on_per_layer` - fixed
+  (`models/nemochonk/model/nc_experts.cpp`, `ep_on_per_layer`): the
+  legacy `ep_on` expansion (layers whose `dev` is in the pair, `far_dev`
+  still -1, not already a candidate) is now mirrored before the set
+  check, so a pair's layers come back as one set whatever card the
+  take-back came from.
+- Header comment `nc_experts.hpp:138-139` - fixed: "one layer at a time
+  back on" now reads "the layers the pair lost back on as a set".
+- Past-cap tail slots in the need check - fixed
+  (`models/nemochonk/model/nc_experts.cpp`, `ep_on_per_layer`): `have`
+  now counts only slots below `P->cap` per allocated chunk
+  (`min(kChunk, cap - c * kChunk)`), not `chunk.size() / slot_bytes`,
+  so a tail chunk's `-2` slots no longer inflate the capacity the
+  fallback's `layer_resident` check then has to rescue.
+
+## Verification (CPU only, one test at a time; no GPU run)
+
+- `nemochonk_model_place_fake_test`: 1100 checks, 0 failed (was 947).
+- `nemochonk_model_place_fake_test_pooled` (`NEMOCHONK_LANE_POOL=1`):
+  1100 checks, 0 failed.
+- `nemochonk_graph_fake_test`: 58 checks passed (unchanged).
+- HIP: `-fsyntax-only` through the existing
+  `scratch/hip-syntax/configure/compile_commands.json` (674 entries,
+  configured once by the reviewer) for only the two changed `.cpp`
+  files, `nc_model.cpp` and `nc_experts.cpp` (the changed headers ride
+  in those entries): both exit 0. The full 668-file sweep was not
+  re-run. The test file has no HIP part (CPU `gpu::fake` build,
+  `models/nemochonk/CMakeLists.txt:441-452`).
+- CUDA: `nemochonk_model` forced rebuild of `nc_experts.cpp` and
+  `nc_model.cpp` with `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`,
+  arch 75, `-j6`: exit 0.
+
+## Still owed (manager only, no GPU run here)
+
+- The card test named in `REPORT-nc-ep-layer-142.md:69-79`:
+  `nc-ep-layer-142` paired-card A/B, switch on vs unset, forced
+  give-way mid-run and take-back at the next quiet point; pass rule
+  unchanged (untouched layers stay paired, greedy tokens identical,
+  all layers re-paired after take-back).
+- With that: a recorded decode step replayed after a per-layer
+  give/take-back on a capture-capable card (capture is gated off today,
+  so only the whole-cache drop's count is pinned here).
