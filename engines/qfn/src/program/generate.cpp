@@ -19283,18 +19283,21 @@ vs.d_skip_usage = gs.d_skip_usage;
         // `busy`: when given, set where false means "not tried, the engine is busy" and not "the save failed"
         auto persist_slot = [&](int b, bool from_this_slot, const std::vector<int32_t>& next, bool exiting,
                                 const char* why, bool ram = false, bool light = false, bool turn = false,
-                                bool eidle = false, int* skip = nullptr, bool* busy = nullptr) -> bool {
+                                bool eidle = false, int* skip = nullptr, bool* busy = nullptr,
+                                const std::vector<ImgKey>* next_imgs = nullptr) -> bool {
             strata::obs::BatchStallPhase _stp(stall_watch, "save a slot's conversation");   // PLAN-no-hard-stalls: phase marker
             if (!(sdir || (ram && conversations.enabled())) || b < 0 || b >= (int) bs.size()) return true;
             BSlot& sl = bs[(size_t) b];
-            std::vector<const std::vector<int32_t>*> others;   // the slots saved in their turn (at exit: the kept ones)
+            std::vector<std::pair<const std::vector<int32_t>*, const std::vector<ImgKey>*>> others;   // the slots saved in their turn (at exit: the kept ones)
             for (size_t c = 0; c < bs.size(); ++c)
                 // (a picture slot is not one of them: another slot "holding" its tokens proves nothing - two different
                 //  pictures share the placeholder tokens - so this slot's conversation is saved from here)
                 if ((int) c != b && ((bs[c].cached && !bs[c].img) ||
                                      (!exiting && bs[c].active && !bs[c].tainted && !bs[c].img)))
-                    others.push_back(&bs[c].ids);
-            if (!turn && !strata::program::slot_persist_wanted(sl.cached && !sl.active, from_this_slot, sl.ids, next, others))
+                    others.emplace_back(&bs[c].ids, &bs[c].imgs);
+            static const std::vector<ImgKey> no_next_imgs;
+            if (!turn && !strata::program::slot_persist_wanted(sl.cached && !sl.active, from_this_slot, sl.ids, sl.imgs, next,
+                                                               next_imgs ? *next_imgs : no_next_imgs, others))
                 return true;
             // evict-skip-saved: before writing for an eviction / slot overwrite / park-to-disk, skip the write when
             // the conversation's newest saved copy (its turn save's file) already holds exactly these ids - the
@@ -20944,13 +20947,17 @@ vs.d_skip_usage = gs.d_skip_usage;
                 int64_t from_at = 0;
                 for (const ConvCheckpoint& c : sl.checks)
                     if (own_usable && own_pics(c.imgs, c.ids.size()) && pre(c.ids)) from_at = std::max(from_at, (int64_t) c.ids.size());
-                j.other_conv = from_at > 0 && sl.cached && !strata::program::slot_ids_continue(next, sl.ids) &&
+                // (continuing is tokens AND pictures below the slot's end: the placeholder tokens of two pictures of one
+                //  size are the same, so a chat whose picture was replaced is another conversation, and this one is saved)
+                const bool continues = strata::program::slot_ids_continue(next, sl.ids) && own_pics(sl.imgs, sl.ids.size());
+                j.other_conv = from_at > 0 && sl.cached && !continues &&
                                strata::program::slot_leaves_conversation((int64_t) sl.ids.size(), from_at);
                 const bool from_this = from_at > 0 && !j.other_conv;
-                if (sl.cached && !sl.active && !strata::program::slot_ids_continue(next, sl.ids) && !from_this) {
+                if (sl.cached && !sl.active && !from_this && !continues) {
                     if (!pipe_drain()) return AdmEnd::fatal;
                     if (saved.serial != 0) conversations.guard(saved.serial);   // (it must not make room for this one)
-                    persist_slot(b, from_this, next, false, "another conversation takes the slot", true);
+                    persist_slot(b, from_this, next, false, "another conversation takes the slot", true, false, false,
+                                 false, nullptr, nullptr, &j.imgs);
                     if (saved.serial != 0) conversations.unguard();
                 }
             }
