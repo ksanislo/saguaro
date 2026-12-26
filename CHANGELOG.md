@@ -36,6 +36,10 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   totals add them up. A request with a higher priority no longer waits because every copy is full, and a prompt that
   makes a copy fail is not tried on the others.
 - When saved chats are deleted to make room, the log line says which limit was reached and its value.
+- Known: on a Mac, short answers can stay slower for as long as very long chats are open.
+- Known: a long prompt read that is interrupted for another request can end in a different answer than the same read
+  without the interruption, also at temperature 0. On a Radeon RX 9070 XT it was 1 of 9 answers (1.4.1-rc1: 1 of 8); both
+  answers were sensible.
 
 ### Saguaro 1.4.1-beta.1 (prerelease)
 
