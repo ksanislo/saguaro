@@ -64,8 +64,12 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 server at its own slot count, prompts of mixed length and long conversations reused, then the
                 engine's "host RAM ledger" lines of that run judged.  FAIL when "other" passes 4 GiB above its value
                 after warm-up, or grows over 2 MB an answer over the last half (robust fit), or the lines are
-                missing, or the engine restarted.  Warm-up is told from growth by the known pools: it ends when the
-                named holders are full, never by "other" itself, and is capped (that tool's docstring).  The Mac
+                missing, or the engine restarted.  Over 300 answers the +-0.5 GiB swing of "other" fails that
+                2 MB rule 11.9% of the time on a level run (PLAN-ram-gate-noise-142): when only the slope rule
+                failed and the level holds, and the slope is not over 10 MB an answer - a real leak fails at once -
+                the step goes on to 1000 answers on the same server and that verdict counts.  Warm-up is told from
+                growth by the known pools: it ends when the named holders are full, never by "other" itself, and is
+                capped (that tool's docstring).  The Mac
                 and the win host have no /proc, so their engines print no ledger line: NOT-RUN, recorded as that
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
   soak          (rc tags by default; --soak forces it on any ref, --no-soak skips it; --soak-min N, 15-30,
