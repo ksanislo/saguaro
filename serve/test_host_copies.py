@@ -346,16 +346,36 @@ class LifeTest(unittest.TestCase):
         a = e.copies[0].engine
         ts = [self.ask(e, 1)]
         self.until(lambda: a.ran == [1])
+        seen = 0
         for first, rank in ((2, 5), (3, 5), (4, 8), (6, 5)):
             ts.append(self.ask(e, first, rank=rank))
-            self.until(lambda: len(e._waiting) == len(ts) - 1)
+            # (copies-rank-room: the rank-8 waiter is sent on at once, past the running rank-5 chat)
+            seen += rank != 8
+            self.until(lambda: a.ran == [1, 4] if rank == 8 else len(e._waiting) == seen)
         ts[2].cancel.set()                            # (the one that starts with 3)
         ts[2].join(10)
-        self.assertEqual((ts[2].out, len(e._waiting)), ([[]], 3))
+        self.assertEqual((ts[2].out, len(e._waiting)), ([[]], 2))   # (the rank-8 one is already on the host)
         a.go.set()
         for t in ts:
             t.join(10)
         self.assertEqual(a.ran, [1, 4, 2, 6])
+
+    def test_a_higher_rank_waiter_is_sent_to_a_full_copy(self):
+        e = hc.HostCopies({"copies": [[0], [1]], "parallel": 1}, died=Gone, make=Fake)
+        for _ in range(2):                                # copy 0 full of lower-rank chats
+            e.copies[0].chats.add(hc._Chat(10, 10, rank=2))
+        e.copies[1].chats.add(hc._Chat(10, 10 ** 6))      # copy 1 busy reading: the rule names copy 0
+        w = hc._Wait(hc._ids([1] * 9), 9, 9)
+        e._waiting.append(w)
+        e._place()
+        self.assertTrue(w.placed.is_set())                # sent on, so the host sees it and pauses lower ranks
+        self.assertEqual(len(e.copies[0].chats), 3)
+        e.copies[0].chats = {hc._Chat(10, 10, rank=5)}
+        w2 = hc._Wait(hc._ids([2] * 9), 9, 5)
+        e._waiting.append(w2)
+        e._place()
+        self.assertFalse(w2.placed.is_set())
+        self.assertEqual(len(e.copies[0].chats), 1)
 
     def test_a_chat_waits_for_its_copy_only_so_long(self):
         e = self.copies()

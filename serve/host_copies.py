@@ -201,10 +201,11 @@ class _Held:
 
 class _Chat:
     """A request on a copy."""
-    __slots__ = ("size", "unread", "answering", "since")
+    __slots__ = ("size", "unread", "answering", "since", "rank")
 
-    def __init__(self, size: int, unread: int):
+    def __init__(self, size: int, unread: int, rank=5):
         self.size, self.unread, self.answering, self.since = size, unread, False, time.monotonic()
+        self.rank = rank if isinstance(rank, int) and not isinstance(rank, bool) else 5
 
 
 class _Wait:
@@ -588,8 +589,11 @@ class HostCopies:
             if got is None:
                 continue
             c, h, held, src = got
-            chat = _Chat(len(w.prompt) // 4, len(w.prompt) // 4 - held)
-            if len(c.chats) >= c.engine.multi:
+            chat = _Chat(len(w.prompt) // 4, len(w.prompt) // 4 - held, rank=w.rank)
+            # (copies-rank-room: a waiter of strictly higher base rank than a chat running on this copy is sent
+            # on anyway, as with one engine - the host's own queue then knows it and pauses lower ranks when it
+            # needs room (SCHED-9); a waiter no higher than every running chat waits here as before.)
+            if len(c.chats) >= c.engine.multi and not any(x.rank < w.rank for x in c.chats):
                 c.queue.append(chat)
                 continue
             if h is not None and not h.root:          # (a conversation is one request's at a time, as on its host)
