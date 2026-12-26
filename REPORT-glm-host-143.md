@@ -9,7 +9,12 @@ Today's program saguaro-glm stays the default; it never turns the new mode on.
 - include/saguaro/core/glm_pack_index.hpp: the pack rules moved out of glm_model.cu, used by the engine and the plan.
 - models/glm/glm_pack.hpp: reads a pack folder, places the layers on 1 to 16 cards, sizes each card and a chat's state.
 - src/core/glm_host.cu: the engine loaded without chats; each call is bound to the chat's memory, which the host owns.
-- models/glm/glm_model.cpp: load, prompt read, one token a step, the expert cache giving way and taking back.
+- models/glm/glm_model.cpp: load, prompt read, the step, the expert cache giving way and taking back.
+- The step (src/core/glm_host.cu, rows_pass in glm_rows.cu): one path for one chat and for many. One row runs the token path's
+  layers, two to eight rows the batched ones, more go in groups of eight. A lane a card: the next group starts while later
+  cards still work on the one before.
+- The experts' copy in RAM is counted in the plan, a share a card. The load takes the size the plan counted.
+- SAGUARO_STEP_GROUP_MIN in the host: from how many chats on a second step starts beside the first (4 as before).
 - `saguaro-model` registers the family (GPU builds: with the engine; others plan only).
 
 Refused with the reason: verify windows, pictures, EXL3 packs, SAGUARO_GLM_SEQS > 1, KV_RESIDENT, SLOW, DFLASH, EXPERT_HELPER.
@@ -18,20 +23,22 @@ Also fixed: a missing header key after the first was not noticed; the context le
 
 ## Checked
 
-- CPU tests: glm_host_pack_test (39 checks, a made-up pack), glm_spec_test, glm_mem_route_test: 3 of 3 pass.
-- `--plan` on the real Maya-L-IQ3_S pack with four made-up 15,945 MiB cards (saguaro-model-fake), split 12,23,34, two chats of
-  262,144 tokens: valid, by the pack folder and by a shard's path. Dense bytes a card equal the live engine's load lines.
-- CUDA: every changed source compiles (glm_host, glm_model, glm_fast_path, glm_prefill, glm_model.cpp, register.cpp,
-  the host's main.cpp, generate.cpp); host_main.cpp in the CPU build.
-- HIP (gfx1201) syntax: 9 of 9 files clean: the five engine files, the family's two, the host's two.
+- `saguaro-glm` and `saguaro-model` link with CUDA from the final sources. No symbol clash between GLM and the other engines.
+  20 Glimmer kernels exist twice, in the GPU and in the CPU library; the program took the GPU ones by link order (design
+  file, gap 6).
+- CPU tests pass: glm_host_pack_test (46 checks), glm_spec_test, glm_mem_route_test, glimmer_spec_test, qfn_spec_test,
+  host_loop_test, host_place_test, host_devices_test, host_pictures_test, scheduler_test, scheduler_replay_test,
+  mem_planner_test, store_test, host_e2e_py, host_fake_cards_py. These use made-up cards or other engines, not the GLM step.
+- `--plan` on the real Maya-L-IQ3_S pack with four made-up 15,945 MiB cards, split 12,23,34, two chats of 262,144 tokens:
+  valid, 976 / 1140 / 1125 / 971 expert slots.
+- HIP (gfx1201) syntax: every changed GPU file, the family's model file and the host's main file are clean.
 
 ## Not checked
 
-- Any run on a card: load, text, speed, memory, give-way.
-- The estimates of 512 + 448 MiB a card beside the weights.
-- The CUDA programs `saguaro-model` and `saguaro-glm` are not linked yet: the full engine build did not finish in the time.
-  First step for the next person: `ninja -C build-host -j4 maya saguaro-model`. Name clashes between engines would show there.
-- The other host tests (host_*_test, serve/test_model_host.py) were not run after the registration change.
+- Any run on a card: load, text, speed, memory, give-way, several chats in one step, steps under way at once.
+- `saguaro-glm` itself: its batched and pipelined steps now go through rows_pass too, so it needs a run against v1.4.2 before
+  a release (same prompts, 1, 2 and 8 chats, with and without SAGUARO_GLM_SPLIT_ROWS).
+- The estimates of 512 + 448 MiB a card beside the weights, and 32 MiB more with several chats.
 
 ## Card test (4 T4, clocks locked)
 
@@ -51,9 +58,11 @@ Pass:
 2. First token's logits: KL to the reference within the reference's own run-to-run KL (the engine is not bit-repeatable).
 3. The second turn and the switch between chats answer without "recurrent state stands at".
 4. Solo decode and the 25,000-token read within 3 % of the reference without drafts.
+5. "parallel": 8 and 2, 4, 8 chats at once: each chat's text as good as alone, and the total speed at least the reference's.
+   Two chats once more with SAGUARO_STEP_GROUP_MIN=1; the faster setting is the one to keep.
 
-The default cannot move on this test: today's engine drafts and runs chats together, this path does not yet.
+The default cannot move on this test: today's engine drafts, this path does not yet.
 
 ## Next unit
 
-Rows together (unit 3 in the design file), then MTP drafts (unit 4).
+MTP drafts (unit 4 in the design file, with a plan). Not started.
