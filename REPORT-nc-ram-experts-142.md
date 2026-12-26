@@ -7,13 +7,15 @@ or nvidia-smi was run. Steps 1-2 are in models/nemochonk/ref/ram-experts-trace-1
 ## What changed
 
 Step 3 only - the lane's expert work is row-split, QFN's `run_split`
-(engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:5527, "rows of every expert across all
+(engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:252-256, "rows of every expert across all
 threads (bitwise the same as run)") ported to NemoChonk's lane:
 
 - models/nemochonk/model/nc_model.cpp:1789-1812 - `lane_threads()` now reads
   `NEMOCHONK_LANE_THREADS` once (test / A-B knob, >= 1); new `lane_split_on()` reads
-  `NEMOCHONK_LANE_SPLIT` once and prints one log line when on.
-- models/nemochonk/model/nc_model.cpp:1895-1986 - when the switch is on and the expert types
+  `NEMOCHONK_LANE_SPLIT` once and prints one log line when on. `NEMOCHONK_LANE_THREADS` also
+  changes the whole-expert (split-off) arm when set, so the off-by-default path is unchanged
+  only when that variable is unset.
+- models/nemochonk/model/nc_model.cpp:1906-2021 - when the switch is on and the expert types
   are lane rows types, `moe_start`'s `work()` claims (expert, pick-group, 256-row chunk)
   instead of whole experts: an up phase over the ffn rows, a `std::barrier`, then a down
   phase over the latent rows. Up outputs go to a work-local `upbuf` (T x k x ffn floats,
@@ -33,11 +35,13 @@ reordering, no shared accumulator. Verified by the tests below.
 
 - `nemochonk_lane_pool_test`, `nemochonk_moe_cpu_lane_test` - passed (moe_cpu_lane:
   row windows, all tiers, bit-for-bit vs the core).
-- `nemochonk_model_place_fake_test` (811 checks, 0 failed) - the baseline arm, plus the
+- `nemochonk_model_place_fake_test` (837 checks, 0 failed) - the baseline arm, plus the
   four split entries above (default / 1 / 2 / pooled workers): all passed. The residency
-  section of the test runs all-VRAM, 8-VRAM + RAM tier, warm profile, give-way to file
-  tier, and 4-card layer split - so 1, 2 and many threads, no experts in RAM, all in RAM,
-  and file-tier misses all produce the single-card logits bit for bit under the split.
+  section of the test runs all-VRAM, 8-VRAM + RAM tier, all in RAM (`vram_experts=0`,
+  `ram_experts` default -1: 48 of 48 experts in RAM, `lane_ram > 0`, `lane_file == 0`),
+  warm profile, give-way to file tier, and 4-card layer split - so 1, 2 and many threads,
+  no experts in RAM, all in RAM, and file-tier misses all produce the single-card logits
+  bit for bit under the split.
 - Scratch micro-benchmark (scratch/lane_timing.cpp, not committed): one IQ2_XXS expert
   768->4096->768, whole-expert claim vs row-split claim, outputs memcmp-identical in all
   three runs. One measurement, `nice -n 10`, this PC (20 CPUs by affinity): 1 worker,
