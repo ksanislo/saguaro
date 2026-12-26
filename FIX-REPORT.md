@@ -1,90 +1,39 @@
-# FIX-REPORT - nc-ram-experts-142
+# FIX-REPORT: mac-shortslot-review-142 fixes
 
-Review: REVIEW-RESULT.md (FIX-FIRST). Base for the fixes: a580e036d0.
+Finding -> what changed (or why not). No GPU run: no engine, no CUDA/HIP test binary, no nvidia-smi.
 
-## Findings
+- HIGH, fault 1 mechanism wrong (review doc + REPORT): **fixed in docs.** The queued call passes `ram=true`
+  (6th argument of `persist_slot`, generate.cpp:19278/20947 in the shortslot tree) and the guard is
+  `sdir || conversations.enabled()`, so the early `return true` is not vacuous there. The real defect is the
+  discarded return: a busy/failed save still falls through to `window_kv_take`. Review doc fault 1 and
+  REPORT-mac-shortslot-review-142.md fault 1 rewritten to say so; prescribed fix corrected from "pass ram=true"
+  to "abort on `false`".
+- HIGH, underlying code: queued admission proceeds after `persist_slot` returns `false`: **fixed.**
+  `engines/qfn/src/program/generate.cpp` (adm_prepare): on `false` the admission is aborted with `no_room(...)`
+  (BRA 0, slot untouched) after unguarding `saved.serial` — mirroring the fast lane, which falls back on `false`.
+- MEDIUM, fault 2 numbers: **fixed in docs.** `kv_take_cap(262144, 151001, ...)` returns 196608 and `kv_trim_cap`
+  keeps 196608; the resize does not discard 150K-200K. Loss is `used = min(used, from)` (window.cpp:3847) plus the
+  new prompt overwriting from its 150K resume, leaving only the checkpoint.
+- MEDIUM, underlying code: shared-opening divergence skipped the save (`from_this` on any checkpoint prefix):
+  **fixed, both admissions.** Queued: the gate no longer exempts checkpoint-prefix resumes and calls
+  `persist_slot(b, false, ...)` whenever `next` does not continue `sl.ids`; `persist_slot`'s own wanted /
+  already-saved checks still skip unneeded saves. Fast lane (`read_beat.hpp`): same exemption removed; a failed
+  light save still falls back to the queued way. `j.other_conv` (turn-slot reset) is unchanged.
+- LOW, image exclusion cited as read_beat.hpp:182: **fixed** — it is :180.
+- LOW, abort-leaves-stale-note nit: **not kept.** After an abort the slot is idle and the next admission calls
+  `window_kv_take` (generate.cpp:21090 / read_beat.hpp:249), overwriting `shrink_to`/`taken` before any step;
+  no path to a step consuming the stale note was shown. Removed from the review doc as a nit; noted as checked.
+- Cheap nits otherwise: none left in the review doc; the unified-drain regrow nit is performance-only and stands.
 
-### High - no all-in-RAM split case (plan item 4)
+Builds (CPU-only, no card): HIP — configured once via `tools/hip_syntax_check.py` (gfx1201, syntax toolchain);
+`-fsyntax-only` from its compile_commands.json for the two changed TUs (`engines/qfn/src/program/generate.cpp`,
+`engines/qfn/src/serve/read_beat.cpp`): both OK. CUDA — configured with
+`-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc` (sm_75) and built only the two touched objects
+(`strata.dir/src/program/generate.cpp.o`, `strata_serve.dir/src/serve/read_beat.cpp.o`, -j 6): both built.
+Docs-only commits need no HIP/CUDA check. No GPU tests run.
 
-Fixed in 65708785e7. Added a `res_run` in
-models/nemochonk/tests/model_place_fake_test.cpp with `vram_experts = 0`
-and the default `ram_experts = -1`, asserting `lane_ram > 0`,
-`lane_file == 0`, `resident(0) == 0` and `in_ram()` equals the total
-expert count (48 in the fixture). The residency section runs under
-every ctest arm, so the case now runs under the split default, 1-worker,
-2-worker and pooled arms as well as the baseline. REPORT-nc-ram-experts-142.md
-corrected to state the mix and the 837-check count instead of the
-untested claim.
-
-### Medium - allocations before the try in `split_worker` can skip the barrier
-
-Fixed in 9111c287e5 (models/nemochonk/model/nc_model.cpp). The worker
-now allocates inside an outer try; each phase (up, down-quant, down) has
-its own try/catch recording the first error, and the outer catch arrives
-at any barrier not yet arrived at before returning, so a `bad_alloc`
-(and any other pre-phase exception) cannot wedge the pooled or spawned
-arms. Phase-completion flags are set before each `arrive_and_wait`.
-
-### Medium - `act_quant` re-run for every 256-row chunk
-
-Fixed in 9111c287e5, by hoisting rather than only recording the cost.
-The up activation is quantised once per lane pick before dispatch into
-shared `up_ac` / `up_ad`; after the first barrier a distributed
-down-quant phase quantises each pick's up row exactly once into shared
-`dn_ac` / `dn_ad` (a second `std::barrier` separates it from the down
-chunks, as in QFN's `run_split` shape: up rows, intermediate quantisation,
-down rows). Up and down chunk loops now read the shared quantisation.
-Quantisation is deterministic, so the logits stay bit-identical; the
-fake tests below confirm it.
-
-### Low / nits
-
-- `upbuf` comment ("1 MiB a 64-row step"): fixed in 9111c287e5 to
-  "10 MiB a 64-row step at 4096 wide" (64 x 10 x 4096 floats).
-- `g_lane_split` unsynchronised first read: fixed in f5bd22a2b2.
-  `lane_split_on()` and the same-pattern `lane_pool_on()` now use
-  function-local statics, whose initialisation is thread-safe; the env
-  is still read once and the log line still prints once.
-- QFN `run_split` citation `pool.hpp:5527`: fixed in 65708785e7
-  (REPORT) and f5bd22a2b2 (models/nemochonk/model/nc_model.cpp and
-  models/nemochonk/ref/ram-experts-trace-142.md) to the declaration at
-  `engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:252-256`. The
-  trace's `moe_start` line was also corrected to nc_model.cpp:1854.
-  Other pre-step-3 line numbers in the trace were left: the review
-  called them stale but traceable and listed no finding for them.
-- `NEMOCHONK_LANE_THREADS` also changes the whole-expert arm: stated
-  in REPORT-nc-ram-experts-142.md in 65708785e7 - the split-off path is
-  unchanged only when the variable is unset.
-- Scratch timing: no committed timing harness added. The original
-  REPORT already labels the measurement as a scratch-only micro-benchmark
-  with counts and the `nice -n 10` setting; the review's FIX-FIRST fix
-  was the all-in-RAM case plus the corrected claim, both done above.
-
-## Tests run (CPU only, `nice -n 10`, scratch/build, CUDA/HIP off)
-
-No GPU was used: no CUDA/HIP test binary, engine, or `nvidia-smi` run.
-
-- `nemochonk_moe_cpu_lane_test`: 3986 checks, 0 failed.
-- `nemochonk_lane_pool_test`: 81 checks ok.
-- `nemochonk_model_place_fake_test` and the `_split`, `_split_1`,
-  `_split_2`, `_split_pooled` arms: 837 checks, 0 failed each. The
-  all-in-RAM run reports 48 in the RAM tier, `lane_ram > 0`,
-  `lane_file == 0` under every arm.
-
-HIP / CUDA: no check. The branch changes only host C++
-(models/nemochonk/model/nc_model.cpp, tests/model_place_fake_test.cpp),
-CMakeLists.txt and docs; no `.cu` / `.hip` / `.cuh` file changed, so
-there is no HIP `-fsyntax-only` file set and no CUDA target. The
-host compilation of `nc_model.cpp` was exercised by the fake-test
-build above. The full `hip_syntax_check.py` sweep was not run.
-
-## GPU tests for the manager (not run here)
-
-From REPORT-nc-ram-experts-142.md:73-81 and REVIEW-RESULT.md:106-112:
-
-- A/B `NEMOCHONK_LANE_SPLIT=1` vs off on the P40 (UD-IQ2_XXS, 4,246
-  experts in RAM): decode-step ms and a 2,000-token read; confirm
-  logits unchanged on the first steps.
-- Same A/B on the RX 9070 XT (gfx1201), single card then two chats.
-- Same with `NEMOCHONK_LANE_POOL=1` + split.
-- `NEMOCHONK_LANE_THREADS` sweep (1, 2, 4, all) on the P40 host.
+Tests: the plan names no test modules, so none were run. For the manager (GPU/Metal, on a merged tree):
+the shortslot branch's `kv_grow_test` / `mac_facts_test` / `unified_drain_test` (none covers the cut, the
+abort, or `ram`), plus an engine run on Metal: a long chat idle in a batch slot, then a short chat admitted
+queued with a forced-busy save, and a prompt sharing a long opening then diverging — both must leave the old
+chat saved, and the second must not be cut below its resume.
