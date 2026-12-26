@@ -6862,6 +6862,7 @@ class Service:
             for name, kind, help_, key in (
                     ("saguaro_copy_up", "gauge", "1 while this copy of the model runs", None),
                     ("saguaro_copy_chats", "gauge", "Requests on this copy", "chats"),
+                    ("saguaro_copy_waiting", "gauge", "Requests waiting for a row on this copy", "waiting"),
                     ("saguaro_copy_unread_tokens", "gauge", "Prompt tokens waiting to be read on this copy", "unread_tokens"),
                     ("saguaro_copy_requests_total", "counter", "Requests this copy was given", "requests"),
                     ("saguaro_copy_chats_moved_in_total", "counter", "Conversations taken over from another copy", "moved_in"),

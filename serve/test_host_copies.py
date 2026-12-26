@@ -204,6 +204,12 @@ class FiguresTest(unittest.TestCase):
         for needle in ("r.mem", "r.over_allocated", ">Memory<", ">Over-allocated<"):
             self.assertIn(needle, text)
 
+    def test_the_copies_card_shows_waiting_per_copy(self):
+        # (step 2: waiting was /health and /metrics only)
+        text = (ROOT / "serve" / "web" / "monitor.js").read_text(encoding="utf-8")
+        self.assertIn(">Waiting<", text)
+        self.assertIn("${fmt(r.waiting)}", text)
+
 
 class LifeTest(unittest.TestCase):
     """Deaths, waiting and unloading over steered engines."""
