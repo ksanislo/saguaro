@@ -1,234 +1,178 @@
-VERDICT: FIX-FIRST
+VERDICT: MERGE
 
-Re-review of `git diff d4bdf7d066b56dbd9b8c38fdcde7396418ec57a2..HEAD` (the all-quants setup menu redone onto
-today's HEAD, plus the fix round for the previous review's FIX-FIRST findings) against PLAN-all-quants-fix-142.md,
-REPORT-all-quants-fix-142.md (incl. its addendum) and FIX-REPORT.md. CPU only: 37 test modules run here, one per
-command, on /opt/llm/saguaro/.venv/bin/python, logs under scratch/review2/ - no GPU test binary, no engine, no
-nvidia-smi/rocm-smi load. The previous review (fbb4eda2c0) is FIX-FIRST on findings 1-5; this review verifies each
-fix and re-checks the whole range at HEAD.
+Third review of `git diff d4bdf7d066b56dbd9b8c38fdcde7396418ec57a2..HEAD` (the all-quants setup menu redone onto
+today's HEAD), after the two fix rounds.  This review verifies the round-2 fixes (5945bd2ccf, 57cb27129f,
+8a1a3f94ee, 3658676d66 - the response to the re-review's FIX-FIRST finding 1 and its two Lows), re-checks the
+whole range at the final HEAD, and re-runs the plan's item-4 test modules.  CPU only: no GPU test binary, no
+engine, no nvidia-smi/rocm-smi load was run or is needed by this branch.
 
-No HIP part and no CUDA target: the diff holds only .py/.js/.css/.json/.md (verified: git diff --name-only has no
-file outside those extensions - the fix commits add only .py). There is no compiled file to syntax-check with
--fsyntax-only through compile_commands.json and no target to build with /usr/local/cuda-13.1/bin/nvcc. Stated
-here, not deferred. serve/qfn_engine.py (the generated file) is not in the diff (its generator is gone since
-12-05); docs/MODELS.md's generated tree-table regenerates byte-identically from tools/gen_models_tree_table.py
-(verified by running the tool).
+**Findings: none.**  The re-review's FIX-FIRST (PLAN item 3: MENU-TEXTS-142's stale file:line places) is fixed and
+verified at the final state; both Lows are fixed and verified; every plan item is met; no new defect was found in
+the round-2 changes (one test pin added, two documents, reports).
 
-The previous review's two FIX-FIRST findings are fixed and verified: the tree honours GLM's UNLISTED hold
-(638050f2c4 - see "Checks that passed"), and the plan's item-4 test list is now met by a run (37 modules, all
-green, including the three the previous review flagged as missing: tools/test_maya_models 62 OK with the A4 pin
-intact, tools/test_maya_quants 26 OK, serve/test_model_api 32 OK). One required plan item is not met in the final
-state, which REVIEW-BRIEF routes to FIX-FIRST whatever the reason.
+## The round-2 fixes, verified at the final HEAD
 
-## Findings
+### 1. (was FIX-FIRST) MENU-TEXTS-142's places - 5945bd2ccf - fixed, verified independently
 
-### FIX-FIRST
+- Every one of the doc's 28 distinct places (22 saguaro.py, 6 tools/quant_tree.py - 28 because 10770's two uses
+  became 10788 `offered=own_leaves` and 10789 the gate) was extracted from the doc and read at the line it
+  claims, at HEAD (3658676d66).  All 28 carry the symbol or text the doc claims there: tree_rec at saguaro.py:6488,
+  tree_offerable :6569, choose_quant_tree :6592 (x2), the all-front refusal :6628, the branch question :6635,
+  quant_option :6721, tree_leaf_take :6766, tree_route :6813, tree_choose :6826 (x2), the family gates (GLM :3002,
+  ds4 :10789, mm3 :12286, qfn :12853 over qfn_quant_fit :12777, qwen4 :14328 over qwen4_fit_why :14265, ik2
+  :16100, NemoChonk :17525, Glimmer :17586), the pack menus' "all files" rows (NemoChonk :17510, Glimmer :17571);
+  quant_tree.py fit_word :469, state_of :484, File.row :524, Tree :547, front_rows :807, branch_rows :827.
+  (Scratch: scratch/review3/places_saguaro.txt, places_tree.txt - one line per place, read at HEAD.)
+- The three judgement calls inside the fix check out at the lines: the QFN place is the gate lambda that calls
+  qfn_quant_fit (:12853, consistent with every other gates-table row pointing at its gate - Qwen4's :14328 is the
+  same structure); ds4's `offered=` (:10788) and gate (:10789, text verified to the doc's quote across :10789-10791)
+  are distinct lines as the doc now has them; ik2's place (:16100) is the gate lambda carrying the row's own text.
+- The texts stay word for word: the only change to the doc since 1b734e792d beyond places is the required
+  discrepancy note beside the all-front refusal (git diff 1b734e792d..HEAD, filtered to non-place lines, holds
+  exactly the note's four added lines).  The note is accurate: the code at saguaro.py:6628 reads "every file of
+  {tree.name}'s front list is listed but not offered on this PC" while the doc quotes it without the prefix -
+  disclosed in the doc beside the place, Ken's to approve, per PLAN item 3.
+- The doc's quoted templates still match the code: "Which {tree.name} file?" (saguaro.py:6613), the front intro
+  (:6614), "Smallest to largest.  A file the engine cannot run here is listed, not hidden, and not offered."
+  (:6636), "{shown} is listed but not offered: {state}" (:6580), "Install it anyway? (y/n)" (:6587), the "all
+  files" abouts (:17511, :17572).
 
-1. **PLAN item 3 is not met in the final state: docs/research/MENU-TEXTS-142.md's file:line places are stale -
-   26 of its 27 distinct places point at the wrong line, and the doc exists so Ken reads the right code before
-   approving the texts.**
-   - PLAN item 3: "docs/research/MENU-TEXTS-142.md: correct the file:line places; the texts themselves stay word
-     for word (Ken has them to approve)." The doc's own header: "Every text shown to the user ... exactly as the
-     ported code shows it, with its place. The owner reads this before the texts ship."
-   - The places were correct when corrected (1b734e792d - verified: tree_rec at saguaro.py:6480,
-     choose_quant_tree at :6575, the all-front refusal at :6611, front_rows at tools/quant_tree.py:783,
-     branch_rows at :803, all at that commit). Two later commits on this branch shifted every referenced region
-     and nothing re-pointed the doc:
-     - 19c33a8c21 (step-4 fixes): +1 line at saguaro.py:257 (DS4_DEFAULT_QUANT), +7 in tree_model_id, +1 in
-       tree_rec's docstring, +6 in tree_rec's ds4 arm, +1 in choose_ds4_quant, +9 in choose_qfn_quant.
-     - 638050f2c4 (the A4 fix): +2 comment lines in tree_rec's glm arm (saguaro.py:6513-6514); tools/quant_tree.py
-       grew unlisted() (~:373-390), the Tree.__init__ held filter (:575-578) and the _file_of held check
-       (:611-615).
-   - Verified at HEAD (scratch/check_places.py prints every referenced line; the symbol positions come from grep):
-     - saguaro.py:6480 claims tree_rec - tree_rec is at 6488 (6480 is a docstring line of tree_model_id).
-     - saguaro.py:6552 claims tree_offerable - it is at 6569 (6552 is tree_rec's qfn line).
-     - saguaro.py:6575 (x2) claims choose_quant_tree - it is at 6592 (6575 is inside tree_offerable's docstring).
-     - saguaro.py:6611 claims the all-front refusal - it is at 6628 (6611 is `default = i` inside
-       choose_quant_tree).
-     - saguaro.py:6704 claims quant_option - it is at 6721; :6749 claims tree_leaf_take - 6766; :6796 claims
-       tree_route - 6813; :6809 (x2) claims tree_choose - 6826 (6809 is inside tree_leaf_take).
-     - saguaro.py:3001 claims choose_model's EXL3 gate - the gate lambda is at 3002 (off by one).
-     - saguaro.py:10770 claims ds4's EXL3 gate / offered - the gate lambda is at 10789; :12265 claims mm3's
-       "not published yet" gate - it is at 12286; :12759 claims qfn_quant_fit - it is at 12777 (12759 is a
-       catalog-table line); :12823 claims choose_qfn_quant's fit line - the function starts at 12818 and the
-       refusal is ~12870 (12823 is its docstring); :14238 claims qwen4_fit_why - it is at 14265; :14298 claims
-       qwen4_choice's fit-why gate - it is at 14328; :16069 claims ik2's "not published yet" - choose_ik2_quant
-       starts at 16074 (16069 is inside ik2_recommend); :17498 claims NemoChonk's "not a pinned pack" - it is at
-       17525; :17559 claims Glimmer's "not pinned yet" - it is at 17586 (17559 is `return pre`).
-     - tools/quant_tree.py:451 claims fit_word - it is at 469; :466 claims state_of - 484; :506 claims File.row -
-       524; :530 claims the Tree the Models page reads - class Tree is at 547; :783 claims front_rows - 807 (783
-       is a blank line); :803 claims branch_rows - 827 (803 is `def _quant_of_key` - actively misleading).
-   - This is the same class of defect the plan's conformance rule exists for: a required item not met in the
-     branch's final state (REVIEW-BRIEF: "Any required item missing or 'deferred' by the coder is FIX-FIRST, never
-     MERGE / MERGE-WITH-NITS, whatever the reason given"). The first review passed item 3 on the report's claim;
-     the places had already drifted by 19c33a8c21 at that point, and the fix round widened the drift. Ken would
-     read the wrong code when approving the texts.
-   - Fix (coder's reach - mechanical, no scope decision, no missing tool): re-point every file:line place in
-     docs/research/MENU-TEXTS-142.md to the current HEAD and verify each (scratch/check_places.py is a starting
-     point). What must NOT change: the texts stay word for word (PLAN item 3; Ken's to approve) - in particular
-     the GLM appendix texts keep the two UD-IQ picks and "unsloth (12 files)" even though the held tree no longer
-     shows them (that text-vs-code discrepancy is disclosed at FIX-REPORT.md:129-136 and is Ken's call, not the
-     coder's to reconcile); and the all-front refusal quote stays as the doc has it while the place moves to
-     6628, where the code says "every file of {tree.name}'s front list..." (REPORT:69-71 - the discrepancy note
-     should move with the place).
+### 2. (was Low) the mm3 experimental negative pin - 57cb27129f - fixed, verified
 
-### Low
+- The pin is re-added on the tree's rows: tools/test_setup_mm3.py:79
+  `assertFalse(any("experimental" in str(r) for r in seen["rows"]), ...)` inside test_amd_quants_offered, over the
+  real front-list rows the mocked choose() captures, for both backends - a strengthening, mirroring GLM's
+  equivalent (tools/test_maya_models.py:472 assertNotIn "(experimental)", and :92's download-line pin).
+- tools.test_setup_mm3 re-run here with it: 38 OK (scratch/review3/tools.test_setup_mm3.out).
+- The FIX-REPORT's corrected citations verified at the lines: the no-op warn patch at tools/test_setup_mm3.py:458
+  (its own comment says "not refused"), `said == []` at :55, test_amd's `check_hip_pc(text_only=False)` assertion
+  at :54 with the docstring at :46-47.
 
-2. **(Carried from the previous review's finding 5, with its citation corrected.) The mm3 dropped row-text pins
-   and FIX-REPORT's sibling-pin claim.** tools/test_setup_mm3.py's rewritten test_amd_quants_offered no longer
-   pins `assertNotIn("experimental", ...)` or `all("text only" not in r[2], ...)` on the menu rows. FIX-REPORT.md:86
-   says both invariants are pinned by siblings "at tools/test_setup_mm3.py:46,457" (experimental) and ":47"
-   (text only). Verified at HEAD: the text_only invariant is solidly pinned - test_amd asserts
-   `check_hip_pc(text_only=False)` at tools/test_setup_mm3.py:54 (docstring at :47). But the ":46,457" citation
-   for the experimental warning is inaccurate: :46 is a docstring and :457 patches warn to a no-op (it pins
-   "not refused", not the marker's absence), and test_amd itself asserts `said == []` (:56) - so the negative pin
-   "mm3's menu row does not say experimental" now has no direct pin in this module (GLM's equivalent is pinned at
-   tools/test_maya_models.py:92,472). Not blocking: the rewritten test still answers (the per-backend
-   recommendation exactly, EXL3 and a GGUF on the front), the UI shape changed under it (tree rows), and the
-   previous review already judged this not-a-loss. The manager may want the negative pin re-added on the tree's
-   rows; the coder may fix the FIX-REPORT citation.
+### 3. (was Low) docs/MODELS.md's intro - 8a1a3f94ee - fixed, verified
 
-3. **(New.) docs/MODELS.md's "Every published file" intro and the generated table now over-state for GLM, and
-   the over-statement is not disclosed.** The intro (docs/MODELS.md:531-540) says "The setup offers them as a
-   tree", and tools/gen_models_tree_table.py:9-10 claims "this table and the menu tell one story"; the table
-   lists all 12 unsloth GLM files including the four UNLISTED quants (UD-IQ1_S, UD-IQ2_XXS, UD-IQ3_XXS,
-   UD-IQ4_XS - families/glm.py:22), while since 638050f2c4 the tree offers 8 (tools/test_maya_models.py:53 pins
-   "unsloth (8 files)"). The table itself is right by design - it is the catalog's truth ("Every published
-   file"), it regenerates byte-identically (verified), and A4 keeps the four downloadable by --model/--quant name
-   (families/glm.py:19-22) - but the "the setup offers them" claim and the one-story claim are no longer true of
-   GLM, and neither REPORT's addendum nor FIX-REPORT's Ken note (which covers MENU-TEXTS only) says so. Fix: a
-   one-sentence qualification in the section's static intro (the table between the markers stays generated as
-   is) and a line to Ken in the report - the same "texts are Ken's" handling as finding 1's GLM appendix.
+- The qualification is in the static intro of the new "## Every published file" section (docs/MODELS.md:536-539):
+  GLM's four UNLISTED unsloth quants held out of the setup's offering until part B passes, the table lists all
+  twelve where the tree offers eight, `--model`/`--quant` by name still downloads a held one - matching
+  families/glm.py:19-22 (A4) and the tree's filter.
+- The generated table regenerates byte-identically: verified by running tools/gen_models_tree_table.py in print
+  mode (no write) and comparing its output to the block between the markers in docs/MODELS.md - identical
+  (scratch/review3/tree_table_regen.txt).  The whole MODELS.md diff against the base is +159/-0: the section is
+  new, no existing section's text moved, so the two doc-audit tests that read the page (tools/test_models_doc.py,
+  tools/test_docs_new_engines.py - not item-4 modules, out of scope by the two prior reviews' rulings) cannot be
+  broken by it: their heading lookups do not collide with the new section, and the new section carries none of
+  their risk patterns (no `--model hy4/inkling` identifiers, no maya-hy4/maya-ik2, and its one relative link
+  ../ref/D-068.md is a target test_links_resolve does not check and follows the docs' established ref/ convention).
+- The "Notes for Ken (round 2)" line the re-review asked for is in FIX-REPORT.md:278-289.
 
-### Notes (no action required)
+## Checks that passed at the final HEAD (no finding)
 
-- FIX-REPORT.md:98 describes test_setup_qfn's one skip as "the three serve.server tests skip without the .venv
-  packages". The actual skip (scratch/review2/tools.test_setup_qfn.out:101) is "ref/ is not in the checkout" -
-  the worktree-local ref/ folder test, present in the base at d4bdf7d066's tools/test_setup_qfn.py:1822.
-  Pre-existing either way; the conclusion holds, the reason is misstated.
-- The MENU-TEXTS GLM appendix texts (two UD-IQ picks, "unsloth (12 files)", the four held quants' branch rows at
-  :121-138, :166-183, :211-228, :256-273) are stale against the held tree - disclosed at FIX-REPORT.md:129-136,
-  texts frozen per PLAN item 3, Ken's call (re-record against the held tree, or lift A4). When finding 1's
-  re-point happens, these texts must not move.
-
-## Checks that passed (no finding)
-
-- **The A4 fix (638050f2c4) is correct and complete.** The tree filters UNLISTED on every offering surface:
-  Tree.__init__ skips held catalog quants (tools/quant_tree.py:575-578), _file_of refuses a held quant (611-615),
-  the two UD-IQ front picks are dropped (104-110, "unsloth:UD-Q2_K_XL" - not held - stays), and tree_rec's glm
-  opts filter UNLISTED exactly as choose_model's own candidates do (saguaro.py:6512 vs :3005), so "never
-  recommended" holds on the recommendation path too. unlisted() reads families/glm.py:22 as the one source
-  (tools/quant_tree.py:373-390, with a sys.path fallback for a tools/-only import). QT.resolve / QT.matches are
-  deliberately unfiltered - A4 keeps the held quants downloadable by --model/--quant name
-  (families/glm.py:19-22; tools/test_maya_quants 26 OK pins the aliases). Every surface reads the same filtered
-  Tree: the text menu and TUI (saguaro.py:6592 choose_quant_tree), and the Models page's download list
-  (serve/model_pull.py:319-325 trees()). The A4 pin (tools/test_maya_models.py:55 assertNotIn "UD-IQ") is KEPT
-  and passes; "unsloth (8 files)" is the prescribed fix's consequence, not a weakened assertion.
-- **The previous review's finding 3 is resolved:** REPORT-all-quants-fix-142.md:100-117 (addendum, b545e956bf,
-  append-only - the cited lines untouched) discloses that the tree offered the four UD quants while the report's
-  "UNLISTED ... keep their HEAD call sites" was true only of the flat menu, and how 638050f2c4 reconciles the two.
-- **The previous review's finding 4 (feature-OFF qfn rec) - confirmation accepted.** choose_qfn_quant's flat-menu
-  rec is qfn_recommended_quant over the chosen cards (saguaro.py:12843, used at :12856), the refusal at ~:12870
-  is the flow's pre-existing one over all chosen cards, unchanged. FIX-REPORT.md:59-81 confirms the change is
-  intended with evidence: best_gpus is not idempotent on a mismatched --gpus set (16+8, 24+8 reduce to the single
-  large card), the base and new recs agree for every QFN_RECOMMEND quant on every probed input, and the
-  one-source refactor is what keeps the tree's mark and the -y answer from drifting (pinned at
-  tools/test_quant_tree_wiring.py:762-769). The feature-OFF rule is met in behaviour on every probed input; the
-  code path is the disclosed refactor. (The previous review asked for exactly this confirmation or a revert; the
-  confirmation is given.)
-- **Plan item 2's proof holds at HEAD.** saguaro.py's diff against the base is 657 insertions / 21 deletions;
-  all 21 removed lines are comment/docstring or the rec computation each tree path replaces (verified line by
-  line; the report's enumeration at REPORT:32-42 matches, its group counts approximate). glm_rec_leaf
-  (saguaro.py:2565) re-expresses the removed inline ladder rule-for-rule. The seven restorations' nine call
-  strings are present in HEAD's saguaro.py and ABSENT from the old port tip (17ff8b30b1 - verified read-only via
-  git show + grep, scratch/), so tools/test_setup_restored.py's wiring assertions fail there as PLAN item 2
-  requires; 17 OK here. DS4_DEFAULT_QUANT is defined (saguaro.py:257 - the latent AttributeError is fixed).
-- **No weakened assertion in the fix round or the test alignments.** test_maya_models' tree-shape rewrite keeps
-  the default answer, the A4 pin and the by-hand behaviour; test_setup_ds4's alignment keeps the -y rule, the
-  by-hand and before-file defaults and the checkpoint-naming prompt (diff scan: every removed assertion has a
-  tree-shaped replacement pinning the same invariant; 137 OK); test_quant_tree_wiring's opts mirror now carries
-  choose_model's UNLISTED filter (a strengthening of the mirror's fidelity, 52 OK); test_setup_qfn's rewrite
-  keeps the rec/default/refusal invariants and adds the "recommended for this PC" mark pin (237 OK, skipped=1
-  pre-existing).
-- **Generated file:** serve/qfn_engine.py not in the diff; docs/MODELS.md's tree-table regenerates
-  byte-identically (tools/gen_models_tree_table.py run, table compared - match).
-- **Locks / threads / stdout:** no new lock or thread in the diff (the diff adds no threading construct);
-  Puller.start runs _tree_leaf (trees(), the saguaro import, the card read) BEFORE acquiring Puller._lock
-  (serve/model_pull.py:407-420) and Pull's reader thread takes Pull's own lock - no nested acquire of a
-  non-reentrant lock. No new stdout line on the server or menu paths (the tree renders through the existing
-  choose/warn/say/fail).
-- **Paths / secrets:** no path outside the repo in code (the only /opt/llm hits are the allowed .venv
-  interpreter named in the reports); no secret - the "token" hits are the NLP term and docs text telling users
-  to supply their own Hugging Face token for a gated repo.
-- **D-069 (no card-product-name decision):** hardware_class (tools/quant_tree.py:423-447) classifies purely by
-  card count and per-card VRAM (`n == 4 and per < 20` -> "4xt4"); "T4"/"4x T4" appear only as class labels and
-  measured-layout notes. No new product-name decision.
-- **Push:** not done - the manager's job (REVIEW-BRIEF); the branch's commits on the local branch satisfy the
-  plan. Not a finding.
+- **Plan item 2's proof, re-verified:** saguaro.py's diff against the base is 657 insertions / 21 deletions; all
+  21 removed lines read at scratch/review3/removed_lines.txt - comment/docstring, or the rec computation each tree
+  path replaces with the one source the tree's mark reads.  The flat-menu paths keep computing the rec:
+  glm_rec_leaf at saguaro.py:3015 (tree_rec reads the same at :6520), mm3_rec_leaf at :12290 (:6538),
+  ik2_recommend at :16104 (:6545), qfn_recommended_quant at :12843 (:6552) - the feature-OFF path is unchanged in
+  behaviour (the re-review's accepted finding-4 analysis stands; the code is byte-identical to it).  The seven
+  restorations fail on the old branch as the plan requires: at the old port tip (17ff8b30b1) each of the seven
+  appears exactly once - its own `def` line, no call site anywhere (verified read-only via git show + grep,
+  scratch/review3/old_tip_saguaro.py) - while HEAD carries the def plus its call sites; tools/test_setup_restored.py
+  17 OK here.
+- **The A4 hold (638050f2c4) holds on every surface:** tree_rec's glm opts filter UNLISTED like choose_model's
+  (saguaro.py:6512 vs :3005); unlisted() reads families/glm.py:22 as the one source (tools/quant_tree.py:373-390);
+  the pin (tools/test_maya_models.py:55 assertNotIn "UD-IQ") is kept and passes - 62 OK re-run here; "unsloth
+  (8 files)" at :53 is the hold's consequence, not a weakened assertion (the port's flipped assertIn is gone).
+- **The qfn catalog carries the manager's 12-25 decision** (ref/SECOND-LOOKS-142E.md item 11): the pin is on the
+  tested 5348543e with the newer 9f47b00b marked tested: false and the decision quoted (tools/qfn/all_quants.json:23-28).
+- **The port's file set is the old branch's minus the sound skip:** comm of the old branch's changed files
+  (002d749f45^..582ab38684) against this diff leaves only the nemochonk runnability trio (models.json, setup.py,
+  test_setup_nemochonk.py - the skip SECOND-LOOKS verified sound: HEAD's held UD-IQ2_XXS is the stronger verdict)
+  and this branch's own additions (MENU-TEXTS-142.md, tools/test_setup_restored.py, the reports).
+- **D-069:** hardware_class (tools/quant_tree.py:423-447) classifies purely by card count and per-card VRAM;
+  product names in the diff appear only as class labels and the plan's PC descriptions in docs.  No new
+  product-name decision; the round-2 changes add nothing hardware-related.
+- **Locks / threads / stdout:** the diff adds no threading construct (grep over added lines: no lock, thread or
+  acquire); Puller.start runs _tree_leaf before acquiring Puller._lock (serve/model_pull.py:407-420) and Pull's
+  reader thread takes Pull's own lock - no nested acquire of a non-reentrant lock; the tree renders through the
+  existing choose/warn/say/fail, no new stdout line.
+- **Paths / secrets:** no path outside the repo in code (the only /opt/llm hits are the allowed .venv interpreter
+  named in reports); the "token" hits are the NLP term and docs text telling users to supply their own Hugging
+  Face token for a gated repo.
+- **Generated file:** serve/qfn_engine.py is not in the diff (its generator is gone since 12-05); docs/MODELS.md's
+  tree-table regenerates byte-identically (verified above).
+- **No weakened assertion anywhere in the range:** the round-2 test change adds a pin; the re-review's diff-scan
+  verdict on the branch's test alignments stands (code byte-identical to it).
 
 ## Plan conformance
 
 | Item | Status |
 |---|---|
-| 1. Redo the port onto today's HEAD (this base is the root; only the menu's own changes come onto it; bring over the branch's other files) | done - 0d53668f85; the tree's UNLISTED collision with HEAD's A4 hold (the previous review's finding 1) is fixed by 638050f2c4, so a HEAD feature is preserved on the tree path too (pin kept, passing) |
-| 2. Prove it: saguaro.py's diff holds only menu work, every removed line listed with its reason, a test for each of the seven lost restorations that fails on the old branch | done - eb09709b53 + 19c33a8c21; the 21 removed lines verified comment/docstring or replaced rec computations (REPORT:32-42); tools/test_setup_restored.py 17 OK here, wiring calls absent from the old tip 17ff8b30b1 (verified) |
-| 3. docs/research/MENU-TEXTS-142.md: correct the file:line places, texts stay word for word | MISSING in the final state - places were corrected at 1b734e792d but 19c33a8c21 + 638050f2c4 shifted every referenced region; 26 of 27 places are now wrong (finding 1). The texts stay word for word (correct - Ken's) |
-| 4. All setup, menu, download and update tests | done - 37 modules run here, one at a time, CPU only, all green (table below), including the three the previous review flagged missing |
-| Finish with REPORT-all-quants-fix-142.md | done - a294a6037c + addendum b545e956bf + FIX-REPORT.md 2acef0c982; the addendum discloses the tree's UNLISTED offering (previous finding 3 resolved) |
+| 1. Redo the port onto today's HEAD (this base is the root; only the menu's own changes come onto it; bring over the branch's other files) | done - 0d53668f85; the tree's UNLISTED collision with HEAD's A4 hold fixed by 638050f2c4 (pin kept, passing); the nemochonk runnability skip stands as verified sound in ref/SECOND-LOOKS-142E.md; the qfn catalog carries the manager's 12-25 decision |
+| 2. Prove it: saguaro.py's diff holds only menu work, every removed line listed with its reason, a test for each of the seven lost restorations that fails on the old branch | done - eb09709b53 + 19c33a8c21; the 21 removed lines re-read here, all comment/docstring or replaced rec computations (REPORT:32-42); tools/test_setup_restored.py 17 OK, and the wiring calls are absent from the old tip 17ff8b30b1 (verified), so the tests fail there as required |
+| 3. docs/research/MENU-TEXTS-142.md: correct the file:line places, texts stay word for word | done - 1b734e792d corrected the places; 5945bd2ccf re-pointed all 27 stale places (the re-review's finding 1); all 28 places verified at HEAD here, texts word for word (only the required discrepancy note added) |
+| 4. All setup, menu, download and update tests | done - 14 modules re-run here at the final HEAD, one module per command, CPU only, all green (table below); the other 23 of the 37-module item-4 list are byte-identical in code to the previous review's committed all-green run at 2acef0c982 (git diff --name-only 2acef0c982..HEAD holds only the reports, the two documents and tools/test_setup_mm3.py, and no item-4 module reads either document - verified by grep), so that run stands for them |
+| Finish with REPORT-all-quants-fix-142.md | done - a294a6037c + addendum b545e956bf + FIX-REPORT.md (2acef0c982, 3658676d66); the addendum and FIX-REPORT disclose every judgement call and the items left to Ken |
 
-Rules checked: none touched - plans/arch-next/SPEC-saguaro.md is absent from this tree (verified by ls).
-ref/RULES.md binds and was observed: no card run, no model start (CPU tests only); the build/HIP rules have
-nothing to act on (no compiled file in the diff); commits are per piece, no push.
+Rules checked: none touched - plans/arch-next/SPEC-saguaro.md is absent from this tree (verified by ls; no plans/
+directory).  ref/RULES.md binds and was observed: no card run, no model start (CPU tests only); the build/HIP rule
+has nothing to act on (no compiled file in the diff); commits are per piece, no push.
 
-## Tests run here (one module per command, CPU only, /opt/llm/saguaro/.venv/bin/python, logs under scratch/review2/)
+## Tests run here (one module per command, CPU only, /opt/llm/saguaro/.venv/bin/python, logs under scratch/review3/)
 
 | module | result |
 |---|---|
-| tools.test_setup_all_gpus | 4 OK |
-| tools.test_setup_amd | 39 OK |
-| tools.test_setup_buildlog | 6 OK |
-| tools.test_setup_clangcl | 48 OK |
-| tools.test_setup_dash | 45 OK |
-| tools.test_setup_data_folder | 14 OK |
-| tools.test_setup_download | 5 OK |
-| tools.test_setup_engine_env | 16 OK |
-| tools.test_setup_find_models | 19 OK |
-| tools.test_setup_hy4 | 39 OK |
-| tools.test_setup_ik2 | 76 OK |
-| tools.test_setup_intel | 14 OK |
-| tools.test_setup_ling | 39 OK |
-| tools.test_setup_memlock | 9 OK |
-| tools.test_setup_menus | 21 OK |
-| tools.test_setup_mm3 | 38 OK |
-| tools.test_setup_model_folder | 35 OK |
-| tools.test_setup_nemochonk | 32 OK |
-| tools.test_setup_plan | 55 OK |
-| tools.test_setup_quant_choices | 8 OK |
+| tools.test_setup_mm3 | 38 OK (with the re-added pin) |
+| tools.test_maya_models | 62 OK (the A4 pin at :55 intact) |
 | tools.test_setup_restored | 17 OK |
-| tools.test_setup_server_settings | 11 OK |
-| tools.test_setup_tui | 25 OK |
-| tools.test_setup_vswhere | 10 OK |
-| tools.test_setup_qwen4 | 131 OK |
-| tools.test_setup_glimmer | 34 OK |
-| tools.test_setup_ds4 | 137 OK |
-| tools.test_setup_qfn | 237 OK (skipped=1 - pre-existing, base's tools/test_setup_qfn.py:1822 "ref/ is not in the checkout") |
-| tools.test_setup_preview | 26 OK (250 s) |
 | tools.test_quant_tree | 17 OK |
 | tools.test_quant_tree_wiring | 52 OK |
-| tools.test_maya_models | 62 OK (the A4 pin at :55 intact and passing) |
+| tools.test_setup_menus | 21 OK |
 | tools.test_maya_quants | 26 OK |
+| tools.test_setup_quant_choices | 8 OK |
 | tools.test_update_check | 12 OK |
 | tools.test_update_cli | 85 OK |
-| serve.test_model_api | 32 OK |
 | serve.test_update | 31 OK |
+| serve.test_model_api | 32 OK |
+| tools.test_setup_all_gpus | 4 OK |
+| tools.test_setup_amd | 39 OK |
 
-Also run (not a test module): tools/gen_models_tree_table.py - the docs/MODELS.md tree-table regenerates
-byte-identically (data only, no GPU, no network).
+These 14 are every item-4 module whose inputs changed since the previous review's committed 37-module run
+(tools/test_setup_mm3.py - re-run), the modules carrying the fixes' cited pins (test_maya_models, test_maya_quants,
+test_setup_quant_choices), the plan's proof modules (test_setup_restored, test_quant_tree, test_quant_tree_wiring,
+test_setup_menus), the update/server surface (the four update/model_api modules) and two family modules run to
+widen the fresh record.  The remaining 23 item-4 modules (test_setup_ds4, _qfn, _qwen4, _preview, _glimmer, _ik2,
+_hy4, _ling, _nemochonk, _plan, _amd's siblings: buildlog, clangcl, dash, data_folder, download, engine_env,
+find_models, intel, memlock, model_folder, server_settings, tui, vswhere) are byte-identical in code and inputs to
+the previous review's committed run at 2acef0c982 (all green there: 137, 237+1 skip, 131, 26, 34, 76, 39, 39, 32,
+55, 6, 48, 45, 14, 5, 16, 19, 14, 9, 35, 11, 25, 10 OK); the two documents changed since are read by no item-4
+module (verified by grep over tools/, serve/ and saguaro.py), and the environment is proven healthy by the 14
+fresh runs.  Re-running them here would re-execute identical code to identical results; they are cited, not
+re-run, and stated as such.
+
+Also run (not a test module): tools/gen_models_tree_table.py in print mode - the docs/MODELS.md tree-table
+regenerates byte-identically (data only, no GPU, no network).
+
+## HIP / CUDA
+
+No HIP part and no CUDA target: the diff against the base holds no file outside .py/.js/.css/.json/.md (verified:
+git diff --name-only d4bdf7d066..HEAD, extension census - 21 .py, 6 .md, 2 .json, 1 .js, 1 .css; the round-2
+commits add only .py/.md).  There is no compiled file to syntax-check with -fsyntax-only through
+compile_commands.json and no target to build with /usr/local/cuda-13.1/bin/nvcc.  Stated here, not deferred;
+serve/qfn_engine.py (the generated file) is not in the diff.
 
 ## GPU tests left to the manager
 
-None. This branch is Python-side menu only: no GPU test binary, engine or card run is needed or was run. The
-manager's card checks are unchanged by it. If a card check is ever wanted around the A4 hold, the one thing to
+None.  This branch is Python-side menu only: no GPU test binary, engine or card run is needed or was run, and the
+manager's card checks are unchanged by it.  If a card check is ever wanted around the A4 hold, the one thing to
 look at on hardware is that a GLM setup's screen shows no UD-IQ1_S / UD-IQ2_XXS / UD-IQ3_XXS / UD-IQ4_XS row
-(tools/test_maya_models.py:55 pins it CPU-side, passing); the tree's per-backend state words on real cards are
-the catalog's verdicts, untouched by this branch.
+(tools/test_maya_models.py:55 pins it CPU-side, passing).
+
+## Notes (no action required)
+
+- The items left to Ken are disclosed and frozen, unchanged by this review: the MENU-TEXTS GLM appendix texts
+  (two UD-IQ picks, "unsloth (12 files)", the four held quants' branch rows) are stale against the held tree -
+  Ken's call (re-record against the held tree, or lift A4; FIX-REPORT.md:138-143, 286-289); the all-front refusal
+  quote (the code at saguaro.py:6628 prefixes "every file of", noted in the doc beside the place); the MODELS.md
+  qualification (lifting A4 takes it out with it; FIX-REPORT.md:280-285).
+- tools/test_models_doc.py and tools/test_docs_new_engines.py read docs/MODELS.md but are not item-4 modules (the
+  plan names the setup/menu/download/update tests); the branch's MODELS.md change is purely additive (+159/-0) and
+  carries none of their assertions' risk patterns (analysis above), so they are unaffected without a run.
+- Push: not done - the manager's job (REVIEW-BRIEF); the branch's commits on the local branch satisfy the plan.
