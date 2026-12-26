@@ -19245,7 +19245,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // and the line read "parked in 0 ms" where the conversation only lived on, saved on disk)
         auto persist_slot = [&](int b, bool from_this_slot, const std::vector<int32_t>& next, bool exiting,
                                 const char* why, bool ram = false, bool light = false, bool turn = false,
-                                bool eidle = false, int* skip = nullptr) -> bool {
+                                bool eidle = false, int* skip = nullptr,
+                                const std::vector<ImgKey>* next_imgs = nullptr) -> bool {
             strata::obs::BatchStallPhase _stp(stall_watch, "save a slot's conversation");   // PLAN-no-hard-stalls: phase marker
             if (!(sdir || (ram && conversations.enabled())) || b < 0 || b >= (int) bs.size()) return true;
             BSlot& sl = bs[(size_t) b];
@@ -19256,7 +19257,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if ((int) c != b && ((bs[c].cached && !bs[c].img) ||
                                      (!exiting && bs[c].active && !bs[c].tainted && !bs[c].img)))
                     others.emplace_back(&bs[c].ids, &bs[c].imgs);
-            if (!turn && !strata::program::slot_persist_wanted(sl.cached && !sl.active, from_this_slot, sl.ids, sl.imgs, next, others))
+            static const std::vector<ImgKey> no_next_imgs;
+            if (!turn && !strata::program::slot_persist_wanted(sl.cached && !sl.active, from_this_slot, sl.ids, sl.imgs, next,
+                                                               next_imgs ? *next_imgs : no_next_imgs, others))
                 return true;
             // evict-skip-saved: before writing for an eviction / slot overwrite / park-to-disk, skip the write when
             // the conversation's newest saved copy (its turn save's file) already holds exactly these ids - the
@@ -20882,7 +20885,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     !(strata::program::slot_ids_continue(next, sl.ids) && own_pics(sl.imgs, sl.ids.size()))) {
                     if (!pipe_drain()) return AdmEnd::fatal;
                     if (saved.serial != 0) conversations.guard(saved.serial);   // (it must not make room for this one)
-                    persist_slot(b, from_this, next, false, "another conversation takes the slot", true);
+                    persist_slot(b, from_this, next, false, "another conversation takes the slot", true, false, false,
+                                 false, nullptr, &j.imgs);
                     if (saved.serial != 0) conversations.unguard();
                 }
             }
