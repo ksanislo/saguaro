@@ -1,39 +1,38 @@
-# Review: numa-test-load-142
+# Review: gate-only-142
 
 MERGE-WITH-NITS
 
-Diff reviewed: `9cb6cab422e5c77d7732bc7107d986ccca7850fe..HEAD` (2 commits: `e8bb76b691`, `c39191d923`). Only `engines/qfn/src/platform/numa_test.cpp`, `engines/qfn/CMakeLists.txt`, and `REPORT-numa-test-load-142.md` changed.
+Rules checked: none touched
 
 ## Plan conformance
 
-| # | Plan item | Status |
-|---|---|---|
-| 1 | Find the assertion depending on timing / thread placement / page placement | done (`e8bb76b691`: pin before first touch, `engines/qfn/src/platform/numa_test.cpp:61-72`) |
-| 2 | Test the code, not the load: no waits added, no checks removed | done (`e8bb76b691`: all pre-existing CHECKs retained; exact `got[node] == bytes` at `numa_test.cpp:98`; no sleep/retry) |
-| 3 | Run 30 times beside 2 x nproc busy loops, stop them, write the count in the report | done (`c39191d923`, REPORT lines 13-14: 30/30); re-verified by reviewer: fixed 30/30 under 40 loops |
-| 4 | CPU tests that fail without the change | done: reviewer-built baseline from `9cb6cab422` failed 1 of 30 under the same 40-loop load (`got[node] == bytes`, node 1 read 63 MiB); fixed build passed 30/30 |
-| 5 | Finish with `REPORT-numa-test-load-142.md` (20 lines) | done (`c39191d923`: exactly 20 lines) |
+- Plan item 1, `--only` / `--skip-steps` (names checked, gate order kept, `--only soak`/`load` on a non-rc ref): done, commit f4d37ccd16 (`tools/release_gate.py:563-634`, `tools/release_gate.py:657-661`, `tools/release_gate.py:2206-2209`).
+- Plan item 1, a `--only` run recorded partial and never release-ready by itself; passes of the same commit from several runs add up: done, commit f4d37ccd16 (`tools/release_gate.py:2625-2655`, `tools/release_gate.py:2736-2741`, `tools/release_gate.py:2789-2796`, `tools/release_gate.py:2884-2885`, `tools/release_gate.py:2954-2955`).
+- Plan item 2, step script removes `/tmp/<host>.hold` only when this run created it: done, commit d004bd79e1 (`tools/release_gate.py:826-850`, `tools/release_gate.py:799-819`).
+- Plan item 2, same for the P3 exit tool and Paul's hold: done, commit d004bd79e1 (`tools/release_gate.py:2892-2901`, `tools/p3_exit.py:1013-1022`, `tools/nemochonk/nc_cards.py:639-648`, shared helpers `tools/release_gate.py:320-334`); nc_cards/p3_exit inherit the mangonel/mortar fix via `RG._hold_block` / `RG._restore_block`.
+- Do not change what a step tests: done. Default (no `--only`/`--skip-steps`) step names are identical for every host/ref checked against the base commit, and the only script diffs are the mangonel/mortar hold blocks.
+- CPU tests that fail without the change: done (new `OnlySkipSteps` + hold tests; counts verified below).
+- Finish with `REPORT-gate-only-142.md` (20 lines): done, 17 lines, commit 18d2105921.
+- Push step: none in the plan; commits are on the local branch for the manager to push.
+
+## Verification run by the reviewer (CPU only, one module at a time)
+
+- `tools.test_release_gate`: 235 tests OK.
+- `tools.test_p3_exit`: 96 tests OK.
+- `tools/nemochonk/nc_cards.py`: `py_compile` only (its test module is not named by the plan).
+- Python-only change: no HIP/CUDA part, so no HIP syntax check or CUDA build applies.
+- No GPU tests run. Left to the manager: `--only soak` on a commit on a card host; a pre-existing `/tmp/<host>.hold` surviving a live step; the full gate after the change.
 
 ## Findings
 
-No blockers.
+- Minor (nit): the hold take is check-then-touch, not atomic — two runs starting together can both see the file absent, both set `GATE_HOLD_OWNED=1` / report `created`, and the first to finish removes the other's hold (`tools/release_gate.py:844-850`, `tools/release_gate.py:320-334`). This still fixes the reported single-run case; an atomic create (`noclobber` redirect) would close the race.
+- Minor (nit): `tools/nemochonk/nc_cards.py:641-648` Paul-hold change has no test exercising a pre-existing hold (the identical pattern is tested for `release_gate` and `p3_exit`); only `py_compile` was run there.
+- Minor (nit): a `--only` naming every step of a full gate is recorded `partial: True` on its row but `latest_by_host` clears it once the union covers a full gate (`tools/release_gate.py:2649-2651`). Safe — every step did run and pass — but it makes "a `--only` run never makes a version release-ready by itself" depend on the union, not the flag.
+- Minor (nit): stale dry-run wording still says Paul's hold is "touched and removed around each of them" (`tools/release_gate.py:3122-3124`).
+- No correctness bug, lock/threads/stdout, generated-file, secret, out-of-repo-path, or D-069 finding. Existing hold assertions were updated for the new script, not weakened.
 
-### Nits
+## GPU tests left to the manager
 
-- N1: `engines/qfn/src/platform/numa_test.cpp:73-75` — `cpu_set_t now` is read by `CPU_COUNT` even if `sched_getaffinity` fails, because `CHECK` is non-fatal. Initialise with `CPU_ZERO` or guard the readback. Unreachable in practice with the given size, but undefined on that failure path.
-- N2: `engines/qfn/src/platform/numa_test.cpp:71-72` — `pinned = true` is set even when `pin_this_thread` fails, so the restore at `:88`/`:101` runs needlessly (harmless, but the flag should record success). Likewise, if `have_orig` is false (`:66`) a successful pin is never restored; harmless here as the process exits after the loop, but the restore condition hides that.
-- N3: `REPORT-numa-test-load-142.md:14-16` — the claim that the unchanged baseline passed 30/30 under the same load and the historic failure did not reproduce is not reproducible as stated: the reviewer's baseline run failed 1 of 30 (node 1, 63 MiB). Correct the report wording at merge; the fix itself is unaffected.
-- N4: Neighbour claims in `REPORT-numa-test-load-142.md:17` (`numa_cpus_test`, `gpu_numa_test`) were not re-run: the plan names only `platform_numa_test`, and only that module was run, one at a time.
-
-## Checks run by the reviewer (CPU only, no GPU)
-
-- Build: CPU-only CMake configure (`SAGUARO_ENABLE_CUDA=OFF`, `SAGUARO_ENABLE_HIP=OFF`), `platform_numa_test` built with `-j6`, rc 0 (`engines/qfn/CMakeLists.txt:2520` now links the pre-existing `src/platform/numa_cpus.cpp`).
-- `platform_numa_test`: pass alone, pass under `taskset -c 0` (pin correctly skipped for the hidden node, checks still pass), 30/30 under 2 x nproc (40) busy loops, loops stopped afterwards.
-- Baseline (base-commit sources built under `scratch/` only): 29/30 under the same load — the failure the pin removes.
-- CUDA/HIP: no check needed, not deferred. The diff touches no `.cu`/`.cuh`/HIP code and no CUDA target; the only changed target is the CPU-only `platform_numa_test`. The CPU-only `.cpp` files have no HIP part.
-- Feature OFF / production behaviour: no production code changed (test + its CMake line only), so production paths are byte-identical. `serve/qfn_engine.py` untouched.
-- Locks/threads/stdout: single-threaded test, no locks added; `CHECK` writes to stderr and `printf` to stdout as before.
-- No card-product-name decision (D-069 clean); no new absolute paths or secrets (the `/sys` reads are in pre-existing `engines/qfn/src/platform/numa_cpus.cpp`).
-- GPU work left to the manager: none new. Full `ctest` / card runs unchanged.
-
-Rules checked: none touched (SPEC-saguaro.md absent from this worktree; D-069 checked — no card-product decision).
+- `--only soak` on a commit on a card host.
+- A pre-existing `/tmp/<host>.hold` surviving a live step.
+- The full gate after the change.
