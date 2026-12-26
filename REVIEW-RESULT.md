@@ -1,36 +1,39 @@
 MERGE-WITH-NITS
 
-Review of `git diff 9cb6cab422e5c77d7732bc7107d986ccca7850fe..HEAD` (159f8e996e, 84b8faf0f3, 07fe78d92d).
+Rules checked: none touched (SPEC-saguaro.md is not in this worktree; D-069 checked: no card-name decisions in the diff).
 
 ## Plan conformance
 
-| Plan item | Status |
-|---|---|
-| 1. Stop ends a prompt read at its next piece/chunk end, keeps what was read as a cancelled read, saves chats, ends | done (159f8e996e) |
-| 2. Same for a stop while several chats write; no second signal path | done (84b8faf0f3) |
-| CPU tests that fail without the change | done (159f8e996e, 84b8faf0f3) |
-| Finish with REPORT-host-sigterm-142.md (20 lines) | done (07fe78d92d, 20 lines) |
-
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not in this worktree; VER-6 format followed)
-
-## Verification run by reviewer
-
-- `host_loop_test` built and run (host + fake-device seats): OK, rc=0.
-- HIP `-fsyntax-only` (gfx1201, syntax toolchain, via tools/hip_syntax_check.py configure) on the changed HIP/C++ units only: `models/nemochonk/model/nc_model.cpp` OK, `runtime/sched/src/host_loop.cpp` OK.
-- CUDA build of the changed targets only (`saguaro_host`, `nemochonk_model`, nvcc 13.1, `-DCMAKE_CUDA_ARCHITECTURES=80`): rc=0. sm61/sm70 are rejected by nvcc 13.1, so 80 was used for the compile check; no GPU was loaded.
-- GPU tests left to the manager (as in the report): NemoChonk SIGTERM mid-read on a real card, Glimmer beside reads.
+| # | Plan item (PLAN-longctx-needle-words-142.md:4-6, ref/FOLLOWUPS-141.md:129) | Status |
+|---|---|---|
+| 1 | On a miss, print and save the answer and history | done (base 314fb8da11; tools/qwen4/long_ctx_check.py:391-409, 446) |
+| 2 | Ask again live on a miss | done (base 314fb8da11; tools/qwen4/long_ctx_check.py:438-454) |
+| 3 | Ask again on a fresh server on a miss | done (base 314fb8da11; gate fixed by 5c8a6620d1, tools/qwen4/long_ctx_check.py:426-435, 787) |
+| 4 | Tell a refusal from lost context | done (5c8a6620d1, tools/qwen4/long_ctx_check.py:375, 412-423) |
+| 5 | Plant a plain project fact, not a secret-looking plant; fix gate callers' wording | done (plant in base 314fb8da11; callers f206a5d4a7, tools/nemochonk/nc_g2.py:24,103,118 and tools/nemochonk/nc_cards.py:11,511,528) |
+| 6 | Fake-server tests: right answer, refusal, lost needle, wrong needle, a server that ends | done (pre-existing plus 136d28a494: tools/qwen4/test_long_ctx_check.py:766, 774, 789, 806, 814) |
+| 7 | REPORT-longctx-needle-words-142.md: what changed (file:line), test counts, what still needs a card | done (51aa70fb29) |
 
 ## Findings
 
-No correctness bugs found. Feature-off behaviour is unchanged: `stop_` is false until `quit()`, `NcModel::prefill` only adds a flag load per pass (models/nemochonk/model/nc_model.cpp:2477), and `read_ended` uses `reading_.n` when `!stopped` (runtime/sched/src/host_loop.cpp:725). The single watcher path is untouched (app/model_host/stop_signals.hpp:29-41, app/model_host/host_main.cpp:1031-1036); `quit()` only sets the atomic before taking `mu_` (runtime/sched/src/host_loop.cpp:163-170), so no nested-lock issue. `serve/qfn_engine.py` untouched. No outside-repo paths or secrets in the diff.
+### Nit
 
-Nits:
+- The `--prepared-session` ctx-file item still gets only the live retry (tools/qwen4/long_ctx_check.py:811-823); `fresh_retry_due` is used only in `grow_item` (tools/qwen4/long_ctx_check.py:787). The coder flags this as an open question (REPORT-longctx-needle-words-142.md:44-47), with a stated reason (a restart there would be followed by the restore item's restart). This predates the branch and was not one of the two faults the second look listed (docs/research/SECOND-LOOKS-142.md:127-130), so it does not block this change; the manager/Ken should confirm it is intended or extend the gate to it.
 
-- `HostLoop::~HostLoop` (runtime/sched/src/host_loop.cpp:116-126) does not clear the model's `stop_flag_` pointer set in the constructor (runtime/sched/src/host_loop.cpp:60). Harmless today (the loop outlives use in host_main and in the tests, and a new loop re-points it), but a model reused after its loop would hold a dangling pointer.
-- `NcModel::prefill`'s early stopped return (models/nemochonk/model/nc_model.cpp:2477-2478) skips the trailing `stepped_` event wait; the wait is deferred to the next pass's `event_host_wait`, and the quit path exits anyway. Safe, but worth a comment if a non-quit caller ever uses the flag.
-- `quit_cases`' first case (app/model_host/tests/host_loop_test.cpp, SlowModel) does not exercise the stop flag (SlowModel ignores it; it covers the pre-existing chunk-end cancel). The stop-flag path is really exercised by `quit_between_pieces_case`, which also proves reuse of the kept piece (`reused == 7`).
+### Checked, no finding
 
-## Deferred / disclosed by coder, accepted
+- Fresh-retry gate (tools/qwen4/long_ctx_check.py:426-435): `diag` is only built on a needle-gone first miss (tools/qwen4/long_ctx_check.py:444-454), so the `live_err` branch cannot fire on a pass; a live `finish=length` verdict and a live recall no longer trigger a fresh ask, and a dead live retry now does — exactly the second-look fault (docs/research/SECOND-LOOKS-142.md:129-130).
+- `REFUSAL_RE` (tools/qwen4/long_ctx_check.py:375): "don't know"/"do not know" no longer count as refusals in either spelling; "can't"/"won't"/"unable to" etc. still do. A miss stays a FAIL either way (tools/qwen4/long_ctx_check.py:412-423, 496-499).
+- Pass paths are unchanged: `grow_item` only consults `fresh_retry_due` when `not ok` (tools/qwen4/long_ctx_check.py:787), and `needle_turn_with_live_retry` returns `diag=None` on a pass or a self-diagnosing verdict (tools/qwen4/long_ctx_check.py:444-445). No feature flag is involved.
+- Tests really exercise the change: `test_a_wrong_needle_is_a_miss_and_is_saved` (tools/qwen4/test_long_ctx_check.py:774) asserts the wrong answer, exactly two needle requests, stdout and the saved JSON; `test_a_server_that_ends_after_the_first_miss` (tools/qwen4/test_long_ctx_check.py:789) asserts `live_err`; `test_fresh_retry_due_only_for_needle_gone_or_a_dead_live_retry` (tools/qwen4/test_long_ctx_check.py:806) pins the new gate; the `miss_then_end` FakeServer mode guards `stop()` against a second call (tools/qwen4/test_long_ctx_check.py:544-549). No assertion was weakened; the only changed expectation is the renamed fixture string in tools/nemochonk/test_nc_cards.py:209-210, matching the new success wording.
+- No locks, threads or stdout interleaving are added to production code (the only new thread is the FakeServer shutdown in tests). No generated file was touched (serve/qfn_engine.py unchanged). No paths outside the repo and no secrets in the diff; the remaining "vault code" mentions are historical comments or unrelated tools, not gate callers.
+- Python only: no CUDA or HIP source was touched, so no CUDA build or HIP syntax check applies.
 
-- Client cancels (bstop) still wait for the current prefill chunk; only `quit()` raises the flag. The plan's scope is the SIGTERM/quit signal, and this is disclosed in REPORT-host-sigterm-142.md:19-20.
-- Other families (GLM, DS4, QFN) ignore the flag and end at call end, per the interface contract (include/saguaro/model/model.hpp:480-483); only NemoChonk's multi-pass prefill needed the check.
+## Tests run (CPU only, one module at a time)
+
+- `tools.qwen4.test_long_ctx_check`: 48 tests OK (43 before, +5 new, matching the coder's report).
+- `tools.nemochonk.test_nc_cards`: 51 tests OK.
+- `test_a_server_that_ends_after_the_first_miss` re-run 20 times: OK each time (no shutdown race observed).
+- `tools/review_lint.py` run on this review: OK.
+
+No GPU, CUDA/HIP test binary, engine or `nvidia-smi` was run. The live card run (real needle miss, print/save and retries on a real server) remains for the manager, as listed in REPORT-longctx-needle-words-142.md:41-43.
