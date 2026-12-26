@@ -97,7 +97,7 @@ this diff. No required step was unreachable, so no `BLOCKED.md`.
 | PLAN:4 switch-off and other card classes (sm_61, HIP, Metal) | done (`:52-57`) |
 | PLAN:4 memory freed or lent while a recorded step still uses it | done (`:54-57`: no new buffer) |
 | PLAN:4 whether each test would fail without the change | done (`:73-82`, M4 loosening flagged) |
-| PLAN:4 what is missing before it can be on by default | done (`:84-89`; F3 precondition removed) |
+| PLAN:4 what blocks default-on | done (`:84-89`; F3 precondition removed) |
 | PLAN:5 `docs/research/NC-SPEED2-REVIEW-142.md`, at most 100 lines, verdict first, faults next | done (100 lines, verdict `:3`, faults `:8-42`) |
 | PLAN:5 `REPORT-nc-speed2-review-142.md`, 10 lines | done (10 lines; two stale lines - nit 1) |
 
