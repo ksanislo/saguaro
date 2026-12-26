@@ -11,6 +11,7 @@
 #include "saguaro_qfn/core/host_ring.hpp"   // P125z2: the silent host-range event ring (pins, unpins, bound failures)
 #include "saguaro_qfn/core/host_grow_room.hpp"
 #include "saguaro_qfn/core/kv_host_growth.hpp"
+#include "saguaro_qfn/core/conversation_buffer.hpp"   // ram-after-long-chat-142: anon_resident_bytes() for the trim step's RssAnon line
 #include "saguaro_qfn/core/kv_resident_elastic.hpp"   // SAGUARO_KV_RESIDENT_ELASTIC: the window's pure sizing arithmetic
 #include "saguaro_qfn/core/vram_policy.hpp"           // the card's paging floor (the window's fresh-VRAM cap)
 #include "saguaro_qfn/core/layer.hpp"
@@ -1881,63 +1882,94 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
         return false;
     }
 }
+// ram-after-long-chat-142 (amd-host-trim-fix): the bounded steps repeat until the ask is covered - the
+// grow-524k rule for the grow (qsa_host_grow's loop above), ported to the trim.  A park's trim used to give
+// back ONE bounded step and leave the rest to "the next trim" (hang-2111 follow-up 2's note in the step below)
+// - but for a parked slot there IS no next trim: elastic_idle skips a slot once its ring is at the keep and
+// skips host-only slots outright (generate.cpp's elastic_idle), and every park path fits a state exactly once.
+// So a finished long chat's K/V stayed pinned and resident under the ledger's give-back line (mortar's RX 9070
+// XT soak: K/V -3.18 GiB, RssAnon flat - docs/research/RAM-AFTER-LONG-CHAT.md).  Each step is still one bounded
+// give-back; the pool lock and the card's quiet drop between the steps, so decode runs between them (hang-2111)
+// and each finished step beats the watchdog (host_prefix_reregister_locked's progress_beat).  With
+// SAGUARO_DEBUG_VA=1 each step also says RssAnon before and after it - the deciding line for the card check.
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     if (st.host_elastic < 0) return 0;
-    const strata::core::QuietDevice quiet(host_pool_dev(st));   // (before the locks: the serving thread wants them too)
-    if (!quiet.ok()) return 0;
-    std::lock_guard<std::mutex> lk(g_host_mu);
-    HostPool& p = *g_host_pools[(size_t) st.host_elastic];
-    const int64_t pages = kv_host_pages_for(cells, p.page_size);
-    if (p.prefix) {   // give the prefixes back to the step the conversation still needs (P124e); same ownership
-                      // rule as the grow above: park/reset/end run on the thread that launches this state's copies
-        // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB
-        // (the give-back re-registers the prefix; a whole conversation's worth at once stopped the card just the
-        // same).  The remainder goes at the next trim, so decode runs between them.
-        const int64_t keep = kv_host_bounded_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit,
-                                                        host_pin_step_pages(p));
-        if (keep >= p.backed) return 0;
-        // P125z2 Part 1: exclusive first, then the device sync: no enqueue may reach the bytes being given back,
-        // in flight or about to start.  The remap moves (or shortens) the prefix, so the epoch always bumps -
-        // graphs baked against the old extent re-capture rather than write past the smaller mapping.
-        host_pool_quiesce(p);   // nothing on the card may still read or write the bytes given back
+    uint64_t gave = 0;   // (summed under the lock: between two steps another pool may grow the shared count)
+    int64_t want = -1;   // the full ask's keep in pages (kv_host_trim_pages at entry; -1: not read yet)
+    for (;;) {
+        const strata::core::QuietDevice quiet(host_pool_dev(st));   // (before the locks: the serving thread wants them too)
+        if (!quiet.ok()) break;
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        HostPool& p = *g_host_pools[(size_t) st.host_elastic];
+        const int64_t pages = kv_host_pages_for(cells, p.page_size);
+        if (want < 0) want = kv_host_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit);
         const uint64_t before = g_kv_host_bytes.load();
-        bool ok = false;
-        (void) host_prefix_reregister_locked(p, keep, ok, false);   // a trim is not a growth step (no announce)
-        p.gate.backed.store(p.backed * p.page_size, std::memory_order_release);   // the new (smaller) bound
-        strata::core::host_gate_unlock(p.gate, /*bump=*/true);
-        if (!ok)   // the smaller prefix was refused: the fallback left the copy standing on MORE pages than the
-                   // park needs (or none) - the conversation keeps running, but the room did not come back (nit)
-            std::fprintf(stderr, "saguaro: KV streaming: giving K/V pages back failed to re-register the smaller "
-                                 "prefix; the copy keeps what it could (%.2f GiB pinned for K/V in all)\n",
+        const double rss0 = va_debug_on() ? (double) anon_resident_bytes() / 1048576.0 : 0.0;
+        bool done = false;
+        if (p.prefix) {   // give the prefixes back to the step the conversation still needs (P124e); same ownership
+                          // rule as the grow above: park/reset/end run on the thread that launches this state's copies
+            // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB
+            // (the give-back re-registers the prefix; a whole conversation's worth at once stopped the card just the
+            // same).  The remainder goes at the next round of this call's loop, so decode runs between them.
+            const int64_t keep = kv_host_bounded_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit,
+                                                            host_pin_step_pages(p));
+            if (keep >= p.backed) break;   // nothing to give (the ask is at or under the keep): done
+            // P125z2 Part 1: exclusive first, then the device sync: no enqueue may reach the bytes being given back,
+            // in flight or about to start.  The remap moves (or shortens) the prefix, so the epoch always bumps -
+            // graphs baked against the old extent re-capture rather than write past the smaller mapping.
+            host_pool_quiesce(p);   // nothing on the card may still read or write the bytes given back
+            bool ok = false;
+            (void) host_prefix_reregister_locked(p, keep, ok, false);   // a trim is not a growth step (no announce)
+            p.gate.backed.store(p.backed * p.page_size, std::memory_order_release);   // the new (smaller) bound
+            strata::core::host_gate_unlock(p.gate, /*bump=*/true);
+            if (!ok) {   // the smaller prefix was refused: the fallback left the copy standing on MORE pages than the
+                         // park needs (or none) - the conversation keeps running, but the room did not come back (nit)
+                std::fprintf(stderr, "saguaro: KV streaming: giving K/V pages back failed to re-register the smaller "
+                                     "prefix; the copy keeps what it could (%.2f GiB pinned for K/V in all)\n",
+                             (double) g_kv_host_bytes.load() / 1073741824.0);
+                done = true;
+            } else {
+                done = p.backed <= want;   // covered: the bounded steps reached the ask's keep
+            }
+        } else {
+            // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB of pieces
+            // (the unpins are per-piece, so this bounds the call's work directly; the prefix path above caps its keep
+            // instead).  A whole step's worth even when the step is under the growth unit (progress: a trim that gives
+            // nothing back re-does the same unregistration for nothing).  The remainder goes at the next round of this
+            // call's loop.
+            // (Review N1: this is the bounded trim INLINE, not kv_host_bounded_trim_pages's answer - the give-back is
+            // not rounded down to whole growth units first.  host_pieces rounds the target up to a whole step
+            // (kv_host_pieces, kv_host_growth.hpp), so the unpin target lands where the helper's whole-step rounding
+            // lands; the inline form bounds the per-piece unpin loop directly.  tools/test_hang_2111_bounded_steps.py
+            // pins this wiring.)
+            const int64_t step_pages = host_pin_step_pages(p);
+            const int64_t pin_pages = step_pages > 0
+                ? std::max(pages, pieces_backed_cells(p) / p.page_size - std::max(step_pages, p.unit))
+                : pages;
+            bool more = false;
+            for (size_t i = 0; i < p.per.size(); ++i) more = more || p.pinned[i] > std::max<int64_t>(1, host_pieces(p, i, pin_pages));
+            if (!more) break;   // nothing to give: done
+            // P125z2 Part 1: exclusive first (no new enqueue against the pieces being given back), then the device sync
+            // drains the queued writers; the pieces' unregistration moves no base, but the range shrinks and the epoch
+            // bumps so a replayed graph re-checks its backed bound.
+            host_pool_quiesce(p);   // nothing on the card may still read or write the pages given back
+            host_unpin_locked(p, pin_pages);
+            p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
+            strata::core::host_gate_unlock(p.gate, /*bump=*/true);
+            strata::core::progress_beat();   // hang-2111: a finished give-back step beats (the prefix cycle's note)
+            done = pieces_backed_cells(p) / p.page_size <= want;
+        }
+        gave += before - g_kv_host_bytes.load();
+        if (va_debug_on())
+            std::fprintf(stderr, "saguaro va: trim step dev %d: RssAnon %.1f -> %.1f MiB, %s (%.2f GiB pinned for "
+                                 "K/V in all)\n", p.dev, rss0, (double) anon_resident_bytes() / 1048576.0,
+                         done ? "the trim is done" : "another bounded step follows",
                          (double) g_kv_host_bytes.load() / 1073741824.0);
-        return before - g_kv_host_bytes.load();
+        if (done) break;
+        // (the pool lock and the card's quiet drop here - the next bounded step is the next round's, and decode
+        //  runs between them, as hang-2111 follow-up 2 requires)
     }
-    // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB of pieces
-    // (the unpins are per-piece, so this bounds the call's work directly; the prefix path above caps its keep
-    // instead).  A whole step's worth even when the step is under the growth unit (progress: a trim that gives
-    // nothing back re-does the same unregistration for nothing).  The remainder goes at the next trim.
-    // (Review N1: this is the bounded trim INLINE, not kv_host_bounded_trim_pages's answer - the give-back is
-    // not rounded down to whole growth units first.  host_pieces rounds the target up to a whole step
-    // (kv_host_pieces, kv_host_growth.hpp), so the unpin target lands where the helper's whole-step rounding
-    // lands; the inline form bounds the per-piece unpin loop directly.  tools/test_hang_2111_bounded_steps.py
-    // pins this wiring.)
-    const int64_t step_pages = host_pin_step_pages(p);
-    const int64_t pin_pages = step_pages > 0
-        ? std::max(pages, pieces_backed_cells(p) / p.page_size - std::max(step_pages, p.unit))
-        : pages;
-    bool more = false;
-    for (size_t i = 0; i < p.per.size(); ++i) more = more || p.pinned[i] > std::max<int64_t>(1, host_pieces(p, i, pin_pages));
-    if (!more) return 0;
-    // P125z2 Part 1: exclusive first (no new enqueue against the pieces being given back), then the device sync
-    // drains the queued writers; the pieces' unregistration moves no base, but the range shrinks and the epoch
-    // bumps so a replayed graph re-checks its backed bound.
-    host_pool_quiesce(p);   // nothing on the card may still read or write the pages given back
-    const uint64_t before = g_kv_host_bytes.load();
-    host_unpin_locked(p, pin_pages);
-    p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
-    strata::core::host_gate_unlock(p.gate, /*bump=*/true);
-    strata::core::progress_beat();   // hang-2111: a finished give-back step beats (the prefix cycle's note)
-    return before - g_kv_host_bytes.load();
+    return gave;
 }
 uint64_t qsa_host_backed_bytes(const QsaState& st) {
     if (st.host_elastic < 0) return 0;
