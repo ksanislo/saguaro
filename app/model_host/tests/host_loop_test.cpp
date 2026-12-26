@@ -483,6 +483,91 @@ void memory_cases(bool device) {
     }
 }
 
+// SAGUARO_HOST_WAIT_ON_SHORTFALL: past the floor a chat holds its row and retries, past the old stuck_ms too;
+// only length at max_context, a cancel, or a need that is not a memory shortage (a prompt past the context)
+// ends it.  The Rig's stuck_ms is 60 ms, so every capped wait below runs longer than it: without the switch
+// these answers end "memory" and the checks fail.
+void wait_shortfall_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), wait on shortfall" : "host seat, wait on shortfall";
+    const auto p1 = prompt_of(31, 20), p2 = prompt_of(32, 24), p3 = prompt_of(33, 22);
+    auto set = [](conv::StoreConfig&, sched::HostConfig& hc) { hc.wait_on_shortfall = true; };
+    auto drive = [](Rig& r, int ms) {   // step, sleeping, for about ms - past stuck_ms (60) and retry_ms (5)
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < ms)
+            r.loop->step(), std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    auto until_held = [&](Rig& r, int slot) {
+        for (int i = 0; i < 2000 && !r.ev.s[slot].held; ++i)
+            r.loop->step(), std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(r.ev.s[slot].held);
+    };
+    {   // waits, gets room, goes on: a new chat holds beside a running one, past stuck_ms, then both finish
+        Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        r.submit(0, p1, 300);
+        for (int i = 0; i < 100; ++i) r.loop->step();
+        r.mem->cap = r.mem->card;
+        r.submit(1, p2, 5);
+        until_held(r, 1);
+        drive(r, 120);
+        CHECK(r.ev.s[1].held && r.ev.s[1].toks.empty() && r.ev.s[1].finish.empty() && r.ev.s[1].error.empty());
+        CHECK(r.loop->stats().memory_ends == 0);
+        r.mem->cap = SIZE_MAX;
+        r.run();
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p1, 300) && r.ev.s[1].toks == toy::toy_greedy(p2, 5));
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[1].finish == "length" && r.loop->stats().memory_ends == 0);
+    }
+    {   // never gets room: alone, capped, it still waits after stuck_ms - no "memory" end, no idle loop
+        Rig r(device, 2, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        r.submit(0, p1, 300);
+        while (r.ev.s[0].toks.size() < 40) r.loop->step();
+        r.mem->cap = r.mem->card;
+        until_held(r, 0);
+        drive(r, 150);
+        CHECK(r.ev.s[0].finish.empty() && r.ev.s[0].error.empty() && r.ev.s[0].held && !r.loop->idle());
+        CHECK(r.loop->stats().memory_ends == 0);
+        r.mem->cap = SIZE_MAX;
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].toks == toy::toy_greedy(p1, 300) &&
+              r.loop->stats().memory_ends == 0);
+    }
+    {   // cancelled while waiting: the cancel, not the shortfall, ends it
+        Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        r.submit(0, p1, 300);
+        while (r.ev.s[0].toks.size() < 40) r.loop->step();
+        r.mem->cap = r.mem->card;
+        until_held(r, 0);
+        drive(r, 80);
+        CHECK(r.ev.s[0].finish.empty());
+        r.loop->cancel(0);
+        r.loop->step();
+        CHECK(r.ev.s[0].finish == "cancel" && r.loop->idle() && r.loop->stats().memory_ends == 0);
+    }
+    {   // two (three) chats waiting: the card refuses every allocation, so pausing one frees nothing
+        // usable - all hold, past stuck_ms, and all go on whole once it answers again
+        Rig r(device, 3, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        const std::vector<int32_t> p[3] = {p1, p2, p3};
+        for (int s = 0; s < 3; ++s) r.submit(s, p[s], 300);
+        for (int i = 0; i < 2000 && (r.ev.s[0].toks.size() < 40 || r.ev.s[1].toks.size() < 40 || r.ev.s[2].toks.size() < 40); ++i)
+            r.loop->step();
+        r.mem->short_ = true;
+        for (int s = 0; s < 3; ++s) until_held(r, s);
+        drive(r, 120);
+        for (int s = 0; s < 3; ++s) CHECK(r.ev.s[s].finish.empty() && r.ev.s[s].error.empty() && r.ev.s[s].held);
+        CHECK(r.loop->stats().memory_ends == 0 && r.loop->stats().paused > 0);
+        r.mem->short_ = false;
+        r.run();
+        for (int s = 0; s < 3; ++s)
+            CHECK(r.ev.s[s].finish == "length" && r.ev.s[s].toks == toy::toy_greedy(p[s], 300));
+        CHECK(r.loop->stats().memory_ends == 0);
+    }
+    {   // nothing can ever make room: a prompt past max_cells is refused at admission, never held, never waited
+        Rig r(device, 1, 0, 4, 64, "", 7, -1, /*max_cells=*/32, nullptr, 2048, set);
+        r.submit(0, prompt_of(51, 32), 5);
+        r.run();
+        CHECK(r.ev.s[0].finish == "error" && !r.ev.s[0].error.empty() && !r.ev.s[0].held && r.loop->idle());
+    }
+}
+
 // The session folder's disk stands still: the other chats do not.
 void disk_cases(bool device) {
     g_seat = device ? "device seat (gpu::fake), disk" : "host seat, disk";
@@ -1359,7 +1444,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), disk_cases(d), move_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), disk_cases(d), move_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;

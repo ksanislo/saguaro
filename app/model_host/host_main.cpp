@@ -928,6 +928,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
     const int best = model->read_chunk();   // known once the weights are bound
     if (const char* v = std::getenv("SAGUARO_STEP_LANES")) hc.lanes = std::atoi(v);   // 1: one step at a time (tests)
+    if (const char* v = std::getenv("SAGUARO_HOST_WAIT_ON_SHORTFALL"); v && v[0] == '1') {
+        hc.wait_on_shortfall = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_WAIT_ON_SHORTFALL is on: a chat short of memory holds its row and "
+                             "retries instead of ending for memory\n");
+    }
     const int chunk = a.chunk > 0 ? a.chunk : best > 0 ? best : 512;
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     if (hc.chunk < chunk)
