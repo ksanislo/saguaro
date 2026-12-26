@@ -10,6 +10,9 @@ option is off unless the host sets it.
 
 - `docs/design/DS4-ON-HOST.md`: who does what, what the host lacks, the units left.
 - `src/ds4/ds4_module_warm.cpp`: moved out of `ds4_main.cpp` unchanged, so the engine links without that main.
+- `src/ds4/ds4_startup.{hpp,cpp}` (unit 1b): the per-architecture defaults, NUMA policy, cuBLAS setting, shipped expert
+  profile and module reserve, moved out of `ds4_main.cpp` as they were. Both programs call them.
+- `src/ds4/ds4_work_mem.hpp`: the bytes of the engine's own buffers, for the plan. `bind()` prints planned against loaded.
 - `src/ds4/ds4_model.{hpp,cu}`: `Options::host_state`, `host_layout()`, `seq_attach()`, `seq_tail()`, `host_settle()`,
   `logits_row()`. A conversation's rings, compressed rows and index keys live in the host's regions. No kernel was
   copied and no K/V format changed.
@@ -24,35 +27,47 @@ Refused by name: more than one card, tensor parallelism, drafts, pictures, ERNIE
 
 ## Checked (CPU only)
 
-- `ds4_pack_test` (new): 1,458 checks, 0 failed. Sizes, layout, declaration, seven refusals, and the state through the
+- ctest on the CPU build: 47 of 47 pass (every `ds4_*` test, with `ds4_host_plan`, and the five `host_*` / scheduler unit
+  tests). `host_e2e_py` and `host_fake_cards_py` (the other families through the changed host, on fake cards) pass too.
+- `ds4_pack_test` covers sizes, layout, declaration, the buffer sizes, the refusals by name, and the state through the
   host's Store: grown, parked, saved, loaded by a second store, every byte back.
-- `ds4_spec_test`, `ds4_mem_route_test`, `ds4_describe`: pass. All four were built and run by hand with g++, not by
-  ctest: the CPU build had not finished.
-- `saguaro-model --plan --family ds4`: answers on gpu::fake cards for the made-up pack (24 GiB card, 1M context, 2
-  chats: valid), and two cards are refused by name. Run through the host's own `host_main` with a small main; the ctest
-  `ds4_host_plan` that does the same with `saguaro-model-fake` is registered but not run.
-- CUDA (sm_75): `ds4_model.cu` and `ds4_runtime.cpp` compile, no warnings; the 17 engine symbols the family needs are
-  all defined in `ds4_model.cu.o`. **`maya-ds4` and `saguaro-model` were not linked:** the kernel library was still
-  building. A configure with `SAGUARO_HOST_DS4=ON` succeeds; that link is untried.
-- HIP: `tools/hip_syntax_check.py`'s own steps over the changed files only (gfx1201): 7 of 7 compiles clean.
+- CUDA (sm_75), with `SAGUARO_HOST_DS4=ON`: **`saguaro-ds4` and `saguaro-model` both
+  link**, the engine inside the second. Neither program was started.
+- HIP: `tools/hip_syntax_check.py`'s own steps over the changed files only (gfx1201): clean, this round's files too. Nothing was linked for HIP.
 
 ## Not proven
 
 - Any answer, speed or memory figure on a card.
 - That the engine never reads past the rows a region holds. The parts are sized to the rows it writes.
-- The work-buffer estimate of 1.5 GiB in the plan is a guess until a card run prints the real figure.
+- The buffer sizes in the plan against a real load. They are a second copy of the engine's lists, checked by reading; the
+  load line will say. cuBLAS's workspace and the kernels' code are not in them.
 - The engine sizes its experts from free VRAM, not from the plan's slots; the host may print "PAST THE PLAN".
-- The host's plan does not count the experts' RAM copy.
-- bind() does not yet apply the per-architecture defaults, the NUMA policy or the shipped expert profile that
-  `ds4_main.cpp` does, so speed is not comparable until unit 1b.
+- The RAM kept for parked conversations now leaves out the experts (`cache_rest_in_ram`, a shared-file change only DS4
+  turns on). That line runs only with a real card, so it is compiled, not run. The plan counts every expert at the
+  largest one's size: 174 GB for GSQ-RCO's 149 GB, so it errs on the safe side.
+- The start-up defaults through `bind()`: compiled, not run. `CUDA_MODULE_LOADING` set there comes too late on the host
+  (only `DS4_MODULE_WARM` and `DS4_READ_HELP` want it, both off).
 
-## Card test (one card; needs a DeepSeek-V4.1 pack, none is on mangonel's disk today)
+## The packs on mangonel (listings and headers read only)
+
+The first report said there was none; that was wrong. Four V4.1-Flash GGUF packs lie in `/data/llm/models/`:
+`DeepSeek-V4.1-Flash-1017-GSQ-RCO` (weights ~155 GB, Engram 111 GB) and the larger Maya-S-IQ2_XXS, UD-IQ2_XXS and UD-Q2_K_XL.
+**Use GSQ-RCO with its `pack-maya`:** the smallest, served in production before, no drafter in it.
+
+Its `ds4.txt` names `/opt/llm/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO` as the weights' folder, which no longer exists.
+Before the test that path needs a link to the ZFS folder (slow load), or the weights copied to the NVMe with the Engram
+file linked (204 GB free, the whole model is 266 GB). Nothing was linked or copied.
+
+The plan on those real headers with a fake card, 2 chats, 1M context: valid on 16 GB (must 6.56 GiB, state 1.80 GiB, 813 of
+15,360 experts on the card at load) and on 24 GB (1,611 experts). The engine's own buffers are 1,122 MiB of it.
+
+## Card test (one card)
 
     cmake -S . -B build-host -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc \
           -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_HOST_DS4=ON
     cmake --build build-host --target maya-ds4 saguaro-model -j4
     python3 bench/ds4_host_check.py --old build-host/saguaro-ds4 --host build-host/saguaro-model \
-          --pack <model>/maya-ds4 --ids prompt.ids --device 0 --n 128 --out <dir>
+          --pack /data/llm/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/pack-maya --ids prompt.ids --device 0 --n 128 --out <dir>
 
 Layout: one T4 (arch 75) or one P40 (arch 61), `--parallel 2`, 32K context, no drafter. Run it with a prompt of about
 300 ids, then one of about 9,000 (past the read chunk and the 4,096 positions of the engine's own scratch rows).
@@ -63,7 +78,9 @@ Pass rule: exit 0. Every host answer (alone, after another chat, next turn, two 
 run to run, because an expert's sums depend on where it runs. If the two old runs part early, compare KL against the
 old-against-old spread instead. Also check in the host's log: no "PAST THE PLAN" beyond the expert cache, and no error.
 
+Also read the `[ds4] planned / loaded` line: "MORE than planned" means `ds4_work_mem.hpp` misses a buffer.
+
 ## Next unit
 
-1a: the card test above. Then 1b: move the start-up parts of `ds4_main.cpp` (arch defaults, NUMA policy, shipped
-profile) into a file both programs call, and measure speed against `saguaro-ds4`. Then 2: experts give way.
+1a: the card test above, with speed against `saguaro-ds4`. Then 2: experts give way (the plan already says some do at the
+full context; today the engine keeps that room free from the start instead).
