@@ -144,3 +144,146 @@ catalog's verdicts, untouched by this fix.
 - The A4-vs-D-068 scope question (whether "every file of every quant maker" supersedes the hold for the tree)
   stays the manager's if it is ever to be decided the other way; this fix keeps the pin, per the review's
   weight of evidence, and REVIEW-BRIEF routes a pin's weakening to the manager, not the coder.
+
+---
+
+# Round 2 - after REVIEW-RESULT.md (the re-review, VERDICT: FIX-FIRST)
+
+What this round did: read the re-review against PLAN-all-quants-fix-142.md, fixed the FIX-FIRST finding and
+the cheap nits (both Lows), committed each fix, re-ran the one plan-named test module the changes can touch,
+and wrote this section.  Constraints kept: no GPU anything (no CUDA/HIP test binary, no engine, no
+nvidia-smi / rocm-smi load - nothing here needed one); worktree only, relative paths only; no sub-agents;
+temp files and outputs under scratch/; one test module per command, CPU only.
+
+Commits, in order:
+
+| commit | what |
+|---|---|
+| 5945bd2ccf | finding 1 (FIX-FIRST): MENU-TEXTS-142's every stale file:line place re-pointed to HEAD, each verified |
+| 57cb27129f | finding 2 (Low): the experimental negative pin re-added on mm3's tree rows; FIX-REPORT's citation corrected |
+| 8a1a3f94ee | finding 3 (Low): docs/MODELS.md's "Every published file" intro qualified for GLM's held quants |
+| (this section) | round 2's record - FIX-REPORT.md |
+
+## Finding 1 (FIX-FIRST): MENU-TEXTS-142's file:line places were stale - fixed, 5945bd2ccf
+
+The review's fix, taken as written: re-point every place to the current HEAD and verify each; the texts stay
+word for word (PLAN item 3 - Ken's to approve).  Every one of the doc's 27 distinct places was stale and is
+re-pointed: the 24 the review's bullets named wrong, plus three that had also shifted and that the bullets
+did not name (6618 -> 6635 the maker-branch question; 17483 -> 17510 and 17544 -> 17571 the pack menus'
+"all files" rows) - each verified against HEAD at its old line and at its new one.  The doc now holds 28
+distinct places because 10770's two uses point at two different verified lines.
+
+Old -> new, every one verified at HEAD - scratch/verify_places2.py asserts each place's line carries the
+symbol or text the doc claims there, and that no stale place remains (output: "28 distinct places, ALL
+VERIFIED"):
+
+- saguaro.py: 6480->6488 (tree_rec), 6552->6569 (tree_offerable), 6575->6592 (choose_quant_tree, x2),
+  6611->6628 (the all-front refusal), 6618->6635 (the branch question), 6704->6721 (quant_option),
+  6749->6766 (tree_leaf_take), 6796->6813 (tree_route), 6809->6826 (tree_choose, x2), 3001->3002 (GLM's
+  EXL3 gate), 10770->10789 (ds4's gate) and ->10788 (the `offered=` keyword), 12265->12286 (mm3's gate),
+  12759->12777 (qfn_quant_fit), 12823->12853 (qfn's gate), 14238->14265 (qwen4_fit_why), 14298->14328
+  (qwen4's gate), 16069->16100 (ik2's gate), 17483->17510 and 17544->17571 (the "all files" rows),
+  17498->17525 (NemoChonk's gate), 17559->17586 (Glimmer's gate).
+- tools/quant_tree.py: 451->469 (fit_word), 466->484 (state_of), 506->524 (File.row), 530->547 (Tree),
+  783->807 (front_rows), 803->827 (branch_rows).
+
+Three judgement calls inside the review's fix, each verified by reading the code at the line:
+
+- The QFN row's place (12823) goes to 12853 - the gate lambda (`gate=lambda l: qfn_quant_fit(l, gpus, ram)
+  ...`) - not the ~12870 the review's description gestures at (the flat-menu refusal, 12867-12869, unchanged
+  and the same fit line).  Reasons: every other row of the family-gates table points at its gate lambda (the
+  review itself sends Qwen4's - the same structure - to 14328); the original place (1b734e792d:12823) was the
+  tree_choose call, the tree path; and 12853 is where the row's claim ("the flow's own fit line from
+  `qfn_quant_fit`") literally is.
+- ds4's `offered=` mention (10770) goes to 10788, where `offered=own_leaves` literally is; the table's gate
+  row goes to 10789, the gate lambda the review names.  Both lines read and verified.
+- ik2's place (16069, inside ik2_recommend) goes to 16100 - the gate lambda inside choose_ik2_quant that
+  carries the row's own text ("{shown} is not published yet"); the review noted the function starts at 16074.
+
+What did NOT change, per PLAN item 3 and the review: every text, word for word.  The GLM appendix keeps the
+two UD-IQ picks, "unsloth (12 files)" and the four held quants' branch rows - frozen, Ken's call; the
+disclosure in "Notes for Ken / the manager" above stands (now at :138-143, shifted by this round's citation
+fix).  The all-front refusal quote stays as the doc has it; its place moved to 6628 and the discrepancy note
+moved with it - the code there prefixes "every file of", noted in the doc beside the place (REPORT-all-quants-fix-142.md's
+step 3 still discloses it; the report is history and was not touched).
+
+## Finding 2 (Low): the mm3 experimental row-pin and FIX-REPORT's sibling-pin citation - fixed, 57cb27129f
+
+Both of the review's offered actions taken:
+
+- The pin re-added on the tree's rows: test_amd_quants_offered now asserts no front-list row says
+  "experimental" (`assertFalse(any("experimental" in str(r) for r in seen["rows"]), ...)`), mirroring GLM's
+  equivalent pin (tools/test_maya_models.py:92,472).  The review left this as "the manager may want"; it is
+  one line, it passes, and it closes the gap the review names ("no direct pin in this module").
+  tools.test_setup_mm3 re-run with it: 38 OK (scratch/fix2_test_setup_mm3.out, CPU only).
+- The FIX-REPORT citation corrected in place (round 1's finding 5 section, with a correction note below its
+  text): the text_only invariant is pinned by test_amd's check_hip_pc(text_only=False) at
+  tools/test_setup_mm3.py:54 (docstring :47); the experimental negative pin had no direct sibling - the warn
+  patch at :458 is a no-op (it pins "not refused") and test_amd asserts said == [] at :55.  (The review's
+  :457/:56 are each one line off; this report cites the verified lines.)
+
+The text_only pin was NOT re-added to the tree test: the review verifies it as solidly pinned by test_amd
+(:54), and the review itself calls re-adding the dropped pins no loss.
+
+## Finding 3 (Low): docs/MODELS.md's intro over-states for GLM's held quants - fixed, 8a1a3f94ee
+
+- The one-sentence qualification added to the section's static intro - the review's prescribed fix: GLM's four
+  UNLISTED unsloth quants are held out of the setup's offering until part B passes, so the table lists all
+  twelve of GLM's unsloth files while the tree offers eight, and `--model`/`--quant` by name still downloads
+  a held one.  The table itself - the catalog's truth, "every published file" - is right by design and stays.
+- The generated table between the markers: untouched.  tools/gen_models_tree_table.py --write re-run (data
+  only, no GPU, no network) and the git diff holds only the intro sentence: the table regenerates
+  byte-identically.
+- The one-story claim in the tool's own docstring (tools/gen_models_tree_table.py:9-10) is left as is: the
+  review's prescribed fix is scoped to the intro and a line to Ken, not the tool.
+- The line to Ken the review asked for: "Notes for Ken (round 2)" below.
+
+## Notes (no action required) - round 1's skip-reason misstatement
+
+Round 1's FIX-REPORT.md:98 (now :105, the "Plan item 4" table's test_setup_qfn row) gives the pre-existing
+skip's reason as "the three serve.server tests skip without the .venv packages".  The review corrects it:
+the actual skip is the worktree-local ref/ folder test - "ref/ is not in the checkout" (base d4bdf7d066's
+tools/test_setup_qfn.py:1822; current tools/test_setup_qfn.py:1837, ref/live-ud-q4.json).  The review marks
+this no action required; the historical line is left and the correct reason is recorded here.
+
+## Plan item 4 (tests) after round 2
+
+- The only code file round 2 changed is tools/test_setup_mm3.py; its module was re-run, one per command, CPU
+  only: 38 OK including the re-added pin (scratch/fix2_test_setup_mm3.out).
+- The other three changed files are documents.  The review ran all 37 item-4 modules green at HEAD one commit
+  before round 2 (REVIEW-RESULT's table, scratch/review2/), and no plan-named module can be affected by a
+  prose change: no test reads docs/research/MENU-TEXTS-142.md at all (verified by grep over tools/, serve/
+  and saguaro.py), and the only plan-named module naming docs/MODELS.md (tools/test_setup_quant_choices.py)
+  hardcodes its tokens and runs the parser - its MODELS.md mentions are comments.  The two out-of-scope docs
+  tests (tools/test_models_doc.py, tools/test_docs_new_engines.py) only assertIn-check the page's text and
+  round 2's edit only adds prose; they are not item-4 modules (the plan names the setup/menu/download/update
+  tests) and were not run.
+
+## HIP / CUDA
+
+No HIP part and no CUDA target: the branch's diff against the base (d4bdf7d066..HEAD, re-checked after round
+2's commits) holds no file outside .py/.js/.css/.json/.md, so there is no compiled file to syntax-check with
+-fsyntax-only through compile_commands.json and no target to build with /usr/local/cuda-13.1/bin/nvcc.
+Round 2's commits add only .py/.md (tools/test_setup_mm3.py and three documents).  Stated, not deferred - the
+re-review verified the same for the branch, and serve/qfn_engine.py (its generator gone since 12-05) is not
+in the diff.
+
+## GPU tests left to the manager
+
+None.  As in round 1 and the re-review: this branch is Python-side menu only - no GPU test binary, engine or
+card run is needed, and none was run.  The manager's card checks are unchanged by it.  The one thing to look
+at on hardware, if ever wanted around the A4 hold, is unchanged: a GLM setup's screen shows no UD-IQ1_S /
+UD-IQ2_XXS / UD-IQ3_XXS / UD-IQ4_XS row (tools/test_maya_models.py:55 pins it CPU-side, passing).
+
+## Notes for Ken (round 2)
+
+- docs/MODELS.md (finding 3, the review's asked-for line): the "Every published file" section now says
+  plainly that GLM's four UNLISTED unsloth quants (UD-IQ1_S, UD-IQ2_XXS, UD-IQ3_XXS, UD-IQ4_XS) are held out
+  of the setup's offering until part B passes - the table lists all twelve of GLM's unsloth files (the
+  catalog's truth, regenerates byte-identically) while the tree offers eight, and `--model`/`--quant` by name
+  still downloads a held one.  Ken's call, unchanged from round 1: if the tree should offer them, lifting A4
+  takes the qualification out with it.
+- MENU-TEXTS-142's places are re-pointed and verified (finding 1); its texts - including the GLM appendix's
+  rows, stale against the held tree - are untouched, word for word (PLAN item 3).  Ken still holds round 1's
+  two calls: the GLM texts (re-record against the held tree, or lift A4) and the all-front refusal quote (the
+  code at saguaro.py:6628 prefixes "every file of").
