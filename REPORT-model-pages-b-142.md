@@ -57,6 +57,14 @@ links ../BENCHMARKS.md, because ERNIE has no SPEEDS.md column (its rows are the 
 6. **METAL.md anchors.** MODELS.md (and now these pages, following it) link METAL.md#qwen4 and METAL.md#inkling;
    docs/METAL.md carries no such headings or anchor tags, so those anchors do not resolve. Pre-existing; METAL.md
    is outside this job's scope.
+7. **The QFN Turbo skip (MODELS.md:466).** MODELS.md's Qwen4 section says "no live Turbo (the engine skips no
+   experts)". The code says otherwise: the QFN engine applies the live per-request Turbo's expert skip - its s1
+   residency-table skip (engines/qfn/src/program/generate.cpp prints "INFO turbo_skip=1" at load, and
+   engines/qfn/src/core/verify.cpp's TurboRoute carries the skip rows) - and reports it over the pipe
+   (serve/server.py's turbo_skip_supported), so the page offers the Skip choice (serve/web/turbo.js,
+   serve/web/chat-view.js; hidden only for a QFN from before the skip build). Both Qwen pages carried MODELS.md's
+   stale claim and strengthened it ("the page hides the Skip choice" is in no document); their bullets are
+   rewritten to what the code does. MODELS.md itself stays untouched (plan item 4).
 
 ## Tests run and results
 
