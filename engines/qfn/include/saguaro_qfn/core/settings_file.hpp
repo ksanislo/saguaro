@@ -103,6 +103,8 @@ inline constexpr const char* kSettingsKeys[] = {
     "sm61_batch_gdn",
     // several slots' sparse attention in one launch on Pascal (sm61_batch_attn.hpp): a settings key from the start, no env name
     "sm61_batch_attn",
+    // the prompt's Q8_0 products on a P40's own kernels (sm61_prompt_mmq.hpp): a settings key from the start, no env name
+    "sm61_prompt_mmq",
 };
 
 inline bool settings_key_known(const std::string& key) {
@@ -411,7 +413,7 @@ inline bool load_settings_file(const std::string& path, Settings& out, std::stri
             if (key == "dirty_cap_mb") s.switches.dirty_cap_mb = value.inum;
             else s.switches.qsa_beside = value.inum;
         } else if (key == "gdn_p40" || key == "sm61_dense_mmq" || key == "sm61_hc_fp32_rows" || key == "sm61_batch_gdn" ||
-                   key == "sm61_batch_attn") {
+                   key == "sm61_batch_attn" || key == "sm61_prompt_mmq") {
             if (value.t != strata_fmt::JVal::BOOL) {
                 error = "settings." + key + ": expected a bool";
                 return false;
@@ -420,7 +422,8 @@ inline bool load_settings_file(const std::string& path, Settings& out, std::stri
             else if (key == "sm61_dense_mmq") s.switches.sm61_dense_mmq = value.b;
             else if (key == "sm61_hc_fp32_rows") s.switches.sm61_hc_fp32_rows = value.b;
             else if (key == "sm61_batch_gdn") s.switches.sm61_batch_gdn = value.b;
-            else s.switches.sm61_batch_attn = value.b;
+            else if (key == "sm61_batch_attn") s.switches.sm61_batch_attn = value.b;
+            else s.switches.sm61_prompt_mmq = value.b;
         } else if (key == "prefill_mmq_skip" || key == "sm61_dense_mmq_skip") {
             if (value.t != strata_fmt::JVal::STR) {
                 error = "settings." + key + ": expected a string";
