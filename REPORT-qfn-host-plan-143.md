@@ -20,13 +20,13 @@ Qwen4 on one card, all in VRAM, greedy-identical to today's engine (Unit 1).
 
 ## What changed (files, commits)
 
-- `docs/design/QFN-ON-HOST.md` (new, 232 lines) — steps 1-2: inventory table
+- `docs/design/QFN-ON-HOST.md` (new) — steps 1-2: inventory table
   (function/area, line range, who does it afterwards) and the feature-by-
   feature gap table; steps 3-5: unit order (8 units, parallelism, rules),
   first goal, risks worst-first (8 risks, each with an early sign).
-- `docs/design/qfn-host-units/unit-1-one-card-greedy.md` (82 lines),
-  `unit-2-prefill-pipe.md` (54), `unit-3-ram-ssd-giveway.md` (58),
-  `unit-4-drafting-turbo.md` (56), `unit-5-multi-card-batch.md` (56) — ready-
+- `docs/design/qfn-host-units/unit-1-one-card-greedy.md`,
+   `unit-2-prefill-pipe.md`, `unit-3-ram-ssd-giveway.md`,
+   `unit-4-drafting-turbo.md`, `unit-5-multi-card-batch.md` — ready-
   to-use briefs: goal, what moves/changes, explicit non-goals, CPU proof,
   card test owed, files, commit rule.
 - This report.
