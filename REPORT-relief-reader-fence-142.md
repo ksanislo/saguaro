@@ -26,10 +26,16 @@ CPU lane - the readers the fence now marks (a per-thread window from the latch t
   per-layer stager) - the Stager threads copy the chunk's / the layer's blob; the mark covers the read window and
   ends after the stager's finish() (the Mark is declared before its StagerDone, so finish() runs first).
 
-Card lane - fenced by the relief path's device sync, NOT marked (unchanged, as P125z2 documented): the async H2D
-blob copies, the peer / remote / evict / foresight fills and the device_alias reads. The relief handler
-(engines/qfn/src/program/generate.cpp:7166-7175) queries device_sync() on every card and REFUSES the give-way when
-a card is not ready ("the card may read it"), so no card-lane read is in flight when phase 2 discards.
+Card lane - CORRECTED by REVIEW-RESULT finding 2 (see FIX-REPORT.md): the device sync does NOT fence this lane.
+The relief handler (engines/qfn/src/program/generate.cpp:7166-7175) queries device_sync() on every card and refuses
+only on cudaErrorNotReady - that covers work already queued at the sync instant, not a reader that latched a pointer
+before phase 1's flip and issues its async copy after it. Those holders now take an epoch-tagged async hold
+(reader_fence::AsyncHold, via ExpertSource::mark_reads_async()) before the latch and release it once the copy
+lands: the foresight filler (engines/qfn/src/core/expert_source.cpp:7429, sl.src stored for a later worker copy),
+the adaptive tier (engines/qfn/src/program/generate.cpp:13752, resident_blob held to a_in_one's cudaMemcpyAsync),
+PeerExperts::open/adapt (engines/qfn/src/core/peer_experts.cpp:229,374) and RemoteExperts::open
+(engines/qfn/src/core/remote_experts.cpp:197). The remaining async H2D fills (expert_hit_run, the evict fills)
+still rely on the handler's sync; that residual is listed for the manager's card run.
 
 Saves - not readers of these bytes: the QFN complement is never saved to disk (ref/SECOND-LOOKS-142B.md:55); the
 expert profile save writes routing profiles (metadata), not blob bytes. Exchange writes are serialised by
