@@ -9,7 +9,9 @@
 // for the other shards.  If the header cannot be read (a type this reader does not know), it falls back to loading the
 // file itself, as before.  Qwen4's "qwen4" pre-tokenizer is rewritten to the pin's name for the same type, "qwen35"; any
 // other pre-tokenizer newer than this llama.cpp is retried as "default" (the reader tokenizes only the picture marker and
-// the special tokens around it).
+// the special tokens around it).  The first try's expected failure - the two ERROR lines an unknown pre-tokenizer prints
+// before the retry carries the load - is captured, not printed (strata_gguf::capture / expected_quiet): the tool says
+// the one plain line after a successful retry; an unexpected failure stays loud (vision-start-144 item 2).
 #pragma once
 
 #include "gguf.h"
@@ -70,6 +72,23 @@ inline bool dropped_key(const std::string& k) {
 inline std::string pre_rewrite(const std::string& pre) {
     if (pre == "qwen4") return "qwen35";
     return {};
+}
+
+// The expected failure of the try that stays (vision-start-144 item 2): the first vocabulary try fails on a
+// pre-tokenizer this llama.cpp does not know - two ERROR lines, the loader's "unknown pre-tokenizer type" and its
+// companion "failed to load model" - before the retry as "default" carries the load.  The tool's log callback
+// captures those two lines instead of printing them while `capture` is on (strata_open_text_model turns it on for
+// the first try only - a retry remains after it), and the tool says the one plain line when the load goes on.
+// Anything else - and everything after the retry - stays loud: `expected_quiet` matches only these two lines, in
+// this order, and only the companion right after the pre-tokenizer line.
+inline bool capture = false;
+inline bool capture_pair = false;
+
+inline bool expected_quiet(const std::string& line) {
+    if (line.find("unknown pre-tokenizer type") != std::string::npos) { capture_pair = true; return true; }
+    if (capture_pair && line.find("failed to load model") != std::string::npos) { capture_pair = false; return true; }
+    capture_pair = false;
+    return false;
 }
 
 // Copy the key/value header of `src` into `dst` as a GGUF with no tensors.  False (and `err`) when the header holds
@@ -165,7 +184,13 @@ inline llama_model* strata_open_text_model(const std::string& model, std::string
     std::string err;
     llama_model* m = nullptr;
     if (strata_gguf::copy_meta(model, meta, err)) {
+        // (the first try's expected failure - a pre-tokenizer this llama.cpp does not know - is the one plain line
+        //  after the retry, not two ERROR lines now: vision-start-144 item 2.  The retry and the file itself stay
+        //  loud: capture is off for them.)
+        strata_gguf::capture = true;
         m = llama_model_load_from_file(meta.c_str(), mp);
+        strata_gguf::capture = false;
+        strata_gguf::capture_pair = false;
         if (how) *how = m ? "header only" : "header copy was not accepted";
         if (!m && strata_gguf::copy_meta(model, meta, err, "default")) {   // (a pre-tokenizer this llama.cpp still does not know)
             m = llama_model_load_from_file(meta.c_str(), mp);
