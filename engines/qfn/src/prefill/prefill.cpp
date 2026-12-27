@@ -17,6 +17,7 @@
 #include "saguaro_qfn/prefill/kv_prefix_keep.hpp"
 #include "saguaro_qfn/prefill/pipe_auto.hpp"
 #include "saguaro_qfn/prefill/read_gap.hpp"   // SAGUARO_READ_GAP_LOG: the between-chunk host gap's split (bl32, survey idea 11)
+#include "saguaro_qfn/prefill/read_cancel.hpp"   // qfn-read-stop-144: a cancelled read's stop between two layers (header-only rule)
 #include "saguaro_qfn/core/read_backing.hpp"
 #include "saguaro_qfn/program/layer_pause.hpp"
 #include "saguaro_qfn/program/br_gate.hpp"
@@ -1334,6 +1335,9 @@ void Prefill::release() {
     for (cudaEvent_t e : impl_->cpu_wall)
         if (e) cudaEventDestroy(e);
     for (void* p : impl_->owned) cudaFree(p);
+    if (cancel_gdn_) cudaFree(cancel_gdn_);   // qfn-read-stop-144: the cancelled read's saved GDN state
+    cancel_gdn_ = nullptr;
+    cancel_gdn_bytes_ = 0;
 }
 
 namespace {
@@ -3402,6 +3406,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool lp_on = !job && hand_in_ == nullptr && !bat && embd_rows == nullptr &&
                        stop_between_layers != nullptr && layer_pause_wanted() &&
                        !(strata::kernels::loop_adapter().loaded() && !loop_bypass_);
+    // qfn-read-stop-144: a CANCELLED read (the stop flag, not a give-way) ends between two layers of a chunk,
+    // at the layer pass's end - the P125j pause's own place - as the between-chunk stop ends it: stopped_at_
+    // the CUT chunk's first token, the run returning true once Prefill::run has drained the later stages, so
+    // the state stands at the last chunk every stage finished and nothing of the cut chunk counts.  The same
+    // window as the pause (a solo run's own rows: no queued job, no batched chunk, no handed-off rows, no
+    // picture rows), and the same refusal of a loaded looped core (a layer is no longer one pass through).
+    // Unset hook (the model host arms it from ReadPath, SAGUARO_READ_STOP_LAYER): the plain between-chunk
+    // stop, byte-identical to before - no save, no check, nothing below runs.
+    const bool cx_on = !job && hand_in_ == nullptr && !bat && embd_rows == nullptr &&
+                       cancel_between_layers != nullptr &&
+                       !(strata::kernels::loop_adapter().loaded() && !loop_bypass_);
     for (size_t i = 0; i < std::max<size_t>(1, bsegs.size()); ++i) {
         const core::SessionState& x = bsegs.empty() ? ss : *bsegs[i].ss;
         if (job && &x != m.ss && m.ss->ple.ready() && !x.ple.ready() && stage_lb_ <= 1 && 1 < stage_le_) {
@@ -4011,6 +4026,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             stats_.ms_ple += ms_since(tp);
             return true;
         };
+        // qfn-read-stop-144: the PLE history as this chunk's first position sees it - a cancel taken between
+        // two layers of the chunk stands at the chunk's start, so the run's end must keep it, not the cut
+        // chunk's last two tokens (the line below advances `prev` over the whole chunk).
+        const int32_t prev_chunk[2] = {prev[0], prev[1]};
         for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
         // the chunk's segments: the run itself, or a batch's prompts (each its own positions and sequence state)
         const std::vector<RunSeg> segv = bat ? bsegs : std::vector<RunSeg>{RunSeg{&ss, 0, T, p0, {prev[0], prev[1]}}};
@@ -4327,6 +4346,41 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fprintf(stderr, "saguaro pf-step: chunk from token %lld, layer %lld: %s took %.0f ms (%s / %s)\n",
                              (long long) p0, (long long) layer, what, ms, cudaGetErrorString(a), cudaGetErrorString(b));
         };
+        // qfn-read-stop-144: the session's GDN state as this chunk's first layer runs.  A cancel taken between
+        // two layers of the chunk puts it back (below, at the layer pass's end), so the cut chunk counts for
+        // nothing: the next run reads it again from its first layer over the state the chunk before it left -
+        // the K/V cells, indexer and PLE history are position-addressed and the re-read rewrites them (the
+        // layer pause's own rule, layer_pause.hpp), and the GDN recurrence state - written in place, the one
+        // part that is not - comes back from here (verify.cpp's spec_commit/spec_rollback save and restore).
+        // A resumed chunk keeps the pause's bookkeeping (its layers below the saved one hold the chunk's first
+        // pass's writes and the resume skips them) and is left alone: its cancel stays a chunk's stop.
+        bool cx_break = false;
+        bool cx_save = false;   // this chunk may take the stop between layers: its GDN state is saved at its top
+        if (cx_on && !lp_resume) {
+            const uint64_t want = (uint64_t) ss.gdn_alloc * gdn_floats * 4;
+            if (cancel_gdn_ == nullptr || cancel_gdn_bytes_ != want) {
+                if (cancel_gdn_ != nullptr) cudaFree(cancel_gdn_);
+                cancel_gdn_ = nullptr;
+                cancel_gdn_bytes_ = 0;
+                if (strata::mem_route::routed_cudaMalloc((void**) &cancel_gdn_, (size_t) want) != cudaSuccess) {
+                    static std::atomic<bool> cx_logged{false};
+                    if (!cx_logged.exchange(true))
+                        std::fprintf(stderr, "saguaro prefill: the cancelled read's saved GDN state (%llu MiB) does not fit; "
+                                             "a cancelled read stops between chunks\n",
+                                     (unsigned long long) (want >> 20));
+                    (void) cudaGetLastError();
+                } else {
+                    cancel_gdn_bytes_ = want;
+                }
+            }
+            cx_save = cancel_gdn_ != nullptr;
+            if (cx_save && cudaMemcpyAsync(cancel_gdn_, ss.gdn_state, (size_t) cancel_gdn_bytes_,
+                                           cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                err = "prefill: the cancelled read's GDN state could not be saved";
+                (void) cudaGetLastError();
+                return false;
+            }
+        }
         // P125j: a resumed chunk starts at its saved layer.  Under the loop adapter the plan's steps are the unit
         // of iteration (a layer is visited once per pass); the start step is the first one at or past the saved
         // layer - the stock plan is dense (plan[si].layer == LB + si), so this is exactly l_from there, and with
@@ -6460,6 +6514,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
             }
+            // qfn-read-stop-144: a CANCELLED read's stop is taken here too - between two layers of the chunk,
+            // at the layer pass's end (read_cancel.hpp: not after the stage's last layer, the chunk ends there
+            // and the between-chunk stop's job takes it).  The chunk's layers below l have written its K/V cells,
+            // GDN/conv state and indexer tails into the session; the position-addressed ones are rewritten with
+            // the same values when the next run reads the chunk again from its first layer, and the GDN state -
+            // the one part written in place - goes back to the chunk's top save below.  The run then ends as the
+            // between-chunk stop ends it (the chunk-loop break after this loop): no hand-off, no chunk callbacks,
+            // stopped_at_ the cut chunk's first token, Prefill::run draining the later stages - the state stands
+            // at the last chunk every stage finished and nothing of the cut chunk counts.
+            if (cx_save && strata::prefill::read_cancel::at_layer(l, LB, LE) &&
+                cancel_between_layers && cancel_between_layers()) {
+                if (cudaMemcpyAsync(ss.gdn_state, cancel_gdn_, (size_t) cancel_gdn_bytes_,
+                                    cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                    err = "prefill: the cancelled read's GDN state could not be put back";
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                cx_break = true;
+                break;
+            }
+        }
+        if (cx_break) {   // qfn-read-stop-144: the cancelled run ends at the cut chunk's start - the PLE history
+            prev[0] = prev_chunk[0];   // with it (the chunk's top advanced it over the whole chunk), and the run's
+            prev[1] = prev_chunk[1];   // end keeps the state where the chunk before it left it
+            stopped_at_ = c0;
+            break;
         }
         if (read_gap_on && c0 + C < n) {   // SAGUARO_READ_GAP_LOG: chunk k's last kernel enqueue - the layer loop
             tg0 = Clock::now();            // is where every compute kernel of the chunk goes on a stream

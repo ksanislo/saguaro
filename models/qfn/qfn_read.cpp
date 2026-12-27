@@ -90,6 +90,11 @@ bool ReadPath::init(std::string& err) {
     if (lane_max_ > 0) std::fprintf(stderr, "[host] QFN: SAGUARO_FAST_LANE: a read of at most %lld tokens goes through the decode windows\n", (long long) lane_max_);
     decode_turns_ = strata::sched::br_dec_windows() > 0;   // (as saguaro-qfn: with SAGUARO_BATCH_READS and its _MULTI alone)
     yield_chunk_ = num("SAGUARO_READ_YIELD", 0) != 0 ? num("SAGUARO_READ_YIELD_CHUNK", 2048) : 0;
+    // qfn-read-stop-144: a cancelled read (the stop flag) stops between two layers of its chunk instead of
+    // waiting the chunk out; a read that only gives way keeps its chunk.  Off until the card measures it.
+    stop_layer_ = [] { const char* v = std::getenv("SAGUARO_READ_STOP_LAYER"); return v != nullptr && std::atoi(v) != 0; }();
+    if (stop_layer_)
+        std::fprintf(stderr, "[host] QFN: a cancelled read stops between two layers (SAGUARO_READ_STOP_LAYER)\n");
     std::fprintf(stderr, "[host] QFN: prompts are read in chunks of up to %lld tokens%s%s\n", (long long) prompt.sp.chunk(),
                  serial_ != nullptr ? ", the answers waiting for each read: " : ", beside the answers", serial_ != nullptr ? serial_ : "");
     return true;
@@ -252,12 +257,17 @@ bool ReadPath::run(std::string& err) {
     };
     sp.should_stop = nullptr;
     sp.stop_at_chunk = [this] { return ends_here(*ctx_); };
+    // qfn-read-stop-144: the cancel's stop between two layers - the stop flag alone (a give-way or a cut for
+    // card memory keeps its chunk and the between-chunk stop's stop); armed on the head stage only, as the
+    // pause's own window is (a later stage reads handed-off rows).
+    if (stop_layer_) sp.cancel_between_layers = [this] { return halted(); };
     strata::prefill::Prefill::set_pipe_request(-1.0);
     const auto t0 = Clock::now();
     const bool ok = sp.run(ids.data(), n, at, err);
     for (size_t k = 0; k < n_st; ++k) stage_prefill(k).on_stage_chunk = nullptr;
     stage_prefill(n_st - 1).on_chunk = nullptr;
     sp.stop_at_chunk = nullptr;
+    sp.cancel_between_layers = nullptr;
     sp.embd_rows = nullptr;
     if (!ok) return false;
     read_n_ = sp.stopped_at() >= 0 ? std::min(sp.stopped_at(), n) : n;

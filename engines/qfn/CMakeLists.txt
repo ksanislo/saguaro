@@ -4009,6 +4009,13 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(read_gap_test PRIVATE include)
   target_compile_features(read_gap_test PRIVATE cxx_std_17)
   add_test(NAME read_gap_test COMMAND read_gap_test)
+  # qfn-read-stop-144: a cancelled long prompt read stops BETWEEN two layers and its state stands at the last
+  # chunk every stage finished - the at_layer rule, the GDN save / put-back, the loan, and the chat's next answer
+  # equalling an undisturbed one (pure, no GPU - include/saguaro_qfn/prefill/read_cancel.hpp)
+  add_executable(read_cancel_test src/prefill/read_cancel_test.cpp)
+  target_include_directories(read_cancel_test PRIVATE include)
+  target_compile_features(read_cancel_test PRIVATE cxx_std_17)
+  add_test(NAME read_cancel_test COMMAND read_cancel_test)
   # issue #29: tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it
   if(NOT TARGET pool_stress)   # (the top project defines this name too - one target per name in one CMake)
     add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
