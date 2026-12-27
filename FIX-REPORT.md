@@ -1,70 +1,37 @@
-# FIX-REPORT - model-pages-link-142 review fixes
+# FIX-REPORT — qfn-host-plan-143 (review: FIX-FIRST)
 
-Fixes for `REVIEW-RESULT.md` (base `4e8c7f556c`), one commit per fix, CPU only.
+Base of fixes: `f304105be1` (review HEAD). All changes are docs-only — no code,
+no test module named by the plan, nothing GPU-related run (no CUDA/HIP builds
+needed: no HIP/CUDA file changed; the branch touches no source).
 
-## Findings
+| Finding | Fix | Commit |
+|---|---|---|
+| **F1 (High)** — Unit 1 moved ~7,300 lines and Unit 5 ~2,200+ in one unit, breaking the ≤ ~2,000 moved-lines rule with no split named. | Split Unit 1 into five sequential sub-units **1a-1e** (argv/settings `:1868-~3700` ~1,832; geometry+`WeightTable::load` `~3700-~5179` ~1,479; session carve `:5179-6478` ~1,299; CPU pool/slot storage `:6478-~7900` ~1,422; expert fill/hit + graph capture + `window_init` `~7900-9134` ~1,234), each with a span table in `unit-1-one-card-greedy.md`; behaviour (bind/decode fill-in, `CudaStep` seat closing) confined to 1e, 1a-1d extraction-only. Split Unit 5 into **5a-5e** (placement `:4951-5179` ~228; BSlot first half `:14929-~16000` ~1,071; BSlot remainder + grow-path + park/disk `~16000-17091` ~1,091; pregrow `:17091-~17967` ~876; pipelined groups + admit `:17967-19802` ~1,835), span table in `unit-5-multi-card-batch.md`. Updated `QFN-ON-HOST.md` §3 table and the inventory rows that named Units 1/5 (weight load → 1b-1e, session carve → 1c/1e, split search → 5a, BSlot → 5b-5d, saves → 1e/5c, batch → 5b-5e). Card tests owed only after 1e / 5e. Dependencies in Units 2/3/4 briefs updated to "Unit 1e". Each brief states: if a sub-unit grows past ~2,000 moved lines, split further and name it there. | `0201ddc526` |
+| **F2 (High)** — Unit 1's G1 promised 32K/120K prompts but Unit 1 has no prefill; §4 contradicted the brief. | Resolved to **short-prompt only** for Unit 1's G1 (cheaper than adding a minimal prefill path; Unit 2 owns the pipe and its G1 already covers 32K/120K). `QFN-ON-HOST.md` §4 rewritten: G1 fixed set is short prompts, "plainly, not claiming a pipe it does not have"; 32K/120K are Unit 2's G1. `unit-1-one-card-greedy.md` card-test section says the same. `REPORT-qfn-host-plan-143.md` manager list updated. | `904d7be56b` |
+| **F3 (Medium)** — §4 said Unit 3 comes after Unit 2's pipe, but the §3 table and both briefs mark Units 2/3 parallel-safe (Unit 3 depends only on Unit 1). | Kept the table/briefs as the order of record (they agree): §4 now says Units 2 and 3 run next, parallel-safe, each depending only on Unit 1e; Unit 3 does not wait on Unit 2. | `91fd651a5a` |
+| **F4 (Low)** — `give_way`/`take_back` cited as `model.hpp:529,560`; :560 is `host_units_loaded`. | Fixed to `:529-530` in `QFN-ON-HOST.md:65` and `unit-3-ram-ssd-giveway.md`. Verified against `include/saguaro/model/model.hpp` (`give_way` :529, `take_back` :530). | `9bc97df8ff` |
+| **F5 (Low)** — `StepOut.q_window` cited at `model.hpp:351-360`; that range is `DraftOut` (`StepOut` is :332). | Fixed to `DraftOut::q_window` (`model.hpp:355-360`) in `QFN-ON-HOST.md:100`, and the related `StepOut`/`q_window` phrasing at `:58` corrected to "`StepOut`'s logits window and `DraftOut::q_window`". Verified: `struct DraftOut` at :355, `q_window` member at :360. | `26c0b9a50d` |
+| **F6 (Low)** — REPORT said "this report committed after" without naming its commit. | REPORT now names `e43105a84a`; stale line counts (which the fixes changed) removed from the file list. | `18ceab5068`, `12c6a95698` |
 
-### High - fact loss in step 2: two DeepSeek figures lost in the MODELS.md shrink
+## Checks
 
-Fixed, commit `6374e9bbc9` (`docs/models/deepseek-v4.1-flash.md`, "The files"):
+- Docs-only diff; `git diff d4bdf7d066..HEAD` touches `docs/design/**`,
+  `REPORT-qfn-host-plan-143.md`, `FIX-REPORT.md` — no source, no
+  `compile_commands.json`, no build files.
+- **HIP check: not applicable** — no HIP/CUDA file changed by any fix.
+- **CUDA build: not applicable** — same reason; nothing to compile.
+- **Test modules: none named by the plan** (the plan is a planning job; the
+  review confirmed "the plan names no code change and no test module; none
+  run"), so no test module was run.
 
-- Restored, verbatim: "UD-IQ2_XXS on four Tesla T4: 13.9 tok/s for one chat, 23.4 for four
-  together (Maya-S 14.4 / 22.9)."
-- Restored, verbatim: "GPQA-Diamond without thinking: 155 of 198 (Maya-S 145)."
-  (Put on the page, not SPEEDS.md, whose DeepSeek column is empty; the page's Speed bullet
-  still quotes the separate GSQ-RCO IQ2_XS figures.)
+## GPU / card tests left to the manager
 
-Audit's full result (re-checked here, fact by fact, against the pre-shrink
-`docs/MODELS.md` at `abd81484bc^` vs. the page, `docs/SETTINGS.md` and
-`docs/AMD_SAGUARO.md`). The original `REPORT-model-pages-link-142.md` claim that the audit
-added everything missing was inaccurate for the two figures above; that is the only loss
-found, and the original report's open questions (UD-Q8_K_XL / UD-IQ1_M size differences)
-did not cover them:
+Unchanged by the fixes except for the F1/F2 consequences already reflected in
+`REPORT-qfn-host-plan-143.md:50-68`: Unit 1's gates are owed only after 1e and
+its G1 is short-prompt only (32K/120K move to Unit 2's G1); Unit 5's gates are
+owed only after 5e. The eight-gate standing list stands otherwise.
 
-- Survive on the page: pinned prompt encoder, UD/Maya/EXL3/abliterated file table and
-  sizes, defaults, 92.6% Maya-S next-token match, expert placement / NVMe, DSpark drafter
-  (8 GB), vision tower / `--no-vision`, context menu, parallel gains x1.57 / x1.26,
-  conversation keeping, thinking levels, Turbo, EXL3-on-AMD and abliterated-on-AMD limits.
-- Survive in `docs/SETTINGS.md`, which the page links generically: load cache drop
-  (`SAGUARO_DS4_LOAD_DROP_CACHE`, SETTINGS.md:1882), Engram prompt read-ahead
-  (SETTINGS.md:2042), locked Engram / explicit RAM residency (SETTINGS.md:1346),
-  direct reads (SETTINGS.md:1947-1960), routed prompt experts on AMD
-  (`SAGUARO_DS4_EXPERT_MMQ`, SETTINGS.md:2319).
-- One further fact was in `docs/AMD_SAGUARO.md` (page-file on a Windows Strix / Gorgon
-  Halo, SETTINGS-adjacent :471-478) but unlinked from the page; restored in the page's
-  "Where the experts live" with a link to `AMD_SAGUARO.md` in the same commit.
-- Not changed: the pre-existing size discrepancies already disclosed as open questions in
-  `REPORT-model-pages-link-142.md` (UD-Q8_K_XL download 508 GB on the page vs 467 GB in
-  the old section; UD-IQ1_M hold ~140 GB vs ~150 GB; UD-IQ3_S hold ~262 GB vs ~270 GB).
-  They were not part of the FIX-FIRST finding, and the pages were taken as authoritative
-  there; changing them needs a check against the setup's tables, not a restore.
+## Not fixed
 
-### Low - test coverage nit (`tools/test_model_pages.py`)
-
-Fixed, commit `aa851576cf`. `test_every_model_of_the_readme_table_has_a_page` now also
-asserts that every data row of the "Tested on" table (a row with a tick) itself carries a
-`docs/models/` link, and that every entry in the top list's model line is a `docs/models/`
-link. A row or entry naming a model in plain text with no link now fails, where the old
-linked-set comparison would have passed. The shipped README is fully linked; no README
-change needed.
-
-### Low - dropped assertion, repointed (`tools/test_docs_new_engines.py`)
-
-Not a weakening, and no assertion restored, per the review. Noted, commit `b201fab5c4`:
-a comment at the repointed Hy4/Inkling page checks now states it is not a straight
-repoint - the old check also asserted these figures in `docs/MODELS.md` (dropped, because
-MODELS.md no longer carries speeds) and the Inkling two-card figure on its page (the page
-carries only the one-card figure; SPEEDS.md carries the two-card one, checked above).
-`REPORT-model-pages-link-142.md`'s description of this as a straight repoint is corrected
-by this note.
-
-## Tests run (CPU only, one module at a time)
-
-- `python -m unittest tools.test_readme_models` - 1 test, OK
-- `python -m unittest tools.test_model_pages` - 3 tests, OK
-- `python -m unittest tools.test_models_doc` - 7 tests, OK
-- `python -m unittest tools.test_docs_new_engines` - 7 tests, OK
-
-No CUDA build and no HIP check owed: only documents and Python doc tests changed, no
-changed file has a HIP part and no CUDA target was touched. No GPU tests owed for the
-same reason; none run, and none are left for the manager.
+Nothing deferred. All six findings (F1-F6) are fixed; no BLOCKED.md needed —
+every fix was reachable inside the worktree.
