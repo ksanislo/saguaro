@@ -38,10 +38,7 @@ void gather_rows(float* dst, const float* src, int64_t width, int64_t m, int64_t
     const cudaError_t e = cudaMemcpy2DAsync(dst, (size_t) keep * row, src + (size_t) skip * (size_t) width,
                                             (size_t) block * row, (size_t) keep * row, (size_t) m,
                                             cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "glimmer::kernels::Dflash2: cudaMemcpy2DAsync: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess) failed("glimmer::kernels::Dflash2: cudaMemcpy2DAsync", e);
     sync("glimmer::kernels::Dflash2", stream);
 }
 }  // namespace
@@ -103,10 +100,7 @@ void df2_embed(int type, const void* w, const std::int32_t* tokens, int64_t n_em
                             rows.data() + (size_t) t * (size_t) n_embd, n_embd);
     const cudaError_t e = cudaMemcpyAsync(out, rows.data(), rows.size() * sizeof(float),
                                           cudaMemcpyHostToDevice, (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "glimmer::kernels::df2_embed: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess) failed("glimmer::kernels::df2_embed", e);
     sync("glimmer::kernels::df2_embed", stream);
 }
 
@@ -191,11 +185,19 @@ void Dflash2::reserve(int chats) {
     chats = std::clamp(chats, 1, kDf2Chats);
     if (chats <= chats_) return;
     drain(stream_);
-    xcuda_free(scr_);
-    xcuda_free(toptok_);
-    xcuda_free(pos_);
-    chats_ = chats;
-    alloc_scratch();
+    const auto resize = [&](int n) {
+        for (void* p : {(void*) std::exchange(scr_, nullptr), (void*) std::exchange(toptok_, nullptr), (void*) std::exchange(pos_, nullptr)})
+            xcuda_free(p);
+        chats_ = n;
+        alloc_scratch();
+    };
+    const int was = chats_;
+    try {
+        resize(chats);
+    } catch (const std::runtime_error&) {   // (no memory for it: as before, and the caller hears of it)
+        resize(was);
+        throw;
+    }
 }
 
 void Dflash2::reset() { have_ctx_ = 0; }
@@ -495,8 +497,7 @@ void Dflash2::draft(const float* taps, int64_t n_new, int64_t pos0, int32_t anch
                     const DFlash2Head& hd, int32_t* drafts, float* probs) {
     // the round's final-norm buffer: this backend's pointer space is the device's, so the
     // composition stages it there (a malloc per round - correctness-first, as everywhere here)
-    float* fn = (float*) xcuda_malloc((size_t) g_.block * (size_t) g_.n_embd * sizeof(float));
-    block(taps, n_new, pos0, anchor, fn);
-    select(fn, anchor, hd, drafts, probs);
-    xcuda_free(fn);
+    const std::unique_ptr<void, void (*)(void*)> fn(xcuda_malloc((size_t) g_.block * (size_t) g_.n_embd * sizeof(float)), &xcuda_free);
+    block(taps, n_new, pos0, anchor, (float*) fn.get());
+    select((float*) fn.get(), anchor, hd, drafts, probs);
 }
