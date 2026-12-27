@@ -54,5 +54,18 @@ class ProgramTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
 
+class UnreadableTest(unittest.TestCase):
+    def test_another_object_format_is_not_ok(self):
+        with tempfile.TemporaryDirectory() as d:
+            body = b"\xcf\xfa\xed\xfe" + bytes(60)     # (a Mach-O object's first bytes)
+            head = b"%-16s%-12d%-6d%-6d%-8s%-10d`\n" % (b"a.o/", 0, 0, 0, b"644", len(body))
+            libs = [os.path.join(d, n) for n in ("liba.a", "libb.a")]
+            for lib in libs:
+                Path(lib).write_bytes(b"!<arch>\n" + head + body)
+            r = subprocess.run([sys.executable, str(TOOL), *libs], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (2, ""))
+            self.assertIn("cannot read", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
