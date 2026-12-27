@@ -165,6 +165,25 @@ class QfnIdentity(unittest.TestCase):
         self.assertEqual(Q.config_label(cf), "Qwen3.8-Flash-Next · CYBER-FROST-3.8 Q5_K_M (saguaro-qfn)")
         self.assertEqual(Q.config_stem("qfn", Q.CYBER_FROST_QUANT), "maya-cyber-frost")   # (the name it always had)
 
+    def test_the_label_names_the_engine_that_runs(self):
+        """host-texts-144: the model host serves a Qwen config too (serve/qfn_host.py).  A config the server starts
+        on it (the converted one: "engine": "model-host", the exe saguaro-model) is shown as the model host's; a
+        start given the config on disk (saguaro-qfn's) names the engine the caller says runs there."""
+        host = {"exe": "/i/build/saguaro-model", "engine": "model-host", "family": "qfn",
+                "installer": {"family": "qfn", "qwen_quant": "ud-q4_k_xl"}}
+        self.assertEqual(Q.config_label(host), "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-model)")
+        disk = {"exe": "/i/build/qfn/saguaro-qfn", "installer": {"family": "qfn", "qwen_quant": "ud-q4_k_xl"}}
+        self.assertEqual(Q.config_label(disk), "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-qfn)")
+        self.assertEqual(Q.config_label(disk, engine=Q.MODEL_HOST_ENGINE),
+                         "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-model)")
+        self.assertEqual(Q.shown("qfn", "ud-q4_k_xl", engine=Q.MODEL_HOST_ENGINE),
+                         "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-model)")
+        # (the model host's other families name no engine, as before: the Qwen line is the only one with one)
+        glimmer = {"exe": "/i/build/saguaro-model", "engine": "model-host", "family": "glimmer",
+                   "installer": {"family": "glimmer"}}
+        self.assertEqual(Q.config_label(glimmer), Q.shown("glimmer"))
+        self.assertNotIn("saguaro-", Q.config_label(glimmer))
+
 
 class Aliases(unittest.TestCase):
     def test_setup_ids(self):
@@ -345,7 +364,9 @@ class OldConfigs(unittest.TestCase):
         label = Q.config_label(maya.read_json(self.root / "maya-maya-s24.json"))
         self.assertIn("GLM-5.3 · Maya-S24 · 64K context", serving_card(dict(s, label=label), "").plain)
         self.assertIn("glm-5.3-flash · Maya-S24 · 64K context", serving_card(s, "").plain)
-        self.assertIn('"label": Q.config_label(cfg)', Path(maya.__file__).read_text(encoding="utf-8"))
+        # (host-texts-144: the card's label is the start's - it names the engine that runs, the model host's when it
+        #  serves the config - so server_command reads it through start_label, not config_label directly)
+        self.assertIn('"label": start_label(cfg)', Path(maya.__file__).read_text(encoding="utf-8"))
 
     def test_minimax_gguf_config_named_by_the_scheme(self):
         """A GGUF quant's config is saguaro-minimax-maya-xs.json; it takes the EXL3 config's settings the first time and

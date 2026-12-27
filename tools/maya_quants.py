@@ -256,6 +256,9 @@ GSQ_IQ3_S, GSQ_CODER_IQ1_M = "gsq-iq3_s", "gsq-coder-iq1_m"
 QFN_QUANTS = {"ud-q4_k_xl": "UD-Q4_K_XL", "q8_0": "Q8_0", CYBER_FROST_QUANT: "CYBER-FROST-3.8 Q5_K_M",
               GSQ_IQ3_S: "GSQ-RCO IQ3_S", GSQ_CODER_IQ1_M: "GSQ-RCO Coder IQ1_M"}
 QFN_ENGINE = "saguaro-qfn"
+# the shared model host serves a Qwen config too (serve/qfn_host.py): the label names the engine that runs, so such
+# a config is shown as saguaro-model's
+MODEL_HOST_ENGINE = "saguaro-model"
 # its setup ids (the first of each: the Models page's); the model's name alone is UD-Q4_K_XL, the default
 QFN_IDS = {"qwen3.8-flash-next": "ud-q4_k_xl", "qwen3.8-flash-next-ud-q4_k_xl": "ud-q4_k_xl", "qfn": "ud-q4_k_xl",
            "qfn-ud-q4_k_xl": "ud-q4_k_xl", "qwen3.8-flash-next-q8_0": "q8_0", "qfn-q8_0": "q8_0",
@@ -408,11 +411,12 @@ def full_name(family: str, key: str | None) -> str | None:
     return f"{MODEL[family]}-{t}" if t else None
 
 
-def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
+def shown(family: str, key: str | None = None, gb: float | None = None, engine: str | None = None) -> str:
     """The files as users see them, the model's name first: "MiniMax M3.1 · Maya-XS", with gb "... (93 GB)"; never a
-    bare tier.  Files that are not a Maya quant by their own name ("DeepSeek V4.1 · UD-Q8_K_XL"); no key: the model."""
+    bare tier.  Files that are not a Maya quant by their own name ("DeepSeek V4.1 · UD-Q8_K_XL"); no key: the model.
+    `engine`: the engine the Qwen files run on when it is not saguaro-qfn's own (the model host's)."""
     if key in QFN_QUANTS and family == "qfn":        # (the model itself on saguaro-qfn: its own name, not CYBER-FROST)
-        return f"{QFN_SHOWN}{SEP}{QFN_QUANTS[key]} ({QFN_ENGINE})" + (f" ({gb:.0f} GB)" if gb else "")
+        return f"{QFN_SHOWN}{SEP}{QFN_QUANTS[key]} ({engine or QFN_ENGINE})" + (f" ({gb:.0f} GB)" if gb else "")
     if family == "qwen4" or (family == "qfn" and qwen4_split(key)[0]):   # (Qwen4: the model's own name, its quant)
         name, quant = qwen4_names(key)
         return (f"{name}{SEP}{quant}" if name else QWEN4) + (f" ({gb:.0f} GB)" if gb else "")
@@ -572,8 +576,10 @@ def config_key(cfg: dict) -> str | None:
     return inst.get("quant")
 
 
-def config_label(cfg: dict) -> str | None:
-    """What a config runs, as users see it ("GLM-5.3 · Maya-S24"), or None for a config the setup did not write."""
+def config_label(cfg: dict, engine: str | None = None) -> str | None:
+    """What a config runs, as users see it ("GLM-5.3 · Maya-S24"), or None for a config the setup did not write.
+    `engine`: the engine the Qwen files run on when the config itself does not say - a start the model host serves
+    (serve/qfn_host.py) runs them on saguaro-model, while the config on disk is saguaro-qfn's."""
     if not isinstance(cfg.get("installer"), dict):
         return None
     own = cfg["installer"].get("ik2_file") if family_of(cfg) == "ik2" else None
@@ -593,7 +599,9 @@ def config_label(cfg: dict) -> str | None:
         what = OTHERS.get(("mistral5", key)) or key
         return f"{SHOWN['mistral5']} {str(cfg['installer']['nemochonk_geometry']).capitalize()}" + \
             (f" · {what}" if key else "")
-    return shown(fam, config_key(cfg))
+    if fam == "qfn" and engine is None and is_model_host(cfg):   # (a config the model host serves: saguaro-model runs it)
+        engine = MODEL_HOST_ENGINE
+    return shown(fam, config_key(cfg), engine=engine)
 
 
 # a quant's own name ending a config's model_name ("Qwen3.8-Flash-Next-UD-Q4_K_XL", "GLM-5.3-Flash-Maya-L"): what
