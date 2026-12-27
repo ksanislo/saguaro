@@ -1230,6 +1230,12 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::fprintf(stderr, "[host] SAGUARO_HOST_WAIT_ON_SHORTFALL is on: a chat short of memory holds its row and "
                              "retries instead of ending for memory\n");
     }
+    // (read-join-144) a prompt that arrives while another is read joins that read at the next chunk boundary
+    if (const char* v = std::getenv("SAGUARO_HOST_READ_JOIN"); v && v[0] == '1') {
+        hc.read_join = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_READ_JOIN is on: a prompt that arrives while another is read joins "
+                             "that read at the next chunk boundary (the family must read together, Model::reads_together)\n");
+    }
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);

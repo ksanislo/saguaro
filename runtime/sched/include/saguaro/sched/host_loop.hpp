@@ -72,6 +72,12 @@ struct HostConfig {
     int64_t read_turn = 2048;   // a part of a read that takes turns with others (QFN's SAGUARO_READ_YIELD_CHUNK)
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
     int64_t read_alone_over = 2048;   // while nothing decodes, a read with more than this left goes alone (Model::reads_yield)
+    // (read-join-144) A prompt that arrives while another is read joins that read: at the next chunk
+    // boundary its rows ride the running read's next call (the multi-row read path, Model::reads_together),
+    // as saguaro-qfn's br_feed feeds the waiting reads' pieces with the running ones.  Needs the family to
+    // say it can (Model::reads_yield: a read ends at a chunk boundary for a waiting request) and to read
+    // together (Model::reads_together > 1).  Off until measured on a card.
+    bool read_join = false;
     size_t keep_freed = (size_t) 1 << 30;   // so much memory chats gave up is kept beside steps before they land for it (quiet_memory.hpp)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)

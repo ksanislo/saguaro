@@ -459,7 +459,14 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
             return;
         }   // (it waits, for another row's opening, its picture or memory: the others go on)
     }
-    if (reads_beside() && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
+    // (read-join-144) With the switch on, a family that says it can (Model::reads_yield: a read ends at a
+    // chunk boundary when a request arrived, ReadCtx::yield) reads its ready rows together at the next
+    // boundary: a prompt that arrived while another is read gets its rows in that read's next call, as
+    // saguaro-qfn's br_feed feeds the waiting reads' pieces with the running ones (generate.cpp:12265) and
+    // the prompt path reads them in shared chunks (qfn_read.cpp's run_shared).  A family says how many rows
+    // one call takes through Model::reads_together; 1: every row goes its usual way, as before.
+    const bool join = cfg_.read_join && m_.reads_yield();
+    if ((reads_beside() || join) && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
         for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
         return;
     }
