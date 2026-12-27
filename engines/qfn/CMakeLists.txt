@@ -849,6 +849,18 @@ if(SAGUARO_BUILD_TESTS)
   endforeach()
   target_compile_definitions(sm61_join_off_test_hip PRIVATE SAGUARO_USE_HIP)
 
+  # batch-line-144 step 1: the two decode window settings' load line (sm61_batch_notes.hpp, printed by
+  # QfnEngine::load for saguaro-qfn and the model host alike): a setting on says ACTIVE or why it is not
+  # taken (the wrong card, an off dependency, an AMD build); a setting off says nothing.  The ACTIVE answers
+  # are cross-checked against the kernels' own takes_card gates.  Header-only, no GPU; built twice like the
+  # gate tests
+  foreach(_gate sm61_batch_notes_test sm61_batch_notes_test_hip)
+    add_executable(${_gate} tests/core/sm61_batch_notes_test.cpp)
+    target_include_directories(${_gate} PRIVATE include)
+    add_test(NAME ${_gate} COMMAND ${_gate})
+  endforeach()
+  target_compile_definitions(sm61_batch_notes_test_hip PRIVATE SAGUARO_USE_HIP)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
