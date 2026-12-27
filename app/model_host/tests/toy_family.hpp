@@ -153,6 +153,7 @@ struct Faults {
     bool lost = false;
     bool read = false;   // the next prefill fails instead
     int read_at = 0;     // ... or prefill number `read_at` (1-based)
+    int copy_at = 0;     // a row of logits on its way to the host, number `copy_at` (1-based): the copy fails
     bool always = false; // every decode call fails, once `fail_at` is reached
     bool recovers = false;   // the model goes on after a lost device (Model::after_fault); what a failed call had is garbled
 };
