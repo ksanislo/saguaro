@@ -2591,6 +2591,112 @@ void lone_points_case() {
     }
 }
 
+// (gl-edit-reuse-144) A windowed conversation with restore points: an edited turn deep in the chat reuses the
+// point before it - the answer equals the chat read from the start - whether the conversation stands on the
+// card, parks in RAM, or rests in its file under a low RAM bound.  Without the points the same edit reads the
+// whole chat again (the T4 failure this plan sets out to fix).
+void window_points_case(bool device) {
+    g_seat = device ? "device seat, window and points" : "host seat, window and points";
+    const int64_t kEvery = 64;
+    const auto window = [&](conv::StoreConfig& sc) {
+        sc.window_cells = 256;   // (the window slides: a point's cells below the split live in the host region)
+    };
+    {   // no points: an edited turn mid-chat reuses nothing - the whole chat is read again (the seen failure)
+        Rig r(device, 2, 0, 8, 64, "", 64, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig&) {
+            window(sc);
+        });
+        auto p = prompt_of(1, 900);
+        r.submit(0, p, 5);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(p, 5));
+        p[450] = (p[450] + 7) % toy::kVocab;
+        r.ev.s[1] = {};
+        r.submit(1, p, 5);
+        r.run();
+        std::printf("window, no points: an edit at 450 reuses %lld\n", (long long) r.ev.s[1].reused);
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(p, 5));
+        CHECK(r.ev.s[1].reused == 0);   // (the reply-start checkpoint at 899 is no prefix of an edit at 450)
+    }
+    {   // with points: an edit at a quarter, a half, three quarters and the last turn of a 900-token chat each
+        // reuses the point before it (thinned by their distance from the end, Qwen's grid - slot_grid.hpp)
+        Rig r(device, 2, 0, 8, 64, "", 64, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig&) {
+            window(sc), sc.point_every = kEvery;
+        });
+        auto p = prompt_of(1, 900);
+        r.submit(0, p, 5);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(p, 5));
+        for (const int64_t at : {225, 450, 675, 899}) {
+            p[at] = (p[at] + 7) % toy::kVocab;   // (a chat's history diverges at its first change: the edits are cumulative)
+            r.ev.s[1] = {};
+            r.submit(1, p, 5);
+            r.run();
+            std::printf("window points: an edit at %lld reuses %lld\n", (long long) at, (long long) r.ev.s[1].reused);
+            CHECK(r.ev.s[1].error.empty());
+            CHECK(r.ev.s[1].toks == toy::toy_greedy(p, 5));   // the answer equals the chat read from the start
+            CHECK(r.ev.s[1].reused > 0 && r.ev.s[1].reused <= at);
+        }
+    }
+    {   // (the refusal's carve-out) the conversation parks in RAM: its points come back with it - a parked
+        // record's cells are not in its views (r.cells is 0), so the refusal must not bind it
+        Rig r(device, 2, 0, 8, 64, "", 64, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig&) {
+            window(sc), sc.point_every = kEvery;
+        });
+        auto p = prompt_of(2, 900);
+        r.submit(0, p, 5);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        std::string err;
+        conv::Record* x = r.store->records().at(0);
+        CHECK(r.store->park(*x, err) && x->tier == conv::Tier::host && x->cells == 0);
+        p[450] = (p[450] + 7) % toy::kVocab;
+        r.ev.s[1] = {};
+        r.submit(1, p, 5);
+        r.run();
+        std::printf("window points: a parked chat's edit at 450 reuses %lld\n", (long long) r.ev.s[1].reused);
+        CHECK(r.ev.s[1].error.empty());
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(p, 5));
+        CHECK(r.ev.s[1].reused > 0 && r.ev.s[1].reused <= 450);
+    }
+    {   // (low RAM, then a restore from the file) the RAM bound is under what the chat holds: it leaves to its
+        // file; the edited chat fetches it back and reuses its point
+        auto now = std::chrono::steady_clock::now();
+        const std::string dir = temp_dir("wpoints", device);
+        uint64_t need = 0;   // what a chat of this prompt holds (the measurement chat keeps no points)
+        {
+            Rig r(device, 1, 0);
+            r.submit(0, prompt_of(3, 900), 8);
+            r.run();
+            need = r.store->device_bytes(*r.store->records().at(0)) + r.store->host_bytes();
+        }
+        Rig r(device, 2, 0, 8, 64, dir, 64, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            window(sc), sc.point_every = kEvery;
+            sc.clock = [&now] { return now; };
+            sc.keep_bytes = need - 1;
+            hc.idle_give_s = 10;
+            hc.save_delay_s = 1000;
+        });
+        auto p = prompt_of(3, 900);
+        r.submit(0, p, 5);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        std::string err;
+        conv::Record* x = r.store->records().at(0);
+        CHECK(r.store->save(*x, err));
+        now += std::chrono::seconds(11);
+        r.loop->step();
+        CHECK(x->tier == conv::Tier::file);
+        p[225] = (p[225] + 7) % toy::kVocab;
+        r.ev.s[1] = {};
+        r.submit(1, p, 5);
+        r.run();
+        std::printf("window points: a filed chat's edit at 225 reuses %lld\n", (long long) r.ev.s[1].reused);
+        CHECK(r.ev.s[1].error.empty());
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(p, 5));
+        CHECK(r.ev.s[1].reused > 0 && r.ev.s[1].reused <= 225);
+    }
+}
+
 // An answer ends beside another: the hook runs once, never while a chat opens or is read.
 void ended_case(bool device) {
     g_seat = device ? "device seat, an answer ends beside others" : "host seat, an answer ends beside others";
@@ -3657,6 +3763,8 @@ int main() {
     lone_read_case(false);
     lone_call_case(false);
     lone_points_case();
+    window_points_case(false);
+    window_points_case(true);
     lone_read_case(true);
     lone_call_case(true);
     quiet_memory_case(false);

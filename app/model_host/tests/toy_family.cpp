@@ -250,17 +250,19 @@ public:
         return {};
     }
 
-    // The row's state at `pos`, checked: the hash through positions [0, pos), or a failure.
+    // The row's state at `pos`, checked: the hash through positions [0, pos), or a failure.  The cells part
+    // may run windowed (Tier::both, StoreConfig::window_cells): the positions below its split live in its
+    // host region, the window's above it in its VRAM region (gl-edit-reuse-144's tests).
     sm::Status seek(const sm::SeqView& row, uint64_t& h) const {
         if (row.kv.parts.size() != 4) return sm::Status::fail("toy: the row carries " + std::to_string(row.kv.parts.size()) + " parts, not 4");
-        const auto& cells = row.kv.parts[kCells].vram;
+        const auto& pv = row.kv.parts[kCells];
         Acc* acc = static_cast<Acc*>(row.kv.parts[kAcc].vram.base);
         const Win* win = static_cast<const Win*>(row.kv.parts[kWin].vram.base);
         const Meta* meta = static_cast<const Meta*>(row.kv.parts[kMeta].host.base);
-        if (!cells.base || !acc || !win || !meta) return sm::Status::fail("toy: a part has no region");
+        if (!pv.vram.base || !acc || !win || !meta) return sm::Status::fail("toy: a part has no region");
         if (row.kv.parts[kMeta].host.dev != -1) return sm::Status::fail("toy: the meta part is not on the host");
         if (meta->magic != 0 && meta->magic != kMagic) return sm::Status::fail("toy: the meta part is corrupt");
-        if (row.pos < 0 || row.pos > cells.cells) return sm::Status::fail("toy: pos past the cells");
+        if (row.pos < 0 || row.pos > pv.split + pv.vram.cells) return sm::Status::fail("toy: pos past the cells");
         if (row.pos == 0) {
             h = 0;
             return {};
@@ -273,10 +275,11 @@ public:
             return sm::Status::fail("toy: pos " + std::to_string(row.pos) + " is neither 0, the state's length " +
                                     std::to_string(acc->len) + " nor inside its last window");
         }
-        // the check: the hash re-derived from the cells
-        const int32_t* t = static_cast<const int32_t*>(cells.base);
+        // the check: the hash re-derived from the cells, across both tiers of a windowed part
         uint64_t r = 0;
-        for (int64_t p = 0; p < row.pos; ++p) r = mix(r, t[p]);
+        for (int64_t p = 0; p < row.pos; ++p)
+            r = mix(r, p < pv.split ? static_cast<const int32_t*>(pv.host.base)[p]
+                                    : static_cast<const int32_t*>(pv.vram.base)[p - pv.split]);
         if (r != h) return sm::Status::fail("toy: the state disagrees with its cells at pos " + std::to_string(row.pos));
         return {};
     }
@@ -285,9 +288,11 @@ public:
         uint64_t h = 0;
         sm::Status st = seek(row, h);
         if (!st.ok) return st;
-        const auto& cells = row.kv.parts[kCells].vram;
-        if (row.pos + (int64_t) toks.size() > cells.cells) return sm::Status::fail("toy: the chunk runs past the cells");
-        int32_t* t = static_cast<int32_t*>(cells.base);
+        const auto& pv = row.kv.parts[kCells];
+        if (row.pos + (int64_t) toks.size() > pv.split + pv.vram.cells) return sm::Status::fail("toy: the chunk runs past the cells");
+        auto cell_at = [&](int64_t p) -> int32_t* {
+            return p < pv.split ? static_cast<int32_t*>(pv.host.base) + p : static_cast<int32_t*>(pv.vram.base) + (p - pv.split);
+        };
         Acc* acc = static_cast<Acc*>(row.kv.parts[kAcc].vram.base);
         Win* win = static_cast<Win*>(row.kv.parts[kWin].vram.base);
         Meta* meta = static_cast<Meta*>(row.kv.parts[kMeta].host.base);
@@ -295,7 +300,7 @@ public:
         Win w{row.pos, window ? (int64_t) toks.size() : 0, {}};
         for (size_t c = 0; c < toks.size(); ++c) {
             if (toks[c] < 0 || toks[c] >= kVocab) return sm::Status::fail("toy: token outside the vocabulary");
-            t[row.pos + (int64_t) c] = toks[c];
+            *cell_at(row.pos + (int64_t) c) = toks[c];
             h = mix(h, toks[c]);
             if (window) w.h[c] = h;
             if (logits && (every_cell || c + 1 == toks.size()))
@@ -494,6 +499,9 @@ sm::ModelSpec describe(const sm::ModelConfig& cfg) {
     cells.name = "cells";
     cells.bytes_per_cell = 4;
     cells.layers = {0, 1};
+    // (gl-edit-reuse-144: may run windowed - a Store with window_cells > 0 slides this part like a real
+    // family's; with window_cells 0 (every existing test) it stays a plain VRAM part)
+    cells.tiers = sm::Tier::both;
     sm::StatePart acc;
     acc.name = "acc";
     acc.fixed_bytes = sizeof(Acc);
