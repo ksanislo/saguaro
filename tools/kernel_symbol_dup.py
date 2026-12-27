@@ -54,7 +54,7 @@ def members(path):
 def symbols(b):
     """(name, bind, digest of its bytes) of every global definition in a 64-bit little-endian ELF object."""
     if b[:6] != b"\x7fELF\x02\x01":
-        return
+        die("a library's object is not 64-bit ELF: this check cannot read it")
     at, = struct.unpack_from("<Q", b, 40)
     size, count = struct.unpack_from("<HH", b, 58)
     count = count or struct.unpack_from("<Q", b, at + 32)[0]
