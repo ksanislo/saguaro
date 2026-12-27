@@ -529,7 +529,7 @@ void recover_cases(bool device) {
     const auto rig = [&](int lanes, int draft, bool beside, int together = 1) {
         LanedModel::next_together = together;
         auto r = std::make_unique<Rig>(device, 4, draft, 8, 64, "", 8, 5, toy::kContext, nullptr, 2048,
-                                       [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.undo_every = 24, hc.decode_share = beside ? 1 : 0; }, lanes);
+                                       [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.undo_every = 24, hc.decode_share = beside ? 1 : 0, hc.stuck_ms = 20000; }, lanes);
         LanedModel::next_together = 1;
         if (lanes > 1) static_cast<LanedModel&>(*r->model).beside = beside;
         return r;
@@ -651,6 +651,40 @@ void recover_cases(bool device) {
         r->run();
         CHECK(r->ev.s[0].finish == "cancel" && r->ev.s[1].toks == toy::toy_greedy(p2, 40) && r->ev.lost_msg.empty());
     }
+    // faults and refusals for card memory in the same reads and steps, with and without an idle chat to park: every part
+    // is answered, and none waits on after the room is back
+    int both = 0;
+    for (const bool idle : {false, true})
+        for (const int lanes : {2, 3})
+            for (const bool read : {false, true})
+                for (const int every : {1, 2, 3})
+                    for (int at = 1; at < 24; at += 1 + at / 6) {
+                        toy::faults() = toy::Faults{};
+                        auto r = rig(lanes, 0, true, 3);
+                        LanedModel& m = static_cast<LanedModel&>(*r->model);
+                        if (idle) r->submit(4, prompt_of(8, 30), 4), r->run();
+                        int asked = 0;
+                        m.no_room = [&](const sm::SeqView&) { return ++asked < 40 && asked % every == 0; };
+                        (read ? toy::faults().read_at : toy::faults().fail_at) = at;
+                        toy::faults().lose = toy::faults().recovers = true;
+                        r->submit(0, p1, 40);
+                        r->submit(1, p2, 30, -1, 0.9, 7);
+                        r->submit(2, p3, 35, -1, 0, 0, 3);
+                        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                        while (!r->loop->idle() && std::chrono::steady_clock::now() < until)
+                            if (!r->loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                        bool same = r->loop->idle() && r->ev.lost_msg.empty() && m.wrong == 0;
+                        for (const int s : {0, 1, 2})
+                            same &= r->ev.s[s].toks == ref->ev.s[s].toks && r->ev.s[s].finish == "length" && r->ev.s[s].error.empty();
+                        CHECK(same);
+                        if (!same) std::fprintf(stderr, "  idle %d lanes %d %s %d every %d, over %d, lost '%s', refused %d\n", idle, lanes, read ? "read" : "step", at, every,
+                                                r->loop->idle(), r->ev.lost_msg.c_str(), m.refused_reads);
+                        both += r->mem->recoveries > 0 && m.refused_reads > 0;
+                        toy::faults() = toy::Faults{};
+                        m.no_room = {};
+                        if (!r->loop->idle()) r->run();
+                    }
+    CHECK(both > 60);
 }
 
 std::string temp_dir(const char* what, bool device) {
