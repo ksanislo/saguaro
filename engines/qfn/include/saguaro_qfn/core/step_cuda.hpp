@@ -101,9 +101,9 @@ public:
     // -- the MTP drafter (the host's MtpDrafter) --
     void mtp_kv_register(const QsaState* st, const SessionState* owner) override;
     bool mtp_load(const std::string& rt_dir, int max_t, std::string& err) override;
-    bool mtp_prefill(const QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+    bool mtp_prefill(const QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                      std::string& err) override;
-    bool mtp_draft(const QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+    bool mtp_draft(const QsaState* kv, const float* rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
                    int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err) override;
 
     // -- the conversation checkpoints (the conversation_checkpoint_* free functions in conversation_snapshot.hpp,

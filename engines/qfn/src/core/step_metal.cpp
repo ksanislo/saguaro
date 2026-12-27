@@ -56,9 +56,11 @@ bool prompt_run(const strata::core::SessionState* ss, const int64_t* tokens, int
 // the MTP drafter (mtp.cpp's block)
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
 void mtp_kv_register(const strata::core::QsaState* st, const strata::core::SessionState* owner);
-bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+bool mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err);
+const float* window_rows(void* w);
+bool mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                  std::string& err);
-bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+bool mtp_draft(const strata::core::QsaState* kv, const float* rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
                int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err);
 // the conversation checkpoints (conversation_state.cpp's blocks)
 bool window_checkpoint_check(const strata::core::ConversationCheckpoint& c, std::string& error);
@@ -143,13 +145,17 @@ void MetalStep::mtp_kv_register(const QsaState* st, const SessionState* owner) {
 bool MetalStep::mtp_load(const std::string& rt_dir, int max_t, std::string& err) {
     return strata::metal_engine::mtp_load(rt_dir, max_t, err);
 }
-bool MetalStep::mtp_prefill(const QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
-                            std::string& err) {
-    return strata::metal_engine::mtp_prefill(kv, next_tokens, n, cell0, err);
+bool MetalStep::mtp_point(const QsaState* kv, int64_t cells, std::string& err) {
+    return strata::metal_engine::mtp_point(kv, cells, err);
 }
-bool MetalStep::mtp_draft(const QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+const float* MetalStep::window_rows(void* w) { return strata::metal_engine::window_rows(w); }
+bool MetalStep::mtp_prefill(const QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                            std::string& err) {
+    return strata::metal_engine::mtp_prefill(kv, rows, next_tokens, n, cell0, err);
+}
+bool MetalStep::mtp_draft(const QsaState* kv, const float* rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
                           int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err) {
-    return strata::metal_engine::mtp_draft(kv, T, tokens, p, a, max_steps, drafts, probs, min_p, n_drafts, err);
+    return strata::metal_engine::mtp_draft(kv, rows, T, tokens, p, a, max_steps, drafts, probs, min_p, n_drafts, err);
 }
 
 // -- the conversation checkpoints --

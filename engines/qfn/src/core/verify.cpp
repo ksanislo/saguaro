@@ -5845,6 +5845,7 @@ bool Verifier::reserve_deferred(int n, std::string& err) {
 bool Verifier::slot_adopt(int slot, int64_t cells, bool fresh, bool clear, std::string& err) {
 #if defined(SAGUARO_GPU_METAL)
     if (slot < 0 || (size_t) slot >= slots_.size()) return err = "verify: no such slot", false;
+    R_ = const_cast<float*>(strata::core::model_step().window_rows(metal_));   // (final_R_all(): the host's copies for the drafters)
     return strata::core::model_step().window_slot_adopt(metal_, *slots_[(size_t) slot], cells, fresh, clear, err);
 #else
     (void) slot, (void) cells, (void) fresh, (void) clear, (void) err;

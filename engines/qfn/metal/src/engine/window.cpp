@@ -151,6 +151,16 @@ const float* const* g_embd_rows = nullptr;
 const int32_t* g_mrope_host = nullptr;
 const int32_t* g_mrope_dev = nullptr;
 
+// `bytes` at an address of the device runtime's, as this layer binds them; false: not its memory, or less of it.
+bool host_mem_view(mtl::Buffer& b, const void* p, size_t bytes) {
+    const strata::gpu::metal::Place q = strata::gpu::metal::locate(p);
+    if (q.buf == nullptr || q.left < bytes) return false;
+    b = {};
+    b.handle = q.buf, b.ptr = q.cpu, b.bytes = bytes, b.at = q.off;
+    b.owner = saguaro::mem::Owner::kv;
+    return true;
+}
+
 class Window {
     struct Slot;
 public:
@@ -279,9 +289,13 @@ public:
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
     // `kv`: the drafter whose round this is (MtpDrafter::kv_state) - the slot its K/V and its rows belong to
-    bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+    bool mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err);
+    const float* rows_now() const { return (mpsrc_ ? mpsrc_ : mtp_src_ ? mtp_src_ : &R_)->as<float>(); }   // the last layer's, of what ran last
+    const float* chunk_rows() const { return s_->hosted ? rows_now() : nullptr; }   // (on_chunk's: the model host keeps some)
+    // rows: the model host's (its slots' drafters); else read where the window left them
+    bool mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                      std::string& err);
-    bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+    bool mtp_draft(const strata::core::QsaState* kv, const float* rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
                    int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
     // the host drafter's K/V state (MtpDrafter::kv_state) per slot: mtp_kv_of_[i] is the state the drafter of
@@ -595,6 +609,11 @@ private:
     // mvsc_ / mpooled_) are lazily backed and kv_resize takes each to its own slot's capacity as its conversation
     // grows; mtail_ / mdead_ are the draft layer's indexer tail and dead keys, small and positional
     std::vector<mtl::Buffer> mkq_, mvq_, mksc_, mvsc_, mtail_, mdead_, mpooled_;
+    std::vector<char> mown_;         // the set's cells are this window's to free
+    std::vector<int64_t> mcells_;    // the model host's cells it points at (-1: none)
+    mtl::Buffer mkeys_;              // where the host's slots write the draft layer's pooled keys, which nothing reads
+    void mtp_sets_fit();
+    bool mtp_rows(const float* rows, int n, mtl::Buffer& own, const mtl::Buffer*& at, size_t& off, std::string& err) const;
     // the draft head over a token subset (data/draft_vocab.bin, as the CUDA drafter): its rows gathered from the head
     mtl::Buffer mhead_;
     ModelTensor mhead_t_;
@@ -2014,6 +2033,7 @@ bool Window::add_slots(const std::vector<strata::core::SessionState*>& ss, std::
         bslot_.push_back(y);
     }
     std::fprintf(stderr, "strata metal: batch windows of up to %zu conversations beside the main one\n", bslot_.size());
+    if (mtp_on_) mtp_sets_fit();
     mtp_kv_bind(mtp_kv_reg_);   // (the batch slots now exist: bind the drafters that registered before them)
     // Every slot's K/V at --max-context, decided here and not at a request (kv_room never refuses): the buffers must map
     // (kv_resize makes them anew at the grown size beside the old ones, so twice the largest slot's), and past the
@@ -2471,15 +2491,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     if (mtp_nextn_) std::memset(midx_.ptr, 0, 4 * MAXT * 640);   // (the indexer rows qsa_prep reads: none computed)
     auto act = [&](int n) { Act x; x.n = n; x.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return x; };
     XEn_ = act(N); XHn_ = act(N);
-    for (int i = 0; i < max_slots_; ++i) {   // (one set per slot: a batch slot drafts beside the others, its own K/V)
-        mkq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256, saguaro::mem::Owner::drafter));
-        mvq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256, saguaro::mem::Owner::drafter));
-        mksc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4, saguaro::mem::Owner::drafter));
-        mvsc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4, saguaro::mem::Owner::drafter));
-        mtail_.push_back(A(4 * 4 * 128, saguaro::mem::Owner::drafter));
-        mdead_.push_back(A(4 * 128, saguaro::mem::Owner::drafter));
-        mpooled_.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128, saguaro::mem::Owner::drafter));
-    }
+    mtp_sets_fit();   // (one set per slot: a batch slot drafts beside the others, its own K/V)
     {
         std::string vp;
         // the subset setup put beside the draft layer (--draft-vocab: <mtp>/rt/draft_vocab.bin, as CUDA reads it),
@@ -2822,13 +2834,67 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 }
 
 // the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
-bool Window::mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+void Window::mtp_sets_fit() {
+    const auto A = [this](size_t n) { return cx_->alloc(n, saguaro::mem::Owner::drafter); };
+    for (size_t i = mkq_.size(); i < std::max((size_t) kMaxSlots, slots_.size()); ++i) {
+        const bool hosted = i < slots_.size() && slots_[i]->hosted;   // (its cells: the host's, mtp_point())
+        const size_t C = hosted ? 0 : (size_t) slots_[0]->cap;
+        for (auto* g : {&mkq_, &mvq_}) g->push_back(C ? cx_->alloc_lazy(C * 2 * 256, saguaro::mem::Owner::drafter) : mtl::Buffer{});
+        for (auto* g : {&mksc_, &mvsc_}) g->push_back(C ? cx_->alloc_lazy(2 * C * 2 * 4, saguaro::mem::Owner::drafter) : mtl::Buffer{});
+        mtail_.push_back(A(4 * 4 * 128));
+        mdead_.push_back(A(4 * 128));
+        mpooled_.push_back(C ? cx_->alloc_lazy(4 * (C / 4 + 2) * 128, saguaro::mem::Owner::drafter) : mtl::Buffer{});
+        mown_.push_back(C != 0);
+        mcells_.push_back(-1);
+    }
+}
+
+// The model host: the draft layer's cells of slot `i` are the ones its state points at.  The layer attends over its last
+// 2051 cells and never reads its indexer's keys, which the kernel writes all the same: into one buffer for all.
+bool Window::mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err) {
+    const int i = mtp_slot_of(kv);
+    if (!mtp_on_ || i < 0 || i >= (int) mkq_.size() || !slots_[(size_t) i]->hosted) return err = "metal mtp: no slot for this drafter", false;
+    const size_t u = (size_t) i, C = (size_t) cells;
+    if (mown_[u]) {   // (a set made before the slot was known to be the host's)
+        for (auto* b : {&mkq_[u], &mvq_[u], &mksc_[u], &mvsc_[u], &mpooled_[u]}) cx_->free_lazy(*b);
+        mown_[u] = false;
+    }
+    if (mkeys_.handle == nullptr) mkeys_ = cx_->alloc_lazy((size_t) (max_cells_ / 4 + 2 + MAXT) * 512, saguaro::mem::Owner::drafter);
+    mpooled_[u] = mkeys_;
+    mcells_[u] = -1;
+    if (!host_mem_view(mkq_[u], kv->k_q, C * 512) || !host_mem_view(mvq_[u], kv->v_q, C * 512) || !host_mem_view(mksc_[u], kv->k_scale, C * 16) ||
+        !host_mem_view(mvsc_[u], kv->v_scale, C * 16))
+        return err = "metal mtp: the draft layer's memory is not the GPU's, or too short", false;
+    mcells_[u] = cells;
+    return true;
+}
+
+// The last layer's rows a drafter reads: this window's own (or the prompt chunk's), or a copy the host kept.
+bool Window::mtp_rows(const float* rows, int n, mtl::Buffer& own, const mtl::Buffer*& at, size_t& off, std::string& err) const {
+    const size_t bytes = (size_t) n * HC * N * 4;
+    for (const mtl::Buffer* b : {mpsrc_, mtp_src_, &R_}) {
+        if (b == nullptr || b->ptr == nullptr || (const uint8_t*) rows < (const uint8_t*) b->ptr) continue;
+        off = (size_t) ((const uint8_t*) rows - (const uint8_t*) b->ptr);
+        if (off + bytes <= b->bytes) return at = b, true;
+    }
+    off = 0, at = &own;
+    return host_mem_view(own, rows, bytes) || (err = "metal mtp: the rows to draft from are not the GPU's", false);
+}
+
+bool Window::mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                          std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     // the slot whose drafter this is: its own K/V, its own capacity (a batch slot's conversation grows beside the
     // main one's).  kv == nullptr or unregistered: the window's current slot, as before
     const int mi = mtp_slot_of(kv);
     Slot* was = s_;
+    mtl::Buffer own;
+    const mtl::Buffer* src = mpsrc_ ? mpsrc_ : mtp_src_ ? mtp_src_ : &R_;
+    size_t off = 0;
+    if (mi >= 0 && slots_[(size_t) mi]->hosted) {
+        if (cell0 + n > mcells_[(size_t) mi]) return err = "metal mtp: the draft layer's memory ends before the prompt's rows", false;
+        if (!mtp_rows(rows, (int) n, own, src, off, err)) return false;
+    }
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
     kv_fit(cell0, std::min<int64_t>(max_cells_, cell0 + n + 1));
     // the shared table, not the slot's own positions: this runs while the prompt is being read, and the host sets the
@@ -2845,7 +2911,7 @@ bool Window::mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_t
     nb_ = false;
     for (int64_t c = 0; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
-        mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
+        mtp_encode(ds, *src, off + (size_t) c * HC * N * 4, k, next_tokens + c,
                    cell0 + c, false, (int) c, 0, mi < 0 ? 0 : mi);
     }
     membp_ = nullptr;
@@ -2879,7 +2945,7 @@ void Window::mtp_pick(std::vector<mtl::Dispatch>& ds, int j, bool embed) {
 // on its own output for the next drafts.  By default the whole round is one command buffer (the pick, its
 // probability and the next step's embedding on the GPU); SAGUARO_METAL_MTP_CHAIN=0: a command buffer per step, the
 // host picking and dequantizing.  The embedding rows: the catch-up's at memb_ rows 0..a-1, draft 0's at row a.
-bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* tokens, int64_t p, int a, int max_steps,
+bool Window::mtp_draft(const strata::core::QsaState* kv, const float* rows, int Tn, const int32_t* tokens, int64_t p, int a, int max_steps,
                        int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     (void) Tn;
@@ -2887,9 +2953,20 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
     // starts at mtp_row0; alone, at 0).  kv == nullptr or unregistered: the window's current slot, as before
     const int mi = mtp_slot_of(kv);
     Slot* was = s_;
+    mtl::Buffer own;
+    const mtl::Buffer* src = &R_;
+    size_t r0 = 0;
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
-    const int64_t row0 = s_->mtp_row0;
-    const size_t r0 = (size_t) row0 * HC * N * 4;
+    if (s_->hosted) {
+        max_steps = mi < 0 ? 0 : (int) std::min<int64_t>(max_steps, mcells_[(size_t) mi] - (p + a));   // (step j writes cell p + a + j)
+        if (max_steps < 1 || !mtp_rows(rows, a + 1, own, src, r0, err)) {
+            s_ = was;
+            if (n_drafts) *n_drafts = 0;
+            return max_steps < 1;
+        }
+    } else {
+        r0 = (size_t) s_->mtp_row0 * HC * N * 4;
+    }
     kv_fit(p, std::min<int64_t>(max_cells_, p + a + max_steps + 2));
     mrope_sync(p, a + max_steps + 1, bix_of(s_));
     int n = 0;
@@ -2897,8 +2974,8 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
     if (chain_ && max_steps > 0) {
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
-        if (a > 0) mtp_encode(ds, R_, r0, a, tokens, p, false, 0, 0, mi < 0 ? 0 : mi);
-        mtp_encode(ds, R_, r0 + (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0, mi < 0 ? 0 : mi);
+        if (a > 0) mtp_encode(ds, *src, r0, a, tokens, p, false, 0, 0, mi < 0 ? 0 : mi);
+        mtp_encode(ds, *src, r0 + (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0, mi < 0 ? 0 : mi);
         mtp_pick(ds, 0, max_steps > 1);
         for (int j = 1; j < max_steps; ++j) {
             mtp_encode(ds, mR_, 0, 1, nullptr, p + a + j, true, 0, j, mi < 0 ? 0 : mi);
@@ -2920,8 +2997,8 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
         if (j == 0) {
-            if (a > 0) mtp_encode(ds, R_, r0, a, tokens, p, false, 0, 0, mi < 0 ? 0 : mi);
-            mtp_encode(ds, R_, r0 + (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0, mi < 0 ? 0 : mi);
+            if (a > 0) mtp_encode(ds, *src, r0, a, tokens, p, false, 0, 0, mi < 0 ? 0 : mi);
+            mtp_encode(ds, *src, r0 + (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0, mi < 0 ? 0 : mi);
         } else {
             mtp_encode(ds, mR_, 0, 1, &tok, p + a + j, true, 0, j, mi < 0 ? 0 : mi);
         }
@@ -3790,14 +3867,7 @@ bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fres
         x->cap = 0, x->gdn = nullptr, x->ahead = false;   // (an error on the way leaves the slot without memory)
         x->pend_fold = 0, x->pend_fold_hp = -1, x->fold_row0 = 0, x->hp = 0;
         last_T_ = 0;
-        const auto view = [&](mtl::Buffer& b, const void* p, size_t bytes) {
-            const strata::gpu::metal::Place q = strata::gpu::metal::locate(p);
-            if (q.buf == nullptr || q.left < bytes) return false;
-            b = {};
-            b.handle = q.buf, b.ptr = q.cpu, b.bytes = bytes, b.at = q.off;
-            b.owner = saguaro::mem::Owner::kv;
-            return true;
-        };
+        const auto& view = host_mem_view;
         mtl::Buffer gdn;
         bool ok = view(gdn, ss.gdn_state, x->gst.size() * (z.gst + z.hist)) && view(x->pleHist, ss.ple_hist, 4 * 9 * (size_t) HCD);
         for (size_t i = 0; ok && i < x->gst.size(); ++i) {
@@ -4699,7 +4769,7 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
             for (int64_t c = 0; c < n && ok; c += C) {
                 const int k = (int) std::min<int64_t>(C, n - c);
                 for (int i = 0; i < k; ++i) tk32[(size_t) i] = (int32_t) tokens[c + i];
-                ok = g_window->prompt_chunk(tk32.data(), k, pos0 + c, err) && (!on_chunk || on_chunk(nullptr, k, pos0 + c, err));
+                ok = g_window->prompt_chunk(tk32.data(), k, pos0 + c, err) && (!on_chunk || on_chunk(g_window->chunk_rows(), k, pos0 + c, err));
             }
             g_window->prompt_region(false);
             return ok;
@@ -4710,22 +4780,27 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
         const int k = (int) std::min<int64_t>(MAXT, n - c);
         for (int i = 0; i < k; ++i) tk[i] = (int32_t) tokens[c + i];
         if (!g_window->run(k, tk, pos0 + c, false, out, err) || !g_window->commit(k, err)) return false;
-        if (on_chunk && !on_chunk(nullptr, k, pos0 + c, err)) return false;
+        if (on_chunk && !on_chunk(g_window->chunk_rows(), k, pos0 + c, err)) return false;
     }
     return true;
 }
-bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+bool mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err) {
+    if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
+    return g_window->mtp_point(kv, cells, err);
+}
+const float* window_rows(void* w) { return ((Window*) w)->rows_now(); }
+bool mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                  std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
     Window::Use u(*g_window, nullptr);
-    return g_window->mtp_prefill(kv, next_tokens, n, cell0, err);
+    return g_window->mtp_prefill(kv, rows, next_tokens, n, cell0, err);
 }
-bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+bool mtp_draft(const strata::core::QsaState* kv, const float* rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
                int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
     Window::Use u(*g_window, nullptr);
     const double t0 = now_ms();
-    const bool ok = g_window->mtp_draft(kv, T, tokens, p, a, max_steps, drafts, probs, min_p, n_drafts, err);
+    const bool ok = g_window->mtp_draft(kv, rows, T, tokens, p, a, max_steps, drafts, probs, min_p, n_drafts, err);
     g_window->prof_add(true, now_ms() - t0);
     return ok;
 }
