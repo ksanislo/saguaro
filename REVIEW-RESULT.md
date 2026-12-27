@@ -1,155 +1,54 @@
-# REVIEW-RESULT - PR #53 (sm61_pattn_scores), reviewed on the merged branch
-
 MERGE-WITH-NITS
 
-Reviewed `git diff 9cb6cab422e5c77d7732bc7107d986ccca7850fe..HEAD` (the merge `2481828127` of saguaro/pr-53 with the
-authors' commits `a76943bf25` + `9cac3112cc` as they are, our fix `840ca8ffb7`, the report `0ff926d807`) against
-PLAN-pr-53-review-142.md and REPORT-pr-53-review-142.md. Every check below I ran myself in this worktree; the
-coder's claims I could re-run, I re-ran, and all of them held.
+Read-only review of `git diff f0959635efeb1d864c56d20c3069cdae64cb9e9d..HEAD` (the three `saguaro/pr-54/55/56` merges plus the coder's three fix commits) against PLAN-pr-54-56-review-143.md and REPORT-pr-54-56-review-143.md. CPU/compile only: no CUDA/HIP binary, no engine, no nvidia-smi was run; the GPU artefacts below are compile-only and logs are under scratch/. The stale REVIEW-RESULT.md / FIX-REPORT.md at the root are the prior merge-142c round's artefacts; this file replaces REVIEW-RESULT.md for this review and leaves FIX-REPORT.md untouched.
 
-## Verdict
-
-**MERGE-WITH-NITS.** No correctness bug found in the production path. The kernel's arithmetic checks out by hand
-(lane/slot/head indexing between quantize_kernel and ps_score_int_kernel, the dp2a/dp4a word pairing, the int32
-bounds 2.7e8 < 2.1e9 at 16 bits and 1.0e6 at 8, the masked-cell / row-0 / non-finite-scale handling mirroring
-stage_rows, the scratch layout and its 16-byte alignment, the launch-failure fallback). The default `"exact"` is
-today's path byte for byte: `query_bits()` returns 0, `run_batches(0)` makes the same `ps_score_x_kernel` /
-`ps_value_d4_kernel` launches as before (engines/qfn/src/kernels/cuda/qsa_pattn.cu:592-643), the card gate is the
-same set (old `cc == 6`, new `cc / 10 != 6`, both {60, 61}, both declining on an attribute failure), and no log
-line appears with the setting off. The setting stands with the other answer-changing options (config/quality.toml
-row, tools/quality_check.py REQUIRED, config/settings.toml choices, the generated docs/SETTINGS.md row), and the
-new key's reader validation is pinned by the three refusal cases of `840ca8ffb7` - proven both ways by the
-coder's take-out logs (scratch/takeout-build.log, scratch/prove-run.log, scratch/restore-run.log).
-
-## Findings by severity
-
-### Nits
-
-1. **capture.cpp hardcodes the QSA granule 4** - engines/qfn/tests/cuda/pattn_int/capture.cpp:53,57 (`id / 4`,
-   `id % 4`, `* 4`, `max_id / 4 + 1`) while the hooked entry receives `const QsaShapes& s` and never reads
-   `s.page_size`; the row formula must mirror cell_row's `(page * n_kv_heads + kvh) * page_size + cell %
-   page_size` (engines/qfn/src/kernels/cuda/qsa_pattn.cu:89-97). Latent: production page_size is 4 in every build
-   (engines/qfn/include/saguaro_qfn/kernels/qsa.hpp:112-119, qsa_real_shapes), and the file is EXCLUDE_FROM_ALL
-   capture tooling (engines/qfn/CMakeLists.txt:1560-1566) that only runs on a card. The coder documented it and
-   recommended follow-up (REPORT-pr-53-review-142.md:144-150); I agree it does not block: a fix would carry no
-   CPU test, and plan step 5 requires a fix with one. The follow-up should either read `s.page_size` or state the
-   granule assumption in the file header - note the rest of the pattn_int family makes the same assumption
-   consistently (engines/qfn/tests/cuda/pattn_int/inputs.hpp synthetic(), accuracy_test.cpp bound()).
-
-2. **A report citation names a file that does not exist in this repo** - REPORT-pr-53-review-142.md:65 cites
-   "sm_61_intrinsics.h:89-113" for the `__dp2a_lo/_hi` pairing. No such file is in the tree and none ever was
-   (`git log --all --diff-filter=A -- '*sm_61_intrinsics*'` is empty). The pairing semantics are documented in
-   the DPCT compat code in the history (engines/hy4/sycl/include/dpct/math.hpp at `7bc1bbb3ee`: dp2a_lo = two
-   int16 query values against the key word's low two bytes, dp2a_hi = the high two), which matches the kernel's
-   word packing (quantize_kernel writes 2 values per 16-bit word little-endian; dot16 pairs word j's halves with
-   kw[j]'s halves) - I verified the pairing by hand and by the clean sm_61/70 compile below. The code is right;
-   the citation is wrong. Report-only fault, no code change.
-
-### Observations (not faults of the change)
-
-3. **The CUDA 13.1 build of the changed targets is impossible, and the repo says so.** The review harness names
-   `/usr/local/cuda-13.1/bin/nvcc`; CUDA 13.1 has no pre-sm_75 target (`--list-gpu-arch` starts at compute_75),
-   and the changed code compiles only under SAGUARO_PRE75_BUILD (qsa_pattn.cu:32-37), so a 13.1 configure dies at
-   CMake's compiler test: "nvcc fatal : Unsupported gpu architecture 'compute_60'"
-   (scratch/review-cuda13-configure.log). The repo documents exactly this (engines/qfn/CMakeLists.txt:500-501:
-   "Those cards need a CUDA 12.x toolkit: CUDA 13 dropped sm_60 and sm_70") and provides
-   `/data/llm/toolchains/cuda-12.9-pip/root/bin/nvcc` for these builds. The coder's documented deviation
-   (REPORT-pr-53-review-142.md:84-92) was necessary and correct; I built the changed targets with that toolchain
-   instead (below). Nothing here is a manager action - the build was reachable and is done.
-
-## What I ran myself (all in this worktree, logs under scratch/)
-
-Builds:
-
-- CUDA, changed targets only, `-DCMAKE_CUDA_ARCHITECTURES=60;61;70`, the repo's CUDA 12.9.86 toolchain,
-  `nice -n 10 -j 6`: targets `qsa_pattn_parity` + `pattn_int_test` (with `strata_kernels`, qsa_pattn.cu in both
-  geometries): **93 steps, exit 0** (scratch/review-cuda-build.log) - the coder's figure, matched. Zero warnings
-  from the changed file itself (only nvcc's stock pre-sm_75 deprecation notice). `qsa_pattn_batch_int` is in the
-  built library (dispatcher + geo_flash + geo_qwen4, nm). The `--wrap` name of CMakeLists.txt:1565 matches the
-  built dispatcher symbol exactly (nm). **Not run - no card here** (GPU tests listed for the manager below).
-- CUDA 13.1: configure attempted, fails as described in observation 3 (scratch/review-cuda13-configure.log).
-- CPU (no CUDA/HIP, SAGUARO_BUILD_TESTS=ON): `settings_file_test` built fresh (scratch/review-build-cpu,
-  scratch/review-cpu-build.log) and run: **ok, exit 0** - including the 3 new refusal cases.
-- HIP: configured once through tools/hip_syntax_check.py's own `prepare`/`run_configure` (rocm-7.1-syntax,
-  llama.cpp-3cf03257, gfx1201; 673-entry compile database under scratch/review-hip-syntax) and stopped there -
-  the full sweep belongs to the integration run. Of the files the branch changed, only
-  `engines/qfn/src/kernels/cuda/qsa_pattn.cu` is compiled by the HIP build (2 entries, the two geometries; every
-  other changed file has 0 entries: the pattn tests are CUDA-only targets absent from the HIP configure, the
-  changed headers are plain host headers carried inside qsa_pattn.cu's compile, the .py/.toml/.md files are not
-  compiled). Both recorded compiles pass `-fsyntax-only` with the entry's own flags (the tool's
-  `entry_command`): **2 of 2 OK**.
-
-Tests (one at a time, all on the merged branch; every count matches the report):
-
-| what | result |
-|---|---|
-| `settings_file_test` (built above) | ok, exit 0 |
-| `tools/test_settings_schema.py` | 49 tests, OK |
-| `tools/test_cfg7_completeness.py` | 15 tests, OK |
-| `tools/test_quality_check.py` | 27 tests, OK |
-| `tools/test_setting_measurements.py` | 21 tests, OK |
-| `tools/test_settings_readers.py` | 19 tests, OK |
-| `tools/quality_check.py` | OK - 10 settings, 7 measurements |
-| `tools/gen_settings_doc.py --check`, `tools/gen_env_switch_table.py --check` | exit 0 (the generated docs/SETTINGS.md row is in sync; serve/qfn_engine.py is not touched by the diff) |
-| `tools/check_env_ban.py` | OK - 3168 reads, all in the allowlist |
-| `tools/qfn/kl_gate.py` (self-check, no arguments) | exit 0 - the 4 cases it expects |
-| `tools/check_non_linux.py --ggml-dir <the pin>` | exit 0 - 643 declared, 565 called, all defined in CUDA, HIP and Metal (scratch/review-check-non-linux.out) |
-| `tools/check_hip_compat.py` | exit 0 |
-
-Take-out (the plan's "its tests must fail"): the coder's logs corroborate all three rows of REPORT step 3 -
-scratch/takeout-build.log shows `settings_file_test` failing to compile with the reader/store removed ("has no
-member named 'sm61_pattn_scores'"), scratch/prove-run.log shows exactly the 3 new refusal FAILs with the reader's
-check neutered, scratch/restore-run.log shows the tree passing again after restore. The tests really pin the
-change. (I did not re-do the take-out edits myself: the brief makes this review read-only.)
-
-Review checks of the brief, each with what I found:
-
-- **Correctness.** The kernel arithmetic above; the one production caller is prefill.cpp:4852 (gated on
-  `pattn_mode()`), unchanged by the diff; `qsa_pattn_batch_any_arch` and the new `qsa_pattn_batch_int` are test
-  entries only. `query_bits()`'s function-local static initialises on the first `qsa_pattn_batch` call - after
-  `publish_kernel_switches` (engines/qfn/src/program/generate.cpp:2529), before any prompt read; accuracy_test
-  sets the switch before its first call (engines/qfn/tests/cuda/pattn_int/accuracy_test.cpp, main()).
-- **Feature OFF unchanged.** Byte-identical: bits 0 takes the same launches, the same scratch sizing (`per_q`
-  grows only `if (bits != 0)`), no log line; the stub branch (non-pre-sm_75 CUDA, HIP, Mac) compiles the new
-  entry as a `return false` (qsa_pattn.cu:684-686) and prefill.cpp:4850-4856 is guarded `!SAGUARO_GPU_METAL`.
-- **Locks / threads / stdout.** No new lock in the production path; `query_bits`'s static is thread-safe
-  (magic static); the `cc[64]` cache keeps the pre-existing benign pattern (same value written under a race);
-  capture.cpp's mutex is test-only and not nested. The new log line goes to stderr once per process
-  (qsa_pattn.cu:666-668, magic-static guarded), matching the sibling switches' style.
-- **Generated files.** serve/qfn_engine.py untouched; docs/SETTINGS.md changed only through its generator
-  (`gen_settings_doc.py --check` exit 0).
-- **Paths / secrets.** No path outside the repo in any changed code file (the only toolchain paths are in the
-  report's build documentation); no secrets.
-- **D-069.** No decision by product name anywhere: the gate is `device_cc()` (compute capability), the config
-  docs mention the card only descriptively.
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this tree - verified by `ls plans/arch-next` and `git ls-files | grep SPEC-saguaro`, both empty; the one rule REVIEW-BRIEF.md names, D-069, is checked - `tools/lint/product_name.py` exits 0 and the added code carries no card-product-name decision; ref/RULES.md holds for the changed host lines)
 
 ## Plan conformance
 
-| # | PLAN item | status |
-|---|---|---|
-| 1 | `git merge --no-ff saguaro/pr-53`, the authors' commits as they are | done - `2481828127` (parents `9cb6cab422` + `9cac3112cc`; `a76943bf25` and `9cac3112cc` untouched, verified with git cat-file / git log) |
-| 2 | Review as a stranger: what it does, every caller, threads, failure, saved chats of older versions, CUDA/HIP/Mac alike, one shared way for one and many chats | done - REPORT "Step 2"; I re-derived the caller chain, the static-init ordering and the failure fallback independently and concur |
-| 3 | Build the CPU targets it touches, run its tests and the ones around it; take the change out: its tests must fail | done - re-run above (13 checks, all green); take-out corroborated by the coder's logs; the CUDA build of the changed targets done with the repo's 12.9 toolchain (observation 3) |
-| 4 | The HIP check on the changed files | done - re-run above: only qsa_pattn.cu has a HIP part, 2 of 2 entries pass `-fsyntax-only`; the configure stopped before the 668-file sweep as the rules require |
-| 5 | A fault: fix it in a commit of your own on top, with a test; never rewrite the author's commits | done - `840ca8ffb7` (3 refusal cases, proven both ways by the take-out logs). The capture.cpp granule note is documented by the coder and left for follow-up: a fix there carries no CPU test (EXCLUDE_FROM_ALL, card-only tooling), which this step itself requires - finding 1; a scope note for the manager, not a skipped item |
-| 6 | Unmeasured claims: name the card test that would prove them, with its pass rule | done - REPORT step 6: 10 items, each with the tool, the protocol and a pass rule; the PR's own "Not tested" list is covered |
-| - | Finish with REPORT-pr-53-review-142.md: a verdict per pull request, faults with file:line, tests with counts, card tests | done - `0ff926d807`; its verdict (TAKE WITH OUR FIXES) and every figure I could re-check hold |
+| Item | Status |
+|---|---|
+| 1. `git merge --no-ff` saguaro/pr-54, then pr-55, then pr-56; keep the author's commits as they are; a conflict keeps both intents | done - f56ea13183 (pr-54), 271479e182 (pr-55), c81f5a6464 (pr-56), each `--no-ff` (Merge: lines confirm two parents); the author's commits e7dbf4ee4c / 8910030bd8 / 826d641ab4 are intact in history, unrewritten. The two conflicts (docs/MODELS.md, docs/models/nemochonk.md, on the pr-54 merge) were resolved keeping the PR's text - which is the chronologically newer text (base last touched docs/MODELS.md 04:55, the PR's doc commits 08:34/08:48), so the plan's "keep the newer text" intent holds even though the newer side is the PR, not the base; the choice is consistent with the merged CHANGELOG/SPEEDS/VERSION (see L2). |
+| 2. Review as if a stranger wrote it: every caller, threads, failure, one shared way for one and many chats | done - REPORT's per-PR review sections; re-verified by me below (callers of `prompt_tail_read_end`/`round_ends`/`draft_need`/`rested_for`/`idle_polls`, the one-vs-many-chat gates, the failure/retry paths). |
+| 3. Build the CPU targets it touches and run its tests and those around it; #56: take the change out, its test must fail | done - my re-run (below): window_plan_test, batch_read_test, turn_save_gate_test, vlen_pause_test, fast_lane_test all pass. #56 revert evidence stands: scratch/revert56.log shows window_plan_test fails to build (`'round_ends' was not declared`, window_plan_test.cpp:651) with `round_ends` removed, and window_plan.hpp is restored (matches scratch/window_plan.hpp.bak). |
+| 4. The HIP check on the changed files | done - my `-fsyntax-only` re-run on the two changed TUs (mtp.cpp, generate.cpp) is rc 0 (below); the full sweep was not run (integration runs it once). |
+| 5. A fault: fix it in a commit of your own on top, with a test; never rewrite the author's commits. #54 and #55 bring no test: write one where the rule can be tested off-card | done - three fix commits on top, author's commits unrewritten: e28f6f83a2 (#56 `draft_need` on the mtp_pass fallback + `round_ends` edge tests), bc458a7ff5 (#55 `prompt_tail_read_end` extraction + batch_read tests), f097ed207b (#54 `turn_save_gate.hpp` + idle-poll wiring + new turn_save_gate_test with CMake registration). The off-card tests for #54/#55 exist as the plan asks. |
+| 6. Name the card test that would prove each claim, with its pass rule | done - REPORT "Card tests owed (manager)": #54 (a/b/c with the ~5 s landing pass rule and the EXIT_SAVE confirm), #55 (P40/HIP/Metal, layer split, saved-chat resume, 8/8 picture answers), #56 (drafting ms/round down, tokens identical, the `SAGUARO_MTP_DRAFT_PASSES=1` fallback exercise). |
+| Closing: REPORT with a verdict per PR, faults with file:line, tests with counts, card tests | done - REPORT-pr-54-56-review-143.md carries per-PR verdicts (#54/#56 TAKE WITH OUR FIXES, #55 TAKE), faults with file:line, the test table, and the card-test list. |
 
-No PLAN-UPDATE or RCA is named by the plan, so none binds beyond the six steps above. No test was changed from
-"answered" to "refused/fails" and no assertion weakened anywhere in the diff (the only test edits add cases and
-add the key to seed lists).
+Every numbered item is done; none is missing or deferred, so no FIX-FIRST ground arises from conformance.
 
-## Rules checked
+## Findings
 
-Rules checked: CFG-1, PLAT-1, D-069 (plans/arch-next/SPEC-saguaro.md is not in this worktree; the ids are cited
-from config/settings.toml's rule fields - the new key cites PLAT-1 like `sm61_dense_mmq` - and REVIEW-BRIEF.md's
-D-069, which I checked against the kernel's `device_cc()` gate and the config docs).
+Medium:
 
-## GPU tests left to the manager (built here, not run - no card on this host)
+- M1 (latent busy-spin the #54 idle-poll fix widens the reach of). generate.cpp:24465 now enters the 1 s idle-poll branch when `sdir != nullptr && turn_save_on` even though `idle_waits(...)` is false - i.e. with the give path, elastic idle and conversations all off, which is exactly the #54 target configuration (REPORT card test (b)). Inside that branch the loop's `wait_for` predicate wakes on `vlen_cmd != 0` (generate.cpp:24475), but the pending VLEND/VRECLAIM is consumed and stepped only inside `eidle_tick`, and only when `idle_ticks(eidle_on, give_on)` is true (generate.cpp:23936 gates `vlen_consume()` at :23937). The stdin reader sets `vlen_cmd` unconditionally on any VLEND/VRECLAIM line (generate.cpp:14135), regardless of the give path. So if a VLEND/VRECLAIM is read while `idle_ticks` is false, `eidle_tick` is a no-op, `vlen_cmd` is never cleared, the predicate stays true, and the loop spins without sleeping - one core at 100% - until a request line or EOF arrives (`got || in_eof`, generate.cpp:24482). The mechanism is pre-existing (the conversations-only configuration, `conversations_on && !eidle_on && !give_on`, already reached it before this branch), but the #54 fix extends it to the session-dir/turn-save configuration that previously blocked on `next_line` and could not spin. Reachability in normal operation is narrow: it needs a VLEND/VRECLAIM sent to a server whose give path is off - a contradictory command for that configuration - and the spin self-resolves on the next request, with no save lost (turn saves still land; the give path is off so nothing is being lent). Not a merge blocker, but a real CPU-burn edge case; a one-line guard would close it - consume `vlen_cmd` in the poll branch even when `idle_ticks` is false, or carry the `vlen_cmd` term in the predicate only when `idle_ticks` is true. The correct handling of a VLEND that cannot be stepped (answer ERR vs drop) belongs to the give-path owner; I flag the spin, not prescribe the fix.
 
-- `qsa_pattn_parity` in all four modes (default, `--qwen4`, `--bits 8`, `--bits 16`) - the binaries are in
-  scratch/review-build-cuda (the coder's are in scratch/build-cuda).
-- `pattn_int_test --bits 8|16`, with captures from `strata_pattn_capture` (`PATTN_CAPTURE=DIR`; the capture
-  target itself is EXCLUDE_FROM_ALL and was not built).
-- The `kl.py compare` / `kl_gate.py` / `speed.py` engine runs of REPORT step 6 items 1-2, 7, 10.
-- `qfn-hip-compile` and the HIP parity tests on the 9070 XT; `macos.yml`, `windows.yml`.
+Low:
+
+- L2 (#54 narrows the documented `SAGUARO_EXIT_SAVE=0` contract). With `SAGUARO_EXIT_SAVE=0`, a stop within 3 s of the last answer now loses that turn, because the capture waits out the 3 s rest (generate.cpp:23801) and that switch disables the exit save that would otherwise capture it (the default-on exit save at generate.cpp:29287 calls `persist_slot(..., turn=true)` directly, bypassing the gate, so the default is unaffected). The coder disclosed this and left it as documented behaviour ("what is on disk is what the last turn left"), correctly judging that changing it would break the switch's semantics. Agreed - flag, do not change. A second chat taking the slot within the rest is not lost: admission persists the old conversation synchronously (generate.cpp:21002).
+- L3 (the PR branches carry the 1.4.1 release docs and a VERSION bump onto the 142c base). VERSION moves `1.4.1-rc2` -> `1.4.1` (VERSION), and docs/MODELS.md + docs/models/nemochonk.md took the PR's newer measured text on the conflict (see conformance item 1). Whether VERSION should stay `1.4.1` while the 142c work is unreleased is a scope decision the coder's report (open question 3) rightly leaves to the manager; it does not affect the code under review.
+- L4 (#55 extraction adds two defensive guards). `prompt_tail_read_end` (batch_read.hpp:155) returns `n - 1` for `n <= 0` or `at >= n`, where the author's inline code had no such guard and could set `read_end = at` (out of range) for a malformed resume at/after the prompt end. Both guards are no-ops for valid inputs (`at = j.resume` is in `[0, n]`, `turn_at` in `{-1} u (resume, n-1]`), so the behaviour is byte-identical for every real prompt; the coder disclosed the `at >= n` guard. The scan start `clamp(max(at, turn_at), 0, n)` is likewise a no-op for valid inputs (`max(at, turn_at) >= at >= 0`). No finding beyond noting the safe deviation.
+
+No FIX-FIRST ground remains: every numbered plan item is done, the three PRs are sound, and the coder's three fixes are present, correct and tested off-card. The busy-spin (M1) is a narrow, partly-pre-existing edge case rather than a required item the coder skipped, so it is reported for the manager rather than sent back. No BLOCKED.md is written - nothing needed a manager action, a missing tool or file, or a scope decision to complete this review; the report's open questions are for the manager but did not block any step here.
+
+## Checks re-run by me (this review)
+
+CUDA, compile-only (nvcc `/usr/local/cuda-13.1/bin/nvcc`, `CMAKE_CUDA_ARCHITECTURES=75`, `SAGUARO_QFN=ON`, `-j 6`, no binary run), with the two changed objects force-deleted so they really recompiled, rebuilding the targets the change touches: `strata_engine` (mtp.cpp) and `strata` (generate.cpp -> links `saguaro-qfn`) - both built and linked rc 0 (scratch/review-build-cuda.log; the earlier foreground run recompiled generate.cpp.o and relinked after a first background attempt was cut short by the shell timeout).
+
+HIP `-fsyntax-only` through the coder's single configure (scratch/hip-syntax/configure/compile_commands.json, 676 entries, gfx1201, rocm-7.1-syntax + llama.cpp-3cf03257; the full sweep was NOT run - integration runs it once): the two changed TUs that have a HIP entry pass rc 0 - `engines/qfn/src/core/mtp.cpp` and `engines/qfn/src/program/generate.cpp` (scratch/hip_review_changed.py, which reuses the tool's own `entry_command`). The four changed headers (window_plan.hpp, batch_read.hpp, turn_save_gate.hpp, mtp.hpp) have no HIP entry of their own; both TUs above include them. The changed TUs carry no device code (0 `__global__`/`__device__`/`__shared__`/`<<<`); under the HIP config they compile with the host compiler plus `-DSAGUARO_USE_HIP=1`, the HIP defines and the `hip_compat`/`hip_qfn_pre`/`post` shims (CMAKE_HIP_COMPILER is the rocm clang++ for the untouched `.cu` companions). No file the branch changed lacks a HIP part except those four headers (covered via the two TUs) and the test sources (outside the HIP build).
+
+CPU tests (scratch/qfn-cpu, `SAGUARO_ENABLE_CUDA=OFF -DSAGUARO_ENABLE_HIP=OFF`, built `-j 6`, run one module at a time): window_plan_test (all passed), batch_read_test (ok), turn_save_gate_test (ok, 10 checks: 5 `rested_for` + 5 `idle_polls`), vlen_pause_test (ok, 18 checks), fast_lane_test (all passed, 23 checks). New assertions: 10 in turn_save_gate_test, 13 `prompt_tail_read_end` checks in batch_read_test, 11 `round_ends`/`rounds_end` checks in window_plan_test (5 author + 6 coder edge).
+
+D-069 lint: `tools/lint/product_name.py` exits 0 (no card product name in a comparison/`in`/regex/strstr in the shipped code; P40/9070/T4/M2 Max appear only in the report's card-test lists as measurement platforms, which the lint exempts).
+
+Other brief checks:
+- Locks: no new mutex/lock acquisition anywhere in the diff (`git diff ... | grep mutex/lock_guard/unique_lock` empty). The new state - `TurnHold::ended` (generate.cpp:11745) and `MtpDrafter::need_sure_/need_most_/need_after_` (mtp.hpp:360-361) - is written and read only on the serve thread (`ended`: slot_end :17659 / turn_tick :23801; `need_*`: draft_launch/draft_poll/pm_collect), so no cross-thread access and no nested acquire of a non-reentrant lock.
+- Threads / stdout: no new `protocol_printf`/stdout write in the diff. The #54 idle-poll change makes `turn_tick` run once per second while a session dir with turn saves is on (instead of blocking on `next_line`), but on the serve thread and with no new protocol line; `park_tick`/`eidle_tick`/`kv_verify_tick` are the same ticks the idle branch already ran, and `eidle_tick` is a no-op when `idle_ticks` is false (generate.cpp:23936).
+- Generated file: serve/qfn_engine.py is not in the diff (the change is C++-only; the generator rule is moot - it was not changed directly or via a source).
+- Tests exercise the change: turn_save_gate_test pins `rested_for`/`idle_polls`; batch_read_test pins `prompt_tail_read_end` across text/picture, slot_rope on/off, lane on/off and the resume edges; window_plan_test pins `round_ends` including the coder's edge cases. The #54 serve-loop wiring (the `idle_polls` branch and the `rested_for` gate inside `turn_tick`) is not unit-testable off-card - it is named as a card test in the report.
+- No paths outside the repo and no secrets in the added code (absolute toolchain paths appear only in the report prose and the configure's recorded compile commands, not in shipped source); the diff touches only engines/qfn, docs, VERSION, CHANGELOG, README and the two report files.
+
+## GPU tests left to the manager (none run here)
+
+The report's card-test list stands in full and is owed by the manager: #54 (a: ten short agent turns, no first-token pause > 0.3 s, full prompt on disk after 4 idle s, >= 99% token reuse on restart; b: the give-path-off configuration - save lands within ~5 s of the answer, this fix's case; c: stop 1 s after an answer with default `SAGUARO_EXIT_SAVE` lands the turn, with `=0` it does not - confirm only); #55 (picture chat ~127K/8 pictures on P40, RX 9070 XT and M2 Max, one 22/18 layer split, `SAGUARO_PICTURE_SERIAL` off, saved-chat resume past a picture; 8/8 picture answers, first-token <= before, stagings 6 -> 4); #56 (spec_pipe short-mode drafting ms/round down, tokens identical to base on three deterministic texts, `spec_acc` crossing the adapt threshold mid-run must not inherit the short-mode stop, repeated with `SAGUARO_MTP_DRAFT_PASSES=1` to exercise the fallback launch fixed here); plus the full 668-file HIP sweep and the complete CUDA+HIP builds (integration runs those once). I ran no CUDA/HIP binary, no engine, and no nvidia-smi; every GPU artefact above was compile-only.
