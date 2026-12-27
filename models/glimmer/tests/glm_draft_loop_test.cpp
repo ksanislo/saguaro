@@ -36,6 +36,9 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sched/host_loop.hpp"
+#if defined(SAGUARO_GPU_METAL)
+#include "saguaro_qfn/gpu/metal.hpp"
+#endif
 
 #include <cstdio>
 #include <map>
@@ -85,7 +88,8 @@ struct Rec final : ss::Events {
         s[slot].offered = o;
     }
     void failed(int slot, const std::string& m) override { s[slot].error = m; }
-    void lost(const std::string&) override {}
+    std::string lost_msg;
+    void lost(const std::string& m) override { lost_msg = m; }
 };
 
 // ---- the rig: the served engine's shape on the host seat - the family's model, the Store, the loop
@@ -438,6 +442,47 @@ int main() {
                     (unsigned long long) loop.stats().steps, (unsigned long long) plain.loop->stats().steps,
                     (long long) ev2.s[0].accepted, (long long) ev2.s[0].offered);
     }
+
+#if defined(SAGUARO_GPU_METAL)
+    // ---- F. macOS ends a command buffer under two chats, at any point of their reads, drafts and steps: both go on and
+    // their texts are the undisturbed ones, drafts come again; a fault of ours (code 3) ends the session as before
+    {
+        const auto p1 = prompt_of(1, 60), p2 = prompt_of(2, 90);
+        Rig plain(2, 0, 16, false, 5);
+        plain.submit(0, p1, gen);
+        plain.submit(1, p2, gen);
+        plain.run();
+        int got_over = 0, tried = 0;
+        for (const bool silent : {false, true})
+            for (const int draft : {0, 15})
+                for (int at = 0; at < 24; at += 1 + at / 5) {
+                    Rig f(2, draft, 16, draft > 0, 5);
+                    f.submit(0, p1, gen);
+                    f.submit(1, p2, gen);
+                    for (int i = 0; i < at; ++i) f.loop->step();
+                    strata::gpu::metal::fail_next_submit(silent, at % 2 ? 1 : 8);
+                    f.loop->step();
+                    const int64_t before = f.ev.s[0].toks.size();
+                    f.run();
+                    ++tried;
+                    for (const int k : {0, 1})
+                        CHECK(f.ev.s[k].toks == plain.ev.s[k].toks && f.ev.s[k].finish == "length" && f.ev.s[k].error.empty(),
+                              "a buffer ended after step %d (draft %d, silent %d): chat %d: %zu tokens after %lld, '%s' '%s'", at, draft, silent, k,
+                              f.ev.s[k].toks.size(), (long long) before, f.ev.s[k].finish.c_str(), f.ev.s[k].error.c_str());
+                    CHECK(f.ev.lost_msg.empty(), "after step %d: the session ended", at);
+                    got_over += f.loop->recoveries() == 1;
+                    if (g_fail) return 1;   // (the runtime may be lost for the rest)
+                }
+        CHECK(got_over == tried, "%d of %d faults were met and got over", got_over, tried);
+        Rig f(1, 15, 16, true, 5);
+        f.submit(0, p1, gen);
+        while (f.ev.s[0].toks.empty()) f.loop->step();
+        strata::gpu::metal::fail_next_submit(false, 3);
+        f.run();
+        CHECK(f.ev.s[0].finish == "error" && !f.ev.lost_msg.empty(), "a fault of ours ends the session");
+        std::printf("F. a buffer macOS ended: %d of %d got over, both chats' texts unchanged\n", got_over, tried);
+    }
+#endif
 
     if (g_fail) {
         std::fprintf(stderr, "glm_draft_loop_test: %d of %d checks FAILED\n", g_fail, g_checks);

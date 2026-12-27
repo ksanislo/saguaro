@@ -606,8 +606,8 @@ int main(int argc, char** argv) {
         }
 
 #if defined(SAGUARO_GPU_METAL)
-        // ---- G2. the GPU fails under the drafter: no drafts from then on, the step after it fails as any other (and does
-        // not hang); once the device takes work again the answers go on without it
+        // ---- G2. the GPU fails under the drafter: no drafts, the step after it fails as any other (and does not hang);
+        // after_fault() has them all back
         {
             auto md = bound_model();
             Conv c(23, s, CELLS), c2(24, s, CELLS);
@@ -621,6 +621,7 @@ int main(int argc, char** argv) {
                 return md->drafter()->propose(std::span<const sm::spec::DraftReq>(&rq, 1), out);
             };
             CHECK(ask(c).ok && n[0] == 15, "it drafts (%d)", n[0]);
+            const std::vector<int32_t> first(tk.begin(), tk.begin() + 15);
             strata::gpu::metal::fail_next_submit(false);
             CHECK(ask(c).ok && n[0] == 0, "the failed round has no drafts (%d)", n[0]);
             std::vector<float> win;
@@ -633,9 +634,11 @@ int main(int argc, char** argv) {
             }
             CHECK(failed, "the step after it fails");
             lost_steps = sg::GlimmerModel::fallen_steps() - fallen;
-            CHECK(strata::gpu::metal::recover(), "recover");
+            CHECK(ask(c).ok && n[0] == 0, "no drafts meanwhile (%d)", n[0]);
+            CHECK(md->recovers() && md->after_fault([] { return strata::gpu::metal::recover(); }).ok, "after_fault");
             CHECK(read(*md, c2, 0, all, nullptr).ok && step(*md, {&c2}, {T}, 1, {toks[39]}, win).ok, "a new chat reads and steps");
-            CHECK(ask(c2).ok && n[0] == 0, "the drafter stays off (%d)", n[0]);
+            CHECK(ask(c2).ok && n[0] == 15, "it drafts again (%d)", n[0]);
+            CHECK(std::equal(first.begin(), first.end(), tk.begin()), "... what it drafted before");
         }
 #endif
 
