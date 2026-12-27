@@ -95,6 +95,21 @@ class Who(Served):
         for want in ("Models page", self.other.name, "127.0.0.1", "who-test/1.0"):
             self.assertIn(want, line)
 
+    def test_the_models_pages_switch_names_the_model_before(self):
+        """host-small-144 item 2: the page's Switch line named the target twice ("from X to X" - the config the
+        page asked for and the one switch_model resolved to are the same file); it names the model loaded before
+        instead, "none" when this start had none."""
+        self.svc.model = "glm-5.3-flash"                    # (the running model's own name, as main() sets it)
+        s, b, log = self.logged("POST", "/api/models/switch", {"file": self.other.name}, UA)
+        self.assertEqual(s, 202)
+        line = self.one_line(log, "model switch:")
+        self.assertIn(f"Models page: glm-5.3-flash -> {self.other.name} ", line)
+        self.svc.model = ""                                 # (a start with no model named: "none")
+        s, b, log = self.logged("POST", "/api/models/switch", {"file": self.other.name}, UA)
+        self.assertEqual(s, 202)
+        line = self.one_line(log, "model switch:")
+        self.assertIn(f"Models page: none -> {self.other.name} ", line)
+
     def test_an_unload_by_request_says_who(self):
         with mock.patch.object(Service, "unload", return_value="unloaded"):   # (the mock engine cannot unload)
             s, b, log = self.logged("POST", "/models/unload", {}, UA)
