@@ -302,8 +302,14 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint, std::span<cons
             const int64_t same = std::mismatch(r->fed.begin(), r->fed.begin() + (std::ptrdiff_t) n, prompt.begin()).first - r->fed.begin();
             // (a marked state for a prompt below ModelSpec::long_from: only what saves a long read)
             const bool pass = r->mark && (int64_t) prompt.size() <= spec_.long_from;
+            // (gl-edit-reuse-144: a point gives its fixed parts plus the record's cells under them - a point
+            // past what a device record still holds (its cells gone, a window that recycles) is refused and
+            // the one before stands.  A parked or filed record's cells come back whole with it (make_resident
+            // / fetch refuse a record whose file does not read), so they pass here.)
             for (const Point& q : r->points)
-                if (q.pos > len && q.pos <= same && q.pos < (int64_t) prompt.size() && !(pass && q.pos < 32768)) len = q.pos, ck = true;
+                if (q.pos > len && q.pos <= same && q.pos < (int64_t) prompt.size() &&
+                    (r->tier != Tier::device || q.pos <= r->cells) && !(pass && q.pos < 32768))
+                    len = q.pos, ck = true;
         }
         if (len == 0) continue;
         const bool hm = hint != 0 && r->hint == hint;

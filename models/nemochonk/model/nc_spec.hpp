@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -232,6 +233,17 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
     return r;
 }
 
+// SAGUARO_HOST_POINTS (gl-edit-reuse-144; OFF until measured, the host's switch - the load's line says it
+// is on): =1 the family declares a restore point every 16384 tokens of a read, Qwen's grid
+// (qfn_spec.hpp:331).  A point is the fixed parts at its position (the GDP states, nc_meta, mtp_h, the
+// verify windows); the kv rows below a VRAM window live on in the host tier (nc_state.hpp's kv_host, N1.4)
+// and the index parts stay whole in VRAM, so a point's state is whole whatever the window has done.
+// Unset: 1.4.3's shape, the reply-start alone.
+inline bool host_points_on() {
+    const char* v = std::getenv("SAGUARO_HOST_POINTS");
+    return v && v[0] == '1';
+}
+
 inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true, bool windows = true,
                                      const NcPlacement* placed = nullptr) {
     const loader::Geometry& g = L.geo;
@@ -303,6 +315,7 @@ inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true
     }
     const StateLayout lay = make_layout(g, false, false, mtp_on && ls.mtp, windows, 1 + kMaxDraftDepth, tp);
     s.state = state_parts(lay);
+    if (host_points_on()) s.point_every = 16384;   // (gl-edit-reuse-144: Qwen's grid, the switch's)
     if (placed) {
         const std::vector<int> devs = part_devices(lay, *placed);
         for (size_t i = 0; i < s.state.size(); ++i) s.state[i].dev = devs[i];
