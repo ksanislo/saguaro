@@ -48,12 +48,34 @@ namespace {
 // the GPU architectures ggml-hip printed while it started ("  Device 0: ..., gfx1201:sramecc-:xnack- (0x1201), ...")
 std::vector<std::string> g_gfx;
 
+// The plain build (CUDA on Linux/Windows, the one program with no separate CPU reader beside it): the expected
+// backend failure - a CUDA runtime that finds no device ("ggml_cuda_init: failed to initialize CUDA: no CUDA-capable
+// device is detected", vision-start-144's first line) - is captured while the backends start with --gpu asked, and
+// the no-GPU line below says it once, plainly, instead.  The HIP/SYCL/Metal builds keep their own ERR + exit 3 path
+// (the server starts the CPU reader beside them); nothing is captured for them.
+#if !defined(SAGUARO_VISION_HIP) && !defined(SAGUARO_VISION_SYCL) && !defined(SAGUARO_VISION_METAL)
+#define STRATA_VISION_PLAIN 1
+std::string g_init_err;          // the captured backend-init line (trimmed when said)
+bool g_init_quiet = false;       // capturing it now (--gpu was asked)
+#endif
+
 void quiet_log(ggml_log_level level, const char* text, void*) {
     if (level == GGML_LOG_LEVEL_INFO && std::strstr(text, "Device ") != nullptr) {
         const std::string gfx = strata_gfx_in(text);
         if (!gfx.empty()) g_gfx.push_back(gfx);
     }
-    if (level >= GGML_LOG_LEVEL_WARN) std::fputs(text, stderr);
+    if (level >= GGML_LOG_LEVEL_WARN) {
+#ifdef STRATA_VISION_PLAIN
+        if (g_init_quiet && std::strstr(text, "ggml_cuda_init: failed to initialize") != nullptr) {
+            g_init_err = text;                       // (said once, plainly, by the no-GPU line below)
+            return;
+        }
+#endif
+        // (the vocabulary's first try: the two ERROR lines an unknown pre-tokenizer prints are captured by
+        //  strata_gguf's state while the try runs, gguf_meta.h - the one plain line comes after the retry)
+        if (strata_gguf::capture && strata_gguf::expected_quiet(text)) return;
+        std::fputs(text, stderr);
+    }
 }
 
 // "ENC <image> <out>": paths may contain spaces, so the image path ends at the last " " before the output path;
@@ -146,7 +168,15 @@ int main(int argc, char** argv) {
     }
     llama_log_set(quiet_log, nullptr);
     mtmd_helper_log_set(quiet_log, nullptr);
+#ifdef STRATA_VISION_PLAIN
+    // (the backend init's expected "no CUDA-capable device" line is captured while it runs - the no-GPU check
+    //  below says it once, plainly; an unexpected failure is printed as it comes)
+    g_init_quiet = gpu;
+#endif
     llama_backend_init();
+#ifdef STRATA_VISION_PLAIN
+    g_init_quiet = false;
+#endif
 #if defined(SAGUARO_VISION_HIP) || defined(SAGUARO_VISION_SYCL)
 #ifdef SAGUARO_VISION_SYCL
 #define STRATA_VISION_BUILT_FOR "Intel GPUs"
@@ -196,6 +226,31 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#ifdef STRATA_VISION_PLAIN
+    if (gpu) {
+        // This build has no second program to fall back on (the HIP and SYCL readers have the CPU reader beside
+        // them, and the Mac's --gpu is the CPU reader): with --gpu and no GPU device the same program reads on the
+        // CPU - the working way (vision-start-144 item 2: the expected failure is one plain line, the pictures go
+        // on).  The backend's own line about it was captured above, not printed; an unexpected failure is printed
+        // as it comes.
+        bool have_gpu = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            have_gpu = have_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        }
+        if (!have_gpu) {
+            std::string why = "no GPU device for this program";
+            if (!g_init_err.empty()) {
+                why = g_init_err;
+                while (!why.empty() && (why.back() == '\n' || why.back() == '\r')) why.pop_back();
+            }
+            std::fprintf(stderr, "saguaro vision: --gpu, but %s: pictures are read on the CPU\n", why.c_str());
+            gpu = false;   // (the CPU path from here on: no warm-up, the CPU's threads and flash-attention rule)
+        } else if (!g_init_err.empty()) {
+            std::fputs(g_init_err.c_str(), stderr);   // (a device is there: the captured line was unexpected - loud)
+        }
+    }
+#endif
 
     const auto load_t0 = std::chrono::steady_clock::now();
 #if !defined(_WIN32) && !defined(__APPLE__)   // macOS has no posix_fadvise
@@ -216,6 +271,13 @@ int main(int argc, char** argv) {
     std::string how;
     llama_model* text = strata_open_text_model(model, &how);
     if (!text) { std::printf("ERR cannot open the text model %s (%s)\n", model.c_str(), how.c_str()); std::fflush(stdout); return 1; }
+    if (how.find("read as default") != std::string::npos) {
+        // (the try that stays (vision-start-144 item 2): the first try's pre-tokenizer lines were captured, not
+        //  printed - this one plain line says what happened.  The picture marker is special tokens, read the same
+        //  whatever the pre-tokenizer: the reader tokenizes no other text of its own.)
+        std::fprintf(stderr, "saguaro vision: the text model's pre-tokenizer is not this reader's: its marker read "
+                             "as the default pre-tokenizer's (the marker's special tokens are the same)\n");
+    }
 
     // --no-pad-resize (Qwen4's config): pictures stretched to the smart_resize size, not padded (the HF processor's rule;
     // the build's clip.cpp copy reads the switch, see CMakeLists.txt).  Without it every picture is read as the pin reads it.
