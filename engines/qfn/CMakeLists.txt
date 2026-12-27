@@ -861,6 +861,20 @@ if(SAGUARO_BUILD_TESTS)
   endforeach()
   target_compile_definitions(sm61_batch_notes_test_hip PRIVATE SAGUARO_USE_HIP)
 
+  # batch-line-144 step 2: the three prompt MMQ settings' load line (mmq_load_notes.hpp, printed by
+  # QfnEngine::load for saguaro-qfn and the model host alike): said when on, said not taken with the reason
+  # when it does not apply (the wrong card, the build without the MMQ code, the other engine, the path the
+  # skip list skips for being off), silence when off.  Header-only, no GPU; built three times - as the plain
+  # build, the pre-sm_75 CUDA build with the MMQ option and an AMD build with it - the three builds the
+  # readers' guards (gemm.cu's native_mmq / native_mmq_sm61) name
+  foreach(_gate mmq_load_notes_test mmq_load_notes_test_mmq mmq_load_notes_test_hip)
+    add_executable(${_gate} tests/core/mmq_load_notes_test.cpp)
+    target_include_directories(${_gate} PRIVATE include)
+    add_test(NAME ${_gate} COMMAND ${_gate})
+  endforeach()
+  target_compile_definitions(mmq_load_notes_test_mmq PRIVATE SAGUARO_PREFILL_MMQ=1 SAGUARO_PRE75_BUILD=1)
+  target_compile_definitions(mmq_load_notes_test_hip PRIVATE SAGUARO_USE_HIP SAGUARO_PREFILL_MMQ=1)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)

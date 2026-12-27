@@ -107,6 +107,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/core/host_grow_room.hpp"   // paul-oom-140b6: the grow's reserve, the tier registration, the host guarantee
 #include "saguaro_qfn/core/settings_file.hpp"   // P3 (p3-engine-settings; CFG-1, CTX-7): --settings-file's reader
 #include "saguaro_qfn/core/sm61_batch_notes.hpp"   // batch-line-144 step 1: the two decode window settings' load line (both binaries, this load)
+#include "saguaro_qfn/core/mmq_load_notes.hpp"     // batch-line-144 step 2: the three prompt MMQ settings' load line (same place)
 #include "saguaro_qfn/core/recorded_facts.hpp"  // gate-plan-precheck (Ken 12-19): --facts / --dump-facts's recorded facts
 #include "saguaro_qfn/core/load_plan.hpp"       // p3-plan-at-load (CTX-3, CTX-3a, MEM-4, ERR-12): the plan at load's verdict, lines and constants
 #include "saguaro_qfn/core/memory_modes.hpp"    // p3-memory-modes (1.4 P3 item 8; MEM-11, CTX-7, D-008, D-020, D-041): the memory modes' glue - the mode, the dedicated load's byte plan, the pin's verdict (ok -> dedicated; failed -> pin_failed: the load continues shared, D-041), the lines
@@ -5395,6 +5396,15 @@ int QfnEngine::load_tiers() {
                                                  named ? strata::cc_major_of(p.major) : 0,
                                                  named ? strata::cc_minor_of(p.minor) : 0))
             std::fprintf(stderr, "saguaro generate: %s\n", note.c_str());
+        // batch-line-144 step 2: the same at the load for the three prompt MMQ settings (prefill_mmq_skip,
+        // sm61_dense_mmq, sm61_dense_mmq_skip), which named their lists at the first eligible prompt only
+        // (gemm.cu's native_mmq / native_mmq_sm61); each that is ON says here what it takes or why it does
+        // not (the wrong card, the build without the MMQ code, the other engine, the path off).
+        for (const std::string& note :
+             strata::core::mmq_load_notes(o.settings.switches,
+                                          named ? strata::cc_major_of(p.major) : 0,
+                                          named ? strata::cc_minor_of(p.minor) : 0))
+            std::fprintf(stderr, "saguaro generate: %s\n", note.c_str());
     }
     strata::core::ArenaExpertSource& arena_src = state_.arena_src.emplace();
     strata::core::ExpertSource*& srcp = state_.srcp = nullptr;
@@ -6584,6 +6594,11 @@ int QfnEngine::load_tiers() {
             std::fprintf(stderr, "saguaro generate: --vram-elastic is off: %s\n", why);
             o.vram_elastic = false;
         } else {
+            // batch-line-144 step 2: the setting a user turned on says at the load that it is on (the "is off"
+            // line above is its not-taken half; the VLEND yield's line above is the other)
+            std::fprintf(stderr, "saguaro generate: --vram-elastic: on - the expert cache opens in physical "
+                                 "segments of %lld MiB; the VRAM command resizes it between requests\n",
+                         (long long) o.vram_segment_mib);
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
         }
     }
