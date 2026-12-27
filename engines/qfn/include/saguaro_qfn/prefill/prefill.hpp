@@ -150,6 +150,14 @@ public:
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t stage_cells = 0,
                   int keep = -1);
     int64_t chunk() const;
+    /// sm61_hc_fp32_rows: the bytes its buffer takes for this path's chunks; 0 where the path does not run (the setting, the
+    /// card, SAGUARO_BF16X2's low parts, padded rows).  hold_fp32_rows allocates it, once, after `init` and with no prompt
+    /// being read: the caller has made sure the expert cache does not pay for it.  false: no memory, today's rows stay.
+    uint64_t fp32_rows_bytes() const;
+    bool hold_fp32_rows();
+    /// Chunks read since `init`, and those whose hyper-connection rows were FP32 throughout.
+    int64_t chunks_read() const;
+    int64_t chunks_fp32() const;
     /// The cells the K/V staging holds as laid out now (0: no staging - the K/V is resident). With the keep on
     /// this is one QSA layer's region (every region covers the same cells).
     int64_t stage_cells() const;

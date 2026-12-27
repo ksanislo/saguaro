@@ -67,6 +67,7 @@
 #include "saguaro_qfn/prefill/moe_mmq.hpp"
 #include "saguaro_qfn/core/peer_experts.hpp"
 #include "saguaro_qfn/prefill/kernels.hpp"
+#include "saguaro_qfn/prefill/sm61_hc_fp32_rows.hpp"
 
 #include <cuda_runtime.h>
 
@@ -984,6 +985,9 @@ struct Prefill::Impl {
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     bool f16_io = false;   // HIP, SAGUARO_HIP_PROMPT_F16=1: this stage's 16-bit GEMMs run FP16 in and out (set in init)
+    float* xn32 = nullptr;   // sm61_hc_fp32_rows: xn16's rows as FP32, in memory of its own (hold_fp32_rows); null: off
+    int64_t xn32_rows = 0;
+    std::atomic<int64_t> n_chunks{0}, n_chunks32{0};
     bool xn_f16 = false;   // Turing, BF16 on FP16 tensor cores: xn16 written as the FP16 values the GEMM would convert
     uint16_t *xn16_lo = nullptr, *lo16_lo = nullptr, *mixed_bf_lo = nullptr;   // bf16x2(): the BF16 GEMMs' low parts
     float* bo = nullptr;
@@ -2110,6 +2114,29 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 
 int64_t Prefill::chunk() const { return impl_->T; }
 
+uint64_t Prefill::fp32_rows_bytes() const {
+    const Impl& m = *impl_;
+    const core::OnDevice on(m.device);
+    if (m.T <= 0 || !hc_fp32::on() || !m.gemm.bf16_widens_x() ||
+        !hc_fp32::takes_chunk(m.T, m.T, D, hc_pad() ? D + XN_PAD : D, m.xn16_lo != nullptr))
+        return 0;
+    return (uint64_t) hc_fp32::buffer_bytes(m.T, D);
+}
+bool Prefill::hold_fp32_rows() {
+    Impl& m = *impl_;
+    const uint64_t bytes = fp32_rows_bytes();
+    if (bytes == 0 || m.xn32 != nullptr) return m.xn32 != nullptr;
+    const core::OnDevice on(m.device);
+    void* p = nullptr;
+    if (strata::mem_route::routed_cudaMalloc(&p, (size_t) bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    m.owned.push_back(p);
+    m.xn32 = static_cast<float*>(p);
+    m.xn32_rows = m.T;
+    return true;
+}
+int64_t Prefill::chunks_read() const { return impl_->n_chunks.load(std::memory_order_relaxed); }
+int64_t Prefill::chunks_fp32() const { return impl_->n_chunks32.load(std::memory_order_relaxed); }
+
 bool Prefill::layer_pause_wanted() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_LAYER_PAUSE");
@@ -3184,7 +3211,7 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 }
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
-               void* stream = nullptr, bool x_f16 = false) {
+               void* stream = nullptr, int x_f16 = 0) {
     const TcHold hold(gm, bf16_tc_class(name));
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
@@ -3207,7 +3234,11 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         wb = scratch;
     }
     const bool ct = g_cold.begin();
-    gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
+    if (x_f16 != 2) gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
+    else if (!hc_fp32::product(gm, reinterpret_cast<const float*>(X), wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, stream)) {
+        err = "prefill: " + name + " refused the FP32 rows (sm61_hc_fp32_rows)";
+        return false;
+    }
     if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
     if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
     return true;
@@ -3739,6 +3770,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         if (std::getenv("SAGUARO_TRACE")) { std::fprintf(stderr, "saguaro trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        // sm61_hc_fp32_rows: one answer for the whole chunk, since a half's rows are written by the half before it
+        const bool x32 = m.xn32 != nullptr &&
+                         hc_fp32::takes_chunk(T, m.xn32_rows, D, hc_pad() ? D + XN_PAD : D, m.xn16_lo != nullptr);
+        m.n_chunks.fetch_add(1, std::memory_order_relaxed);
+        if (x32) m.n_chunks32.fetch_add(1, std::memory_order_relaxed);
         // this stage's chunk number, the sequence its watermark (chunk_put_) is published in and the guard below reads.
         // Counted per stage, ever upward: a later stage that cuts a handed-off chunk into smaller ones of its own counts
         // faster than its owner, which only ever over-satisfies the one-ahead rule it is used for.
@@ -4408,7 +4444,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
-                const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
+                // what the rows hold: 2 FP32 (sm61_hc_fp32_rows), 1 FP16, 0 BF16 (their writers and readers below)
+                const int xf16 = x32 ? 2 : m.xn_f16 && !m.xn16_lo && ldx == D ? 1 : 0;
+                const uint16_t* const xrows = x32 ? reinterpret_cast<const uint16_t*>(m.xn32) : m.xn16;
+                if (x32) {
+                    if (gr_unfused() ? !hc_fp32::norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn32, T, m.cs)
+                                     : !normed && !hc_fp32::norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn32, T, m.cs)) {
+                        err = "prefill: the FP32 rows were refused (sm61_hc_fp32_rows)";
+                        return false;
+                    }
+                } else
                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                 normed = false;
@@ -4427,7 +4472,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     hcd = true;
                 }
-                if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !hdown && !bf16_proj(m.gemm, wd, xrows, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 bool upmixed = false;
                 if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
@@ -4457,7 +4502,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
-                if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !bf16_proj(m.gemm, wi, xrows, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 if (upmixed) {
                 } else if (gr_unfused()) {
                     gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
@@ -6263,6 +6308,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // SAGUARO_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
                     // of R and report whether R, the row scales and the BF16 image are bit-identical
                     static int checks = [] { const char* e = std::getenv("SAGUARO_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();
+                    if (x32) {
+                        if (!hc_fp32::write_cvec_norm_rs(m.R, m.bo, m.inj, HC, cv_dir + l * N, cv_s + l, cv_on,
+                                                         strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs,
+                                                         m.xn32, T, m.cs)) {
+                            err = "prefill: the FP32 rows were refused (sm61_hc_fp32_rows)";
+                            return false;
+                        }
+                    } else
                     if (checks > 0) {
                         --checks;
                         float *Rc = nullptr, *rc = nullptr;
@@ -6295,6 +6348,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_write_cvec_norm_rs(m.R, m.bo, m.inj, HC, cv_dir + l * N, cv_s + l, cv_on,
                                           strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                           T, m.cs, m.xn16_lo, ldx, xf16);
+                    normed = true;
+                } else if (wnn && x32) {
+                    if (!hc_fp32::write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn32, T, m.cs)) {
+                        err = "prefill: the FP32 rows were refused (sm61_hc_fp32_rows)";
+                        return false;
+                    }
                     normed = true;
                 } else if (wnn) {
                     gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
