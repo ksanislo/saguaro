@@ -240,6 +240,16 @@ int main() {
               "ROCm's least reserve stands beside the chats' room, not in it");
     }
 
+    {   // one window a step (Metal): what all chats may draft fits it
+        using saguaro::model::qfn::one_window_drafts;
+        for (int chats = 1; chats <= 16; ++chats)
+            for (int drafts = 0; drafts <= 7; ++drafts) {
+                const int d = one_window_drafts(drafts, chats, 8);
+                check(d >= 0 && d <= drafts && (d == 0 || chats * (1 + d) <= 8), "a drafted step fits one window");
+                check(d == drafts || chats * (2 + d) > 8, "... and is no narrower than it must be");
+            }
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "qfn_spec_test: %d failure(s)\n", failures);
         return 1;

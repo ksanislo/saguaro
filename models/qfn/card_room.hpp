@@ -15,6 +15,12 @@ inline bool no_memory(const std::string& err) {
     return err.find("out of memory") != std::string::npos || strata::core::host_grow::refused_grow(err);
 }
 
+// Drafts a chat may have beside others where a step is one window of `rows` tokens (Metal); 0: such steps draft nothing.
+inline int one_window_drafts(int drafts, int chats, int rows) {
+    const int fit = rows / (chats > 1 ? chats : 1) - 1;
+    return fit < 0 ? 0 : fit < drafts ? fit : drafts;
+}
+
 // What the experts give before a chat takes `more` bytes, so that `keep` stays free.
 inline uint64_t experts_give(uint64_t free, uint64_t more, uint64_t keep) { return more + keep > free ? more + keep - free : 0; }
 

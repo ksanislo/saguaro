@@ -1,5 +1,6 @@
 // models/qfn/qfn_draft.cpp - the seats' MTP drafters (qfn_draft.hpp).
 #include "qfn_draft.hpp"
+#include "card_room.hpp"
 #include "qfn_faults.hpp"
 #include "qfn_lookup.hpp"
 #include "qfn_step.hpp"
@@ -226,7 +227,11 @@ uint64_t SeatDrafts::bytes() const {
 }
 
 int SeatDrafts::max_drafts() const { return p_ ? std::max({p_->alone, p_->beside, p_->text ? p_->text->most() : 0}) : 0; }
-int SeatDrafts::max_drafts_beside() const { return p_ ? std::max(p_->alone, p_->beside) : 0; }
+int SeatDrafts::max_drafts_beside() const {
+    if (!p_) return 0;
+    const int most = std::max(p_->alone, p_->beside);
+    return kOneOpenWindow ? one_window_drafts(most, (int) p_->seats.size() - 1, strata::kernels::kVerifyMaxT) : most;   // (a seat is the read's)
+}
 
 bool SeatDrafts::sizes_alone() const { return p_ && p_->text != nullptr; }
 
