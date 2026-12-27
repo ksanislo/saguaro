@@ -46,6 +46,12 @@ struct Stats {
 };
 Stats stats();
 /// For tests: the next command buffer counts as failed; with `silent` it does not signal its event either.
-void fail_next_submit(bool silent);
+/// `code`: Metal's (MTL::CommandBufferError; 1: internal, as when the buffer stood in the screen's way).
+void fail_next_submit(bool silent, int code = 1);
+
+/// After a failed command buffer: waits until everything sent has ended, then takes work again.  False: the process has to
+/// start anew, as before (a fault of ours, the GPU closed to us, or a small trial that failed too).  No other thread may
+/// use the GPU meanwhile.  What the failed buffer and those after it should have written is missing: the caller's to redo.
+bool recover();
 
 }  // namespace strata::gpu::metal

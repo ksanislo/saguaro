@@ -72,6 +72,23 @@ static int fault_test(bool silent) {
     float h[4];
     CHECK(gpu::memcpy_sync(h, y, sizeof h, gpu::kDeviceToHost) == gpu::kErrorLaunchFailure, "memcpy_sync");
     CHECK(gpu::memset_async(y, 0, 16, s2) == gpu::kErrorLaunchFailure, "new work");
+    // ... until the process recovers: then the same work gives its result, and the next failure is noticed as the first
+    CHECK(gpu::metal::recover(), "recover");
+    const std::vector<float> ones(N, 1.0f);
+    CHECK(gpu::memcpy_sync(x, ones.data(), N * 4, gpu::kHostToDevice) == gpu::kSuccess, "copy in");
+    CHECK(gpu::memset_async(y, 0, N * 4, s) == gpu::kSuccess, "fill");
+    CHECK(gpu::metal::dispatch(s, p, &a, sizeof a, groups, threads) == gpu::kSuccess, "dispatch again");
+    CHECK(gpu::event_record(e, s) == gpu::kSuccess && gpu::stream_wait_event(s2, e, 0) == gpu::kSuccess, "the event again");
+    CHECK(gpu::stream_synchronize(s2) == gpu::kSuccess && gpu::stream_synchronize(s) == gpu::kSuccess, "both streams");
+    CHECK(gpu::memcpy_sync(h, y, sizeof h, gpu::kDeviceToHost) == gpu::kSuccess && h[0] == 2.0f && h[3] == 2.0f, "y = %g", h[0]);
+    CHECK(gpu::peek_last_error() == gpu::kSuccess, "no error is left");
+    for (const int code : {1, 3}) {   // (3, a page fault: a fault of ours, no way on)
+        gpu::metal::fail_next_submit(silent, code);
+        CHECK(gpu::metal::dispatch(s, p, &a, sizeof a, groups, threads) == gpu::kSuccess, "dispatch");
+        CHECK(gpu::stream_synchronize(s) == gpu::kErrorLaunchFailure, "failed again");
+        CHECK(gpu::metal::recover() == (code == 1), "recover from code %d", code);
+    }
+    CHECK(gpu::stream_synchronize(s) == gpu::kErrorLaunchFailure, "it stays failed");
     std::printf("5. a failed command buffer: %s after %.1f ms\n", g_fail ? "FAIL" : "every wait returned the error", now_ms() - t0);
     return g_fail ? 1 : 0;
 }

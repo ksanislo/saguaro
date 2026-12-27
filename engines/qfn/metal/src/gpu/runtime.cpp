@@ -141,7 +141,9 @@ struct Runtime {
     std::vector<std::weak_ptr<Timeline>> lines;
     std::chrono::steady_clock::time_point idle{};   // when the GPU was last seen with nothing to do
     std::atomic<int> fail_next{0};    // a test's: 1 the next buffer counts as failed, 2 and signals nothing
+    std::atomic<int> fail_code{1};    // ... with this code
     std::atomic<bool> lost{false};   // a command buffer failed: its results are missing, so nothing after it counts
+    std::atomic<int> lost_code{0};   // Metal's code for it (MTL::CommandBufferError); the worst one of those that failed
 };
 
 Runtime& rt() {
@@ -230,6 +232,13 @@ MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
 /// The error every call returns once a command buffer has failed (as CUDA's, it stays: the process starts again).
 Error state() { return rt().lost.load(std::memory_order_acquire) ? fail(kErrorLaunchFailure) : kSuccess; }
 
+/// Whether macOS ended one buffer and the process may go on: it took too long or stood in the screen's way (Internal,
+/// Timeout), or there was no memory for it.  The others mean a fault of ours, or that the GPU is closed to us.
+bool passing(int code) {
+    return code == MTL::CommandBufferErrorInternal || code == MTL::CommandBufferErrorTimeout ||
+           code == MTL::CommandBufferErrorOutOfMemory;
+}
+
 /// Takes the ended buffers up to value `v` off the timeline and notes a failure; false: one of them has not ended.
 bool reap(Timeline& t, uint64_t v) {
     std::lock_guard<std::mutex> lk(t.mu);
@@ -238,9 +247,14 @@ bool reap(Timeline& t, uint64_t v) {
         const MTL::CommandBufferStatus st = cb->status();
         if (st < MTL::CommandBufferStatusCompleted) return false;
         if (st == MTL::CommandBufferStatusError || failed) {
-            if (!rt().lost.exchange(true))
-                std::fprintf(stderr, "strata metal runtime: command buffer failed: %s\n",
-                             cb->error() ? cb->error()->localizedDescription()->utf8String() : "no reason given");
+            const int code = cb->error() ? (int) cb->error()->code() : rt().fail_code.load();
+            if (!rt().lost.exchange(true)) {
+                rt().lost_code = code;
+                std::fprintf(stderr, "strata metal runtime: command buffer failed: %s (code %d)\n",
+                             cb->error() ? cb->error()->localizedDescription()->utf8String() : "no reason given", code);
+            } else if (!passing(code)) {
+                rt().lost_code = code;
+            }
             if (t.ev->signaledValue() < value) t.ev->setSignaledValue(value);   // what waits for it must not hang
         }
         else t.learn(n, units, 1e3 * (cb->GPUEndTime() - cb->GPUStartTime()));
@@ -851,7 +865,25 @@ Error submit(Stream st, double units) {
 double units_per_buffer(Stream st) { return kTargetMs / S(st)->tl->unit_ms; }
 
 Stats stats() { return rt().stats; }
-void fail_next_submit(bool silent) { rt().fail_next = silent ? 2 : 1; }
+void fail_next_submit(bool silent, int code) { rt().fail_code = code, rt().fail_next = silent ? 2 : 1; }
+
+bool recover() {
+    Runtime& r = rt();
+    device_synchronize();   // (what was sent before and after the failed buffer ends first)
+    if (!r.lost.load()) return t_last = kSuccess, true;
+    if (!passing(r.lost_code.load())) return false;
+    r.lost = false, r.lost_code = 0;
+    t_last = kSuccess;
+    // one small piece of work as a proof that the GPU still takes any
+    void* p = nullptr;
+    const uint32_t want = 0x5a5a5a5a;
+    uint32_t got = 0;
+    const bool ok = malloc_device(&p, 4096) == kSuccess && memset_device(p, 0x5a, 4096) == kSuccess &&
+                    memcpy_sync(&got, p, sizeof got, kDeviceToHost) == kSuccess && got == want;
+    free_device(p);
+    if (!ok) r.lost = true;
+    return ok;
+}
 
 }  // namespace metal
 }  // namespace strata::gpu
