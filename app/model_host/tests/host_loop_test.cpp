@@ -969,6 +969,38 @@ void refused_cases(bool device) {
         r.run();
         CHECK(r.ev.s[0].reused >= 30 && r.ev.s[0].toks == toy::toy_greedy(cat(cat(prompt_of(60, 30), toy::toy_greedy(prompt_of(60, 30), 6)), prompt_of(68, 9)), 6));
     }
+    {   // (host-small-144 item 4) two parts of one read refused for card memory while idle chats sit on it: the one park that makes the room is the only one, the other part tries again
+        LanedModel::next_together = 4;
+        Rig r(device, 2, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
+        LanedModel::next_together = 1;
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = true;
+        std::vector<conv::Record*> idle;
+        for (int i = 0; i < 4; ++i) {
+            r.ev.s[0] = {};
+            r.submit(0, prompt_of(60 + i, 30), 6);
+            r.run();
+            idle.push_back(r.store->records().back());
+        }
+        const auto on_card = [&] {
+            int n = 0;
+            for (const conv::Record* x : idle) n += x->tier == conv::Tier::device;
+            return n;
+        };
+        CHECK(on_card() == 4);
+        m.no_room = [&](const sm::SeqView&) { return on_card() > 3; };   // (one idle chat leaving the card makes the room for both parts)
+        r.ev.s[1] = {}, r.ev.s[2] = {};
+        r.submit(1, prompt_of(70, 30), 6);
+        r.submit(2, prompt_of(71, 30), 6);
+        r.run();
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt_of(70, 30), 6));
+        CHECK(r.ev.s[2].error.empty() && r.ev.s[2].toks == toy::toy_greedy(prompt_of(71, 30), 6));
+        CHECK(on_card() == 3);   // (one chat left the card, not one per refused part)
+        CHECK(m.wrong == 0 && r.loop->stats().memory_ends == 0);
+        m.no_room = {};
+        r.run();
+    }
     {   // never any room, alone: it ends with the reason after stuck_ms, its conversation kept
         Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
         LanedModel& m = static_cast<LanedModel&>(*r.model);
