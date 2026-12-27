@@ -1269,6 +1269,33 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     }
 }
 
+bool qsa_decode_attn_rows_p40(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
+                              int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+#if defined(STRATA_ATTN_PRE75_BUILT) && !defined(__HIPCC__)
+    if (n_q < 1 || rows.n != n_q || n_q > kAttnRowsMax || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 ||
+        !scratch || !ids || !steps || lane_cell_attn() || !pre75_attn() || !attn_p40_on() || attn_v3_on())
+        return false;
+    for (int64_t z = 0; z < n_q; ++z)
+        if (attn_kv_mode(rows.p[z]) != 1 || !rows.p[z].page_table) return false;
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    cudaStream_t st = (cudaStream_t) stream;
+    attn_chunk_rows_p40<<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                                                  1.0f / sqrtf((float) HD), part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
+                 (unsigned) n_q, st);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_decode_attn_rows_p40: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+#else
+    return false;
+#endif
+}
+
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
     const int64_t chunks = (cap + CHUNK - 1) / CHUNK;
     return (uint64_t) chunks * (uint64_t) s.n_head * (HD + 2) + 64;
@@ -1359,6 +1386,7 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
 }  // namespace SAGUARO_KGEO_NS
 
 #define STRATA_QSA_DECODE_ATTN_API(KGX) \
+    KGX(bool, qsa_decode_attn_rows_p40, (const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream), (q, rows, ids, steps, cap, s, scratch, attn, n_q, stream)) \
     KGX(uint64_t, qsa_decode_attn_scratch_floats, (int64_t cap, const QsaShapes& s), (cap, s)) \
     KGX(void, qsa_decode_attn_step, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step, int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream), (q, pools, ids, step, cap, s, scratch, attn, stream)) \
     KGX(void, qsa_decode_attn_batch, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, attn, n_q, stream)) \

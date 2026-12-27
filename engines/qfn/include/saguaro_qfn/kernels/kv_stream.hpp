@@ -109,6 +109,12 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 
+/// kv_stream_resolve for up to 8 slots in one resolve and one copy launch (sm61_batch_attn), slot c with the `n` rows from
+/// `first` of the call's ids and steps.  False, and nothing launched, where kv_stream_resolve would stop the engine.
+struct KvResolveSlot { KvStreamMap m; QsaAttnPools slots; KvHostPools host; int first = 0, n = 0; };
+bool kv_stream_resolve_slots(const KvResolveSlot* g, int n, int fmt, const int32_t* ids, const int32_t* steps, int64_t cap,
+                             const QsaShapes& s, void* stream);
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 

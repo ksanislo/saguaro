@@ -11,7 +11,7 @@
 constexpr int SC_W = 4, SC_F = IDX_DIM / 4;   // warps, float4 of a key
 
 template <int SC_Q>   // query slots: 2 or 4
-__global__ void __launch_bounds__(SC_W * 32) block_scores_p40_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+__device__ __forceinline__ void block_scores_p40_body(const float* __restrict__ pooled, const float* __restrict__ dead,
                                                                      const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
                                                                      int nq, int64_t max_blocks, float* __restrict__ out) {
     constexpr int SC_V = SC_Q * IDX_HEADS, SC_B = SC_W * 32 / SC_V;   // dots of a block, blocks a round
@@ -83,6 +83,23 @@ __global__ void __launch_bounds__(SC_W * 32) block_scores_p40_kernel(const float
 #pragma unroll
         for (int i = 0; i < PT; ++i) { k0[i] = k1[i]; k1[i] = k2[i]; }
     }
+}
+
+template <int SC_Q>
+__global__ void __launch_bounds__(SC_W * 32) block_scores_p40_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                                                     const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                                                     int nq, int64_t max_blocks, float* __restrict__ out) {
+    block_scores_p40_body<SC_Q>(pooled, dead, q_idx, steps, nq, max_blocks, out);
+}
+// sm61_batch_attn: blockIdx.y is a group of up to SC_Q rows of one slot, scored against that slot's keys
+struct ScoreGroups { const float* pooled[8]; const float* dead[8]; int first[8]; int n[8]; };
+template <int SC_Q>
+__global__ void __launch_bounds__(SC_W * 32) block_scores_groups_p40_kernel(ScoreGroups g, const float* __restrict__ q_idx,
+                                                                            const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                            float* __restrict__ out) {
+    const int u = blockIdx.y, f = g.first[u];
+    block_scores_p40_body<SC_Q>(g.pooled[u], g.dead[u], q_idx + f * IDX_HEADS * IDX_DIM, steps + f * kStepCount, g.n[u], max_blocks,
+                                out + (size_t) f * max_blocks);
 }
 
 // the SMs of a Pascal card (two blocks of block_scores_p40_kernel fill one), 0: another card, or the

@@ -88,8 +88,8 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
-__global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+__device__ __forceinline__ void resolve_body(const KvStreamMap& m, const int32_t* __restrict__ ids,
+                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
@@ -165,6 +165,39 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;
         c[2] += 1ull;
+    }
+}
+
+__global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+    resolve_body(m, ids, steps, n_q, cap, page_size);
+}
+
+// sm61_batch_attn: a block per slot, all of its rows resolved together
+struct ResolveGroup { KvStreamMap m; Runs r; int first, n; };
+struct ResolveGroups { ResolveGroup g[8]; };
+__global__ void __launch_bounds__(RT) resolve_groups_kernel(ResolveGroups gs, const int32_t* __restrict__ ids,
+                                                            const int32_t* __restrict__ steps, int cap, int page_size) {
+    const KvStreamMap m = gs.g[blockIdx.x].m;
+    const int f = gs.g[blockIdx.x].first;
+    resolve_body(m, ids + (long long) f * cap, steps + f * kStepCount, gs.g[blockIdx.x].n, cap, page_size);
+}
+__global__ void copy_groups_kernel(ResolveGroups gs, int n) {   // the slots' missed blocks as one list
+    int need[8];
+    for (int c = 0; c < n; ++c) need[c] = gs.g[c].m.ctl[2];
+    int k = blockIdx.x;
+    for (int c = 0; c < n; ++c) {
+        const KvStreamMap m = gs.g[c].m;
+        for (; k < need[c]; k += gridDim.x) {
+            const long long b = m.miss_block[k], sl = m.miss_slot[k];
+            for (int a = 0; a < gs.g[c].r.n; ++a) {
+                const int len = gs.g[c].r.len[a];
+                const uint4* src = reinterpret_cast<const uint4*>(gs.g[c].r.src[a] + b * len);
+                uint4* dst = reinterpret_cast<uint4*>(gs.g[c].r.dst[a] + sl * len);
+                for (int i = threadIdx.x; i < len / 16; i += blockDim.x) dst[i] = src[i];
+            }
+        }
+        k -= need[c];
     }
 }
 
@@ -267,6 +300,26 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
+}
+
+bool kv_stream_resolve_slots(const KvResolveSlot* g, int n, int fmt, const int32_t* ids, const int32_t* steps, int64_t cap,
+                             const QsaShapes& s, void* stream) {
+    if (n <= 0) return true;
+    if (n > 8 || s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) return false;
+    for (int c = 0; c < n; ++c)
+        if (g[c].m.n_slots < RT) return false;   // (kv_stream_resolve's guard)
+    ResolveGroups gs{};
+    for (int c = 0; c < n; ++c) {
+        gs.g[c].m = g[c].m;
+        gs.g[c].r = runs_of(g[c].slots, g[c].host, fmt, s);
+        gs.g[c].first = g[c].first;
+        gs.g[c].n = g[c].n;
+    }
+    resolve_groups_kernel<<<(unsigned) n, RT, 0, (cudaStream_t) stream>>>(gs, ids, steps, (int) cap, (int) s.page_size);
+    check("resolve groups");
+    copy_groups_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(gs, n);
+    check("copy groups");
+    return true;
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

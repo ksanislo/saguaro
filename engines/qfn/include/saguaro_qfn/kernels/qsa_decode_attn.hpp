@@ -50,6 +50,11 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// qsa_decode_attn_batch_rows on Pascal's own int8 kernel (attn_p40), the K/V streamed or not: a chunk launch and a merge.
+/// False, and nothing launched, where a qsa_decode_attn_batch call a row would take another kernel.
+bool qsa_decode_attn_rows_p40(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
+                              int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 8;
 

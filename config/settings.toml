@@ -939,6 +939,13 @@ env = false
 rule = "PLAT-1"
 doc = "The sm_61 int8 MMQ's class exclusion (was SAGUARO_SM61_DENSE_MMQ_SKIP; the review's KL arms): a comma-separated list of tensor classes that stay on the FP16 dequantize + cuBLAS route instead of sm61_dense_mmq's int8 MMQ. Empty (the default) skips nothing; the engine names the list once when it first runs. prefill_mmq_skip names the same list for the HIP prompt MMQ. The old env name is still read at load (one notice line) when the settings block does not name this key."
 
+[settings.sm61_batch_attn]
+type = "bool"
+default = false
+env = false
+rule = "PLAT-1"
+doc = "Decode windows of several --batch slots on a Pascal card (compute capability 6.x; only the Tesla P40 is measured), bit for bit the same results: false (the default - each row's block scores, K/V fetch and attention are launches of their own), true - one launch each for all the slots of a window (two for the fetch and two for the attention). A slot decoding alone keeps today's launches; it goes before SAGUARO_BATCH_ATTN_ROWS=1 and SAGUARO_QSA_SLOTS=1, and takes windows with streamed K/V too. Needs attn_p40, scores_p40 and int8 K/V. The engine reports the windows it took, and those it refused, when it goes idle."
+
 [settings.sm61_hc_fp32_rows]
 type = "bool"
 default = false
