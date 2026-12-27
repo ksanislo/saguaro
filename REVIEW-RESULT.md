@@ -1,62 +1,112 @@
-# Review — qfn-host-plan-143 (re-review at the fix HEAD)
+MERGE-WITH-NITS
 
-VERDICT: MERGE-WITH-NITS
+Read-only review of `git diff 5549cb70a5a0af666f2d80fa900a5f1349b3305a..HEAD` (the five fix commits
+`cd0f69cfaf`, `a506da4ba4`, `c18573c3f7`, `7b6435c77b`, `692c4c4db9`, all on local branch
+`saguaro/q1-glimmer-mac-fixes-143`) against PLAN-glimmer-mac-fixes-143.md and
+REPORT-glimmer-mac-fixes-143.md. CPU/compile only: no GPU test binary, no engine, no nvidia-smi/rocm-smi
+load; the Mac and card checks stay on the manager's list. Logs and build dirs under scratch/
+(cuda_configure.log, cuda_build.log, build-cuda/, hip_review/, plus the coder's hip-syntax/ database).
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not present in this worktree, verified by path; D-069 checked by reading every changed doc: card product names — T4, P40, RX 9070 XT, gfx1201, sm_61, sm_75 — appear only as RULES.md test targets and hardware facts in card-test lists, never as a decision criterion).
-
-Re-review of `git diff d4bdf7d066b56dbd9b8c38fdcde7396418ec57a2..HEAD` at `04dbd3c986` (15 commits: the plan's five steps, the report, the prior FIX-FIRST review, the six fixes `0201ddc526`..`12c6a95698`, and the fix report `04dbd3c986`). The prior review (FIX-FIRST, F1-F6) is carried in git at `f304105be1`; this review verifies each fix and re-runs every check at HEAD. Docs-only diff: `docs/design/QFN-ON-HOST.md`, the five `docs/design/qfn-host-units/*.md`, `REPORT-qfn-host-plan-143.md`, `FIX-REPORT.md`, `REVIEW-RESULT.md`. No source file, no `compile_commands.json`, no build file, no generated file (`serve/qfn_engine.py` untouched): **CUDA build and HIP syntax check not applicable** — the branch changes no CUDA/HIP file, so there is nothing to compile; stated per the standing rule. No test module is named by the plan (a planning job wrote no code), so none run; no GPU test binary, no engine, no `nvidia-smi` load.
-
-## Prior findings — all six verified fixed
-
-- **F1 (High) — fixed (`0201ddc526`).** Unit 1 split into 1a-1e, Unit 5 into 5a-5e, each sub-unit ≤ ~2,000 moved lines with a span table (`docs/design/qfn-host-units/unit-1-one-card-greedy.md:27-33`, `unit-5-multi-card-batch.md:17-23`); the §3 table row and the inventory rows were updated to name the sub-units (`docs/design/QFN-ON-HOST.md:46-69,147,151`); both briefs carry the "split further before starting, and name the new split here" clause (`unit-1:41-42`, `unit-5:26-28`). I re-verified every span boundary against the tree: `main()` at `generate.cpp:1868` (30,814 lines), P8 serve banner at :9134 (the 1a-1e/serve boundary), split search :4951, session carve :5179, CPU pool :6478, R4 slot storage :7210, fill :7912, hit path :8426, graphs :8549, BSlot slots :14929, elastic give :15288, grow-path :17091, pregrow :17276, pipelined groups :17967, `SAGUARO_SLOT_ADMIT` :19802 — all named lines are the cited constructs. Arithmetic: 1a ~1,832, 1b ~1,479, 1c ~1,299, 1d ~1,422, 1e ~1,234; 5a ~228, 5b ~1,071, 5c ~1,091, 5d ~876, 5e ~1,835 — all under 2,000.
-- **F2 (High) — fixed (`904d7be56b`).** Unit 1's G1 is now short-prompt only, consistently in three places: §4 (`QFN-ON-HOST.md:163-172` — "32K and 120K prompts are Unit 2's G1"), the Unit 1 brief (`unit-1-one-card-greedy.md:77-80` — "32K/120K are not Unit 1 gates — they are Unit 2's G1"), and the report's manager list (`REPORT-qfn-host-plan-143.md:52-54`). Unit 2's brief owns the long-prompt G1 (`unit-2-prefill-pipe.md:41-42`). The contradiction is gone; the first goal is testable as specified.
-- **F3 (Medium) — fixed (`91fd651a5a`).** §4 now says Units 2 and 3 are parallel-safe, each depending only on Unit 1e, "Unit 3 does not wait on Unit 2" (`QFN-ON-HOST.md:174-176`), agreeing with the §3 table's parallel-safe column (`:148-149`) and both briefs (`unit-2:4-5`, `unit-3:4-5`).
-- **F4 (Low) — fixed (`9bc97df8ff`).** `QFN-ON-HOST.md:65` and `unit-3-ram-ssd-giveway.md:25` now cite `model.hpp:529-530`. Verified: `give_way` at `include/saguaro/model/model.hpp:529`, `take_back` at :530.
-- **F5 (Low) — fixed in `QFN-ON-HOST.md` (`26c0b9a50d`), one instance remains — see N1.** `QFN-ON-HOST.md:58` now reads "`StepOut`'s logits window and `DraftOut::q_window`" and `:100` cites `DraftOut::q_window` at `model.hpp:355-360`. Verified: `struct DraftOut` at :355, its `q_window` member at :360, `struct StepOut` at :332 (no `q_window` of its own).
-- **F6 (Low) — fixed (`18ceab5068`, `12c6a95698`).** `REPORT-qfn-host-plan-143.md:34-36` names its own commit `e43105a84a`; the stale line counts are gone.
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this tree, verified by ls;
+ref/RULES.md holds - the new host-facing lines are the setup's own say/ok/warn lines, unchanged channel).
 
 ## Plan conformance
 
-| Plan item | Status |
+| Item | Status |
 |---|---|
-| 1. Read the tree as it is today; table of function, lines, who does it afterwards | done — `docs/design/QFN-ON-HOST.md:19-69` (`82d36461c2`; rows re-pointed at sub-units by `0201ddc526`). Line numbers re-verified at HEAD (see F1 above and the citation checks below) |
-| 2. Feature-by-feature host gaps; nothing lost or slower | done — `QFN-ON-HOST.md:85-122` (`82d36461c2`); the tensor-parallel finding (QFN has none to port) is stated as a gap, not a port (`:99`, `:156-159`) |
-| 3. Order of work as one-agent-job units, ≤ ~2,000 moved lines each, builds/passes alone, today's path default until the last, move/change separated, parallel-safe named | done — `QFN-ON-HOST.md:124-159` (`4fcf8b2abb`; split into 1a-1e / 5a-5e by `0201ddc526`). Each unit names files, CPU proof, card test owed; the parallel-safe column and §4 name what runs at once. See O2 on 1e's move/change boundary |
-| 4. First goal: Qwen4 on ONE card, all in VRAM, greedy-identical | done — `QFN-ON-HOST.md:161-185` (`4fcf8b2abb`; made testable by `904d7be56b`): Units 1a-1e, short-prompt G1, G4 hard gate, LegacyDriver untouched |
-| 5. Risks, worst first, with early signs | done — `QFN-ON-HOST.md:187-235`, 8 risks each with an early sign and a mitigation (`4fcf8b2abb`) |
-| Design doc `docs/design/QFN-ON-HOST.md` | done (235 lines) |
-| Ready-to-use briefs of the first five units in `docs/design/qfn-host-units/` | done — 5 files (`58f6327030`; updated by `0201ddc526`, `904d7be56b`), each with goal, split where needed, non-goals, CPU proof, card test owed, files, commit rule |
-| `REPORT-qfn-host-plan-143.md` (the short version) | done (`e43105a84a`; updated by `18ceab5068`, `12c6a95698`, `904d7be56b`) |
-| Fix report for the prior FIX-FIRST | done — `FIX-REPORT.md` (`04dbd3c986`), all six findings fixed; I verified every claimed fix against the tree, not the report |
+| 1. Metal need from the planner's own numbers, one source, GB and GiB apart, only fitting contexts offered, warn-not-refuse near the limit | done - `cd0f69cfaf`: families/glimmer.py:84-106 reads tools/glimmer/setup.py's section-3 constants (WEIGHTS_GIB 13.89, EMBED_GIB 0.70, DRAFTER_GIB 1.74, KV_GIB_PER_M 4.06, LOCAL_RING_MB 82 - all present, tools/glimmer/setup.py:56-62) at call time; the old second table (13.89 + 0.70 + 1.74 + ctx*4.06/1e6 + par*82/1024) is gone; `metal_fit` prints GiB for the computed need and the measurement keeps decimal GB (families/glimmer.py:117-119, renamed METAL_MEASURED_*_GB at :69-70, every caller updated - only saguaro.py:17413 and the test read them); the fit-filtered contexts (metal_contexts :122-127) and the warn-and-ask path (saguaro.py:17415-17419) are unchanged. The coder's recorded reading ("the planner's own numbers" = the setup's section-3 constants, the C++ planner not runnable here) is the only one the tree supports; the residual 18.45-vs-17.47 gap is named in the report, not hidden |
+| 2. The Mac setup and update download no mmproj | done - `a506da4ba4`: `glimmer_entry(pack_name, metal=False)` (saguaro.py:16909-16923) pops the role-`mmproj` name from files/sha256/sources/source_folders (all four are name-keyed dicts in GL.entry, tools/glimmer/setup.py:352-358) and recomputes download_gb; `glimmer_model_step` (:17146-17177) passes it and returns mmproj None; both `set_up_glimmer` call sites pass `metal` (:17390, :17441 via the step call at :17466); the offer line now says the mmproj is not downloaded on the Mac (:17393-17395); the written config already carried no mmproj/vision key for a Mac (report's reading, consistent with GL.host_config's vision_exe gate) |
+| 3. The wired-limit line judges the model's real need; Glimmer's context menu says no expert cache; the other families' line checked | done - `c18573c3f7`: `os_prep_mac_need_gib` (saguaro.py:13090-13100) - glimmer: ceil(metal_need_gib at the largest context this Mac's 0.85-share working set offers)/10 (32 GB -> 17.5 GiB, need_mb 17920 at tools/os_prep.py:300), every other family the stock OS_PREP_NEED_GIB; `os_prep_check(a, prev, family=None)` (:13115-13124) applies it on darwin only, both call sites pass the family (:9829 setup, :18295 --check); tools/os_prep.py's three Mac strings now say GiB (:305, :310, :314) where the need is computed - the Linux lines are untouched. GLIMMER_CONTEXT_INTRO (saguaro.py:535-537) goes to all four of glimmer's choose_context calls (:17410, :17422, :17457, :17460); the default line (with "expert cache") stays for the families that do have one - verified: models/nemochonk/model/nc_experts.hpp exists, engines/qfn/src/core/expert_cache.cpp and its tests exist, SAGUARO_GLM_EXPERT_HELPER is in docs/SETTINGS.md. The --check family-map gap (N1) is pre-existing and disclosed, not a step-3 omission |
+| 4. README, docs/models/glimmer.md, docs/MODELS.md: the Mac speeds name their prompts | done - `7b6435c77b`: the plan's set (code 44, prose 19 on 500-660-token prompts, 54 on one short code answer, reading 109-112, 2026-12-26, M2 Max 32 GB) matches ref/MAC-MESSAGE.txt item 2 (code 44, prose 19, reading 109-112 on 500/662-token prompts; the 54 is the rc2 log's 164-token fizzbuzz, item a) in all three named files (README.md:22, docs/models/glimmer.md:9-11, docs/MODELS.md:530-531) and in the five extra places that carried the same unqualified 28.4/54.3/108 (docs/SPEEDS.md:56-57, docs/METAL.md:23-24 and :284-285, tools/glimmer/setup.py:327-328, saguaro.py:17414-17416, families/glimmer.py:60-62) - the scope extension is the right call: leaving the speeds page on the old figures would be the contradiction the finding is about. README's M2 Max cell ticked (:54) on the manager's passing run (MAC-MESSAGE.txt item 1: setup PASS, start OK, refusal, update) - the cell's stated condition is met |
+| 5. One changed line recompiling all 65 files: find out why, fix if a one-line cause | done - `692c4c4db9`: the cause chain checks out - CMakeLists.txt:62-64 replaces the directory-wide `add_compile_definitions(SAGUARO_BUILD_STAMP=...)` with `set_source_files_properties` on exactly the six sources that read the stamp (all six carry their own `#ifndef` "unknown" fallback: src/program/generate.cpp:5913, src/hy4/hy4_main.cpp:2283, src/mm3/mm3_main.cpp:2592, src/ds4/ds4_main.cpp:5442, src/ik2/ik2_main.cu:12151, src/ling/ling_main.cu:2795); none of the six is in saguaro-model's closure (the target compiles models/glimmer's tree); engines/qfn keeps its own directory-wide definition (engines/qfn/CMakeLists.txt:113), untouched; the ik2 COMPILE_OPTIONS property at CMakeLists.txt:2155-2156 sets a different property, no clash. The plan's condition ("fix it if it is a one-line cause") is met - one cause, one statement |
+| Tests for 1-3 that fail without the change | done - the four new tests (tools/test_setup_glimmer.py:521-539 need-from-plan-figures + GiB/GB apart, :601-615 mac entry without mmproj, :567-573 model step told metal, :575-592 no-expert-cache intro; tools/test_os_prep.py:345-358 mac judges the real need) each bind to the changed code: against the pre-change module (the coder's scratch/glimmer_old.py keeps the hardcoded 13.89+0.70+1.74+... table, verified) the constants-patch test cannot move the need; against the pre-change glimmer_entry the mmproj stays in files; against the pre-change os_prep_check the glimmer case gets the stock floor. TestAbout's old 28.4/54.3/108 assertions are replaced by the prompt-named ones (tools/test_setup_glimmer.py:489-497), not weakened; test_os_prep's "8 GB" -> "8 GiB" (:451) follows the intentional string change |
+| Finish with REPORT-glimmer-mac-fixes-143.md | done - the report is on disk at REPORT-glimmer-mac-fixes-143.md (excluded from git via .git/info/exclude:2698-2699, the -143 job family's convention, so it is delivered uncommitted like the plan) |
 
-Citation spot-checks at HEAD (all match the docs): `qfn_model.cpp:40-71` refuses `bind`/`prefill`/`decode` by name; `qfn_model.hpp:8-9` cites "~31K lines"; `qfn_spec.hpp` — `kTrainedContext = 262144` at :56, caps at :251-259 (`read_beside`..`turbo = {drop, skip}`), `mtp.blocks = 1` in `state_parts`, weights unsized; `glm_model.cpp` bind :2805 / prefill :2814 / decode :2842 with the Status-check pattern at :2842-2850, `read_begin` :2824 / `read_finish` :2834 (Unit 2's cited range :2814-2840 covers them); `nc_model.cpp` :246/:2447/:2565; `host_plan.hpp:434` give_way/take_back seat; `generate.cpp` — dflash2 refused for Qwen4 :2765-2770, dmtp single-conversation :3233, `--vision` :685, `--draft` parse :2313, INFO line :6126, resident RAM :9490, conversation cache :11389, adaptive tier :13579, foreign pressure :16107, YaRN elastic :17875, checkpoint start :25303; file sizes prefill.cpp 7,179 / verify.cpp 6,437 / mtp.cpp 3,032 / expert_source.cpp 7,524 / metal window.cpp 4,629 / conversation_file.cpp 1,726 / session_dir.cpp 1,737 — every one exact. `host_main.cpp:1005` carries `decode_share`.
+## Checks re-run by me
+
+Python (one module at a time, /opt/llm/saguaro/.venv/bin/python, all OK, counts match the report):
+tools.test_setup_glimmer 50; tools.test_os_prep 48; tools.test_setup_menus 18; tools.test_models_doc 6;
+tools.test_readme_models 1; tools.test_build_stamp 41; tools.test_build_py 19; tools.test_check_win_macros
+16; tools.test_stamp 24; tools.test_maya_metal 28; tools.test_maya_parallel 16.
+
+HIP: the branch changed no HIP source; step 5's CMake change reaches six stamp consumers, two of them .cu,
+so the HIP side was checked on the real tree. The coder's one configure (tools/hip_syntax_check.py's
+prepare + run_configure, --rocm /data/llm/toolchains/rocm-7.1-syntax, --ggml /data/llm/toolchains/llama.cpp-3cf03257,
+gfx1201) is intact at scratch/hip-syntax/configure/compile_commands.json (676 entries). I verified from the
+database that SAGUARO_BUILD_STAMP appears in exactly the six root consumers' commands plus engines/qfn's own
+subtree (which carries it through its own definition, by design) and in no other root target, then ran
+-fsyntax-only myself on the six changed-flag files with the database's own commands: generate.cpp,
+ds4_main.cpp, mm3_main.cpp, hy4_main.cpp, ik2_main.cu, ling_main.cu - 6 of 6 rc 0. The 668-file sweep was
+not run (integration runs it once). No HIP entry exists for files this branch did not touch; none needed.
+
+CUDA: the change touches the build of two .cu sources, so the CUDA side was built here, not left to the
+manager: configured the tree (scratch/build-cuda, Ninja, Release, -DMAYA_ENABLE_CUDA=ON,
+-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc, -DCMAKE_CUDA_ARCHITECTURES=75,
+-DSAGUARO_BUILD_STAMP=teststamp123; rc 0). The build.ninja carries the stamp definition exactly six times -
+the six scoped consumers, each with the real value - and no other root target. Built the six changed
+translation units at -j6: CMakeFiles/{maya,maya-ds4,maya-mm3,maya-hy4,saguaro-ik2,saguaro-ling}.dir's
+generate.cpp.o / ds4_main.cpp.o / mm3_main.cpp.o / hy4_main.cpp.o / ik2_main.cu.o / ling_main.cu.o -
+ninja rc 0; the only warning is ik2_main.cu:4232's unused `split_order_lane`, in a file this branch does
+not touch (pre-existing). `strings` on ling_main.cu.o finds teststamp123 - the scoped definition reaches
+the compiled code. Scope note: the six objects are the whole changed surface (the definition is
+source-scoped; no other TU's command line changed), so no full-target link was rebuilt; the manager's
+card batch (the six engines' first-load stamp line under CUDA and HIP, per the report) is unaffected and
+stays owed. No GPU test binary, engine or nvidia-smi/rocm-smi load was run.
 
 ## Findings
 
-### Low
+High - none.
 
-- **N1 — the F5 naming error survives in the Unit 4 brief.** `docs/design/qfn-host-units/unit-4-drafting-turbo.md:11-12` says the host verifies drafts "through `StepOut.q_window` (`include/saguaro/model/model.hpp:351-360`)". `q_window` is `DraftOut`'s member (`model.hpp:355-360`); `StepOut` (:332) holds only `logits`. This is exactly the error F5 fixed in `QFN-ON-HOST.md:100` (`26c0b9a50d` touched that file only), left behind in the brief Unit 4's coder will follow. Fix the name and the range (`DraftOut::q_window`, `:355-360`) — a one-line doc edit, not a merge blocker.
+Medium - none.
 
-## Observations (not findings)
+Low / nits
 
-- **O1 — "No `tp_` anywhere" is loosely worded** (`QFN-ON-HOST.md:99`). Word-boundary `\btp_` count in `generate.cpp` is 0 (re-verified), so the substance — QFN has no tensor parallel to port — is right; the 198 substring hits are `mtp_` names. Carried from the prior review as a wording note; no action required.
-- **O2 — Unit 1e moves and changes in one sub-unit.** The plan's rule is "moving code and changing code never in the same unit" (`PLAN-qfn-host-plan-143.md:6`); sub-unit 1e moves expert fill/hit and graph capture (~1,234 lines) *and* fills in `bind()`/`decode()` plus closes `CudaStep`'s seat methods (`unit-1-one-card-greedy.md:33,44-53`). The design's own rule gloss (`QFN-ON-HOST.md:130-133`) separates *extraction units* (verbatim) from *behaviour units* (one change, behind a switch, OFF until measured, one load log line), and the brief honours that structure: 1a-1d are extraction-only, 1e's behaviour is switch-gated and G4-hard-gated. I read the rule as satisfied in substance — the prior review saw the same structure and flagged only sizing — but the Unit 1 coder should keep 1e's moved blocks verbatim (the P4 `--check` pattern) so the extraction half stays checkable, and split 1e further if the behaviour work does not stay confined to the seam.
+- N1 (pre-existing, disclosed in the report, not a regression): --check's family map (saguaro.py:18246-18247,
+  `{HY4, IK2, QFN, QWEN4, LING, MM3}.get(a.model, "glm")`) does not know glimmer, so `--check --model
+  glimmer` on a Mac resolves fam "glm" and its os_prep_check (:18295) still prints the stock floor need.
+  The map predates this branch and mislabels the whole --check glimmer path (check_pc, glm_fit_lines at
+  :18298), so fixing the wired-limit line alone would be a partial patch; the setup path - where the 12-26
+  run actually saw the line (ref/MAC-MESSAGE.txt item d) - is fixed. Worth a future branch that teaches
+  --check the glimmer family.
+- N2 (disclosed, the manager's call): the measured claim "used 17.4 of 17.8 GB of GPU memory" stands in
+  docs/models/glimmer.md:9, docs/SPEEDS.md:57, docs/METAL.md:22 and :285, tools/glimmer/setup.py:327 and
+  saguaro.py:17413-17414, while the manager's run measured differently (engine books 18.45 GiB at 256K,
+  17.07 GiB allocated after the 8K read, footprint 19.0 GB, ref/MAC-MESSAGE.txt item b). Plan step 4 scoped
+  to the speeds and gave no replacement figure; the fit no longer depends on the claim (step 1 reads the
+  plan's figures; the built engine's `--plan --json` is the authority). Whether the sentence should move
+  from the run's figures is flagged for the manager, as the report does.
+- N3 (scope note, not a defect): the coder's step-5 verification carries no automated test (a CMake-level
+  regression test would need a full configure per run); the plan requires tests for steps 1-3 only. The
+  cause and fix are verified empirically twice over (the coder's minimal-project ninja-explain pair and the
+  real-tree HIP/CUDA configures above), and scratch/hip_stamp_check.py is kept. Accepted.
 
-## Checks required by the brief, and their results
+## Other checks
 
-- **Correctness:** docs-only; every line-number and file-size citation above re-verified at HEAD, none wrong except N1's struct name.
-- **Feature-OFF behaviour unchanged:** no code in the diff; the plan keeps `serve/qfn_engine.py` + `saguaro-qfn --serve` the default until Unit 8 (`QFN-ON-HOST.md:137-139,182-185`). Byte-identical paths are a future-unit obligation, each brief repeating it.
-- **Locks / threads / stdout interleaving:** not applicable — no code.
-- **Generated file:** `serve/qfn_engine.py` not in the diff (empty).
-- **Tests that exercise the change:** the plan names no test module and the branch changes no code; the unit briefs name the CPU proofs each future unit owes (`ctest -R 'qfn|...'`, `check_non_linux`).
-- **Out-of-repo paths / secrets:** grep over all changed docs found none (the only `/opt`-shaped hits are `strata/config/options.hpp` false positives).
-- **Weakened tests:** none — no test file in the diff.
-- **Push:** not done, not required — the manager's job; the branch's commits on the local branch satisfy the plan's finish step.
+- Feature-OFF paths byte-identical: glimmer_entry without metal returns GL.entry(pack_name) untouched
+  (saguaro.py:16917-16919); os_prep_check off darwin computes need = OS_PREP_NEED_GIB exactly as before
+  (:13124) and the GB->GiB strings live only in mac_wired_limit_verdict (tools/os_prep.py:305-314), a
+  Mac-only path; choose_context with intro=None keeps the default line (:2500-2501), so every non-glimmer
+  menu is unchanged; the CMake change only narrows where the stamp definition is defined - the six readers
+  keep it, the other ~thousands of TUs never read it (grep: SAGUARO_BUILD_STAMP appears in source only in
+  the six consumers and engines/qfn's own tree).
+- Locks/threads/stdout: nothing new - the diff adds no lock, thread or stream use; the new setup lines go
+  through the existing say/ok/warn.
+- Generated file: serve/qfn_engine.py is not in the diff (correct - it is edited directly since 12-05 and
+  nothing here touches it).
+- Tests: no weakened assertion; the two replaced assertion sets (TestAbout's speeds, MacWiredLimit's unit)
+  track intentional text changes and the module counts are unchanged (50, 48).
+- D-069: clean - the new need reads mem_gb()'s machine figure and the catalog's sizes, never a product
+  name; no card-name decision added.
+- No paths outside the repo in the committed code (the two toolchain paths appear only in the untracked
+  scratch/ configure and the reports' text, as the plan's own lines); no secrets.
+- Card checks still owed (the manager's, listed unchanged from the report): the Mac run of this branch
+  (the new speed line, no mmproj download, the real-need wired line, the no-expert-cache menu, and the
+  one-line-changed rebuild recompiling glm_model.cpp.o alone); the card host's CUDA+HIP build of the six
+  stamp consumers and each engine's first-load stamp line; the memory-claim restatement (N2). I ran none
+  of them (no GPU work).
 
-## GPU / card tests left to the manager
+## Verdict
 
-None run here (docs-only, CPU-only job; no CUDA/HIP file changed, so no build or syntax check was due). The manager's standing list is `REPORT-qfn-host-plan-143.md:48-69`, as updated by the fixes: Units 1a-1e owe G1 (short prompts only) + G4 + G3 after 1e; Unit 2 owes the long-prompt G1 and the read-beside band; Unit 3 owes resident-mode greedy/band/hit-rate, foreign-pressure give-way and cold-SSD fetch; Unit 4 owes MTP G1/G3, Turbo KL and dmtp; Unit 5 owes G1/G3 on 2x/4x T4 (P2P pairs) after 5e, batch-beside-read and park/restore under batch; Units 6-8 owe their brief-listed gates (briefs for 6-8 to be written before those units start, per the report's open question 1).
-
-## Blockers
-
-None. No `BLOCKED.md` needed: every check in this review was reachable inside the worktree, the branch changes no code (no CUDA/HIP build or syntax check due), and the one open item (N1) is a one-line doc nit the coder can fix without any manager decision.
+MERGE-WITH-NITS - every plan item is done in its commit, the changed code compiles under both toolchains
+(6/6 HIP syntax, 6/6 CUDA objects with the scoped stamp reaching the code), all named test modules pass,
+and the nits above are pre-existing, disclosed, or the manager's call; none blocks the merge.
