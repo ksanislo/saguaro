@@ -23,7 +23,8 @@ produced a token yet**: the code compiles and its CPU tests pass; the card test 
 
 | Check | Result |
 |---|---|
-| ik2_host_test (parts, addresses, placement, refusals, every expert's bytes in RAM; synthetic GGUF) | 93 checks, 0 failed |
+| ik2_host_test (parts, addresses, placement, refusals, every expert's bytes in RAM; synthetic GGUF) | 111 checks, 0 failed |
+| ik2_hosted_call_test (a call that throws, the calls behind it, a read's stop flag) | 15 checks, 0 failed |
 | ik2_store_test (grow, checkpoint, park, save, load by a new store; host memory, FP16 and FP8) | 25 checks, 0 failed |
 | serve.test_model_host with the toy host | 60 ran, 0 failed, 24 skipped (they need a card or the fake-card build) |
 | host_loop_test | OK |
@@ -98,6 +99,50 @@ Then the host itself, with nvidia-smi's peak a card noted beside the plan's `nee
 
 Pass rule: both plans are valid, and the memory used stays at or under the need. After that, a real chat through
 serve/server.py, and tokens a second and prompt speed against saguaro-ik2 before any default changes.
+
+For the review's fixes, on cards:
+
+- One T4 at `--max-context 65536 --parallel 1`: the plan's cache slots against the pool the engine's log reports (it must not
+  be smaller), and nvidia-smi's peak against `need_bytes`.
+- A P40: the same at 131072. No line about the prompt pass by layers, and the peak under the plan.
+- Stop the service during a long read: it ends within one pass of 2,048 tokens.
+
+## The review's faults (REPORT-ik2-host-review-143), checked and fixed
+
+| Fault | True? | What was done | CPU test that fails without it |
+|---|---|---|---|
+| 5. An exception hangs the caller | yes | `CallGate` (src/ik2/ik2_hosted_call.hpp): the call returns the exception's words, every later call is refused with them, the caller never waits for a dead thread. The engine must be started again: its tables are not trusted after a throw | ik2_hosted_call_test: aborts without the catch |
+| 1. The prompt pass's scratch is not booked | yes, but not fatal at the load: it is made only with 20 GiB free, so never on a 16 GB card | not made on the host at all: only `saguaro-ik2`'s own loop uses that pass. Saves up to about 1.5 GiB of VRAM on a P40 and, at 1M context, about 448 MiB of pinned RAM (from the formulas) | none (engine code; card check above) |
+| 2. Pinned staging and the fetch stage are not booked | yes | `cache_stream_bytes` = stage (36 MiB for IQ3_XXS, 103 MiB for UD-Q4_K_XL, tables included) + the 1 GiB the engine leaves free there; `host_bytes` = 20 MiB of staging | yes, both |
+| 3. A valid plan, then no RAM at the bind | yes | the RAM is asked in `bind` before the engine starts, where the plan's slots leave experts off the card. `--plan` itself still says valid: see below | yes |
+| 6. Refusals that take memory first | a: no, a Strata pack never reached the engine, but the words were wrong; b: only for a direct `load`, the family refuses q4 before; c: yes | a: refused by name in `read_geometry` and `load`. b: refused in `load` before the thread starts. c: a failed open gives everything back | a and c yes; b none |
+| 7. A stop is seen late | yes in the first pass | the flag is read before every pass, the first included. A decode step stays whole: it is one pass, and the host samples every row of a step that returns ok | yes (`in_passes`) |
+| 8. Work buffers not listed | partly: `g_stage` is not made on the host, `g_w16` was in the figure | every buffer listed in `work_bytes`; with Pascal's upcasts (93 MiB) on a card not known to be newer. IQ3_XXS: 1.35 GiB up to 256K (under the engine's 1.5 GiB reserve, so no change), 2.11 GiB at 1M (was 1.99) | yes, for the decode buffer and the upcasts |
+| 4. Experts do not give way | partly: the full context of every chat is reserved, so no chat starves; the room is wasted, not missing | a plan only: docs/design/IK2-ON-HOST.md, "Unit 3" | - |
+
+`saguaro-ik2` did not change: ik2_main.cu with the hosted blocks taken out is the same text before and after.
+The figures are read from the code, not measured. A stop still waits for the pass that runs.
+
+**For the shared files** (not touched):
+
+- `--plan` says valid although the RAM granted for the experts is less than the family needs and `expert_ram_whole` is set.
+  `mem::grant_expert_ram` could refuse there; the family can only refuse in `bind`.
+- `topology_of` does not fill `DeviceFact::cc_major`. So this family plans every card as Pascal, and mm3's refusal of cards
+  below 7.0 never fires.
+
+## Trial merge into saguaro/q1-ports-merge-144 (40319ca6ae)
+
+Four files conflict, all in models/ik2; ik2_main.cu, ik2_model.cpp and the CMake files merge by themselves.
+
+- `ik2_experts.cpp`: take this branch's file and hand the new `mem::Ledger* ledger` through `open` and `take` to `OsHostMem`.
+- `ik2_experts.hpp`: that branch's `open`, and the ledger in `take`.
+- `ik2_spec.hpp`: that branch's side (the loop over `host_bytes` stays deleted), with `work_bytes(g, ctx, tp, pascal)`.
+- `ik2_host_test.cpp`: that branch's side, with `d0.host_bytes == fam::pinned_bytes(g)` in place of `== 0`.
+- Worth adding there: the check of the granted `cfg.expert_ram_bytes` in `ram_for_experts` too, so that a short grant is
+  refused before the dense weights are loaded and not after.
+
+Resolved this way (files in build-host/tmp/mg/models/ik2, not committed), ik2_host_test passes 112 checks and ik2_store_test 25.
+The merged tree was not built with CUDA.
 
 ## Next unit
 
