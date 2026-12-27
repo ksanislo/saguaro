@@ -1,7 +1,10 @@
 // A prompt read beside steps and drafts under way against the same calls in turn, byte for byte, on real cards with the
-// real pack: glm_read_beside_test --pack <gguf> [--devices 0,1].  77: no pack.  About a minute and a half on two T4.
+// real pack - and the same for a prompt with a picture read beside the answer under way (host-texts-144: its rows
+// reach the read at their positions and the answer beside it is unchanged): glm_read_beside_test --pack <gguf>
+// [--devices 0,1].  77: no pack.  About two minutes on two T4.
 #include "glimmer/glm_model.hpp"
 #include "glimmer/glm_spec.hpp"
+#include "glimmer/loader/gguf_loader.hpp"   // (host-texts-144: the pack's embedding width, for the picture rows)
 
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
@@ -12,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -19,6 +23,7 @@
 
 namespace sm = saguaro::model;
 namespace sg = saguaro::model::glimmer;
+namespace gl = glimmer::loader;
 namespace ss = saguaro::sample;
 namespace mem = saguaro::mem;
 namespace conv = saguaro::conv;
@@ -100,8 +105,9 @@ struct Rig {
         return b;
     }
 
-    // share: the read beside `steps` or more steps; < 0: the read alone, then `steps` steps.
-    Out play(double share, int steps) {
+    // share: the read beside `steps` or more steps; < 0: the read alone, then `steps` steps.  `pics`: the read's
+    // picture rows (host-texts-144: a prompt with a picture read beside the answer under way).
+    Out play(double share, int steps, std::span<const sm::PictureRows> pics = {}) {
         Out r;
         conv::Record* c[3] = {chat(kShort + kGrow), chat(kShort + kGrow), chat(kLong)};
         int64_t pos[2] = {kShort, kShort + 90};
@@ -115,7 +121,7 @@ struct Rig {
         for (int64_t p = 0; p < kLong; ++p) text.push_back(token(2, p));
         ss::LogitsWindow last{window[2], 1, 1, (int) V, ss::Where::kDevice};
         sm::ReadCtx rc;
-        rc.logits = &last, rc.decode_share = share;
+        rc.logits = &last, rc.decode_share = share, rc.pictures = pics;
         const sm::SeqView long_view = view(*c[2], 0);
         const auto t0 = std::chrono::steady_clock::now();
         const auto read_done = [&] {
@@ -211,15 +217,45 @@ int main(int argc, char** argv) {
         for (const Out& b : beside) most = std::max(most, b.steps.size());
         const Out want = r.play(-1, (int) most), again = r.play(-1, 24);
         std::printf("alone: read %.2f s, again %.2f s; %d lanes\n", want.read_s, again.read_s, r.model->lanes());
-        const auto say = [&](const char* what, double s, const Out& o) {
-            const size_t st = differ(o.steps, want.steps, o.steps.size()), rd = differ(o.state, want.state, want.state.size());
+        const auto say = [&](const char* what, double s, const Out& o, const Out& gold) {
+            const size_t st = differ(o.steps, gold.steps, o.steps.size()), rd = differ(o.state, gold.state, gold.state.size());
             const bool ok = !st && !rd && !o.steps.empty() && (s < 0 || o.during > 0);
             g_fail += !ok;
             std::printf("%s %s %.1f: %zu of %zu steps and %zu of %zu parts of the read differ from the same in turn\n",
-                        ok ? "ok  " : "FAIL", what, s, st, o.steps.size(), rd, want.state.size());
+                        ok ? "ok  " : "FAIL", what, s, st, o.steps.size(), rd, gold.state.size());
         };
-        say("in turn again", -1, again);
-        for (size_t i = 0; i < beside.size(); ++i) say("beside, share", shares[i], beside[i]);
+        say("in turn again", -1, again, want);
+        for (size_t i = 0; i < beside.size(); ++i) say("beside, share", shares[i], beside[i], want);
+        // (host-texts-144 item 2: a prompt with a picture read beside the answer under way - the picture's rows reach
+        // the read at their positions (its state and last logits are the in-turn picture read's, byte for byte, and
+        // not the text read's), and the answer beside it is unchanged (the steps too).  The rows are the tower's own
+        // shape - n x embd f32, deterministic - at a position the read covers; one straddling two passes splices
+        // into both, as the wide read walks them.)
+        const int64_t dim = gl::load_pack(pack, "", "").geo.embd;
+        need(dim > 0, "the pack's embedding width");
+        const int64_t pic_pos = kLong / 8, pic_n = std::max<int64_t>(4, std::min<int64_t>(64, kLong / 4));
+        std::vector<float> rows((size_t) pic_n * (size_t) dim);
+        for (int64_t t = 0; t < pic_n; ++t)
+            for (int64_t j = 0; j < dim; ++j)
+                rows[(size_t) t * (size_t) dim + (size_t) j] = (float) ((t * 37 + j * 17) % 251 - 125) / 64.0f;
+        const std::vector<sm::PictureRows> pics{sm::PictureRows{pic_pos, pic_n, (int) dim, rows.data()}};
+        std::vector<Out> pic_beside;
+        const std::vector<double> pic_shares{0.5, 1};
+        for (const double s : pic_shares) {
+            pic_beside.push_back(r.play(s, 24, pics));
+            std::printf("picture beside, share %.1f: read %.2f s, %d of %zu steps wholly during it\n", s,
+                        pic_beside.back().read_s, pic_beside.back().during, pic_beside.back().steps.size());
+            std::fflush(stdout);
+        }
+        size_t most_pic = 0;
+        for (const Out& b : pic_beside) most_pic = std::max(most_pic, b.steps.size());
+        const Out want_pic = r.play(-1, (int) most_pic, pics);
+        std::printf("picture alone: read %.2f s\n", want_pic.read_s);
+        for (size_t i = 0; i < pic_beside.size(); ++i) say("picture beside, share", pic_shares[i], pic_beside[i], want_pic);
+        const size_t spliced = differ(want_pic.state, want.state, want.state.size());
+        g_fail += spliced == 0;
+        std::printf("%s the picture's rows reached the read: %zu of %zu parts of the read differ from the text read's\n",
+                    spliced ? "ok  " : "FAIL", spliced, want.state.size());
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         ++g_fail;
