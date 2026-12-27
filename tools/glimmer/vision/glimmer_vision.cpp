@@ -42,8 +42,20 @@
 
 namespace {
 
+// The expected backend failure (vision-start-144 item 2, strata_vision.cpp's rule): with --gpu asked, the
+// backend init's "no device" line ("ggml_cuda_init: failed to initialize CUDA/HIP: ...") is captured here and
+// the no-GPU line in main says it once, plainly; everything else is printed as it comes.
+std::string g_init_err;
+bool g_init_quiet = false;
+
 void quiet_log(ggml_log_level level, const char* text, void*) {
-    if (level >= GGML_LOG_LEVEL_WARN) std::fputs(text, stderr);
+    if (level >= GGML_LOG_LEVEL_WARN) {
+        if (g_init_quiet && std::strstr(text, "ggml_cuda_init: failed to initialize") != nullptr) {
+            g_init_err = text;
+            return;
+        }
+        std::fputs(text, stderr);
+    }
 }
 
 // One quoted path: "..." -> the between-quotes text (a quote inside is not expected; the writer never makes
@@ -111,7 +123,31 @@ int main(int argc, char** argv) {
 #endif
     }
     llama_log_set(quiet_log, nullptr);
+    g_init_quiet = gpu;   // (the backend init's expected "no device" line is captured while it runs)
     llama_backend_init();
+    g_init_quiet = false;
+    if (gpu) {
+        // (vision-start-144 item 2, strata_vision.cpp's rule: with --gpu and no GPU device the same program
+        //  reads on the CPU - the working way - and one plain line says why, not the backend's ERROR line.  The
+        //  tower's place() asks for the GPU only where a card has the room (glm_tower.cpp), so this is the
+        //  hand-call and the odd-layout path.)
+        bool have_gpu = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            have_gpu = have_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        }
+        if (!have_gpu) {
+            std::string why = "no GPU device for this program";
+            if (!g_init_err.empty()) {
+                why = g_init_err;
+                while (!why.empty() && (why.back() == '\n' || why.back() == '\r')) why.pop_back();
+            }
+            std::fprintf(stderr, "vision-glimmer: --gpu, but %s: pictures are read on the CPU\n", why.c_str());
+            gpu = false;   // (the CPU path from here on)
+        } else if (!g_init_err.empty()) {
+            std::fputs(g_init_err.c_str(), stderr);   // (a device is there: the captured line was unexpected - loud)
+        }
+    }
     // the vocabulary and header only when a text model is given (strata_vision.cpp:214's rule; the marker is
     // the reader's own text, so the model host's path needs none)
     llama_model* text = nullptr;
