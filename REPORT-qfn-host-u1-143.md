@@ -1,8 +1,9 @@
-# QFN on the model host, unit 1 - the load half moved (1a-1d and the moved half of 1e)
+# QFN on the model host, unit 1 - the load moved, and one greedy chat behind a switch
 
 main()'s load half, generate.cpp :1869-:9132 at 5b06db11f4 (7,264 lines), is now `QfnEngine::load()` in
-`models/qfn/qfn_engine.{hpp,cpp}`. generate.cpp went from 30,814 to 23,579 lines. `saguaro-qfn` is still the only user:
-nothing new is reachable, and `QfnModel::bind()`/`decode()` still refuse.
+`models/qfn/qfn_engine.{hpp,cpp}`. generate.cpp went from 30,814 to 22,930 lines. With
+`-DSAGUARO_QFN_HOST=ON` and `SAGUARO_QFN_HOST=1` (both off by default) `saguaro-model` uses the same load. Nothing here has
+run on a card.
 
 | Step | Old lines | What |
 |---|---|---|
@@ -16,7 +17,10 @@ nothing new is reachable, and `QfnModel::bind()`/`decode()` still refuse.
 - A local that outlives its step is a named member of `LoadState`; the old name is a reference to it, made where the
   declaration stood (engine classes by `emplace()` there, so a default that reads the environment reads it when it did).
   Members are in declaration order, so they are destroyed in the old order.
-- A lambda that outlives its step is a `std::function` member; everything it captures is state too.
+- The twelve lambdas both sides use stand in main() word for word; the four the load calls too are also in the load.
+  Nothing on the slot paths is a `std::function` that was not one before.
+- 80 scalars and pointers the load hands over are local copies in main(), as the compiler had them.
+- The helpers the load calls are in `load_helpers.cpp` (711 lines, word for word), so a library can hold the load.
 - The scope guards (host relief, the token path's scratch and graph) are state members, or they would have fired at the end
   of the load. `TokenGraphFree` gained a null check.
 - `pcie_balance` stays in main().
@@ -24,35 +28,58 @@ nothing new is reachable, and `QfnModel::bind()`/`decode()` still refuse.
   uncommitted 1a taken over here went on into the engine after those modes; fixed before its commit.
 
 ## Proof
-`python3 tools/qfn_host_move_proof.py`: every moved line against `git show 5b06db11f4:generate.cpp`, the 13 seams spelled out
-in the tool, the 21,682 lines of main() after the load byte for byte. OK. It does not cover the helpers moved whole (`Drive`,
-`GpuStage`, `usage()`, the probes) or lifetimes: those were checked by a script listing the locals left in each step, and by reading.
+`python3 tools/qfn_host_move_proof.py`: every moved line and the helpers against `git show 5b06db11f4:generate.cpp`, the 21 seams
+spelled out in the tool, and the 21,682 lines of main() after the load. OK. It does not cover lifetimes: those were checked by a
+script listing the locals left in each step, and by reading.
 
 ## Tests
-- CUDA: `saguaro-qfn` compiles and links (nvcc 13.1). The binary was not run, not even `--version`.
-- HIP: qfn_engine.cpp and generate.cpp pass a syntax check with their compile_commands.json entries (gfx1201 configure).
-- `ctest -R 'qfn_(spec|store)_test'`: 2/2.
-- `tools/check_non_linux.py`: rc 0 on the 1e-1 code (comments changed after it); it now compiles the load half too. Its usual
-  skips (ggml, Mac SDK) stand, so there is no Metal build proof.
-- Source tests that read generate.cpp (tools, serve): 8 failed after the move, now follow the code and pass. The others give the
-  same result as at the base. `tools/test_rename_upstream.py` hit a 100 s limit here and in the comparison: not proven.
-- The env-read list scans `models/qfn` as well, or the moved reads would have left the lint.
+- CUDA (nvcc 13.1): `saguaro-qfn` and, with `-DSAGUARO_QFN_HOST=ON`, `saguaro-model` with the load in it compile and link. Neither
+  was run here, not even `--version`.
+- `qfn_spec_test`, `qfn_store_test`, `qfn_engine_test` (new: sizes from a fixture GGUF, every refusal by name, the engine's
+  arguments, a prompt and steps over a fake engine): pass.
+- HIP: a syntax check of qfn_engine.cpp, load_helpers.cpp, generate.cpp, qfn_host_engine.cpp and step_cuda.cpp passes (gfx1201).
+- `tools/check_non_linux.py`: rc 0. It skips ggml and the Mac SDK.
+- Mac, run by the coordinator at 94c63ec2ee: builds for Metal, `--version`, `--help`, a wrong flag and `--plan` as before, 6/6
+  engine tests. The commits after that one have no Metal build.
+- The env lists, region map, layering and names tests pass. Tools that read QFN's sources look in `models/qfn` too:
 
-## Not done, not proven
-- 1e-2 (behaviour): weights sized from the table, `window_init`, `bind()`, `decode()`, the switch, `qfn_engine_test.cpp`.
-- Nothing ran on a card: same answers, same load lines and same speed are expected from the text, not measured.
-- Locals are now references, and twelve lambdas are `std::function`s; `eslot_dev` is called on the slot paths. Measure decode.
+| Test (clean checkouts) | base 5b06db11f4 | this branch |
+|---|---|---|
+| tools/test_settings_readers | 19 run, 0 failed | 19 run, 0 failed |
+| tools/test_repeatable_switches | 5 run, 0 failed | 5 run, 0 failed |
+| tools/qwen4/test_qwen4_tools | 9 run, 0 failed | 9 run, 0 failed |
+| tools/test_rename_upstream | 37 run, 0 failed | 37 run, 0 failed |
 
-## Next step (1e-2)
-1. `qfn_engine.cpp` calls helpers that live in generate.cpp (`strata::program::load`: `usage`, the probes, `plan_demand`,
-   `mem_mark`, `drive_pool` ...). `saguaro-model` cannot link it until they are in a library file: move them first.
-2. `load()` takes argv and prints errors. `bind()` can build the argv from the host's config; errors have to reach `Status`.
-3. Then the spec's weights, `CudaStep::Bind` from `LoadState`, greedy `decode()` behind `SAGUARO_QFN_HOST=1` (off).
+  The rename list gained four files where `strata::` is QFN's own namespace: qfn_engine.cpp (also its version macro and two old
+  names in comments), qfn_engine.hpp, qfn_host_engine.cpp and the proof tool, which quotes those lines.
 
-## Card test owed (the move, before merging)
-Old = 5b06db11f4, new = this branch, same config, one card and then a layer split with `--batch 2`:
-1. `--version`, `--help`, `--plan --settings-file ...`, `--graph-only`: print and exit with the old exit codes.
-2. The load log without times and addresses: the same lines in the same order.
-3. Greedy, a short prompt and a 32K prompt: identical tokens.
-4. Save, stop, start, continue; then QUIT: exit code 0, no crash trace (the teardown order).
-5. Decode of one chat and of two: within 1 % of old.
+## What is left of the speed risk
+- `main_vram_fit`, `ram_reclaim`, `vram_reclaim` are `std::function`s, as before the move.
+- Class objects (sessions, geometry, vectors, caches) are read through references to one object on main()'s stack. Their
+  addresses were known to other functions before too, so nothing should be read more often. Reasoned, not measured: the card
+  test's speed step decides.
+
+## One greedy chat on the host (1e-2)
+- Weights sized from the GGUF header. Qwen4-35B-A3B UD-Q4_K_XL: dense 1.88 GiB, head 0.66, drafter 0.55, experts 19.92.
+- `bind()` loads the engine, `decode()` runs one token through `CudaStep`; one log line says the switch is on.
+- `prefill()` reads prompts through the decode windows, 4 tokens each: the host cannot serve without it. The unit's text said
+  it stays refused. Short prompts only.
+- The process needs `SAGUARO_QFN_HOST_CONFIG=<model config>` and that config's `env`. Two new environment switches, added to
+  the reviewed lists: the host has no field for the first one yet.
+- Not usable beyond the first test: the engine's state is not the host's state parts, so save, restore and a second turn from a
+  checkpoint are refused by name (G4 open). The list is in docs/design/qfn-host-units/unit-1-one-card-greedy.md.
+
+## Not proven
+- Same answers, same load lines, same speed, clean exit: no engine was started, not even `--version`.
+- The host path on a card. Its CPU test runs over a fake engine.
+- Metal after 94c63ec2ee.
+
+## Card test owed (before merging)
+Old = 5b06db11f4, new = this branch, both built with the same options; free the cards first (the script checks, and holds them):
+
+    python3 bench/qfn_host_u1_check.py --old OLD/saguaro-qfn --new NEW/saguaro-qfn --host NEW/saguaro-model \
+        --config /opt/llm/saguaro/saguaro-qwen4-35b-a3b-ud-q4_k_xl.json --one 0 --pair 0,1
+
+It starts each build twice on one card and twice on the pair, and stops each of the two at 10 minutes (`--minutes`). It talks
+to the engines on their pipes and opens no port. Exit 0 all PASS, 1 a FAIL, 2 undecided (LOOK). Its logic is tested over a fake
+engine (`bench/test_qfn_host_u1_check.py`); that a set fits in 10 minutes is an estimate.
