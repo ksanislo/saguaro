@@ -96,9 +96,7 @@ experts::RowSplit rows(n, n_rows, unit, threads_per_node);        // rows.run(no
 Not done: a CUDA or HIP build of the engine (the box was at load 70), the whole test suite, the host's end-to-end Python
 tests, any card run.
 
-Known gaps: the store is not in the host's `Ledger` (families get none), it does not read the RAM really free (the plan's
-figure is the limit), nothing asks it to take back after a give-way (as with the old copies), and the lane asks for one
-expert at a time, without reading ahead.
+Known gap: the lane asks for one expert at a time, without reading ahead. (Three more listed here are closed: third part.)
 
 ## Card run for NemoChonk's switch
 
@@ -108,3 +106,51 @@ cards; then once more with too little RAM for the rest.
 2. Same greedy text as with 0 (the bytes are the same, so any difference is a fault, apart from the engine's own run-to-run spread).
 3. Decode and a 32K read no slower than with 0 beyond the spread, for one and two chats; the load no slower.
 4. With too little RAM: the process stays within the plan's host figure, and misses read from the drive are no slower than with 0.
+
+# Third part: the review's faults and gaps (same day)
+
+Merged saguaro/q1-experts-tier-review-143. Each fault was checked in the code first; all three were real.
+
+| Fault | Now | Test, and what it does without the fix |
+|---|---|---|
+| 1. A Mark on a store's fence put its slot into the global fence's table | the thread's slot is the global fence's alone; a Mark on any other fence takes a slot and returns it (nothing kept with the thread). The global fence, QFN's, runs the same code as before after one flag check | `own_fence`: 6 failures (4 global readers not waited for, 2 nested marks) |
+| 2. `take_back` read a place's expert outside the lock | read under the lock. The race was wider: a take-back during a swap could read in the expert the swap was bringing, then serve it as the other one. Now it leaves that expert alone, and two swaps cannot bring the same one | `take_back_in_a_swap`: 4 failures (experts lost or with another's bytes) |
+| 3. NemoChonk's `put()` used an uncounted cache slot and could wait 10 s | one slot more, in the plan too; a wait ends after 250 ms and the bytes come from the mapping | `_tier_split` arm with 2 lane threads: the refill gets no slot |
+
+| Gap | Now |
+|---|---|
+| Ledger | the host had none. `app/model_host/host_ram.hpp` owns one and passes it by `BindInput::ram`; the store and its read cache are in it, and the load prints the bytes held beside the grant |
+| RAM really free | at the load: the lesser of the grant and free RAM less the reserve and the chats' promised K/V. No room for the read cache either: no store, the pack's own rows, the load goes on |
+| Refill after a give-way | `ram_refill.hpp`, QFN's "saguaro-repin" thread, steps and pace; NemoChonk asks at `Model::quiet` |
+
+With ledger, free-RAM limit and refill taken out of NemoChonk again, its `_tier_split` arm fails six checks.
+
+Ran and passed: `experts_source_test` (1334 checks; also under address + undefined-behaviour and thread sanitizers, clean, though
+the thread sanitizer does not understand the fence's `atomic_thread_fence`), `experts_ring_lane_test`, `relief_fence_test`,
+`evict_experts_test`, `mem_planner_test`, `store_test`, `host_loop_test`, `host_place_test`, `nemochonk_place_test`, all
+`nemochonk_model_place_fake_test` arms. HIP syntax of `nc_experts.cpp`, `nc_model.cpp`, `ram_store.cpp` and CUDA headers of the first
+two: clean.
+
+Not run: a CUDA or HIP engine build, the whole suite, the host's Python end-to-end tests (they start a server), any card. So
+the new lines in `host_main.cpp` are compiled, not run; their parts (`HostRam`, `Store::host_bytes`, the family's side) are tested or
+used in tests on their own, except `Store::host_bytes`, which only `can_park` exercises.
+
+Limits: free RAM is read on Linux only. The host asks for a give-way of this store only with `SAGUARO_HOST_GIVEWAY_TABLE`, for a
+card's need; nothing there yet reacts to other programs taking RAM. The refill restores the load's size, so a store cut
+short at the load stays that small. A quiet point is a loop gone idle, so nothing comes back during one unbroken run of answers.
+
+## Merging into saguaro/q1-ports-merge-144 (tried at ff5a95eb6c, nothing written there)
+
+One conflict: `REVIEW-RESULT.md`, deleted there; keep it deleted. The merged `host_main.cpp`, `host_place_test.cpp`,
+`nc_experts.cpp` and `nc_model.cpp` compile (syntax only; the merged tree was not built or tested). For the merger:
+- That branch books `expert_ram_bytes` for seven families and sizes the chats' room as host capacity less the grant, or less
+  `expert_ram_held()`. Nothing here changes that; free RAM can only lower what NemoChonk's store takes of its grant.
+- NemoChonk's `expert_file_bytes` grows by one expert.
+- `ik2_experts.cpp` makes its `OsHostMem` without a ledger: pass `in.ram->ledger` there, and `in.ram->free` where it has its own reading.
+  The families with stores of their own (mm3, ds4, glm, ling, hy4) are in no ledger until they do the same.
+
+## Added to the card run
+
+6. Give the store back during an answer, then leave the host idle: "took N MiB back" appears after 10 s or more, and a chat
+   started during it is not slower than one started after it.
+7. Start with another program holding most of the RAM: "the coldest experts stay on the drive", and no swap or out-of-memory stop.
