@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import saguaro as maya  # noqa: E402
 import maya_quants as Q  # noqa: E402
+from serve import qfn_host  # noqa: E402  (host-texts-144: the start label names the engine that runs)
 
 
 # (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
@@ -3540,6 +3541,45 @@ class PeerTier(unittest.TestCase):
         self.assertEqual(cfg["layer_split"], "12")
         self.assertNotIn("--peer-device", cfg["args"])
         self.assertNotIn("--expert-profile", cfg["args"])
+
+
+class StartLabel(unittest.TestCase):
+    """host-texts-144: the start's banner and the setup's card name the engine that runs.  A Qwen config the model
+    host serves (this install's saguaro-model carries the QFN engine, the switch not off) is started on saguaro-model,
+    and the label says so; with the switch off, or a saguaro-model without the QFN engine, saguaro-qfn runs it and the
+    label says that.  CPU only: nothing is started, the host is a file read for the engine's line."""
+
+    def setUp(self):
+        self.shell = os.environ.pop(qfn_host.SWITCH, None)
+
+    def tearDown(self):
+        os.environ.pop(qfn_host.SWITCH, None)
+        if self.shell is not None:
+            os.environ[qfn_host.SWITCH] = self.shell
+
+    def label(self, carries=True, platform="linux", **more):
+        """start_label for a Qwen config whose saguaro-model is a file in a fresh folder - with the QFN engine's line
+        in it (carries), or without - on `platform`, and `more` for the config (an "env" switch, a backend)."""
+        with tempfile.TemporaryDirectory() as d:
+            host = Path(d) / "saguaro-model"
+            host.write_bytes(b"x" * 5000 + (qfn_host.CARRIES if carries else b"") + b"\0y")
+            cfg = {"exe": str(Path(d) / "qfn" / "saguaro-qfn"), "host_exe": str(host),
+                   "installer": {"family": "qfn", "qwen_quant": "ud-q4_k_xl"}, **more}
+            with patch.object(sys, "platform", platform):
+                return maya.start_label(cfg)
+
+    def test_the_label_names_the_engine_that_runs(self):
+        # (the install's saguaro-model carries the QFN engine and the switch is not set: the model host serves it)
+        self.assertEqual(self.label(), "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-model)")
+        # (a saguaro-model without the QFN engine: saguaro-qfn runs the config)
+        self.assertEqual(self.label(carries=False), "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-qfn)")
+        # (the switch off: saguaro-qfn, whatever the host carries)
+        self.assertEqual(self.label(env={qfn_host.SWITCH: "0"}), "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-qfn)")
+        # (the switch on: the model host, whatever it carries)
+        self.assertEqual(self.label(carries=False, env={qfn_host.SWITCH: "1"}),
+                         "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-model)")
+        # (a Mac always runs saguaro-qfn, even with a carrying host and the switch unset)
+        self.assertEqual(self.label(platform="darwin"), "Qwen3.8-Flash-Next · UD-Q4_K_XL (saguaro-qfn)")
 
 
 if __name__ == "__main__":

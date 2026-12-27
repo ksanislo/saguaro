@@ -8947,6 +8947,18 @@ def keep_drafting(cfg_path: Path, on: bool) -> None:
     say(f"       ({ME} --speed-calibration measures which is faster on this PC any time)")
 
 
+def start_label(cfg: dict) -> str | None:
+    """What a config runs, as users see it, for the start's banner and the setup's card: `maya_quants.config_label`,
+    with the engine that runs named.  A Qwen config the model host serves (serve/qfn_host.py: the server starts it on
+    saguaro-model, though the config on disk is saguaro-qfn's) is named as the model host's - host-texts-144."""
+    label = Q.config_label(cfg)
+    if label and is_qfn_config(cfg) and not Q.is_model_host(cfg):
+        from serve import qfn_host
+        if qfn_host.wanted(cfg):
+            label = Q.config_label(cfg, engine=Q.MODEL_HOST_ENGINE)
+    return label
+
+
 def server_command(cfg_path: Path, a) -> tuple:
     """The dashboard's server for an installed config: (its command, its environment, what the setup's screen shows of
     it).  The engine is compiled again first when its source changed (an update)."""
@@ -9105,7 +9117,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     ctx = ctx if on_host or ctx is None else str(ctx)
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
     info = {"model": cfg.get("model_name", MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
-            "label": Q.config_label(cfg),                # ("MiniMax M3.1 · Maya-XS": what the screen's card shows)
+            "label": start_label(cfg),                   # ("MiniMax M3.1 · Maya-XS": what the screen's card shows)
             "context": ctx, "dashboard": f"http://{here}:{port}/", "api": f"http://{here}:{port}/v1",
             "log": cfg.get("log"), "key": (key or "").split(",")[0],      # (its dashboard reads /metrics with it)
             "gpus": [int(g) for g in gpus if g.strip().isdigit()]}         # (its load: one part each, in this order)
