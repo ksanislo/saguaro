@@ -352,9 +352,10 @@ struct Rig {
     Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7,
         int32_t turn = -1, int64_t max_cells = toy::kContext, saguaro::sample::WindowPicker* picker = nullptr,
         int64_t root_min = 2048, std::function<void(conv::StoreConfig&, sched::HostConfig&)> set = {}, int lanes = 1,
-        int group_min = 1) {
+        int group_min = 1, std::string pack = "") {
         mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
+        cfg.pack = pack;
         spec = toy::describe(cfg);
         model = toy::make(cfg);
         if (lanes > 1) model = std::make_unique<LanedModel>(std::move(model), lanes);
@@ -3474,6 +3475,158 @@ void sampling_parse_case() {
     }
 }
 
+// (read-join-144) A prompt that arrives while another is being read joins that read at the next chunk boundary:
+// with HostConfig::read_join on and the family saying it can (Model::reads_yield, Model::reads_together), the
+// waiting rows ride the running read's next call (read_group's shared Model::read_begin(span)), as saguaro-qfn's
+// br_feed feeds the waiting reads' pieces with the running ones (generate.cpp:12265).  Counted, before (the
+// switch off - every waiting prompt takes a read call of its own) and after (on): the read calls each prompt
+// waited through, from its arrival to its first token, and the running read's own.
+void read_join_cases(bool device) {
+    g_seat = device ? "device seat, a prompt joins a running read" : "host seat, a prompt joins a running read";
+    constexpr int64_t kChunk = 16;
+    auto rig = [&](bool join, int rows) {
+        return std::make_unique<Rig>(device, rows, 0, 64, 64, "", (int) kChunk, -1, toy::kContext, nullptr, 0,
+              [join](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_join = join; }, 1, 1, "toy-join");
+    };
+    // 1 long + n shorts, each arriving at a chunk boundary of the long read
+    for (const int n : {1, 8, 15}) {
+        const int64_t long_len = kChunk * (n + 4);   // the long read outlasts every arrival
+        int64_t long_calls[2] = {0, 0}, total_calls[2] = {0, 0};
+        std::vector<int> short_wait[2];
+        for (const int j : {0, 1}) {   // 0: read_join off (today), 1: on
+            const bool join = j != 0;
+            auto r = rig(join, n + 2);
+            auto& c = toy::read_counts_of(*r->model);
+            std::map<int, int> first_at;   // slot -> the read calls when its first token landed
+            std::set<int> seen;
+            const auto note = [&] {
+                for (int slot = 0; slot <= n; ++slot) {
+                    auto it = r->ev.s.find(slot);
+                    if (it == r->ev.s.end() || it->second.toks.empty()) continue;
+                    if (seen.insert(slot).second) first_at[slot] = c.calls;
+                }
+            };
+            const auto pl = prompt_of(11, (int) long_len);
+            r->submit(0, pl, 2);
+            std::vector<int> at_arrival(n);
+            for (int i = 0; i < n; ++i) {
+                for (int g = 0; g < 100000 && (int64_t) r->ev.s[0].read.size() < i + 1; ++g)
+                    if (!r->loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                note();
+                at_arrival[i] = c.calls;
+                r->submit(i + 1, prompt_of(20 + i, 8), 2);
+            }
+            for (int g = 0; g < 200000 && !r->loop->idle(); ++g) {
+                if (!r->loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                note();
+            }
+            note();
+            long_calls[j] = first_at.count(0) ? first_at[0] : c.calls;
+            total_calls[j] = c.calls;
+            short_wait[j].assign(n, -1);
+            for (int i = 0; i < n; ++i)
+                if (first_at.count(i + 1)) short_wait[j][i] = first_at[i + 1] - at_arrival[i];
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pl, 2));
+            for (int i = 0; i < n; ++i)
+                CHECK(r->ev.s[i + 1].toks == toy::toy_greedy(prompt_of(20 + i, 8), 2));
+        }
+        const int worst0 = *std::max_element(short_wait[0].begin(), short_wait[0].end());
+        const int worst1 = *std::max_element(short_wait[1].begin(), short_wait[1].end());
+        std::fprintf(stderr, "[read-join] 1 long + %2d short, each at a chunk: the long read's own calls %lld -> %lld "
+                     "(its speed kept), the model's read calls %lld -> %lld, the worst short's wait %d -> %d;\n"
+                     "            each short waited:", n, (long long) long_calls[0], (long long) long_calls[1],
+                     (long long) total_calls[0], (long long) total_calls[1], worst0, worst1);
+        for (int i = 0; i < n; ++i)
+            std::fprintf(stderr, " s%d %d->%d", i, short_wait[0][i], short_wait[1][i]);
+        std::fprintf(stderr, "\n");
+        CHECK(long_calls[1] <= long_calls[0]);   // the running read's own chunks: the join does not slow it (its speed kept)
+        CHECK(total_calls[1] <= total_calls[0]);   // ... but the shorts ride its chunks instead of each taking a call
+        CHECK(worst1 <= worst0);   // and the worst-waiting short waits no longer for it
+    }
+    // two longs: the join takes them together at a boundary; each still answers as the toy's greedy continuation
+    {
+        int64_t calls[2] = {0, 0};
+        for (const int j : {0, 1}) {
+            const bool join = j != 0;
+            auto r = rig(join, 3);
+            auto& c = toy::read_counts_of(*r->model);
+            const auto p0 = prompt_of(31, 200), p1 = prompt_of(32, 200);
+            r->submit(0, p0, 2);
+            r->submit(1, p1, 2);
+            r->run();
+            calls[j] = c.calls;
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(p0, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(p1, 2));
+        }
+        std::fprintf(stderr, "[read-join] two long reads: the model's read calls %lld -> %lld\n",
+                     (long long) calls[0], (long long) calls[1]);
+        CHECK(calls[1] <= calls[0]);
+    }
+}
+
+// (read-join-144) what the join keeps: a cancel of either row of a joined read ends that row and not the read it
+// joined; a part refused for card memory parks its row while the read it joined goes on, and the refused part goes
+// on once there is room (no prompt waits without end); a part that fails ends that row and not the others.
+void read_join_fault_cases(bool device) {
+    g_seat = device ? "device seat, the join keeps cancel / refuse / fault" : "host seat, the join keeps cancel / refuse / fault";
+    constexpr int64_t kChunk = 16;
+    auto rig = [&](int rows) {
+        return std::make_unique<Rig>(device, rows, 0, 64, 64, "", (int) kChunk, -1, toy::kContext, nullptr, 0,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_join = true; }, 1, 1, "toy-join");
+    };
+    // A long and a short read submitted together join at the first boundary (lone_seq_ is still 0, so the lone
+    // read's "one alone first" does not hold the short out).  Waits for the joined call and returns the long read's
+    // conversation - the smaller id, admitted first - for the knob below to name the short instead.
+    auto joined_long_conv = [&](Rig& r, const std::vector<int32_t>& pl, const std::vector<int32_t>& ps) {
+        r.submit(0, pl, 2);
+        r.submit(1, ps, 2);
+        auto& c = toy::read_counts_of(*r.model);
+        for (int g = 0; g < 100000 && c.by_conv.size() < 2; ++g)
+            if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        CHECK(c.by_conv.size() >= 2);   // the short joined the long read
+        return c.by_conv.begin()->first;
+    };
+    // a cancel of the short that joined the long read: it ends as a cancel, the long read goes on
+    {
+        auto r = rig(3);
+        const auto pl = prompt_of(11, 200), ps = prompt_of(12, 8);
+        r->submit(0, pl, 2);
+        r->submit(1, ps, 2);
+        for (int g = 0; g < 100000 && (int64_t) r->ev.s[1].read.size() < 1; ++g)
+            if (!r->loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        CHECK((int64_t) r->ev.s[1].read.size() >= 1);   // the short has read a chunk of the joined read
+        r->loop->cancel(1);
+        r->run();
+        CHECK(r->ev.s[1].finish == "cancel");
+        CHECK(r->ev.s[0].finish == "length" && r->ev.s[0].toks == toy::toy_greedy(pl, 2));
+    }
+    // a part refused for card memory: that row waits, the read it joined goes on, and it goes on when there is room
+    {
+        auto r = rig(3);
+        const auto pl = prompt_of(11, 200), ps = prompt_of(12, 8);
+        const uint64_t keep = joined_long_conv(*r, pl, ps);
+        toy::faults().join_refuse = [keep](uint64_t conv) { return conv != keep; };
+        for (int g = 0; g < 100000 && r->ev.s[0].finish.empty(); ++g)
+            if (!r->loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        CHECK(r->ev.s[0].finish == "length");   // the long read went on past the refused part
+        CHECK(r->ev.s[1].finish.empty());       // the refused row has not answered
+        toy::faults().join_refuse = nullptr;    // there is room now
+        r->run();
+        CHECK(r->ev.s[1].finish == "length" && r->ev.s[1].toks == toy::toy_greedy(ps, 2));
+    }
+    // a part that fails: that row ends, the read it joined goes on
+    {
+        auto r = rig(3);
+        const auto pl = prompt_of(11, 200), ps = prompt_of(12, 8);
+        const uint64_t keep = joined_long_conv(*r, pl, ps);
+        toy::faults().join_fail = [keep](uint64_t conv) { return conv != keep; };
+        r->run();
+        CHECK(!r->ev.s[1].error.empty());       // the failed part's row (the short) ends
+        CHECK(r->ev.s[0].finish == "length" && r->ev.s[0].toks == toy::toy_greedy(pl, 2));   // the long read went on
+        toy::faults().join_fail = nullptr;
+    }
+}
+
 int main() {
 #ifndef _WIN32
     reader_ends_with_the_loop();
@@ -3505,6 +3658,10 @@ int main() {
     beside_cases(true);
     for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
     sampling_parse_case();
+    read_join_cases(false);
+    read_join_cases(true);
+    read_join_fault_cases(false);
+    read_join_fault_cases(true);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;
