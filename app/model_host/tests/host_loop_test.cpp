@@ -3600,6 +3600,20 @@ void read_join_fault_cases(bool device) {
         CHECK(r->ev.s[1].finish == "cancel");
         CHECK(r->ev.s[0].finish == "length" && r->ev.s[0].toks == toy::toy_greedy(pl, 2));
     }
+    // a cancel of the long read the short joined: it ends as a cancel, and the short that joined it goes on
+    {
+        auto r = rig(3);
+        const auto pl = prompt_of(11, 200), ps = prompt_of(12, 8);
+        r->submit(0, pl, 2);
+        r->submit(1, ps, 2);
+        for (int g = 0; g < 100000 && (int64_t) r->ev.s[0].read.size() < 1; ++g)
+            if (!r->loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        CHECK((int64_t) r->ev.s[0].read.size() >= 1);   // the long read has read a chunk of the joined read
+        r->loop->cancel(0);
+        r->run();
+        CHECK(r->ev.s[0].finish == "cancel");
+        CHECK(r->ev.s[1].finish == "length" && r->ev.s[1].toks == toy::toy_greedy(ps, 2));
+    }
     // a part refused for card memory: that row waits, the read it joined goes on, and it goes on when there is room
     {
         auto r = rig(3);
