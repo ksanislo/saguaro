@@ -11,6 +11,7 @@
 #include "saguaro_qfn/platform/host_telemetry.hpp"
 #include "saguaro_qfn/platform/pcie_probe.hpp"
 #include "saguaro_qfn/prefill/share_rules.hpp"
+#include "saguaro_qfn/prefill/sm61_hc_fp32_rows.hpp"
 #include "saguaro_qfn/program/prefill_plan.hpp"
 #include "saguaro_qfn/program/short_reads.hpp"
 #include "saguaro_qfn/program/split_ring.hpp"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace saguaro::model::qfn {
 
@@ -204,6 +206,40 @@ int PromptPath::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fai
             const std::string line = (i == 0 ? sp : stages[i - 1]->sp).enable_peer_handoff();
             if (!line.empty()) std::fprintf(stderr, "saguaro serve: SAGUARO_P2P_HANDOFF: %s\n", line.c_str());
         }
+    // sm61_hc_fp32_rows (PR59's buffer acquisition, re-homed here from generate.cpp's old main(), ref/REPORT-pr59-61-review-144.md):
+    // its buffer comes out of what the expert cache left - only with the setting on (fp32_rows_bytes() is 0 without it), only on
+    // a card whose cache holds every expert of its layers and whose prompt path took no loan, and only beside the reserve and
+    // what the elastic slots still grow by, so no expert slot pays for it, now or later (hc_fp32::fits: the cache keeps every
+    // slot with the buffer beside it).  The buffer is booked like the prompt path's others (Prefill::owned, freed with the
+    // path).  One line says whether it was taken and how large.
+    for (size_t i = 0; i <= stages.size(); ++i) {
+        strata::prefill::Prefill& path = i == 0 ? sp : stages[i - 1]->sp;
+        const strata::core::ExpertCache& xc = i == 0 ? xcache : stages[i - 1]->cache;
+        const int dev = i == 0 ? -1 : stages[i - 1]->dev;
+        const uint64_t extra = path.fp32_rows_bytes();
+        if (extra == 0) continue;   // off, or not this card's
+        const strata::core::OnDevice on(dev);
+        int devn = dev;
+        (void) cudaGetDevice(&devn);
+        const int64_t layers = i == 0 ? (stages.empty() ? g.n_layers : stages[0]->lb) : stages[i - 1]->le - stages[i - 1]->lb;
+        uint64_t made = 0, unused = 0;
+        strata::core::qsa_slot_budget(devn, made, unused);
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+        constexpr uint64_t kSlotBudget = 1024ull << 20;   // (the --batch slots' whole budget, made at load or later)
+        const strata::prefill::hc_fp32::Room room{
+            (int64_t) fb + xc.bytes(),
+            ((int64_t) o.vram_reserve_mib << 20) + (int64_t) (made > 0 && made < kSlotBudget ? kSlotBudget - made : 0),
+            xc.slots() > 0 ? xc.bytes() / xc.slots() : 0,
+            strata::core::cap_auto_cache_slots(std::numeric_limits<int64_t>::max(), i == 0 ? (int64_t) ls.profile.size() : 0,
+                                               layers, g.n_expert)};
+        const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
+        const bool held = !loan && strata::prefill::hc_fp32::fits(room, (int64_t) extra) && path.hold_fp32_rows();
+        std::fprintf(stderr, "saguaro serve: sm61_hc_fp32_rows on CUDA%d: %llu MiB %s (%.2f GiB free after the expert "
+                             "cache's %lld of %lld slots and the prompt path; %lld MiB stay free)\n", devn,
+                     (unsigned long long) (extra >> 20), held ? "for the FP32 rows" : "not taken, the BF16 rows stay",
+                     (double) fb / 1073741824.0, (long long) xc.slots(), (long long) room.cap, (long long) (room.keep_b >> 20));
+    }
     return 0;
 }
 
