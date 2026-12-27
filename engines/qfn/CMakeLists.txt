@@ -837,6 +837,18 @@ if(SAGUARO_BUILD_TESTS)
   endforeach()
   target_compile_definitions(sm61_batch_attn_gate_hip_test PRIVATE SAGUARO_USE_HIP)
 
+  # The three sm_61 settings joined on this branch (sm61_hc_fp32_rows, sm61_batch_gdn, sm61_batch_attn; PR59, PR60,
+  # PR61): with the settings off every gate says no - the kernels, the buffers and the graphs are today's - and the
+  # settings file the model host and saguaro-qfn read the same way takes the three keys and defaults them off.
+  # Header-only, no GPU; built twice like the gate tests (the settings reader crosses to the top tree's src,
+  # the way settings_file_test's does)
+  foreach(_gate sm61_join_off_test sm61_join_off_test_hip)
+    add_executable(${_gate} tests/kernels/sm61_join_off_test.cpp)
+    target_include_directories(${_gate} PRIVATE include "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+    add_test(NAME ${_gate} COMMAND ${_gate})
+  endforeach()
+  target_compile_definitions(sm61_join_off_test_hip PRIVATE SAGUARO_USE_HIP)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
