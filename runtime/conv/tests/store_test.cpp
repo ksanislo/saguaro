@@ -616,6 +616,128 @@ void growing_files(const fs::path& root) {
     CHECK(v.save(*r, err) && v.stats().save_bad == 1, "%llu", (unsigned long long) v.stats().save_bad);
 }
 
+// The exit save (save_all): it goes on while bytes are written, ends once nothing has been written for
+// exit_idle_s, says the time still left (exit_say) while it runs, writes the newest used first, and ends with one
+// line: chats saved / current already / left.
+void exit_save_cases(const fs::path& root, const model::ModelSpec& s, mem::PartMemory& mem) {
+    const auto ks = kv_spec();   // (the per-cell parts: a save goes out in several chunks, like a real disk's)
+    // slow but steady: every chat is saved, and the time still left is said while it runs
+    {
+        const fs::path d = root / "exit_steady";
+        fs::create_directories(d);
+        conv::StoreConfig c = kv_cfg(d);
+        c.exit_idle_s = 3.0;
+        c.exit_say_s = 0.2;
+        std::vector<double> said;
+        c.exit_say = [&](double v) { said.push_back(v); };
+        std::atomic<int> taps{0};
+        c.io_tap = [&](bool write) {
+            if (!write) return;
+            ++taps;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        };
+        conv::Store st(ks, mem, c);
+        auto rs = make_records(st, 3);
+        std::string err;
+        for (conv::Record* r : rs) feed(ks, st, *r, 100, 1);
+        const std::string out = capture_stderr(d, [&] { st.save_all(); });
+        int dirty = 0;
+        for (conv::Record* r : st.records())
+            if (r->dirty) ++dirty;
+        CHECK(dirty == 0, "slow but steady: every chat saved (%d dirty)", dirty);
+        CHECK(taps > 3, "slow but steady: it wrote (%d taps)", taps.load());
+        CHECK(said.size() >= 1 && said[0] >= 10.0, "slow but steady: the time said (%zu, %.1f)", said.size(),
+              said.empty() ? 0.0 : said[0]);
+        CHECK(has(out, "3 chats saved") && has(out, "0 left"), "slow but steady line: %s", out.c_str());
+    }
+
+    // a stuck writer: the stop ends after the limit and names the chats left
+    {
+        const fs::path d = root / "exit_stuck";
+        fs::create_directories(d);
+        conv::StoreConfig c = kv_cfg(d);
+        c.exit_idle_s = 0.5;
+        c.exit_say_s = 0.2;
+        std::atomic<bool> stuck{true};
+        c.io_start = [&] {
+            for (int i = 0; i < 1000 && stuck; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        };
+        conv::Store st(ks, mem, c);
+        auto rs = make_records(st, 3);
+        std::string err;
+        for (conv::Record* r : rs) feed(ks, st, *r, 20, 1);
+        const auto t0 = Clock::now();
+        const std::string out = capture_stderr(d, [&] { st.save_all(); });
+        const double took = std::chrono::duration<double>(Clock::now() - t0).count();
+        int dirty = 0;
+        for (conv::Record* r : st.records())
+            if (r->dirty) ++dirty;
+        CHECK(dirty == 3, "stuck writer: the chats stay as last saved (%d dirty)", dirty);
+        CHECK(took >= 0.5, "stuck writer: it waited the limit (%.2f s)", took);
+        CHECK(has(out, "3 left") && has(out, "nothing was written"), "stuck writer line: %s", out.c_str());
+        stuck = false;
+    }
+
+    // newest used first: a cut stop loses the oldest, the newest is on the disk
+    {
+        const fs::path d = root / "exit_order";
+        fs::create_directories(d);
+        conv::StoreConfig c = cfg(d, 4, 8);
+        c.append = false;
+        c.exit_idle_s = 0.5;
+        std::atomic<int> taps{0};
+        std::atomic<bool> stuck{true};
+        // (a plain save is three writes: its header, its card's region, and the file's tail - the newest chat's
+        //  three go through, the next chat's first write stalls the writer until the watchdog lets it go)
+        c.io_tap = [&](bool write) {
+            if (!write) return;
+            if (++taps <= 3) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                return;
+            }
+            for (int i = 0; i < 300 && stuck; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        };
+        conv::Store st(s, mem, c);
+        auto rs = make_records(st, 3);
+        for (conv::Record* r : rs) r->dirty = true;
+        rs[0]->stamp = 1, rs[1]->stamp = 2, rs[2]->stamp = 3;
+        std::thread later([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            stuck = false;
+        });
+        const std::string out = capture_stderr(d, [&] { st.save_all(); });
+        later.join();
+        CHECK(!rs[2]->dirty && fs::exists(rs[2]->file), "the newest is saved");
+        CHECK(rs[0]->dirty && rs[1]->dirty, "the older ones stay as last saved");
+        CHECK(has(out, "1 chats saved") && has(out, "2 left"), "the cut stop names them: %s", out.c_str());
+    }
+
+    // nothing to save: no wait, no line
+    {
+        const fs::path d = root / "exit_nothing";
+        fs::create_directories(d);
+        conv::Store st(s, mem, cfg(d, 4, 8));
+        const auto t0 = Clock::now();
+        const std::string out = capture_stderr(d, [&] { st.save_all(); });
+        CHECK(std::chrono::duration<double>(Clock::now() - t0).count() < 0.5, "nothing to save: no wait");
+        CHECK(!has(out, "the exit save ended"), "nothing to save: no line (%s)", out.c_str());
+    }
+
+    // every file current already: no wait, and the line says so
+    {
+        const fs::path d = root / "exit_current";
+        fs::create_directories(d);
+        conv::Store st(s, mem, cfg(d, 4, 8));
+        auto rs = make_records(st, 2);
+        std::string err;
+        CHECK(st.save(*rs[0], err) && st.save(*rs[1], err), "save: %s", err.c_str());
+        const auto t0 = Clock::now();
+        const std::string out = capture_stderr(d, [&] { st.save_all(); });
+        CHECK(std::chrono::duration<double>(Clock::now() - t0).count() < 0.5, "current already: no wait");
+        CHECK(has(out, "2 current already") && has(out, "0 left"), "current already line: %s", out.c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1332,6 +1454,8 @@ int main() {
         auto ts = make_records(tight, 1);
         CHECK(!tight.save(*ts[0], err) && has(err, "size limit"), "larger than the limit: %s", err.c_str());
     }
+
+    exit_save_cases(root, s, mem);
 
 #ifndef _WIN32
     growing_files(root);
