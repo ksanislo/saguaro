@@ -1,0 +1,98 @@
+// models/qfn/tests/qfn_arena_host_test.cpp - a Mac's expert arena under the model host (qfn_arena_host.hpp) on a toy macOS.
+#include "qfn/qfn_arena_host.hpp"
+
+#include <cstdio>
+
+using saguaro::model::qfn::ArenaHost;
+using saguaro::mem::PressureRequest;
+
+static int failures = 0;
+static void check(bool ok, const char* what) {
+    if (!ok) std::fprintf(stderr, "FAIL: %s\n", what), ++failures;
+}
+
+constexpr double GB = 1e9;
+
+struct Mac {
+    double phys = 32 * GB, arena = 10 * GB, full = 10 * GB, other = 16 * GB, least = 3 * GB, now = 0, gpu = 0, counted = 0;
+    int level = 0;
+    bool known = true;
+    double free() const { return phys - other - counted; }   // (counted: the arena as macOS sees it, behind by a second)
+    ArenaHost::Ops ops() {
+        ArenaHost::Ops o;
+        o.give = [this](uint64_t n) { const double g = std::min((double) n, arena - least); arena -= g; return (uint64_t) g; };
+        o.grow = [this](uint64_t n) { const double g = std::min((double) n, full - arena); arena += g; return (uint64_t) g; };
+        o.used = [this] { return (uint64_t) arena; };
+        o.given = [this] { return (uint64_t) (full - arena); };
+        o.cap_room = [this] { return (uint64_t) std::max(0.0, free() - 3 * GB); };
+        o.room = [this](double& a, double& k) { a = free(), k = 4 * GB; return known; };
+        o.pct = [this] { return 100 * free() / phys; };
+        o.now_ms = [this] { return now; };
+        o.level = [this] { return level; };
+        o.gpu_s = [this] { return gpu; };
+        o.phys = (uint64_t) phys;
+        o.log = [](std::string_view) {};
+        return o;
+    }
+    void see() { counted = arena; }
+};
+static PressureRequest ask(double want) {
+    PressureRequest r;
+    r.where = saguaro::mem::Where::unified, r.dev = 0, r.want = (size_t) want, r.insist = true;
+    return r;
+}
+
+int main() {
+    {   // a chat's memory: 6 GB free, 4 stay with macOS
+        Mac m;
+        m.see();
+        ArenaHost a(m.ops());
+        check(a.short_of((uint64_t) (1 * GB)) == 0, "room for the chat: nothing is asked");
+        check(a.short_of((uint64_t) (3 * GB)) == (uint64_t) (1 * GB), "what is missing past macOS's part");
+        check(a.give_way((uint64_t) (1 * GB)) == (uint64_t) (1 * GB), "the arena gives it");
+        check(a.short_of((uint64_t) (3 * GB)) == 0, "macOS does not see it yet: not asked twice");
+        m.now = 2500, m.see();
+        check(a.short_of((uint64_t) (3 * GB)) == 0, "... and once it does, not counted twice");
+        check(a.short_of((uint64_t) (4 * GB)) == (uint64_t) (1 * GB), "the next chat's part");
+        check(a.short_of((uint64_t) (90 * GB)) == (uint64_t) (9 * GB), "never more than the arena holds");
+        check(a.give_way((uint64_t) (90 * GB)) == (uint64_t) (6 * GB) && a.give_way(1) == 0, "it stops at its least");
+        m.known = false;
+        check(a.short_of((uint64_t) (90 * GB)) == 0, "no figure from macOS: nothing asked");
+    }
+    {   // the chat went: the arena comes back while answers run, and the host's budget books just that
+        Mac m;
+        m.see();
+        ArenaHost a(m.ops());
+        (void) a.give_way((uint64_t) (2 * GB));
+        for (int i = 0; i < 20; ++i) m.now += 1000, m.see(), a.tick();
+        check(m.arena == 8 * GB && a.take_back((uint64_t) (2 * GB)) == 0, "idle: it stays as it is");
+        m.other = 8 * GB;
+        for (int i = 0; i < 60; ++i) m.now += 1000, m.gpu += 1, m.see(), a.tick();
+        check(m.arena == m.full, "answers run and memory is free: it is back at its size");
+        check(a.take_back((uint64_t) (0.5 * GB)) == (uint64_t) (0.5 * GB), "booked up to what the host asks");
+        check(a.take_back((uint64_t) (9 * GB)) == (uint64_t) (1.5 * GB) && a.take_back(1) == 0, "... each byte once");
+    }
+    {   // macOS warns
+        Mac m;
+        m.other = 20 * GB, m.see();
+        ArenaHost a(m.ops());
+        m.level = 1;
+        a.post(ask(1 * GB)), a.post(ask(1 * GB));
+        check(m.arena == 10 * GB, "the pressure thread only posts");
+        m.now += 1000, m.gpu += 1, a.tick();
+        check(m.arena < 10 * GB, "the next quiet moment gives");
+        const double at = m.arena;
+        for (int i = 0; i < 30; ++i) m.now += 1000, m.gpu += 1, m.see(), a.tick();
+        check(m.arena == at, "nothing comes back while the warning stands");
+    }
+    {   // switched off (SAGUARO_METAL_UNIFIED_DRAIN=0): only the chats move it
+        Mac m;
+        m.see();
+        ArenaHost a(m.ops(), false);
+        a.post(ask(1 * GB));
+        for (int i = 0; i < 30; ++i) m.now += 1000, m.gpu += 1, a.tick();
+        check(m.arena == 10 * GB && a.give_way((uint64_t) GB) == (uint64_t) GB, "without the drain");
+    }
+    std::printf("qfn_arena_host_test: %s\n", failures ? "FAILED" : "OK");
+    return failures != 0;
+}

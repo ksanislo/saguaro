@@ -4376,6 +4376,14 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why) {   // (a sol
 // metal-ctx-check-1311 (PLAN-metal-ctx-check-1311): the load-time context check's and the HMEM/KMEM gauges'
 // figures, off the window (Window::ctx_figures).  false: the window is not up - there is nothing to judge yet
 // (the caller prints nothing, as the CUDA/HIP builds' guarantee prints nothing without its facts).
+// what macOS can give now without paging anything out, and what the engine leaves it (kv_room's rule)
+bool window_room(double* available, double* keep) {
+    CtxFigures f;
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    g_the_window->ctx_figures(f);
+    *available = f.available, *keep = f.keep;
+    return f.known;
+}
 bool window_ctx_figures(CtxFigures& f) {
     if (g_the_window == nullptr || !g_the_window->ready()) return false;
     g_the_window->ctx_figures(f);

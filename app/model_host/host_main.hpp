@@ -56,6 +56,7 @@ struct HostSeat {
     void (*open_queues)(int dev) = nullptr;
     // where this build reads no pictures ("on a Mac"): a config that names an mmproj is refused (null: it reads them)
     const char* no_pictures = nullptr;
+    const char* pictures_family = nullptr;   // ... but for this family
 };
 
 // The program; `memory` builds the part memory the conversations live in (the device seat in a GPU build, the

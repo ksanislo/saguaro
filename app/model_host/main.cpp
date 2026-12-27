@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
     seat.make_picker = &make_picker;
 #else
     seat.no_pictures = "on a Mac";
+    seat.pictures_family = saguaro::model::qfn::kFamily;   // (its reader is a program of its own)
 #endif
     return saguaro::app::host_main(argc, argv, &saguaro::mem::make_device_part_memory, seat);
 #else
