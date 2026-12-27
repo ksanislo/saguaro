@@ -55,6 +55,11 @@ void toy_describe() {
     char* with[] = {exe, pack, toy, fam, name, mm, file, mode};
     CHECK(saguaro::app::host_main(8, with, &saguaro::mem::make_host_part_memory, text_only) != 0, "an mmproj is refused there");
     CHECK(saguaro::app::host_main(8, with, &saguaro::mem::make_host_part_memory) == 0, "an mmproj is taken elsewhere");
+    text_only.pictures_family = "another";
+    CHECK(saguaro::app::host_main(8, with, &saguaro::mem::make_host_part_memory, text_only) != 0, "another family's pictures change nothing");
+    text_only.pictures_family = "toy";
+    CHECK(saguaro::app::host_main(8, with, &saguaro::mem::make_host_part_memory, text_only) == 0, "the family that reads them there takes an mmproj");
+    text_only.pictures_family = nullptr;
     CHECK(saguaro::app::host_main(8, argv, &saguaro::mem::make_host_part_memory, text_only) == 0, "text only describes as before");
 }
 

@@ -69,4 +69,11 @@ if(MAYA_BUILD_TESTS)
                                                      ${PROJECT_SOURCE_DIR}/runtime/conv/include)
   target_link_libraries(qfn_host_slot_test PRIVATE Threads::Threads maya_warnings)
   add_test(NAME qfn_host_slot_test COMMAND qfn_host_slot_test)
+  # a Mac's expert arena under the host: gives for a chat and for macOS, comes back while answers run (a toy macOS)
+  add_executable(qfn_arena_host_test tests/qfn_arena_host_test.cpp)
+  target_include_directories(qfn_arena_host_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                                                          ${PROJECT_SOURCE_DIR}/engines/qfn/include
+                                                          ${PROJECT_SOURCE_DIR}/runtime/mem/include)
+  target_link_libraries(qfn_arena_host_test PRIVATE Threads::Threads maya_warnings)
+  add_test(NAME qfn_arena_host_test COMMAND qfn_arena_host_test)
 endif()

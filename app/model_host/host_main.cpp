@@ -818,7 +818,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         for (const std::string& n : sm::family_names()) err += " " + n;
         err += ")";
     }
-    if (fam && seat.no_pictures && !a.mmproj.empty()) {
+    if (fam && seat.no_pictures && !a.mmproj.empty() && !(seat.pictures_family && fam_name == seat.pictures_family)) {
         err = std::string("this model reads text only ") + seat.no_pictures +
               ": take \"mmproj\" out of the config (or --mmproj off the command line), then start again";
         fam = nullptr;   // (refused as an unknown family is: before anything is planned or loaded)
