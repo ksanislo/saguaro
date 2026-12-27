@@ -107,7 +107,8 @@ struct Rec : sched::Events {
 struct Gate final : mem::PartMemory {
     std::unique_ptr<mem::PartMemory> m;
     bool short_ = false;
-    int bad_copies = 0;
+    int bad_copies = 0, copy_faults = 0;
+    std::function<void()> at_copy_fault;
     explicit Gate(std::unique_ptr<mem::PartMemory> x) : m(std::move(x)) {}
     size_t cap = SIZE_MAX, card = 0;
     std::map<void*, size_t> sizes;
@@ -131,6 +132,12 @@ struct Gate final : mem::PartMemory {
     }
     bool copy(void* d, int dd, const void* s, int sd, size_t n) override {
         if (bad_copies > 0) return --bad_copies, false;
+        if (dd < 0 && sd >= 0 && n == toy::kVocab * sizeof(float) && toy::faults().copy_at > 0 && --toy::faults().copy_at == 0) {
+            ++copy_faults;
+            if (at_copy_fault) at_copy_fault();
+            toy::faults().lost = toy::faults().lose;
+            return false;
+        }
         if (toy::faults().lost) return false;   // (a sticky device error: nothing answers)
         return m->copy(d, dd, s, sd, n);
     }
@@ -651,6 +658,52 @@ void recover_cases(bool device) {
         r->run();
         CHECK(r->ev.s[0].finish == "cancel" && r->ev.s[1].toks == toy::toy_greedy(p2, 40) && r->ev.lost_msg.empty());
     }
+    // the copy of a row of logits to the host fails: a read's last one, its logprobs', a step's; `again`: the prompt ends
+    // where the chat's kept state stands (a part of an earlier prompt asked anew)
+    int copied = 0;
+    for (const int lp : {-1, 3})
+        for (const bool again : {false, true})
+            for (const int lanes : {1, 2})
+                for (int at = 1; at <= 12 && device; ++at) {
+                    const auto go = [&](bool fault) {
+                        toy::faults() = toy::Faults{};
+                        auto r = rig(lanes, 0, false);
+                        if (again) r->submit(0, cat(p1, {5}), 4), r->run(), r->ev.s[0] = {};
+                        if (fault) toy::faults().lose = toy::faults().recovers = true, toy::faults().copy_at = at;
+                        r->submit(0, p1, 12, -1, 0, 0, lp);
+                        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                        while (!r->loop->idle() && std::chrono::steady_clock::now() < until) r->loop->step();
+                        return r;
+                    };
+                    auto want = go(false), r = go(true);
+                    copied += r->mem->copy_faults;
+                    bool same = r->loop->idle() && r->ev.lost_msg.empty() && r->ev.s[0].error.empty() &&
+                                r->ev.s[0].toks == want->ev.s[0].toks && r->ev.s[0].lps.size() == want->ev.s[0].lps.size();
+                    for (size_t i = 0; same && i < r->ev.s[0].lps.size(); ++i) same = r->ev.s[0].lps[i].id == want->ev.s[0].lps[i].id && r->ev.s[0].lps[i].lp == want->ev.s[0].lps[i].lp;
+                    CHECK(same && r->mem->recoveries == r->mem->copy_faults);
+                    if (!same) std::fprintf(stderr, "  copy %d, logprobs %d, again %d, lanes %d: over %d, %zu of %zu tokens, '%s'\n", at, lp, again, lanes, r->loop->idle(),
+                                            r->ev.s[0].toks.size(), want->ev.s[0].toks.size(), r->ev.s[0].error.c_str());
+                }
+    CHECK(!device || copied > 80);
+    // ... and with the kept state at the prompt's very end, which leaves nothing to read for the first token
+    for (int at = 1; at <= 2 && device; ++at) {
+        toy::faults() = toy::Faults{};
+        auto r = rig(1, 0, false);
+        r->mem->at_copy_fault = [&] {
+            conv::Record& rec = *r->store->records().back();
+            std::string e;
+            CHECK(rec.fed == p1 && r->store->checkpoint(rec, rec.fed, e));
+        };
+        toy::faults().lose = toy::faults().recovers = true, toy::faults().copy_at = at;
+        r->submit(0, p1, 12, -1, 0, 0, 3);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!r->loop->idle() && std::chrono::steady_clock::now() < until) r->loop->step();
+        CHECK(r->loop->idle() && r->ev.s[0].toks == toy::toy_greedy(p1, 12) && r->ev.s[0].lps.size() == 12);
+        CHECK(r->mem->copy_faults == 1 && r->mem->recoveries == 1);
+        if (r->ev.s[0].toks != toy::toy_greedy(p1, 12)) std::fprintf(stderr, "  forced, copy %d: over %d, %zu tokens, first %d, right %d\n", at, r->loop->idle(), r->ev.s[0].toks.size(),
+                                                                       r->ev.s[0].toks.empty() ? -1 : r->ev.s[0].toks[0], toy::toy_greedy(p1, 1)[0]);
+    }
+    toy::faults() = toy::Faults{};
     // faults and refusals for card memory in the same reads and steps, with and without an idle chat to park: every part
     // is answered, and none waits on after the room is back
     int both = 0;
