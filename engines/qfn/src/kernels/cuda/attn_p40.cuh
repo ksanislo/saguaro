@@ -8,7 +8,7 @@
 // code * scale as before (exact in a float: 8 x 11 bits), folded in the same ascending order.
 #pragma once
 
-__global__ void __launch_bounds__(THREADS) attn_chunk_p40(const float* __restrict__ q, QsaAttnPools p,
+__device__ __forceinline__ void attn_chunk_p40_body(const float* __restrict__ q, const QsaAttnPools& p,
                                                           const int32_t* __restrict__ ids,
                                                           const int32_t* __restrict__ step, int n_kv_heads,
                                                           int page_size, float scale, float* __restrict__ part_acc,
@@ -176,6 +176,24 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_p40(const float* __restric
     for (int h = 0; h < HT; ++h)
 #pragma unroll
         for (int d = 0; d < CT; ++d) pa[h * HD + d] = acc[d][h];
+}
+
+__global__ void __launch_bounds__(THREADS) attn_chunk_p40(const float* __restrict__ q, QsaAttnPools p,
+                                                          const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+                                                          int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
+                                                          float* __restrict__ part_m, float* __restrict__ part_l,
+                                                          int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_p40_body(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+// sm61_batch_attn: every row over its own slot's K/V
+__global__ void __launch_bounds__(THREADS) attn_chunk_rows_p40(const float* __restrict__ q, QsaAttnPoolsRows rows,
+                                                               const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+                                                               int n_kv_heads, int page_size, float scale,
+                                                               float* __restrict__ part_acc, float* __restrict__ part_m,
+                                                               float* __restrict__ part_l, int n_chunks, int cap,
+                                                               long long scratch_stride) {
+    const QsaAttnPools p = rows.p[blockIdx.z];
+    attn_chunk_p40_body(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
 inline bool attn_p40_on() {   // a Pascal card, unless the attn_p40 setting is off (was SAGUARO_ATTN_P40=0)

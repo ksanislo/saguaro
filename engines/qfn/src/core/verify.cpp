@@ -71,6 +71,7 @@
 #include "saguaro_qfn/kernels/shared_expert.hpp"
 #include "saguaro_qfn/kernels/verify_kernels.hpp"
 #include "saguaro_qfn/kernels/sm61_batch_gdn.hpp"
+#include "saguaro_qfn/kernels/sm61_batch_attn.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
 #include "saguaro_qfn/kernels/dflash2.hpp"
 #include "saguaro_qfn/kernels/dmtp.hpp"
@@ -1546,12 +1547,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return gg;
     };
     if (batch_rec_) rec_path_ = BatchPath{lone ? BatchPath::kLone : keep_rows ? BatchPath::kSelfCommit : BatchPath::kPerSlot, false};
+    // The two batch trackers joined (PR60's recurrence and PR61's attention): one set of counters for the layers and one
+    // note at each end of the recording, each tracker's own record.  attn_layers is shared; gdn_layers and gdn_seen count
+    // the GDN layers at the two points the two PRs asked for, so they stay apart.  Each tracker works alone (its own
+    // setting's on()) and both together: a chat that joins, leaves or grows between two launches is evaluated per layer
+    // and per window, so that step goes the old way.
     int gdn_taken = 0, gdn_grouped = 0, gdn_layers = 0, attn_taken = 0, attn_layers = 0;   // ... and what the layers took
+    int attn_n[BatchAttnPath::kAttnPaths] = {}, gdn_seen = 0;
     const auto note_path = [&] {   // at each end of the recording: a stage that hands its rows on returns before the head
         if (!batch_rec_) return;
         if (gdn_layers > 0 && gdn_taken == gdn_layers) rec_path_.gdn = BatchPath::kSm61;
         else if (gdn_layers > 0 && gdn_grouped == gdn_layers && !keep_rows) rec_path_.gdn = BatchPath::kGroups;
         rec_path_.attn_rows = attn_layers > 0 && attn_taken == attn_layers;
+        rec_attn_ = BatchAttnPath{};
+        if (attn_layers == 0) rec_attn_.attn = BatchAttnPath::kAttnLone;
+        for (int p = 0; p < BatchAttnPath::kAttnPaths; ++p)
+            if (attn_layers > 0 && attn_n[p] == attn_layers) rec_attn_.attn = p;   // (every layer alike, else a row at a time)
+        rec_attn_.self_commit = keep_rows;
+        rec_attn_.gdn_groups = gdn_seen > 0 && gdn_grouped == gdn_seen;
     };
     SessionState& ks = lone ? *slots_[(size_t) brow_[0]] : ss;   // the K/V and recurrent state of a one-session window
 
@@ -2013,6 +2026,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* v = std::getenv("SAGUARO_BATCH_GDN_GROUPS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
+                ++gdn_seen;
                 if (conv_one && strata::kernels::batch_gdn::step(gone, hb, (int) C, gate, beta, z_, (const float*) wnm->data,
                                                                  EPS, y_, (int) HK, (int) HV, cs)) {
                     ++gdn_taken;
@@ -2348,9 +2362,54 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 bool rows_ok = rowwise && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
+                // sm61_batch_attn: every slot's rows in one launch a step, K/V streamed or not.  What its rules refuse, and
+                // what a step turns down, goes the way it goes without the setting
                 attn_layers += rowwise ? 1 : 0;
+                // (SAGUARO_BATCH_SELF_COMMIT sends a chat's one-token window here too: one chat's own, not one refused)
+                int took = T == 1 ? BatchAttnPath::kAttnLone : BatchAttnPath::kAttnPerRow;
+                bool attended = false;
+                if (rowwise && batch_attn::on()) {
+                    batch_attn::Slots w;
+                    for (int t = tb; t < te && w.n < batch_attn::kMaxSlots; ++w.n) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        const QsaState& sx = slot_ss(first).qsa_states[qi];
+                        w.first[w.n] = first - tb;
+                        w.ntok[w.n] = t - first;
+                        w.pooled[w.n] = sx.idx_pooled;
+                        w.dead[w.n] = sx.idx_dead;
+                        w.pools[w.n] = qsa_attn_pools(sx);
+                        if (sx.kv_mode == 1) { w.map[w.n] = sx.map; w.host[w.n] = sx.host; }
+                    }
+                    const float* const qi0 = qidx_ + tb * IQ * ID;
+                    const int32_t* const st0 = step_ + tb * kStepCount;
+                    float* const sc0 = scores_ + (size_t) tb * max_blocks_;
+                    int32_t* const sel0 = sel_ + (size_t) tb * cap_;
+                    const batch_attn::Refusal why = batch_attn::refusal(w, cap_, s);
+                    if (why != batch_attn::Refusal::kNone) {
+                        if (T > 1) took = why == batch_attn::Refusal::kRows ? BatchAttnPath::kAttnNoRows
+                                        : why == batch_attn::Refusal::kKv ? BatchAttnPath::kAttnNoKv : BatchAttnPath::kAttnNoBlocks;
+                    } else if (batch_attn::scores(w, qi0, st0, max_blocks_, s, sc0, cs)) {
+                        qsa_block_topk(sc0, st0, te - tb, max_blocks_, cap_, s, sel0, cs);
+                        bool fetched = false;
+                        {   // the fetch reads the slots' host copies, as qsa_kv_resolve does; the gates open again before any call of that
+                            std::vector<std::unique_ptr<strata::core::HostGateGuard>> gates;
+                            for (int i = 0; i < w.n; ++i)
+                                if (w.map[i].n_slots != 0)
+                                    gates.push_back(std::make_unique<strata::core::HostGateGuard>(slot_ss(tb + w.first[i]).qsa_states[qi].host_gate));
+                            fetched = batch_attn::fetch(w, sel0, st0, cap_, s, cs);
+                        }
+                        attended = fetched && batch_attn::attend(w, qcur_ + tb * NH * HD, sel0, st0, cap_, s,
+                                                                 attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                                 attn_ + tb * NH * HD, cs);
+                        if (attended) took = BatchAttnPath::kAttnSm61;
+                    }
+                }
+                if (attended) {
+                } else
                 if (rows_ok) {
                     ++attn_taken;
+                    if (took == BatchAttnPath::kAttnPerRow) took = BatchAttnPath::kAttnRows;
                     const int n_rows = te - tb;
                     strata::kernels::QsaScoreRows sr;
                     strata::kernels::QsaAttnPoolsRows pr;
@@ -2370,6 +2429,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                attn_ + tb * NH * HD, n_rows, cs);
                 } else
                 if (rowwise && g_qsa_slots && !streamed) {
+                    if (took == BatchAttnPath::kAttnPerRow) took = BatchAttnPath::kAttnSlots;
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
                     // their slots' keys and K/V here and write their own scores/sel/scratch/attn rows, so running
                     // each step for all rows before the next is the per-row loop's result
@@ -2440,6 +2500,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
                 }
+                if (rowwise) ++attn_n[took];
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
@@ -4725,6 +4786,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     std::fprintf(stderr, "saguaro verify: captured the batch window over slots %s\n", list.c_str());
     ++batch_captures_;
     batch_path_[bkey(rows, S, hbase)] = rec_path_;
+    attn_path_[bkey(rows, S, hbase)] = rec_attn_;
     return true;
 }
 
@@ -4990,6 +5052,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
     batch_path_.erase(old_key);
+    attn_path_.erase(old_key);
     bm_used_.erase(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
@@ -5526,6 +5589,11 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (const auto it = batch_path_.find(bkey(rows, S, hbase)); it != batch_path_.end()) {
         path_n_[it->second.gdn].fetch_add(1, std::memory_order_relaxed);
         if (it->second.attn_rows) path_n_[BatchPath::kPaths].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (const auto it = attn_path_.find(bkey(rows, S, hbase)); it != attn_path_.end()) {
+        attn_n_[it->second.attn].fetch_add(1, std::memory_order_relaxed);
+        if (it->second.self_commit) attn_n_[BatchAttnPath::kAttnPaths].fetch_add(1, std::memory_order_relaxed);
+        if (it->second.gdn_groups) attn_n_[BatchAttnPath::kAttnPaths + 1].fetch_add(1, std::memory_order_relaxed);
     }
     if (defer) {
         DeferredWin& w = dwin_[hbase];

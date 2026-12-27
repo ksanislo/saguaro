@@ -276,6 +276,15 @@ public:
     };
     /// Batch windows launched on this stage by path since init ([BatchPath::kPaths]: those with attn_rows).
     int64_t batch_path_count(int path) const { return path_n_[path].load(std::memory_order_relaxed); }
+    /// Which launches a batch window's sparse attention takes, fixed when its graph is captured: exactly one of these.  The
+    /// refused ones ran today's launches because sm61_batch_attn's rules say so; kAttnPerRow ran them for any other reason.
+    struct BatchAttnPath {
+        enum { kAttnPerRow, kAttnLone, kAttnRows, kAttnSlots, kAttnSm61, kAttnNoRows, kAttnNoKv, kAttnNoBlocks, kAttnPaths };
+        int attn = kAttnPerRow;
+        bool self_commit = false, gdn_groups = false;   ///< SAGUARO_BATCH_SELF_COMMIT / SAGUARO_BATCH_GDN_GROUPS had it too
+    };
+    /// Batch windows launched on this stage by path since init ([kAttnPaths], [kAttnPaths + 1]: the two switches').
+    int64_t batch_attn_count(int path) const { return attn_n_[path].load(std::memory_order_relaxed); }
     uint64_t batch_captures() const { return batch_captures_; }   ///< batch window graphs captured so far
 
     // ---- The batch windows, one stage at a time (one GPU is a pipeline of one stage).  A window of one slot group is
@@ -533,6 +542,9 @@ private:
     std::map<std::vector<int>, BatchPath> batch_path_;   ///< of each graph in exec_bm_
     BatchPath rec_path_;                                 ///< of the one being recorded
     std::atomic<int64_t> path_n_[BatchPath::kPaths + 1] = {};
+    std::map<std::vector<int>, BatchAttnPath> attn_path_;   ///< of each graph in exec_bm_
+    BatchAttnPath rec_attn_;                                ///< of the one being recorded
+    std::atomic<int64_t> attn_n_[BatchAttnPath::kAttnPaths + 2] = {};
     int last_rows_[8] = {};                ///< the slots of the last batch window's rows
     int row_level(int slot) const;
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs

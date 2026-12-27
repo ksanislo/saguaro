@@ -45,6 +45,10 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                       int64_t active_blocks = -1);   ///< perf-review C-1: > 0 launches only this many blocks (the
                                                      ///< batch's largest n_bid + 1; not for a captured graph)
 
+/// qsa_block_scores_rows on Pascal's own kernel (scores_p40), one launch: the bits of a qsa_block_scores call a row.
+/// False, and nothing launched, where that call would take another kernel.
+bool qsa_block_scores_rows_p40(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 /// qsa_block_scores for `nq` queries of different slots, query i scoring its own slot's keys (pooled[i], dead[i]; host
 /// arrays of device pointers): one launch whose blocks each compute exactly what the single-query call computes.
 /// False (nothing launched) where that call would run another kernel (nq > 8, SAGUARO_SCORES_MULTI=0): loop instead.

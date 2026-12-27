@@ -2189,6 +2189,42 @@ bool scores_halve_on() {
     return ok[dev] == 1;
 }
 
+// rows of several slots in one launch; neighbours with the same keys share a block, as they do in one slot's call
+bool qsa_block_scores_rows_p40(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+#if !defined(__HIPCC__)
+    if (nq < 1 || nq > 8 || rows.n != nq || wide_indexer(s) || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
+        qsa_idx_fp16() || !scores_multi_on() || max_blocks >= (1 << 24))
+        return false;
+    const int sms = scores_p40_sms();
+    if (sms == 0) return false;
+    ScoreGroups g{};
+    int most = 0;
+    for (int i = 0; i < (int) nq;) {
+        int j = i;
+        while (j < (int) nq && rows.pooled[j] == rows.pooled[i]) ++j;
+        most = std::max(most, j - i);
+        i = j;
+    }
+    const int wide = most > 2 ? 4 : 2;
+    int n = 0;
+    for (int i = 0; i < (int) nq; ++n) {
+        int j = i;
+        while (j < (int) nq && j - i < wide && rows.pooled[j] == rows.pooled[i]) ++j;
+        g.pooled[n] = rows.pooled[i]; g.dead[n] = rows.dead[i]; g.first[n] = i; g.n[n] = j - i;
+        i = j;
+    }
+    const dim3 grid((unsigned) (n > 2 ? sms : 2 * sms), (unsigned) n);
+    if (wide == 2) block_scores_groups_p40_kernel<2><<<grid, SC_W * 32, 0, (cudaStream_t) stream>>>(g, q_idx, steps, max_blocks, scores);
+    else block_scores_groups_p40_kernel<4><<<grid, SC_W * 32, 0, (cudaStream_t) stream>>>(g, q_idx, steps, max_blocks, scores);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows_p40: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+#else
+    return false;
+#endif
+}
+
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
