@@ -23,7 +23,7 @@ Nothing ran on a card and no engine was started. `saguaro-mm3` stays the default
 
 ## Proven
 
-- `mm3_spec_test` 131 checks, 0 failed (also under ASan + UBSan): geometry, state bytes, placement on 1 and 2 cards, the refusals of a
+- `mm3_spec_test` 150 checks, 0 failed (131 of them also under ASan + UBSan, before the review fixes): geometry, state bytes, placement on 1 and 2 cards, the refusals of a
   bad config or pack, every cache row at its address with and without a window, and a chat in the runtime's own store with a
   256-position window: read, decoded, rewound below the window, parked, brought back - every earlier row still there.
 - Host tests on the CPU build, all passed: host_loop (it covers the `host_loop.cpp` line), host_place (with the new `keep_room` checks),
@@ -48,6 +48,8 @@ Nothing ran on a card and no engine was started. `saguaro-mm3` stays the default
   mm3_slots, mm3_kv_host_growth, mm3_park, mm3_spec. `mm3_lane_test` cannot run on this machine: CMake builds it for AVX2, the CPUs have
   AVX1 (illegal instruction in its random number generator; none of its files changed here).
 - `saguaro-model` links on the CUDA build with the MiniMax engine in it (sm_75, 15:51 PST). It was not started.
+- After the review's fixes, run again: both CUDA links, HIP syntax (16 of 16), mm3_spec (150 checks, both builds), host_loop, host_place, and
+  the simulated-card plans of 1 x 32K, 1 x 262K and 2 x 262K (same figures as above). The other tests in this list were not repeated.
 
 ## Not proven
 
@@ -58,14 +60,39 @@ Nothing ran on a card and no engine was started. `saguaro-mm3` stays the default
   the cost was not measured (step 5 below).
 - The window's kernels: `mm3_kv_test` has a new part (a split inside a block, against the whole cache, bit for bit, with 0, 96 and 3
   gather slots). It needs a card and was not run.
+- A give-way that frees only part, and the extra experts in the unused gather room, on a real card.
 - The decode speed with old blocks read over PCIe, and the graphs dropped at each slide.
-- `give_way` is all or nothing for one request (the engine's `ctx_take`): it answers 0 when it cannot free the whole amount.
 
 ## Missing
 
 Learned profile, pictures, DSpark, several stages at once, tensor parallel, logits on the card: units 3-8 of the design file. No
-give-way on AMD. The gather slots are booked past 32K even when no window is used (279 MB a card at 262K). NemoChonk also pins
+give-way on AMD. The gather slots are booked past 32K also without a window (their room then holds experts). NemoChonk also pins
 experts in RAM and does not report them through `expert_ram()` yet.
+
+## The review's faults (REPORT-mm3-host-review-143.md), checked against this branch with the window in it
+
+All seven were still there.
+
+| Fault | Now | Test that fails without the fix |
+|---|---|---|
+| 1 give-way answers 0 | A card gives what its coldest experts free, also when that is less than asked; an expert whose leaving frees no granule stays. `saguaro-mm3` keeps all or nothing. | yes (`pick_cold`, `src/mm3/mm3_take.hpp`) |
+| 2 drafts refused at the first step | `--draft` above 0 and prompt lookup are refused before the load, by name (seen with `--plan --draft 2`). | yes |
+| 3 `set_host_kv` applied partly | Every layer is checked before the first is written. | the check has a test; that it runs first is by reading (the caller is GPU code) |
+| 4 gather slots without a window | Not allocated when the plan runs no window; their room holds experts (about 13 to 19 more a card at 262K). They stay booked, see below. | yes (`load_slots`) |
+| 5 `SAGUARO_MM3_ATTN_SPLIT` past 16 | Engine and plan read the setting through one function. | yes |
+| 6 small fixed buffers | Booked. The links' staging (only with `MM3_HOST_STAGE=1`) is not. | no |
+| 7 graph memory | Open: no true figure without a card. A card whose experts may be asked back runs no graphs; the first pass rule below checks the rest. | no |
+
+## Needed from the merge (shared host files, not changed here)
+
+- **Experts' RAM:** this branch adds `Model::expert_ram()` (model.hpp), `keep_room()` (host_plan.hpp, with a check in host_place_test) and
+  one line in host_main.cpp. If the merge settles on another way, drop these; mm3 only needs to report the pool it really pinned after
+  `bind()` (`Mm3Model::expert_ram`), and the plan's `expert_ram`, `host_capacity` and `kv_pinned` at `bind()`.
+- **The window before `describe()`:** a field in `ModelConfig` (0: none), and the spec described again once the window is settled. Then
+  the gather slots are booked only with a window and `load_slots` can go.
+- **`host_loop.cpp`:** the two lines that mark a host-memory logits window as host memory must survive the merge; without them mm3
+  refuses its first step on a device build.
+- `CardBudget::make_room` already books what a give-way really gave, so fault 1 needs nothing there.
 
 ## The card test
 
