@@ -37,8 +37,20 @@
 
 namespace {
 
+// The expected backend failure (vision-start-144 item 2, strata_vision.cpp's rule): with --gpu asked, the
+// backend init's "no device" line ("ggml_cuda_init: failed to initialize CUDA/HIP: ...") is captured here and
+// the no-GPU line in main says it once, plainly; everything else is printed as it comes.
+std::string g_init_err;
+bool g_init_quiet = false;
+
 void quiet_log(ggml_log_level level, const char* text, void*) {
-    if (level >= GGML_LOG_LEVEL_WARN) std::fputs(text, stderr);
+    if (level >= GGML_LOG_LEVEL_WARN) {
+        if (g_init_quiet && std::strstr(text, "ggml_cuda_init: failed to initialize") != nullptr) {
+            g_init_err = text;
+            return;
+        }
+        std::fputs(text, stderr);
+    }
 }
 
 // "ENC <image> <out>" / "VID <video> <out>": paths may contain spaces, so the media path ends at the last " "
@@ -87,9 +99,43 @@ int main(int argc, char** argv) {
                              "[--max-tokens N]\n");
         return 2;
     }
+    // On the CPU the GPU stays unseen (strata_vision.cpp's rule): a CUDA/HIP build otherwise opens a context
+    // there (measured for vision-qfn: 0.4-0.7 GB of VRAM the engine beside it would not have).  --measure is
+    // the exception: it measures the GPU's room, so it sees the GPU even without --gpu.
+    if (!gpu && !measure) {
+#ifdef _WIN32
+        _putenv_s("CUDA_VISIBLE_DEVICES", "-1");
+        _putenv_s("HIP_VISIBLE_DEVICES", "-1");
+#else
+        setenv("CUDA_VISIBLE_DEVICES", "-1", 1);
+        setenv("HIP_VISIBLE_DEVICES", "-1", 1);
+#endif
+    }
     llama_log_set(quiet_log, nullptr);
     mtmd_helper_log_set(quiet_log, nullptr);
+    g_init_quiet = gpu;   // (the backend init's expected "no device" line is captured while it runs)
     llama_backend_init();
+    g_init_quiet = false;
+    if (gpu) {
+        // (vision-start-144 item 2, strata_vision.cpp's rule: with --gpu and no GPU device the same program
+        //  reads on the CPU - the working way - and one plain line says why, not the backend's ERROR line)
+        bool have_gpu = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            have_gpu = have_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        }
+        if (!have_gpu) {
+            std::string why = "no GPU device for this program";
+            if (!g_init_err.empty()) {
+                why = g_init_err;
+                while (!why.empty() && (why.back() == '\n' || why.back() == '\r')) why.pop_back();
+            }
+            std::fprintf(stderr, "vision-glm: --gpu, but %s: pictures are read on the CPU\n", why.c_str());
+            gpu = false;   // (the CPU path from here on)
+        } else if (!g_init_err.empty()) {
+            std::fputs(g_init_err.c_str(), stderr);   // (a device is there: the captured line was unexpected - loud)
+        }
+    }
     // --measure: the first GPU's free memory now (this process's context exists from the first query on) ...
     ggml_backend_dev_t mdev = nullptr;
     size_t free0 = 0, total0 = 0;
