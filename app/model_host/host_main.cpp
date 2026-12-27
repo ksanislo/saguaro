@@ -1068,6 +1068,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.max_cells = ctx;
     sc.window_cells = a.kv_window;
     sc.point_every = spec.point_every;
+    // gl-edit-reuse-144: the family declares the point grid under SAGUARO_HOST_POINTS (glm_spec.hpp,
+    // nc_spec.hpp); Qwen's own (qfn_spec.hpp:331) is 1.4.3's, declared always. One line at load when on.
+    if (const char* v = std::getenv("SAGUARO_HOST_POINTS"); sc.point_every > 0 && v && v[0] == '1')
+        std::fprintf(stderr, "[host] SAGUARO_HOST_POINTS is on: a restore point every %lld tokens of a read\n",
+                     (long long) sc.point_every);
     // SAGUARO_HOST_WINDOW_GROWS: the window's floor keeps a read's span within the window's half (the load's
     // rule above: chunk_max = window / 2 - (1 + draft) - 1): 2 x (read chunk + draft + 2) cells. Past it the
     // window does not shrink - a read that spans the host tier is slow, and the chunk stays valid.

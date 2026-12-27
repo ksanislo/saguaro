@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -175,6 +176,16 @@ inline uint64_t per_slot_bytes(const gl::Geometry& g, int64_t n_taps, bool quant
 
 // ---- describe() (ARCH 3: pure - from the pack, no allocation) ------------------------------------------------
 
+// SAGUARO_HOST_POINTS (gl-edit-reuse-144; OFF until measured, the host's switch - the load's line says it
+// is on): =1 the family declares a restore point every 16384 tokens of a read, Qwen's grid
+// (qfn_spec.hpp:331).  A point is the fixed parts at its position (the rings here); the windowed cells
+// below it live on - a slide moves them to the host tier (store.cpp:612) and never overwrites them - so
+// a point's state is whole whatever the window has done.  Unset: 1.4.3's shape, the reply-start alone.
+inline bool host_points_on() {
+    const char* v = std::getenv("SAGUARO_HOST_POINTS");
+    return v && v[0] == '1';
+}
+
 inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {}) {
     try {
         const gl::Geometry& g = p.geo;
@@ -259,6 +270,7 @@ inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {})
             kl.layers = LayerRange{0, (int) ls.layers};
             s.state.push_back(kl);
             s.rewind = 16;   // the rings' slots past the window, the drafter's too
+            if (host_points_on()) s.point_every = 16384;   // (gl-edit-reuse-144: Qwen's grid, the switch's)
             if (ls.has_drafter) {
                 StatePart dkv;
                 dkv.name = "drafter_kv";
