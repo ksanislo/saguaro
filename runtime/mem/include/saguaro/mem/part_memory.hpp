@@ -58,6 +58,10 @@ public:
     // True when the cards' memory and the host's are one pool: a host tier then frees nothing (host_main.cpp resolve_window).
     virtual bool unified() { return false; }
     virtual const char* name() const = 0;
+    // After a failed call whose error stays: whether this seat can take work again (Metal: the system ended one buffer), and
+    // the try itself.  Nothing else may use the device meanwhile; what was under way is lost.
+    virtual bool recovers() const { return false; }
+    virtual bool recover() { return false; }
     // The load's topology probe (exec::TopologyFacts' figures for the host's device set): `dev`'s NUMA node (-1:
     // not known) and whether `a` copies straight to `b` (peer access). The host seat knows neither.
     virtual int numa_node(int /*dev*/) { return -1; }

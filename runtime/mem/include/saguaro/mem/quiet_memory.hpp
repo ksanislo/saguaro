@@ -94,6 +94,8 @@ public:
     bool device_backed() const override { return m_.device_backed(); }
     void mem_info(int dev, size_t* f, size_t* t) override { m_.mem_info(dev, f, t); }
     bool unified() override { return m_.unified(); }
+    bool recovers() const override { return m_.recovers(); }
+    bool recover() override { return m_.recover(); }
     const char* name() const override { return m_.name(); }
     int numa_node(int dev) override { return m_.numa_node(dev); }
     bool can_access_peer(int a, int b) override { return m_.can_access_peer(a, b); }

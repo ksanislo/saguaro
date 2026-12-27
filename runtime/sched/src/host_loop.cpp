@@ -422,7 +422,7 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
     if (!reading_.empty()) {
         const bool landed = m_.read_landed();
         if (part_over()) parts_ended(), worked = true;
-        if (!landed) return;
+        if (!landed || reading_.empty()) return;
         const auto a = Clock::now();
         reads_ended(m_.read_finish());
         model_ms += ms_between(a, Clock::now());
@@ -672,6 +672,7 @@ bool HostLoop::open(Row& r) {
         store_.settle();       // room first: an idle conversation past the resident count parks
         if (!store_.make_resident(*rec, err)) {
             if (store_.short_of_memory()) return hold(r, err), false;
+            if (go_on(err)) return false;   // (asked again)
             std::fprintf(stderr, "[host] slot %d: the conversation could not come back (%s) - read anew\n",
                          slot, err.c_str());
             rec->busy = false;   // (it stays parked)
@@ -784,6 +785,10 @@ double HostLoop::hold_due() const {
 }
 
 void HostLoop::hold(Row& r, const std::string& what) {
+    if (keeps_undo() && device_lost()) {   // (not the memory: what the device refuses after a fault looks the same)
+        if (!go_on(what)) end_lost(what);
+        return;
+    }
     using Say = grow_wait::Hold::Say;
     const Say say = r.hold.hold(now_ms(), cfg_.retry_ms);
     if (say == Say::first) {
@@ -941,6 +946,8 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
         else r.point_at = pos + store_.config().point_every;
     }
     if (pos == r.ckpt_at) keep_checkpoint(r);   // the read stands at it
+    if (keeps_undo() && total - pos > read_chunk() && pos - std::max(r.rec->undo.pos, (int64_t) r.rec->ckpt_tokens.size()) >= cfg_.undo_every)
+        (void) store_.keep_undo(*r.rec);
     const bool lone = lone_read(r);
     int64_t n = std::min<int64_t>(lone ? std::max<int64_t>(read_chunk(), cfg_.lone_chunk) : read_chunk(), upto - pos);
     if (starved_part_ > 0 && starved(r, Clock::now())) n = std::min(n, starved_part_);
@@ -954,8 +961,8 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
     const int64_t room = m_.backs_whole_read() ? total : pos + n;
     if (!store_.ensure_cells(*r.rec, std::min(room + max_width_, store_.config().max_cells), err)) {
         if (store_.short_of_memory()) return hold(r, err), false;
-        fail(r, err, false);
         worked = true;
+        if (!go_on(err)) fail(r, err, false);
         return false;
     }
     r.hold.clear();
@@ -969,11 +976,11 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
     c.logits.vocab = vocab_;
     c.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     c.ctx = {};
-    c.ctx.logits = pos + n == total ? &c.logits : nullptr;
+    c.ctx.logits = pos + n == total && !r.again ? &c.logits : nullptr;
     c.ctx.total = total;
     c.ctx.yield = m_.reads_yield() ? &yield_ : nullptr;
     c.ctx.lone = lone;
-    if (lone)
+    if (lone && !r.again)
         c.ctx.read_to = [this, row = &r, pos, n, total](int64_t done) {   // (the call's end tells the rest)
             const int64_t at = pos + done;
             if (done < n) ev_.read_progress(row->req.slot, at, total, ms_between(row->t_admit, Clock::now()), at - row->reused);
@@ -1080,12 +1087,14 @@ void HostLoop::parts_ended() {
         Reading& c = reading_[i];
         if (c.over || !m_.read_part_over(parts_[i])) continue;
         c.over = true;
+        const uint64_t faults = fault_no_;
         beats_.fetch_add(1);
         {
             std::lock_guard lk(mu_);
             std::erase(read_slots_, c.row->req.slot);
         }
         read_ended(c, parts_[i].st, false);
+        if (fault_no_ != faults) return;
     }
 }
 
@@ -1104,7 +1113,8 @@ void HostLoop::reads_ended(model::Status st) {
     std::vector<Reading> over;
     over.swap(reading_);
     reading_.reserve(over.capacity());
-    for (size_t i = 0; i < over.size(); ++i) {   // (a failed call: a part's own refusal, or that it was left out, counts first)
+    const uint64_t faults = fault_no_;
+    for (size_t i = 0; i < over.size() && fault_no_ == faults; ++i) {   // (a failed call: a part's own refusal, or that it was left out, counts first)
         const bool own = i < parts_.size() && (st.ok || !parts_[i].st.ok || parts_[i].st.stopped);
         if (!over[i].over && over[i].row->used) read_ended(over[i], own ? parts_[i].st : st, ended);
     }
@@ -1128,6 +1138,7 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
     stats_.prefill_tokens += (uint64_t) n;
     if (!st.ok) {
         ahead_.points.clear();
+        if (go_on("prefill: " + st.message)) return true;
         const bool lost = device_lost();
         fail(r, (lost ? "the device failed: prefill: " : "prefill: ") + st.message, true);
         if (lost) end_lost("prefill: " + st.message);
@@ -1139,8 +1150,15 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
     if (st.stopped && (ended || (st.done <= 0 && parts_.empty()))) r.cancel = true;   // (the stop flag ended the read between pieces: what was read stands, as a cancel)
     if (r.cancel) return true;   // (stopped meanwhile: step() ends it)
     const auto now = Clock::now();
-    ev_.read_progress(r.req.slot, pos + n, total, ms_between(r.t_admit, now), pos + n - r.reused);
+    if (!r.again) ev_.read_progress(r.req.slot, pos + n, total, ms_between(r.t_admit, now), pos + n - r.reused);
     if (!last) return true;
+    r.rec->undo = {};
+    if (r.again) {   // (its next token is known and sent already)
+        r.again = false;
+        if (r.ckpt_at >= 0) keep_checkpoint(r);
+        r.phase = Phase::decoding;
+        return true;
+    }
     // the read's end: the first token from the read's last logits
     ev_.read_done(r.req.slot, total, r.reused, ms_between(r.t_admit, now), ms_between(r.t_submit, r.t_admit));
     const int h = r.req.params.penalty_last_n;
@@ -1158,6 +1176,7 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
     pick.p.counter = 0;
     pick.out = &tok;
     if (!pick_rows({&pick, 1})) {
+        if (go_on("the first token's logits could not be read")) return true;
         fail(r, "the first token's logits could not be read", true);
         if (device_lost()) end_lost("the first token's logits could not be read");
         return true;
@@ -1167,6 +1186,7 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
     sample::LogprobRow lp_row;   // (the request asked: the row before the token, as every written token's)
     if (r.req.lp_top >= 0 &&
         !lp_row_for(r, c.logits.rows, h > 0 ? hist_.data() : nullptr, tok, lp_row)) {
+        if (go_on("the first token's logprobs could not be read")) return true;
         fail(r, "the first token's logprobs could not be read", true);
         if (device_lost()) end_lost("the first token's logprobs could not be read");
         return true;
@@ -1721,7 +1741,9 @@ bool HostLoop::start_homes() {
         next.emplace_back(turn, l);
     }
     std::sort(next.begin(), next.end());
-    for (const auto& [turn, l] : next) begin_group(l, std::move(ready[(size_t) l]));
+    const uint64_t faults = fault_no_;
+    for (const auto& [turn, l] : next)
+        if (fault_no_ == faults) begin_group(l, std::move(ready[(size_t) l]));
     return !next.empty();
 }
 
@@ -1755,7 +1777,9 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     int64_t room = max_cells;
     std::string err;
     std::vector<Row*> held;
+    const uint64_t faults = fault_no_;
     for (Row* r : live) {
+        if (fault_no_ != faults) return;
         if (!r->used) continue;   // (another row's hold ended it)
         const int64_t at = (int64_t) r->rec->fed.size(), wide = std::min(at + max_width_ + 1, max_cells);
         if (!resume(*r)) {
@@ -1766,6 +1790,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
             if (r->wide_next <= now_ms()) r->wide_next = now_ms() + cfg_.retry_ms;
             if (!store_.ensure_cells(*r->rec, std::min(at + 2, max_cells), err)) {
                 if (store_.short_of_memory()) hold(*r, err);
+                else if (go_on(err)) return;
                 else fail(*r, err, false);
                 held.push_back(r);
                 continue;
@@ -1774,6 +1799,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
         r->hold.clear();
         room = std::min(room, r->rec->cells >= wide ? max_cells - at : std::max<int64_t>(1, r->rec->cells - at - 1));
     }
+    if (fault_no_ != faults) return;
     std::erase_if(live, [&](Row* r) { return !r->used || std::find(held.begin(), held.end(), r) != held.end(); });
     if (live.empty()) return;
     Group& g = groups_[(size_t) lane];
@@ -1903,6 +1929,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     if (!st.ok) {
         // D-054: the step's requests end with the reason; the engine and every other request go on. Their
         // conversations' state is unknown past this step, so they leave the Store.
+        if (go_on("decode: " + st.message)) return;
         for (Row* r : live) fail(*r, "decode: " + st.message, true);
         if (device_lost()) end_lost("decode: " + st.message);
         return;
@@ -1931,6 +1958,7 @@ void HostLoop::finish_group(int lane) {
     }
     const int R = (int) g.rows.size(), W = g.width, L = (int) live.size();
     if (!st.ok) {   // (as a failed begin)
+        if (go_on("decode: " + st.message)) return;
         for (Row* r : live) fail(*r, "decode: " + st.message, true);
         if (device_lost()) end_lost("decode: " + st.message);
         return;
@@ -1982,6 +2010,7 @@ void HostLoop::finish_group(int lane) {
     std::vector<int> kept((size_t) R, 1);
     if (!pick_rows(picks)) {
         (void) m_.keep(lane, kept);
+        if (go_on("the step's logits could not be read")) return;
         for (Row* r : live) fail(*r, "the step's logits could not be read", true);
         if (device_lost()) end_lost("the step's logits could not be read");
         return;
@@ -2000,6 +2029,7 @@ void HostLoop::finish_group(int lane) {
     for (size_t i = 0; i < g.rows.size(); ++i)
         if (g.rows[i]->cancel && std::find(at.begin(), at.end(), (int) i) == at.end()) g.rows[i]->rec->fed.push_back(g.tokens[i * (size_t) W]);
     if (const model::Status ks = m_.keep(lane, kept); !ks.ok) {
+        if (go_on("decode: " + ks.message)) return;
         for (Row* r : g.rows) fail(*r, "decode: " + ks.message, true);
         if (device_lost()) end_lost("decode: " + ks.message);
         return;
@@ -2053,6 +2083,7 @@ void HostLoop::finish_group(int lane) {
                 const int32_t* hist = h > 0 ? picks[(size_t) i].hist + (size_t) t * (size_t) h : nullptr;
                 if (!lp_row_for(r, picks[(size_t) i].logits + (size_t) t * (size_t) vocab_, hist, out[t],
                                 lp_rows_[(size_t) t])) {
+                    if (go_on("the step's logprobs could not be read")) return;
                     fail(r, "the step's logprobs could not be read", true);
                     if (device_lost()) {
                         end_lost("the step's logprobs could not be read");
@@ -2086,6 +2117,60 @@ bool HostLoop::device_lost() {
     // tells it from a step the family refused (D-054: those requests end, the engine goes on)
     float probe;
     return !window_ || !mem_.copy(&probe, -1, window_, cfg_.head_dev, sizeof probe);
+}
+
+bool HostLoop::go_on(const std::string& what) {
+    if (!keeps_undo() || !device_lost()) return false;
+    const auto t0 = Clock::now();
+    std::erase_if(faults_, [&](const auto& t) { return t0 - t > std::chrono::minutes(10); });
+    const auto under_way = [](const Row& r) { return r.used && r.rec && r.phase != Phase::opening; };
+    const bool further = faults_.empty() || stats_.tokens > fault_tokens_ || std::any_of(rows_.begin(), rows_.end(), [&](const Row& r) {
+        return under_way(r) && (int64_t) r.rec->fed.size() > r.fault_at;
+    });
+    if (faults_.size() >= 2 || !further) {
+        std::fprintf(stderr, "[host] the device failed again (%s) - %s\n", what.c_str(),
+                     further ? "the third time in ten minutes" : "at the same place");
+        return false;
+    }
+    at_.store("the recovery after a device fault");
+    const model::Status st = m_.after_fault([this] { return mem_.recover(); });
+    beats_.fetch_add(1);
+    at_.store("the loop");
+    if (!st.ok) return std::fprintf(stderr, "[host] no recovery after the device's fault: %s\n", st.message.c_str()), false;
+    faults_.push_back(t0), ++fault_no_, fault_tokens_ = stats_.tokens;
+    under_way_.clear();
+    reading_.clear();
+    ahead_.points.clear();
+    {
+        std::lock_guard lk(mu_);   // (a cancel is told by drain() too)
+        lone_call_ = false;
+        read_slots_.clear();
+        if (!quit_) stop_.store(false);
+    }
+    int chats = 0;
+    int64_t tokens = 0;
+    std::string err;
+    for (Row& r : rows_) {
+        r.lane = -1;
+        if (!under_way(r)) continue;
+        conv::Record& rec = *r.rec;
+        const int64_t had = r.fault_at = (int64_t) rec.fed.size(), ckpt = (int64_t) rec.ckpt_tokens.size();
+        if (rec.tier != conv::Tier::device) continue;   // (it waits in RAM: no call had it)
+        if (r.phase == Phase::decoding && r.produced > 0) r.req.prompt = rec.fed, r.again = true;
+        store_.go_back(rec);
+        if (!rec.fed.empty() && !store_.unslide(rec, (int64_t) rec.fed.size(), err)) store_.restart(rec);
+        const int64_t at = (int64_t) rec.fed.size();
+        r.t_read = Clock::now();
+        r.reused = std::min(r.reused, at);
+        if (at == (int64_t) r.req.prompt.size()) r.again = false;   // (nothing to read: it steps on)
+        else r.phase = Phase::reading;
+        if (rec.ckpt_tokens.empty() && ckpt > 0) r.ckpt_at = ckpt;
+        if (store_.config().point_every > 0) r.point_at = at + store_.config().point_every;
+        ++chats, tokens += had - at;
+    }
+    std::fprintf(stderr, "[host] the device failed (%s) and takes work again: %d chats go on from their last kept state, %lld tokens to read again beside the failed call's (%.0f ms)\n",
+                 what.c_str(), chats, (long long) tokens, ms_between(t0, Clock::now()));
+    return true;
 }
 
 void HostLoop::end_lost(const std::string& msg) {
@@ -2193,6 +2278,7 @@ void HostLoop::finish(Row& r, const char* why) {
         r.rec->busy = false;
         r.rec->dirty = true;
         r.rec->idle_at = store_.now();
+        r.rec->undo = {};
         store_.touch(*r.rec);
         if (r.rec->tainted) store_.drop(*r.rec), r.rec = nullptr;
     }
@@ -2235,6 +2321,7 @@ void HostLoop::fail(Row& r, const std::string& msg, bool drop_conv) {
     if (r.phase == Phase::opening && r.match.rec) r.match.rec->busy = false;
     if (rec) {
         m_.settle(rec->id);
+        rec->undo = {};
         rec->busy = false;
         rec->dirty = true;
         rec->idle_at = store_.now();

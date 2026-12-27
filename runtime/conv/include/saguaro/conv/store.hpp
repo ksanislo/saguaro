@@ -160,6 +160,7 @@ struct Record {
     // so a true continuation always carries them).  Empty: a record from before the keys, or a text-only
     // state - it matches as before (the token match alone).
     std::vector<uint64_t> img_keys;
+    Point undo;   // a long read's own way back after a device fault (Store::keep_undo; pos 0: none), never in a file
     std::vector<int32_t> ckpt_tokens;   // the reply-start checkpoint's prompt (empty: none)
     std::vector<std::vector<uint8_t>> ckpt_fixed;   // its fixed parts' bytes (spec order; empty for per-cell)
     int32_t mark = 0;                // SeqView::mark
@@ -278,6 +279,12 @@ public:
     // The record starts over at position 0 (G4: a read anew after a failed checkpoint restore or unslide): no
     // tokens, no checkpoint, every windowed part's window back over cell 0 (nothing to copy back: no cell is kept).
     void restart(Record& r);
+    // For a read of a model that goes on after a device fault: the fixed parts now, in place of the last ones kept so.  Goes
+    // first when memory is short.  False: not kept (the fault then costs the read from the checkpoint before).
+    bool keep_undo(Record& r);
+    uint64_t give_undo();   // all of them go; the bytes
+    // After a fault: r stands at the last state kept of it - its undo or its checkpoint - or at position 0.
+    void go_back(Record& r);
     // Whether the last create / make_resident / ensure_cells / mount_root failed for want of memory (else: a copy, a file).
     bool short_of_memory() const { return short_; }
     bool park(Record& r, std::string& err);   // device -> host

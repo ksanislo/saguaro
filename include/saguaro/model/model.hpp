@@ -629,6 +629,11 @@ public:
     virtual std::string bound_layout() const { return {}; }
     // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
     virtual int read_chunk() const { return 0; }
+    // The device failed under a call, and its error stays.  A family that can go on lets go of every step and read under
+    // way, calls recover() (the memory seat's) with none of its threads at work, and stands ready for new calls: the weights
+    // are there, what those calls wrote is not known.  recovers(): it has this, now.
+    virtual bool recovers() const { return false; }
+    virtual Status after_fault(const std::function<bool()>& /*recover*/) { return Status::fail("this family starts anew after a fault"); }
     // ... and the most while it is the host's only work (reads_yield: an arrival ends it at its next chunk). 0: no more.
     virtual int64_t lone_read() const { return 0; }
     // The store holds room for a prompt's whole length from its first chunk on (a family that borrows memory for its

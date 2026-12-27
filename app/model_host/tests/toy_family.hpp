@@ -152,7 +152,12 @@ struct Faults {
     bool lose = false;
     bool lost = false;
     bool read = false;   // the next prefill fails instead
+    int read_at = 0;     // ... or prefill number `read_at` (1-based)
+    bool always = false; // every decode call fails, once `fail_at` is reached
+    bool recovers = false;   // the model goes on after a lost device (Model::after_fault); what a failed call had is garbled
 };
 Faults& faults();
+// What a call that never ended leaves of a chat: its fixed parts and the cells from its position on are anything.
+void garble(const saguaro::model::SeqView& row);
 
 }  // namespace toy
