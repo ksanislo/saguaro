@@ -129,7 +129,7 @@ struct SeatDrafts::Impl {
         idle_ms += ms_from(t0);
         if (cudaMemcpyAsync(s.rows, rows, bytes, cudaMemcpyDeviceToDevice, s.d->stream()) != cudaSuccess ||
             cudaEventRecord(s.copied, s.d->stream()) != cudaSuccess ||
-            (after != nullptr ? cudaStreamWaitEvent(after, s.copied, 0) : cudaEventSynchronize(s.copied)) != cudaSuccess) {
+            (after != nullptr && !kOneOpenWindow ? cudaStreamWaitEvent(after, s.copied, 0) : cudaEventSynchronize(s.copied)) != cudaSuccess) {
             (void) cudaGetLastError();
             return err = "the drafter's copy of the window's rows failed", false;
         }

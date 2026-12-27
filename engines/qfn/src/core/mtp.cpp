@@ -909,7 +909,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                       const MtpDrafter* shared) {
     strata::mem_route::Scope weights_scope{strata::mem_route::Owner::weights};   // p2-route-allocs (MEM-1): draft-model head weights
 #if defined(SAGUARO_GPU_METAL)
-    (void) wt; (void) head; (void) window_R; (void) err; (void) shared;
+    (void) wt; (void) head; (void) err; (void) shared;
+    window_R_ = window_R;   // (the model host's rows of this seat: ext_kv_)
     return true;
 #endif
     const OnDevice on_device(device_);
@@ -2183,9 +2184,16 @@ bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, int64_t kv_run, i
         return false;
     }
     const strata::kernels::QsaShapes s = shapes_of(*g_);
+    const bool as_long = ext_cells_ == cells;
     ext_cells_ = cells;
     if (!host) st_.n_slots = cells / s.page_size;
-    if (kv == ext_at_[0] && scale == ext_at_[1] && kv_run == ext_run_[0] && scale_run == ext_run_[1]) return true;
+#if defined(SAGUARO_GPU_METAL)
+    const bool metal = true;
+#else
+    const bool metal = false;
+#endif
+    if (kv == ext_at_[0] && scale == ext_at_[1] && kv_run == ext_run_[0] && scale_run == ext_run_[1])
+        return !metal || as_long || strata::core::model_step().mtp_point(&st_, cells, err);
     const OnDevice on_device(device_);
     uint8_t *k = (uint8_t*) kv, *sc = (uint8_t*) scale;
     if (host) {
@@ -2203,6 +2211,8 @@ bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, int64_t kv_run, i
     uint16_t *ks = (uint16_t*) sc, *vs = ks + (uint64_t) (scale_run * s.n_head_kv) * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP);
     if (host) st_.host.k_q = kq, st_.host.v_q = vq, st_.host.k_scale = ks, st_.host.v_scale = vs;
     else st_.k_q = kq, st_.v_q = vq, st_.k_scale = ks, st_.v_scale = vs;
+    ext_at_[0] = nullptr;   // (an error on the way: nothing bound)
+    if (metal && !strata::core::model_step().mtp_point(&st_, cells, err)) return false;
     ext_at_[0] = kv;
     ext_at_[1] = scale;
     ext_run_[0] = kv_run;
@@ -2298,8 +2308,8 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
 #if defined(SAGUARO_GPU_METAL)
-    (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::core::model_step().mtp_prefill(&st_, next_tokens, n, cell0, err);
+    (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place), but for a seat of the model host
+    return strata::core::model_step().mtp_prefill(&st_, ext_kv_ ? R_rows : nullptr, next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
     const strata::core::GateHere gate;   // (on a read's thread: its captures and frees wait for the gap between two windows)
@@ -2747,7 +2757,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         int n = 0;
         std::vector<float> own((size_t) max_t_, 0.0f);   // (sure_drafts() needs the last step's probability)
         float* const pr = probs ? probs : own.data();
-        if (!strata::core::model_step().mtp_draft(&st_, T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
+        if (!strata::core::model_step().mtp_draft(&st_, ext_kv_ ? window_R_ : nullptr, T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
         sure_ = n > 0 && min_p > 0.0f && pr[n - 1] < min_p ? n - 1 : n;
         for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
         if (n_drafts) *n_drafts = n;

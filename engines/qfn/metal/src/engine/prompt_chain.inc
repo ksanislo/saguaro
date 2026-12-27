@@ -408,12 +408,13 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     for (int64_t c = 0; c < n; c += C) {
         const int nT = (int) std::min<int64_t>(C, n - c);
         if (pos0 + c + nT + 1 >= max_cells_) { err = "metal prompt: the prompt runs past the context"; return false; }
+        if (!hosted_fits(pos0 + c + nT + 1, err)) return false;
         kv_fit(pos0 + c, pos0 + c + nT + 1);
         if (!pc_chunk(tokens + c, nT, pos0 + c, err)) return false;
         if (on_chunk) {
             const double tm0 = now_ms();
             mpsrc_ = &pb_.R;   // the drafter's prompt rows are this chunk's final residuals
-            const bool ok = on_chunk(nullptr, nT, pos0 + c, err);
+            const bool ok = on_chunk(chunk_rows(), nT, pos0 + c, err);
             mpsrc_ = nullptr;
             pb_.mtp_ms += now_ms() - tm0;
             if (!ok) return false;

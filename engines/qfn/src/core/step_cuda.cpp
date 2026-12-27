@@ -122,14 +122,14 @@ bool CudaStep::mtp_load(const std::string& /*rt_dir*/, int /*max_t*/, std::strin
     err = kSeat;
     return false;
 }
-bool CudaStep::mtp_prefill(const QsaState* /*kv*/, const int32_t* /*next_tokens*/, int64_t /*n*/, int64_t /*cell0*/,
+bool CudaStep::mtp_prefill(const QsaState* /*kv*/, const float* /*rows*/, const int32_t* /*next_tokens*/, int64_t /*n*/, int64_t /*cell0*/,
                            std::string& err) {
     // SEAT: MtpDrafter::prefill takes the residual rows (R_rows) beside the tokens (mtp.hpp); the seam's
     // (QsaState*, tokens) pair is the window's shape, not the drafter's.
     err = kSeat;
     return false;
 }
-bool CudaStep::mtp_draft(const QsaState* /*kv*/, int /*T*/, const int32_t* /*tokens*/, int64_t /*p*/, int /*a*/,
+bool CudaStep::mtp_draft(const QsaState* /*kv*/, const float* /*rows*/, int /*T*/, const int32_t* /*tokens*/, int64_t /*p*/, int /*a*/,
                          int /*max_steps*/, int32_t* /*drafts*/, float* /*probs*/, float /*min_p*/,
                          int* /*n_drafts*/, std::string& err) {
     err = kSeat;   // as mtp_prefill: MtpDrafter::draft/draft_launch's shape differs from the seam's
