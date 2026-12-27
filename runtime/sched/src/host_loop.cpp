@@ -1115,9 +1115,19 @@ void HostLoop::reads_ended(model::Status st) {
     over.swap(reading_);
     reading_.reserve(over.capacity());
     const uint64_t faults = fault_no_;
+    // several parts of one read refused for card memory: the first parks a chat, the rest try again before they park
+    // one too (the first may have made the room for all of them)
+    bool gave = false;
     for (size_t i = 0; i < over.size() && fault_no_ == faults; ++i) {   // (a failed call: a part's own refusal, or that it was left out, counts first)
         const bool own = i < parts_.size() && (st.ok || !parts_[i].st.ok || parts_[i].st.stopped);
-        if (!over[i].over && over[i].row->used) read_ended(over[i], own ? parts_[i].st : st, ended);
+        if (over[i].over || !over[i].row->used) continue;
+        const model::Status& s = own ? parts_[i].st : st;
+        if (gave && !s.ok && s.waits && !device_lost() && !ended) {
+            over[i].row->hold.clear();
+            continue;
+        }
+        read_ended(over[i], s, ended);
+        if (!s.ok && s.waits && !device_lost()) gave = true;
     }
 }
 
