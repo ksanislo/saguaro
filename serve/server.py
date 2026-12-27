@@ -7122,8 +7122,6 @@ class Service:
             if hasattr(self.engine, "images"):
                 # (host-pictures-141 step 2: the model host without the family's mmproj - its config names no
                 # tower to read, so the request is refused by name before anything is sent)
-                if any(kind == "video" for kind, _ in media):
-                    raise ValueError(f"{self.model} on the model host reads pictures, not videos")
                 why = "it reads text only on a Mac" if sys.platform == "darwin" else "its config names no mmproj file"
                 raise ValueError(f"{self.model} on the model host serves no pictures ({why}), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text instead)")
