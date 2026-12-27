@@ -1518,13 +1518,14 @@ def check_hip_pc(a, installed=False, text_only=True, family: str = "glm", gguf: 
     elif WIN and len(found) > 1 and any(g.get("source") == "registry" for g in found):
         warn("these GPU numbers are Windows' order (ROCm's hipInfo was not found): HIP's own can differ")
     if a.gpus:
-        # two or more cards split the layers (each caches the experts of its own portion); the larger card goes first, as it
+        # one number runs that card alone (as --gpu N does - host-small-144 item 1: a CUDA build takes both); two or
+        # more cards split the layers (each caches the experts of its own portion); the larger card goes first, as it
         # takes the bigger first portion - the order measured on an R9700 + RX 7900 XT
         try:
             want = [int(x) for x in str(a.gpus).split(",") if x.strip()]
         except ValueError:
             fail(f"--gpus takes GPU numbers as --check shows them, e.g. --gpus 0,1, not {a.gpus!r}")
-        if not 2 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
+        if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
             fail("Saguaro's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3")
         picked = [next((g for g in usable if g["index"] == i), None) for i in want]
         for i, g in zip(want, picked):
@@ -2036,9 +2037,9 @@ def keep_config_gpus(a, prev) -> None:
     otherwise - any size, the single-card install included.  The 1.3.6-rc1 gate's Paul box (plan
     qfn-ram-tier-overcommit part 3): a 2x Tesla P40 install on GPU 1 alone was re-picked to both cards by --yes
     ("gpu": [1] -> [1, 0], + layer_split + parallel) because the keep only fired for a multi-card config.
-    A single card is kept as a.gpu (an int), several as a.gpus: the HIP check reads a lone card through a.gpu -
-    its --gpus branch is the split's, and "0" there failed "one GPU or two or more" with len(want) < 2 (the
-    1.3.11 hotfix, mortar's 9070 XT + iGPU box).  "--gpu 0" counts as given: the check is 'is None', not
+    A single card is kept as a.gpu (an int), several as a.gpus: the 1.3.11 hotfix form (mortar's 9070 XT +
+    iGPU box), when the HIP check read a lone card only through a.gpu - since host-small-144 item 1 it also
+    takes a lone --gpus "0", so either shape passes.  "--gpu 0" counts as given: the check is 'is None', not
     truthiness - 0 is a card."""
     if getattr(a, "gpu", None) is None and getattr(a, "gpus", None) is None:
         cards = config_gpus(prev)
