@@ -82,4 +82,40 @@ checked what the proof does not cover: lifetimes, ordering, early returns.
 
 Verdict: the move is faithful. F1 is a comment/claim inaccuracy, F2 a host-side robustness note.
 
-(continued - steps 2-4 below)
+## Step 2 - the hot paths: locals behind references or pointers
+
+main() binds the load's handed-over values at generate.cpp:976-1134: 62 by value, ~55 by reference. The split is
+the answer to "can the compiler still keep it in a register":
+
+- **Every scalar and every pointer is bound by value** - `primary_device`, `K`, `n_vocab`, `d_logits`, `d_next`,
+  `d_emb`, `d_parts` (:1019), `d_mrope`, `d_res`, `token_stream`, `main_stream`, `main_cs`, `sbuf`, `arena`,
+  `routing`, `dump`, `layer_dump`,
+  `pool_fn`, `hit_fn`, `pool_user`, `tok`, `total_ms`, `prefill_ms`, `ttft_ms`, `t_start`, `n_prompt`,
+  `hdr_written`, `spec_*`, `kv_host_*`, `fast_lane_max`, ... (generate.cpp:977-1134). They are main()'s locals
+  exactly as the compiler had them before; nothing regressed from register to memory.
+- **What is behind a reference** is class objects and containers only: `o`, `err`, `g`, `spec`, `wt`,
+  `native_dense`, `ss`, `db`, `ple_table`, `stages`, `split_search_state`, `bslot_ss`, `plan_limits`, `fl_fixed_ms`,
+  `mtp`, `df2`, `dm`, `slot_mtp`, `mtp_pass_runner`, `native_head`, `main_vram_fit`, `ram_reclaim`,
+  `vram_reclaim`, `logits`, `draft_geometry`, `src`, `arena_src`, `xcache`, `pool`, `remote_experts`, `peer`,
+  `drive`, `lookahead`, `gr`, `sp`, `produced`, `loop_scratch`, `tgraph`, `host_res`, `thits`, `token_phases`,
+  `hdr`, `remote_dev`, `split_at`, `split_devs`, ... The per-token plain-generate loop touches `o`, `sp`
+  (`sp.counter = ...`, generate.cpp:21745), `ss` (`ss.ple_prev`, :21800), `token_phases` (:21776), `produced`
+  (:21789) and the by-value scalars above; the token-graph and spec paths add `gr`, `tgraph`, `loop_scratch`,
+  `thits`, `logits`.
+- **Register reasoning:** every one of these references is loop-invariant - the references bind once at the top of
+  main(), the `QfnEngine` is main()'s first local and lives to the end of main(), and a reference cannot be
+  re-seated - so the target address is known for the whole serve loop and the compiler keeps it in a
+  callee-saved register (or rematerialises it from the constant engine base). The field access itself is
+  `[base+disp]`, the same one load the old `[frame+disp]` was. In the old code these objects' addresses already
+  escaped to the engine calls everywhere, so no field of any of them could live in a register across a call in
+  either version. No value moved from "register" to "memory"; the worst case is one hoistable address load per
+  reference at its first use in a loop.
+- The per-layer loops are inside the engine (`session_replay*`, `expert_pool_dispatch*`) and see the same
+  function pointers (`pool_fn`, `hit_fn`) and the same `pool_user` (a `void*` to the `Drive` in the state,
+  qfn_engine.cpp:7396) as before - the `Drive` object moved from main()'s frame to the state, its address is
+  handed over the same way.
+
+Verdict: no expected codegen regression; consistent with the unit report's "Reasoned, not measured: the card
+test's speed step decides." (The card test's speed step is owed - see the report's last section.)
+
+(continued - steps 3-4 below)
