@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import base64
 import io
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from serve import img1
 from serve.families import glimmer
@@ -204,6 +206,14 @@ class PrepareBranchTest(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             self.prepare(svc, [{"type": "image_url", "image_url": {"url": data_url(56, 56)}}])
         self.assertIn("serves no pictures", str(cm.exception))
+
+    def test_a_video_without_the_tower_is_not_told_that_pictures_work(self):
+        svc, _ = self.service(images=False)
+        for platform, why in (("darwin", "reads text only on a Mac"), ("linux", "names no mmproj file")):
+            with self.subTest(platform), mock.patch.object(sys, "platform", platform), self.assertRaises(ValueError) as cm:
+                self.prepare(svc, [{"type": "video_url", "video_url": {"url": data_url(56, 56)}}])
+            self.assertIn(why, str(cm.exception))
+            self.assertNotIn("reads pictures", str(cm.exception))
 
 
 class PictureKeysTest(unittest.TestCase):
