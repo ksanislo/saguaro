@@ -1,84 +1,107 @@
-# Review: start-stamp-143 (re-review after fix commits 9ad7d82783, 7b58acd9fc, 00f31b126d, c8c6959fe2)
+# REVIEW-RESULT-plan-check-143
 
-VERDICT: MERGE
+MERGE-WITH-NITS
 
-## Prior FIX-FIRST findings — all fixed
+Reviewed `git diff f0959635efeb1d864c56d20c3069cdae64cb9e9d..HEAD` (one commit, 0fdef73ee7, Python only:
+saguaro.py, tools/test_setup_plan.py, tools/test_update_check.py) against PLAN-plan-check-143.md and
+REPORT-plan-check-143.md. Read-only review; nothing else edited.
 
-### High — `stock-start` on a multi-card host never started the picked config on card 0 — fixed
+## What I verified myself (CPU only, no GPU run)
 
-`tools/release_gate.py:1402-1415` (`_step_stock_start`) now runs two full start/chat/stop cycles on a
-multi-card host: the picked config first, as picked, then the `gpu: [1]` copy made after the first cycle's
-stop, with `rc` accumulating. Single-card hosts still run one cycle. `tools/test_release_gate.py:261-275`
-asserts two `setsid` starts, two chats, four kills, and first-cycle echo before the second-card copy before
-the second-cycle echo. Verified by re-running `tools.test_release_gate` (224 OK, including `bash -n`).
-
-### Medium — engine-rebuild start did not refresh the picture reader — fixed
-
-`refresh_engine()` in `saguaro.py:3926-3927` (rebuild verdict) and `saguaro.py:3942-3943` (unknown
-shared-record fallback) now call `refresh_start_vision(cfg)` after `_rebuild_engine_from_meta()`. The
-build helpers fail with `fail()` (which exits) on a failed build, so the refresh only runs on success.
-Metal is unchanged (`refresh_start_vision` returns early; `refresh_metal_inputs` already ran at
-`saguaro.py:3915-3916`). Pinned by the two new tests in `tools/test_start_stamp.py` (rebuild and unknown
-fallback).
-
-### Low — `_port_free()` ran with `$PORT` unset on the timeout path — fixed
-
-`PORT={a.port}` is now assigned at `tools/release_gate.py:1405-1406`, immediately after `_config_pick(a)`
-and before any start block; tests assert it precedes the first `setsid` start and the first
-`lsof -ti ":$PORT"` expansion on both host kinds.
-
-### Low — no supervisor line when a start built only the picture reader — fixed
-
-`refresh_vision()` takes `at_start` (`saguaro.py:4448`), passed only by `refresh_start_vision()`
-(`saguaro.py:3961`); when a build really happens at a start it prints
-`say_building_soon("picture reader")` (`saguaro.py:4483-4484`) before compiling, after the missing-llama
-check, so no line prints when no build happens. `--update` passes no flag and prints none. Pinned by two
-new `tools/test_start_stamp.py` tests.
+- Step 1's proof test re-run (standalone g++, CPU): `engines/qfn/tests/core/qwen4_geometry_select_test.cpp`
+  — 4/4 checks pass, including "before selection the guard refuses the Qwen4 file on block_count" and
+  "after select_geometry_for_file the guard accepts the Qwen4 file". The fix is in the base as the report
+  says: `engines/qfn/src/program/generate.cpp:2626` calls `strata::core::select_geometry_for_file(...)`
+  in the `--plan` block before `geometry_from_gguf` reads `block_count` (the guard's refusal follows at
+  :2630-2633). Commit 4b90a0b1108d is indeed not an ancestor of this branch; the test file predates the
+  base (539d91149d, "Saguaro 1.4.0"), so no code or test change was needed — the plan's "prove it with a
+  test" branch.
+- Test modules named by the report, re-run one at a time with the venv python:
+  - `python -m unittest tools.test_setup_plan` — 61 tests OK (report: 61).
+  - `python -m unittest tools.test_update_check` — 14 tests OK (report: 14).
+  - `python -m unittest tools.test_gate_plan_precheck` — 13 tests OK (report: 13).
+- The report's engine-contract table checked against the code (its file:line cites are accurate):
+  - model host (nemochonk/glimmer): `app/model_host/host_main.cpp:789-791` (`hp.why` → one stderr line,
+    return 1, no JSON), `:818` (verdict JSON on stdout, return 0), `:133` (usage → return 2), `:775-778`
+    (no family → return 1).
+  - ik2: `src/ik2/ik2_main.cu:148-151` (`fatal_exit()` → `std::_Exit(1)`), `die()` at `:169-171` — exit 1,
+    no JSON, as the report says.
+  - maya: `src/program/generate.cpp:6199-6204` — unknown argument → `usage()`, return 2.
+  - planner flags: `families.planner` True for qfn/qwen4/nemochonk/glimmer, False for
+    glm/deepseek/minimax/hy4/ling/ik2/ernie (verified by running the module) — matches the report.
+- The diff touches no C++/CUDA/HIP file and not `serve/qfn_engine.py` (the generated file), so there is no
+  CUDA target to build and the changed files have no HIP part — no HIP syntax check applies (said, per the
+  brief). No new locks, threads, or stdout writes off the main thread; do_update's new crash/refusal/
+  missing-engine restore branch (saguaro.py:5679-5694) mirrors the existing CTX-8 cancel restore
+  (saguaro.py:5715-5730) call for call and runs on the update's main thread.
+- D-069: no decision by a card's product name added — the diff contains no card names at all.
+- No paths outside the repo and no secrets in the diff. The two bench outputs the plan named
+  (`bench/cb2-p3d/mangonel-update2.out`, `bench/gate-140b5/update-fix.out`) are genuinely absent from this
+  tree, as the report's open-questions note says; nothing in the change depends on them.
 
 ## Findings
 
-None. No correctness bug, lock, thread, or stdout-interleaving issue; no feature-OFF path exists in this
-change (no toggle was added, so the byte-identical-off requirement does not arise).
+### Nits (non-blocking)
+
+1. saguaro.py:4912 — `_plan_crashed()`'s 128+signal list covers SIGILL/ABRT/FPE/KILL/BUS/SEGV
+   (132/134/136/137/138/139) but not 128+SIGTERM (143) or 128+SIGPIPE (141). A direct exec on POSIX
+   returns a negative rc (covered at saguaro.py:4906-4907), so this only bites an engine run through a
+   wrapper shell that is killed by SIGTERM/SIGPIPE: it would read as the ordinary no-planner and the
+   update would go on. Extend the tuple or say the boundary in the comment.
+2. tools/test_update_check.py — no update-level test for the `missing engine:` branch (restore + failed +
+   rc 1); its coverage is plan_verdict-level only (tools/test_setup_plan.py:249-253). The branch shares
+   the restore sequence with the tested crash/refusal paths, so the risk is low.
+3. tools/test_update_check.py:273 — the refusal update test patches `plan_verdict` instead of driving a
+   real refusing fake; justified in its docstring (the fake install's family glm is a non-planner, so a
+   real exit-1 fake would classify as no-planner) and the classification itself is pinned by
+   `PlanVerdictKinds` (tools/test_setup_plan.py:233-238). Acceptable as it stands.
+
+### Checked and found correct
+
+- A crash is never read as "fits": `_plan_crashed` is checked before stdout is parsed
+  (saguaro.py:4976-4977), so a valid-looking JSON object from a killed process is never a verdict —
+  tested with a fake that prints `{"valid": true}` and then SEGVs itself
+  (tools/test_setup_plan.py:225-231, tools/test_update_check.py:257-271).
+- A verdict is read only from exit 0/1 (saguaro.py:4978-4979), matching the QFN and host contracts in
+  the report's table; an exit-2/usage answer stays the ordinary no-planner and the update goes on as
+  before — the feature-OFF path is byte-identical (the pre-existing no-planner tests pass unchanged).
+- The missing-engine pre-check (saguaro.py:4956-4957) and the `FileNotFoundError` between the check and
+  the run (:4972-4973) both surface as `missing engine:`; do_update restores and fails the config
+  (saguaro.py:5679-5694) and setup_plan_check fails (saguaro.py:5271-5276). This changes the old
+  "could not be run → goes on" behaviour for a missing engine — exactly what the plan required ("a
+  missing engine ... as what they are").
+- The `is_planner` fallback (saguaro.py:4960-4963) degrades to False when the family cannot be read, so
+  an unreadable config can never fabricate a refusal; the env path keeps the old "the config's cards
+  could not be read" answer (saguaro.py:4964-4967).
+- The crash/refusal restore in do_update writes no block note and does not roll the checkout back —
+  consistent with the report's design (the note is for configs that do not fit; the checkout rollback
+  belongs to the cancel path, which returns immediately, while this branch continues with the other
+  configs on the new checkout, as a failed build does).
 
 ## Plan conformance
 
-| Item | Status |
-|---|---|
-| 1. One truth at start (per-target verdict, all back ends incl. picture readers) | done (`d2cf38cf86`, reader refresh on rebuild paths fixed in `7b58acd9fc`) — `refresh_engine` decides on `engine_stamp_verdict` (`saguaro.py:3917-3928`), `current` skips the build however stale `MAYA-BUILD.json` looks, `rebuild`/`unknown` go through `_rebuild_engine_from_meta` (`saguaro.py:3966-4014`) preserving cuda/hip/intel/metal and the absent-compiler/absent-source refusals; non-Metal starts refresh the reader via `refresh_start_vision` |
-| 2. Never start a mismatched engine; test each wrong-stamp way | done (`d2cf38cf86`) — other-target record (`tools/build_stamp.py:190-191`), absent binary / binary older than its stamp (`saguaro.py:4053-4061`, `stamp_binary_stale` at `saguaro.py:4066-4075`), other options, moved source, ik2-metal stale binary (`saguaro.py:16129-16136`); each covered in `tools/test_start_stamp.py` |
-| 3. `--update` leaves nothing to build; names configs it cannot build | done (`60d33d8103`, `3254f1b633`) — `do_update` uses the hardened verdict with the aside treated as the binary (`saguaro.py:5590`); a stale reader with gone llama sources now returns `False` from `refresh_vision` (`saguaro.py:4479-4482`) so the config is named as failed (`saguaro.py:5624-5625`); never-built readers still left to setup |
-| 4. Build start says so in one line incl. supervisor limit | done (`d2cf38cf86`, vision-only build fixed in `00f31b126d`) — `say_building_soon()` (`saguaro.py:3946-3951`) at every engine/ik2-metal build and at vision-only builds at a start |
-| 5. Gate: stock `./saguaro.sh` start, one config on a non-first card where two exist | done (`cc5ae616c8`, card-0 cycle restored in `9ad7d82783`) — `stock-start` is the first model step after `update` (`tools/release_gate.py:565`), fresh `./saguaro.sh --config "$CFG" --port <gate port>` waited on `/health` with one chat and stopped (`tools/release_gate.py:1354-1415`); on multi-card hosts both card 0 and `gpu: [1]` run; win form uses `saguaro.py` and skips without a card |
-| Tests for all of it + existing update/setup/stamp/gate tests | done — all modules below re-run and pass; no assertion weakened (the `test_maya_hip`/`test_maya_refresh_targets` updates adapt fixtures to the per-target stamp the new code requires; `test_build_stamp.py:199` adds the binary a current verdict now needs) |
+| # | PLAN item | Status |
+|---|---|---|
+| 1 | Find where `--plan` reads block_count and fix the check (or the table); a test with a 40-layer fake; first check whether the tree already does this — if so, prove it with a test and go on | done — the fix is already in the base (engines/qfn/src/program/generate.cpp:2626, before the guard reads block_count); the 40-layer fake test engines/qfn/tests/core/qwen4_geometry_select_test.cpp is in the tree (predates the base, 539d91149d) and passes 4/4 — re-run by this reviewer. No code change needed, per the plan's "prove it" branch |
+| 2 | Go through every engine and family the setup offers: the update plan check must understand its answer, a refusal, a crash and an engine that is not there each as what they are; a crash is never read as "fits" | done (commit 0fdef73ee7) — plan_verdict classifies the four kinds (saguaro.py:4931-4985), do_update restores the engine/reader and fails the config (saguaro.py:5679-5694), setup_plan_check fails (saguaro.py:5271-5276); 8 new tests, all pass; the audit table verified against the engine sources above |
+| 3 | Host-config-143 fixes the model host's card numbers: leave that part alone | done — the diff touches no host-config or card-number code |
+| 4 | Finish with REPORT-plan-check-143.md | done — the report is present; every claim spot-checked (engine contracts, test counts, the absent bench outputs) is accurate |
 
-Rules checked: D-069 (brief); SPEC-saguaro.md is absent from this worktree, so no SPEC rule ids could be checked beyond the VER-6 review-lint format used here.
+No required item is missing or deferred; no test was weakened; nothing went from "answered" to
+"refused/fails" except the intended new behaviour (a crash/refusal/missing engine now stops the check
+instead of silently going on — the plan's own requirement).
 
-## Checked, no finding
+Rules checked: CTX-8, D-033, D-041, D-069 (the rule ids the changed code's own docstrings name; plans/arch-next/SPEC-saguaro.md is not present in this tree, so there were no further SPEC rule ids to check against).
 
-- No `serve/qfn_engine.py` change (absent from the diff); no GPU/CUDA/HIP source changed (no
-  `.cu`/`.cpp`/`.hpp`/`CMakeLists.txt` in the diff), so no CUDA build or HIP `-fsyntax-only` check
-  applies — none was run, and no GPU test binary or engine was run. No locks, threads, or stdout
-  interleaving changed; no paths outside the repo and no secrets in the diff (the `/opt/rocm` fallback
-  and `/tmp` test fixtures are pre-existing lines).
-- D-069: the second-card decision uses the `HOSTS` card count (`tools/release_gate.py:1348-1351`), not a
-  card product name.
-- The push step, if any, is satisfied by local commits per the brief (manager pushes finished branches).
+## CUDA / HIP
 
-## Tests run (CPU only, one module at a time, all passing)
+The change is Python only (saguaro.py and two test modules). No C++, CUDA or HIP file was touched: no
+CUDA target to build, and the changed files have no HIP part, so no HIP syntax check applies. No GPU
+test binary was built or run; everything above is CPU-only.
 
-- `tools.test_start_stamp` — 14 OK
-- `tools.test_build_stamp` — 41 OK
-- `tools.test_maya_refresh_targets` — 3 OK
-- `tools.test_update_check` — 12 OK; `tools.test_shared_build_clean` — 14 OK (run separately)
-- `tools.test_maya_hip` — 67 OK; `tools.test_maya_metal` — 28 OK
-- `tools.test_setup_qwen4` — 131 OK; `tools.test_update_cli` — 86 OK
-- `tools.test_release_gate` — 224 OK
+## GPU tests left to the manager
 
-## GPU tests left for the manager (not run here)
-
-- Real start after `--update` on a card (the original symptom: no rebuild on the next start).
-- A start that must build (missing/stale per-target stamp) on each backend: cuda, hip, intel, metal —
-  including the supervisor one-line warning.
-- Picture-reader rebuild at a start on a non-Metal backend, including a rebuild-after-engine-rebuild start
-  and a stale reader with missing llama sources.
-- `stock-start` on mangonel (card 0 and card 1), mortar, paul, mac, win (with a GPU).
+None specific to this change (Python only). The manager's GPU list is the one already in
+REPORT-plan-check-143.md ("Left for the manager (GPU)"): real `saguaro-qfn --plan` on a real 40-layer
+Qwen4 pack; real `saguaro-model --plan` on nemochonk and glimmer configs (valid, invalid, and the
+exit-1 refusal); an end-to-end `--update` with a crashing plan engine on a real install.
