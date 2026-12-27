@@ -1,62 +1,129 @@
+# REVIEW-RESULT-ling-prompt-slot-143
+
 VERDICT: MERGE-WITH-NITS
 
-Read-only review of `git diff f0959635efeb1d864c56d20c3069cdae64cb9e9d..HEAD` (76 files, +4951/-1048; HEAD `f637beddfd`) against PLAN-merge-142d.md and REPORT-merge-142d.md, per REVIEW-BRIEF.md. Every load-bearing claim re-verified first-hand; logs under scratch/ (review-build-cuda.log, review-hip-changed.log, review-ctest.log). CPU/compile only: no CUDA/HIP test binary, engine, or nvidia-smi was run; no card touched.
+Read-only review of `git diff 9980a39d36..HEAD` (4 commits: 729554887b, 0e1e5f6ff7, 4164c21dfa, bae01cde31)
+against PLAN-ling-prompt-slot-143.md and REPORT-ling-prompt-slot-143.md. Every load-bearing claim re-verified
+first-hand; the verification runs are listed at the end. No FIX-FIRST ground, no BLOCKED.md: every required
+step was reachable here and is done. No GPU touched (no card run, no engine, no nvidia-smi).
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent from this tree, verified by ls; ref/RULES.md holds for the merge work - build the changed targets, HIP syntax-only on the changed files, switches off, no card run; D-069 checked per REVIEW-BRIEF.md - the only product-name hit in added code is a measurement citation in a comment, models/nemochonk/moe/moe_cpu_lane.cpp:260, and every switch's decision reads CPU tier or card capability, never a product name)
+## The change, checked
+
+The fix (src/ling/ling_slot_restore.hpp, the one pure rule; src/ling/ling_model.cu's three restore sites) is
+correct as far as I can prove on CPU:
+
+- **The rule** (src/ling/ling_slot_restore.hpp:37-58): a slot's map entries move only after its `read`
+  returns true; a failed read leaves `slot[e] = -1` and `out_owner[sl] = -1` (free, never resident over the
+  prompt's/picture's rows), the run continues to every other slot, and the first failure is reported. The
+  `e < 0 || e >= slot.size()` skip (ling_slot_restore.hpp:41) matches the released code's guards
+  (`e >= 0 && e < c_.n_expert` in encode_image/vreclaim; `pick` in the prefill tail never holds -1 or >= NE -
+  ling_model.cu:5647-5663). The owner==out_owner aliasing at the two vision sites (ling_model.cu:6633, 6717 -
+  the same vector passed as both) is safe: `owner[sl]` is read before `out_owner[sl]` is written in each
+  iteration, and later iterations read later indices.
+- **Site 1, the prefill borrowed-tail restore** (ling_model.cu:5666-5705): on the happy path the copies go in
+  the same order on the same stream (host_blobs: one async copy per slot; SSD: read, copy, sync per slot) and
+  the maps end at the same values - bit-identical where no read fails. A failed read now leaves the slot free
+  in both maps, the maps still go up (ling_model.cu:5692-5697), and after all borrowed layers are decided and
+  synced the request ends with "ling prefill: layer N expert M read failed at the tail restore - the slot
+  stays free; the next request reads the expert again" (ling_model.cu:5701-5705) - the same throw-and-let-the-
+  caller-say-it pattern the released code already uses for a failed staging read (ling_model.cu:4542) and the
+  CPU lane (ling_model.cu:3193); the serve loop's catches (ling_main.cu:1702, 2439) carry it. The macro
+  buffers live inside `gp.vram_pool` (ling_model.cu:5126-5140), so the throw leaks no device allocation.
+- **Sites 2-3, encode_image / vreclaim** (ling_model.cu:6622-6661, 6705-6744): a failed layer's freed slots
+  are marked in `h_slot` and `owners`, `h_owner` follows the device's owner read, and both maps are uploaded
+  before the call returns false (the serve loop prints "ERR %s" for both - ling_main.cu:2129-2138, 2230-2237;
+  the chat paths end the request or throw on false - ling_main.cu:2026-2042, 2346-2360, 3005, 3059). The
+  happy path uploads nothing, as before - correct, because `fl.slot`/`fl.owner` are separate `dev_alloc`
+  buffers (ling_model.cu:2269-2270), not inside the lent pool tail, so the picture's bytes never touch the
+  device's maps, and the host `h_slot` is kept in sync with the device by every map-changing path
+  (ling_model.cu:4759-4763). `vreclaim` releases the lend even on failure (ling_model.cu:6738-6740) - right:
+  the maps say which slots stayed free, and the next request's miss reads them again. encode_image keeps the
+  picture's own error first and the read failure beside it (ling_model.cu:6655-6658, bae01cde31).
+- **The test** (tests/ling_unit_test.cpp:1410-1497, part 16) runs the production rule over a fake file whose
+  read fails once: the failed slot stays free and is reported, nothing is copied for it, the slots after it
+  are still decided, the released mark-before-read bookkeeping simulated on the same fake leaves it resident
+  (the defect pinned as contrast), the re-read on a healthy fake decides every slot, a -1 owner is skipped,
+  and a slot below `from` is untouched. It exercises the rule the three sites now share; the sites' own
+  wiring is GPU-internal and goes to the manager's card runs (listed below). Ran it myself: ALL PASS, rc 0.
+- **OFF-behaviour / switch**: there is no switch, and the report says why (REPORT:106-108): this is a
+  failure-path correctness fix, the success path is bit-identical, and a switch that turned the fix off would
+  re-enable silent wrong answers. I accept that reading of RULES' switch rule (it is for changes that alter
+  the measured path); noted as N2 below.
+- **D-069**: no decision anywhere in the diff reads a card's product name - the elastic gate reads
+  `pr.integrated` and VMM availability only (ling_model.cu:1354-1384, pre-existing, untouched).
+- **Locks / threads / stdout**: the new code takes no lock, starts no thread, and prints nothing on any path
+  (the errors leave through the return values and the throw). The GLM `lock_guard` in `vision_reclaim` is
+  pre-existing and untouched.
+- **Generated files**: serve/qfn_engine.py is not in the diff. No paths outside the repo, no secrets: the
+  report names the out-of-worktree host report once and says it was not read (REPORT:4-5).
+- **Step 3's survey** - each engine's place re-checked at its named lines: ds4 `borrow_end_core` unmarks a
+  failed read's slot, names its host copy and zeroes every member's device table entry
+  (src/ds4/ds4_model.cu:24689-24730); hy4's HY4_LEND takes every lent expert out of the slot maps before the
+  prompt carves (src/hy4/hy4_model.cu:8649-8659); ik2's `lend()` drops each lent slot from the index at lend
+  time (src/ik2/ik2_main.cu:1984-1998); mm3's `drop_slots` drops, never restores (src/mm3/mm3_model.cu:3740-
+  3757); GLM's `vision_reclaim` frees the kLent slots for the decode's misses (src/core/glm_prefill.cu:1881-
+  1911). None has the restore-after-overwrite-with-silence window; "fix only what is proved" holds - only
+  ling changed.
+- **Step 1's claims** re-checked: the elastic gate (ling_model.cu:1354-1384), the `--parallel` refusal with
+  the cache off (ling_model.cu:1416-1419), setup.py's silence on elastic, and saguaro.py:16699 mirroring
+  APU-ness into the fit verdict only. All as reported.
+
+## Findings by severity
+
+None blocking, none major. Nits:
+
+- **N1** (trivial): src/ling/ling_slot_restore.hpp has no trailing newline (the diff's "\ No newline at end of
+  file"). Cosmetic; a follow-up commit can add it.
+- **N2** (noted, accepted): no switch for the fix, against RULES' "every change behind its own switch" read
+  literally. The report's reason (REPORT:106-108) is the right one for a failure-path correctness fix with a
+  bit-identical success path - a switch that could re-enable silent wrong answers would be worse than none.
+  Recorded here so the manager sees the deviation was weighed, not missed.
+- **N3** (observation): the test covers the shared rule, not the three call sites' wiring (GPU-internal);
+  the card runs below are what close that gap. Not a defect of this branch - no CPU test can reach those
+  sites.
 
 ## Plan conformance
 
-| Item | Status |
-|---|---|
-| Base, CPU-only, ref/RULES.md binds (plan line 2) | done - base is the 142c tip `f0959635ef` (first parent of `17dad28eef`); no card run anywhere in the job or this review; RULES.md honoured (changed targets built, HIP syntax-only on changed files, switches off) |
-| Merge the branch list in order, one `--no-ff` commit each (plan line 3) | done - 13 merge commits in plan order: `17dad28eef` (tag v1.4.2 first), `90314537b8` (relief-fence-fix), `68c4c0bfd0` (nc-lane-fix), `f12589f8d2` (nc-ep-layer), `5d03128a7c` (host-giveway), `0915f6cfd0` (host-idle-order), `f855e82c11` (host-window-grows), `98490b9a69` (nc-read-ram), `edeb4ee470` (gate-disk-full), `f04ad28e67` (changelog), `e4e0a4028f` (issue-52-tools), `553503d2a3` (pr-49-review), `826600a708` (ci-reds) |
-| Step 1: skip already-contained / non-existent / non-MERGE-verdict branches; conflict rule (plan line 4) | done - `q1-mac-both-review-142` skipped, already contained (`4ed621612a` is an ancestor of the base, verified); `q1-nc-stream-all-142` skipped, its REVIEW-RESULT.md reads VERDICT: FIX-FIRST (verified; plan line 10 merges it only on MERGE); `q1-nc-defaults-61-142` aborted under step 1's own escape hatch: HEAD's nc-paths-prep `settle()` (CardCaps + `speed_path_runnable_on_all` gate, models/nemochonk/model/nc_dev.cpp:500-533) and the branch's card-class-table `settle()` (a `card_defaults` row turning sm_61 on, branch nc_dev.cpp:493-538) are mutually exclusive policies for the unset default; keeping both intents would be new, untested code plus a policy call on an unmeasured card; both reports read, the reason written (REPORT-merge-142d.md open question 3), tree left clean |
-| Conflicts keep BOTH intents (plan line 4) | done - serve/model_host.py keeps HEAD's `--vision-exe`/root_doc/logprobs regions and the tag's `seen_devices()` (both sides' diffs non-empty and disjoint); host_loop_test.cpp keeps both case sets (main() calls `lp_cases`, `root_doc_cases`, `giveway_table_cases`, app/model_host/tests/host_loop_test.cpp:2213); store.hpp keeps HEAD's `recent_split`/`recent_s`/`clock` (runtime/conv/include/saguaro/conv/store.hpp:108-112) and the incoming `window_floor`/`window_give` (:118-119); host_plan.hpp keeps both includes; CHANGELOG keeps the 1.4.3 draft above the tag's 1.4.2; docs/SETTINGS.md keeps both new rows; switches.json took the branch's marker pins (HEAD had not changed the file since base, so no HEAD intent was dropped). nc-lane-fix's nc_model.cpp conflict: the branch's `split_dispatch` carries both sides' failure-safety intent (HEAD 9111c287e5's barriers-on-every-exit via moe_lane_split.hpp:57-73); HEAD's quantise-once optimisation was dropped - disclosed, off-path (L2) |
-| Step 2: after each merge build what it touches and run the tests its report names; fix the merge, not the test (plan line 5) | done - the merge's own breakage was fixed in code, not test: `279b44a03e` completes the cfg7 KEY_PINS the v1.4.2 merge exposed (test passes after: 15 OK, my run); `b3ab99b709` the docs item; final tree verified below (ctest 247/247, conversation tests, named modules) |
-| Step 3: unmeasured switches stay off (plan line 6) | done - all verified off by default in the merged tree: NEMOCHONK_LANE_VECTOR (moe_cpu_lane.cpp:271-279, unset = off), NEMOCHONK_LANE_SPLIT (nc_model.cpp:1813-1822), NEMOCHONK_LANE_POOL (:1844-1853), NEMOCHONK_STREAM_PARTIAL (:1829-1837), SAGUARO_NC_EP_PER_LAYER (nc_experts.cpp:241-247), SAGUARO_HOST_GIVEWAY_TABLE (host_main.cpp:1027), SAGUARO_HOST_RECENT_S (:981), SAGUARO_HOST_WINDOW_GROWS (:873-874) |
-| Step 4: serve/ + tools/ Python tests in parts and the CPU ctest set, failures compared with the base; remove the REPORT/REVIEW files from the root in one last commit; no push (plan line 7) | done - tools 5292 tests / 11 failed = the 5 baseline failures carried from base (142b/142c reports verified the same set; my re-runs confirm: test_setup_preview 2, test_rename_upstream 2, test_repo_tidy 1) + the cfg7 failure (fixed by `279b44a03e`, passes after) + 5 load flakes (all pass on my re-runs); serve 2927 tests / 1 failed (test_update - M1; the base's 15 test_stop reds do not reproduce, my run: 21 tests, 20 ok, 1 skipped); CPU ctest 247/247 (my run); cleanup `2166b47750` (the root keeps only REPORT-merge-142d.md, the artefact the plan's closing instruction requires; the base carried 5 task files); no push |
-| Finish with REPORT-merge-142d.md: a line per branch, test counts, one list of every card check owed (plan line 8) | done - `f637beddfd`: a line per branch and skip, test counts, the consolidated card list (REPORT-merge-142d.md:160-198), six open questions |
-| PASSED-reviews list handling (plan line 10) | done - every listed branch merged or validly handled per step 1; nc-stream-all-142 skipped on its FIX-FIRST verdict (line 10's own rule) |
-| NEMOCHONK_LANE_VECTOR off by default after all merges, also where nc-defaults-61-142 would turn it on (plan line 11) | done - `vector_on()` is off when unset (moe_cpu_lane.cpp:271-279); the nc-defaults abort means its default flip never landed, so the plan's override is honoured |
-| Correct docs/models/glimmer.md and docs/MODELS.md: Glimmer reads pictures and video (plan line 13) | done - `b3ab99b709`; the figures verified against the code: TOKENS_PER_PICTURE=4096, VIDEO_MAX_FRAMES=600, VIDEO_TOKENS_PER_FRAME=256 (serve/families/glimmer.py:68-71) |
-| Merge issue-52-tools-142 and pr-49-review-142 if its review says MERGE, keep its authors (plan line 14) | done - issue-52-tools-142 `e4e0a4028f` (its review 61754cae38 says MERGE-WITH-NITS); pr-49-review-142 `553503d2a3` merged on the disclosed reading that the branch report's TAKE is the PR-review approval word - see L3 for the strict-reading caveat; StrikeDeader's three commits preserved |
-| Merge tag v1.4.2 FIRST; VERSION stays 1.4.2; new CHANGELOG lines under '### Saguaro 1.4.3 (unreleased)' above 1.4.2's; seen_devices and devices = 0..n-1 survive; do not merge q1-host-start-142 by itself (plan line 16) | done - `17dad28eef` is the first merge; VERSION:1 = 1.4.2; CHANGELOG.md:14 '### Saguaro 1.4.3 (unreleased)' above :36 '### Saguaro 1.4.2 (2026-12-26)'; the hold survives - tools/test_host_start.py 4 OK (my run); q1-host-start-142 has no merge commit of its own |
-| Merge q1-ci-reds-142 (review MERGE-WITH-NITS) (plan line 17) | done - `826600a708` (review ceea472bba, MERGE-WITH-NITS) |
-| Do NOT merge q1-mac-warn-share (plan line 18) | done - not an ancestor of HEAD (verified) |
+| PLAN item | Status | Where |
+|---|---|---|
+| 1. Prove the fault in the released src/ling code; say who can meet it (which configs switch the elastic cache off, whether setup ever does) | done | commit 729554887b; REPORT §Step 1 (ling_model.cu:5633-5698, 6613-6636, 6678-6706; gate :1354-1384; setup.py silent; saguaro.py:16699) - claims re-verified first-hand |
+| 2. Fix: a slot counts as an expert only after its bytes were read; a failed read ends the request with a clear error, the slot stays free, read again later | done | commits 0e1e5f6ff7 + bae01cde31; src/ling/ling_slot_restore.hpp + the three sites (ling_model.cu:5666-5705, 6622-6661, 6705-6744) - verified above |
+| 3. The same pattern in ds4, hy4, ik2, mm3, GLM: list each place, fix only what is proved | done | REPORT §Step 3; all five places listed and proved safe at their lines (spot-checked first-hand); none changed, as proved |
+| 4. A test that fails without the fix (a fake file that fails once) | done | commit 4164c21dfa; tests/ling_unit_test.cpp part 16 `test_slot_restore_fake_file` - ran, ALL PASS rc 0. Against the released tree the test's subject (the header) does not exist; the part-16 contrast pins the released mark-before-read behaviour as the defect, which is the strongest form available for a rule extracted into a new header |
+| REPORT-ling-prompt-slot-143.md | done | commit 729554887b (+ the 2-line refinement bae01cde31) |
 
-## Findings
+No item missing or deferred. No test changed from "answered" to "refused/fails"; no assertion weakened
+(part 16 is new; the existing parts are untouched - the diff adds one call in main and the new function).
+Commit hygiene: no Co-Authored-By / Claude-Session / Assisted-by trailers in any of the four commits
+(git log trailers checked). CHANGELOG carries the 1.4.3 bullet (CHANGELOG.md:16-18).
 
-Medium:
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not in this worktree; the change is a
+failure-path correctness fix - no SPEC rule id governs it. D-069 from the brief checked: no card-product-name
+decision anywhere in the diff).
 
-- M1. The plan's own CHANGELOG/VERSION instruction meets `serve.test_update`, and the merged tree ships one red test. serve/test_update.py:112-119 asserts the VERSION file's base equals the FIRST `### Saguaro X.Y.Z` heading in the CHANGELOG (its docstring states the house convention: while a draft section is on top, VERSION names that release with a `-dev` suffix). Plan line 16 binds VERSION to 1.4.2 and puts `### Saguaro 1.4.3 (unreleased)` on top (CHANGELOG.md:14) - so the test compares 1.4.2 against 1.4.3 and fails; I reproduced it (31 tests, 1 failure, `'1.4.2' != '1.4.3'`). The test was green at base (VERSION 1.4.1-rc2 == its top heading) and the merge changed neither the test nor any assertion (serve/test_update.py has no commit in f0959635ef..HEAD - verified); the coder followed the plan, refused to weaken the test (the brief reserves that for the manager) and disclosed the collision with the same three options (REPORT-merge-142d.md:219-229): (a) VERSION `1.4.3-dev`, which contradicts "VERSION stays 1.4.2"; (b) adjust the test to skip an `(unreleased)` section, a weakened assertion and the manager's call; (c) accept the red until 1.4.3 lands, when VERSION=1.4.3 with the heading as the release heading turns it green again. Why not FIX-FIRST: no plan item is absent or postponed - step 4 requires running the suites and comparing failures with the base, which is done (the base's own 15 serve reds are gone; this is the single new red, plan-dictated and disclosed), and the brief's test rule addresses a test the change broke or weakened, neither of which happened. The decision is the manager's at push time; the merge itself is sound.
+## Verification run here (CPU only)
 
-Low:
+- CUDA build of the changed targets, forced: deleted `scratch/cuda-build/.../ling_model.cu.o` and rebuilt
+  `saguaro-ling` + `ling_unit_test` with `nice -n 10 ninja -j 6` (configure: nvcc /usr/local/cuda-13.1/bin/
+  nvcc, CMAKE_CUDA_ARCHITECTURES=75) - ling_model.cu recompiled, saguaro-ling linked, rc 0.
+- HIP: -fsyntax-only through the two changed files' own compiles from
+  scratch/hip-syntax/configure/compile_commands.json (the 680-entry configure; its full sweep not run - the
+  integration runs it once): src/ling/ling_model.cu and src/ling/ling_main.cu (the changed ling_model.hpp and
+  the new ling_slot_restore.hpp ride in these two TUs) - both OK. tests/ling_unit_test.cpp has no HIP part:
+  it is not in the HIP database (a CPU-only module) - no HIP check needed, as the report says.
+- Test module the plan names, run once: `scratch/cuda-build/ling_unit_test` - ALL ling_unit_test PASSED,
+  rc 0, including the new part 16.
 
-- L1. `stream_partial_on` is a plain check-then-set while its neighbours are `call_once`. models/nemochonk/model/nc_model.cpp:1829-1837 reads and writes `g_stream_partial` without synchronisation; the adjacent `lane_split_on` (:1813-1822) and `lane_pool_on` (:1844-1853) use `call_once` precisely because "concurrent first use by two models' step threads must read the env and log once, not race on the write" (:1811-1812). Two models' first lane dispatches could both pass the check: a duplicated or interleaved "NEMOCHONK_STREAM_PARTIAL on" stderr line, and a formally racy int write - benign in practice (idempotent env read, same value written, off by default, first-call window only). Carried as the nc-read-ram branch left it (its review b5f63e704c says MERGE), so not a merge defect; a nit for a future pass (the same `call_once` shape).
-- L2. The nc-lane-fix merge dropped HEAD's quantise-activations-once precomputation from the split arm. HEAD's `9111c287e5` pre-quantised each pick's down activation once; the merged split arm re-quantises per (pick, 256-column output slice) (nc_model.cpp:2006) - `lat/256` redundant `act_quant` calls per row in the down phase. It is off by default (NEMOCHONK_LANE_SPLIT, nc_model.cpp:1813-1822, default 0) and the numbers are bit-identical either way (`act_quant` is deterministic per row), so no measured path changes; `9111c287e5`'s failure-safety intent is kept by `split_dispatch`'s barrier-on-every-path shape (models/nemochonk/moe/moe_lane_split.hpp:57-73) and nemochonk_lane_split_test (ctest #183, passes in my run). Disclosed as REPORT-merge-142d.md:202-208 (open question 1) with the right precondition - re-apply before any LANE_SPLIT card A/B is trusted as like-for-like, which the report's card list also states. I verified the disclosure is accurate; whether to re-apply is the manager's call.
-- L3. pr-49-review-142 was merged on a TAKE verdict. Plan line 14 says merge it "if its review says MERGE"; the branch's review (REPORT-pr-49-review-142.md on saguaro/q1-pr-49-review-142) says TAKE. The coder merged it (`553503d2a3`) on the disclosed reading (REPORT-merge-142d.md:209-212) that TAKE is this repo's PR-review approval word - the pr-48/50/51/53 and mac-read-turns-143 reports all use TAKE / TAKE WITH FIXES - kept the authors (StrikeDeader's three commits, verbatim in history), and added tests only on top. The condition's purpose (no unapproved content) is served: the content is the author's PR, reviewed by its own report with fault trace and tests. If the manager reads line 14 strictly, reverting is one merge commit; the reading is disclosed, so the manager can refuse at push.
-- L4. tools.test_repo_tidy.test_no_task_files_tracked fails by design at every merge HEAD. tools/test_repo_tidy.py:12,16-22 flags any tracked REPORT-/REVIEW-/PLAN-/FIX-REPORT/CARD- file: the base carried 5 (FIX-REPORT.md, REPORT-merge-142a/b/c.md, REVIEW-RESULT.md), HEAD carries only REPORT-merge-142d.md - the artefact the plan's closing instruction requires - plus this review. The cleanup commit `2166b47750` improved the count (5 to 1); the test's "drop them at the merge" also wants the job's own report gone, a workflow tension the manager settles at push (the 142c review kept its own report the same way, its L2). Carried, not a regression.
+## GPU tests left to the manager (none run here - the cards serve other work)
 
-No correctness bug found in any merge resolution: every conflict keeps both intents (verified against both parents), the off-by-default paths are untouched by the merge (all eight switches read their defaults off, above), the new locks are sound (`split_dispatch`'s barrier is arrived at on every path including a failed allocation, moe_lane_split.hpp:57-73; `AsyncHold` is move-safe so the hold vectors in remote_expert_opt.cu:204-212 and generate.cpp behave on reallocation and early return; `SessionDir::whole_on_its_way` locks `mu_`), and serve/qfn_engine.py - edited directly, its generator being gone since 12-05 per the standing rule - auto-merged with both sides' regions intact (non-empty disjoint diffs against each parent) and parses clean (ast.parse). No paths outside the repo (`/data/llm/box` appears only as a mock fixture string, tools/test_old_compiler_check.py:341,345; the toolchain paths only as the harness's own HIP configure arguments), no secrets, no conflict markers anywhere in the tree.
-
-## Checks re-run by me (this review)
-
-CUDA, compile-only (nvcc `/usr/local/cuda-13.1/bin/nvcc`, sm_75, `-j 6`, `nice -n 10`, no binary run) - the changed targets built as full libraries, not just the changed objects: scratch/build-cuda `nemochonk_kernels` (mm.cu + mm_launch.cu, the includers of the changed mm_body.inc) and `strata_engine` (the changed remote_expert_opt.cu) - rc 0, both libraries linked (scratch/review-build-cuda.log, 179 actions after the CMake re-run the merge's CMakeLists changes needed); the only warnings are the pre-existing `#611-D` partial-override class (expert_source.hpp:721,1426, disclosed by the report) and `#177-D` unused-symbol warnings in kernel files the merge did not touch.
-
-HIP `-fsyntax-only` (gfx1201) through the one-time configure (scratch/hip-syntax, compile DB 680 entries, `tools/hip_syntax_check.py --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257`); the full 668-file sweep was NOT run (integration runs it once): 9/9 changed production files clean - host_main.cpp, remote_expert_opt.cu, session_dir.cpp, evict_experts.cpp, generate.cpp, nc_experts.cpp, nc_model.cpp, moe_cpu_lane.cpp, store.cpp (scratch/review-hip-changed.log) - plus mm.cu and mm_launch.cu (the changed mm_body.inc's two includers; the .inc edit is comment-only, verified) both clean. The 10 other changed compilable files are test programs with no HIP entry (the configure runs MAYA_BUILD_TESTS=OFF): CPU tests, no HIP part applies. Changed headers are covered through the TUs above and the full CUDA target builds.
-
-CPU ctest set (scratch/build-cpu, CUDA/HIP off, `CUDA_VISIBLE_DEVICES=` empty): **247/247 passed** (scratch/review-ctest.log) - including the merge's new tests: nemochonk_lane_split_test (#183), relief_fence_test (#114), evict_experts_test (#113), qfn_store_test (#247), host_loop_test (#146), host_place_test (#150), the model_place_fake_test family (#189-195).
-
-pr-49 conversation tests (CPU, scratch/build-cuda/qfn): turn_bases_test 7 checks, session_dir_test 236, turn_save_test 270 - all rc 0 (my runs).
-
-Named modules (my runs): tools/test_host_start.py 4 OK (the plan's seen_devices / devices = 0..n-1 hold); tools/test_cfg7_completeness.py 15 OK (the `279b44a03e` fix).
-
-The five reported load flakes re-run one at a time on the current box (load ~20): test_setup_tui 25 OK, card_tests.test_interactive_beside 35 OK, test_p40_sweep_disk 13 OK, qwen4.test_long_ctx_check 48 OK - the report's environmental claim holds (they failed only under the parallel 143 jobs' 39-60 load).
-
-Baseline-failure confirmation (my runs): test_setup_preview - the same 2 sub-failures (test_every_model_over_its_own_folder, glimmer model_dir/gguf_dir: the `build-vision-glimmer/MAYA-BUILD.json` build artefact this worktree does not carry; 142b/142c verified the identical failure on base); test_rename_upstream - the same 2 sub-failures (the flagged set includes the untouched top-level CMakeLists.txt - `project(maya ...)` at :15 - so the failure is structural to the tree, not the merge; the merge's added hits in the other two flagged files are `maya_warnings`, the standard warning-target name every test target in models/nemochonk/CMakeLists.txt already uses (:35, new :38), and the `strata::kernels::cpu` namespace (moe_cpu_lane.cpp:65-75), QFN's real namespace the nc-lane-vector rows must link against - the check's verdict is unchanged either way); test_repo_tidy - fails listing only REPORT-merge-142d.md (L4). serve/test_stop: 21 tests, 20 ok, 1 skipped, 0 failed - the base's 15 reds do not reproduce (the report's environmental claim holds). The full-suite logs match the report: tools 5292 tests / 11 failed (scratch/tools-tests.log), serve 2927 tests, the only non-ok module test_update (scratch/serve-tests/results.tsv).
-
-## Card checks (manager)
-
-I ran nothing that uses a GPU - no CUDA/HIP test binary, no engine, no nvidia-smi; the builds above are compile-only. The report's consolidated card list (REPORT-merge-142d.md:160-198) stands as the manager's, and this review adds no new card item: nothing I found changes behaviour on a default path. The off-by-default switches stay off until their card A/Bs on that list pass (plan step 3, line 11).
-
-No FIX-FIRST ground remains: every plan item is done or validly skipped under the plan's own step 1; the single new red (M1) is the plan's binding instruction meeting a test, disclosed, with the resolution the manager's. No BLOCKED.md is written - every step this review required (the CUDA build of the changed targets, the HIP check of the changed files, the CPU tests, the verdict) was reachable here and done; nothing needed a manager action, a missing tool or file, or a scope decision to complete. Files written and committed: REVIEW-RESULT.md only; no code edited; relative paths only; scratch/ for every log; no cd, no git stash, no pkill -f/pgrep -f; no sub-agents; no questions asked; no Co-Authored-By/Claude-Session/Assisted-by lines; no git add -A; nothing pushed (the manager's job).
+1. Card run, elastic off (SAGUARO_LING_ELASTIC_KV=0), experts on the SSD tier, long prompt (> prefill block),
+   one tail-restore read forced to fail (drive error or injected fault): expect the request to end with
+   "ling prefill: layer N expert M read failed at the tail restore - the slot stays free; the next request
+   reads the expert again", the engine to stay up, and the next request to read the expert again and answer
+   correctly.
+2. The same for a picture request (encode_image): "ERR ... ling vision: ... read failed after the picture ...",
+   then the next request re-reads; and for VRECLAIM: "ERR ...", then the next request re-reads.
+3. Happy-path regression: a long prompt with elastic off and no injected fault - output bit-identical to the
+   released build (the success path is unchanged by construction; the card run is what proves it).
+4. DS4_CHECK_LEND / SAGUARO_HY4_LEND_FAULT=once are unchanged by this job (no code changed in those engines) -
+   listed only because step 3's verdicts rest on those paths.
