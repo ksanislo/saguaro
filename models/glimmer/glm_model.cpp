@@ -369,6 +369,11 @@ public:
     int part = kPartDrafter;
     DevBuf fn, win, drafts, probs;
     int max_chats = 1;   // the conversations a step may bring (cfg.parallel)
+    std::atomic<bool> off{false};   // an error in it: no drafts and no context from here on, until the next load
+    void turn_off(const std::exception& e) {
+        if (!off.exchange(true))
+            std::fprintf(stderr, "glimmer: the drafter failed (%s): answers go on without drafts until the model is loaded again\n", e.what());
+    }
     std::vector<int32_t> h_drafts;
     std::vector<float> h_probs;
     // Sized once for the most conversations and drafts a step brings.
@@ -392,6 +397,8 @@ public:
         if (!d) return fail("the drafter is not bound");
         const int64_t B = d->geom().block;
         if (out.n.size() < reqs.size()) return fail("the draft output's counts are fewer than the requests");
+        const auto none = [&] { std::fill_n(out.n.begin(), reqs.size(), 0); };
+        if (off.load()) return none(), sm::Status{};
         try {
             // the rows that draft go through shared passes, all to the widest request's length
             chats.clear();
@@ -443,8 +450,9 @@ public:
                 }
                 out.n[i] = w;
             }
-        } catch (const std::exception& e) {
-            return fail(e.what());
+        } catch (const std::exception& e) {   // (a device that is lost fails the step after it, which ends as any other)
+            turn_off(e);
+            none();
         }
         return {};
     }
@@ -1914,7 +1922,7 @@ struct GlimmerModel::Impl {
     }
     void feed_taps(std::span<const sm::SeqView> rows, const float* taps, int64_t n, std::span<const int64_t> pos0) {
         const int part = part_drafter(placement);
-        if (!df2 || rows.empty()) return;
+        if (!df2 || rows.empty() || drafter->off.load()) return;
         std::vector<gk::DFlash2Chat> chats;
         for (size_t r = 0; r < rows.size(); ++r) {
             if ((int) rows[r].kv.parts.size() <= part) return;
@@ -1925,7 +1933,11 @@ struct GlimmerModel::Impl {
             chats.push_back({(float*) dp.vram.base, pos0[r], 0});
         }
         gm::set_device(M(placement.drafter_member).g.dev);
-        df2->context_chats(taps, chats.data(), (int64_t) chats.size(), n);
+        try {
+            df2->context_chats(taps, chats.data(), (int64_t) chats.size(), n);
+        } catch (const std::exception& e) {
+            drafter->turn_off(e);
+        }
     }
 
     void set_slots(int64_t s, int64_t p, const sm::PartView* parts) {

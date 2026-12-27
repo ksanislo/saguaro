@@ -33,6 +33,9 @@
 #if GLIMMER_MODEL_TEST_FAKE
 #include "gpu_fake.hpp"
 #endif
+#if defined(SAGUARO_GPU_METAL)
+#include "saguaro_qfn/gpu/metal.hpp"
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -51,6 +54,7 @@ namespace ss = saguaro::sample;
 namespace gl = glimmer::loader;   // (gl-pictures-141 step 2: the pack's geometry, for the splice's rows' width)
 
 static int g_fail = 0, g_checks = 0;
+static int64_t lost_steps = 0;   // fell back after a failure the test asked for
 #define CHECK(c, ...)                                                 \
     do {                                                              \
         ++g_checks;                                                   \
@@ -601,6 +605,40 @@ int main(int argc, char** argv) {
             CHECK(st.ok && n[0] == 3 && tk[0] == want_props[0] && tk[2] == want_props[2], "max_drafts 3 caps the round");
         }
 
+#if defined(SAGUARO_GPU_METAL)
+        // ---- G2. the GPU fails under the drafter: no drafts from then on, the step after it fails as any other (and does
+        // not hang); once the device takes work again the answers go on without it
+        {
+            auto md = bound_model();
+            Conv c(23, s, CELLS), c2(24, s, CELLS);
+            CHECK(read(*md, c, 0, all, nullptr).ok, "the read");
+            std::vector<int32_t> tk(16);
+            std::vector<int> n(1);
+            const auto ask = [&](Conv& of) {
+                n[0] = -1;
+                sm::spec::DraftReq rq{of.view(T), toks[39], 15};
+                sm::spec::DraftOut out{tk, {}, n, 16, nullptr};
+                return md->drafter()->propose(std::span<const sm::spec::DraftReq>(&rq, 1), out);
+            };
+            CHECK(ask(c).ok && n[0] == 15, "it drafts (%d)", n[0]);
+            strata::gpu::metal::fail_next_submit(false);
+            CHECK(ask(c).ok && n[0] == 0, "the failed round has no drafts (%d)", n[0]);
+            std::vector<float> win;
+            const auto fallen = sg::GlimmerModel::fallen_steps();
+            bool failed = false;   // (the step says so, or its logits cannot be read: the host ends the session for either)
+            try {
+                failed = !step(*md, {&c}, {T}, 1, {toks[39]}, win).ok;
+            } catch (const std::exception&) {
+                failed = true;
+            }
+            CHECK(failed, "the step after it fails");
+            lost_steps = sg::GlimmerModel::fallen_steps() - fallen;
+            CHECK(strata::gpu::metal::recover(), "recover");
+            CHECK(read(*md, c2, 0, all, nullptr).ok && step(*md, {&c2}, {T}, 1, {toks[39]}, win).ok, "a new chat reads and steps");
+            CHECK(ask(c2).ok && n[0] == 0, "the drafter stays off (%d)", n[0]);
+        }
+#endif
+
         // ---- H. refusals
         {
             sm::ModelConfig cfg;
@@ -780,7 +818,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: exception: %s\n", e.what());
         ++g_fail;
     }
-    CHECK(sg::GlimmerModel::fallen_steps() == 0, "%lld steps fell back to the direct walk", (long long) sg::GlimmerModel::fallen_steps());
+    CHECK(sg::GlimmerModel::fallen_steps() == lost_steps, "%lld steps fell back to the direct walk", (long long) sg::GlimmerModel::fallen_steps());
     std::printf("glimmer_model_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
