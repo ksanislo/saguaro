@@ -178,4 +178,54 @@ test's speed step decides." (The card test's speed step is owed - see the report
   managed memory - a D2D copy onto a managed pointer works under UVA but is outside the strict API contract.
   `Where::kHost` goes through `window_copy_logits`. Minor portability note, Linux-only target today.
 
-(continued - step 4 below)
+## Step 4 - bench/qfn_host_u1_check.py: can it pass although something is wrong? what does it leave behind?
+
+The script's own logic is tested over a fake engine (bench/test_qfn_host_u1_check.py - not run here, the plan names
+no test module; read instead): log/ids/speed comparison semantics, config filtering (secrets dropped, `--vision`
+and live folders out), and six failure modes plus out-of-time, each asserted to FAIL and to leave no child running
+and no hold file (test_qfn_host_u1_check.py:116-117).
+
+### Can it pass although something is wrong
+The core comparisons are strict - `compare_ids` demands the exact token ids (qfn_host_u1_check.py:107-113), the
+restart step demands the same ids and the same `ctx_reused` count from disk (:440-444), the load log demands the
+same lines with the same numbers (:80-104) - so a behavioural change in the moved load fails it. The ways through:
+
+1. **By-design tolerances** (each documented in the docstring):
+   - speed within 1 % of old PASSes (`BAND`, :124-126); a slower new build PASSes if the slowdown is <= 1 %.
+   - the old build's own two starts free a "loose" column: any number in a log column the old build does not
+     repeat between its starts is not compared (:90-98) - a regression that only changes a run-to-run-varying
+     number (free VRAM MiB and its kin) passes the load step; greedy/restart/speed still guard it.
+   - the host step tolerates the last token: with `len(ids) >= len(want) - 1` it compares prefixes (:397-398) - a
+     host that answers 127 of 128 tokens PASSes if the first 127 match (the comment: the two paths may count the
+     end token differently).
+2. **Coverage gaps that can hide a fault:**
+   - `step_cli` runs on the first set only (:415-416): the pair set's `--layer-split auto` config never sees the
+     `--version/--help/--plan/--graph-only` comparison.
+   - the host step (:448-449) runs once, on the short prompt only, `--parallel 1`, one card: the host's 32K
+     prompt, restart, stop and too-long-prompt paths are not in the card test at all - consistent with the unit's
+     "one greedy chat", but the host step cannot show a fault there.
+   - `chats()` parses the engine's lines positionally (`int(f[1])`, :245-255): a protocol change that keeps the
+     line count crashes the script with an uncaught `ValueError`/`IndexError` (exit 1, traceback) rather than a
+     clean FAIL - noisy, not a false pass.
+   - `child_env` (:154-163) strips every ambient `SAGUARO_*` switch except the hold token and keeps only the
+     config's `env`: an engine whose production behaviour depends on an ambient switch the config does not carry
+     is not what the test runs.
+3. **Not a false pass, but worth knowing:** `compare_speed` returns LOOK (exit 2, undecided) when the old
+   build's own starts are > 1 % apart (:126) - on a noisy machine a real 5 % slowdown can come back LOOK, not
+   FAIL; the exit code still refuses to call it a pass.
+
+### What it leaves behind if it is stopped
+- **Ctrl-C / any exception:** `main()`'s `finally` stops every child (TERM 30 s, then KILL 30 s, :181-191,
+  497-503) and releases the card hold; the step_host watchdog timer is cancelled in its `finally` (:392-393).
+  Clean.
+- **SIGKILL of the script:** the engines are direct children with no `PR_SET_PDEATHSIG` and no process-group
+  kill - they are orphaned and keep the cards until someone kills them. The hold does not block anyone for long:
+  `card_hold` ignores a hold whose process is gone or whose `timeout_s` (minutes x 60 x sets, :481-482) expired
+  (tools/card_hold.py:18). This is the one rough edge; a `start_new_session=True` + `killpg`, or a pid file in
+  `--work`, would cover it.
+- **Always, by design:** `--work` keeps the logs, the session folders and a copy of the expert profile per arm
+  (:408-413) - evidence, never cleaned. A killed `step_host` leaves `host.log` and whatever the session dir held.
+- `stop_child` gives up after 60 s per child (an unkillable D-state engine would linger); the `Engine.log` file
+  handle of a start that never reaches `quit()` closes at process exit.
+
+(continued - compile checks and open questions below)
