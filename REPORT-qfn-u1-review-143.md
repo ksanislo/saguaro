@@ -40,6 +40,32 @@ Also note `load_args` installs `SIGSEGV/SIGBUS/SIGABRT/SIGFPE/SIGILL/SIGUSR1` ha
 signal dispositions and stdout buffering are replaced. That is a behaviour change of the host, not of QFN alone;
 it should be named in the unit's "what the host gets" list.
 
+### F3 (moderate, check-tooling regression): the branch breaks `tools/hip_syntax_check.py`'s pre-check
+The new `saguaro_qfn_host` target (engines/qfn/CMakeLists.txt:1545-1553, added by 5c4850b277) makes the HIP syntax
+check tool exit 1 at its static pre-check, before it configures:
+```
+FAIL engines/qfn: saguaro_qfn_host - ../../models/qfn/qfn_host_engine.cpp reaches <cuda_runtime.h>, the target
+does not link ${_strata_gpu_runtime_target} (or a target whose interface carries it)
+```
+Two independent causes, both in the branch's interaction with the (unchanged) tool: (1) the `if(SAGUARO_QFN_HOST)`
+guard is undecided to the scan - `HIP_CONFIG` (tools/hip_syntax_check.py:60) does not list `SAGUARO_QFN_HOST` and
+the tool's own `configure_args` (:467-481) never sets it - so the target is over-scanned ("an undecided guard can
+only over-scan" :59-60) even though the tool's configure does not build it and its `compile_commands.json` carries
+no entry for `qfn_host_engine.cpp`; (2) the target's runtime link is indirect - `PUBLIC ${_qfn_program_libs}`
+(:1552), where that is `get_target_property(strata LINK_LIBRARIES)` (:1551) - and the scan matches literal tokens
+only (`RUNTIME_TOKENS` :65), so it cannot see through to `strata_hip_runtime`. **The HIP build itself is correct:**
+`strata_hip_runtime` is an INTERFACE target carrying the ROCm include path (engines/qfn/cmake/hip_backend.cmake:109-127)
+that strata links (:1543), so the host library's PUBLIC link of strata's libraries gives its compile the path -
+verified in Step 5 (8 of 8 changed files clean for gfx1201). Input that shows it:
+`python3 tools/hip_syntax_check.py --rocm <toolchain> --ggml <pin> --arch gfx1201` exits 1 on this branch and 0 at
+the base (no such target). Fix (one line, branch side, the strata_exec pattern at :1496): add
+`target_link_libraries(saguaro_qfn_host PUBLIC ${_strata_gpu_runtime_target})` guarded on
+`if(DEFINED _strata_gpu_runtime_target)`, so the scan sees the literal runtime token. (The alternative is tool-side:
+resolve `${_qfn_program_libs}`, or warn instead of hard-fail on an over-scanned target the configure does not build -
+but the tool is shared infrastructure this branch should not have to change.) Note: the unit report's line 40 ("HIP:
+a syntax check ... passes") is true of the code but does not mention that the tool is now blocked; it is only
+reproducible by a manual configure such as Step 5's.
+
 ## Step 1 - the load half moved out of generate.cpp
 
 Method: re-ran `python3 tools/qfn_host_move_proof.py` (OK: load_args 1853 lines, load_weights 1457, load_sessions
@@ -228,4 +254,64 @@ same lines with the same numbers (:80-104) - so a behavioural change in the move
 - `stop_child` gives up after 60 s per child (an unkillable D-state engine would linger); the `Engine.log` file
   handle of a start that never reaches `quit()` closes at process exit.
 
-(continued - compile checks and open questions below)
+## Step 5 - the compile checks (HIP and CUDA), which the brief requires and the plan does not name
+
+### HIP - the tool refuses (F3); the check reproduced by hand, clean
+The tool exits 1 at its pre-check (F3), so it produces no `compile_commands.json`. I ran the check it would have
+run, by hand: a real CMake configure of `engines/qfn` under `MAYA_ENABLE_HIP=ON -DMAYA_ENABLE_CUDA=OFF`, gfx1201,
+the pinned ggml - the tool's own `prepare()` and `run_configure()` (scratch/hip-manual), with `-DSAGUARO_QFN_HOST=ON`
+added so the host engine is in the database the tool's configure omits - then `-fsyntax-only` (the tool's own
+`entry_command`) on every database entry for the five changed files:
+
+    == 8 of 8 changed-file HIP compiles clean ==   (generate.cpp, load_helpers.cpp, step_cuda.cpp,
+                                                    qfn_engine.cpp, qfn_host_engine.cpp; the program files
+                                                    appear once per target that compiles them)
+
+No GPU, no link. None of the five is HIP-free, so the brief's "files with no HIP part need no check" does not
+apply to any of them; the ref report names the same five.
+
+### CUDA - the touched targets build and link, clean
+Configured `engines/qfn` standalone (the tree it lives in) with `-DSAGUARO_ENABLE_CUDA=ON
+-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_GGML_DIR=<the pin>
+  -DSAGUARO_QFN_HOST=ON` (scratch/qfn-cuda), then built the two targets the change touches,
+`ninja strata saguaro_qfn_host -j 6` under `nice -n 10`: **completed, 0 errors** (the last executed edge was the
+`saguaro-qfn` link). All five changed files
+compiled under nvcc 13.1 (generate.cpp 1x, load_helpers.cpp 2x, step_cuda.cpp 1x, qfn_engine.cpp 2x,
+qfn_host_engine.cpp 1x), the `saguaro-qfn` executable (the `strata` target) linked, and `libsaguaro_qfn_host.a`
+archived. The only warnings are benign unused-variable/function ones (#177-D) in s2_gemv_quads.cu and gdn.cu - not
+changed files. Neither binary was run (no engine start, no GPU).
+
+Scope note: this compiles and links the engine and archives the host library. The full top-level `saguaro-model`
+executable link (the ref report's "saguaro-model ... compile and link") was not reproduced here - it is the
+integration build, and the host library it links compiled and archived clean. Every changed file is covered.
+
+## Tests run and their results (this review, CPU only)
+- `python3 tools/qfn_host_move_proof.py` - OK (load_args 1853, load_weights 1457, load_sessions 1299, load_tiers
+  1434, load_graphs 1221, load_helpers.cpp 711, main() after the load 21682 - all equal to `5b06db11f4:generate.cpp`).
+- HIP syntax check (Step 5, manual) - 8 of 8 changed-file compiles clean for gfx1201. The tool itself refuses to run
+  (F3).
+- CUDA build (Step 5) - `strata` + `saguaro_qfn_host`, nvcc 13.1 sm_75, completed with 0 errors; `saguaro-qfn`
+  linked, `libsaguaro_qfn_host.a` archived.
+- Read, not run (the plan names no test module): bench/test_qfn_host_u1_check.py, qfn_spec_test, qfn_store_test,
+  qfn_engine_test, tools/test_settings_readers, tools/check_non_linux.py.
+
+## GPU tests owed to the manager (need a card; not run here, per the brief)
+- `bench/qfn_host_u1_check.py` - the unit's card test: old vs new build over the load log, greedy ids, restart,
+  speed and the host step. This is what decides Step 2's "reasoned, not measured" codegen question and exercises
+  Step 3's host paths. Run per its docstring on a free card (it takes a card hold; it stops its children on Ctrl-C
+  but orphans them on SIGKILL - Step 4).
+- The host's too-long-prompt, 32K, stop and restart paths (Step 3) are not covered by the card test's short-prompt
+  host step; a card run with a long prompt would cover them.
+
+## Open questions
+1. (F3) Should the one-line runtime link go into the branch, or should the tool learn `${_qfn_program_libs}` / stop
+   hard-failing on an over-scanned target its configure does not build? Until then `tools/hip_syntax_check.py` is
+   red on this branch.
+2. (F1) Reorder the four `LoadState` hpp members to the moved text's order, or soften the header comment?
+3. (F2) Should the moved parse return 2 instead of `std::exit(2)` when built into the host, and should
+   `load_args`'s signal-handler / `setvbuf` side effects be listed under "what the host gets"?
+4. (Step 3) The unswitched `size_weights` in `describe_config()` changes every build's declared byte counts
+   (ref/RULES.md:7 "OFF until measured") - intended, or should the sizing sit behind the switch?
+5. (Step 3) The host's silent pos-0 session takeover (`hold()`, qfn_model.cpp:36-50) - name it in the unit's text?
+6. The full `saguaro-model` link (the ref report's claim) was not reproduced here; if the manager wants it, it is a
+   top-level CUDA build with `-DSAGUARO_QFN=ON -DSAGUARO_QFN_HOST=ON`.
