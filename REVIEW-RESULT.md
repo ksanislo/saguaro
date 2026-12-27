@@ -1,56 +1,84 @@
-# Review: host-config-143
+# Review: start-stamp-143 (re-review after fix commits 9ad7d82783, 7b58acd9fc, 00f31b126d, c8c6959fe2)
 
-VERDICT: MERGE-WITH-NITS
+VERDICT: MERGE
 
-Reviewed `git diff 93367efb0d09a27d868b7b77d0283f697d48ec53..HEAD` (12 commits, 24 files) against PLAN-host-config-143.md and REPORT-host-config-143.md, plus ref/REPORT-hotfix-look-143.md (F1-F6). No code edited; only this file written.
+## Prior FIX-FIRST findings — all fixed
 
-Rules checked: none touched (no plans/arch-next/SPEC-saguaro.md in this worktree; no D-069 product-name decision — no card is named by product anywhere in the diff, and generation/memory are read via the existing helpers).
+### High — `stock-start` on a multi-card host never started the picked config on card 0 — fixed
 
-## Plan conformance
+`tools/release_gate.py:1402-1415` (`_step_stock_start`) now runs two full start/chat/stop cycles on a
+multi-card host: the picked config first, as picked, then the `gpu: [1]` copy made after the first cycle's
+stop, with `rc` accumulating. Single-card hosts still run one cycle. `tools/test_release_gate.py:261-275`
+asserts two `setsid` starts, two chats, four kills, and first-cycle echo before the second-card copy before
+the second-cycle echo. Verified by re-running `tools.test_release_gate` (224 OK, including `bash -n`).
 
-| Plan item | Status |
-|---|---|
-| 1. F2 Models page + `/models/load`: both host models listed good and switchable | done (941261e7d9, 12b4c9127a) — `serve/models.py:1150` host branch in `missing()`, `host_missing()` in tools/config_values.py:183; `test_both_are_listed_as_good_and_named`, `test_switch` in tools/test_host_config.py |
-| 1. F3 Context slider + Engine settings write host keys, never `args` | done (941261e7d9) — `serve/admin.py:92` via `CV.set_context`, `ModelHostEngine.set_context` serve/model_host.py:340, `HostCopies.set_context` serve/host_copies.py:450, `_apply_host` serve/models.py:1014 |
-| 1. F4 `--gpu`/`--gpus` over a 1.4.1 config renumbers `devices` | done (12b4c9127a, edea2c1343) — `CV.set_gpus` tools/config_values.py:135, used serve/server.py:13268 and serve/models.py:692 |
-| 1. F5 "copies" validated against engine numbers | done (12b4c9127a) — `seen_devices` in serve/host_copies.py:89 and tools/copies_plan.py:105 |
-| 1. F6 numa/p2p looked at | done — report lines 18, 134-140; `set_gpus` follows them while known for every card, else drops (tools/config_values.py:161-172, tested tools/test_host_config.py:Cards.test_what_belongs_to_the_cards_follows_them) |
-| 2. F1: `--plan` gets cards as start numbers them | done (edea2c1343) — saguaro.py:4903-4907 passes `--devices` from `CV.seen_devices` for host configs |
-| 2. NemoChonk plan answer on 1.4.1 config found out | done — REPORT lines 25-27 (`valid: false`, exit 0 on CPU; Glimmer CUDA/HIP aborts), pinned by `test_the_real_plan` tools/test_host_config.py:280 |
-| 2. Engine must not abort on unseen card: plain line + exit code, CPU test | done (cc77a3a3c2, 3d349fd0ee) — invisibility checked before `describe()` in app/model_host/host_main.cpp:735-740, `~Member()` guarded in models/glimmer/glm_model.cpp:478-482; changed test serve/test_model_host.py:1172 now asserts rc 1, empty stdout, one stderr line |
-| 3. Every reader of `cfg["args"]`, `--max-context`, `--parallel`, `gpu`, `devices` in saguaro.py, serve/, tools/ listed as right/fixed/not reachable | done — REPORT lines 43-73 (three sections, per-function) |
-| 4. One helper, used by all, no second copy | done (12b4c9127a, fa7af008b4) — tools/config_values.py; `seen_devices`/`is_model_host`/`flag`/`set_flag` de-duplicated from serve/model_host.py, serve/models.py, tools/card_tests/draft_measure.py |
-| Tests for each point on the configs the setups really write | done (7706bb3c7c) — tools/test_host_config.py (27 tests) built on tools/test_host_start.py's writer; one page test serve/test_new_engines_ui.py:Page.test_the_model_hosts_settings_card |
-| Commit per piece; finish with REPORT-host-config-143.md | done (9928172474) |
-| Push | not a blocker — manager's job (REVIEW-BRIEF 12-20) |
+### Medium — engine-rebuild start did not refresh the picture reader — fixed
 
-No required item is missing or deferred. `serve/qfn_engine.py` untouched (its generator is gone since 12-05; no direct edit needed). No paths outside the repo and no secrets in the diff.
+`refresh_engine()` in `saguaro.py:3926-3927` (rebuild verdict) and `saguaro.py:3942-3943` (unknown
+shared-record fallback) now call `refresh_start_vision(cfg)` after `_rebuild_engine_from_meta()`. The
+build helpers fail with `fail()` (which exits) on a failed build, so the refresh only runs on success.
+Metal is unchanged (`refresh_start_vision` returns early; `refresh_metal_inputs` already ran at
+`saguaro.py:3915-3916`). Pinned by the two new tests in `tools/test_start_stamp.py` (rebuild and unknown
+fallback).
+
+### Low — `_port_free()` ran with `$PORT` unset on the timeout path — fixed
+
+`PORT={a.port}` is now assigned at `tools/release_gate.py:1405-1406`, immediately after `_config_pick(a)`
+and before any start block; tests assert it precedes the first `setsid` start and the first
+`lsof -ti ":$PORT"` expansion on both host kinds.
+
+### Low — no supervisor line when a start built only the picture reader — fixed
+
+`refresh_vision()` takes `at_start` (`saguaro.py:4448`), passed only by `refresh_start_vision()`
+(`saguaro.py:3961`); when a build really happens at a start it prints
+`say_building_soon("picture reader")` (`saguaro.py:4483-4484`) before compiling, after the missing-llama
+check, so no line prints when no build happens. `--update` passes no flag and prints none. Pinned by two
+new `tools/test_start_stamp.py` tests.
 
 ## Findings
 
-None blocking.
+None. No correctness bug, lock, thread, or stdout-interleaving issue; no feature-OFF path exists in this
+change (no toggle was added, so the byte-identical-off requirement does not arise).
 
-- (Nit, tools/config_values.py:146-148) `set_gpus` with no pre-existing `devices` and a changed `gpu` leaves `devices` unset rather than writing `range(len(now))`. This is correct (host defaults to every visible card, and the numa/p2p remap uses `range(len(old))`), but the asymmetry vs the `devices`-present case is only visible in the code. Leave as is.
-- (Nit, serve/server.py:13270) the `"copies"` note re-reads the config from disk instead of using the already-loaded `cfg`. Same file, same contents; harmless, but the reload exists only for this message.
-- Behaviour change, as the plan required and the report states (REPORT lines 31-32): `--plan` on an invisible card was exit 0 + `valid: false` JSON, now exit 1 with no JSON. `plan_verdict` (saguaro.py:4928-4930) returns `None` for that, so the updater goes on rather than blocking — verified by the CPU tests below. The test changed for this asserts strictly more (rc, stdout, exact stderr), not a weakening.
+## Plan conformance
 
-Feature-OFF check: non-host paths go through the same `flag`/`set_flag`/`qfn_yarn_follow` code previously duplicated in serve/models.py (tools/config_values.py:22-56); `set_parallel`/`set_context` for non-host engines write `args` as before, and `check_parallel` (saguaro.py:2820) is now skipped for host configs instead of falling through to the GLM-era refusal. The one acknowledged non-host behaviour change is `parallel_of` now also seeing `--parallel` in `args` (tools/config_values.py:88-95) where ram_growth.py and release_gate.py previously took 1 — reported, and arguably a fix.
+| Item | Status |
+|---|---|
+| 1. One truth at start (per-target verdict, all back ends incl. picture readers) | done (`d2cf38cf86`, reader refresh on rebuild paths fixed in `7b58acd9fc`) — `refresh_engine` decides on `engine_stamp_verdict` (`saguaro.py:3917-3928`), `current` skips the build however stale `MAYA-BUILD.json` looks, `rebuild`/`unknown` go through `_rebuild_engine_from_meta` (`saguaro.py:3966-4014`) preserving cuda/hip/intel/metal and the absent-compiler/absent-source refusals; non-Metal starts refresh the reader via `refresh_start_vision` |
+| 2. Never start a mismatched engine; test each wrong-stamp way | done (`d2cf38cf86`) — other-target record (`tools/build_stamp.py:190-191`), absent binary / binary older than its stamp (`saguaro.py:4053-4061`, `stamp_binary_stale` at `saguaro.py:4066-4075`), other options, moved source, ik2-metal stale binary (`saguaro.py:16129-16136`); each covered in `tools/test_start_stamp.py` |
+| 3. `--update` leaves nothing to build; names configs it cannot build | done (`60d33d8103`, `3254f1b633`) — `do_update` uses the hardened verdict with the aside treated as the binary (`saguaro.py:5590`); a stale reader with gone llama sources now returns `False` from `refresh_vision` (`saguaro.py:4479-4482`) so the config is named as failed (`saguaro.py:5624-5625`); never-built readers still left to setup |
+| 4. Build start says so in one line incl. supervisor limit | done (`d2cf38cf86`, vision-only build fixed in `00f31b126d`) — `say_building_soon()` (`saguaro.py:3946-3951`) at every engine/ik2-metal build and at vision-only builds at a start |
+| 5. Gate: stock `./saguaro.sh` start, one config on a non-first card where two exist | done (`cc5ae616c8`, card-0 cycle restored in `9ad7d82783`) — `stock-start` is the first model step after `update` (`tools/release_gate.py:565`), fresh `./saguaro.sh --config "$CFG" --port <gate port>` waited on `/health` with one chat and stopped (`tools/release_gate.py:1354-1415`); on multi-card hosts both card 0 and `gpu: [1]` run; win form uses `saguaro.py` and skips without a card |
+| Tests for all of it + existing update/setup/stamp/gate tests | done — all modules below re-run and pass; no assertion weakened (the `test_maya_hip`/`test_maya_refresh_targets` updates adapt fixtures to the per-target stamp the new code requires; `test_build_stamp.py:199` adds the binary a current verdict now needs) |
 
-Locks/threads: `_restart_with` (serve/admin.py:55-60) closes before `set_context`, then restarts — no nested acquire; `HostCopies.set_context` (serve/host_copies.py:450) runs only after `close()` and mutates `c.cfg` before any rebuild. No new stdout interleaving (engine errors still one `fprintf` line).
+Rules checked: D-069 (brief); SPEC-saguaro.md is absent from this worktree, so no SPEC rule ids could be checked beyond the VER-6 review-lint format used here.
 
-## Verification run here (CPU only; no GPU, no engine run)
+## Checked, no finding
 
-- `tools.test_host_config` — 27 run, OK, with `MODEL_HOST_TEST_FAKE*`/`_GLM_PACK` set against the rebuilt build-cpu binaries (so `test_the_real_plan` actually ran, not skipped).
-- `serve.test_model_host.HostFakeCardsTest/HostGlimmerCardsTest/HostGlimmerConfigTest` — 22 run, OK (includes the changed invisible-card test); full module without the fake env: 54 run, 51 skipped.
-- `serve.test_new_engines_ui.Page.test_the_model_hosts_settings_card` — OK.
-- `tools.test_cfg7_completeness` — 15 run, OK.
-- CUDA build: configured `scratch/cuda` with `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=80 -DMAYA_ENABLE_CUDA=ON`, built `saguaro-model` at `-j6` — clean, including `app/model_host/host_main.cpp.o` and `models/glimmer/glm_model.cpp.o`. Not run.
-- HIP: configured once via `tools/hip_syntax_check.py`'s `prepare`/`run_configure` (`--rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201`, 673 entries); then `-fsyntax-only` only on the two changed files from `compile_commands.json` — both rc 0. Full 673-file sweep not run (integration's job, per brief).
-- CPU build of `saguaro-model`/`saguaro-model-fake` in `build-cpu` rebuilt clean before the fake-card tests.
+- No `serve/qfn_engine.py` change (absent from the diff); no GPU/CUDA/HIP source changed (no
+  `.cu`/`.cpp`/`.hpp`/`CMakeLists.txt` in the diff), so no CUDA build or HIP `-fsyntax-only` check
+  applies — none was run, and no GPU test binary or engine was run. No locks, threads, or stdout
+  interleaving changed; no paths outside the repo and no secrets in the diff (the `/opt/rocm` fallback
+  and `/tmp` test fixtures are pre-existing lines).
+- D-069: the second-card decision uses the `HOSTS` card count (`tools/release_gate.py:1348-1351`), not a
+  card product name.
+- The push step, if any, is satisfied by local commits per the brief (manager pushes finished branches).
 
-## GPU tests left to the manager (from REPORT lines 99-104)
+## Tests run (CPU only, one module at a time, all passing)
 
-1. Tesla P40, Glimmer/NemoChonk `"gpu": [1], "devices": [1]`: `./saguaro.sh --update` prints a real verdict, no exit 134; also cards 2,3 and AMD.
-2. CUDA and HIP build: `CUDA_VISIBLE_DEVICES=1 saguaro-model --plan --json --settings-file <config> --devices 1` prints the one line and exits 1 (the destructor half of the Glimmer fix is unreachable on the CPU build).
-3. `./saguaro.sh --gpus 0` over a 1.4.1 config of card 1 loads on card 0.
-4. Models page: switch Qwen → Glimmer → NemoChonk → Qwen; Context slider on both; answers-at-once and drafting off/on, each after restart.
+- `tools.test_start_stamp` — 14 OK
+- `tools.test_build_stamp` — 41 OK
+- `tools.test_maya_refresh_targets` — 3 OK
+- `tools.test_update_check` — 12 OK; `tools.test_shared_build_clean` — 14 OK (run separately)
+- `tools.test_maya_hip` — 67 OK; `tools.test_maya_metal` — 28 OK
+- `tools.test_setup_qwen4` — 131 OK; `tools.test_update_cli` — 86 OK
+- `tools.test_release_gate` — 224 OK
+
+## GPU tests left for the manager (not run here)
+
+- Real start after `--update` on a card (the original symptom: no rebuild on the next start).
+- A start that must build (missing/stale per-target stamp) on each backend: cuda, hip, intel, metal —
+  including the supervisor one-line warning.
+- Picture-reader rebuild at a start on a non-Metal backend, including a rebuild-after-engine-rebuild start
+  and a stale reader with missing llama sources.
+- `stock-start` on mangonel (card 0 and card 1), mortar, paul, mac, win (with a GPU).
