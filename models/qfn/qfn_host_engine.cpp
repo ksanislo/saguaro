@@ -46,6 +46,9 @@ namespace {
 class Engine final : public HostEngine {
 public:
     bool load(const std::vector<std::string>& args, int chats, std::string& err) override {
+#if defined(SAGUARO_GPU_METAL)   // (the windows there still hold the chats' state themselves, not the host's parts)
+        if (true) return err = "not on Metal yet: saguaro-qfn serves this model on a Mac", false;
+#endif
         const strata::core::OnDevice on_main(main_);
         args_ = args;   // the load may keep pointers into argv
         for (std::string& a : args_) argv_.push_back(a.data());
