@@ -6,6 +6,9 @@
 #include "saguaro/mem/part_memory.hpp"
 
 #include <cuda_runtime.h>
+#if defined(SAGUARO_GPU_METAL)
+#include "saguaro_qfn/gpu/metal.hpp"
+#endif
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -175,6 +178,10 @@ public:
 #endif
     }
     const char* name() const override { return be_->name(); }
+#if defined(SAGUARO_GPU_METAL)
+    bool recovers() const override { return true; }
+    bool recover() override { return strata::gpu::metal::recover(); }
+#endif
     // the card's PCI bus id -> sysfs' numa_node (QFN's numa_node_of_pci, engines/qfn/src/platform/numa.cpp:51)
     int numa_node(int dev) override {
 #if defined(__linux__)

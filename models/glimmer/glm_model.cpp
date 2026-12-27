@@ -370,9 +370,16 @@ public:
     DevBuf fn, win, drafts, probs;
     int max_chats = 1;   // the conversations a step may bring (cfg.parallel)
     std::atomic<bool> off{false};   // an error in it: no drafts and no context from here on, until the next load
+    bool device = false;            // ... the device's, so every chat under way goes back with it (after_fault): on again then
     void turn_off(const std::exception& e) {
-        if (!off.exchange(true))
-            std::fprintf(stderr, "glimmer: the drafter failed (%s): answers go on without drafts until the model is loaded again\n", e.what());
+        if (off.exchange(true)) return;
+        try {
+            gm::sync_dev(dev);
+        } catch (...) {
+            device = true;
+        }
+        std::fprintf(stderr, "glimmer: the drafter failed (%s)%s\n", e.what(),
+                     device ? "" : ": answers go on without drafts until the model is loaded again");
     }
     std::vector<int32_t> h_drafts;
     std::vector<float> h_probs;
@@ -2815,6 +2822,21 @@ struct GlimmerModel::Impl {
         return {};
     }
 
+    // Everything under way is dropped, not fed to the drafter: its chats go back.  The buffers, the prepared stages and the
+    // events stay - a mark is set anew before it is waited for.
+    sm::Status after_fault(const std::function<bool()>& recover) {
+        reading.reset();   // (its threads end)
+        if (!recover()) return fail("the device takes no work any more");
+        for (auto& L : step_lanes) {
+            gate.leave(L->index);
+            L->busy = false;
+            gm::events_destroy(L->ev);
+        }
+        gate.leave(-1);
+        if (drafter && drafter->device) drafter->device = false, drafter->off = false;
+        return {};
+    }
+
     sm::Status read_begin(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& rc) {
         if (reading) return fail("a read is under way");
         if (sm::Status st = check_read(row, chunk, rc); !st.ok) return st;
@@ -2919,6 +2941,16 @@ sm::Status GlimmerModel::bind(const sm::Model::BindInput& in) {
 sm::Status GlimmerModel::prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) {
     try {
         return p_->do_prefill(row, chunk, ctx);
+    } catch (const std::exception& e) {
+        return fail(e.what());
+    }
+}
+
+bool GlimmerModel::recovers() const { return p_->bound && !p_->vision_tower; }   // (a tower's encode may be on the card)
+
+sm::Status GlimmerModel::after_fault(const std::function<bool()>& recover) {
+    try {
+        return p_->after_fault(recover);
     } catch (const std::exception& e) {
         return fail(e.what());
     }

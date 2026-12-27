@@ -56,6 +56,8 @@ public:
     saguaro::model::Status prefill(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                    saguaro::model::ReadCtx& ctx) override;
     // The wide read beside the stage route's steps: it stands back between two layers while a step is in the same stage.
+    bool recovers() const override;
+    saguaro::model::Status after_fault(const std::function<bool()>& recover) override;
     bool reads_beside() const override;
     saguaro::model::Status read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                       saguaro::model::ReadCtx& ctx) override;
