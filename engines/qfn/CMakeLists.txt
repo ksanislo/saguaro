@@ -820,6 +820,15 @@ if(SAGUARO_BUILD_TESTS)
   endforeach()
   target_compile_definitions(sm61_hc_fp32_rows_gate_hip_test PRIVATE SAGUARO_USE_HIP)
 
+  # sm61_batch_gdn (one launch for every slot's recurrence): which cards and windows it takes, and that an AMD build
+  # takes none.  Header-only, no GPU
+  foreach(_gate sm61_batch_gdn_gate_test sm61_batch_gdn_gate_hip_test)
+    add_executable(${_gate} tests/kernels/sm61_batch_gdn_gate_test.cpp)
+    target_include_directories(${_gate} PRIVATE include)
+    add_test(NAME ${_gate} COMMAND ${_gate})
+  endforeach()
+  target_compile_definitions(sm61_batch_gdn_gate_hip_test PRIVATE SAGUARO_USE_HIP)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
@@ -1017,6 +1026,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
+                          src/kernels/cuda/sm61_batch_gdn.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/dmtp.cu
                           src/kernels/cuda/mtp_head2.cu
@@ -2316,6 +2326,14 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_include_directories(batch_rows_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(batch_rows_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME batch_rows_parity COMMAND batch_rows_parity)
+  # sm61_batch_gdn against the per-slot launches, bitwise, its launches counted (synthetic; exit 77 off a Pascal card)
+  if(SAGUARO_BUILD_TESTS AND SAGUARO_ENABLE_CUDA)
+    add_executable(sm61_batch_gdn_test tests/kernels/sm61_batch_gdn_test.cpp)
+    target_include_directories(sm61_batch_gdn_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(sm61_batch_gdn_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME sm61_batch_gdn_test COMMAND sm61_batch_gdn_test)
+    set_tests_properties(sm61_batch_gdn_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   add_executable(cvec_parity src/kernels/cvec_parity.cpp)
   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

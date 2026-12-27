@@ -7893,6 +7893,26 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (const auto& st : stages) { all += (long long) st->sp.chunks_read(); took += (long long) st->sp.chunks_fp32(); }
             std::fprintf(stderr, "saguaro batch: sm61_hc_fp32_rows: %lld of %lld chunks (each card's counted)\n", took, all);
         };
+        // sm61_batch_gdn: the windows by the launches their recurrence took, totals since the start;
+        // also with the setting off beside one of the switches that take the same launches
+        auto batch_gdn_note = [&] {
+            static const bool asked = strata::core::kernel_switches().sm61_batch_gdn || [] {
+                for (const char* n : {"SAGUARO_BATCH_GDN_GROUPS", "SAGUARO_BATCH_SELF_COMMIT", "SAGUARO_BATCH_ATTN_ROWS"})
+                    if (const char* v = std::getenv(n); v != nullptr && std::atoi(v) != 0) return true;
+                return false;
+            }();
+            if (!asked) return;
+            using Path = strata::core::Verifier::BatchPath;
+            long long n[Path::kPaths + 1] = {}, all = 0;
+            for (int p = 0; p <= Path::kPaths; ++p)
+                for (int k = 0; k < n_pipe; ++k) n[p] += (long long) stage_verifier(k).batch_path_count(p);
+            for (int p = 0; p < Path::kPaths; ++p) all += n[p];
+            if (all > 0)
+                std::fprintf(stderr, "saguaro batch: sm61_batch_gdn: %lld of %lld windows (each card's counted; one chat's own "
+                                     "%lld, SAGUARO_BATCH_SELF_COMMIT %lld, SAGUARO_BATCH_GDN_GROUPS %lld, a launch per slot "
+                                     "%lld), SAGUARO_BATCH_ATTN_ROWS in %lld\n", n[Path::kSm61], all, n[Path::kLone],
+                             n[Path::kSelfCommit], n[Path::kGroups], n[Path::kPerSlot], n[Path::kPaths]);
+        };
         if (stage_serve_env != nullptr && (stage_split_only || std::atoi(stage_serve_env) != 0) && n_stages > 1) {
             strata::program::ConcurrentReadSetup cs;   // the doorbells of several stages at once: the same limits
             cs.fs_slots = drive.d.fs != nullptr;
@@ -9023,6 +9043,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                              (long long) bt_rows, wall, 1000.0 * bt_rows / std::max(wall, 1e-9));
                 stage_pool_note();
                 fp32_rows_note();
+                batch_gdn_note();
                 if (spec_pipe)
                     std::fprintf(stderr, "saguaro batch: spec_pipe: %lld windows started ahead (%lld from copied text), "
                                          "%lld kept (%.0f%%)\n", sp_launched, sp_copy, sp_kept,
