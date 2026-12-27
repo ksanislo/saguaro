@@ -7124,9 +7124,9 @@ class Service:
                 # tower to read, so the request is refused by name before anything is sent)
                 if any(kind == "video" for kind, _ in media):
                     raise ValueError(f"{self.model} on the model host reads pictures, not videos")
-                raise ValueError(f"{self.model} on the model host serves no pictures (its config names no mmproj "
-                                 "file), so it cannot read images or videos: send the request without them "
-                                 "(describe the picture in text instead)")
+                why = "it reads text only on a Mac" if sys.platform == "darwin" else "its config names no mmproj file"
+                raise ValueError(f"{self.model} on the model host serves no pictures ({why}), so it cannot read "
+                                 "images or videos: send the request without them (describe the picture in text instead)")
             if self.vision is None and getattr(self.template, "hy4", False):
                 # (--vision off, a pack without the mmproj file, or no room for a picture: the engine's start says)
                 raise ValueError(f"{HY4_TEXT_ONLY} reads text only, so it cannot read images or videos: send the "

@@ -48,6 +48,14 @@ void toy_describe() {
     char* argv[] = {exe, pack, toy, fam, name, dev, zero, mode};
     CHECK(saguaro::app::host_main(8, argv, &saguaro::mem::make_host_part_memory) == 0,
           "the toy family describes on the host seat with --devices named");
+    // a build that reads no pictures: a named mmproj is refused, and nothing else is
+    saguaro::app::HostSeat text_only;
+    text_only.no_pictures = "on a Mac";
+    char mm[] = "--mmproj", file[] = "toy-mmproj";
+    char* with[] = {exe, pack, toy, fam, name, mm, file, mode};
+    CHECK(saguaro::app::host_main(8, with, &saguaro::mem::make_host_part_memory, text_only) != 0, "an mmproj is refused there");
+    CHECK(saguaro::app::host_main(8, with, &saguaro::mem::make_host_part_memory) == 0, "an mmproj is taken elsewhere");
+    CHECK(saguaro::app::host_main(8, argv, &saguaro::mem::make_host_part_memory, text_only) == 0, "text only describes as before");
 }
 
 }  // namespace

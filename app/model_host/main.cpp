@@ -60,6 +60,8 @@ int main(int argc, char** argv) {
     saguaro::app::HostSeat seat;
 #if !defined(SAGUARO_GPU_METAL)
     seat.make_picker = &make_picker;
+#else
+    seat.no_pictures = "on a Mac";
 #endif
     return saguaro::app::host_main(argc, argv, &saguaro::mem::make_device_part_memory, seat);
 #else
