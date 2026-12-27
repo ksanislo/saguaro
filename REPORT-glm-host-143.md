@@ -26,7 +26,7 @@ Also fixed: a missing header key after the first was not noticed; the context le
 - `saguaro-glm` and `saguaro-model` link with CUDA from the final sources. No symbol clash between GLM and the other engines.
   20 Glimmer kernels exist twice, in the GPU and in the CPU library; the program took the GPU ones by link order (design
   file, gap 6).
-- CPU tests pass: glm_host_pack_test (46 checks), glm_spec_test, glm_mem_route_test, glimmer_spec_test, qfn_spec_test,
+- CPU tests pass: glm_host_pack_test, glm_spec_test, glm_mem_route_test, glimmer_spec_test, qfn_spec_test,
   host_loop_test, host_place_test, host_devices_test, host_pictures_test, scheduler_test, scheduler_replay_test,
   mem_planner_test, store_test, host_e2e_py, host_fake_cards_py. These use made-up cards or other engines, not the GLM step.
 - `--plan` on the real Maya-L-IQ3_S pack with four made-up 15,945 MiB cards, split 12,23,34, two chats of 262,144 tokens:
@@ -39,6 +39,43 @@ Also fixed: a missing header key after the first was not noticed; the context le
 - `saguaro-glm` itself: its batched and pipelined steps now go through rows_pass too, so it needs a run against v1.4.2 before
   a release (same prompts, 1, 2 and 8 chats, with and without SAGUARO_GLM_SPLIT_ROWS).
 - The estimates of 512 + 448 MiB a card beside the weights, and 32 MiB more with several chats.
+
+## The review's seven faults
+
+From saguaro-q1-glm-host-review-143/REPORT-glm-host-review-143.md, each checked against this branch's code first.
+"Rule tested" means a CPU test covers the function the engine now calls; the engine itself ran nowhere.
+
+1. The last position of a full context was refused: true, fixed (host_step_fits). Rule tested. saguaro-glm's own pipelined step
+   (multi_issue) has the same limit, one token early; left as it is.
+2. The pool could take the prompt path's VRAM: only where the host sized no cache, or less was free than planned. Fixed: the pool
+   leaves 448 MiB, or more where the machine was seen to need more (host_pool_avail). No size from the host: every expert only
+   on a card known to hold them all, else the floor (pool_bytes). Rules tested.
+3. SAGUARO_GLM_RAM_GB once per card: not so. The engine counts it once for all cards (`static total, remaining` in fast_setup) and
+   each card takes its share, so 64 was 64 over four cards. What was wrong: with it set, the cards' shares were the engine's
+   and not the plan's. Now the family always hands out the shares, by the experts a card does not hold. Tested.
+4. SAGUARO_GLM_SLOW=0 and SAGUARO_GLM_EXPERT_HELPER=0 were refused after the load: true, and SAGUARO_GLM_DFLASH=0 counted as a
+   file name. All three are refused at any value before the load. Tested.
+5. Give-way without the elastic pool did nothing: true (an old ROCm, no virtual memory, SAGUARO_GLM_ELASTIC_POOL=0). Such a pool now
+   starts at the size it may keep with every chat at its longest, and give_way hands out the VRAM left free. Where the elastic
+   pool should work and its allocation fails, the load is refused with the reason. The size is tested, the giving is not.
+6. The prompt path's pinned RAM was not booked: true. It is 8.4 GiB over four cards here (chunks of 8,192 tokens), not the
+   6.4 GiB a card the review names. Booked per card, and kept out of the automatic RAM tier. Tested. Not counted: the CPU
+   lane's results while a prompt is read, up to about 1 GiB a card in the worst case.
+7. The grouped rows' buffers were not booked: true, 28 to 46 MiB a card. Booked with the engine's own formula, now one shared
+   function (same bytes as before on 20,000 random shapes). Tested.
+
+Checked: `saguaro-glm` and `saguaro-model` link with CUDA; glm_host_pack_test (73 checks), glm_spec_test, glm_mem_route_test and
+host_e2e_py pass; HIP syntax is clean on the six changed engine files and glm_model.cpp; `--plan` on the real pack is valid with the same expert slots as before (976 / 1140 / 1125 / 971).
+saguaro-glm: every changed line runs only in host mode, except the window's size, which is the same number.
+
+Needed from the merge (saguaro-q1-ports-merge-144):
+- DevicePlace::host_bytes is now RAM tier + prompt RAM. With the tier in Placement::expert_ram_bytes, keep `d.host_bytes = c.pinned`.
+- In bind(), keep the merge's use of cfg.expert_ram_bytes; keep this branch's book_prompt_ram() and the new `full` argument of
+  host_mode(). share_ram_tier() is the merge's text word for word.
+- host_main must go on passing the plan to bind() (BindInput::plan): fault 5's fix reads each card's expert_vram from it.
+
+Card tests to add: a chat stepped to the last token of its context; SAGUARO_GLM_RAM_GB=64 on four cards, the "RAM tier" lines adding up
+to 64 at most; SAGUARO_GLM_ELASTIC_POOL=0 with two chats that grow; pinned RAM after a 25,000-token read against the plan.
 
 ## Card test (4 T4, clocks locked)
 
