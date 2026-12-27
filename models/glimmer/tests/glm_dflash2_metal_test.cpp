@@ -3,6 +3,7 @@
 // where the CPU's are double, so values are held to rounding; picks and top-k indices must be equal.
 #include "glimmer/kernels/dflash2.hpp"
 
+#include "saguaro_qfn/gpu/metal.hpp"
 #include "saguaro_qfn/gpu/runtime.hpp"
 
 #include <algorithm>
@@ -287,6 +288,17 @@ static void test_rounds(bool bf16) {
         report((tag + "5 chats x" + std::to_string(want)).c_str(), wrong, 0);
         report("  their probs", w, 1e-3);
     }
+    // a buffer macOS ends: the round throws, and after recover() the same round gives the same drafts
+    gpu::metal::fail_next_submit(false);
+    std::string said;
+    try {
+        one.draft_chats(chats, m, all, hd, dfn, dpick, dprob);
+        (void) down<int32_t>(dpick, 1);
+    } catch (const std::runtime_error& e) { said = e.what(); }
+    report((tag + "a failed round throws").c_str(), said.empty() ? 1 : 0, 0);
+    report("  recover", gpu::metal::recover() ? 0 : 1, 0);
+    one.draft_chats(chats, m, all, hd, dfn, dpick, dprob);
+    report("  the round again", down<int32_t>(dpick, pick.size()) == pick ? 0 : 1, 0);
     for (void* p : dev) gpu::free_device(p);
 }
 

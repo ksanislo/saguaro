@@ -3,61 +3,44 @@
 // CUDA runtime's names.  Included once, inside namespace glimmer::kernels, before the backend's launchers.
 namespace {
 
+/// A device error: the step (or the load) fails with it, the caller decides what goes on (GlimmerDrafter::propose).
+[[noreturn]] void failed(const char* what, cudaError_t e, size_t bytes = 0) {
+    throw std::runtime_error(std::string(what) + (bytes ? "(" + std::to_string(bytes) + ")" : "") + ": " + cudaGetErrorString(e));
+}
+
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) failed(what, e);
 }
 
 void sync(const char* what, void* stream) {
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-            std::exit(1);
-        }
+        if (e != cudaSuccess) failed(what, e);
     }
 }
 
 void* xcuda_malloc(size_t bytes) {
     void* p = nullptr;
     const cudaError_t e = cudaMalloc(&p, bytes);
-    if (e != cudaSuccess || p == nullptr) {
-        std::fprintf(stderr, "glimmer::kernels::Dflash2: cudaMalloc(%zu): %s\n", bytes,
-                     cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess || p == nullptr) failed("glimmer::kernels::Dflash2: cudaMalloc", e, bytes);
     return p;
 }
 
 void xcuda_free(void* p) {
     if (p == nullptr) return;
     const cudaError_t e = cudaFree(p);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "glimmer::kernels::Dflash2: cudaFree: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess) std::fprintf(stderr, "glimmer::kernels::Dflash2: cudaFree: %s\n", cudaGetErrorString(e));   // (destructors call it)
 }
 
 void xcuda_memset(void* p, int v, size_t n) {
     const cudaError_t e = cudaMemset(p, v, n);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "glimmer::kernels::Dflash2: cudaMemset(%zu): %s\n", n,
-                     cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess) failed("glimmer::kernels::Dflash2: cudaMemset", e, n);
 }
 
 /// `src` stays alive until the stream is drained.
 void xcuda_memcpy_h2d(void* dst, const void* src, size_t n, void* stream) {
     const cudaError_t e = cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "glimmer::kernels::Dflash2: cudaMemcpyAsync(%zu): %s\n", n,
-                     cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess) failed("glimmer::kernels::Dflash2: cudaMemcpyAsync", e, n);
     sync("glimmer::kernels::Dflash2", stream);
 }
 
@@ -65,10 +48,7 @@ void xcuda_memcpy_h2d(void* dst, const void* src, size_t n, void* stream) {
 void drain(void* stream) {
     if (stream == nullptr) return;
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "glimmer::kernels::Dflash2: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess) failed("glimmer::kernels::Dflash2", e);
 }
 
 // The drafter's device scratch, per device and use: grown on demand, never shrunk (the glimmer_linear.cu
