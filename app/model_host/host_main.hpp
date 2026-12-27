@@ -54,6 +54,8 @@ struct HostSeat {
     std::unique_ptr<sample::WindowPicker> (*make_picker)(mem::PartMemory& memory, int head_dev) = nullptr;
     // serve: a card's hardware queues opened before any other use of it (null: nothing to do)
     void (*open_queues)(int dev) = nullptr;
+    // where this build reads no pictures ("on a Mac"): a config that names an mmproj is refused (null: it reads them)
+    const char* no_pictures = nullptr;
 };
 
 // The program; `memory` builds the part memory the conversations live in (the device seat in a GPU build, the
