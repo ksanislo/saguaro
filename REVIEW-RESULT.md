@@ -1,68 +1,40 @@
-# REVIEW-RESULT — ports-look-143
+MERGE-WITH-NITS
 
-VERDICT: MERGE-WITH-NITS
+Review of `git diff f0959635efeb1d864c56d20c3069cdae64cb9e9d..HEAD` (9a672370dc, 34888cee48)
+against PLAN-gl-deep-read-143.md and REPORT-gl-deep-read-143.md.
 
-Reviewed `git diff f0959635efeb1d864c56d20c3069cdae64cb9e9d..HEAD` (commits 4969a1aa33, a25e7b9a01) against
-PLAN-ports-look-143.md and REPORT-ports-look-143.md. The diff adds exactly two files:
-docs/design/NEW-FAMILY.md (191 lines, under the plan's 200 cap) and REPORT-ports-look-143.md. No code,
-CMake, config or generated file changed (serve/qfn_engine.py untouched; `git diff --name-status` confirms).
-
-Rules checked: none touched (the change is docs-only; plans/arch-next/SPEC-saguaro.md is not in this worktree)
-
-## Build / HIP / CUDA / GPU
-
-The change touches no compilable file: both added files are markdown. There is no CUDA target to build
-and no HIP file to syntax-check (no HIP part — nothing to compile), so no build was run here, per the
-brief's own condition ("when the change touches such code"). No GPU was used at any point in this review.
-No GPU tests were added or changed, so none are left to the manager beyond the existing `<family>-device`
-labels. The plan names no test module to run; none was run.
-
-## Brief checks
-
-- Correctness bugs: the deliverable is a guide; its ~120 file:line citations were spot-checked against
-  the code (model.hpp, host_main.cpp, host_loop.cpp/.hpp, host_plan.hpp, both families' CMakeLists,
-  register.cpp, glm_spec.hpp, nc_spec.hpp, glm_model.{hpp,cpp}, nc_model.{hpp,cpp}, nc_step.inc,
-  saguaro.py, serve/, families/, tools/, docs/). All resolve and support the statements, except N1 below.
-- Behaviour with the feature OFF: not applicable — no code path changed.
-- Locks / threads / stdout interleaving: not applicable — no code changed. (The doc's thread claims
-  were checked: host_loop.hpp:17-19 io-in vs run() thread; encoder thread host_loop.cpp:1100,1106-1138.)
-- Generated file: serve/qfn_engine.py unchanged.
-- Tests exercising the change: none exist or are needed for a markdown guide; the plan names no test module.
-- Paths outside the repo / secrets: none. The doc cites repo-relative paths only; no secrets.
-- D-069 (no decision by a card's product name): clean — the doc names no card product (grep for
-  T4/P40/RTX/9070 finds nothing in docs/design/NEW-FAMILY.md).
-
-## Findings
-
-### Nits (no action required to merge)
-
-- N1. docs/design/NEW-FAMILY.md:186 (section 7 item 8) cites `nc_spec.hpp:20-23` for nemochonk's state
-  parts; the parts are described at models/nemochonk/model/nc_spec.hpp:16-18 (lines 20-23 are
-  `#pragma once` and includes). The statement itself is correct against :16-18.
-- N2. docs/design/NEW-FAMILY.md:7 says "ref/ holds RULES.md only"; ref/ also holds forced-paul.out and
-  gguf-headers-nemochonk.md (REPORT-ports-look-143.md:32-34 lists all three correctly).
+Rules checked: D-069, VER-6 (no SPEC file in this worktree; D-069 checked from REVIEW-BRIEF.md)
 
 ## Plan conformance
 
 | # | Plan item | Status |
 |---|---|---|
-| 1 | Write docs/design/NEW-FAMILY.md, at most 200 lines | done (4969a1aa33; 191 lines) |
-| 2a | Every file a family has and why | done (doc section 2, table with both families' files) |
-| 2b | Every method of include/saguaro/model/model.hpp: when the host calls it, on which thread, what it must never do | done (doc section 3; every method :474-:530 covered, call sites and threads cited and verified) |
-| 2c | The order of start, plan, bind, read, step, save, give-way, stop | done (doc section 4; all eight named steps present, plus the describe+plan pairing as step 2) |
-| 2d | Where a family is named outside its folder (CMake, app/model_host, families/, serve/, saguaro.py, tools/, configs/, docs/) as a checklist with file:line | done (doc section 5; every named location checked, all citations resolve) |
-| 2e | The tests each family must have | done (doc section 6; 10 items, each cited to both families' CMakeLists and verified) |
-| 3 | Check each statement against the code | done (this review re-verified the citations; one line-range nit found, N1) |
-| 4 | List what the two families do differently without a reason | done (doc section 7; 11 differences, no reasons attributed, as the plan requires) |
-| 5 | Finish with REPORT-ports-look-143.md | done (a25e7b9a01) |
+| 1 | Cost model as a function of depth, fit to measured points, unavoidable arithmetic | done - REPORT-gl-deep-read-143.md:8-45 (fit `1.64 ms + 10.3 ns x depth`, intercept/slope split, KV-bytes and host-tier analysis) |
+| 2 | How QFN does the same; what can / cannot be ported | done - REPORT-gl-deep-read-143.md:63-74 |
+| 3 | Best three changes by expected gain at 100K/200K/380K, effort, risk, answer-preserving | done - REPORT-gl-deep-read-143.md:76-96 (ring copy, P2P read_sum, both pairs; other levers named with reasons not built) |
+| 4 | Best answer-preserving change behind an OFF switch, CPU tests, CUDA build of touched targets, HIP syntax check | done - 9a672370dc: `GLM_READ_RING_COPY` / `GLM_READ_TIMING` OFF by default, `glm_read_host_test` (257 checks), CUDA + HIP re-run by this review (below) |
+| 5 | Exact card test: commands, depths, pass criteria; per-chunk timing line behind existing switch | done - REPORT-gl-deep-read-143.md:139-151 (100K/200K/380K, bit-identical + timing criteria); timing line added at `models/glimmer/glm_model.cpp:2735` (`GLM_READ_TIMING`, OFF; there was no prior read timing switch, as the report states) |
 
-No required item is missing or deferred. No test changed from answered to refused; no assertion weakened.
-Plan constraints honoured: review and docs only (no code changed), CPU only (no GPU use), ref/RULES.md
-binds (commit per piece — two commits; no push, correctly, pushing is the manager's job).
+No required item is missing or deferred. Push is the manager's job; local commits satisfy the branch.
 
-The REPORT's four open questions are manager calls, not blockers; the report correctly wrote no BLOCKED.md.
+## Findings
 
-## Verdict
+### No correctness bugs found
 
-MERGE-WITH-NITS — the guide is accurate and complete against the plan; the two nits are a mis-cited line
-range (N1) and an imprecise statement about ref/'s contents (N2), neither affecting any technical claim.
+- Ring-copy layout is right: side records are linear from `pos0` (`glm_read_side_dst`, `models/glimmer/kernels/glm_read.hpp:41-45`) and the ring takes `pos % capacity` (`glm_read_ring_dst`, `models/glimmer/kernels/glm_read.hpp:36-40`), both at the same `fmt.ring` stride computed in `read_attention` (`models/glimmer/glm_model.cpp:2426`). `glm_ring_copy_segments` (`models/glimmer/kernels/glm_read.hpp:95-103`) produces the one/two runs for a wrap, refuses `m > capacity`, and the caller falls back to the original `glm_read_append` on refusal (`models/glimmer/glm_model.cpp:2457-2459`). The copy is enqueued on the same stream `s` after `glm_read_attn` and before the KV event, so ordering against the old append is unchanged.
+- OFF behaviour is unchanged: `ring_copy_` defaults to false and is only set in `build_read_buffers()` (`models/glimmer/glm_model.cpp:1501`); with the switch off the original `glm_read_append` into the ring runs verbatim (`models/glimmer/glm_model.cpp:2460-2462`). The timing line prints only when `GLM_READ_TIMING=1`, from `read_end` after workers join (`models/glimmer/glm_model.cpp:2730-2736`) - no lock nesting, no concurrent stdout interleaving.
+- Switch predicate `v[0] == '1'` matches the pre-existing `GLM_TP_FUSE` convention (`models/glimmer/glm_model.cpp:286`).
+- No generated file touched (`serve/qfn_engine.py` absent from the diff); no paths outside the repo, no secrets, no new decision by card product name (D-069: the only T4 mentions are pre-existing comments at `models/glimmer/glm_model.cpp:89,92`).
+
+### Nits (non-blocking)
+
+1. `models/glimmer/tests/glm_read_host_test.cpp:99-101` - the ring-view check verifies only the first byte of each copied record. The slot-for-slot copy loop above it (`models/glimmer/tests/glm_read_host_test.cpp:67-78`) checks full strides, so coverage is adequate, but the view check could assert the whole stride cheaply.
+2. `models/glimmer/kernels/glm_read.hpp:107` - `glm_read_timing_on` accepts any value starting with `1` (`"10"`, `"1x"`). Consistent with the existing `GLM_TP_FUSE` pattern, so not a defect; note only.
+3. The device `d2d_async` copy path itself is compile-checked only; its bit-identical claim rests on the deterministic quantiser, and the card test in the report (step 2, bit-identical first tokens/logits) is the real proof. This is plan-sanctioned: the plan is CPU-only and the manager runs the cards. The timing line, the fallback, and the segment math are all exercised on CPU.
+
+## Verification run by this review (no GPU)
+
+- CPU configure `scratch/review-cpu` (`-DMAYA_ENABLE_CUDA=OFF -DMAYA_BUILD_TESTS=ON`): `glimmer_model` and `glm_read_host_test` built clean; `glm_read_host_test` - 257 checks passed.
+- CUDA configure `scratch/review-cuda` (`-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75 -DMAYA_BUILD_TESTS=ON`): `glimmer_model` and `glm_read_host_test` built with `-j 6` - `glm_model.cpp` and `kernels/glm_read.cu` compiled; `glm_read_host_test` - 257 checks passed.
+- HIP: configured once via `tools/hip_syntax_check.py`'s own configure functions (`--rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201`), then `-fsyntax-only` from `compile_commands.json` for the changed files with a HIP part: `models/glimmer/glm_model.cpp` and `models/glimmer/kernels/glm_read.cu` (which includes the changed `glm_read.hpp`) - both pass. `tests/glm_read_host_test.cpp` has no HIP entry (HIP configure builds no tests) and needs no HIP check; `CMakeLists.txt` is build-system only.
+- No GPU runs: no CUDA/HIP test binaries, no engine, no `nvidia-smi`. Card test left to the manager exactly as the report names it.
