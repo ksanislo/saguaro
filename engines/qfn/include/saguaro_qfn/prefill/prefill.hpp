@@ -412,6 +412,19 @@ public:
     /// SAGUARO_LAYER_PAUSE (default on): whether `run` honours a layer pause at all - OFF, the check, the
     /// row copies and the resume all stay untouched and the read behaves exactly as before P125j.
     static bool layer_pause_wanted();
+    /// qfn-read-stop-144: a CANCELLED read (the stop flag - one chat's request gone, or a quit; not a
+    /// give-way, which keeps its chunk) ends BETWEEN two layers of a chunk, at the layer pass's end (the
+    /// P125j pause's own place), as the between-chunk stop ends it: `stopped_at()` the CUT chunk's first
+    /// token, `run` returning true once the later stages have drained - the state stands at the last chunk
+    /// every stage finished and nothing of the cut chunk counts. Checked at the end of every layer pass of
+    /// a SOLO run (no queued job, no batched chunk, no handed-off rows, no picture rows, no looped core).
+    /// The chunk's top saves the session's GDN state and the stop puts it back (verify.cpp's
+    /// spec_commit/spec_rollback's own save-and-restore), so the next run reads the cut chunk again from
+    /// its first layer over the state the chunk before it left and the chat's next answer equals an
+    /// undisturbed one (read_cancel.hpp). Unset: the plain between-chunk stop, byte-identical to before.
+    /// The model host arms it from ReadPath (SAGUARO_READ_STOP_LAYER, off until measured); a resumed
+    /// chunk keeps the pause's bookkeeping and its cancel stays a chunk's stop.
+    std::function<bool()> cancel_between_layers;
     /// Where the last `run` (or one a park handed back) paused between two layers: the paused chunk's
     /// first token as an ABSOLUTE position, the first layer it did not read, and the chunk's token count;
     /// -1 / -1 / 0 when it did not pause.
@@ -570,6 +583,11 @@ private:
     std::string mh_logged_;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
+    /// qfn-read-stop-144: the session's GDN state as the chunk's first layer ran (cancel_between_layers' save);
+    /// a cancel taken between two layers of the chunk puts it back, so the cut chunk counts for nothing.
+    /// Allocated on the first armed run's first chunk (verify.cpp's spec_gdn_ pattern), freed with release().
+    void* cancel_gdn_ = nullptr;
+    uint64_t cancel_gdn_bytes_ = 0;     ///< the save's size as allocated (0: none - it did not fit, the stop stays between chunks)
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
     bool force_single_ = false, force_planned_ = false;
