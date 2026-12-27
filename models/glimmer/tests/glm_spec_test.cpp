@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -158,6 +159,17 @@ int main() {
         CHECK(ls.kv_global_int4 == KV_GLOBAL_PER_CELL && ls.kv_local_fixed == KV_LOCAL_FIXED &&
                   ls.drafter_kv_fixed == DRAFTER_KV_FIXED && ls.drafter_taps_bytes == DRAFTER_TAPS,
               "the loader's state figures match the plan's table at the tiny geometry");
+
+        // ---- (gl-edit-reuse-144) restore points: SAGUARO_HOST_POINTS sets point_every to Qwen's grid,
+        // and stays off until measured (ref/RULES.md) ----
+        {
+            CHECK(s.point_every == 0, "off until measured: a read keeps no restore points by default");
+            setenv("SAGUARO_HOST_POINTS", "1", 1);
+            const sm::ModelSpec on = sg::describe(p);
+            unsetenv("SAGUARO_HOST_POINTS");
+            CHECK(on.point_every == 16384, "on: Qwen's grid (qfn_spec.hpp's point_every)", (long long) on.point_every);
+            CHECK(sg::describe(p).point_every == 0, "off again: the switch reads the process's environment");
+        }
 
         // ---- the model file alone: no drafter, so no dflash capability and no drafter state ----
         {

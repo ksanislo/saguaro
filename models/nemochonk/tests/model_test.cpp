@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -443,6 +444,13 @@ static void registry() {
     bool any_mtp = false;
     for (const auto& p : s2.state) any_mtp |= p.name == "mtp_h" || p.name == "kv.7";
     CHECK(s2.caps.drafts.empty() && !any_mtp, "drafter off: its parts left the declaration");
+    // (gl-edit-reuse-144) restore points: SAGUARO_HOST_POINTS sets point_every to Qwen's grid, and stays
+    // off until measured (ref/RULES.md)
+    CHECK(s.point_every == 0, "off until measured: a read keeps no restore points by default");
+    setenv("SAGUARO_HOST_POINTS", "1", 1);
+    const sm::ModelSpec sp = fam->describe(cfg);
+    unsetenv("SAGUARO_HOST_POINTS");
+    CHECK(sp.point_every == 16384, "on: Qwen's grid (qfn_spec.hpp's point_every)", (long long) sp.point_every);
     cfg.pack = "/nonexistent.gguf";
     const sm::ModelSpec s3 = fam->describe(cfg);
     CHECK(s3.info.family == "nemochonk" && s3.state.empty(), "the empty spec");
