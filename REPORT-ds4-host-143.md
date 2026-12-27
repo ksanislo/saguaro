@@ -109,7 +109,7 @@ the rule, not that the engine calls it: that needs a card. All 47 CPU tests pass
 
 ### What the merge must know (saguaro-q1-ports-merge-144)
 
-- It has my branch up to 9f2092becb; this round's commits are on top. A trial merge with its 71767c574c conflicts in two places
+- It has my branch up to 9f2092becb; this round's commits are on top. A trial merge with its 1eb0fcc5f2 conflicts in two places
   only: `src/ds4/ds4_model.hpp` (new `Options` fields on both sides: keep all) and `ds4_pack_test.cpp` (its line on
   `expert_ram_bytes` replaces mine on `cache_rest_in_ram`; the new checks below it stay).
 - Its one booking of the experts' RAM is what this port needs; nothing more is asked for there. `host_bytes` stays without experts.
