@@ -160,8 +160,9 @@ class HipSetupTests(unittest.TestCase):
 
     def test_a_one_card_config_keeps_its_card_through_the_hip_picker(self):
         """1.3.11 hotfix (mortar, 9070 XT + an iGPU): a setup again with --yes on a single-card HIP config keeps
-        the card - as a.gpu, an int, not a.gpus "0", which the check's --gpus branch (the split's) refused with
-        "runs on one GPU or splits the model across two or more" (len(want) < 2).  No flag, and --gpu 0 given."""
+        the card - as a.gpu, an int, the shape from before host-small-144 item 1, when the check's --gpus branch
+        (the split's) refused "0" with "runs on one GPU or splits the model across two or more" (len(want) < 2);
+        a lone --gpus "0" passes since (test_a_lone_gpus_names_one_card).  No flag, and --gpu 0 given."""
         self.a.gpu = None
         maya.keep_config_gpus(self.a, {"gpu": [0]})
         self.assertEqual((self.a.gpu, self.a.gpus), (0, None))
@@ -171,6 +172,15 @@ class HipSetupTests(unittest.TestCase):
         maya.keep_config_gpus(self.a, {"gpu": [1]})
         self.assertEqual((self.a.gpu, self.a.gpus), (0, None))
         self.assertEqual(maya.check_pc(self.a)["gpus"], [self.gpus[0]])
+
+    def test_a_lone_gpus_names_one_card(self):
+        """host-small-144 item 1: a CUDA build takes --gpu 0 and --gpus 0 alike; the HIP check took a lone card
+        only through --gpu (its --gpus branch was the split's).  Both shapes now pick that card alone."""
+        self.a.gpu = None
+        self.a.gpus = "0"
+        self.assertEqual(maya.check_pc(self.a)["gpus"], [self.gpus[0]])
+        self.a.gpus = "1"
+        self.assertEqual(maya.check_pc(self.a)["gpus"], [self.gpus[1]])
 
     def test_a_two_card_config_keeps_both_cards(self):
         """The multi-card keep, as before: a.gpus, through the split's branch (the larger card first)."""
