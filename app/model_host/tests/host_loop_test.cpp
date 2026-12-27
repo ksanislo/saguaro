@@ -613,6 +613,16 @@ void recover_cases(bool device) {
         r->run();
         CHECK(r->ev.s[0].finish == "error" && r->ev.s[1].finish == "error" && !r->ev.lost_msg.empty() && r->mem->recoveries == 1);
     }
+    {   // ... and where nothing recovers (CUDA, HIP) it is the end, not a wait for ever
+        toy::faults() = toy::Faults{};
+        auto r = rig(2, 0, false);
+        r->submit(0, p1, 20);
+        r->run();
+        toy::faults().lost = true;
+        r->submit(1, p2, 20);
+        for (int i = 0; i < 2000 && !r->loop->idle(); ++i) r->loop->step();
+        CHECK(r->ev.s[1].finish == "error" && !r->ev.lost_msg.empty() && r->mem->recoveries == 0 && r->loop->stats().held == 0);
+    }
     {   // the device fails while a chat gets its memory, or comes back from RAM: no wait for memory that is there
         toy::faults() = toy::Faults{};
         auto r = rig(2, 0, false);

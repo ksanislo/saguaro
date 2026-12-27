@@ -785,7 +785,7 @@ double HostLoop::hold_due() const {
 }
 
 void HostLoop::hold(Row& r, const std::string& what) {
-    if (keeps_undo() && device_lost()) {   // (not the memory: what the device refuses after a fault looks the same)
+    if (window_ && device_lost()) {   // (not the memory: what the device refuses after a fault looks the same)
         if (!go_on(what)) end_lost(what);
         return;
     }
@@ -962,7 +962,8 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
     if (!store_.ensure_cells(*r.rec, std::min(room + max_width_, store_.config().max_cells), err)) {
         if (store_.short_of_memory()) return hold(r, err), false;
         worked = true;
-        if (!go_on(err)) fail(r, err, false);
+        if (go_on(err)) return false;
+        device_lost() ? end_lost(err) : fail(r, err, false);
         return false;
     }
     r.hold.clear();
