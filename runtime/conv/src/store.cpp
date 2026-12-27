@@ -2622,22 +2622,65 @@ double Store::exit_save_s() const {
 
 void Store::save_all(bool under_way_only) {
     if (cfg_.dir.empty()) return;
-    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(exit_save_s());
     std::vector<Record*> by_use;
     for (Record* r : recs_)
-        if (!under_way_only && !r->fed.empty() && r->tier != Tier::file) by_use.push_back(r);
-    std::sort(by_use.begin(), by_use.end(), [](const Record* a, const Record* b) { return a->stamp > b->stamp; });
+        if (r->save) by_use.push_back(r);   // (a save under way from before: waited for either way)
+    if (!under_way_only) {
+        for (Record* r : recs_)
+            if (!r->save && !r->fed.empty() && r->tier != Tier::file) by_use.push_back(r);
+        std::sort(by_use.begin(), by_use.end(), [](const Record* a, const Record* b) { return a->stamp > b->stamp; });
+    }
+    size_t current = 0;
     for (Record* r : by_use) {
         std::string err;
-        if (!begin_save(*r, err)) std::fprintf(stderr, "[host] save: %s\n", err.c_str());
+        if (!begin_save(*r, err)) {
+            std::fprintf(stderr, "[host] save: %s\n", err.c_str());
+            continue;
+        }
+        if (!r->save) ++current;   // (its file is current already)
     }
+    std::vector<std::shared_ptr<Save>> saves;
+    for (Record* r : recs_)
+        if (r->save) saves.push_back(r->save);
     auto open = [&] { return std::count_if(recs_.begin(), recs_.end(), [](const Record* r) { return r->save != nullptr; }); };
-    while (open() && std::chrono::steady_clock::now() < end)
+    const auto t0 = std::chrono::steady_clock::now();
+    const double idle_s = cfg_.exit_idle_s > 0 ? cfg_.exit_idle_s : 20.0;
+    const double say_s = cfg_.exit_say_s > 0 ? cfg_.exit_say_s : 10.0;
+    uint64_t seen = 0;
+    auto last_move = t0, last_say = t0;
+    bool idle_end = false;
+    if (cfg_.exit_say && !saves.empty()) cfg_.exit_say(exit_save_budget_s(io_->owed(), io_->rate()));
+    for (size_t left = open(); left;) {
+        const auto now = std::chrono::steady_clock::now();
+        uint64_t cur = 0;
+        for (const std::shared_ptr<Save>& s : saves) cur += s->written.load();
+        if (cur > seen) seen = cur, last_move = now;
+        if (std::chrono::duration<double>(now - last_move).count() >= idle_s) {
+            idle_end = true;
+            break;
+        }
+        if (cfg_.exit_say && std::chrono::duration<double>(now - last_say).count() >= say_s) {
+            last_say = now;
+            cfg_.exit_say(exit_save_budget_s(io_->owed(), io_->rate()));
+        }
         if (!service(SIZE_MAX)) io_->wait_change(0.01);
-    if (const auto left = open()) {
-        std::fprintf(stderr, "[host] the exit save's time is over: %lld conversations stay as last saved\n", (long long) left);
-        for (Record* r : records()) claim(*r);
+        left = open();
     }
+    if (idle_end)
+        for (Record* r : records()) claim(*r);
+    size_t in_set = 0, left = 0;
+    for (const Record* r : recs_) {
+        if (r->fed.empty() || r->tier == Tier::file) continue;
+        ++in_set;
+        if (r->dirty) ++left;
+    }
+    if (saves.empty() && !current && !left) return;   // (no conversation of it: no line)
+    const size_t saved = in_set > current + left ? in_set - current - left : 0;
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[host] the exit save ended after %.1f s: %zu chats saved, %zu current already, %zu left", took, saved,
+                 current, left);
+    if (idle_end && left) std::fprintf(stderr, " - nothing was written for %.0f s; they stay as last saved", idle_s);
+    std::fprintf(stderr, "\n");
 }
 
 }  // namespace saguaro::conv
