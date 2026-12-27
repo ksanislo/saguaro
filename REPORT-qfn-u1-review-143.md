@@ -118,4 +118,64 @@ the answer to "can the compiler still keep it in a register":
 Verdict: no expected codegen regression; consistent with the unit report's "Reasoned, not measured: the card
 test's speed step decides." (The card test's speed step is owed - see the report's last section.)
 
-(continued - steps 3-4 below)
+## Step 3 - the host code behind SAGUARO_QFN_HOST
+
+### Off
+- Compile switch off (`SAGUARO_QFN_HOST` CMake option, default OFF): no `saguaro_qfn_host` target, nothing linked
+  into `saguaro-model`, no `SAGUARO_QFN_HOST_ENGINE`, so `app/model_host/main.cpp` never calls `set_host_engine`
+  and `host_engine()` stays null (CMakeLists.txt:4043-4046, main.cpp:26-29). Env switch off: `bind()` refuses by
+  name (qfn_model.cpp:89-91) and the LegacyDriver path serves QFN, as before. `CudaStep::window_commit`'s new body
+  (step_cuda.cpp:69-74) and `Verifier::device_logits` (verify.hpp:140-144) are reachable only from the host path -
+  the one other `window_commit` caller (verify.cpp:4378) is inside `#if defined(SAGUARO_GPU_METAL)` - so no
+  existing behaviour changes.
+- **Not exactly today's path in one respect:** `describe_config()` now sizes the spec's weights
+  (`size_weights`, qfn_spec.hpp:292-327 - opens the pack's GGUF, fills the `must`/`experts` bytes that were 0 at
+  the base). It runs at registration (`register_family(kFamily, &describe_config, ...)`, register.cpp:15) and in
+  `QfnModel::Impl`'s constructor (qfn_model.cpp:32) with or without the switch - the family's declared byte counts
+  change on every build, and ref/RULES.md:7 says "Every change behind its own switch, OFF until measured". The
+  sizing is inert for serving (bind() still refuses with the switch off) but it is a visible, unswitched change.
+  Also `bind()`'s refusal message differs from the base's MU-6 text (behaviour identical), and the `qfn_model`
+  library now compiles `qfn_host.cpp` (inert when off). `size_weights` itself: `std::atoll(t.name.c_str() + 4)`
+  (qfn_spec.hpp:303) classifies any `blk.<l>` tensor with `l >= n_layers` as drafter - a file with more `blk`
+  layers than the geometry would misprice them; a negative `l` would index `layer[]` out of bounds (no real GGUF
+  does that). Minor.
+- `saguaro-qfn` itself has no switch - it always runs the moved load (the unit's point; step 1 found it faithful).
+
+### On (`SAGUARO_QFN_HOST=1`, GPU build with `-DSAGUARO_QFN_HOST=ON`)
+- **Two chats:** `bind()` refuses `--parallel > 1` (qfn_model.cpp:97) and any card but 0 (:95); `HostLoop` drives
+  `lanes() == 1` (model.hpp:497 default, clamped at host_loop.cpp:185). One `QfnModel`, two conversations:
+  `hold()` (qfn_model.cpp:36-50) - a request at pos 0 **resets the session and takes it over** (the first
+  conversation's session is gone, silently), a continuation of another conversation at its position is refused by
+  name (G4: state parts unbound). Interleaved chats therefore cannot be served; sequential ones can. Two
+  `QfnModel` instances would each load the full pack onto card 0 - the second bind fails in the engine's OOM
+  wait. The unit's text says "one greedy chat"; the silent pos-0 takeover is worth naming in it.
+- **A stop:** `prefill()` checks the flag at 4-token window boundaries and returns `stopped` with `done = at`,
+  keeping the completed prefix (qfn_model.cpp:137-142; the CPU test covers `done == 4`). `decode()` never reads
+  the flag - one token always completes; the host cancels at the step boundary (host_loop.cpp:272, 341). A window
+  that fails leaves `pos == -1` (`run()`, qfn_model.cpp:53) so the conversation can only start over from pos 0 -
+  conservative, and commented as such.
+- **A too long prompt:** no host-side check against `max_context`. The session is carved with it
+  (`window_init(..., st.options->max_context, ...)`, qfn_host_engine.cpp:60); a prompt past it fails when the
+  session's growth is refused (`window_run` -> `err` -> `Status::fail`) - a clean refusal is expected but
+  untested: no card run exists, the bench uses short prompts, and the unit's text says "Short prompts only". The
+  prompt pipe (the engine's real prefill path) is Unit 2; until then prompts go through 4-token decode windows
+  (`kHostWindow`, qfn_host.hpp:33) - 2K tokens is 512 window runs. Slow, and the report says so.
+- **No memory:** at load, the engine's OOM retry (`arena_malloc_wait`, qfn_engine.cpp:540-577) sleeps 500 ms per
+  round inside `bind()` - the host thread blocks for the whole wait before `Status::fail`. At run time: expert
+  pool failure (`d.failed`, qfn_host_engine.cpp:92), non-finite logits (:93) or a CUDA error all become
+  `Status::fail`. There is no elastic K/V and no tier give-way on this path (the file's header comment says so) -
+  a conversation that grows past its carve fails instead of giving way.
+- **Process-wide side effects (see F2):** `load_args` installs the five fatal-signal handlers plus SIGUSR1,
+  `async_log_install()` and `setvbuf(stdout, _IONBF)` inside the host process (qfn_engine.cpp:596-615), and the
+  two `std::exit(2)` parse sites remain (unreachable from `host_args()`'s well-formed pairs today).
+- **Teardown order is right:** `Engine`'s members (qfn_host_engine.cpp:111-116) destroy `ver_`/`step_` before
+  `engine_`, so the window never outlives the state it points into; a failed `load()` destroys the partial
+  `LoadState` (CUDA resources) with the `Engine`. `bind()` twice is unguarded (the old engine is destroyed, a new
+  one loaded) - the host binds once; noted.
+- **The switch is logged** (qfn_model.cpp:118, "[host] SAGUARO_QFN_HOST=1: ...") - ref/RULES.md:7's one line.
+- `logits()`'s on-device path (qfn_host_engine.cpp:97-103) copies with `cudaMemcpyDeviceToDevice` from the
+  verifier's card logits into `w.rows`; correct for `Where::kDevice`, and for `Where::kUnified` the dst is
+  managed memory - a D2D copy onto a managed pointer works under UVA but is outside the strict API contract.
+  `Where::kHost` goes through `window_copy_logits`. Minor portability note, Linux-only target today.
+
+(continued - step 4 below)
