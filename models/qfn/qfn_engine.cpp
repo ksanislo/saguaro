@@ -106,6 +106,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/core/kv_ctx_guarantee.hpp"  // paul-kv-180k (CTX-3): the configured context's K/V guaranteed at load
 #include "saguaro_qfn/core/host_grow_room.hpp"   // paul-oom-140b6: the grow's reserve, the tier registration, the host guarantee
 #include "saguaro_qfn/core/settings_file.hpp"   // P3 (p3-engine-settings; CFG-1, CTX-7): --settings-file's reader
+#include "saguaro_qfn/core/sm61_batch_notes.hpp"   // batch-line-144 step 1: the two decode window settings' load line (both binaries, this load)
 #include "saguaro_qfn/core/recorded_facts.hpp"  // gate-plan-precheck (Ken 12-19): --facts / --dump-facts's recorded facts
 #include "saguaro_qfn/core/load_plan.hpp"       // p3-plan-at-load (CTX-3, CTX-3a, MEM-4, ERR-12): the plan at load's verdict, lines and constants
 #include "saguaro_qfn/core/memory_modes.hpp"    // p3-memory-modes (1.4 P3 item 8; MEM-11, CTX-7, D-008, D-020, D-041): the memory modes' glue - the mode, the dedicated load's byte plan, the pin's verdict (ok -> dedicated; failed -> pin_failed: the load continues shared, D-041), the lines
@@ -5383,6 +5384,17 @@ int QfnEngine::load_tiers() {
                                  "card (setup does: START-HERE.bat --setup)\n", name, p.major, p.minor, e.c_str());
             return 1;
         }
+        // batch-line-144 step 1: the two decode window settings (sm61_batch_gdn, sm61_batch_attn) said at the
+        // session's end only (generate.cpp's batch_gdn_note / batch_attn_note - and on the model host perhaps
+        // never).  Each that is ON says here, at the load, what it takes or why it does not (the wrong card, an
+        // off dependency, an AMD build); each left off says nothing.  This load is the one place both
+        // saguaro-qfn (generate.cpp's main) and the model host (SAGUARO_QFN_HOST's in-process engine) go
+        // through, so one call serves both.  The session's end still reports the windows taken.
+        for (const std::string& note :
+             strata::core::sm61_batch_load_notes(o.settings.switches,
+                                                 named ? strata::cc_major_of(p.major) : 0,
+                                                 named ? strata::cc_minor_of(p.minor) : 0))
+            std::fprintf(stderr, "saguaro generate: %s\n", note.c_str());
     }
     strata::core::ArenaExpertSource& arena_src = state_.arena_src.emplace();
     strata::core::ExpertSource*& srcp = state_.srcp = nullptr;
