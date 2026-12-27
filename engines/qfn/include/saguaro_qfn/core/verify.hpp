@@ -256,6 +256,10 @@ public:
     //
     // `init_slots` once after `init` (S <= max_t); a layer split's stages each get their own sessions.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+    /// Metal under the model host (Step::window_slot_adopt / _settle): the slot works on the memory its session points at;
+    /// settled, that memory holds the whole state.  Elsewhere the kernels write there at once: nothing to do.
+    bool slot_adopt(int slot, int64_t cells, bool fresh, bool clear, std::string& err);
+    bool slot_settle(int slot, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
     /// The device addresses of `slot`'s session changed (its arrays grew elsewhere, or it holds another conversation):
     /// the batch graphs with a row of it are captured again.  No window or deferred commit of the slot may be pending.

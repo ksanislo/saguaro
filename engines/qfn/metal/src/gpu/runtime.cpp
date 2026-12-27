@@ -867,6 +867,13 @@ double units_per_buffer(Stream st) { return kTargetMs / S(st)->tl->unit_ms; }
 Stats stats() { return rt().stats; }
 void fail_next_submit(bool silent, int code) { rt().fail_code = code, rt().fail_next = silent ? 2 : 1; }
 
+Place locate(const void* p) {
+    size_t off = 0;
+    const Alloc* a = find(p, &off);
+    if (a == nullptr || a->purged || a->cpu == nullptr) return {};
+    return {a->buf, off, a->bytes - off, a->cpu + off};
+}
+
 bool recover() {
     Runtime& r = rt();
     device_synchronize();   // (what was sent before and after the failed buffer ends first)

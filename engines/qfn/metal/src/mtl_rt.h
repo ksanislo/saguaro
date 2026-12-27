@@ -27,6 +27,7 @@ struct Buffer {
     // a buffer longer than maxBufferLength: overlapping chunks every `stride` bytes (see Context::wrap)
     std::shared_ptr<std::vector<void*>> chunks;
     size_t stride = 0;
+    size_t at = 0;            // a view: where it starts in `handle`, which somebody else owns (never freed here)
     // MU-1: who holds these bytes in the Ledger (the allocating call names it; a rewrap keeps it, the free
     // un-records it).  Owner::other: the route's default for a caller that names none.
     saguaro::mem::Owner owner = saguaro::mem::Owner::other;

@@ -179,6 +179,7 @@ std::string spec_identity(const model::ModelSpec& spec, const std::string& pack)
         s += "|" + p.name + ":" + std::to_string(p.bytes_per_cell) + ":" + std::to_string(p.fixed_bytes) + ":" +
              std::to_string((int) p.tiers) + (p.blocks > 1 ? ":b" + std::to_string(p.blocks) : "") +
              (p.unit > 1 ? ":u" + std::to_string(p.unit) : "");
+    if (!spec.state_order.empty()) s += "|order:" + spec.state_order;
     return s;
 }
 

@@ -133,6 +133,7 @@ public:
                               &st.stages[i]->ss});
         room_note("before the chats' seats");
         if (!seats_.init(*st.g, stages, parts, seats, st.options->max_context, err)) return false;
+        seats_.works_beside = kOneOpenWindow;
 #if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
         seats_.grows = [this] { (void) pipe_.drain(); };   // (a map and its zero fill go behind the steps' commands on AMD)
 #endif
@@ -203,8 +204,16 @@ public:
     bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
     bool settle(uint64_t conv, std::string& err) override {
         const strata::core::OnDevice on_main(main_);
-        if (!pipe_.settle(conv, err) || (drafts_ && !drafts_->idle(conv, err))) return false;
+        if (!pipe_.settle(conv, err) || (drafts_ && !drafts_->idle(conv, err)) || !stands_in_parts(conv, err)) return false;
         profile_due();
+        return true;
+    }
+    // The host copies the parts next (a restore point, a park): Metal's window keeps some of the state beside them.
+    bool stands_in_parts(uint64_t conv, std::string& err) {
+        const int seat = seats_.seat_of(conv);
+        for (size_t k = 0; seat >= 0 && k <= engine_.state().stages.size(); ++k)
+            if (!stage_ver(k).slot_settle(seat, err)) return false;
+        if (seat >= 0) seats_.settled(seat);
         return true;
     }
     void on_host() {
@@ -238,7 +247,10 @@ public:
         const strata::core::OnDevice on_main(main_);
         on_host();
         pipe_.clear_host_core();
-        return read_ ? read_->read(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
+        if (!read_) return Status::fail("qfn: prefill: not bound");
+        const Status s = read_->read(row, chunk, ctx);
+        std::string err;
+        return !s.ok || stands_in_parts(row.conv, err) ? s : Status::fail("qfn: prefill: " + err);
     }
     Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         const strata::core::OnDevice on_main(main_);
@@ -277,6 +289,8 @@ public:
     bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) override {
         const strata::core::OnDevice on_main(main_);
         if (!seats_.bind(row, out, err)) return false;
+        for (size_t k = 0; k < out.stages.size(); ++k)
+            if (!stage_ver(k).slot_adopt(out.seat, out.cells, out.fresh, out.clear, err)) return !(out.lost = true);
         LoadState& st = engine_.state();
         int dev = 0;
         const auto room = [this](int d, uint64_t more) { if (const uint64_t n = short_of(d, more); n > 0) (void) give_way(d, n); };

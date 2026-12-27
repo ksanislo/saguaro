@@ -42,6 +42,8 @@ bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& 
 bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                      std::string& err);
 bool window_commit_rows(void* w, const int* keep, std::string& err);
+bool window_slot_adopt(void* w, strata::core::SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err);
+bool window_slot_settle(void* w, const strata::core::SessionState& ss, std::string& err);
 const float* window_logits_row(void* w, int t);
 // the prompt read (prefill.cpp's block)
 bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int64_t max_cells,
@@ -114,6 +116,12 @@ bool MetalStep::window_run_rows(void* w, const int* slot, int S, const int32_t* 
 }
 bool MetalStep::window_commit_rows(void* w, const int* keep, std::string& err) {
     return strata::metal_engine::window_commit_rows(w, keep, err);
+}
+bool MetalStep::window_slot_adopt(void* w, SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err) {
+    return strata::metal_engine::window_slot_adopt(w, ss, cells, fresh, clear, err);
+}
+bool MetalStep::window_slot_settle(void* w, const SessionState& ss, std::string& err) {
+    return strata::metal_engine::window_slot_settle(w, ss, err);
 }
 
 // -- the prompt read --

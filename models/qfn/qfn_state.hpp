@@ -48,6 +48,8 @@ struct RowState {
     // memory, captured graphs) is built again.  A conversation that takes a seat over the same memory (StatePart::in_place) keeps it.
     uint64_t version = 0;
     bool lost = false;                                        // a refused hold(): its cells may be half moved
+    int64_t cells = 0;                                        // what its parts hold
+    bool fresh = false, clear = false;                        // another state than the seat last saw; a new sequence
 };
 
 // `n` prompt tokens of one conversation from `pos` on through the decode windows, all kept; the last one's logits to `dst`.
@@ -84,6 +86,10 @@ public:
     // The card windows of a streamed K/V hold what the call reaches (`end` cells, in steps); false: a card is short, `dev`.
     // `room`: called before a card's windows take that many bytes more.
     bool fit_window(const RowState& row, int64_t end, int& dev, const std::function<void(int dev, uint64_t bytes)>& room = {});
+    // The engine keeps some of a bound state beside its parts until settled() (Metal's window): a conversation that lost its
+    // seat before that has old parts, and bind() says so unless a restore point was put back since.
+    bool works_beside = false;
+    void settled(int seat);
     std::function<void()> grows;                              // before a seat's own arrays take card memory (unset: nothing)
     bool bind(const SeqView& row, RowState& out, std::string& err);
 
@@ -93,6 +99,7 @@ public:
     // What stand() would keep in the "seq" part, the state left as it is (a restore point of a read under way).
     SeqState seq_at(const RowState& row, int64_t pos, std::span<const int32_t> tail);
     int64_t standing(const RowState& row) const;
+    int seat_of(uint64_t conv) const;                         // -1: the conversation has none
 
     // The bound state's RoPE level, kept in its parts at once (YaRN: 1).
     void set_level(const RowState& row, int level);
