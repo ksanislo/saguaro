@@ -100,6 +100,8 @@ said nothing.)
   device's owner read, the freed slot marked in both, both uploaded) and the call ends with the
   error - `encode_image` returns false, `vreclaim` returns false (the serve loop already prints
   "ERR <what>" for both, ling_main.cu:2129-2138); the slots stay free for the next request's misses.
+  When the picture's own encode also failed, its error stays first and the read failure is said
+  beside it.
 
 No switch: this is a failure-path correctness fix - the success path is bit-identical, there is
 nothing to measure, and a switch that turned the fix off would re-enable silent wrong answers
