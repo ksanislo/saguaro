@@ -1115,19 +1115,17 @@ void HostLoop::reads_ended(model::Status st) {
     over.swap(reading_);
     reading_.reserve(over.capacity());
     const uint64_t faults = fault_no_;
-    // several parts of one read refused for card memory: the first parks a chat, the rest try again before they park
-    // one too (the first may have made the room for all of them)
+    // several parts of one read refused for card memory: once one has parked a chat, the rest try again before they park
+    // one too (it may have made the room for all of them); where none could be parked each waits by itself
     bool gave = false;
     for (size_t i = 0; i < over.size() && fault_no_ == faults; ++i) {   // (a failed call: a part's own refusal, or that it was left out, counts first)
         const bool own = i < parts_.size() && (st.ok || !parts_[i].st.ok || parts_[i].st.stopped);
         if (over[i].over || !over[i].row->used) continue;
         const model::Status& s = own ? parts_[i].st : st;
-        if (gave && !s.ok && s.waits && !device_lost() && !ended) {
-            over[i].row->hold.clear();
-            continue;
-        }
+        const bool refused = !s.ok && s.waits && !ended && !over[i].row->cancel;
+        if (gave && refused && !device_lost()) continue;   // (its hold as read_ready left it: tried again at once, the same wait)
         read_ended(over[i], s, ended);
-        if (!s.ok && s.waits && !device_lost()) gave = true;
+        gave |= refused && over[i].row->used && !over[i].row->hold.waiting;
     }
 }
 
