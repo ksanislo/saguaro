@@ -467,6 +467,7 @@ bool Store::pinned(size_t i) const {
 bool Store::host_room(size_t bytes) {
     if (!cfg_.keep_bytes || !cfg_.host_free) return true;
     uint64_t room = cfg_.host_free();
+    if (bytes > room && give_undo() > 0) room = cfg_.host_free();
     // (what a chat gave up may still be kept beside a step: it goes back first, and again after the copies)
     if (bytes > room && mem_.freed(-1) > 0 && mem_.reclaim(-1)) room = cfg_.host_free();
     if (bytes > room && cfg_.host_give && cfg_.host_give(bytes - room) > 0) room = cfg_.host_free();
@@ -1205,6 +1206,16 @@ uint64_t Store::host_held(const Record& r) const {
     for (const auto& c : r.ckpt_fixed) n += c.size();
     for (const Point& q : r.points)
         for (const auto& c : q.fixed) n += c.size();
+    for (const auto& c : r.undo.fixed) n += c.size();
+    return n;
+}
+
+uint64_t Store::give_undo() {
+    uint64_t n = 0;
+    for (Record* r : recs_) {
+        for (const auto& c : r->undo.fixed) n += c.size();
+        r->undo = {};
+    }
     return n;
 }
 
@@ -1568,6 +1579,37 @@ bool Store::unslide(Record& r, int64_t pos, std::string& err) {
     return true;
 }
 
+bool Store::keep_undo(Record& r) {
+    r.undo.pos = 0;   // (its memory serves again)
+    if (points_fit(r) < 1) return r.undo = {}, false;
+    r.undo.fixed.resize(spec_.state.size());
+    const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
+        r.undo.fixed[i].resize(reg.bytes);
+        return !reg.bytes || mem_.copy(r.undo.fixed[i].data(), -1, reg.base, reg.dev, reg.bytes);
+    });
+    if (bad >= 0) return r.undo = {}, false;
+    r.undo.pos = (int64_t) r.fed.size();
+    return true;
+}
+
+void Store::go_back(Record& r) {
+    claim(r);
+    const int64_t at = (int64_t) r.fed.size(), ckpt = (int64_t) r.ckpt_tokens.size();
+    const bool stands = ckpt > 0 && ckpt <= at && std::equal(r.ckpt_tokens.begin(), r.ckpt_tokens.end(), r.fed.begin());
+    const bool undo = r.undo.pos > 0 && r.undo.pos <= at && (!stands || r.undo.pos > ckpt);
+    std::string err;
+    if (undo && each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
+            return !reg.bytes || mem_.copy(reg.base, reg.dev, r.undo.fixed[i].data(), -1, reg.bytes);
+        }) < 0) {
+        r.fed.resize((size_t) r.undo.pos);
+        r.same = std::min(r.same, r.undo.pos);
+        std::erase_if(r.points, [&](const Point& q) { return q.pos > r.undo.pos; });
+    } else if (!stands || !restore_checkpoint(r, err)) {
+        restart(r);
+    }
+    r.dirty = true;
+}
+
 void Store::restart(Record& r) {
     claim(r);
     r.fed.clear();
@@ -1576,6 +1618,7 @@ void Store::restart(Record& r) {
     r.ckpt_tokens.clear();
     r.ckpt_fixed.clear();
     r.points.clear();
+    r.undo = {};
     r.mark = 0;
     if (r.tier != Tier::device) return;
     bool moved = false;
@@ -2431,6 +2474,7 @@ void Store::settle() {
     uint64_t limit = keep_limit();
     const auto start = [&] { return cfg_.dir.empty() ? limit : limit - limit / 8; };
     // (short of RAM, not of the bound: the experts' copies go before a conversation does, QFN's give-way order)
+    if (limit < cfg_.keep_bytes && host_bytes() > start() && give_undo() > 0) limit = keep_limit();
     if (limit < cfg_.keep_bytes && host_bytes() > start() && mem_.freed(-1) > 0 && mem_.reclaim(-1)) limit = keep_limit();
     if (const uint64_t held = host_bytes(); limit < cfg_.keep_bytes && held > start() && cfg_.host_give)
         if (cfg_.host_give((held - start()) / 7 * 8 + (64u << 20)) > 0) limit = keep_limit();

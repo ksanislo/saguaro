@@ -206,6 +206,20 @@ struct Meta {
 };
 constexpr uint64_t kMagic = 0x746f792d6d657461ull;
 
+}  // namespace
+
+void garble(const sm::SeqView& row) {
+    const auto& p = row.kv.parts;
+    Acc* acc = static_cast<Acc*>(p[kAcc].vram.base);
+    Win* win = static_cast<Win*>(p[kWin].vram.base);
+    acc->h ^= 0x5a5a5a5a5a5a5a5aull, acc->len += 3;
+    win->n = 0;
+    int32_t* t = static_cast<int32_t*>(p[kCells].vram.base);
+    for (int64_t i = row.pos; i < std::min<int64_t>(row.pos + 8, p[kCells].vram.cells); ++i) t[i] = kVocab + 1;
+}
+
+namespace {
+
 class ToyModel;
 
 class ToyDrafter final : public sm::spec::ModelDrafter {
@@ -295,9 +309,10 @@ public:
         if (!bound_) return sm::Status::fail("toy: not bound");
         float* out = ctx.logits ? const_cast<float*>(ctx.logits->rows) : nullptr;
         ++prefills;
-        if (faults().read) {
+        if (faults().read || prefills == faults().read_at) {
             faults().read = false;
             faults().lost = faults().lose;
+            if (faults().recovers) garble(row);
             return sm::Status::fail("toy: the injected failure");
         }
         // (host-pictures-141: the read's pictures' rows, as the host handed them - the test checks the
@@ -327,8 +342,10 @@ public:
             for (int j = i + 1; j < R; ++j)
                 if (s.rows[(size_t) i].conv == s.rows[(size_t) j].conv) return sm::Status::fail("toy: one conversation in two rows");
         if (slow_) std::this_thread::sleep_for(std::chrono::milliseconds(3));
-        if (faults().fail_at > 0 && ++calls_ == faults().fail_at) {
+        if (faults().fail_at > 0 && (++calls_ == faults().fail_at || (faults().always && calls_ > faults().fail_at))) {
             faults().lost = faults().lose;
+            if (faults().recovers)
+                for (const sm::SeqView& r : s.rows) garble(r);
             return sm::Status::fail("toy: the injected failure");
         }
         float* base = const_cast<float*>(out.logits.rows);
@@ -342,6 +359,10 @@ public:
         return {};
     }
 
+    bool recovers() const override { return faults().recovers; }
+    sm::Status after_fault(const std::function<bool()>& recover) override {
+        return recover() ? sm::Status{} : sm::Status::fail("toy: the device stays lost");
+    }
     sm::spec::ModelDrafter* drafter() override { return &drafter_; }
     // (host-pictures-141: null without "pic"; gl-pictures-141 review F1: the test's tower when it swapped one in)
     sm::vision::Tower* tower() override { return tower_override_ ? tower_override_ : tower_.get(); }

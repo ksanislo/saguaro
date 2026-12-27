@@ -68,6 +68,7 @@ struct HostConfig {
     double decode_share = 0;
     double beside_ms = 1000;   // (Model::read_turn_ms)
     int64_t beside_least = 512;   // ... and never fewer tokens than this
+    int64_t undo_every = 16384;   // where a device fault can be got over: a long read keeps one state to go back to, so many tokens apart
     int64_t read_turn = 2048;   // a part of a read that takes turns with others (QFN's SAGUARO_READ_YIELD_CHUNK)
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
     int64_t read_alone_over = 2048;   // while nothing decodes, a read with more than this left goes alone (Model::reads_yield)
@@ -215,6 +216,7 @@ public:
     bool idle() const;         // no row, nothing queued
     bool ready() const { return window_ != nullptr; }   // false: the logits window did not allocate (the load fails)
     const LoopStats& stats() const { return stats_; }
+    uint64_t recoveries() const { return fault_no_; }   // the device's faults got over (go_on)
     const DraftWidth& draft_widths() const { return widths_; }
     int vocab() const { return vocab_; }
 
@@ -283,6 +285,8 @@ private:
         std::vector<std::vector<float>> pic_bufs;
         int lane = -1;              // the step it is in
         int home = -1;              // keep_lanes: the lane it decodes in
+        bool again = false;         // after a device fault: its answer so far is read again (req.prompt has it), then goes on
+        int64_t fault_at = -1;      // the tokens its state held at the last fault
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
     };
@@ -370,6 +374,14 @@ private:
     bool lp_row_for(const Row& r, const float* logits, const int32_t* hist, int32_t tok, sample::LogprobRow& out);
     bool device_lost();   // after a failed model call: does the head's device still answer a copy?
     void end_lost(const std::string& msg);
+    // In front of a failure's end: when the device failed and the model and the memory can go on (Model::after_fault), every
+    // chat under way goes back to its last kept state and reads on from there - true, and nothing of the call counts.  False:
+    // the device answers, or it is the end: no answer or read got further since the last fault, or the third within ten minutes.
+    bool go_on(const std::string& what);
+    bool keeps_undo() const { return m_.recovers() && mem_.recovers(); }
+    std::vector<Clock::time_point> faults_;   // the last ten minutes'
+    uint64_t fault_tokens_ = 0;               // the tokens all answers had at the last one
+    uint64_t fault_no_ = 0;                   // (a loop over rows or reads stops when it moved)
     double idle_due() const;   // the seconds to the next chat's rest (HostConfig::idle_give_s; < 0: none)
     double rest_after(const conv::Record& rec) const;   // the seconds until this idle chat is due for it
     bool rest_idle();     // the chats due go to RAM; true: one did

@@ -135,6 +135,9 @@ struct Gate final : mem::PartMemory {
         return m->copy(d, dd, s, sd, n);
     }
     bool device_backed() const override { return m->device_backed(); }
+    int recoveries = 0;
+    bool recovers() const override { return toy::faults().recovers; }
+    bool recover() override { return ++recoveries, toy::faults().lost = false, true; }
     size_t total = 0, most = 0;   // total: what mem_info says the card has; most: the highest use
     void mem_info(int dev, size_t* f, size_t* t) override {
         if (total) *t = total, *f = total > card ? total - card : 0;
@@ -284,6 +287,16 @@ struct LanedModel final : sm::Model {
         return m->prefill(r, c, x);
     }
     sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return ++wrong, m->decode(s, o); }
+    bool recovers() const override { return m->recovers(); }
+    sm::Status after_fault(const std::function<bool()>& recover) override {
+        for (const auto& [l, u] : under)
+            for (int i = 0; i < u.shape.rows; ++i) toy::garble(u.rows[i]);
+        if (reading && parts.empty()) toy::garble(*read_row);
+        if (reading)
+            for (const ReadPart& p : parts) toy::garble(p.row);
+        under.clear(), order.clear(), over.clear(), parts = {}, reading = false;
+        return m->after_fault(recover);
+    }
     sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
     int lanes() const override { return n; }
     sm::Status reserve(const sm::StepShape& s) override { return largest = s, sm::Status{}; }
@@ -504,6 +517,129 @@ void beside_read_cases(bool device) {
         while (!of(*r).reading) r->loop->step();
         r->loop.reset();
         CHECK(!of(*r).reading);
+    }
+}
+
+// The device fails under a call and takes work again (Model::after_fault): every answer comes out as if nothing had been,
+// whatever the call had touched; the same place again, or a third time, ends the session as before.
+void recover_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a fault got over" : "host seat, a fault got over";
+    const auto p1 = prompt_of(1, 40), p2 = prompt_of(2, 90), p3 = prompt_of(3, 60);
+    struct Clean { ~Clean() { toy::faults() = toy::Faults{}; } } const clean;
+    const auto rig = [&](int lanes, int draft, bool beside, int together = 1) {
+        LanedModel::next_together = together;
+        auto r = std::make_unique<Rig>(device, 4, draft, 8, 64, "", 8, 5, toy::kContext, nullptr, 2048,
+                                       [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.undo_every = 24, hc.decode_share = beside ? 1 : 0; }, lanes);
+        LanedModel::next_together = 1;
+        if (lanes > 1) static_cast<LanedModel&>(*r->model).beside = beside;
+        return r;
+    };
+    const auto three = [&](Rig& r) {
+        r.submit(0, p1, 40);
+        r.submit(1, p2, 30, -1, 0.9, 7);
+        r.submit(2, p3, 35, -1, 0, 0, 3);
+        r.run();
+    };
+    toy::faults() = toy::Faults{};
+    auto ref = rig(1, 0, false);
+    three(*ref);
+    int got_over = 0;
+    for (const int lanes : {1, 2, 3})
+        for (const int draft : {0, 3})
+            for (const int mode : {0, 1, 2})   // steps and reads in turn; beside each other; several reads in one call
+                for (const bool read : {false, true})
+                    for (int at = 1; at < 30; at += 1 + at / 6) {
+                        if (mode > 0 && lanes == 1) continue;
+                        toy::faults() = toy::Faults{};
+                        auto r = rig(lanes, draft, mode > 0, mode == 2 ? 3 : 1);
+                        (read ? toy::faults().read_at : toy::faults().fail_at) = at;
+                        toy::faults().lose = toy::faults().recovers = true;
+                        three(*r);
+                        bool same = r->ev.lost_msg.empty();
+                        for (const int s : {0, 1, 2})
+                            same &= r->ev.s[s].toks == ref->ev.s[s].toks && r->ev.s[s].finish == "length" && r->ev.s[s].error.empty();
+                        CHECK(same);
+                        if (!same) std::fprintf(stderr, "  lanes %d draft %d mode %d %s %d\n", lanes, draft, mode, read ? "read" : "step", at);
+                        CHECK(lanes == 1 || static_cast<LanedModel&>(*r->model).wrong == 0);
+                        CHECK(r->mem->recoveries <= 1);
+                        got_over += r->mem->recoveries;
+                        toy::faults().fail_at = toy::faults().read_at = 0;
+                        const auto next = cat(cat(p1, r->ev.s[0].toks), prompt_of(9, 12));   // the chat's next turn stands on a sound state
+                        r->submit(5, next, 6);
+                        r->run();
+                        CHECK(r->ev.s[5].toks == toy::toy_greedy(next, 6) && r->ev.s[5].reused > 0);
+                    }
+    CHECK(got_over > 150);
+    {   // a long read goes back to its own kept state, not to the start; it is gone with the read
+        toy::faults() = toy::Faults{};
+        auto r = rig(1, 0, false);
+        toy::faults().lose = toy::faults().recovers = true, toy::faults().read_at = 11;   // (80 of 90 tokens are read)
+        r->submit(0, p2, 10);
+        r->run();
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(p2, 10) && r->mem->recoveries == 1);
+        CHECK(r->loop->stats().prefill_tokens <= 90 + 8 + 24);
+        for (const conv::Record* x : r->store->records()) CHECK(x->undo.fixed.empty());
+    }
+    {   // no room in RAM for it: the read starts anew and still ends
+        toy::faults() = toy::Faults{};
+        auto r = rig(1, 0, false);
+        r->store->give_undo();
+        toy::faults().lose = toy::faults().recovers = true, toy::faults().read_at = 11;
+        r->submit(0, p2, 10);
+        while (r->loop->stats().prefill_calls < 10) r->loop->step();
+        CHECK(r->store->give_undo() > 0);
+        r->run();
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(p2, 10) && r->mem->recoveries == 1);
+    }
+    {   // twice, the answer further meanwhile: got over; the third time ends it
+        toy::faults() = toy::Faults{};
+        auto r = rig(2, 0, false);
+        toy::faults().lose = toy::faults().recovers = true, toy::faults().fail_at = 5;
+        r->submit(0, p1, 60);
+        while (r->mem->recoveries < 1) r->loop->step();
+        toy::faults().fail_at = 12;
+        while (r->mem->recoveries < 2) r->loop->step();
+        CHECK(r->ev.s[0].finish.empty() && r->ev.lost_msg.empty());
+        toy::faults().fail_at = 20;
+        r->run();
+        CHECK(r->ev.s[0].finish == "error" && !r->ev.lost_msg.empty() && r->mem->recoveries == 2);
+    }
+    for (const int lanes : {1, 2}) {   // the same step again: the end, as before
+        toy::faults() = toy::Faults{};
+        auto r = rig(lanes, 0, false);
+        toy::faults().lose = toy::faults().recovers = toy::faults().always = true, toy::faults().fail_at = 5;
+        r->submit(0, p1, 60);
+        r->submit(1, p2, 60);
+        r->run();
+        CHECK(r->ev.s[0].finish == "error" && r->ev.s[1].finish == "error" && !r->ev.lost_msg.empty() && r->mem->recoveries == 1);
+    }
+    {   // the device fails while a chat gets its memory, or comes back from RAM: no wait for memory that is there
+        toy::faults() = toy::Faults{};
+        auto r = rig(2, 0, false);
+        r->submit(0, p1, 20);
+        r->run();
+        toy::faults().recovers = toy::faults().lost = true;
+        r->submit(1, p2, 20);
+        for (int i = 0; i < 2000 && !r->loop->idle(); ++i) r->loop->step();
+        CHECK(r->ev.s[1].toks == toy::toy_greedy(p2, 20) && r->mem->recoveries == 1 && r->loop->stats().held == 0);
+        std::string err;
+        for (conv::Record* x : r->store->records()) CHECK(r->store->rest(*x, err));
+        toy::faults().lost = true;
+        const auto next = cat(cat(p1, r->ev.s[0].toks), prompt_of(9, 12));
+        r->submit(2, next, 20);
+        for (int i = 0; i < 2000 && !r->loop->idle(); ++i) r->loop->step();
+        CHECK(r->ev.s[2].toks == toy::toy_greedy(next, 20) && r->mem->recoveries == 2 && r->ev.s[2].reused > 0);
+    }
+    {   // a stop that comes with the fault still stops its chat, the other goes on
+        toy::faults() = toy::Faults{};
+        auto r = rig(2, 3, false);
+        toy::faults().lose = toy::faults().recovers = true, toy::faults().fail_at = 6;
+        r->submit(0, p1, 60);
+        r->submit(1, p2, 40);
+        while (r->mem->recoveries < 1) r->loop->step();
+        r->loop->cancel(0);
+        r->run();
+        CHECK(r->ev.s[0].finish == "cancel" && r->ev.s[1].toks == toy::toy_greedy(p2, 40) && r->ev.lost_msg.empty());
     }
 }
 
@@ -3159,7 +3295,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;
