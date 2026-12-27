@@ -307,6 +307,7 @@ class ModelHostEngine:
     def _start(self):
         self.exit_save = None              # (when, seconds): the host's own word at quit
         log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
+        self._log_from = log.seek(0, os.SEEK_END) if self.log_path else 0
         try:
             self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                          env=self.env, bufsize=0,
@@ -319,6 +320,8 @@ class ModelHostEngine:
             self._started(self)
         try:
             self.hello = self.client.handshake({})
+        except EOFError:
+            raise self._ended_early() from None
         except Exception:
             self._kill()
             raise
@@ -335,9 +338,7 @@ class ModelHostEngine:
             try:
                 name, fields = wire.decode_frame(_read_frame(self.proc.stdout))
             except EOFError:
-                code = self.proc.wait(timeout=30)
-                self._kill()
-                raise RuntimeError(f"the model host ended during its load (exit {code}); see its log") from None
+                raise self._ended_early() from None
             if name == "info":
                 self.info.update(fields.get("entries") or {})
             elif name == "ready":
@@ -357,6 +358,29 @@ class ModelHostEngine:
         self.slots = self.client.slot_queues           # (the reader's own list: a placement replaces its entry)
         self._errs = threading.Thread(target=self._control_loop, args=(self.control,), daemon=True)
         self._errs.start()
+
+    def _ended_early(self) -> RuntimeError:
+        """The host's end before it was ready, in its own words: the line it refused a start with, else its exit code and
+        its last lines (what the page of a crashed start shows)."""
+        try:
+            code = self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            code = None
+        self._kill()
+        lines = []
+        if self.log_path:
+            try:
+                with open(self.log_path, "rb") as f:
+                    f.seek(max(self._log_from, f.seek(0, os.SEEK_END) - 65536))
+                    lines = [x.rstrip()[:500] for x in f.read().decode("utf-8", "replace").splitlines() if x.strip()][-20:]
+            except OSError:
+                pass
+        said = [x.partition("saguaro-model: ")[2] for x in lines if "saguaro-model: " in x]
+        if code == 1 and said:
+            return RuntimeError(f"the model host did not start: {said[-1]}")
+        e = RuntimeError(f"the model host ended during its load (exit {code}); see its log")
+        e.exit_code, e.lines = code, lines
+        return e
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None and not self.client.ended

@@ -818,10 +818,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         for (const std::string& n : sm::family_names()) err += " " + n;
         err += ")";
     }
-    if (seat.no_pictures && !a.mmproj.empty()) {
-        std::fprintf(stderr, "saguaro-model: this model reads text only %s: take \"mmproj\" out of the config (or --mmproj off the "
-                             "command line), then start again\n", seat.no_pictures);
-        return 1;
+    if (fam && seat.no_pictures && !a.mmproj.empty()) {
+        err = std::string("this model reads text only ") + seat.no_pictures +
+              ": take \"mmproj\" out of the config (or --mmproj off the command line), then start again";
+        fam = nullptr;   // (refused as an unknown family is: before anything is planned or loaded)
     }
     std::unique_ptr<mem::PartMemory> memory = memory_factory();
     // a card this process cannot see: said before anything touches it (a family's describe() may bind its cards)

@@ -631,6 +631,20 @@ class HostPicturesTest(unittest.TestCase):
         self.assertEqual(outs["a"], toy_greedy(prompt, 5))
         self.assertEqual(outs["b"], toy_greedy(prompt, 5))
 
+    def test_a_host_that_ends_before_its_hello_says_why(self):
+        # (its own line from the log, of this start and no earlier one; without one its exit code and last lines)
+        d = Path(tempfile.mkdtemp())
+        log, exe = d / "host.log", d / "host"
+        log.write_text("saguaro-model: an earlier start's reason\n")
+        for says, code, want in (("saguaro-model: no such card", 1, "did not start: no such card"),
+                                 ("Segmentation fault", 139, "ended during its load (exit 139)")):
+            exe.write_text(f"#!/bin/sh\necho '{says}' >&2\nexit {code}\n")
+            exe.chmod(0o755)
+            with self.assertRaises(RuntimeError) as cm:
+                model_host.ModelHostEngine({"engine": "model-host", "exe": str(exe), "pack": "toy"}, log_path=str(log))
+            self.assertIn(want, str(cm.exception))
+            self.assertEqual(getattr(cm.exception, "lines", [says]), [says])
+
     def test_a_picture_without_a_tower_is_refused(self):
         e = self.engine(pack="toy")
         self.assertFalse(e.images, "a family without a tower announced pictures")
