@@ -16,7 +16,7 @@ Base saguaro/q1-merge-142d. All real merges (`--no-ff`), in the plan's order:
 | mm3-host-143 (MiniMax-M3.1) | 3dc60b9dc1, then 0c11c86aec | review fixes in |
 | glm-host-143 (GLM-5.3) | f481ee3b8b, then 07472082fe | review fixes in |
 | hy4-host-143 (Hy4) | 4aa4f70273, then 4098f97c71 | review fixes in |
-| merge-142d's newer commits | f637beddfd | its tip when this was written |
+| merge-142d's newer commits | f637beddfd | 9980a39d36 after it only adds a review file, left out |
 
 ## One registration
 
@@ -126,7 +126,7 @@ DeepSeek and Ling on one card and Inkling 2 on one and two are valid. MiniMax on
 ## Still open
 
 - **No card test of any port.** All of the below is CPU work.
-- kernel-names-143 has not landed. Until then two libraries define the same 20 Glimmer kernels, one for the
+- kernel-names-143 (520d56ee3e) was finished while this ended and is not merged here. Until then two libraries define the same 20 Glimmer kernels, one for the
   GPU and one for the CPU. In the CUDA program the GPU ones win: the link map names `glimmer_linear.cu.o`, `glimmer_attn.cu.o` and
   `glimmer_prefill.cu.o` of `libmaya_kernels.a`, and none of the three CPU files that hold the twins. That depends on the link
   order, so it must be checked again after a change to the links. Not checked for a HIP link.
