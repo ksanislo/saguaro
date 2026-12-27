@@ -1179,6 +1179,14 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             return budget->store ? budget->elastic.give(*budget->store, dev, bytes, conv) : 0;
         };
     }
+    // (the exit save keeps saying the time its writes may still take - every frame refreshes the server's wait,
+    //  serve/model_host.py's INFO exit_save_s: it follows the disk's own pace, not one guess made before the first byte)
+    if (a.exit_save)
+        sc.exit_say = [&es](double s) {
+            wire::Kv x;
+            x["exit_save_s"] = vint((int64_t) std::ceil(s));
+            es.info(x);
+        };
     conv::Store store(spec, *memory, sc);
     budget->store = &store;
     const int found = store.load_dir();

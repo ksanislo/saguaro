@@ -123,6 +123,14 @@ struct StoreConfig {
     bool append_verify = false;    // what a save would leave out is read and compared all the same (SAGUARO_TURN_SAVE_VERIFY)
     int savers = 1;                // engines that may write their exit saves to this disk at the same time: each allows
                                    // itself the time of all of them
+    // At the exit save (save_all): it ends when every save is done, or once nothing has been written for
+    // `exit_idle_s` (a disk that stalled: the chats left stay as last saved).  While it runs, `exit_say` (the
+    // host's: a frame to the server) is called every `exit_say_s` with the seconds the writes may still take, so
+    // the server's wait follows the disk's own pace instead of one guess made before the first byte.  A stop with
+    // no chat to write takes no time.
+    double exit_idle_s = 20.0;
+    double exit_say_s = 10.0;
+    std::function<void(double)> exit_say;
     // SAGUARO_HOST_RECENT_S (host_main reads it; off by default): the idle pass parks a conversation whose
     // turn ended more than `recent_s` ago (rank 3, idle_vram_old) before one whose turn ended within it
     // (rank 6, idle_vram_recent - an agent between tool calls), least recently used (`stamp`) inside each
@@ -332,8 +340,9 @@ public:
     Record* adopt(const std::string& file, std::string& err);
     // After a turn: the LRU idle records past `resident` park, past `keep` are saved (with a dir) or dropped.
     void settle();
-    // At exit: the records saved (with a dir), the latest used first, within exit_save_s(). At start: the dir's
-    // files indexed as file-tier records.
+    // At exit: the records saved (with a dir), the latest used first - it ends when every save is done, or once
+    // nothing has been written for exit_idle_s, saying the time still left (exit_say) every exit_say_s. At start:
+    // the dir's files indexed as file-tier records.
     void save_all(bool under_way_only = false);
     double exit_save_s() const;
     int load_dir();
