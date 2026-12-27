@@ -5842,6 +5842,26 @@ bool Verifier::reserve_deferred(int n, std::string& err) {
     return true;
 }
 
+bool Verifier::slot_adopt(int slot, int64_t cells, bool fresh, bool clear, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    if (slot < 0 || (size_t) slot >= slots_.size()) return err = "verify: no such slot", false;
+    return strata::core::model_step().window_slot_adopt(metal_, *slots_[(size_t) slot], cells, fresh, clear, err);
+#else
+    (void) slot, (void) cells, (void) fresh, (void) clear, (void) err;
+    return true;
+#endif
+}
+
+bool Verifier::slot_settle(int slot, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    if (slot < 0 || (size_t) slot >= slots_.size()) return err = "verify: no such slot", false;
+    return strata::core::model_step().window_slot_settle(metal_, *slots_[(size_t) slot], err);
+#else
+    (void) slot, (void) err;
+    return true;
+#endif
+}
+
 bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
 #if defined(SAGUARO_GPU_METAL)
     // the window ran (batch_launch_rows above, defer: its commit waited for this verdict): the accepted prefix per

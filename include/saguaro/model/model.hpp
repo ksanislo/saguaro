@@ -348,6 +348,7 @@ struct ModelSpec {
     std::vector<WeightGroup> must;     // dense/shared weights per layer
     std::vector<ExpertGroup> experts;  // per MoE layer: n, bytes/expert, quant, staging need
     std::vector<StatePart> state;      // the conversation's state layout (DRAFT-3: drafter parts included)
+    std::string state_order;           // how this build's kernels order the values in a part, where builds differ: in the saves' identity (empty: the usual)
     // The state's fixed parts serve every position up to this many before the one they stand at (a ring's slack past
     // its window; 0: only that one, a recurrent state). A checkpoint that close to a prompt's end needs no read of its own.
     int64_t rewind = 0;
