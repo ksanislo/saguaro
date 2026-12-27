@@ -2168,6 +2168,8 @@ bool HostLoop::go_on(const std::string& what) {
         if (r.phase == Phase::decoding && r.produced > 0) r.req.prompt = rec.fed, r.again = true;
         store_.go_back(rec);
         if (!rec.fed.empty() && !store_.unslide(rec, (int64_t) rec.fed.size(), err)) store_.restart(rec);
+        // (no token yet and nothing left to read: the first one has no logits to come from - from the start)
+        if (r.produced == 0 && rec.fed.size() >= r.req.prompt.size()) store_.restart(rec);
         const int64_t at = (int64_t) rec.fed.size();
         r.t_read = Clock::now();
         r.reused = std::min(r.reused, at);
