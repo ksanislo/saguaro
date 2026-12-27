@@ -37,8 +37,8 @@ Not proven: any load, read, decode, speed or VRAM figure on a card. The card tes
 
 - The step runs a step's chats one after the other (correct by construction, no gain). Unit 3.
 - Several cards, drafts, pictures, 8-bit rows, K/V streaming, give-way to a growing chat: units 4 to 8.
-- `work_bytes` in the placement is an estimate; the engine's own plan is the real check at the load.
-- The host has no line for the RAM the CPU lane's experts want (page cache), nor for the engine's 4-bit copies of them.
+- The host has no line for the RAM the CPU lane's experts want (page cache). The engine's 4-bit copies of them are booked
+  only in the merge of the ports (`Placement::expert_ram_bytes`), not on this branch alone.
 - No warm-up on this path: the first request pays the kernels' first launches.
 - `families/hy4.py`, the setup and the config still start `saguaro-hy4`.
 
@@ -67,3 +67,42 @@ a 16K prompt and 256 tokens: within 3 % before anything is switched on.
 
 Run the card test. Then unit 2 (the logits left on the card in the host's window), then unit 3 (several chats in one
 step), which is what the host is for.
+
+## The review's faults (REPORT-hy4-host-review-143.md), each checked in the code
+
+| Fault | Verdict | What was done |
+|---|---|---|
+| 1 stale Engram history after a failed settle | **not a fault; the proposed fix would make one** | order kept, now stated and tested |
+| 2 buffer sizes never checked | real, not reachable through the Store | `StateView` carries the bytes; `state_holds` refuses in the engine and in the adapter |
+| 3 the plan's work is not the engine's scratch | real | one sum for both, `src/hy4/hy4_scratch.hpp`; the staging slots counted too |
+| 4 first-use buffers unbooked | real | 74 MiB kept free by the engine's plan on the external path (CUDA) and in `work_bytes` |
+| 5 host RAM unbooked | real | pinned staging in `host_bytes`; `HY4_PSTREAM` refused; the 4-bit copies: in the merge tree |
+| 6 no give-way | real | plan only: docs/design/HY4-ON-HOST.md section 6 |
+| 7 ring slack refused after the load | real | refused before it, and only where it changes the rings |
+| 8 n-grams longer than the tail | real | `engram.bin`'s sizes read at the declaration, refused by name |
+| 9 guard looser than the options | real, inert today | `external_refusal(Options)`: exactly what the adapter sets |
+
+**Fault 1.** The review says the tail stays behind when the forward passes and the wait fails. It does, and so does the
+position: the host adds a chunk's tokens only after a good status and drops the chat after a bad one
+(`runtime/sched/src/host_loop.cpp`, `fail(r, ..., true)`, then `fed.insert`). A call made again at the same position needs
+the tail from BEFORE it. With the tail written before the wait, the repeated call would read the failed chunk's own
+tokens as its history. The test makes both failures and repeats the call; with the review's order it fails.
+
+**Fault 3, sizes** from the real header of Maya-S-IQ2_S (read only, nothing loaded): scratch 1493 MiB at 32K and 1507 at
+262K, first use 74, staging slots 331: `work_bytes` 1897 and 1911 MiB; the old estimate said 1349 and 1363. Pinned: 397 MiB.
+A longer dense prompt span the engine picks by itself is not booked: it only takes room its plan leaves over.
+
+`saguaro-hy4`: the sums moved unchanged (the old in-class formula against the new function on 200,000 random geometries:
+0 differ); every other engine change is behind `external_state`. Not compared on a card.
+
+Checks: `hy4_spec_test` 84 of 84 (was 50); with each fix taken out it fails (12 mutations, 12 caught). The engine's own
+use of the 74 MiB and its `bind_state` check are compiled, not covered by a CPU test. ctest: the 6 Hy4 tests built here
+pass. CUDA (sm_75): `saguaro-hy4`, `hy4_host_check`, `saguaro-model` with Hy4 build and link. HIP syntax: 5 of 5 files.
+`test_build_stamp` 41, the env and POSIX checks clean. Nothing ran on a card, no engine or server was started.
+
+Not measured: cuBLAS's own workspace (left to the engine's 0.75 GB reserve); the first-use sizes are from the source.
+
+**Merging** into `/data/llm/saguaro-q1-ports-merge-144` (tried with `git merge-tree` against 61a7272794): no conflict, and the
+merged tree's `hy4_spec_test` passes, 87 of 87. Its booking of the 4-bit copies (`copies_bytes`, `cfg.expert_ram_bytes` ->
+`Options::copies_ram_bytes`) stays as it is. To know: the `hy4` rows of `expert_ram_test.cpp` hold the old dense figure
+(7526001972 bytes a card); the real one is now about 548 MiB more. The test passes a table, so it does not fail by itself.
