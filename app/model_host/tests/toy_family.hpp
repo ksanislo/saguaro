@@ -19,6 +19,10 @@
 // rows) and its spec declares it (caps.images, ModelSpec::vision); the Model hands the tower over through
 // tower(), and every prefill that carries pictures records them (PicSeen) so a test can check the rows'
 // places, counts and bits.  A pack carrying "slow" decodes 3 ms a step (the row a picture must not wait for).
+// The "join" pack (read-join-144) says the family can take a waiting prompt into a running read:
+// Model::reads_yield and Model::reads_together 4, and a shared read (read_begin(span<ReadPart>)) that ends
+// at its next part when a cancel or a new request arrived (the host's stop flag / ReadCtx::yield), as QFN's
+// ReadPath does - a prompt that arrived while another is read gets its rows in that read's next call.
 #pragma once
 
 #include "saguaro/model/model.hpp"
@@ -29,6 +33,8 @@
 #include <deque>
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <vector>
 
 namespace toy {
@@ -156,9 +162,24 @@ struct Faults {
     int copy_at = 0;     // a row of logits on its way to the host, number `copy_at` (1-based): the copy fails
     bool always = false; // every decode call fails, once `fail_at` is reached
     bool recovers = false;   // the model goes on after a lost device (Model::after_fault); what a failed call had is garbled
+    // (read-join-144) the "join" pack's shared read (Model::read_begin(span)): hold_ms is slept after every
+    // part read (the cancel tests' window to cancel mid-call); refuse/fail name the conversation whose part of
+    // the next shared call is refused for card memory (Status::wait) or fails (the others go on).
+    int join_hold_ms = 0;
+    std::function<bool(uint64_t conv)> join_refuse = nullptr;
+    std::function<bool(uint64_t conv)> join_fail = nullptr;
 };
 Faults& faults();
 // What a call that never ended leaves of a chat: its fixed parts and the cells from its position on are anything.
 void garble(const saguaro::model::SeqView& row);
+
+// (read-join-144) the "join" pack's read figures: `calls` the read calls the model took (a prefill or a
+// shared read), `parts` the read parts it processed (a shared call's rows), and `by_conv` the parts of each
+// conversation - the tests count the chunks each prompt waited with these.
+struct ReadCounts {
+    int calls = 0, parts = 0;
+    std::map<uint64_t, int64_t> by_conv;
+};
+ReadCounts& read_counts_of(saguaro::model::Model& m);
 
 }  // namespace toy

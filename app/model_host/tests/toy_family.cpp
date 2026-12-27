@@ -236,11 +236,15 @@ private:
 class ToyModel final : public sm::Model {
 public:
     // pack "toy-slow": every decode step takes 3 ms (a row the tests can catch while it decodes);
-    // pack "toy-pic" (or "toy-slow-pic"): the family's synthetic tower (host-pictures-141)
+    // pack "toy-pic" (or "toy-slow-pic"): the family's synthetic tower (host-pictures-141);
+    // pack "toy-join" (or "toy-slow-join"): the family takes a waiting prompt into a running read
+    // (read-join-144): reads_yield, reads_together 4, a shared read_begin(span) ending at its next part
+    // on a cancel or a new request (the host's stop flag / ReadCtx::yield)
     explicit ToyModel(const sm::ModelConfig& cfg)
         : drafter_(*this),
           tower_(cfg.pack.find("pic") != std::string::npos ? std::make_unique<SyntheticTower>() : nullptr),
-          slow_(cfg.pack.find("slow") != std::string::npos) {}
+          slow_(cfg.pack.find("slow") != std::string::npos),
+          join_(cfg.pack.find("join") != std::string::npos) {}
     sm::Status bind(const BindInput&) override {
         bound_ = true;
         return {};
@@ -309,6 +313,7 @@ public:
         if (!bound_) return sm::Status::fail("toy: not bound");
         float* out = ctx.logits ? const_cast<float*>(ctx.logits->rows) : nullptr;
         ++prefills;
+        ++counts.calls;
         if (faults().read || prefills == faults().read_at) {
             faults().read = false;
             faults().lost = faults().lose;
@@ -328,8 +333,52 @@ public:
             }
             pic_log.push_back(std::move(s));
         }
-        return run(row, chunk, out, false, false);
+        const sm::Status st = run(row, chunk, out, false, false);
+        if (st.ok) ++counts.parts, ++counts.by_conv[row.conv];
+        return st;
     }
+
+    // (read-join-144) the "join" pack's shared read: several rows' chunks in one call, as QFN's ReadPath
+    // does by its prompt queue.  The call ends at its next part when a cancel or a new request arrived (the
+    // host's stop flag / ReadCtx::yield): that part and the ones after it are stopped with nothing read, the
+    // parts before stand.  A part refused for card memory (Status::wait) or failed leaves the call, the
+    // others go on; the call fails when none is left.
+    sm::Status read_begin(std::span<ReadPart> ps) override {
+        if (!join_) return sm::Model::read_begin(ps);
+        if (!bound_) return sm::Status::fail("toy: not bound");
+        ++counts.calls;
+        bool any = false, any_wait = false, halted = false;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            ReadPart& p = ps[i];
+            if (halted) {
+                p.st.stopped = true, p.st.done = 0;
+                continue;
+            }
+            if ((stop_flag_ && stop_flag_->load()) || (p.ctx && p.ctx->yield && p.ctx->yield->load())) {
+                halted = true, p.st.stopped = true, p.st.done = 0;
+                continue;
+            }
+            if (faults().join_refuse && faults().join_refuse(p.row.conv)) {
+                p.st = sm::Status::wait("toy: no card memory for this part");
+                any_wait = true;
+                continue;
+            }
+            if (faults().join_fail && faults().join_fail(p.row.conv)) {
+                p.st = sm::Status::fail("toy: the injected part failure");
+                continue;
+            }
+            float* out = p.ctx && p.ctx->logits ? const_cast<float*>(p.ctx->logits->rows) : nullptr;
+            p.st = run(p.row, p.chunk, out, false, false);
+            if (p.st.ok) ++counts.parts, ++counts.by_conv[p.row.conv], any = true;
+            if (faults().join_hold_ms > 0 && i + 1 < ps.size())
+                std::this_thread::sleep_for(std::chrono::milliseconds(faults().join_hold_ms));
+        }
+        return (any || any_wait) ? sm::Status{} : ps[0].st;
+    }
+
+    bool reads_yield() const override { return join_; }
+    int reads_together() const override { return join_ ? 4 : 1; }
+    void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag_ = flag; }
 
     sm::Status decode(const sm::Step& s, sm::StepOut& out) override {
         if (!bound_) return sm::Status::fail("toy: not bound");
@@ -370,11 +419,14 @@ public:
     int prefills = 0, steps = 0, max_rows = 0;
     std::vector<PicSeen> pic_log;   // every prefill that carried pictures (host-pictures-141)
     sm::vision::Tower* tower_override_ = nullptr;   // (review F1) the test's tower (not owned): set_tower()
+    ReadCounts counts;   // (read-join-144) the read calls and parts, by conversation
 
 private:
     ToyDrafter drafter_;
     std::unique_ptr<SyntheticTower> tower_;
     bool slow_ = false;
+    bool join_ = false;   // (read-join-144) pack "join": reads_yield, reads_together 4, a shared read
+    const std::atomic<bool>* stop_flag_ = nullptr;   // (read-join-144) the host's stop flag, for the shared read
     int calls_ = 0;
     bool bound_ = false;
 };
@@ -383,6 +435,10 @@ private:
 
 std::vector<PicSeen>& pic_log_of(sm::Model& m) {
     return dynamic_cast<ToyModel&>(m).pic_log;
+}
+
+ReadCounts& read_counts_of(sm::Model& m) {
+    return dynamic_cast<ToyModel&>(m).counts;
 }
 
 void set_tower(sm::Model& m, sm::vision::Tower* t) {
