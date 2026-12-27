@@ -1,36 +1,56 @@
-# Review: hotfix-look-143
+# Review: host-config-143
 
 VERDICT: MERGE-WITH-NITS
 
-Reviewed `git diff 64fb02ddbb55ebc2a3662e2268734be0ebc33fd4..HEAD`: one commit, `d737571641`, adding only `REPORT-hotfix-look-143.md` (219 lines). No code, no generated file, no test changed. The underlying 1.4.2 diff `c0df1c3fa5..64fb02ddbb` was read to check the report's claims.
+Reviewed `git diff 93367efb0d09a27d868b7b77d0283f697d48ec53..HEAD` (12 commits, 24 files) against PLAN-host-config-143.md and REPORT-host-config-143.md, plus ref/REPORT-hotfix-look-143.md (F1-F6). No code edited; only this file written.
 
-Rules checked: none touched (no SPEC rule / D-069 product-name decision introduced; the diff is a report only; SPEC-saguaro.md is not present in this worktree).
+Rules checked: none touched (no plans/arch-next/SPEC-saguaro.md in this worktree; no D-069 product-name decision — no card is named by product anywhere in the diff, and generation/memory are read via the existing helpers).
 
 ## Plan conformance
 
 | Plan item | Status |
 |---|---|
-| 1. Every start path for Glimmer/NemoChonk configs; which still reads old "args" | done (`d737571641`: F1-F5, "What was checked and found right") |
-| 2. `serve/model_host.py:seen_devices()` across list/scalar/string/absent/order/copies/numa/p2p, AMD too | done (`d737571641`: F4, F5, F6; probe output quoted) |
-| 3. Plan check reading the config file itself on a 1.4.1 `"gpu": [1], "devices": [1]` config | done (`d737571641`: F1) |
-| 4. What the existing test does not cover that a user would hit | done (`d737571641`: "What the test does not cover", 6 items) |
-| 8. Write `REPORT-hotfix-look-143.md` and commit it | done (`d737571641`) |
+| 1. F2 Models page + `/models/load`: both host models listed good and switchable | done (941261e7d9, 12b4c9127a) — `serve/models.py:1150` host branch in `missing()`, `host_missing()` in tools/config_values.py:183; `test_both_are_listed_as_good_and_named`, `test_switch` in tools/test_host_config.py |
+| 1. F3 Context slider + Engine settings write host keys, never `args` | done (941261e7d9) — `serve/admin.py:92` via `CV.set_context`, `ModelHostEngine.set_context` serve/model_host.py:340, `HostCopies.set_context` serve/host_copies.py:450, `_apply_host` serve/models.py:1014 |
+| 1. F4 `--gpu`/`--gpus` over a 1.4.1 config renumbers `devices` | done (12b4c9127a, edea2c1343) — `CV.set_gpus` tools/config_values.py:135, used serve/server.py:13268 and serve/models.py:692 |
+| 1. F5 "copies" validated against engine numbers | done (12b4c9127a) — `seen_devices` in serve/host_copies.py:89 and tools/copies_plan.py:105 |
+| 1. F6 numa/p2p looked at | done — report lines 18, 134-140; `set_gpus` follows them while known for every card, else drops (tools/config_values.py:161-172, tested tools/test_host_config.py:Cards.test_what_belongs_to_the_cards_follows_them) |
+| 2. F1: `--plan` gets cards as start numbers them | done (edea2c1343) — saguaro.py:4903-4907 passes `--devices` from `CV.seen_devices` for host configs |
+| 2. NemoChonk plan answer on 1.4.1 config found out | done — REPORT lines 25-27 (`valid: false`, exit 0 on CPU; Glimmer CUDA/HIP aborts), pinned by `test_the_real_plan` tools/test_host_config.py:280 |
+| 2. Engine must not abort on unseen card: plain line + exit code, CPU test | done (cc77a3a3c2, 3d349fd0ee) — invisibility checked before `describe()` in app/model_host/host_main.cpp:735-740, `~Member()` guarded in models/glimmer/glm_model.cpp:478-482; changed test serve/test_model_host.py:1172 now asserts rc 1, empty stdout, one stderr line |
+| 3. Every reader of `cfg["args"]`, `--max-context`, `--parallel`, `gpu`, `devices` in saguaro.py, serve/, tools/ listed as right/fixed/not reachable | done — REPORT lines 43-73 (three sections, per-function) |
+| 4. One helper, used by all, no second copy | done (12b4c9127a, fa7af008b4) — tools/config_values.py; `seen_devices`/`is_model_host`/`flag`/`set_flag` de-duplicated from serve/model_host.py, serve/models.py, tools/card_tests/draft_measure.py |
+| Tests for each point on the configs the setups really write | done (7706bb3c7c) — tools/test_host_config.py (27 tests) built on tools/test_host_start.py's writer; one page test serve/test_new_engines_ui.py:Page.test_the_model_hosts_settings_card |
+| Commit per piece; finish with REPORT-host-config-143.md | done (9928172474) |
+| Push | not a blocker — manager's job (REVIEW-BRIEF 12-20) |
 
-No required item is missing or deferred. The GPU tests in the report's "GPU tests left to the manager" section are follow-ups for the fix, not plan items: the plan is CPU-only, no engine, no build. Push is the manager's job and is not a blocker.
+No required item is missing or deferred. `serve/qfn_engine.py` untouched (its generator is gone since 12-05; no direct edit needed). No paths outside the repo and no secrets in the diff.
 
-## Verified independently (CPU only, no GPU)
+## Findings
 
-- Re-ran the three `scratch/` probes: `check_seen_devices.py` (15/16 as expected; the scalar-`"gpu": 1` case correctly shows the non-remap F4 reports), `check_models_page.py` (`missing: its engine or pack is not set`, `describe ok: False`, settings context 32768/parallel 1, `_save_context` and `apply` both writing `args: ['--max-context', '131072']` while `max_context` stays 262144), and `check_copies.py` (1.4.1-style configs raise the F5 `ValueError`s; 1.4.2 config passes).
-- Ran `tools.test_host_start` (the module the 1.4.2 diff adds): 4 tests, OK.
-- F1 chain traced at the cited lines: `plan_verdict` passes only `--plan --settings-file <config> --json` with `plan_engine_env` (`saguaro.py:4900-4906`, `4874-4885`); `settings_seed` reads `"devices"` as written (`app/model_host/host_main.cpp:316-318`) with argv applied only after (`host_main.cpp:702-722`); an invisible card forces `valid = false` (`host_main.cpp:789-792`); `do_update` stops unattended on any non-overallocated invalid verdict (`saguaro.py:5598-5634`). Choice 1 writes `args` only (`saguaro.py:5052`).
-- F2/F3 traced: `pack_of`/`missing` read only `args` (`serve/models.py:226-229`, `1119-1143`); Switch refuses on `missing` (`serve/admin.py:276-278`); `ModelHostEngine` (`serve/model_host.py:258-695`) has no `set_context`, so `admin._restart_with` takes the in-memory-only mock branch (`serve/admin.py:55-62`), then `_save_context` writes `args` (`serve/admin.py:93-114`).
-- F4/F5 traced: `--gpu` override replaces `cfg["gpu"]` (`serve/server.py:13273-13274`) which breaks the `devs == gpu` remap condition (`serve/model_host.py:51`); `copy_configs` validates against raw `cfg.get("devices")` (`serve/host_copies.py:89-96`).
-- CUDA/HIP: not run, correctly — the reviewed diff touches no CUDA/HIP/C++ code (report only), so there is no changed target or file to build/check. No GPU, engine, or `nvidia-smi` was used.
+None blocking.
 
-## Findings (nits only)
+- (Nit, tools/config_values.py:146-148) `set_gpus` with no pre-existing `devices` and a changed `gpu` leaves `devices` unset rather than writing `range(len(now))`. This is correct (host defaults to every visible card, and the numa/p2p remap uses `range(len(old))`), but the asymmetry vs the `devices`-present case is only visible in the code. Leave as is.
+- (Nit, serve/server.py:13270) the `"copies"` note re-reads the config from disk instead of using the already-loaded `cfg`. Same file, same contents; harmless, but the reload exists only for this message.
+- Behaviour change, as the plan required and the report states (REPORT lines 31-32): `--plan` on an invisible card was exit 0 + `valid: false` JSON, now exit 1 with no JSON. `plan_verdict` (saguaro.py:4928-4930) returns `None` for that, so the updater goes on rather than blocking — verified by the CPU tests below. The test changed for this asserts strictly more (rc, stdout, exact stderr), not a weakening.
 
-1. **Nit — F1's engine half is inferred, not executed.** The report presents the unattended `update_blocked` outcome as observed fact (REPORT line 29-35), but the `--plan` verdict on a `"gpu": [1], "devices": [1]` config was never run (the plan forbids the engine). The code chain above supports it, and the report does list the real `--plan`/`--update` runs as GPU tests for the manager, but the finding would be cleaner labelled as traced/inferred rather than observed.
-2. **Nit — `/models/load` not named explicitly.** Plan item 1 lists it; the report covers it only via the Models page. Verified it goes through the same path: `serve/server.py:10050` -> `svc.switch_model` (`serve/server.py:5777-5778`) -> `admin.switch_model` -> `models.missing`, so F2 applies. No gap in substance.
-3. **Nit — trailing whitespace** at REPORT line 66 (`git diff --check`).
+Feature-OFF check: non-host paths go through the same `flag`/`set_flag`/`qfn_yarn_follow` code previously duplicated in serve/models.py (tools/config_values.py:22-56); `set_parallel`/`set_context` for non-host engines write `args` as before, and `check_parallel` (saguaro.py:2820) is now skipped for host configs instead of falling through to the GLM-era refusal. The one acknowledged non-host behaviour change is `parallel_of` now also seeing `--parallel` in `args` (tools/config_values.py:88-95) where ram_growth.py and release_gate.py previously took 1 — reported, and arguably a fix.
 
-No correctness bugs, weakened tests, secrets, out-of-repo paths, lock/threading, or feature-OFF behaviour issues in the diff itself: it is a report, and its F1-F6 claims were reproduced or traced above. F1-F6 are findings about 1.4.2's code for follow-up fixes, not defects in this review-only branch.
+Locks/threads: `_restart_with` (serve/admin.py:55-60) closes before `set_context`, then restarts — no nested acquire; `HostCopies.set_context` (serve/host_copies.py:450) runs only after `close()` and mutates `c.cfg` before any rebuild. No new stdout interleaving (engine errors still one `fprintf` line).
+
+## Verification run here (CPU only; no GPU, no engine run)
+
+- `tools.test_host_config` — 27 run, OK, with `MODEL_HOST_TEST_FAKE*`/`_GLM_PACK` set against the rebuilt build-cpu binaries (so `test_the_real_plan` actually ran, not skipped).
+- `serve.test_model_host.HostFakeCardsTest/HostGlimmerCardsTest/HostGlimmerConfigTest` — 22 run, OK (includes the changed invisible-card test); full module without the fake env: 54 run, 51 skipped.
+- `serve.test_new_engines_ui.Page.test_the_model_hosts_settings_card` — OK.
+- `tools.test_cfg7_completeness` — 15 run, OK.
+- CUDA build: configured `scratch/cuda` with `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=80 -DMAYA_ENABLE_CUDA=ON`, built `saguaro-model` at `-j6` — clean, including `app/model_host/host_main.cpp.o` and `models/glimmer/glm_model.cpp.o`. Not run.
+- HIP: configured once via `tools/hip_syntax_check.py`'s `prepare`/`run_configure` (`--rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201`, 673 entries); then `-fsyntax-only` only on the two changed files from `compile_commands.json` — both rc 0. Full 673-file sweep not run (integration's job, per brief).
+- CPU build of `saguaro-model`/`saguaro-model-fake` in `build-cpu` rebuilt clean before the fake-card tests.
+
+## GPU tests left to the manager (from REPORT lines 99-104)
+
+1. Tesla P40, Glimmer/NemoChonk `"gpu": [1], "devices": [1]`: `./saguaro.sh --update` prints a real verdict, no exit 134; also cards 2,3 and AMD.
+2. CUDA and HIP build: `CUDA_VISIBLE_DEVICES=1 saguaro-model --plan --json --settings-file <config> --devices 1` prints the one line and exits 1 (the destructor half of the Glimmer fix is unreachable on the CPU build).
+3. `./saguaro.sh --gpus 0` over a 1.4.1 config of card 1 loads on card 0.
+4. Models page: switch Qwen → Glimmer → NemoChonk → Qwen; Context slider on both; answers-at-once and drafting off/on, each after restart.
