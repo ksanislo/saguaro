@@ -48,6 +48,8 @@ td.log
 !/models/ds4/
 !/models/ling/
 !/models/mm3/
+# models/glimmer is source too (the Glimmer family's kernels, declaration and tests)
+!/models/glimmer/
 /packs/
 /mtp/
 /run-*.bat
