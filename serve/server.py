@@ -9669,11 +9669,14 @@ def make_handler(svc: Service):
             ua = self.headers.get("User-Agent") or ""
             return f"from {ip}" + (f', User-Agent "{ua}"' if ua else "")
 
-        def _switch_log(self, path, requested, resolved):
+        def _switch_log(self, path, before, to):
             """F6: every switch says who asked it - the path it came by (Models page / OpenAI load-by-name / Ollama
-            /api), the client's address and User-Agent, the name the request gave and the config it resolved to (the
-            12-04 switches left no trace of the caller)."""
-            print(f"[saguaro] model switch: {path}: {requested} -> {resolved} ({self._who()})", flush=True)
+            /api), the client's address and User-Agent, and what the switch goes from and to: by request, the name
+            the request gave and the config it resolved to (the 12-04 switches left no trace of the caller); the
+            Models page's own Switch, the model loaded before and the config it switches to (host-small-144 item 2:
+            that line named the target twice, "from X to X" - the file the page asked for and the one
+            switch_model resolved to are one; "none" when this start had no model)."""
+            print(f"[saguaro] model switch: {path}: {before} -> {to} ({self._who()})", flush=True)
 
         def _unload_log(self, path, model):
             """F6: an unload by request says who asked it, like a switch."""
@@ -11186,7 +11189,9 @@ def make_handler(svc: Service):
                     raise ValueError("the request body must be a JSON object")
                 if what == "switch":
                     out = svc.switch_model(req.get("file"))
-                    self._switch_log("Models page", req.get("file"), out["to"])
+                    # (host-small-144 item 2: the model loaded before, not the target twice - svc.model is this
+                    #  start's model until the switch's restart replaces it; "none" when it names no model)
+                    self._switch_log("Models page", svc.model or "none", out["to"])
                 elif what == "delete":
                     out = svc.delete_model(req.get("file"), bool(req.get("files")), bool(req.get("dry_run")),
                                            req.get("then"))
