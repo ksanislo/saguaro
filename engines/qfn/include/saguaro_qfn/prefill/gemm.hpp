@@ -44,9 +44,11 @@ public:
     /// `x_f16`: X holds, instead of BF16, the FP16 values the Turing tensor-core path would convert it to
     /// (prefill's xn16 with its f16img writers): that path skips the conversion; any other converts back.
     void bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
-              float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false);
+              float beta = 0.0f, int64_t ldx = 0, int x_f16 = 0);
     /// true when bf16() runs its products through FP16 tensor cores here (Turing, SAGUARO_BF16_TC): where X may be FP16
     bool bf16_converts_x() const;
+    /// true when bf16() widens X to FP32 here (Pascal): X may then be those FP32 values, `x_f16` 2 (contiguous rows)
+    bool bf16_widens_x() const;
     /// SAGUARO_BF16_TC_SKIP: while held, bf16() keeps cuBLAS's BF16 GEMM where the Turing FP16 path would run (Pascal's
     /// FP32 path is unaffected: it has no BF16 GEMM to keep)
     void hold_bf16_tc(bool on) { tc_hold_ = on; }

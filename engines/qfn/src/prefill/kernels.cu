@@ -95,6 +95,11 @@ __device__ __forceinline__ uint16_t act16(float f) { return g_act_f16 ? hf_sat(f
 #else
 __device__ __forceinline__ uint16_t act16(float f) { return bf(f); }
 #endif
+// value i of the hyper-connection's normalized rows, in the image its readers want (f16img above: BF16, FP16, FP32)
+__device__ __forceinline__ void put_row(uint16_t* __restrict__ out, int64_t i, uint16_t h, int img) {
+    if (img == 2) reinterpret_cast<float*>(out)[i] = __uint_as_float((uint32_t) h << 16);
+    else out[i] = img ? bf_to_hf_conv(h) : h;
+}
 // block-wide sum for blockDim.x <= 1024, result broadcast
 __device__ float block_sum(float v, float* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
@@ -130,7 +135,7 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
         const float v = r[d] * rs * w[c * N + d];
         xn[row * N + d] = v;
         const uint16_t h = act16(v);
-        xn16[row * N + d] = f16img ? bf_to_hf_conv(h) : h;
+        put_row(xn16, row * N + d, h, f16img);
         if (xn16_lo) xn16_lo[row * N + d] = bf_lo(v, h);
     }
 }
@@ -151,7 +156,7 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
     for (int d = threadIdx.x; d < N; d += blockDim.x) {
         const float v = r[d] * rs * w[c * N + d];
         const uint16_t h = act16(v);
-        xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
+        put_row(xn16, xo + d, h, f16img);
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
     }
 }
@@ -210,7 +215,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
         const float x = v[k] * rs * w[c * N + d];
         const uint16_t h = act16(x);
-        xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
+        put_row(xn16, xo + d, h, f16img);
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
@@ -272,7 +277,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
         const float y = x[k] * rs * w[c * N + d];
         const uint16_t h = act16(y);
-        xn16[t * ldx + (int64_t) c * N + d] = f16img ? bf_to_hf_conv(h) : h;
+        put_row(xn16, t * ldx + (int64_t) c * N + d, h, f16img);
         if (xn16_lo) xn16_lo[t * ldx + (int64_t) c * N + d] = bf_lo(y, h);
     }
 }
@@ -2531,14 +2536,14 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo
 }
 
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream,
-             uint16_t* xn16_lo, bool f16img) {
-    gr_norm_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, w_norm, eps, xn, xn16, xn16_lo, f16img ? 1 : 0);
+             uint16_t* xn16_lo, int f16img) {
+    gr_norm_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, w_norm, eps, xn, xn16, xn16_lo, f16img);
     check("gr_norm");
 }
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+                uint16_t* xn16_lo, int64_t ldx, int f16img) {
     gr_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, w_norm, eps, rs, xn16, xn16_lo,
-                                                                                ldx > 0 ? ldx : D, f16img ? 1 : 0);
+                                                                                ldx > 0 ? ldx : D, f16img);
     check("gr_norm_rs");
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
@@ -2591,17 +2596,17 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 #endif
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
-                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, int f16img) {
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                       rs, xn16, xn16_lo,
-                                                                                      ldx > 0 ? ldx : D, f16img ? 1 : 0);
+                                                                                      ldx > 0 ? ldx : D, f16img);
     check("gr_write_norm_rs");
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
-                           uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+                           uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, int f16img) {
     gr_write_cvec_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(
-        R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
+        R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img);
     check("gr_write_cvec_norm_rs");
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
@@ -3059,12 +3064,12 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
 }  // namespace SAGUARO_KGEO_NS
 
 #define STRATA_PREFILL_KERNELS_API(KGX) \
-    KGX(void, gr_norm, (const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, bool f16img), (R, w_norm, eps, xn, xn16, T, stream, xn16_lo, f16img)) \
-    KGX(void, gr_norm_rs, (const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img), (R, w_norm, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
+    KGX(void, gr_norm, (const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int f16img), (R, w_norm, eps, xn, xn16, T, stream, xn16_lo, f16img)) \
+    KGX(void, gr_norm_rs, (const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, int f16img), (R, w_norm, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
     KGX(void, gr_mix_r, (const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo), (R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo)) \
     KGX(bool, gr_upmix, (const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream), (lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream)) \
-    KGX(void, gr_write_norm_rs, (float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img), (R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
-    KGX(void, gr_write_cvec_norm_rs, (float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l, const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img), (R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
+    KGX(void, gr_write_norm_rs, (float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, int f16img), (R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
+    KGX(void, gr_write_cvec_norm_rs, (float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l, const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, int f16img), (R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
     KGX(void, gr_silu, (const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo), (lo, lo16, T, stream, lo16_lo)) \
     KGX(void, set_act_f16, (bool on), (on)) \
     KGX(void, set_f16_range, (bool on), (on)) \

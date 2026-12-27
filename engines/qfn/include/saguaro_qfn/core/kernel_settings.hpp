@@ -59,6 +59,7 @@ struct KernelSwitches {
     bool sm61_dense_mmq = false;          ///< SAGUARO_SM61_DENSE_MMQ: the sm_61 Q8_0 dense projections through the int8 MMQ (not token-identical)
     std::string sm61_pattn_scores = "exact"; ///< exact | dp2a | dp4a - the prompt attention's scores on sm_61: float, a 16-bit or an 8-bit integer query (qsa_pattn.cu; not token-identical; never had an env name)
     std::string sm61_dense_mmq_skip;      ///< SAGUARO_SM61_DENSE_MMQ_SKIP: the sm_61 int8 MMQ's tensor classes that stay on the FP16 route
+    bool sm61_hc_fp32_rows = false;       ///< the prompt's hyper-connection rows written as FP32 once on Pascal (bit for bit today's; 256 MiB a card; only the P40 is measured)
 };
 
 /// The store: generate.cpp publishes the loaded settings' switches once at startup; every kernel reader

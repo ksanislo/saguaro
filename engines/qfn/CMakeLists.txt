@@ -811,6 +811,15 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(gdn_chunk_sm75_gate_test PRIVATE include)
   add_test(NAME gdn_chunk_sm75_gate_test COMMAND gdn_chunk_sm75_gate_test)
 
+  # sm61_hc_fp32_rows (the hyper-connection's rows as FP32): which cards and chunks it takes, when it stands down for the
+  # expert cache, and that an AMD build takes no card.  Header-only, no GPU
+  foreach(_gate sm61_hc_fp32_rows_gate_test sm61_hc_fp32_rows_gate_hip_test)
+    add_executable(${_gate} tests/prefill/sm61_hc_fp32_rows_gate_test.cpp)
+    target_include_directories(${_gate} PRIVATE include ${_strata_gpu_include_directories})
+    add_test(NAME ${_gate} COMMAND ${_gate})
+  endforeach()
+  target_compile_definitions(sm61_hc_fp32_rows_gate_hip_test PRIVATE SAGUARO_USE_HIP)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
@@ -1437,7 +1446,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu ${SAGUARO_QFN_SRC_PREFILL_HOST})
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/sm61_hc_fp32_rows.cu ${SAGUARO_QFN_SRC_PREFILL_HOST})
   if(SAGUARO_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
@@ -1958,6 +1967,12 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     target_link_libraries(gr_upmix_parity PRIVATE strata_prefill )
     add_test(NAME gr_upmix_parity COMMAND gr_upmix_parity)
     set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # sm61_hc_fp32_rows against today's BF16 rows and products, bitwise, its launches counted (synthetic; exit 77 off a
+    # Pascal card)
+    add_executable(sm61_hc_fp32_rows_test tests/prefill/sm61_hc_fp32_rows_test.cpp)
+    target_link_libraries(sm61_hc_fp32_rows_test PRIVATE strata_prefill )
+    add_test(NAME sm61_hc_fp32_rows_test COMMAND sm61_hc_fp32_rows_test)
+    set_tests_properties(sm61_hc_fp32_rows_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # native_expert_grouped's group stride and fused SwiGLU + q8_1, bitwise vs the launches before them (GPU, synthetic,
   # no model; --bench adds v1/new timings of a window's 48 calls in a graph)

@@ -1372,6 +1372,14 @@ void Gemm::release_retired() {
     retired_.clear();
 }
 
+bool Gemm::bf16_widens_x() const {
+#if defined(SAGUARO_PRE75_BUILD) && !defined(__HIPCC__)
+    return bf16_path() == 2;
+#else
+    return false;
+#endif
+}
+
 bool Gemm::bf16_converts_x() const {
 #if defined(__HIPCC__) || defined(SAGUARO_PRE75_BUILD)
     return false;
@@ -1384,8 +1392,12 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                float beta, int64_t ldx, bool x_f16) {
+                float beta, int64_t ldx, int x_f16) {
     if (T <= 0 || N <= 0) return;
+    if (x_f16 == 2 && (!bf16_widens_x() || (ldx > 0 && ldx != K))) {
+        std::fprintf(stderr, "prefill gemm: FP32 rows for a BF16 product that does not read them\n");
+        std::exit(1);
+    }
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
 #ifdef SAGUARO_USE_HIP
@@ -1478,9 +1490,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                     bf16_to_f32(W + n0 * K, wf, nn * K, (cudaStream_t) stream_);
                     for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
                         const int64_t n = std::min<int64_t>(x_rows, T - t0);
-                        bf16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
+                        const float* const xs = x_f16 == 2 ? reinterpret_cast<const float*>(X) + t0 * K : xf;
+                        if (x_f16 != 2) bf16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
                         ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) nn, (int) n, (int) K, &alpha,
-                                       wf, (int) K, xf, (int) K, &beta, Y + t0 * ldy + n0, (int) ldy),
+                                       wf, (int) K, xs, (int) K, &beta, Y + t0 * ldy + n0, (int) ldy),
                            "cublasSgemm (bf16 on Pascal)");
                     }
 #endif
