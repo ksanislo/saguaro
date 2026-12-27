@@ -11,6 +11,7 @@
 #include "saguaro_qfn/kernels/qsa_prompt_attn.hpp"
 #include "saguaro_qfn/core/coupled_draft.hpp"
 #include "saguaro_qfn/core/spec_prob.hpp"
+#include "saguaro_qfn/core/step.hpp"   // MU-6a: the Step interface (model_step) the rewired seam calls through
 #include "saguaro_qfn/core/verify_method.hpp"   // the temperature table set_draft_sampling reads (the header it used without including)
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/progress.hpp"
@@ -69,7 +70,6 @@
 #include <saguaro_qfn/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #if defined(SAGUARO_GPU_METAL)
-#include "saguaro_qfn/core/step.hpp"   // MU-6a: the Step interface (model_step) the rewired seam calls through
 // The Metal backend's MTP drafter (metal/src/engine/window.cpp, beside the decode window it reads): load, prefill and
 // draft hand over to it; bind has nothing to bind there.
 namespace strata::metal_engine {
