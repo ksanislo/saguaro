@@ -70,6 +70,7 @@
 #include "saguaro_qfn/core/progress.hpp"
 #include "saguaro_qfn/kernels/shared_expert.hpp"
 #include "saguaro_qfn/kernels/verify_kernels.hpp"
+#include "saguaro_qfn/kernels/sm61_batch_gdn.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
 #include "saguaro_qfn/kernels/dflash2.hpp"
 #include "saguaro_qfn/kernels/dmtp.hpp"
@@ -1529,6 +1530,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
     const bool lone = batch_rec_ && lone_rows(brow_, T);
     const bool rowwise = batch_rec_ && !lone;         // the rows may be several slots'
+    // sm61_batch_gdn: rows [tb, te) as one group per slot, for the launches that take them all.  Not where the window keeps
+    // its own rows (SAGUARO_BATCH_SELF_COMMIT): those launches only read the states
+    const bool gdn_one = rowwise && !keep_rows && strata::kernels::batch_gdn::on();
+    const auto slot_groups = [&](int tb, int te, int64_t gi, uint64_t gdn_floats) {
+        strata::kernels::GdnGroups gg;
+        for (int t = tb; t < te && gg.n < strata::kernels::batch_gdn::kMaxSlots; ++gg.n) {
+            const int first = t;
+            while (t < te && brow_[t] == brow_[first]) ++t;
+            SessionState& sx = slot_ss(first);
+            gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+            gg.first[gg.n] = first;
+            gg.ntok[gg.n] = t - first;
+        }
+        return gg;
+    };
+    if (batch_rec_) rec_path_ = BatchPath{lone ? BatchPath::kLone : keep_rows ? BatchPath::kSelfCommit : BatchPath::kPerSlot, false};
+    int gdn_taken = 0, gdn_grouped = 0, gdn_layers = 0, attn_taken = 0, attn_layers = 0;   // ... and what the layers took
+    const auto note_path = [&] {   // at each end of the recording: a stage that hands its rows on returns before the head
+        if (!batch_rec_) return;
+        if (gdn_layers > 0 && gdn_taken == gdn_layers) rec_path_.gdn = BatchPath::kSm61;
+        else if (gdn_layers > 0 && gdn_grouped == gdn_layers && !keep_rows) rec_path_.gdn = BatchPath::kGroups;
+        rec_path_.attn_rows = attn_layers > 0 && attn_taken == attn_layers;
+    };
     SessionState& ks = lone ? *slots_[(size_t) brow_[0]] : ss;   // the K/V and recurrent state of a one-session window
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
@@ -1925,6 +1949,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
                 stamp(l, 2, grp);
+                ++gdn_layers;
+                const strata::kernels::GdnGroups gone = gdn_one && te - tb <= strata::kernels::batch_gdn::kMaxRows
+                                                            ? slot_groups(tb, te, gi, gdn_floats) : strata::kernels::GdnGroups{};
+                const bool conv_one = gone.n > 0 &&
+                    strata::kernels::batch_gdn::conv(gone, (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv,
+                                                     (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, cs);
+                if (conv_one) {
+                } else
                 if (rowwise) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -1981,7 +2013,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* v = std::getenv("SAGUARO_BATCH_GDN_GROUPS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
+                if (conv_one && strata::kernels::batch_gdn::step(gone, hb, (int) C, gate, beta, z_, (const float*) wnm->data,
+                                                                 EPS, y_, (int) HK, (int) HV, cs)) {
+                    ++gdn_taken;
+                } else
                 if (rowwise && gdn_groups_on && te - tb <= 8) {
+                    ++gdn_grouped;
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -2311,7 +2348,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 bool rows_ok = rowwise && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
+                attn_layers += rowwise ? 1 : 0;
                 if (rows_ok) {
+                    ++attn_taken;
                     const int n_rows = te - tb;
                     strata::kernels::QsaScoreRows sr;
                     strata::kernels::QsaAttnPoolsRows pr;
@@ -2912,6 +2951,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
         copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
+        note_path();
         return true;
     }
 
@@ -3040,6 +3080,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+    note_path();
     return true;
 }
 
@@ -4683,6 +4724,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
     std::fprintf(stderr, "saguaro verify: captured the batch window over slots %s\n", list.c_str());
     ++batch_captures_;
+    batch_path_[bkey(rows, S, hbase)] = rec_path_;
     return true;
 }
 
@@ -4758,6 +4800,67 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 qsa_batched = true;
             }
         }
+        // sm61_batch_gdn: every slot's rows over every layer - the recurrence and its history in two launches, the
+        // indexer's appends in one per slot (a lone slot's, over its rows)
+        if (ok && !gdn_batched && S <= batch_gdn::kMaxRows && batch_gdn::on()) {
+            GdnGroups gg;
+            int n_gdn = 0;
+            for (int64_t l = lb_; l < le_ && ok; ++l)
+                if (!is_qsa_layer(g, l)) { ++n_gdn; ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr; }
+            for (int t = 0; t < S; ++gg.n) {
+                const int first = t;
+                while (t < S && rows[t] == rows[first]) ++t;
+                SessionState& sx = *slots_[(size_t) rows[first]];
+                gg.state[gg.n] = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
+                gg.keep[gg.n] = commitb_ + (size_t) rows[first] * CB;
+                gg.first[gg.n] = first;
+                gg.ntok[gg.n] = t - first;
+            }
+            if (ok && n_gdn > 0)
+                gdn_batched = batch_gdn::commit(
+                    gg, (int64_t) gdn_floats, (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                    qkv_L_ + (size_t) gdn_index * MT * C, MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C,
+                    gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C,
+                    (int) g.ssm_k_heads, (int) HV, n_gdn, cs_);
+            if (gdn_batched && !g_no_batch_kv) {
+                std::vector<QsaIndexerLayers> ils((size_t) gg.n);   // all of them fit, or none is launched
+                std::vector<int64_t> cells((size_t) gg.n, -1);
+                int nq = 0;
+                bool fits = true;
+                for (int i = 0; i < gg.n && ok && fits; ++i) {
+                    const int slot = rows[gg.first[i]];
+                    nq = 0;
+                    for (int64_t l = lb_, qi = qsa_index; l < le_ && ok && fits; ++l) {
+                        if (!is_qsa_layer(g, l)) continue;
+                        const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                        if (!wikn) { ok = false; break; }
+                        const QsaState& st = slots_[(size_t) slot]->qsa_states[qi];
+                        int64_t& mc = cells[(size_t) i];
+                        fits = nq < QsaIndexerLayers::kMax && (mc < 0 || st.max_cells == mc);
+                        if (!fits) break;
+                        mc = st.max_cells;
+                        QsaIndexerLayers& il = ils[(size_t) i];
+                        il.gamma[nq] = (const float*) wikn->data;
+                        il.tail_src[nq] = tail_snap_b_ + ((size_t) slot * nQ + qi) * TS;
+                        il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
+                        il.block_pos[nq] = st.idx_block_pos;
+                        ++nq;
+                        ++qi;
+                    }
+                }
+                for (int i = 0; i < gg.n && ok && fits && nq > 0; ++i) {
+                    const SessionState& sx = *slots_[(size_t) rows[gg.first[i]]];
+                    ils[(size_t) i].thw = CB > 2 + MT ? gg.keep[i] + 2 + MT : nullptr;
+                    native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) (qsa_index * MT + gg.first[i]) * ID, MT * ID,
+                                                           gg.keep[i] + 2, 1, gg.ntok[i],
+                                                           sx.rope_level ? strata::kernels::kRopeYarnOff : 0, EPS,
+                                                           ils[(size_t) i], nq, s, cells[(size_t) i], rope_scaling(), cs_);
+                }
+                qsa_batched = ok && fits && nq > 0;
+            }
+        }
+        BatchPath& path = batch_path_[bkey(rows, S, hbase)];
+        if (path.gdn == BatchPath::kSm61 && !gdn_batched) path.gdn = BatchPath::kPerSlot;   // (only a window whose commit is one too counts)
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
             if (is_qsa_layer(g, l) && qsa_batched) {
@@ -4886,6 +4989,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     ++bgraph_evictions_;
     if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
+    batch_path_.erase(old_key);
     bm_used_.erase(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
@@ -5419,6 +5523,10 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
         return false;
     }
     (void) cudaStreamQuery(cs_);
+    if (const auto it = batch_path_.find(bkey(rows, S, hbase)); it != batch_path_.end()) {
+        path_n_[it->second.gdn].fetch_add(1, std::memory_order_relaxed);
+        if (it->second.attn_rows) path_n_[BatchPath::kPaths].fetch_add(1, std::memory_order_relaxed);
+    }
     if (defer) {
         DeferredWin& w = dwin_[hbase];
         w.key = bkey(rows, S, hbase);

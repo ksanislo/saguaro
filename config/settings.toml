@@ -918,6 +918,13 @@ env = false
 rule = "PLAT-1"
 doc = "The HIP prompt MMQ's class exclusion (was SAGUARO_PREFILL_MMQ_SKIP; with SAGUARO_DENSE_MMQ=1): a comma-separated list of tensor classes that stay on the FP16 route instead of the int8 MMQ - the review's KL arms. Empty (the default) skips nothing; the engine names the list once when it first runs. sm61_dense_mmq_skip names the same list for the sm_61 MMQ. The old env name is still read at load (one notice line) when the settings block does not name this key."
 
+[settings.sm61_batch_gdn]
+type = "bool"
+default = false
+env = false
+rule = "PLAT-1"
+doc = "Decode windows of several --batch slots on a Pascal card (compute capability 6.x; only the Tesla P40 is measured), bit for bit the same results: false (the default - each slot's GatedDeltaNet recurrence, convolution and commit is a launch of its own), true - one launch for all the slots of a window, and the commit's over all layers too; the slots' index appends go one launch per slot over all layers with it. A slot decoding alone, and a window that keeps its own rows (SAGUARO_BATCH_SELF_COMMIT=1), keep today's launches; it goes before SAGUARO_BATCH_GDN_GROUPS=1. Needs gdn_p40. The engine reports the windows it took when it goes idle."
+
 [settings.sm61_dense_mmq]
 type = "bool"
 default = false

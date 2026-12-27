@@ -26,47 +26,11 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int S = 128;          // GDN state size
-static_assert(S == strata::geo::shared_size(&strata::core::ModelGeometry::ssm_state_size), "verify_kernels is compiled for core/geometry.hpp");
-constexpr int RG = 4;
-constexpr int RPG = S / RG;
+#include "gdn_bodies.cuh"   // S, RG, RPG; the convolution and the state-only commit
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
-}
-
-// `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
-__device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
-                                                              const float* __restrict__ w, float* __restrict__ h,
-                                                              int C, int qk_heads, float eps, int t_begin, bool commit) {
-    __shared__ float part[S / 32];
-    const int t = t_begin + by;
-    const int c = bx * S + threadIdx.x;
-    // the window of token t: [hist0, hist1, hist2, x_0, ..., x_t], its last four entries
-    float win[3];
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int src = t + j;          // index into [hist(3) | x...]
-        win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
-    }
-    const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
-    if (commit) {
-        hist[c * 3] = v1;
-        hist[c * 3 + 1] = v2;
-        hist[c * 3 + 2] = x;
-    }
-    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
-    float y = sum / (1.0f + __expf(-sum));
-    if ((int) bx < qk_heads) {
-        float sq = y * y;
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
-        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
-        __syncthreads();
-        const float ss = part[0] + part[1] + part[2] + part[3];
-        y *= rsqrtf(ss + eps);
-    }
-    h[(size_t) t * C + c] = y;
 }
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const float* __restrict__ qkv,
@@ -81,15 +45,7 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     if (c >= C) return;
     const int n = *n_keep;
     if (n <= 0) return;
-    float seq[3];
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int src = n + j;          // the last three of [hist(3) | x_0..x_{n-1}]
-        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
-    }
-    hist[c * 3] = seq[0];
-    hist[c * 3 + 1] = seq[1];
-    hist[c * 3 + 2] = seq[2];
+    gdn_conv_commit_body(hist, qkv, C, c, n);
 }
 
 template <int MAX_T = kVerifyMaxT, bool EXACT_T = false>
@@ -231,10 +187,6 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
 // (48 * 4 = 192 blocks of 128 threads across all SMs, vs 48 blocks of 512 threads), with no sq/o/norm/z/y work.
 // DBG (SAGUARO_DBG_GDN=1, #937): a window count the launch never allowed (n_keep is read from device memory; n_max is the
 // rows the window holds) is reported and the commit skipped, where the fault would be a memory-aperture violation
-__device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
-                                                     const float* __restrict__ gate, const float* __restrict__ beta,
-                                                     int h_k, int h_v, int n);
-
 template <bool DBG>
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restrict__ state,
                                                                   const float* __restrict__ hbuf, int C,
@@ -275,52 +227,7 @@ __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long lo
     if (n <= 0) return;
     float* hist = hist0 + (long long) blockIdx.y * hist_stride;
     const float* qkv = qkv0 + (long long) blockIdx.y * qkv_stride;
-    float seq[3];
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int src = n + j;          // the last three of [hist(3) | x_0..x_{n-1}]
-        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
-    }
-    hist[c * 3] = seq[0];
-    hist[c * 3 + 1] = seq[1];
-    hist[c * 3 + 2] = seq[2];
-}
-
-__device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
-                                                     const float* __restrict__ gate, const float* __restrict__ beta,
-                                                     int h_k, int h_v, int n) {
-    __shared__ float sk[S];
-    __shared__ float red[RG][32];
-    const int head = blockIdx.x;
-    const int col_local = threadIdx.x;
-    const int col = blockIdx.y * 32 + col_local;
-    const int rg = threadIdx.y;
-    const int tid = rg * 32 + col_local;    // 0 .. 127
-    const int qh = head % h_k;
-    const int qk = S * h_k;
-    float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-    const size_t row_stride = (size_t) h_v * S;
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
-    for (int t = 0; t < n; ++t) {
-        const float* ht = hbuf + (size_t) t * C;
-        __syncthreads();
-        sk[tid] = ht[qk + qh * S + tid];
-        __syncthreads();
-        const float g = __expf(gate[(size_t) t * h_v + head]);
-        float kv = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
-        red[rg][col_local] = kv;
-        __syncthreads();
-        const float kv_col = red[0][col_local] + red[1][col_local] + red[2][col_local] + red[3][col_local];
-        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-    }
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    gdn_conv_commit_body(hist, qkv, C, c, n);
 }
 
 // S26 (SAGUARO_QFUSE=1): the q8_1 image of a 32-column block, written by the warp that holds those columns with
@@ -1143,16 +1050,18 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
+bool gdn_other_kernels_asked() {
+    const char* sp = std::getenv("SAGUARO_GDN_SPLIT");
+    const char* cs = std::getenv("SAGUARO_GDN_COMMIT_SPLIT");
+    const char* dbg = std::getenv("SAGUARO_DBG_GDN");
+    return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+}
+
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
-    static const bool per_layer = [] {
-        const char* sp = std::getenv("SAGUARO_GDN_SPLIT");
-        const char* cs = std::getenv("SAGUARO_GDN_COMMIT_SPLIT");
-        const char* dbg = std::getenv("SAGUARO_DBG_GDN");
-        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
-    }();
+    static const bool per_layer = gdn_other_kernels_asked();
     if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyWideMaxT || n_keep == nullptr ||
         h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
         return false;

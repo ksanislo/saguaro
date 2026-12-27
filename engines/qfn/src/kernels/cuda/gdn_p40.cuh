@@ -1,5 +1,5 @@
 // src/kernels/cuda/gdn_p40.cuh - a window's recurrence (gdn_step_norm_multi_kernel) for Pascal, bit for bit.
-// Included by verify_kernels.cu inside its anonymous namespace.
+// Included by verify_kernels.cu and sm61_batch_gdn.cu inside their anonymous namespaces, after gdn_bodies.cuh.
 //
 // The original waits on memory four to six times per token: k, q, v, the gate, beta and z are each read when their
 // token comes, between four barriers - 3.7 us a token on a P40 for 0.5 us of arithmetic.  Here every token's inputs
@@ -10,11 +10,11 @@
 constexpr int GP_MAXT = 8;
 
 template <bool ALL_OUT>
-__global__ void __launch_bounds__(S * RG) gdn_step_p40(float* __restrict__ state, const float* __restrict__ hbuf, int C,
-                                                       const float* __restrict__ gate, const float* __restrict__ beta,
-                                                       const float* __restrict__ z, const float* __restrict__ gamma,
-                                                       float eps, float* __restrict__ y, int h_k, int h_v, int T,
-                                                       const int32_t* __restrict__ n_keep, int t_out_begin) {
+__device__ __forceinline__ void gdn_step_p40_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
+                                                  const float* __restrict__ gate, const float* __restrict__ beta,
+                                                  const float* __restrict__ z, const float* __restrict__ gamma,
+                                                  float eps, float* __restrict__ y, int h_k, int h_v, int T,
+                                                  const int32_t* __restrict__ n_keep, int t_out_begin) {
     __shared__ __align__(16) float in[GP_MAXT][RG][S];   // a token's k, q, v, z
     __shared__ float s_g[GP_MAXT], s_b[GP_MAXT];
     __shared__ float red[RG][S];
@@ -98,6 +98,15 @@ __global__ void __launch_bounds__(S * RG) gdn_step_p40(float* __restrict__ state
         const float zz = in[t][3][col];
         y[(size_t) t * value_dim + head * S + col] = oc[k] * scale * gam * (1.0f / (1.0f + __expf(-zz)));
     }
+}
+
+template <bool ALL_OUT>
+__global__ void __launch_bounds__(S * RG) gdn_step_p40(float* __restrict__ state, const float* __restrict__ hbuf, int C,
+                                                       const float* __restrict__ gate, const float* __restrict__ beta,
+                                                       const float* __restrict__ z, const float* __restrict__ gamma,
+                                                       float eps, float* __restrict__ y, int h_k, int h_v, int T,
+                                                       const int32_t* __restrict__ n_keep, int t_out_begin) {
+    gdn_step_p40_body<ALL_OUT>(state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin);
 }
 
 inline bool gdn_p40_on() {   // a Pascal card, unless the gdn_p40 setting is off (was SAGUARO_GDN_P40=0)

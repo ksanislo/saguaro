@@ -267,6 +267,15 @@ public:
     /// held now: what the server keeps free for the layouts still to come.
     uint64_t batch_graph_bytes() const { return bgraph_n_ ? bgraph_bytes_ / bgraph_n_ : 0; }
     size_t batch_layouts() const { return exec_bm_.size(); }
+    /// Which launches a batch window's recurrence takes, fixed when its graph is captured: exactly one of these.
+    /// `attn_rows` beside it: SAGUARO_BATCH_ATTN_ROWS took every sparse-attention layer.
+    struct BatchPath {
+        enum Gdn { kPerSlot, kLone, kSelfCommit, kGroups, kSm61, kPaths };
+        int gdn = kPerSlot;
+        bool attn_rows = false;
+    };
+    /// Batch windows launched on this stage by path since init ([BatchPath::kPaths]: those with attn_rows).
+    int64_t batch_path_count(int path) const { return path_n_[path].load(std::memory_order_relaxed); }
     uint64_t batch_captures() const { return batch_captures_; }   ///< batch window graphs captured so far
 
     // ---- The batch windows, one stage at a time (one GPU is a pipeline of one stage).  A window of one slot group is
@@ -521,6 +530,9 @@ private:
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     uint64_t bgraph_bytes_ = 0, bgraph_n_ = 0, bgraph_evictions_ = 0;   ///< batch_graph_bytes; evictions (and reliefs) so far
     uint64_t batch_captures_ = 0;
+    std::map<std::vector<int>, BatchPath> batch_path_;   ///< of each graph in exec_bm_
+    BatchPath rec_path_;                                 ///< of the one being recorded
+    std::atomic<int64_t> path_n_[BatchPath::kPaths + 1] = {};
     int last_rows_[8] = {};                ///< the slots of the last batch window's rows
     int row_level(int slot) const;
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
