@@ -330,34 +330,9 @@ struct Vision::Impl {
             if (f16) std::fprintf(stderr, "saguaro mm3: vision: GEMMs on FP16 tensor cores (BF16 -> FP16, exact in range)\n");
         }
 #endif
-        g.dim = (int) pk.num("vision.hidden_size", 1280);
-        g.heads = (int) pk.num("vision.num_attention_heads", 16);
-        g.hd = g.dim / g.heads;
-        g.ff = (int) pk.num("vision.intermediate_size", 5120);
-        g.layers = (int) pk.num("vision.num_hidden_layers", 32);
-        g.patch = (int) pk.num("vision.patch_size", 14);
-        g.tps = (int) pk.num("vision.temporal_patch_size", 2);
-        g.merge = (int) pk.num("vision.spatial_merge_size", 2);
-        g.proj = (int) pk.num("vision.projector_hidden_size", 6144);
-        g.out_dim = (int) pk.num("hidden_size", 6144);
-        g.eps = (float) pk.num("vision.layer_norm_eps", 1e-5);
-        g.theta = (float) pk.num("vision.rope_theta", 10000.0);
-        g.max_pixels = (int) pk.num("vision.max_pixels", 672 * 672);
-        g.min_pixels = (int) pk.num("vision.min_pixels", 4 * 28 * 28);
-        g.image_token = (int) pk.num("vision.image_token", -1);
-        g.image_start = (int) pk.num("vision.image_start", -1);
-        g.image_end = (int) pk.num("vision.image_end", -1);
-        for (const char* k : {"vision.image_mean", "vision.image_std"}) {
-            std::stringstream ss(pk.str(k));
-            float* dst = std::strcmp(k, "vision.image_mean") == 0 ? g.mean : g.stdv;
-            std::string x;
-            for (int i = 0; i < 3 && std::getline(ss, x, ','); ++i) dst[i] = std::strtof(x.c_str(), nullptr);
-        }
-        if (g.dim % g.heads || g.hd < 6 || g.image_token < 0 || g.image_start < 0 || g.image_end < 0 || g.tps != 2 ||
-            g.merge != 2) {
-            err = "vision: an unexpected geometry in mm3.txt";
-            return false;
-        }
+        // (the geometry, the same keys and check the family's describe() reads - mm3_vision.hpp, unit 4: the
+        // plan's loan and the tower's room come from the same figures)
+        if (!vision_geometry(pk, g, err)) return false;
         // (streams, events and the cuBLAS handle: no room of the GPU's to speak of - its workspace is set per encode)
         VK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         VK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
@@ -708,9 +683,7 @@ struct Vision::Impl {
 Vision::Vision() : p(new Impl) {}
 Vision::~Vision() = default;
 
-bool Vision::in_pack(const Pack& pk) {
-    return pk.has("vision.hidden_size") && pk.get("vision_tower.vision_model.pre_layrnorm.weight") != nullptr;
-}
+bool Vision::in_pack(const Pack& pk) { return vision_in_pack(pk); }
 bool Vision::load(const Pack& pk, int dev, std::string& err) { return p->load(pk, dev, err); }
 const VisionGeo& Vision::geo() const { return p->g; }
 int Vision::tokens(int w, int h) const { return p->tokens(w, h); }
