@@ -13909,6 +13909,18 @@ StateShape Model::state_shape() const {
     s.kpool = m->g.ix_kpool;
     s.ring = m->ring;
     s.swa.assign(m->g.swa.begin(), m->g.swa.begin() + m->g.n_layer);
+    // (unit 6) the drafter's state: hring and the MTP block's rows, as the block's geometry lays them (an indexed
+    // layer's: rows by position, pooled keys by group, the value | gate ring; a sliding-window block's latent rows
+    // are a ring's).  The family declares the parts by the same sums (models/hy4/hy4_spec.hpp's state_shape).
+    if (m->M.mtp) {
+        const auto r256 = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+        s.draft = true;
+        s.mtp_swa = m->M.swa;
+        s.hring_b = (size_t) m->ring * (size_t) m->g.n_embd * 4;
+        s.mtp_kv_b = m->M.swa ? r256((size_t) m->ring * s.row_b) : s.latent_cell();
+        s.mtp_pool_b = m->M.swa ? 0 : s.pool_cell();
+        s.mtp_ring_b = m->M.swa ? 0 : r256((size_t) m->ring * 2 * (size_t) m->g.ix_dim * s.pool_b);
+    }
     return s;
 }
 

@@ -56,13 +56,16 @@ static std::vector<T> tensors() {
     return t;
 }
 
-static void write_folder(const fs::path& d, const std::string& arch, int kpool) {
+static void write_folder(const fs::path& d, const std::string& arch, int kpool, int mtp = 0, int mtp_swa = 0) {
     fs::create_directories(d);
+    const std::string tail = mtp ? (mtp_swa ? ",1" : ",0") : "";
     std::ofstream(d / "hy4.txt")
-        << "arch " << arch << "\nn_layer 4\nn_mtp 0\nn_embd 256\nn_vocab 1000\ncontext_length 65536\nn_ff 512\n"
-        << "n_dense_lead 1\nn_expert 8\nn_expert_used 2\nn_ff_exp 256\nn_expert_latent 256\nswiglu_limit 0.0,0.0,0.0,0.0\n"
+        << "arch " << arch << "\nn_layer 4\nn_mtp " << mtp << "\nn_embd 256\nn_vocab 1000\ncontext_length 65536\nn_ff 512\n"
+        << "n_dense_lead 1\nn_expert 8\nn_expert_used 2\nn_ff_exp 256\nn_expert_latent 256\nswiglu_limit 0.0,0.0,0.0,0.0"
+        << (mtp ? ",0.0" : "") << "\n"
         << "rms_eps 1e-05\nq_lora 64\nkv_lora 512\nk_mla 128\nv_mla 64\nrope_dim 64\nrope_base 10000.0\n"
-        << "rope_base_swa 10000.0\nn_swa 512\nheads 64,64,64,64\nswa 0,1,1,0\nindexer 1,0,0,1\nix_heads 4\nix_dim 128\n"
+        << "rope_base_swa 10000.0\nn_swa 512\nheads 64,64,64,64" << (mtp ? ",64" : "") << "\nswa 0,1,1,0" << tail
+        << "\nindexer 1,0,0,1" << (mtp ? ",1" : "") << "\nix_heads 4\nix_dim 128\n"
         << "ix_top_k 64\nix_kpool " << kpool << "\nix_select_tail 1\nhc 2\nhc_eps 1e-06\nhc_magnitude 1.0\nbos 1\neos 2\n"
         << "model_dir /nowhere/Hy4-Tiny\n";
     std::ofstream t(d / "tensors.txt");
@@ -239,6 +242,83 @@ int main() {
     sm::ModelConfig shorter = cfg;
     shorter.max_context = 1000;   // (rounded up to whole groups: 1008)
     CHECK(hf::describe_config(shorter).state[2].fixed_bytes == 2 * ((1008 * 1152 + 255) / 256 * 256) + 2 * 1008 * 1024);
+
+    // ---- unit 6: the MTP block's drafts - the drafter's parts and the plan's room, with drafting on and off
+    {
+        write_folder(dir / "mtp", "hy_v4_flash", 16, 1);
+        write_folder(dir / "mtpswa", "hy_v4_flash", 16, 1, 1);
+        const uint64_t ring6 = 512 + 1024;   // (the tiny model's rings, as above)
+        sm::ModelConfig mc = cfg;
+        mc.pack = (dir / "mtp").string();
+        mc.draft = 2;
+        const sm::ModelSpec sd = hf::describe_config(mc);
+        // (on: the drafter's parts after the conversation's - hring and the MTP block's rows as an indexed
+        //  layer's; the caps name the kind; the plan books the block's room and its pinned embeddings)
+        CHECK(sd.state.size() == 8);
+        if (sd.state.size() == 8) {
+            CHECK(sd.state[4].name == "hring" && sd.state[4].fixed_bytes == ring6 * 256 * 4 &&
+                  sd.state[4].bytes_per_cell == 0 && sd.state[4].dev == 0 && sd.state[4].tiers == sm::Tier::vram);
+            CHECK(sd.state[5].name == "mtp_latent" && sd.state[5].bytes_per_cell == 1152 &&
+                  sd.state[5].fixed_bytes == 0 && sd.state[5].blocks == 1 && sd.state[5].dev == 0);
+            CHECK(sd.state[6].name == "mtp_pool" && sd.state[6].bytes_per_cell == 32 &&
+                  sd.state[6].fixed_bytes == 0 && sd.state[6].blocks == 1);
+            CHECK(sd.state[7].name == "mtp_ring" &&
+                  sd.state[7].fixed_bytes == ((ring6 * 2 * 128 * 4 + 255) / 256 * 256) &&
+                  sd.state[7].bytes_per_cell == 0);
+            CHECK(sd.caps.drafts.size() == 1 && sd.caps.drafts[0] == sm::DraftKind::mtp);
+        }
+        CHECK(sd.placement && sd.placement->devices.size() == 1);
+        if (sd.placement && sd.placement->devices.size() == 1) {
+            // (the block's room: no blk.4 tensors in this pack, so the block's own bytes are none and the pass's
+            //  rows are a chunk of five F32 rows a token; the head is F32 here, so no drafts' head beside it)
+            CHECK(sd.placement->devices[0].work_bytes ==
+                  s.placement->devices[0].work_bytes + 1024ull * 256 * 5 * 4);
+            CHECK(sd.placement->devices[0].host_bytes == s.placement->devices[0].host_bytes + 1024ull * 256 * 4);
+        }
+        bool noted = false;
+        for (const std::string& n : sd.placement->notes) noted |= n.find("MTP drafts") != std::string::npos;
+        CHECK(noted);
+        // (off: --draft 0 - the parts, the caps and the room as unit 5 left them)
+        sm::ModelConfig m0 = cfg;
+        m0.pack = (dir / "mtp").string();
+        const sm::ModelSpec s0 = hf::describe_config(m0);
+        CHECK(s0.state.size() == 4 && s0.caps.drafts.empty());
+        CHECK(s0.placement->devices[0].work_bytes == s.placement->devices[0].work_bytes &&
+              s0.placement->devices[0].host_bytes == s.placement->devices[0].host_bytes);
+        // (asked and not there: a pack without the block says why, by name, and serves text only)
+        const sm::ModelSpec s1 = hf::describe_config(cfg);   // (cfg asks nothing; ask it on the plain pack)
+        sm::ModelConfig m1 = cfg;
+        m1.draft = 3;
+        const sm::ModelSpec s2 = hf::describe_config(m1);
+        CHECK(s2.state.size() == 4 && s2.caps.drafts.empty());
+        bool why = false;
+        for (const std::string& n : s2.placement->notes) why |= n.find("carries no MTP block") != std::string::npos;
+        CHECK(why && s1.state.size() == 4);
+        // (asked and the block is a sliding-window layer's: refused by name too - the parts lay its rows by position)
+        sm::ModelConfig m2 = cfg;
+        m2.pack = (dir / "mtpswa").string();
+        m2.draft = 1;
+        const sm::ModelSpec s3 = hf::describe_config(m2);
+        CHECK(s3.state.size() == 4 && s3.caps.drafts.empty());
+        bool w2 = false;
+        for (const std::string& n : s3.placement->notes)
+            w2 |= n.find("sliding-window layer") != std::string::npos;
+        CHECK(w2);
+        // (the gate itself: one block, an indexed one)
+        std::string w3;
+        hf::Geometry gg;
+        std::string ge;
+        CHECK(hf::read_geometry((dir / "mtp").string(), gg, ge) && hf::mtp_block(gg.pack.g, w3) && w3.empty());
+        hf::Geometry gs;
+        CHECK(hf::read_geometry((dir / "mtpswa").string(), gs, ge) && !hf::mtp_block(gs.pack.g, w3) &&
+              w3.find("sliding-window") != std::string::npos);
+        hf::Geometry gp0;
+        CHECK(hf::read_geometry(cfg.pack, gp0, ge) && !hf::mtp_block(gp0.pack.g, w3) &&
+              w3.find("no MTP block") != std::string::npos);
+        // (the room's arithmetic: the engine's plan's figures - mtp_rows_bytes for the pass's rows)
+        CHECK(hf::mtp_room(gg.pack, 1024) == 1024ull * 256 * 5 * 4);
+        CHECK(hf::mtp_room(gp0.pack, 1024) == 0);
+    }
 
     // ---- the plan's figures
     {   // the card's buffers: the engine's sum (a number of its old in-class one), the first request's, 128 staging slots
