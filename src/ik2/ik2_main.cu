@@ -156,6 +156,15 @@ namespace k = ik2::k;
 struct HostedLoadError { std::string what; };
 std::function<bool(std::vector<ik2::host::HostLayer>&, std::string&)> g_hosted_experts;
 size_t g_hosted_keep = 0;
+// (ik2-give, unit 3 step 1: the state at the load's cells (Config::keep_now) - what the offload path's cache is
+// sized with when SAGUARO_IK2_HOST_GIVE is on; the chats' growth takes the rest back through hosted_give)
+size_t g_hosted_keep_now = 0;
+// (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE=1, hosted only - the offload tier's pools stand on reclaimable ranges
+// and give way to the conversations.  OFF until measured on a card (ref/RULES.md); one line at the load says it
+// is on.  Set at the load, read by the sizing, the pool opens and hosted_give / hosted_take)
+bool g_host_give = false;
+// (the dynamic cache's ghost window multiple, kept for the refresh after a give / take: ghost_win = n * it)
+int g_dc_gmult = 2;
 thread_local bool g_hosted_load = false;   // (the engine's thread while it loads: a refusal goes back to the host)
 #endif
 [[noreturn]] inline void fatal_exit() {
@@ -12954,6 +12963,23 @@ int main(int argc, char** argv) {
             maya::platform::protocol_printf("NOTE saguaro ik2: AMD - the offload path (checked on RDNA 4, gfx1201; SAGUARO_IK2_OFF=0: the "
                         "cache path instead)\n");
 #endif
+#ifdef SAGUARO_IK2_HOSTED
+        // (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE=1, hosted only - the offload tier's pools stand on reclaimable
+        //  ranges and give way to the conversations' growth (hosted_give / hosted_take), and the offload path's
+        //  cache is sized with the state at the load's cells (Config::keep_now).  OFF until measured on a card
+        //  (ref/RULES.md); this is the one line at the load that says it is on.  The conditions below are checked
+        //  again where the pools open and where a give runs - a start that does not run the offload path's
+        //  dynamic cache keeps its size and gives no way.)
+        if (const char* v = getenv("SAGUARO_IK2_HOST_GIVE"); v && std::atoi(v) != 0) {
+            g_host_give = true;
+            if (!g_off_want || !g_off_dynamic)
+                maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_GIVE is on, but this start does not run the offload "
+                            "path's dynamic cache - the expert tier keeps its size and gives no way\n");
+            else
+                maya::platform::protocol_printf("SAGUARO_IK2_HOST_GIVE is on: the offload tier's pools stand on reclaimable ranges; the "
+                            "cache is sized with the state at the load's cells and gives way as the chats grow\n");
+        }
+#endif
         if (g_off_want) g_dense_q8 = true;
         size_t chunk_extra = 0;   // (the auto chunk's VRAM beyond the plan's: the room checks below count it)
         if ((chunk_set == 2 || (chunk_set == 0 && k::arch_class() == 60)) && g_fast_want && n_gpu == 1 && g_tpn <= 1) {
@@ -14330,7 +14356,16 @@ int main(int argc, char** argv) {
                       : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : 1024.0) << 20
                                    : (size_t) 2 << 30;
 #ifdef SAGUARO_IK2_HOSTED
-    fr -= std::min(fr, g_hosted_keep);
+    // (ik2-give, unit 3 step 1: with SAGUARO_IK2_HOST_GIVE the offload path's cache is sized with the state at
+    //  the load's cells (keep_now) instead of the full context's - a load at 1M starts with as many experts on
+    //  the card as one at 32K, and the chats' growth takes the rest back (hosted_give, asked by the host's
+    //  CardBudget).  The fits decision above used `keep` (the full context), as the plan says; where every
+    //  expert fits beside the full context nothing changes - that load has no RAM copies and no give-way.)
+    size_t keep_use = g_hosted_keep;
+    if (g_host_give && g_off_want && d == 0 && g_off_dynamic && g_hosted_keep_now > 0 &&
+        g_hosted_keep_now < g_hosted_keep)
+        keep_use = g_hosted_keep_now;
+    fr -= std::min(fr, keep_use);
 #endif
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0),
                                    fr > room + g_lookup_room ? fr - room - g_lookup_room : (size_t) 0);
@@ -18063,6 +18098,7 @@ bool load(const Config& cfg, std::string& err) {
     if (!g_hgate.begin(err)) return false;
     g_hchunk = cfg.chunk;
     g_hosted_keep = cfg.keep;
+    g_hosted_keep_now = cfg.keep_now;   // (ik2-give, unit 3 step 1: the state at the load's cells - 0: as before)
     g_hosted_experts = cfg.experts;
     std::thread([cfg] {
         std::vector<std::string> a = {"saguaro-ik2", "--model", cfg.model, "--serve", "--max-context", std::to_string(cfg.ctx),

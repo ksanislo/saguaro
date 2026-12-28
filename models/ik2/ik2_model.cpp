@@ -25,6 +25,10 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     std::string err;
     const ModelSpec s = describe(geo_, cfg_);
     c.keep = (size_t) host_keep(s, 0, ctx_, cfg_.parallel);
+    // (ik2-give, unit 3 step 1: the state at the load's cells - what the offload path's cache is sized with when
+    // SAGUARO_IK2_HOST_GIVE is on, so a load at the full context starts with as many experts on the card as one
+    // at the load's cells; the chats' growth takes the rest back through give_way / take_back)
+    c.keep_now = (size_t) host_keep(s, 0, load_cells(ctx_), cfg_.parallel);
     if (!ram_for_experts(cfg_, geo_, s, err)) return Status::fail("ik2: " + err);   // (before the card takes any weights)
     if (tp_ == 1) {
         if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
