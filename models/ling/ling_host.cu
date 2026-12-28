@@ -139,7 +139,10 @@ public:
         try {
             for (size_t r = 0; r < rows.size(); ++r) {
                 const WindowRow& w = rows[r];
-                if (r >= views_.size()) return Status::fail("ling: keep() with fewer rows than the step ran");
+                if (r >= views_.size()) {
+                    unbind(b);   // (the row before, if its book is still in, goes back with it: REVIEW-RESULT nit 5)
+                    return Status::fail("ling: keep() with fewer rows than the step ran");
+                }
                 unbind(b);   // (the row before, if its book is still in)
                 b = Bound{};
                 if (const Status s = bind_row(views_[r], w.cells, b, false); !s.ok) return s;
