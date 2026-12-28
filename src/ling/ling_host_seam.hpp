@@ -13,11 +13,11 @@ namespace ling::seam {
 // engines/qfn/src/prefill/gemm.cu, Gemm::init).
 inline constexpr size_t kBlasWorkspace = (size_t) 32 << 20;
 
-// Why an engine with the host's state cannot start with these options (empty: it can).
-inline std::string refusal(int parallel, bool tp, bool mtp) {
+// Why an engine with the host's state cannot start with these options (empty: it can).  The MTP block is not a
+// refusal any more: its K/V and its hidden ring are the host's state parts too (ling-draft-144 step 1).
+inline std::string refusal(int parallel, bool tp, bool /*mtp*/) {
     if (parallel > 1) return "host_state with parallel " + std::to_string(parallel) + ": the host's chats are host_rows";
     if (tp) return "host_state with tensor parallel: a chat's state is bound per layer split only";
-    if (mtp) return "host_state with the drafter: its K/V is not the host's yet";
     return {};
 }
 
