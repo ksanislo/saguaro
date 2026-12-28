@@ -409,6 +409,38 @@ inline uint64_t cards_experts(const CacheFit& f) {
     return b;
 }
 
+// (DS4_HOST_GIVE_WAY, unit 2 step 6) the take the plan's pinned headroom holds.  A taken expert keeps its bytes
+// twice in pinned RAM - its granule's page and a copy-tier slot (the engine's load line says the same figure) - so
+// the take's 2 x bytes must stand within the plan's pinned capacity past the whole K/V (pinned_need) and a pinned
+// expert RAM store (`expert_ram_pinned`: the demand's flag - the grant itself keeps a pinned store within the
+// capacity past the K/V).  Booking 2 x host_take_bytes in host_bytes would be circular - host_take_bytes derives
+// from cache_fit, which runs after card_demand consumes host_bytes - so this is the check the other way round: the
+// per-card take, (slots - full) x slot_bytes where the cache gives way, cut to fit - proportionally, whole slots -
+// and the take that reaches the engine books the take's pinned RAM in the plan by construction (ref/RULES.md:8,
+// "book every new buffer in the plan").  0 where the headroom cannot hold any of it: the engine's take does not
+// stand, and the give-way is the plan's cache alone.
+inline std::vector<int64_t> cache_take_fits(const CacheFit& f, const mem::PlanResult& r, bool expert_ram_pinned) {
+    std::vector<int64_t> take(f.slots.size(), 0);
+    uint64_t total = 0;
+    for (size_t i = 0; i < f.slots.size(); ++i)
+        if (f.slot_bytes[i] && f.slots[i] > f.full[i]) {
+            take[i] = (f.slots[i] - f.full[i]) * (int64_t) f.slot_bytes[i];
+            total += (uint64_t) take[i];
+        }
+    if (total == 0) return take;
+    const uint64_t used = r.pinned_need + (expert_ram_pinned ? r.expert_ram : 0);
+    const uint64_t head = r.host_pinned_capacity > used ? r.host_pinned_capacity - used : 0;
+    const uint64_t room = head / 2;   // the take's pinned RAM is 2 x its bytes
+    if (room >= total) return take;
+    for (size_t i = 0; i < take.size(); ++i) {
+        if (take[i] == 0) continue;
+        uint64_t cut = mem::planner_detail::mul_div((uint64_t) take[i], room, total);   // the card's share, exactly
+        cut = cut / f.slot_bytes[i] * f.slot_bytes[i];                                   // whole slots
+        take[i] = (int64_t) std::min<uint64_t>((uint64_t) take[i], cut);
+    }
+    return take;
+}
+
 // The host RAM the conversations may take (parked chats and host tiers, F8): the host's room less what the experts were
 // granted, or what they hold after the load where the family says it (Model::expert_ram_held). At least 1: 0 means no limit.
 inline uint64_t chats_room(const mem::PlanResult& r, int64_t held = -1) {

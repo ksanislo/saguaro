@@ -1043,6 +1043,25 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             if (hp.cache.slot_bytes[i] && hp.cache.slots[i] > hp.cache.full[i])
                 cfg.cache_take_bytes[i] =
                     (hp.cache.slots[i] - hp.cache.full[i]) * (int64_t) hp.cache.slot_bytes[i];
+        // (DS4_HOST_GIVE_WAY, unit 2 step 6) the take's pinned RAM - 2 x its bytes: a taken expert's granule
+        // page and copy-tier slot - against the plan's pinned headroom.  cache_take_fits cuts the take to fit,
+        // so the plan books the take's pinned RAM by construction and the engine's 2 x claim is true against
+        // the plan; 0: the engine's take does not stand, and the give-way is the plan's cache alone.
+        {
+            const std::vector<int64_t> take =
+                cache_take_fits(hp.cache, mp, spec.placement && spec.placement->expert_ram_pinned);
+            uint64_t was = 0, now = 0;
+            for (size_t i = 0; i < a.devices.size() && i < take.size(); ++i) {
+                was += (uint64_t) std::max<int64_t>(0, cfg.cache_take_bytes[i]);
+                now += (uint64_t) std::max<int64_t>(0, take[i]);
+                cfg.cache_take_bytes[i] = take[i];
+            }
+            if (now < was)
+                std::fprintf(stderr, "[host] DS4_HOST_GIVE_WAY: the take's pinned RAM is cut from %s to %s - the "
+                                     "plan's pinned headroom holds %s of it (a taken expert's granule page and "
+                                     "copy-tier slot are 2 x its bytes)\n",
+                             gib(was).c_str(), gib(now).c_str(), gib(now).c_str());
+        }
     }
     if (mp.expert_ram_asked) cfg.expert_ram_bytes = (int64_t) mp.expert_ram;
     HostRam ram(mp);   // (before the model: it goes after it)
