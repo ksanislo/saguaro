@@ -126,6 +126,10 @@ struct StatePart {
     // The region grows where it is, the runs at PartRegion::stride(), and its addresses serve the next conversation when
     // this one leaves: what a family captured over them stays valid.  (Where the memory cannot: it moves, as others'.)
     bool in_place = false;
+    // A fixed part that is a ring of `ring` rows a run (`blocks` runs of fixed_bytes / blocks bytes), position p's row at
+    // p % ring: of a conversation at position n only the last min(n, ring_live) rows count, and only they are copied for a
+    // checkpoint, a park or a file (run by run, the oldest first).  0: the part's bytes are kept whole.
+    int64_t ring = 0, ring_live = 0;
 };
 
 // ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from

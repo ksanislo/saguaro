@@ -227,6 +227,8 @@ inline uint64_t pinned_bytes(const Geometry& g) {
     return 56 * S + 8 * T + (T + 8) * c.C * 4 + 4ull * c.n_rows + 4 * 8192 + 4 * (2 + 2 * 4096) + 76 * ((uint64_t) c.E + rg / 8) + 16 * rg;
 }
 
+inline constexpr double kRoomMb = 256.0;   // SAGUARO_IK2_ROOM_MB's default on the host (ik2_main.cu room_mb)
+
 // What a card short of its experts holds beside its cache: the fetch stage (an expert a pick, for every slot size: the
 // looped core's and a larger one of the other layers, else each size there is), the cache's tables, and the room the
 // engine leaves free on this path (SAGUARO_IK2_ROOM_MB).
@@ -243,7 +245,7 @@ inline uint64_t offload_bytes(const Geometry& g) {
     std::sort(sizes.begin(), sizes.end());
     sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
     const uint64_t n = (uint64_t) std::max<int64_t>(c.K, (int64_t) env("SAGUARO_IK2_STAGE", c.K));
-    uint64_t b = (uint64_t) std::max(0.0, env("SAGUARO_IK2_ROOM_MB", 1024.0)) << 20;
+    uint64_t b = (uint64_t) std::max(0.0, env("SAGUARO_IK2_ROOM_MB", kRoomMb)) << 20;
     for (uint64_t s : sizes) b += n * (s + 8) + (2ull << 20);
     return b + 32 * (uint64_t) (c.n_layer * c.E);
 }
@@ -313,7 +315,9 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
             s.state.push_back(q);
         };
         part("kv_global", 2 * (uint64_t) g.n_full * KD * el, 0, 2 * g.n_full);
-        part("kv_ring", 0, 2 * (uint64_t) g.n_slide * (uint64_t) ring_rows(g, ctx) * KD * el, 1);
+        part("kv_ring", 0, 2 * (uint64_t) g.n_slide * (uint64_t) ring_rows(g, ctx) * KD * el, 2 * g.n_slide);
+        s.state.back().ring = ring_rows(g, ctx);   // (a checkpoint keeps the window's rows, and a draft window's more)
+        s.state.back().ring_live = std::min<int64_t>(ring_rows(g, ctx), g.c.window + 64);
         part("conv_hist", 0, (uint64_t) c.n_visit * 3 * (2 * KD + 2 * (uint64_t) c.C) * 4, 1);
         // the verify window's records and position (docs/design/IK2-ON-HOST.md unit 2): draft_rec the block path's
         // conv records (VRAM, the engine reads and writes them), draft_meta the window's position (host memory, the
