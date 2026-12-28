@@ -779,13 +779,16 @@ bool Glm5Model::host_draft_alloc(std::string& err) {
         }
     }
     const bool batched = mtp_il_ >= 0 && host_draft_batch_on();
+    // (the groups' note is a std::string built here and passed as c_str(): a string object itself must never reach
+    // fprintf's %s - clang's -Wnon-pod-varargs refuses it, and the bytes of the object are not a char*)
+    const std::string groups = batched
+                                   ? " - one call drafts a step's conversations together, in groups of " +
+                                         std::to_string(std::max(1, host_rows_)) + " rows (SAGUARO_GLM_HOST_DRAFT_BATCH)"
+                                   : std::string();
     std::fprintf(stderr, "glm host: CUDA%d verify windows of %d rows (%d drafts), %d rows a group: the window's and the "
                          "drafts' working buffers%s%s\n",
                  dev_, host_draft_width(), host_drafts_, rows_max(),
-                 mtp_il_ >= 0 ? " and the NextN block's draft rows" : "",
-                 batched ? (" - one call drafts a step's conversations together, in groups of " +
-                            std::to_string(std::max(1, host_rows_)) + " rows (SAGUARO_GLM_HOST_DRAFT_BATCH)")
-                         : "");
+                 mtp_il_ >= 0 ? " and the NextN block's draft rows" : "", groups.c_str());
     return true;
 }
 
