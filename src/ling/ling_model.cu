@@ -2558,6 +2558,12 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                          free_ram, o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
                          book ? book->expert_room() : ~uint64_t{0}, tier_pins_.get()))
             throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
+        if (mtp_loaded_) {   // (mtp_prefill_prompt's rows: a card that is full later must not fail a read)
+            Gpu& gl = gpus_.back();
+            set_dev(gl.dev);
+            mtp_rd_rows_ = std::max(1, gl.pf_cap);
+            mtp_rd_ = (float*) dev_alloc(gl, (size_t) mtp_rd_rows_ * (size_t) c_.n_embd * 20);
+        }
         if (tier_->pinned_bytes() > 0) {   // (the resolver's addresses: each pinned expert's, 0 = the lane's)
             std::vector<unsigned long long> hp((size_t) c_.n_expert);
             for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
@@ -5108,6 +5114,22 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 CK(cudaMemcpyAsync(g.pf_stage[buf] + (size_t) b * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
                                    cudaMemcpyHostToDevice, g.s_copy));
             }
+        } else if (l.tier_pinned && il < c.n_layers) {   // (the model host's store: pinned copies go up from where they lie)
+            bool waited = false;
+            for (int b = 0; b < Bn; ++b) {
+                const int e = blist[(size_t) b];
+                const uint8_t* src = tier_->pinned(il - c.n_dense_lead, e);
+                if (src != nullptr) {
+                    ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+                } else {   // (one the store does not hold: read into the staging buffer, once that is free)
+                    if (!waited) CK(cudaEventSynchronize(g.ev_copy[buf]));
+                    waited = true;
+                    uint8_t* const via = g.h_pf_stage[buf] + (size_t) b * l.blob;
+                    if (!read_expert_blob(l, e, via)) throw std::runtime_error("prefill SSD expert read failed");
+                    src = via;
+                }
+                CK(cudaMemcpyAsync(g.pf_stage[buf] + (size_t) b * l.blob, src, l.blob, cudaMemcpyHostToDevice, g.s_copy));
+            }
         } else {
             CK(cudaEventSynchronize(g.ev_copy[buf]));
             std::atomic<bool> rd_ok{true};
@@ -7159,10 +7181,19 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
     float *tmp_eh = nullptr, *tmp_h = nullptr, *tmp_emb = nullptr;
     uint16_t* tmp_eh16 = nullptr;
     set_dev(gl.dev);
-    CK(cudaMalloc(&tmp_eh, (size_t) P * (size_t) (2 * E) * sizeof(float)));
-    CK(cudaMalloc(&tmp_eh16, (size_t) P * (size_t) (2 * E) * sizeof(uint16_t)));
-    CK(cudaMalloc(&tmp_h, (size_t) P * (size_t) E * sizeof(float)));
-    CK(cudaMalloc(&tmp_emb, (size_t) P * (size_t) E * sizeof(float)));
+    const size_t row = (size_t) P * (size_t) E;
+    float* const kept = P <= mtp_rd_rows_ ? mtp_rd_ : nullptr;   // (the model host: taken at the load, as its plan books them)
+    if (kept != nullptr) {
+        tmp_eh = kept;
+        tmp_h = tmp_eh + 2 * row;
+        tmp_emb = tmp_h + row;
+        tmp_eh16 = (uint16_t*) (tmp_emb + row);
+    } else {
+        CK(cudaMalloc(&tmp_eh, 2 * row * sizeof(float)));
+        CK(cudaMalloc(&tmp_eh16, 2 * row * sizeof(uint16_t)));
+        CK(cudaMalloc(&tmp_h, row * sizeof(float)));
+        CK(cudaMalloc(&tmp_emb, row * sizeof(float)));
+    }
 
     for (int off = 0; off < pairs; off += P) {
         const int T = std::min(P, pairs - off);
@@ -7188,10 +7219,12 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
                           mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s, nullptr, nullptr, 24, 0, gl.d_rope);
     }
     CK(cudaStreamSynchronize(gl.s));
-    cudaFree(tmp_eh);
-    cudaFree(tmp_eh16);
-    cudaFree(tmp_h);
-    cudaFree(tmp_emb);
+    if (kept == nullptr) {
+        cudaFree(tmp_eh);
+        cudaFree(tmp_eh16);
+        cudaFree(tmp_h);
+        cudaFree(tmp_emb);
+    }
     mtp_pf_h_host_.clear();
     mtp_pf_h_host_.shrink_to_fit();
     mtp_done_ = pos0 + pairs;
