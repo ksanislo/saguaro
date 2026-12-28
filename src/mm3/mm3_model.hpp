@@ -289,6 +289,16 @@ public:
     bool draft_sampled(int anchor, int pos, int n, const DraftSampling& ds, const std::vector<float>& u,
                        std::vector<int>& drafts, std::vector<float>& conf,
                        std::vector<std::vector<std::pair<int, float>>>& q, std::string& err);
+    /// (Options::host_kv) The conversation's DSpark ring: point the draft's ring rows at `base` (the ring state
+    /// part's device memory, `bytes` its size) before a draft() or forward() that feeds this conversation.  false
+    /// + err where the part is too small or no draft is loaded; the host logs it once and decodes without drafts.
+    bool bind_draft_ring(void* base, size_t bytes, std::string& err);
+    /// The draft's context feed failed on this conversation (a drafter error never ends an answer: the host decodes
+    /// without drafts from here on - the next load turns it back on).
+    bool draft_failed() const;
+    /// The draft's enqueued work done (its stream synchronised): the host's settle() before a park or checkpoint
+    /// copies the ring, so the rows written are complete.
+    void settle_draft();
     /// The vision tower (Options::vision): its geometry (null without it), a picture's rows (rgb height x width x 3,
     /// sides multiples of 28 -> F32 [tokens][hidden]), and the pictures the next forwards' image tokens take their
     /// rows from (position start .. start + rows / hidden - 1; set_images({}) after the prompt).
