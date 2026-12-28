@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -43,6 +44,17 @@ inline constexpr const char* kFamily = "ling";
 inline constexpr const char* kArchitecture = "bailingmoe3";
 inline constexpr int kWindow = 4;          // ling::Model::kMaxWin: its buffers hold a window of four
 inline constexpr int kPrefillBatch = 32;   // ling::Model::kPfBatch: experts a prompt stage buffer holds
+
+// (ling-batch-144) The shared step's switch (ref/RULES.md: every change behind its own switch, OFF until
+// measured): SAGUARO_LING_SHARED_STEP - a step of several rows runs in one forward (the engine's host_bind_rows /
+// step_rows: every row's attention on its own state, every layer's expert work grouped over all the rows'
+// tokens); unset or 0: the rows run one after another, as before.  The engine allocates the multi-row buffers and
+// the plan books them with it on - describe and bind read the same switch in the same process.
+inline bool shared_step_on() {
+    const char* e = std::getenv("SAGUARO_LING_SHARED_STEP");
+    return e != nullptr && e[0] != '0';
+}
+
 inline constexpr int kPmapRing = 8;        // ling::Model::kPfPmapRing
 inline constexpr int kMtpRing = 256;       // ling::Model::MtpWeights::kRing: the hidden ring's rows
 
@@ -436,9 +448,12 @@ inline int prefill_chunk(uint64_t room_bytes, int64_t ctx) {
     return (int) std::max<int64_t>(1, std::min<int64_t>(p, ctx));
 }
 
-inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int P, int64_t ctx) {
+// (ling-batch-144 step 1) `rows`: the shared step's rows (1 without the switch - the buffers as before).  With
+// it the engine's window buffers hold rows x kWindow tokens (one forward for a step of several rows) and the KDA
+// layers' conv-tail backups and window scratch stand a row each until keep(); the plan books the same.
+inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int P, int64_t ctx, int rows = 1) {
     const ::ling::Config& c = f.c;
-    const uint64_t W = kWindow, E = c.n_embd, H = c.n_head, DI = c.d_inner(), KL = c.kv_lora, R = c.n_rot, FE = c.n_ff_exp;
+    const uint64_t W = (uint64_t) std::max(1, rows) * kWindow, E = c.n_embd, H = c.n_head, DI = c.d_inner(), KL = c.kv_lora, R = c.n_rot, FE = c.n_ff_exp;
     const uint64_t QH = c.qk_head, QN = c.qk_nope, VH = c.v_head, SH = c.n_ff_shexp, FF = c.n_ff, NE = c.n_expert, NU = c.n_used;
     const uint64_t M = std::max(DI, H * VH), eh = std::max(W * 16 * FE, W * FF);
     const StageShape sh = stage_shape(c, r);
@@ -459,8 +474,11 @@ inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int 
     b.add(std::max<uint64_t>(NU * 2, 16) * f.max_blob);                           // fxs.stage
     if (last) b.add(W * (uint64_t) f.vocab * 4);
     b.add(256 << 10);                                                             // the small ones together
-    // a KDA layer's window scratch, a MoE layer's tables
-    for (int i = 0; i < sh.kda; ++i) b.add(kda_conv_bytes(c)), b.add(kda_state_bytes(c)), b.add((6 * W * DI + W * H) * 4), b.add(H * 4);
+    // a KDA layer's window scratch, a MoE layer's tables (ling-batch-144 step 1: the conv tail's backup stands a
+    // row each with the shared step; the window's q/k/v are the W-scaled term below; the rec's state_tmp stays one)
+    for (int i = 0; i < sh.kda; ++i)
+        b.add((uint64_t) std::max(1, rows) * kda_conv_bytes(c)), b.add(kda_state_bytes(c)),
+            b.add((6 * W * DI + W * H) * 4), b.add(H * 4);
     for (int i = 0; i < sh.moe; ++i) b.add(NE * 4), b.add(NE * 4), b.add(NE * 4), b.add(NE * 8);
     if (P > 1) {
         const uint64_t p = (uint64_t) P, bq = std::min<uint64_t>(p, 256), bk = 1024;
@@ -481,9 +499,11 @@ inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int 
     return b;
 }
 
-// The engine's pinned RAM for a card's buffers, beside the experts' copies.
-inline uint64_t pinned_bytes(const Facts& f, int cards, int P) {
-    const uint64_t W = kWindow, E = f.c.n_embd, NE = f.c.n_expert, NU = f.c.n_used, p = (uint64_t) P;
+// The engine's pinned RAM for a card's buffers, beside the experts' copies.  `rows`: the shared step's rows
+// (ling-batch-144 step 1 - the CPU lane's host copies stand the step's tokens, rows x kWindow).
+inline uint64_t pinned_bytes(const Facts& f, int cards, int P, int rows = 1) {
+    const ::ling::Config& c = f.c;
+    const uint64_t W = (uint64_t) std::max(1, rows) * kWindow, E = c.n_embd, NE = c.n_expert, NU = c.n_used, p = (uint64_t) P;
     uint64_t b = 2 * W * E * 4 + (64 << 10);                                                      // h_cur, h_cpu_out, the small ones
     b += 2ull * kPrefillBatch * f.max_blob + kPmapRing * NE * 4 + p * NU * 8;                     // h_pf_stage, h_pf_pmap, h_pf_ids, h_pf_w
     return cards > 1 ? b + p * E * 4 : b;                                                         // h_xfer
@@ -582,7 +602,10 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
             d.work_bytes += mtp_work_bytes(f.c) + mtp_read_bytes(f.c, s.chunk);
             d.slack_bytes += f.mtp.slack;
         }
-        const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx);
+        // (ling-batch-144 step 1) The shared step's rows (the switch, the same the engine allocates with): the
+        // window buffers and the KDA scratch stand that many rows' tokens; without it, one row's, as before.
+        const int rows = shared_step_on() ? std::max(1, cfg.parallel) : 1;
+        const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx, rows);
         d.work_bytes += w.sum;
         d.slack_bytes += w.slack + (uint64_t) sh.moe * (2ull << 20);   // (the expert pool: each layer's run on whole granules)
 #if defined(MAYA_USE_HIP)
@@ -590,7 +613,7 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
 #else
         d.scratch_bytes = late_bytes(cfg.parallel, false);
 #endif
-        d.host_bytes = pinned_bytes(f, n, s.chunk);
+        d.host_bytes = pinned_bytes(f, n, s.chunk, rows);
         d.cache_slot_bytes = f.max_blob;
         d.cache_slots = (int64_t) sh.moe * f.c.n_expert;
         d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c);
