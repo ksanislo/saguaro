@@ -431,6 +431,41 @@ int main() {
         check(host_of(tail + 4 * M) != nullptr && host_of(tail + 2 * M) != nullptr, "the tail's VAs resolve again");
     }
 
+    // ---- DS4_HOST_GIVE_WAY step 4's retry re-places: tail_alloc's second call for one device releases the
+    // tail it replaces - the first's granules go back to the driver (the fake's live device bytes follow down,
+    // not up), the books agree, and the new tail stands whole.  Without the release the second call leaks the
+    // first's granules and reservation (the landmine the retry must defuse).
+    {
+        gf::configure(c);
+        el::Pool pool;
+        check(pool.init({0}, 1, real.get()), "init");
+        check(pool.tail_alloc(0, 4 * M) != nullptr, "the first tail_alloc backs a 2-granule tail");
+        check(gf::allocated_bytes() == 4 * M, "the tail's 2 granules are the device's live bytes");
+        uint8_t* tail2 = pool.tail_alloc(0, 6 * M);
+        check(tail2 != nullptr, "the second tail_alloc backs a 3-granule tail");
+        check(gf::allocated_bytes() == 6 * M, "the replaced tail's granules were released, not leaked");
+        check(pool.tails[0].bytes == 6 * M && pool.tails[0].h.size() == 3 && pool.tails[0].va == (uintptr_t) tail2,
+              "the new tail's books stand");
+        check(run_zeroed(tail2, 6 * M, pool.gran), "the new tail is zeroed");
+        check(pool.audit().empty(), "the books agree");
+    }
+
+    // ---- ... and the refusal half: a tail_alloc that refuses half way leaves its partial tail for the next
+    // call to release too (the retry after a failed tail_alloc)
+    {
+        gf::configure(c);
+        std::unique_ptr<FlakyBackend> flaky(new FlakyBackend(real.get()));
+        el::Pool pool;
+        check(pool.init({0}, 1, flaky.get()), "init over the flaky backend");
+        flaky->fail_create = 2;
+        check(pool.tail_alloc(0, 6 * M) == nullptr, "the first tail_alloc refuses at the second create");
+        check(gf::allocated_bytes() == 2 * M, "the refused tail's one granule stands");
+        flaky->fail_create = 0;
+        check(pool.tail_alloc(0, 4 * M) != nullptr, "the retry's tail_alloc backs the tail");
+        check(gf::allocated_bytes() == 4 * M, "the refused tail's granule was released, not leaked");
+        check(pool.audit().empty(), "the books agree");
+    }
+
     // ---- audit names a disagreement (a granule counted in two places)
     {
         gf::configure(c);
