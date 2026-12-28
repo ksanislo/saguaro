@@ -89,6 +89,7 @@ class Start(Base):
             with self.subTest(flags=flags), patch.object(sys, "argv", ["saguaro.py", "--config", str(p), *flags, "--yes"]), \
                     patch.object(SG, "refresh_engine") as built, patch.object(SG, "calibrate_config") as cal, \
                     patch.object(SG, "speed_calibration") as speed, patch.object(SG, "migrate_config_names", return_value=[]), \
+                    patch.object(SG, "install_lock_path", lambda: self.d / ".saguaro-install.lock"), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(SG.main(), SS.EX_CONFIG)
                 for m in (built, cal, speed):

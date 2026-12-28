@@ -446,6 +446,9 @@ class SaguaroCli(Base):
     def saguaro(self, *args, extra_env=None):
         env = dict(os.environ, **self.env, SAGUARO_SH="1", **(extra_env or {}))
         env.pop(CH.TOKEN_ENV, None)
+        # (the run's lock file in this test's own folder: a start of nothing installed takes the folder's lock,
+        #  and the checkout's .saguaro-install.lock is not this test's to leave - saguaro.py's INSTALL_LOCK_PATH_ENV)
+        env["SAGUARO_INSTALL_LOCK_PATH"] = str(self.d / ".saguaro-install.lock")
         return subprocess.run([sys.executable, str(ROOT / "saguaro.py"), *args], capture_output=True, text=True,
                               env=env, cwd=str(ROOT), timeout=120)
 
