@@ -331,6 +331,113 @@ int main() {
         CHECK(tier.ram_bytes() <= 2 * kSpan);
     }
 
+    // ---- unit 3 step 3: the pool's give-way and take-back on the shared residency policy ----
+    {
+        // (a two-layer, four-expert pool: two slots a layer at the load, a floor of one - the tables the
+        //  engine's PoolMover (ling_model.cu) moves, as plain vectors here)
+        struct FakeLayer {
+            std::vector<int> h_slot, h_owner;
+            int n_res = 0, n_res_load = 0;
+        };
+        std::vector<FakeLayer> fl(2);
+        for (auto& l : fl) {
+            l.h_slot.assign(4, -1);
+            l.h_owner.assign(2, -1);
+            l.n_res = l.n_res_load = 2;
+        }
+        // (the engine's own placement: the hottest two of each layer stand - layer 0: experts 0 and 2,
+        //  layer 1: experts 1 and 3)
+        fl[0].h_slot[0] = 0, fl[0].h_owner[0] = 0, fl[0].h_slot[2] = 1, fl[0].h_owner[1] = 2;
+        fl[1].h_slot[1] = 0, fl[1].h_owner[0] = 1, fl[1].h_slot[3] = 1, fl[1].h_owner[1] = 3;
+
+        // (the policy's facts and usage: the geometry, one card with the pool's four slots, the layer split,
+        //  and the profile's counts)
+        ex::Facts f;
+        f.geo.n_layers = 2;
+        f.geo.n_expert = 4;
+        f.geo.layer_bytes = {100, 100};
+        f.layer_card = {0, 0};
+        ex::CardOffer co;
+        co.dev = 0;
+        co.slot_bytes = {100, 100, 100, 100};
+        f.cards.push_back(co);
+        ex::Usage u;
+        u.n_layers = 2;
+        u.n_expert = 4;
+        u.saved = {10, 1, 5, 0, 0, 8, 2, 3};
+        ex::Residency res(f, u);
+
+        // (the mover: the helpers over the fake tables - drop refuses at the floor, take at the capacity)
+        struct PoolMoverFake final : public ex::Mover {
+            std::vector<FakeLayer>& fl;
+            explicit PoolMoverFake(std::vector<FakeLayer>& f) : fl(f) {}
+            bool upload(int64_t l, int64_t e, int card) override {
+                if (card == ex::kRamTier) return false;
+                FakeLayer& x = fl[(size_t) l];
+                if (x.h_slot[(size_t) e] >= 0) return true;
+                return lg::pool_take_slot(x.h_slot, x.h_owner, x.n_res, (int) e, 2, x.n_res_load) >= 0;
+            }
+            bool drop(int64_t l, int64_t e) override {
+                FakeLayer& x = fl[(size_t) l];
+                return lg::pool_drop_slot(x.h_slot, x.h_owner, x.n_res, (int) e, 1);
+            }
+            void compute_on_cpu(int64_t, int64_t) override {}
+        } mv{fl};
+
+        // (the seeding: the policy's table starts at what stands - the four experts above)
+        res.place_at_load(mv);
+        CHECK(res.tier(0, 0) == ex::Tier::Vram && res.tier(0, 2) == ex::Tier::Vram);
+        CHECK(res.tier(1, 1) == ex::Tier::Vram && res.tier(1, 3) == ex::Tier::Vram);
+        CHECK(res.tier(0, 1) == ex::Tier::File && res.tier(1, 2) == ex::Tier::File);
+
+        // (the give-way: the coldest resident goes first - layer 1's expert 3 (count 3), not the top slot's)
+        const ex::GiveResult g = res.give_up(0, 100, mv);
+        CHECK(g.freed == 100 && g.complete());
+        CHECK(g.given.size() == 1 && g.given[0].first == 1 && g.given[0].second == 3);
+        CHECK(fl[1].n_res == 1 && fl[1].h_slot[3] == -1 && fl[1].h_owner[0] == 1);
+        CHECK(res.tier(1, 3) == ex::Tier::File);
+
+        // (the take-back at a quiet point: the pair goes back in, its slot the one it had)
+        const uint64_t taken = res.take_back(0, 100, mv);
+        CHECK(taken == 100);
+        CHECK(fl[1].n_res == 2 && fl[1].h_slot[3] == 1 && fl[1].h_owner[1] == 3);
+        CHECK(res.tier(1, 3) == ex::Tier::Vram);
+
+        // (the floor: a layer at it gives nothing - the ask goes half-served, and says so)
+        struct FloorMover final : public ex::Mover {
+            std::vector<FakeLayer>& fl;
+            explicit FloorMover(std::vector<FakeLayer>& f) : fl(f) {}
+            bool upload(int64_t, int64_t, int) override { return false; }
+            bool drop(int64_t l, int64_t e) override {
+                FakeLayer& x = fl[(size_t) l];
+                return lg::pool_drop_slot(x.h_slot, x.h_owner, x.n_res, (int) e, x.n_res);   // (at the floor)
+            }
+            void compute_on_cpu(int64_t, int64_t) override {}
+        } fmv{fl};
+        const ex::GiveResult g2 = res.give_up(0, 1000, fmv);
+        CHECK(g2.freed == 0 && !g2.complete() && g2.given.empty());
+
+        // (the tables' own rules: a middle slot's expert gives its slot to the top one, and a full table
+        //  takes nothing)
+        FakeLayer big;
+        big.h_slot = {0, 1, 2, 3};
+        big.h_owner = {0, 1, 2, 3};
+        big.n_res = big.n_res_load = 4;
+        CHECK(lg::pool_drop_slot(big.h_slot, big.h_owner, big.n_res, 1, 0));
+        CHECK(big.n_res == 3 && big.h_slot[1] == -1 && big.h_slot[3] == 1 && big.h_owner[1] == 3);
+        CHECK(big.h_owner[0] == 0 && big.h_owner[2] == 2);
+        CHECK(!lg::pool_drop_slot(big.h_slot, big.h_owner, big.n_res, 9, 0));   // (not in a slot)
+        CHECK(!lg::pool_drop_slot(big.h_slot, big.h_owner, big.n_res, 0, 3));   // (at the floor)
+        CHECK(lg::pool_take_slot(big.h_slot, big.h_owner, big.n_res, 1, 4, 4) == 3);
+        CHECK(big.h_slot[1] == 3 && big.h_owner[3] == 1 && big.n_res == 4);
+        CHECK(lg::pool_take_slot(big.h_slot, big.h_owner, big.n_res, 1, 4, 4) == -1);   // (already stands)
+        FakeLayer full;
+        full.h_slot = {0, -1, -1, -1};
+        full.h_owner = {0, -1, -1, -1};
+        full.n_res = 1;
+        CHECK(lg::pool_take_slot(full.h_slot, full.h_owner, full.n_res, 1, 1, 4) == -1);   // (the table is full)
+    }
+
     std::fprintf(stderr, "ling_expert_tier_test: %d checks, %d failed\n", checks, failures);
     fs::remove_all(dir);
     return failures ? 1 : 0;
