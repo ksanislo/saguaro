@@ -1234,7 +1234,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (const char* v = std::getenv("SAGUARO_HOST_READ_JOIN"); v && v[0] == '1') {
         hc.read_join = true;
         std::fprintf(stderr, "[host] SAGUARO_HOST_READ_JOIN is on: a prompt that arrives while another is read joins "
-                             "that read at the next chunk boundary (the family must read together, Model::reads_together)\n");
+                             "that read at the next chunk boundary (only with a family that reads prompts together; Qwen does with SAGUARO_BATCH_READS=1)\n");
     }
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     if (hc.chunk < chunk)
