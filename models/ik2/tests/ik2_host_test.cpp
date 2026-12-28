@@ -432,6 +432,65 @@ static void check_work_buffers(const fam::Geometry& g) {
            "the FP8 unpack term counts on the non-fused path, and only there");
 }
 
+// (ik2-booking-144 step 3) the demand the family's auto-chunk rule weighs against the card: the weights, the K/V at
+// the chunk, the work buffers' growth past the base chunk, the other conversations' rings, the engine's reserve and
+// its half-GiB spare (auto_chunk's own figure).  Mirrored here to set a card's VRAM at a chunk's demand and check
+// the rule's order and bounds; the byte figures themselves are pinned by the work buffers' equality above and, for
+// the K/V, by its agreement with the declared parts below.
+static uint64_t auto_demand(const fam::Geometry& g, const ModelConfig& cfg, int64_t ctx, int c2) {
+    const int64_t window = fam::window_cells(cfg, ctx);
+    const int base = g.chunk;
+    const uint64_t work0 = fam::work_bytes(g, ctx, 1, true, window);
+    fam::Geometry gg = g;
+    gg.chunk = c2;
+    const uint64_t work1 = fam::work_bytes(gg, ctx, 1, true, window);
+    uint64_t slide_vis = 0;
+    for (int l = 0; l < g.c.n_layer; ++l)
+        if (g.c.sliding[(size_t) l]) slide_vis += (l >= g.c.core0 && l < g.c.core1) ? (uint64_t) g.c.n_pass : 1;
+    const uint64_t kv_row = (uint64_t) g.c.KV * g.c.D * (uint64_t) std::max(1, fam::kv_value_bytes()) * 2;
+    const uint64_t others = cfg.parallel > 1 ? (uint64_t) (cfg.parallel - 1) : 0;
+    const uint64_t ring1 = (uint64_t) std::min<int64_t>(ctx, g.c.window + c2) - (uint64_t) std::min<int64_t>(ctx, g.c.window + base);
+    return g.dense_bytes + g.expert_bytes + fam::kv_cache_bytes(g, ctx, c2) + fam::kReserve +
+           (work1 - work0) + others * slide_vis * ring1 * kv_row + (1ull << 29);
+}
+
+static void check_auto_chunk(const fam::Geometry& g, const ModelSpec& s) {
+    // the K/V figure is the declared K/V: every full visit's rows at the context and every sliding visit's at the
+    // ring, K and V, the value's bytes - the two parts describe declares (no window), computed a different way
+    const int64_t ctx = 4096;
+    expect(fam::kv_cache_bytes(g, ctx, g.chunk) == s.state[0].bytes_per_cell * (uint64_t) ctx + s.state[1].fixed_bytes,
+           "the K/V figure is the declared parts'");
+    ModelConfig cfg;
+    cfg.pack = "x", cfg.max_context = ctx, cfg.devices = {0};
+    auto card = [&](uint64_t vram, int cc = 6, int cards = 1, int parallel = 1) {
+        ModelConfig c = cfg;
+        c.topology.devices.resize((size_t) cards);
+        for (auto& d : c.topology.devices) { d.cc_major = cc; d.vram_bytes = vram; }
+        c.parallel = parallel;
+        return c;
+    };
+    // the gate: --chunk given is honoured; more than one card, an unknown card, a card not pre-Volta, or no VRAM
+    // figure keep the base chunk (the engine's gate: one GPU, no tensor parallel, Pascal - ik2_main.cu:13215)
+    expect(fam::auto_chunk(8192, g, card(1ull << 40)) == 8192, "an explicit --chunk is honoured");
+    expect(fam::auto_chunk(100, g, card(1ull << 40)) == 100, "an explicit --chunk below the base is honoured (set_chunk clamps it)");
+    expect(fam::auto_chunk(0, g, card(1ull << 40, 6, 2)) == 0, "a pair keeps the base chunk");
+    expect(fam::auto_chunk(0, g, card(1ull << 40, 0)) == 0, "a card whose capability is not known keeps the base chunk");
+    expect(fam::auto_chunk(0, g, card(1ull << 40, 7)) == 0, "Volta keeps the base chunk");
+    expect(fam::auto_chunk(0, g, card(1ull << 40, 8)) == 0, "and above");
+    expect(fam::auto_chunk(0, g, card(0)) == 0, "no VRAM figure keeps the base chunk");
+    // the rule: the largest of 8192, 4096 the card holds beside every expert with half a GiB to spare, else 2048
+    const uint64_t d8 = auto_demand(g, cfg, ctx, 8192), d4 = auto_demand(g, cfg, ctx, 4096);
+    expect(d8 > d4, "the larger chunk demands more");
+    expect(fam::auto_chunk(0, g, card(1ull << 40)) == 8192, "a card with room takes 8192");
+    expect(fam::auto_chunk(0, g, card(d8)) == 8192, "the card at the 8192 demand takes 8192");
+    expect(fam::auto_chunk(0, g, card(d8 - 1)) == 4096, "a byte short of 8192 takes 4096");
+    expect(fam::auto_chunk(0, g, card(d4)) == 4096, "the card at the 4096 demand takes 4096");
+    expect(fam::auto_chunk(0, g, card(d4 - 1)) == 0, "short of 4096 keeps the base chunk");
+    expect(fam::auto_chunk(0, g, card(fam::kReserve + (1ull << 29))) == 0, "the reserve and the spare alone hold no chunk");
+    // the other conversations' rings count: a second chat's ring growth pushes the larger chunk out
+    expect(fam::auto_chunk(0, g, card(d8, 6, 1, 2)) != 8192, "a second conversation's rings push the larger chunk out");
+}
+
 static void check_strata(const std::string& path) {
     { std::ofstream(path + ".strata", std::ios::binary).write("STRATA\0\1", 8) << std::string(8192, '\0'); }
     fam::Geometry g;
@@ -607,6 +666,7 @@ int main() {
     check_failed_open(path, g);
     check_buffers(path, g);
     check_work_buffers(g);
+    check_auto_chunk(g, s);
     cfg.devices = {0};
     expect(fam::host_keep(s, 0, 4096, 2) > fam::host_keep(s, 0, 4096, 1) + s.state[0].bytes_per_cell * 4096, "a second chat's state is kept free too");
     // (ik2-give, unit 3: the give-way's premises - the plan books a floor of a layer's experts for the cache, and
