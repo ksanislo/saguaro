@@ -13527,16 +13527,8 @@ def main() -> int:
             # also the bench's: tools/maya_bench.py start_command)
             vmem_file = Path(a.config).resolve().with_name("vision-memory.json")
             vcfg, venv, on_demand, fp, engine_env = vision_plan(cfg, env, vmem_file)
-            # P3 item 10 (MEM-13, D-031): the planned loan - the peak stored at the tower's maximum input - rides to
-            # the engine at load as --vision-loan-mib, the one number the planner counts (CTX-3, p3-plan-at-load).
-            # Read from the NORMALIZED config (vision_plan's): on the on-demand path the measurement is stored under
-            # the cap it chose and the config's max_tokens is re-stamped to it - the raw config's 4096 default would
-            # name a key never written on a card whose chosen cap is below 4096, and the loan would be missed
-            loan_gpu = (gpu_list(cfg) or [0])[0]
-            loan_args = vision_loan_args(vcfg, vmem_file, loan_gpu)
-            if loan_args:
-                print(f"[saguaro] images: the planned vision loan is {loan_args[1]} MiB (the stored peak at the tower's "
-                      "maximum input); the engine is told --vision-loan-mib", flush=True)
+            # (the planned loan's --vision-loan-mib is saguaro-qfn's option alone, serve_qfn passes it: every engine started
+            #  here ends at its load over an option it does not know)
             vgpu_in = vcfg_in.get("gpu") if vcfg_in else None
             gpu_in = vgpu_in is True or (isinstance(vgpu_in, int) and not isinstance(vgpu_in, bool))
             if on_demand:
@@ -13553,7 +13545,7 @@ def main() -> int:
             if len(gpu_list(cfg)) > 1 and models.family(cfg) not in ("ik2", "ling"):
                 print(f"[saguaro] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
             t0 = time.time()
-            engine = StrataEngine(cfg["exe"], engine_args(cfg) + loan_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
             engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
             warn_tight_ram(engine.info.get("arena_mib"))
             if vision is None and not vcfg and engine.info.get("vision") == "ds4":
