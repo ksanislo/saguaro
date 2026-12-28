@@ -3147,6 +3147,18 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(pressure_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
   add_test(NAME pressure_test COMMAND pressure_test)
   set_tests_properties(pressure_test PROPERTIES TIMEOUT 120)
+  # mem-low-ram-144 step 2: the 32 GB PC's low-RAM scenario over fake signals - another program takes 6 GiB
+  # within 10 s then gives it back; nothing ends (the answering conversation keeps its bytes at every beat),
+  # the reserve is kept again within a few seconds by the bounded rounds through the compiled host give
+  # order (the tier's rank 5 read from the table, then the idle conversation's park), and the take-back
+  # waits for the monitor's calm (the foreign program's return does not bring the tier back at once).
+  # No GPU, no CUDA, no engine, no /proc (the pressure_test / host_signals_test pattern); the top `include`
+  # matches pressure_test's (evictable.hpp reads the compiled give-way table).
+  add_executable(low_ram_surge_test runtime/mem/tests/low_ram_surge_test.cpp)
+  target_include_directories(low_ram_surge_test PRIVATE runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(low_ram_surge_test PRIVATE maya_warnings Threads::Threads)
+  add_test(NAME low_ram_surge_test COMMAND low_ram_surge_test)
+  set_tests_properties(low_ram_surge_test PROPERTIES TIMEOUT 120)
   # 1.4 P3 item 19 / MU-3 (ref/DESIGN-metal-unify.md 4's "macOS pressure", 6's MU-3 row; ref/SPEC-saguaro.md
   # MEM-9, MEM-14): the Mac pressure path's CPU test - the pure decision table (runtime/mem/platform/mac_facts.hpp's
   # pressure_step / pressure_regrow_fits restated: warn 1.5 GB, critical half the pool in use, the 2 s
