@@ -92,6 +92,14 @@ struct Fake final : q::HostEngine {
         int chats = 0, seats = 0, lanes = 1;
         bool fail_load = false, fail_window = false;
         int64_t vocab = kVocab;
+        // (qwen-after-fault-144) a device fault the engine goes on over (Model::recovers()/after_fault()):
+        // engine_recovers is what recovers() says; a failed window leaves the chat's half-written working copies
+        // (the stand-in for the conv history, the indexer tail, the pending fold and the drafter's rows) in
+        // pending/half_written, which after_fault() drops; after_faults counts the calls.
+        bool engine_recovers = false;
+        int after_faults = 0;
+        std::map<uint64_t, std::vector<int32_t>> pending;
+        std::vector<uint64_t> half_written;
     };
     static Log log;
     uint64_t held = 0;
@@ -121,7 +129,11 @@ struct Fake final : q::HostEngine {
     }
     bool row_window(const q::RowState&, const int32_t* t, int n, int64_t pos, float* dst, bool on_device, std::string& err) {
         check(!on_device, "a host window is asked for as one");
-        if (log.fail_window) { err = "pool"; return false; }
+        if (log.fail_window) {   // (qwen-after-fault-144) the window half wrote the read's working copies before it failed
+            log.half_written.push_back(held);
+            log.pending[held].push_back(-1);
+            err = "pool"; return false;
+        }
         auto& f = log.fed[held];
         check(pos == (int64_t) f.size(), "a window starts at the conversation's length");
         f.insert(f.end(), t, t + n);
@@ -152,7 +164,13 @@ struct Fake final : q::HostEngine {
         return {};
     }
     bool begin(int, const sm::Step& s, sm::StepOut& out, std::string& err) override {
-        if (log.fail_window) { err = "pool"; return false; }
+        if (log.fail_window) {   // (qwen-after-fault-144) the step half wrote its rows' working copies before it failed
+            for (const sm::SeqView& r : s.rows) {
+                log.half_written.push_back(r.conv);
+                log.pending[r.conv].push_back(-1);
+            }
+            err = "pool"; return false;
+        }
         step_convs.clear();
         step_tokens.assign(s.tokens.begin(), s.tokens.end());
         step_width = s.shape.width;
@@ -173,6 +191,16 @@ struct Fake final : q::HostEngine {
         return true;
     }
     bool settle(uint64_t conv, std::string&) override { log.settled.push_back(conv); return true; }
+    // (qwen-after-fault-144) Model::recovers()/after_fault(): the engine goes on over a device fault.  after_fault()
+    // drops the failed steps' half-written working copies (pending/half_written) - never written back later - and
+    // takes the memory seat's recover() as its answer.
+    bool recovers() const override { return log.engine_recovers; }
+    sm::Status after_fault(const std::function<bool()>& recover) override {
+        ++log.after_faults;
+        log.pending.clear();
+        log.half_written.clear();
+        return recover() ? sm::Status{} : sm::Status::fail("the device takes no work any more");
+    }
 };
 Fake::Log Fake::log;
 static std::unique_ptr<q::HostEngine> make_fake() { return std::make_unique<Fake>(); }
@@ -368,6 +396,116 @@ int main() {
     v.pos = 0;
     const sm::Status st = m->prefill(v, prompt, ctx);
     check(st.ok && st.stopped && st.done == 4 && Fake::log.fed[9].size() == 4, "a stopped read keeps its first window");
+
+    // ---- qwen-after-fault-144: a device fault a chat's read, draft or verify step hit.  The engine goes on over
+    // it (Model::recovers()/after_fault()): every other chat goes on with its right text, and the failed step's
+    // half-written working copies (the fake's stand-in for the conv history, the indexer tail, the pending fold and
+    // the drafter's rows) are dropped, never written back.  Beside 1 and beside 4 other chats.
+    stop = false;   // (the stop flag above is done; a stopped read would cut these fills short)
+    {
+        sm::ReadCtx fctx;   // no logits: the fills only feed the conversations
+        Fake::log.engine_recovers = false;
+        check(!m->recovers(), "the model does not recover where its engine does not");
+        Fake::log.engine_recovers = true;
+        check(m->recovers(), "the model recovers where its engine does");
+        const auto recover = [] { return true; };
+        const auto no_recover = [] { return false; };
+
+        // a read's window fails: its error reaches the Status, the read half wrote, after_fault drops it
+        Fake::log.after_faults = 0;
+        Fake::log.pending.clear();
+        Fake::log.half_written.clear();
+        Fake::log.fail_window = true;
+        {
+            sm::SeqView v; v.conv = 77; v.pos = 0;
+            const std::vector<int32_t> pr = {1, 2, 3, 4, 5, 6};
+            check(has(m->prefill(v, pr, fctx).message, "pool"), "a read's window's error reaches the Status");
+        }
+        check(Fake::log.half_written.size() == 1 && Fake::log.pending.count(77) == 1, "the failed read half wrote its working copies");
+        check(m->after_fault(recover).ok, "after_fault goes on over the fault where the memory seat does");
+        check(Fake::log.after_faults == 1, "after_fault is the engine's");
+        check(Fake::log.half_written.empty() && Fake::log.pending.empty(), "the half-written working copies are dropped");
+        check(Fake::log.fed[77].empty(), "the failed read wrote no token back");
+        // the memory seat refuses: after_fault says so, and still drops what the failed call half wrote
+        Fake::log.fail_window = true;
+        {
+            sm::SeqView v; v.conv = 78; v.pos = 0;
+            const std::vector<int32_t> pr = {1, 2, 3, 4};
+            (void) m->prefill(v, pr, fctx);
+        }
+        Fake::log.fail_window = false;
+        check(!m->after_fault(no_recover).ok, "after_fault refuses where the memory seat does not recover");
+        check(Fake::log.half_written.empty() && Fake::log.pending.empty(), "... and still drops the half-written copies");
+
+        // a fault in a verify step (width 1) or a draft step (width 2), beside 1 and beside 4 other chats
+        uint64_t next_conv = 200;
+        for (const int others : {1, 4})
+            for (const int width : {1, 2}) {
+                const int n = 1 + others;
+                std::vector<uint64_t> convs;
+                for (int i = 0; i < n; ++i) convs.push_back(next_conv++);
+                for (uint64_t c : convs) {   // every chat read and answering once, so its state stands past the read
+                    sm::SeqView v; v.conv = c; v.pos = 0;
+                    const std::vector<int32_t> pr(6, (int32_t) (c % kVocab));
+                    check(m->prefill(v, pr, fctx).ok, "the chat is read");
+                    check(decode(*m, c, (int64_t) Fake::log.fed[c].size(), (int32_t) (c % kVocab)).ok, "the chat answers once");
+                }
+                // the step that fails: the first chat's beside the others, at the verify's or the draft's width
+                {
+                    std::vector<sm::SeqView> views((size_t) n);
+                    std::vector<int32_t> tokens((size_t) n * (size_t) width);
+                    for (int i = 0; i < n; ++i) {
+                        views[(size_t) i].conv = convs[(size_t) i];
+                        views[(size_t) i].pos = (int64_t) Fake::log.fed[convs[(size_t) i]].size();
+                        for (int c = 0; c < width; ++c)
+                            tokens[(size_t) i * (size_t) width + (size_t) c] = (int32_t) ((convs[(size_t) i] + c) % kVocab);
+                    }
+                    std::vector<float> logits((size_t) n * (size_t) width * kVocab, 0.0f);
+                    sm::StepOut out;
+                    out.logits = w;
+                    out.logits.rows = logits.data();
+                    out.logits.n_rows = n;
+                    out.logits.width = width;
+                    check(m->reserve({n, width}).ok, "the step's shape is reserved");
+                    Fake::log.fail_window = true;
+                    const sm::Status s = m->begin(0, sm::Step{std::span<const sm::SeqView>(views), std::span<const int32_t>(tokens),
+                                                              sm::StepShape{n, width}, {}, handles}, out);
+                    Fake::log.fail_window = false;
+                    check(!s.ok && has(s.message, "pool"), width == 1 ? "the verify step's window fails" : "the draft step's window fails");
+                }
+                check(Fake::log.half_written.size() == (size_t) n, "the failed step half wrote every row's working copies");
+                check(m->after_fault(recover).ok, "after_fault goes on over the step's fault");
+                check(Fake::log.half_written.empty() && Fake::log.pending.empty(), "the half-written working copies are dropped");
+                // every chat - the faulted one and each beside it - goes on with its right text
+                for (uint64_t c : convs) {
+                    const int64_t p = (int64_t) Fake::log.fed[c].size();
+                    const int32_t tok = (int32_t) (c % kVocab);
+                    check(decode(*m, c, p, tok).ok, "the chat goes on after the fault");
+                    check(row[(tok + 1) % kVocab] == (float) (p + 1), "... with its right text");
+                }
+                for (uint64_t c : convs)
+                    for (int32_t g : Fake::log.fed[c]) check(g != -1, "the failed step wrote no token back");
+            }
+
+        // a read's fault beside another chat: the reading chat reads again from the start, the other goes on
+        {
+            sm::SeqView vb; vb.conv = 900; vb.pos = 0;
+            const std::vector<int32_t> pb(5, 2);
+            check(m->prefill(vb, pb, fctx).ok, "the other chat is read");
+            Fake::log.fail_window = true;
+            sm::SeqView va; va.conv = 901; va.pos = 0;
+            const std::vector<int32_t> pa(9, 1);
+            check(!m->prefill(va, pa, fctx).ok, "the reading chat's window fails");
+            Fake::log.fail_window = false;
+            check(m->after_fault(recover).ok, "after_fault goes on over the read's fault");
+            check(Fake::log.pending.empty() && Fake::log.fed[901].empty(), "the half-written read is dropped, no token written back");
+            const int64_t p900 = (int64_t) Fake::log.fed[900].size();
+            check(decode(*m, 900, p900, 2).ok, "the other chat goes on after the read's fault");
+            check(row[3] == (float) (p900 + 1), "... with its right text");
+            sm::SeqView va2; va2.conv = 901; va2.pos = 0;
+            check(m->prefill(va2, pa, fctx).ok && Fake::log.fed[901] == pa, "the reading chat reads again from the start");
+        }
+    }
 
     m.reset();
     std::error_code ec;
