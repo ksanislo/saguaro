@@ -34,8 +34,11 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import errors as errors_mod  # noqa: E402
+from serve import server as server_mod  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (ByteTokenizer, EngineDied, IM_END,  # noqa: E402
                           MockEngine, Service, serve)
@@ -662,7 +665,7 @@ def stress_round(seed, failures):
     with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
         httpd = serve(svc, port=0)
         port = httpd.server_address[1]
-        baseline = {t.ident for t in threading.enumerate() if t.is_alive()}
+        baseline = {t for t in threading.enumerate() if t.is_alive()}
         try:
             for i, recipe in enumerate(drawn):
                 check(failures, f"seed {seed} #{i} {recipe['label']}",
@@ -759,12 +762,14 @@ def _wait_idle_and_unload(port, svc, failures, label, tries=40):
 
 def _wait_drain(baseline, grace=DRAIN_S):
     """The server's per-request threads (a handler, a client-watch) end on their own; anything of theirs still
-    alive after the grace is a leak."""
+    alive after the grace is a leak.  `baseline` is the set of the server's own Thread objects: compared by
+    identity, not by ident - an ident is reused once its thread ends, and a leaked thread that reuses one would
+    otherwise read as the server's own."""
     deadline = time.monotonic() + grace
     leaked = set()
     while time.monotonic() < deadline:
         leaked = {t.name for t in threading.enumerate()
-                  if t.is_alive() and t.ident not in baseline and not t.name.startswith("ThreadPool")}
+                  if t.is_alive() and t not in baseline and not t.name.startswith("ThreadPool")}
         if not leaked:
             return set()
         time.sleep(0.1)
@@ -821,8 +826,97 @@ class ServerHuntStressTest(unittest.TestCase):
 
 
 class PlantedFaultTest(unittest.TestCase):
-    """Three planted faults: each breaks one of the round's holds on purpose, and the harness must catch it -
-    with a passing control beside it, so a green here means the catches work, not that nothing ran."""
+    """The proof that the hunt can fail: three faults planted in the server's own code paths - an anthropic stream
+    that never says message_stop, an error envelope that lost its saguaro_code, a client-watch thread that never
+    ends.  Each is shown caught by the very check the round makes with it, with a passing control beside it (the
+    check is quiet when the fault is not planted, so a green here means the catch works, not that nothing ran).
+    The envelope fault is also shown through a whole round: seed 130's own drawn requests, with the fault in, come
+    back failed."""
+
+    @contextlib.contextmanager
+    def server(self):
+        log = io.StringIO()
+        tok = ByteTokenizer()
+        eng = HuntEngine(tok)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.model_management = True
+        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            httpd = serve(svc, port=0)
+            try:
+                yield httpd.server_address[1], svc, eng
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_anthropic_stream_that_never_says_message_stop(self):
+        recipe = {"path": "/v1/messages", "content": "plain", "stream": True}
+        body = json.dumps(build_body(recipe, "n1")).encode()
+        with self.server() as (port, svc, eng):
+            f = []
+            check_answer(f, "control", post(port, "/v1/messages", body), recipe)
+            self.assertEqual(f, [], f"the control failed - the harness is broken: {f}")
+            orig = server_mod.anthropic_events
+
+            def without_message_stop(*a, **kw):
+                for item in orig(*a, **kw):
+                    if not (item is not None and item[0] == "message_stop"):
+                        yield item
+
+            with mock.patch.object(server_mod, "anthropic_events", without_message_stop):
+                f = []
+                check_answer(f, "planted", post(port, "/v1/messages", body), recipe)
+            self.assertTrue(f, "the harness did not catch the stream without its message_stop")
+            self.assertIn("message_stop", f[0])
+
+    def test_envelope_that_lost_its_saguaro_code(self):
+        body = json.dumps({"messages": []}).encode()
+        orig = errors_mod.envelope
+
+        def without_saguaro_code(kind, message, **extra):
+            out = orig(kind, message, **extra)
+            out.get("error", {}).pop("saguaro_code", None)
+            return out
+
+        with self.server() as (port, svc, eng):
+            f = []
+            check_envelope(f, "control", post(port, "/v1/chat/completions", body), 400, "ERR-2")
+            self.assertEqual(f, [], f"the control failed - the harness is broken: {f}")
+            with mock.patch.object(errors_mod, "envelope", without_saguaro_code):
+                f = []
+                check_envelope(f, "planted", post(port, "/v1/chat/completions", body), 400, "ERR-2")
+            self.assertTrue(f, "the harness did not catch the envelope without its saguaro_code")
+            self.assertIn("saguaro_code", f[0])
+        # the same fault through a whole round: seed 130's drawn requests come back failed
+        failures = []
+        with mock.patch.object(errors_mod, "envelope", without_saguaro_code):
+            stress_round(130, failures)
+        self.assertTrue(failures, "a whole round did not notice the envelope without its saguaro_code")
+        self.assertTrue(any("saguaro_code" in x for x in failures), failures)
+
+    def test_client_watch_thread_that_never_ends(self):
+        recipe = {"path": "/v1/chat/completions", "content": "plain"}
+        body = json.dumps(build_body(recipe, "n1")).encode()
+        stop = threading.Event()
+
+        def leaking(handler, cancel, every=0.5):
+            threading.Thread(target=stop.wait, name="client-watch", daemon=True).start()
+
+        try:
+            with self.server() as (port, svc, eng):
+                baseline = {t for t in threading.enumerate() if t.is_alive()}
+                f = []
+                check_answer(f, "control", post(port, "/v1/chat/completions", body), recipe)
+                self.assertEqual(f, [], f"the control failed - the harness is broken: {f}")
+                self.assertEqual(_wait_drain(baseline, grace=3.0), set(),
+                                 "the control round left a thread of its own behind")
+                with mock.patch.object(server_mod, "watch_client", leaking):
+                    f = []
+                    check_answer(f, "planted", post(port, "/v1/chat/completions", body), recipe)
+                    self.assertEqual(f, [], f"the leak broke the answer itself: {f}")
+                    leaked = _wait_drain(baseline, grace=1.5)
+                self.assertTrue(leaked, "the harness did not catch the watch thread that never ends")
+        finally:
+            stop.set()
 
 
 if __name__ == "__main__":
