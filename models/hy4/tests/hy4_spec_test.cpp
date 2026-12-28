@@ -148,10 +148,24 @@ struct FakeEngine {
     std::vector<int32_t> seen;   // the 7 tokens before the position of the last forward
     int64_t pos = 0;
     const int32_t* tail = nullptr;
+    // (unit 3's one call: what forward_rows was given)
+    int row_calls = 0, rows_seen = 0, want_seen = 0;
+    bool dev_seen = false;
+    std::vector<int64_t> positions;
     bool bind_state(const ::hy4::StateView& v, int64_t p, std::string&) { return ++binds, tail = v.tail, pos = p, true; }
-    bool forward(const int*, int, int64_t, int, float*, std::string& e) {
+    bool forward(const int*, int, int64_t, int, float*, std::string& e, bool = false) {
         seen.clear();
         for (int64_t p = std::max<int64_t>(0, pos - 7); p < pos; ++p) seen.push_back(tail[p % 8]);
+        if (!forward_ok) e = "forward";
+        return forward_ok;
+    }
+    bool forward_rows(std::span<const ::hy4::RowCall> rows, const int*, int want, float*, bool dev, std::string& e) {
+        ++row_calls;
+        rows_seen = (int) rows.size();
+        want_seen = want;
+        dev_seen = dev;
+        positions.clear();
+        for (const ::hy4::RowCall& r : rows) positions.push_back(r.pos);
         if (!forward_ok) e = "forward";
         return forward_ok;
     }
@@ -359,6 +373,98 @@ int main() {
         CHECK(run(16, 1).ok && en.seen == std::vector<int32_t>({109, 110, 111, 112, 113, 114, 115}));
         // (a step whose second row failed: the first one's token stands in a slot no n-gram at its position reads)
         CHECK(run(16, 1).ok && en.seen == std::vector<int32_t>({109, 110, 111, 112, 113, 114, 115}));
+    }
+
+    // ---- unit 2's and unit 3's switches: off by default, and each only says what it changes (SAGUARO_HY4_DEV_LOGITS
+    //  the placement's logits_dev, SAGUARO_HY4_ROWS the rows' one window)
+    {
+        CHECK(s.placement->logits_dev == -1 && !hf::dev_logits_on() && !hf::rows_on());
+        ::setenv("SAGUARO_HY4_DEV_LOGITS", "1", 1);
+        const sm::ModelSpec sd = hf::describe_config(cfg);
+        bool noted = false;
+        for (const std::string& n : sd.placement->notes) noted |= n.find("SAGUARO_HY4_DEV_LOGITS") != std::string::npos;
+        CHECK(sd.placement->logits_dev == 0 && noted);
+        ::setenv("SAGUARO_HY4_DEV_LOGITS", "0", 1);
+        CHECK(!hf::dev_logits_on() && hf::describe_config(cfg).placement->logits_dev == -1);
+        ::unsetenv("SAGUARO_HY4_DEV_LOGITS");
+        ::setenv("SAGUARO_HY4_ROWS", "1", 1);
+        CHECK(hf::rows_on() && !hf::dev_logits_on());
+        ::setenv("SAGUARO_HY4_ROWS", "0", 1);
+        CHECK(!hf::rows_on());
+        ::unsetenv("SAGUARO_HY4_ROWS");
+    }
+
+    // ---- unit 2's stop flag: a set flag ends a read's call before it runs - Status::stopped, done 0, and the engine
+    //  untouched (no bind, no forward); the next call with the flag down runs as usual
+    {
+        const ::hy4::StateShape sh = [&] {
+            hf::Geometry geo;
+            std::string err;
+            CHECK(hf::read_geometry(cfg.pack, geo, err));
+            return hf::state_shape(geo.pack.g, cfg.max_context);
+        }();
+        const int64_t cells = 64;
+        std::vector<uint8_t> lat(2 * 64 * sh.latent_cell()), pool(2 * 64 * sh.pool_cell()), rings(sh.rings_bytes());
+        std::vector<int32_t> tail(8, -1), ids(4, 55);
+        std::vector<sm::PartView> parts((size_t) hf::kParts);
+        parts[hf::kLatent].vram = {lat.data(), lat.size(), cells};
+        parts[hf::kPool].vram = {pool.data(), pool.size(), cells};
+        parts[hf::kRings].vram = {rings.data(), rings.size(), 0};
+        parts[hf::kTail].host = {tail.data(), 32, 0};
+        sm::SeqView row;
+        row.kv.parts = parts;
+        row.pos = 0;
+        FakeEngine en;
+        std::atomic<bool> stop{false};
+        const auto one = [&] { return hf::run_row(en, sh, row, std::span<const int32_t>(ids).subspan(0, 1), nullptr, false, &stop); };
+        CHECK(one().ok && en.binds == 1);
+        stop = true;
+        const sm::Status st = one();
+        CHECK(st.ok && st.stopped && st.done == 0 && en.binds == 1);   // (the engine untouched: still one bind)
+        stop = false;
+        CHECK(one().ok && en.binds == 2);
+    }
+
+    // ---- unit 3: the step's rows in ONE engine call: one forward_rows for all of them at their own positions, each
+    //  row's tail written only once the card has finished, and a failure leaves every row where it was
+    {
+        const ::hy4::StateShape sh = [&] {
+            hf::Geometry geo;
+            std::string err;
+            CHECK(hf::read_geometry(cfg.pack, geo, err));
+            return hf::state_shape(geo.pack.g, cfg.max_context);
+        }();
+        const int64_t cells = 64;
+        std::vector<uint8_t> lat(2 * 64 * sh.latent_cell()), pool(2 * 64 * sh.pool_cell()), rings(sh.rings_bytes());
+        std::vector<int32_t> tails[3] = {std::vector<int32_t>(8, -1), std::vector<int32_t>(8, -1), std::vector<int32_t>(8, -1)};
+        std::vector<sm::PartView> parts((size_t) hf::kParts);
+        parts[hf::kLatent].vram = {lat.data(), lat.size(), cells};
+        parts[hf::kPool].vram = {pool.data(), pool.size(), cells};
+        parts[hf::kRings].vram = {rings.data(), rings.size(), 0};
+        std::vector<sm::PartView> row_parts[3];
+        std::vector<sm::SeqView> rows(3);
+        for (int r = 0; r < 3; ++r) {
+            row_parts[r] = parts;
+            row_parts[r][hf::kTail].host = {tails[r].data(), 32, 0};
+            rows[r].kv.parts = row_parts[r];
+            rows[r].pos = (int64_t) r * 3;   // (0, 3, 6: a row's own history length)
+        }
+        const int32_t toks[3] = {7, 8, 9};
+        std::vector<float> lg(3 * 1000);
+        FakeEngine en;
+        // (a row whose memory is shorter than it says is refused before the engine)
+        --row_parts[1][hf::kLatent].vram.bytes;
+        CHECK(!hf::run_rows(en, sh, rows, toks, lg.data()).ok && en.row_calls == 0);
+        ++row_parts[1][hf::kLatent].vram.bytes;
+        // (the failure rule: nothing of it ran, every tail stands)
+        en.forward_ok = false;
+        CHECK(!hf::run_rows(en, sh, rows, toks, lg.data()).ok);
+        en.forward_ok = true;
+        CHECK(hf::run_rows(en, sh, rows, toks, lg.data()).ok);
+        CHECK(en.row_calls == 2 && en.rows_seen == 3 && en.want_seen == 3);   // (the failed call reached the engine too)
+        CHECK(en.positions == std::vector<int64_t>({0, 3, 6}));
+        CHECK(tails[0][0] == 7 && tails[1][3] == 8 && tails[2][6] == 9);
+        CHECK(hf::run_rows(en, sh, rows, toks, lg.data(), true).ok && en.dev_seen);
     }
 
     // ---- the parts in the Store: a row written at one size is found at the next, by the engine's own addressing

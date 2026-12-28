@@ -5,6 +5,7 @@
 #include "ling_capture.hpp"
 #include "ling_dense.hpp"
 #include "ling_elastic.hpp"
+#include "ling_expert_tier.hpp"
 #include "ling_host_seam.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
@@ -14,6 +15,7 @@
 #include "ling_sys.hpp"
 #include "ling_vmm.hpp"
 #include "saguaro/platform/give_back.hpp"
+#include "saguaro/mem/host_book.hpp"
 #include "ds4_iq.cuh"
 #include "hy4_kernels.cuh"
 #include "saguaro/program/prompt_chunks.hpp"
@@ -731,6 +733,140 @@ static void note_dense_converted(const maya::TensorInfo& t) {
                  "(the format the kernels read)\n", t.name.c_str(), std::string(t.type_name()).c_str());
 }
 
+// (unit 3 step 3: the expert pool as experts::Residency's Mover - on the host path the shared policy decides
+//  which expert gives way and which comes back (coldest first out, hottest first in), and the slot mechanics
+//  below stay the engine's: the elastic region's granules, the slot tables, the graphs.  Seeding (the load's
+//  place_at_load) only looks at what stands - the engine filled the slots itself - so the policy's table
+//  starts at what is really there.)
+class PoolMover final : public experts::Mover {
+public:
+    explicit PoolMover(Model& m) : m_(m) {}
+
+    bool upload(int64_t layer, int64_t expert, int card) override {
+        const int n_moe = m_.c_.n_layers - m_.c_.n_dense_lead;
+        if (layer < 0 || layer >= n_moe || expert < 0 || expert >= m_.c_.n_expert) return false;
+        const int il = (int) layer + m_.c_.n_dense_lead;
+        const int e = (int) expert;
+        Model::Layer& l = m_.layers_[(size_t) il];
+        if (card == experts::kRamTier)   // (the policy's RAM tier: the store's copy when it has one)
+            return m_.tier_ && m_.tier_->source().ram().find(layer, expert) != nullptr;
+        if (l.h_slot[(size_t) e] >= 0) return true;   // (already stands: the seeding's look, or a re-upload that found it home)
+        if (seeding_) return false;
+        Model::Gpu* gp = card_of_layer(il);
+        if (gp == nullptr || l.el_pool < 0 || gp->pool_reg.empty()) return false;
+        if (l.n_res >= l.n_res_load) return false;   // (never beyond the size at the load)
+        // (a read from the drive holds the caller up: at most 1 GiB a call, as the old take-back's rule)
+        const bool from_file = m_.tier_ && m_.tier_->source().tier(layer, expert) == experts::Tier::File;
+        if (from_file && from_drive_ + l.blob > (1ull << 30)) return false;
+        prepare(*gp);
+        Model::Gpu::ElasticRegion& rg = gp->pool_reg[(size_t) l.el_pool];
+        const uint64_t need = align_up((uint64_t) (l.n_res + 1) * l.blob, gp->gran);
+        std::string why;
+        while (rg.mapped < std::min<uint64_t>(rg.cap, need)) {
+            uint64_t h = 0;
+            if (!vmm::make(gp->dev, gp->gran, &h, &why)) return false;
+            if (!vmm::back(gp->dev, gp->pool_base, rg.off + (size_t) rg.mapped, gp->gran, h, rg.off == 0, &why)) {
+                vmm::release(h);
+                return false;
+            }
+            rg.h[(size_t) (rg.mapped / gp->gran)] = h;
+            rg.mapped += gp->gran;
+            gp->vram_pool_bytes += gp->gran;
+        }
+        std::vector<uint8_t> tmp(l.blob);
+        if (!m_.read_expert_blob(l, e, tmp.data())) return false;
+        m_.set_dev(gp->dev);
+        CK(cudaMemcpyAsync(l.fl.vram + (size_t) l.n_res * l.blob, tmp.data(), l.blob, cudaMemcpyHostToDevice, gp->s));
+        CK(cudaStreamSynchronize(gp->s));
+        // (the tables: the expert takes the slot the bytes just landed in)
+        if (!pool_take_slot(l.h_slot, l.h_owner, l.n_res, e, (int) (rg.cap / l.blob), l.n_res_load)) return false;
+        l.fl.n_res = l.n_res;
+        l.cpu_cache_ready = false;
+        CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) m_.c_.n_expert * sizeof(int), cudaMemcpyHostToDevice, gp->s));
+        CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) l.n_res * sizeof(int), cudaMemcpyHostToDevice, gp->s));
+        if (from_file) from_drive_ += l.blob;
+        std::fprintf(stderr, "ling elastic: CUDA%d layer %d takes expert %d back (%.0f MB): %d of %d\n",
+                     gp->dev, il, e, (double) l.blob / 1048576.0, l.n_res, l.n_res_load);
+        return true;
+    }
+
+    bool drop(int64_t layer, int64_t expert) override {
+        const int n_moe = m_.c_.n_layers - m_.c_.n_dense_lead;
+        if (layer < 0 || layer >= n_moe || expert < 0 || expert >= m_.c_.n_expert) return false;
+        const int il = (int) layer + m_.c_.n_dense_lead;
+        const int e = (int) expert;
+        Model::Layer& l = m_.layers_[(size_t) il];
+        Model::Gpu* gp = card_of_layer(il);
+        if (gp == nullptr || l.el_pool < 0 || gp->pool_reg.empty()) return false;
+        const int floor_slots = std::min(std::max(1, m_.c_.n_used + 2), m_.c_.n_expert);
+        prepare(*gp);
+        // (the tables: the slot given back, the top slot's expert moved into it so the table stays contiguous)
+        if (!pool_drop_slot(l.h_slot, l.h_owner, l.n_res, e, floor_slots)) return false;
+        l.fl.n_res = l.n_res;
+        l.cpu_cache_ready = false;
+        Model::Gpu::ElasticRegion& rg = gp->pool_reg[(size_t) l.el_pool];
+        const uint64_t end_g = std::min<uint64_t>(rg.mapped, align_up((uint64_t) l.n_res * l.blob, gp->gran));
+        uint64_t freed = 0;
+        while (rg.mapped > end_g) {
+            const uint64_t i = rg.mapped / gp->gran - 1;
+            vmm::unback(gp->pool_base, rg.off + (size_t) i * gp->gran, gp->gran);
+            vmm::release(rg.h[(size_t) i]);
+            rg.h[(size_t) i] = 0;
+            rg.mapped -= gp->gran;
+            freed += gp->gran;
+        }
+        gp->vram_pool_bytes = freed < gp->vram_pool_bytes ? gp->vram_pool_bytes - freed : 0;
+        m_.set_dev(gp->dev);
+        CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) m_.c_.n_expert * sizeof(int), cudaMemcpyHostToDevice, gp->s));
+        if (l.n_res > 0)
+            CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) l.n_res * sizeof(int), cudaMemcpyHostToDevice, gp->s));
+        std::fprintf(stderr, "ling elastic: CUDA%d layer %d gives expert %d's slot back (%.0f MB): %d left\n",
+                     gp->dev, il, e, (double) freed / 1048576.0, l.n_res);
+        return true;
+    }
+
+    void compute_on_cpu(int64_t, int64_t) override {}   // (the host path's lane reads the tiers itself: nothing to run)
+
+    bool seeding_ = false;   // (the load's place_at_load: uploads only look at what stands)
+
+private:
+    Model::Gpu* card_of_layer(int il) {
+        for (auto& gp : m_.gpus_)
+            if (gp.l0 <= il && il < gp.l1) return &gp;
+        return nullptr;
+    }
+
+    // (once per card per give-way / take-back: the promotion under way lands, the streams are done, the graphs
+    //  die - n_res is baked into their launches - as pool_give_gpu's rule says)
+    void prepare(Model::Gpu& gp) {
+        if (prepared_dev_ == gp.dev) return;
+        prepared_dev_ = gp.dev;
+        m_.set_dev(gp.dev);
+        for (int il = std::max(gp.l0, m_.c_.n_dense_lead); il < gp.l1; ++il) {
+            Model::Layer& l = m_.layers_[(size_t) il];
+            if (l.promo_pending_e < 0) continue;
+            CK(cudaEventSynchronize(l.ev_promo));
+            const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
+            if (psl < l.n_res) {
+                l.h_slot[(size_t) pe] = psl;
+                l.h_owner[(size_t) psl] = pe;
+                CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, gp.s));
+            }
+            l.promo_pending_e = -1;
+            l.promo_pending_v = -1;
+            l.promo_pending_sl = -1;
+            ++m_.cpu_admitted_;
+        }
+        CK(cudaStreamSynchronize(gp.s));
+        CK(cudaStreamSynchronize(gp.s_copy));
+        m_.graphs_off(gp);
+    }
+
+    Model& m_;
+    int prepared_dev_ = -1;
+    uint64_t from_drive_ = 0;   // (bytes read from the drive this call: the old take-back's 1 GiB a call)
+};
+
 void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
                                const std::map<std::string, const maya::TensorInfo*>& want) {
     set_dev(g.dev);
@@ -985,6 +1121,15 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
     }
 }
 
+// One routed expert's bytes for a block of E a row and FE of them per expert, of these three types: the three rows'
+// strides aligned to 256, back to back (the MTP block's and the trunk's layers alike).
+static size_t moe_blob(int etg, int etu, int etd, int E, int FE) {
+    const size_t eg = (size_t) iq::row_bytes(etg, E) * (size_t) FE;
+    const size_t eu = (size_t) iq::row_bytes(etu, E) * (size_t) FE;
+    const size_t ed = (size_t) iq::row_bytes(etd, FE) * (size_t) E;
+    return align256(align256(align256(eg) + eu) + ed);
+}
+
 // ------------------------------ constructor ------------------------------
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
@@ -1118,6 +1263,12 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     if (o_.load_mtp && c.n_nextn >= 1) {
         for (const auto& kv : mtp_want)
             if (kv.second == nullptr) throw std::runtime_error("GGUF: missing MTP tensor " + kv.first);
+        // The drafter's block's own expert, priced before the pool is split: the host's plan books its slots and the
+        // engine keeps that many of them on the card that carries the block (ling-draft-144 step 2).
+        const maya::TensorInfo* tg = mtp_want.at(mtp_prefix + "ffn_gate_exps.weight");
+        const maya::TensorInfo* tu = mtp_want.at(mtp_prefix + "ffn_up_exps.weight");
+        const maya::TensorInfo* td = mtp_want.at(mtp_prefix + "ffn_down_exps.weight");
+        mtp_blob_ = moe_blob((int) tg->type, (int) tu->type, (int) td->type, c.n_embd, c.n_ff_exp);
     }
 
     const int ngpu = (int) o_.gpus.size();
@@ -1518,6 +1669,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const int n_copies = (o_.tp && ngpu > 1) ? ngpu : 1;
         for (int gi = 0; gi < n_copies; ++gi) {
             Layer& l = layer_at(gi, il);
+            l.il = il;
             l.etg = (int) tg.type;
             l.etu = (int) tu.type;
             l.etd = (int) td.type;
@@ -1770,6 +1922,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const bool host_pool = o_.host_state && (size_t) gi < o_.host_pool_bytes.size();
         const bool host_sized = host_pool && o_.host_pool_bytes[(size_t) gi] >= 0.0;
         if (host_pool) budget = host_sized ? o_.host_pool_bytes[(size_t) gi] : 1e18;
+        // (the host's seat: the drafter's block on this card takes its slots out of the booked pool first, so the
+        //  trunk's split and the block's agree on what the card holds - ling-draft-144 step 2)
+        const bool mtp_pool_here = host_sized && o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty() &&
+                                   gi == ((o_.tp && ngpu > 1) ? 0 : ngpu - 1) && o_.host_mtp_slots >= 0;
+        if (mtp_pool_here) {
+            const size_t want = (size_t) std::min<int>(o_.host_mtp_slots, c.n_expert);
+            const size_t bytes = want * mtp_blob_;
+            mtp_pool_slots_ = bytes <= (size_t) std::max(0.0, budget) ? want : (size_t) std::max(0.0, budget) / mtp_blob_;
+            budget = budget > (double) (mtp_pool_slots_ * mtp_blob_) ? budget - (double) (mtp_pool_slots_ * mtp_blob_) : 0.0;
+        }
         size_t gpu_moe_bytes = 0;
         for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
             const int rem = std::max(0, c.n_expert - tp_placed_so_far[(size_t) il]);
@@ -1919,13 +2081,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         mtp_.layer.tr[0] = 0;
         mtp_.layer.tr[1] = align256(mtp_.layer.eg_stride);
         mtp_.layer.tr[2] = align256(mtp_.layer.tr[1] + mtp_.layer.eu_stride);
-        mtp_.layer.blob = align256(mtp_.layer.tr[2] + mtp_.layer.ed_stride);
+        mtp_.layer.blob = moe_blob(mtp_.layer.etg, mtp_.layer.etu, mtp_.layer.etd, E, FE);
         max_blob_ = std::max(max_blob_, mtp_.layer.blob);
         mtp_.emb_buf = (float*) dev_alloc(glast, (size_t) E * 4);
         mtp_.eh_q = (int8_t*) dev_alloc(glast, (size_t) 2 * E);
         mtp_.eh_d = (float*) dev_alloc(glast, (size_t) (2 * E / 32) * 4);
-        mtp_.hring = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
-        CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
+        if (!o_.host_state) {   // (the host's seat: the ring is the conversation's own state part, bound per call)
+            mtp_.hring = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
+            CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
+        }
         mtp_.h_tmp = (float*) dev_alloc(glast, (size_t) E * sizeof(float));
         size_t fb = 0, tb = 0;
         CK(cudaMemGetInfo(&fb, &tb));
@@ -1933,6 +2097,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const double mtp_headroom = 0.75 * (double) (1ULL << 30);
         const double mtp_budget = std::max(0.0, (double) eff_fb - mtp_headroom);
         int mnr = std::min(c.n_expert, (int) std::floor(mtp_budget / (double) mtp_.layer.blob));
+        // (the host's seat: the plan's slots, taken out of the card's booked pool above - never what is free now)
+        if (o_.host_state) mnr = (int) std::min<size_t>(mtp_pool_slots_, (size_t) c.n_expert);
         mtp_.layer.n_res = std::max(0, mnr);
         if (mtp_.layer.n_res > 0) {
             mtp_.layer.fl.vram = (uint8_t*) dev_alloc(glast, (size_t) mtp_.layer.n_res * mtp_.layer.blob);
@@ -2057,41 +2223,65 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     size_t ram_slots_cnt = 0, ssd_slots_cnt = 0;
     bool any_ssd = false;
 
-    for (size_t idx : file_order) {
-        Layer& l = *tasks[idx].l;
-        if (o_.tp && ngpu > 1 && l.dev_idx > 0) continue;
-        if (l.n_res == c.n_expert) continue;
-        int tp_res_sum = l.n_res;
-        if (o_.tp && ngpu > 1 && tasks[idx].il < c.n_layers) {
-            tp_res_sum = 0;
-            for (int k = 0; k < ngpu; ++k) tp_res_sum += layer_at(k, tasks[idx].il).n_res;
-            if (tp_res_sum >= c.n_expert) continue;
+    if (o_.host_state) {
+        // (unit 3 step 2: the experts' RAM is the shared store - by expert, hottest first, within the host's
+        //  grant; what the grant does not hold is read from the drive through the cache.  host_blobs stays
+        //  null: a layer is no longer all RAM or all drive.  The store opens below, once the VRAM slots are
+        //  filled - its fill ranks by what the cards hold.)
+        for (size_t idx : file_order) {
+            const PackTask& tk = tasks[idx];
+            Layer& l = *tk.l;
+            if (o_.tp && ngpu > 1 && l.dev_idx > 0) continue;
+            if (tk.il >= c.n_layers) continue;   // (the drafter's block: not on the host)
+            if (l.n_res == c.n_expert) continue;
+            if (l.mixed_gu())
+                throw std::runtime_error("saguaro ling: layer " + std::to_string(tk.il) +
+                                         ": its gate and up experts are of different types, and the experts that "
+                                         "are not in VRAM have no path on the model host's tiers (the CPU lane "
+                                         "takes one type): every expert on the card serves it, or saguaro-ling");
+            l.ssd_backed = true;   // (a copy stands outside VRAM: the store's or the drive's)
+            const size_t non_vram = (size_t) std::max(0, c.n_expert - l.n_res);
+            planned_ssd_bytes += non_vram * l.blob;
+            ssd_slots_cnt += non_vram;
+            any_ssd = true;
         }
-        const size_t bytes = l.blob * (size_t) c.n_expert;
-        const size_t non_vram = (size_t) std::max(0, c.n_expert - tp_res_sum);
-        if (planned_ram_bytes + bytes <= ram_budget_bytes) {
-            l.host_bytes = bytes;
-            l.host_blobs = (uint8_t*) sys::alloc_nohuge(bytes);
-            if (l.host_blobs != nullptr) {
-                if (cpu_topo_.numa_nodes > 1 && gpus_[(size_t) l.dev_idx].numa_node >= 0) {
-                    (void) hy4::Lane::move_to_node(l.host_blobs, bytes, gpus_[(size_t) l.dev_idx].numa_node);
-                }
-                l.host_nohuge = true;
-                l.ssd_backed = false;
-                planned_ram_bytes += bytes;
-                ram_slots_cnt += non_vram;
-                continue;
+    } else {
+        for (size_t idx : file_order) {
+            Layer& l = *tasks[idx].l;
+            if (o_.tp && ngpu > 1 && l.dev_idx > 0) continue;
+            if (l.n_res == c.n_expert) continue;
+            int tp_res_sum = l.n_res;
+            if (o_.tp && ngpu > 1 && tasks[idx].il < c.n_layers) {
+                tp_res_sum = 0;
+                for (int k = 0; k < ngpu; ++k) tp_res_sum += layer_at(k, tasks[idx].il).n_res;
+                if (tp_res_sum >= c.n_expert) continue;
             }
+            const size_t bytes = l.blob * (size_t) c.n_expert;
+            const size_t non_vram = (size_t) std::max(0, c.n_expert - tp_res_sum);
+            if (planned_ram_bytes + bytes <= ram_budget_bytes) {
+                l.host_bytes = bytes;
+                l.host_blobs = (uint8_t*) sys::alloc_nohuge(bytes);
+                if (l.host_blobs != nullptr) {
+                    if (cpu_topo_.numa_nodes > 1 && gpus_[(size_t) l.dev_idx].numa_node >= 0) {
+                        (void) hy4::Lane::move_to_node(l.host_blobs, bytes, gpus_[(size_t) l.dev_idx].numa_node);
+                    }
+                    l.host_nohuge = true;
+                    l.ssd_backed = false;
+                    planned_ram_bytes += bytes;
+                    ram_slots_cnt += non_vram;
+                    continue;
+                }
+            }
+            l.host_blobs = nullptr;
+            l.host_bytes = 0;
+            l.ssd_backed = true;
+            any_ssd = true;
+            planned_ssd_bytes += non_vram * l.blob;
+            ssd_slots_cnt += non_vram;
         }
-        l.host_blobs = nullptr;
-        l.host_bytes = 0;
-        l.ssd_backed = true;
-        any_ssd = true;
-        planned_ssd_bytes += non_vram * l.blob;
-        ssd_slots_cnt += non_vram;
     }
 
-    if (any_ssd) {
+    if (any_ssd && !o_.host_state) {   // (host_state: the drive's reads go through the file tier, opened below)
         std::string derr;
         ssd_readers_.clear();
         for (const std::string& p : gf.paths()) {
@@ -2295,6 +2485,107 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         set_dev(gp.dev);
         CK(cudaStreamSynchronize(gp.s));
     }
+    if (o_.host_state) {
+        // (unit 3 step 2: the experts' tiers open here - the VRAM slots are filled, so the store's fill ranks
+        //  by what the cards hold: the experts outside VRAM hottest first (the profile's counts, or one of
+        //  every block in turn), the ones the cards hold last (the pool's give-way refills from them), and
+        //  the drive's read cache behind them.)
+        const experts::ExpertLayout layout = expert_layout(gf, c_, c_.n_dense_lead);
+        struct Rank {
+            double h;
+            int li, e;
+            bool held;
+        };
+        std::vector<Rank> rk;
+        rk.reserve((size_t) (c_.n_layers - c_.n_dense_lead) * (size_t) c_.n_expert);
+        for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
+            const Layer& l = layers_[(size_t) il];
+            const uint32_t* pc = has_profile ? profile.layer_counts(il - c_.n_dense_lead) : nullptr;
+            for (int e = 0; e < c_.n_expert; ++e)
+                rk.push_back({pc ? (double) pc[e] : 0.0, il - c_.n_dense_lead, e, l.h_slot[(size_t) e] >= 0});
+        }
+        std::stable_sort(rk.begin(), rk.end(), [&](const Rank& a, const Rank& b) {
+            if (a.held != b.held) return !a.held;   // (the ones outside VRAM first)
+            if (a.h != b.h) return a.h > b.h;        // (then the hottest)
+            return has_profile ? (a.li != b.li ? a.li < b.li : a.e < b.e)
+                               : (a.e != b.e ? a.e < b.e : a.li < b.li);   // (no profile: one of every block in turn)
+        });
+        std::vector<experts::RamStore::Pair> ranked;
+        ranked.reserve(rk.size());
+        for (const Rank& r : rk) ranked.push_back({(int32_t) r.li, (int32_t) r.e});
+        std::vector<int> layer_node;
+        for (int il = c_.n_dense_lead; il < c_.n_layers; ++il)
+            layer_node.push_back(gpus_[(size_t) layers_[(size_t) il].dev_idx].numa_node);
+        const saguaro::mem::HostBook* book = o_.host_book;
+        // (the RAM that can still be taken: the host's book when it has one; with no book at all, the
+        // machine's own reading - as host_quiet's does; a book without a reading: no limit but its room)
+        std::function<uint64_t()> free_ram;
+        if (book != nullptr && book->free) free_ram = book->free;
+        else if (book == nullptr) free_ram = [] { return hy4::ram_available(); };
+        tier_ = std::make_unique<HostExpertTier>();
+        std::string terr;
+        if (!tier_->open(layout, ranked, ram_budget_bytes, expert_file_bytes(layout.max_blob()), layer_node,
+                         free_ram, o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
+                         book ? book->expert_room() : ~uint64_t{0}))
+            throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
+        std::fprintf(stderr,
+                     "ling experts: the shared tiers - the RAM store %lld experts (%.2f GiB of the %.2f GiB asked)"
+                     "%s, the drive's read cache %d slots (%.2f GiB), O_DIRECT=%s\n",
+                     (long long) tier_->ram_count(), (double) tier_->ram_bytes() / (double) (1ULL << 30),
+                     (double) tier_->ram_budget() / (double) (1ULL << 30),
+                     tier_->ram_note().empty() ? "" : ("; " + tier_->ram_note()).c_str(),
+                     (int) tier_->cache_slots(), (double) tier_->cache_bytes() / (double) (1ULL << 30),
+                     tier_->source().files().direct() ? "on" : "off");
+        // (unit 3 step 3: the shared residency policy decides the pool's give-way and take-back on the host
+        //  path.  The facts are the load's own - the geometry, each card's pool slots, the layer split - and
+        //  the usage the saved profile's counts; place_at_load seeds the policy's table from what stands,
+        //  the mover only looking (the engine filled the slots itself).)
+        bool any_pool = false;
+        for (const auto& gp : gpus_)
+            if (!gp.pool_reg.empty()) any_pool = true;
+        if (any_pool) {
+            const int n_moe = c_.n_layers - c_.n_dense_lead;
+            experts::Facts f;
+            f.geo.n_layers = n_moe;
+            f.geo.n_expert = c_.n_expert;
+            f.geo.layer_bytes.assign((size_t) n_moe, 0);
+            for (int l = 0; l < n_moe; ++l)
+                f.geo.layer_bytes[(size_t) l] = layers_[(size_t) (c_.n_dense_lead + l)].blob;
+            f.layer_card.assign((size_t) n_moe, -1);
+            for (int gi = 0; gi < ngpu; ++gi) {
+                experts::CardOffer co;
+                co.dev = gpus_[(size_t) gi].dev;
+                for (int il = std::max(gpus_[(size_t) gi].l0, c_.n_dense_lead); il < gpus_[(size_t) gi].l1; ++il) {
+                    const Layer& l = layers_[(size_t) il];
+                    f.layer_card[(size_t) (il - c_.n_dense_lead)] = gi;
+                    for (int s = 0; s < l.n_res; ++s) co.slot_bytes.push_back(l.blob);
+                }
+                f.cards.push_back(std::move(co));
+            }
+            f.ram_budget = tier_->ram_budget();
+            experts::Usage u;
+            u.n_layers = n_moe;
+            u.n_expert = c_.n_expert;
+            if (has_profile) {
+                u.saved.assign((size_t) n_moe * (size_t) c_.n_expert, 0.0);
+                for (int l = 0; l < n_moe; ++l) {
+                    const uint32_t* pc = profile.layer_counts(l);
+                    for (int e = 0; e < c_.n_expert; ++e)
+                        u.saved[(size_t) l * c_.n_expert + e] = pc != nullptr ? (double) pc[e] : 0.0;
+                }
+            }
+            res_ = std::make_unique<experts::Residency>(f, std::move(u));
+            PoolMover seed{*this};
+            seed.seeding_ = true;
+            res_->place_at_load(seed);
+            size_t slots = 0;
+            for (const auto& co : f.cards) slots += co.slots();
+            std::fprintf(stderr,
+                         "ling experts: the shared residency - the pool's %zu slots on %d cards ranked by %s; "
+                         "the give-way and the take-back ride on it\n",
+                         slots, ngpu, has_profile ? "the profile's counts" : "the load's order");
+        }
+    }
     const std::vector<std::string> gf_paths = gf.paths();
     gb_paths_ = gf_paths;
     std::vector<sys::FingerprintTensor> fp_tensors;   // (the restore points' file fingerprint reads the tensor table)
@@ -2490,6 +2781,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 Model::~Model() {
     gb_stop();
     wait_warmup();
+    res_.reset();    // (unit 3 step 3: the residency policy holds nothing of the cards'; it goes before the tiers')
+    tier_.reset();   // (the tiers' own threads end here, before the cards' are)
     if (!o_.profile_out.empty()) {
         std::string perr;
         (void) save_profile_now(o_.profile_out, perr);
@@ -2747,6 +3040,11 @@ void Model::host_bind(const HostState& h, int64_t pos, int64_t end, int level) {
     conv_hi_ = (int) pos;
     conv_mrope_ = false;
     rope_delta_ = 0;
+    if (mtp_loaded_ && h.mtp_lat) {   // (the drafter's block: its K/V and its ring are this conversation's too)
+        mtp_.layer.lat = h.mtp_lat;
+        mtp_.layer.k_pe = h.mtp_k_pe;
+        mtp_.hring = h.mtp_hring;
+    }
     if (host_turns_rows(pos, end, level) && level == 1) {
         const double scale = elastic::yarn_undo_scale(1.0 / yarn_factor_);
         for (Gpu& gp : gpus_) {
@@ -2774,6 +3072,12 @@ bool Model::host_turns_rows(int64_t pos, int64_t end, int level) const {
     return yarn_elastic_ && pos > 0 && (end > c_.ctx_train) != (level == 1);
 }
 
+void Model::host_mtp_swap(MtpBook& book) {
+    if (!o_.host_state) throw std::runtime_error("ling: host_mtp_swap without the host's state");
+    std::swap(book.done, mtp_done_);
+    book.tokens.swap(mtp_tokens_);
+}
+
 void Model::host_sync() {
     for (Gpu& gp : gpus_) {
         set_dev(gp.dev);
@@ -2782,15 +3086,65 @@ void Model::host_sync() {
 }
 
 size_t Model::host_give_way(int dev, size_t bytes) {
+    if (o_.host_state) {
+        // (unit 3 step 3: the shared residency policy picks the coldest experts of the card; the pool's slots
+        //  are their Mover - never below a route's experts + 2 spares, the graphs die, the tables follow)
+        if (!res_ || bytes == 0) return 0;
+        for (size_t gi = 0; gi < gpus_.size(); ++gi)
+            if (gpus_[gi].dev == dev) {
+                if (gpus_[gi].pool_reg.empty()) return 0;
+                PoolMover mv{*this};
+                return (size_t) res_->give_up((int) gi, bytes, mv).freed;
+            }
+        return 0;
+    }
     for (Gpu& gp : gpus_)
         if (gp.dev == dev) return pool_give_gpu(gp, bytes);
     return 0;
 }
 
-size_t Model::host_take_back(int dev, size_t bytes) {
+size_t Model::host_take_back(int dev, size_t room) {
+    if (o_.host_state) {
+        // (unit 3 step 3: at a quiet point the pairs the card gave go back in, hottest first, up to the size
+        //  at the load; a read from the drive holds the caller up, so at most 1 GiB a call - the mover's rule)
+        if (!res_ || room == 0) return 0;
+        for (size_t gi = 0; gi < gpus_.size(); ++gi)
+            if (gpus_[gi].dev == dev) {
+                if (gpus_[gi].pool_reg.empty() || room < gpus_[gi].gran) return 0;
+                PoolMover mv{*this};
+                return (size_t) res_->take_back((int) gi, room, mv);
+            }
+        return 0;
+    }
     for (Gpu& gp : gpus_)
-        if (gp.dev == dev) return pool_take_gpu(gp, bytes);
+        if (gp.dev == dev) return pool_take_gpu(gp, room);
     return 0;
+}
+
+// (unit 3 step 2: the experts' RAM tier - the shared store.  The host's give-way rank 5 calls host_give_ram; at a
+// quiet point host_quiet reads what went back in again, on the refill's own thread.)
+uint64_t Model::host_ram_bytes() const {
+    if (tier_ && tier_->open_ok()) return tier_->ram_bytes();
+    uint64_t n = 0;
+    for (const Layer& l : layers_) n += l.host_bytes;
+    return n;
+}
+
+size_t Model::host_give_ram(size_t bytes) {
+    if (!tier_ || !tier_->open_ok() || bytes == 0) return 0;
+    tier_->giving();
+    return (size_t) tier_->give_ram(bytes);
+}
+
+void Model::host_quiet() {
+    if (!tier_ || !tier_->open_ok()) return;
+    const saguaro::mem::HostBook* book = o_.host_book;
+    const uint64_t room = book && book->free ? book->free() : hy4::ram_available();
+    (void) tier_->refill(tier_->ram_bytes(), room == 0 ? ~uint64_t{0} : room);
+}
+
+uint64_t Model::host_cache_bytes() const {
+    return tier_ && tier_->open_ok() ? tier_->cache_bytes() : 0;
 }
 
 bool Model::gb_can(const Layer& l) const {
@@ -3161,6 +3515,20 @@ bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
         ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    if (o_.host_state && tier_ && l.il >= c_.n_dense_lead && l.il < c_.n_layers) {
+        // (unit 3 step 2: the drive's reads go through the shared file tier - its cache, its readers - not the
+        // engine's per-shard DirectGgufReader; the store's copies are read in place.  The lane's own path is
+        // run_cpu_entries' host branch, which holds a whole Batch for the call.)
+        bool ram = false;
+        std::string err;
+        if (!tier_->read(l.il - c_.n_dense_lead, e, dst, &ram, err)) {
+            std::fprintf(stderr, "ling: an expert's bytes could not be read: %s\n", err.c_str());
+            return false;
+        }
+        if (ram) ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+        else ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     const size_t nr = ssd_readers_.size();
     if (!l.ssd_backed || (size_t) l.gate_file >= nr || (size_t) l.up_file >= nr || (size_t) l.down_file >= nr) return false;
     const bool ok =
@@ -3180,7 +3548,56 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
     }
     const auto t0 = std::chrono::steady_clock::now();
     const int E = c_.n_embd, FE = c_.n_ff_exp;
-    if (l.host_blobs != nullptr) {
+    if (o_.host_state && tier_ && l.il >= c_.n_dense_lead && l.il < c_.n_layers) {
+        // (unit 3 step 2: the lane reads the experts where the tiers hold them - the store's copies in place,
+        //  the drive's through its cache; one Batch holds them for the call, and a give-way waits for it.
+        //  No copy of their own: the old host_blobs path read them in place too.)
+        std::vector<int> uniq;
+        uniq.reserve(entries.size());
+        for (const auto& ce : entries)
+            if (std::find(uniq.begin(), uniq.end(), ce.e) == uniq.end()) uniq.push_back(ce.e);
+        std::vector<int32_t> ids(uniq.begin(), uniq.end());
+        experts::Batch batch;
+        std::string err;
+        if (!tier_->acquire(l.il - c_.n_dense_lead, ids.data(), (int64_t) ids.size(), batch, err))
+            throw std::runtime_error("cpu lane: " + err);
+        const bool parity = o_.lane_parity && par::supported(l.etg) && par::supported(l.etd);
+        thread_local std::vector<const uint8_t*> blobp, gpv, upv, dpv;
+        blobp.assign((size_t) c_.n_expert, nullptr);
+        if (parity) {
+            gpv.assign((size_t) c_.n_expert, nullptr);
+            upv.assign((size_t) c_.n_expert, nullptr);
+            dpv.assign((size_t) c_.n_expert, nullptr);
+        }
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            const uint8_t* p = batch.blobs[i].p;
+            if (p == nullptr) throw std::runtime_error("cpu lane: an expert's bytes never landed");
+            blobp[(size_t) uniq[i]] = p;
+            if (parity) {
+                gpv[(size_t) uniq[i]] = p + l.tr[0];
+                upv[(size_t) uniq[i]] = p + l.tr[1];
+                dpv[(size_t) uniq[i]] = p + l.tr[2];
+            }
+        }
+        for (const auto& ce : entries) {
+            const int i = (int) (std::find(uniq.begin(), uniq.end(), ce.e) - uniq.begin());
+            if (batch.blobs[(size_t) i].from == experts::Tier::Ram)
+                ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+            else
+                ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (parity) {
+            par::cpu_experts_parity(*lane_, l.etg, l.etd, E, FE, l.cex.limit, entries, gpv.data(), upv.data(),
+                                    dpv.data(), x, T, out);
+        } else {
+            hy4::CpuExperts tmp = l.cex;
+            tmp.blobp = blobp.data();
+            tmp.off_g = l.tr[0];
+            tmp.off_u = l.tr[1];
+            tmp.off_d = l.tr[2];
+            hy4::cpu_experts(*lane_, tmp, entries, x, T, out);
+        }
+    } else if (l.host_blobs != nullptr) {
         ram_fetch_picks_.fetch_add((unsigned long long) entries.size(), std::memory_order_relaxed);
         if (o_.lane_parity && par::supported(l.etg) && par::supported(l.etd)) {
             thread_local std::vector<const uint8_t*> gp_v, up_v, dp_v;
@@ -3240,7 +3657,7 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
             hy4::cpu_experts(*lane_, tmp, remapped, x, T, out);
         }
     }
-    if (T == 1 && !o_.repeatable && l.host_blobs != nullptr) {
+    if (T == 1 && !o_.repeatable && (l.host_blobs != nullptr || (o_.host_state && tier_ && tier_->open_ok()))) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
                           (double) entries.size();
         if (cpu_ema_ms_per_exp_ <= 0.0) cpu_ema_ms_per_exp_ = ms;
@@ -3634,6 +4051,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     for (int j2 = 0; j2 < NU; ++j2) {
         const int eid = rp.ids[j2];
         if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
+        if (res_ && eid >= 0 && eid < c.n_expert) res_->note_routing(il - c_.n_dense_lead, &eid, 1);   // (unit 3 step 3: the policy's live counts)
         if (rp.who[j2] == 1 && (is_mtp || !o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
             entries.push_back({o_.lane_parity ? (int) entry_slots.size() : 0, eid, o_.lane_parity ? 1.0f : rp.w[j2]});
             entry_slots.push_back(j2);
@@ -6025,6 +6443,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
             const int idx = t * NU + j2;
             const int eid = rp.ids[idx];
             if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
+            if (res_ && eid >= 0 && eid < c.n_expert) res_->note_routing(il - c_.n_dense_lead, &eid, 1);   // (unit 3 step 3: the policy's live counts)
             if (rp.who[idx] == 1 && (!o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
                 entries.push_back({o_.lane_parity ? (int) entry_slots.size() : t, eid, o_.lane_parity ? 1.0f : rp.w[idx]});
                 entry_slots.push_back(idx);

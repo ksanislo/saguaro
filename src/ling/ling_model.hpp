@@ -27,7 +27,18 @@
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
 
+namespace saguaro::mem {
+struct HostBook;   // (the host's RAM book: its ledger and its free RAM - model.hpp's BindInput::ram)
+}
+
+namespace saguaro::experts {
+class Residency;   // (the shared residency policy: where each expert lives - unit 3 step 3's give-way / take-back)
+}
+
 namespace ling {
+
+// The experts' tiers on the shared expert code (ling_expert_tier.hpp); the engine's half is unit 3's.
+class HostExpertTier;
 
 // Recoverable request-scoped routing/input error (fails the request, engine stays alive).
 struct RouteError : public std::runtime_error {
@@ -92,6 +103,12 @@ struct Options {
     bool host_state = false;
     int host_rows = 1;                       // recorded steps kept, one set a bound state
     std::vector<double> host_pool_bytes;     // the expert pool per GPU, in bytes (< 0: every expert of its layers)
+    // The host's RAM book (model.hpp's BindInput::ram; null: the engine reads the machine's own): the experts'
+    // RAM store's bytes are noted in its ledger and clamped by its free RAM less the conversations' promises.
+    const saguaro::mem::HostBook* host_book = nullptr;
+    // The drafter's block on the host: the experts of blk.<n_layers> kept in VRAM on the card that carries it, out of
+    // that card's booked pool (the family books them in the plan; -1: none of the block's experts stay on a card).
+    int host_mtp_slots = -1;
 };
 
 struct TierStats {
@@ -208,10 +225,14 @@ public:
 
     // ---- the model host's seat (Options::host_state) ----
     // One conversation's state as the host holds it, per trunk layer: an MLA layer's rows or a KDA layer's states.
+    // With a drafter (mtp_lat / mtp_k_pe / mtp_hring) the MTP block's own K/V and its ring of hidden rows too.
     struct HostState {
         std::vector<void*> lat;
         std::vector<uint16_t*> k_pe;
         std::vector<float*> state, conv;
+        void* mtp_lat = nullptr;        // the block's lat rows (null: the family declared no drafter)
+        uint16_t* mtp_k_pe = nullptr;
+        float* mtp_hring = nullptr;
         bool operator==(const HostState&) const = default;
     };
     // The next call reads and writes this state: positions [pos, end), the stored rows [0, pos) at rope `level` (0 plain,
@@ -224,20 +245,31 @@ public:
     // conversation's state and applies it here after every host_bind; 0 (a conversation that never read a picture)
     // leaves the call on plain rope.
     void host_mrope(int64_t delta);
+    // The drafter's bookkeeping as one conversation's: the positions its K/V stands at and the accepted tokens of
+    // those rows.  `book` takes the bound conversation's and gives its own - a swap, as conv_bind does for the
+    // trunk's host-side parts (the family keeps one a conversation; ling-draft-144 step 3).
+    struct MtpBook {
+        int done = 0;
+        std::vector<int> tokens;
+    };
+    void host_mtp_swap(MtpBook& book);
     // Whether the call bound by host_bind turns stored rows to the other level (a call that fails half way leaves them mixed).
     bool host_turns_rows(int64_t pos, int64_t end, int level) const;
     void host_sync();                               // the state's writes are done on every card (the host may move it)
     size_t host_give_way(int dev, size_t bytes);    // the expert pool gives room back; the bytes freed
     size_t host_take_back(int dev, size_t bytes);   // the pool grows again, at most to its size at the load; the bytes taken
+    // The experts' RAM tier (the shared store, unit 3): gives `bytes` back, coldest first (the host's give-way
+    // rank 5 - chats and other programs take the RAM); at a quiet point what went back is read in again, on its
+    // own thread.  host_ram_bytes / host_cache_bytes: what the tiers hold (the host's expert_ram_held and its
+    // cache's line).
+    size_t host_give_ram(size_t bytes);
+    void host_quiet();
+    uint64_t host_cache_bytes() const;
     // The host's stop flag: a read of several blocks ends at a block's end on every card, host_read() tokens in.
     void host_stop(const std::atomic<bool>* flag) { host_stop_ = flag; }
     int host_read() const { return host_read_; }    // the tokens the last prefill() read
     uint64_t host_pinned_bytes(int gi) const { return gpus_[(size_t) gi].host_total; }   // its pinned buffers beside the experts
-    uint64_t host_ram_bytes() const {               // the experts' copies in RAM
-        uint64_t n = 0;
-        for (const Layer& l : layers_) n += l.host_bytes;
-        return n;
-    }
+    uint64_t host_ram_bytes() const;                // the experts' copies in RAM (host_state: the store's)
     uint64_t host_dev_bytes(int gi) const {         // what the engine allocated on a card, its expert pool with it
         const Gpu& g = gpus_[(size_t) gi];
         return g.dev_total + (elastic_kv_ ? g.vram_pool_bytes : 0);
@@ -282,6 +314,7 @@ private:
 
     struct Layer {
         int dev_idx = 0;
+        int il = -1;          // the model's layer index (the experts' layout's layer is il - n_dense_lead)
         bool kda = false;
         int kvr_slot = -1;      // this layer's place in its GPU's kept K/V tiles (prompt only; -1 = none)
         int kvr_filled = 0;     // kept tiles written so far in this prompt
@@ -564,6 +597,8 @@ private:
     sys::RestoreExpect restore_expect_;
     std::unique_ptr<hy4::Lane> lane_;
     std::vector<std::unique_ptr<sys::DirectGgufReader>> ssd_readers_;   // one a shard
+    std::unique_ptr<HostExpertTier> tier_;   // (host_state: the experts' tiers on the shared expert code)
+    std::unique_ptr<saguaro::experts::Residency> res_;   // (host_state: the pool's give-way / take-back decided by the shared policy, unit 3 step 3)
     std::vector<Gpu> gpus_;
     std::vector<std::vector<bool>> p2p_mat_;
     std::vector<Layer> layers_;
@@ -586,6 +621,8 @@ private:
     int prefill_block_ = 0;
     bool mtp_loaded_ = false;
     MtpWeights mtp_;
+    size_t mtp_blob_ = 0;        // one routed expert of the MTP block (priced before the pool is split)
+    size_t mtp_pool_slots_ = 0;  // of them the host's plan keeps on the block's card
     bool any_host_unpinned_ = false;
     std::vector<std::string> vocab_tokens_;
     // (the fetch/admit counters: the 2-GPU pipelined prefill's stage_worker threads - one a GPU - all fetch and
@@ -678,6 +715,7 @@ private:
     bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
     static void graph_set_drop(Gpu::GraphSet& gs);
     size_t pool_take_gpu(Gpu& gp, size_t room);   // pool_give_gpu's way back
+    friend class PoolMover;   // (unit 3 step 3: the expert pool as experts::Residency's Mover - ling_model.cu)
     void graphs_off(Gpu& gp);                    // n_res is baked into captured launches - recapture next step
     void rope_apply_level(Gpu& gp, cudaStream_t s);  // write the current RopeLevel to gp.d_rope on s
     void rope_raise();                           // crossing: re-rotate the live rows, then level 1 everywhere

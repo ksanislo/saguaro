@@ -21,6 +21,9 @@ public:
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override;
     Status decode(const Step& step, StepOut& out) override;
     int read_chunk() const override;
+    // The host's stop flag (a quit, or the cancel of the chat being read): a read's prefill looks at it before its
+    // chunk (between the chunks) and ends the read there (unit 2; the engine's chunk is this call's whole chunk).
+    void set_stop_flag(const std::atomic<bool>* flag) override;
 
 private:
     struct Impl;

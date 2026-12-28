@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -221,6 +222,8 @@ struct VisionSpec {
     int tokens_per_picture = 1;
     bool served = false;    // Model::tower() encodes them; false: the pack only carries a tower
     bool on_card = false;   // the tower computes on a card: only then its peak is a loan of VRAM
+    bool in_pack = false;   // the tower is the pack's own (no mmproj file): the host serves it without one
+                            // (mm3's, mm3-pictures-144 unit 4 - picture_facts keeps the fact for it)
 };
 
 // ---- the step's shapes (ARCH 3's SeqView / Step / StepOut; section 3.1's window) ------------------------
@@ -714,6 +717,10 @@ struct ModelConfig {
     bool wide_read = true;        // the wide read's buffers, where the family has one (DevicePlace::read_bytes)
     bool lookup = false;          // prompt-lookup drafting
     bool vision = true;           // the vision tower, when the pack has one
+    // A family's own settings, named by the family (docs/design/MM3-ON-HOST.md's item 2: mm3's "chunk",
+    // "staging", "profile" and "profile_out" - the settings the family reads at the load).  The host fills them
+    // from its config (the serve/ switch-over); empty: the family reads its own environment, as before.
+    std::map<std::string, std::string> settings;
 };
 
 using DescribeFn = ModelSpec (*)(const ModelConfig&);

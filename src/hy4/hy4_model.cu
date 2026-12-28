@@ -966,6 +966,8 @@ struct Model::Impl {
         std::vector<char> pend_on;     // [n_layer] (the window's rows of that layer are in pend)
         int64_t pend_pos = 0;          // (the window's first position)
         int pend_T = 0;                // (... and its rows)
+        bool pend_rows = false;        // (forward_rows' window: its rows are several conversations', all kept - no
+                                       //  drafts on this path: they count whole, whatever a later end says)
         int64_t win_tokens = 0, win_picks = 0, win_hits = 0;
         int64_t swaps = 0, picks = 0, hits = 0, rounds = 0;
         double swap_s = 0;
@@ -1198,6 +1200,73 @@ struct Model::Impl {
     // slots of the positions below the old end - ring were overwritten when the sequence was read (#1091)
     int64_t ring_lo = 0;
     bool bound = false;                  // (Options::external_state: bind_state has named a conversation)
+    // (forward_rows, unit 3) A window over several conversations' memory: the rows' positions and token counts and,
+    // per layer per row, the conversation's cache pointers - bind_rows works them out as bind_state works one
+    // conversation's out.  The window's cache work (the rows' stores, the indexer's pools and picks, the attention)
+    // runs per row over these; the per-token work runs over the whole window.  off: one conversation's window, the
+    // layers' own pointers (bind_state's), as before.
+    struct RowsWin {
+        bool on = false;
+        std::vector<int64_t> pos;                   // [rows] the row's first position
+        std::vector<int> nn, at;                    // [rows] the row's tokens, and its first token in the window
+        std::vector<std::vector<uint16_t*>> kv;     // [layers][rows] the latent cache (a ring's rows, or a row a position)
+        std::vector<std::vector<float*>> pooled, ivg;   // [layers][rows] the indexer's pooled keys, value|gate ring
+        std::vector<const int32_t*> tail;           // [rows] the Engram's history (host memory)
+        const int* ids = nullptr;                   // the window's tokens (the Engram's lookups read them past a row's pos)
+    };
+    RowsWin rw_;
+    // (forward_rows) Name the rows' conversations: every row's memory holds its positions (state_holds, as
+    // bind_state checks one conversation's), and the per-layer per-row cache pointers are worked out as bind_state
+    // works one out.  Each row's ring stands at its own pos: its state holds [0, pos), its ring [pos - ring, pos) -
+    // the host only sends a conversation's history length or its reply-start checkpoint, both of which the ring holds.
+    bool bind_rows(std::span<const RowCall> rows, const StateShape& s, std::string& err) {
+        rw_ = RowsWin{};
+        rw_.on = true;
+        rw_.pos.reserve(rows.size());
+        rw_.nn.reserve(rows.size());
+        rw_.at.reserve(rows.size());
+        rw_.tail.reserve(rows.size());
+        int at = 0;
+        for (const RowCall& rc : rows) {
+            if (rc.state == nullptr || rc.n <= 0 || rc.pos < 0) {
+                err = "forward_rows: a row without memory or tokens";
+                rw_.on = false;
+                return false;
+            }
+            if (!state_holds(s, *rc.state, rc.pos, err)) {
+                err = std::string("forward_rows: ") + err;
+                rw_.on = false;
+                return false;
+            }
+            rw_.pos.push_back(rc.pos);
+            rw_.nn.push_back(rc.n);
+            rw_.at.push_back(at);
+            rw_.tail.push_back(rc.state->tail);
+            at += rc.n;
+        }
+        rw_.kv.assign((size_t) g.n_layer, std::vector<uint16_t*>());
+        rw_.pooled.assign((size_t) g.n_layer, std::vector<float*>());
+        rw_.ivg.assign((size_t) g.n_layer, std::vector<float*>());
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const StateView& v = *rows[r].state;
+            size_t ring_at = 0;
+            int ix = 0;
+            for (int il = 0; il < g.n_layer; ++il) {
+                if (g.swa[(size_t) il]) {
+                    rw_.kv[(size_t) il].push_back((uint16_t*) (v.rings + ring_at));
+                } else {
+                    rw_.kv[(size_t) il].push_back(
+                        (uint16_t*) (v.latent + (size_t) ix * (size_t) v.cells * s.latent_cell()));
+                    rw_.pooled[(size_t) il].push_back(
+                        (float*) (v.pool + (size_t) ix * (size_t) v.cells * s.pool_cell()));
+                    rw_.ivg[(size_t) il].push_back((float*) (v.rings + ring_at));
+                    ++ix;
+                }
+                ring_at += s.ring_bytes(il);
+            }
+        }
+        return true;
+    }
     // restore points (Options::snap_every, hy4_snap.hpp): slot i keeps the point (i + 1) * snap_every - each
     // sliding-window layer's rows of the n_swa positions before it, then the head's state a position before (the MTP
     // block's first input) - in pinned host memory (snap_host[i], snap_bytes; kept once allocated)
@@ -6605,8 +6674,15 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(gp.s4, gp.evf, 0));
             ok = mm_multi(gi, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T,
                           xa_pre);
-            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                        kv_q8, l.hs());
+            if (rw_.on) {
+                for (size_t r = 0; r < rw_.pos.size(); ++r)
+                    k::kv_store(gp.kvr + (size_t) rw_.at[r] * KR, rw_.nn[r], KL, R, l.kv_a_norm, g.eps,
+                                gp.pos + rw_.at[r], l.base, rw_.kv[(size_t) l.il][r],
+                                l.res > 0 ? l.res : l.ring, gp.s4, kv_q8, l.hs());
+            } else {
+                k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring,
+                            gp.s4, kv_q8, l.hs());
+            }
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
         } else {
@@ -6638,9 +6714,17 @@ struct Model::Impl {
         }
         ok = ok && mm(gp, l.q_b, gp.qr, g.q_lora, T, gp.q, (size_t) H * g.k_mla, 1.0f, qr_pre);
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
-        if (!afork)
-            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
-                        l.hs());
+        if (!afork) {
+            if (rw_.on) {
+                for (size_t r = 0; r < rw_.pos.size(); ++r)
+                    k::kv_store(gp.kvr + (size_t) rw_.at[r] * KR, rw_.nn[r], KL, R, l.kv_a_norm, g.eps,
+                                gp.pos + rw_.at[r], l.base, rw_.kv[(size_t) l.il][r],
+                                l.res > 0 ? l.res : l.ring, s, kv_q8, l.hs());
+            } else {
+                k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s,
+                            kv_q8, l.hs());
+            }
+        }
         if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
         Deq dq;
         // q: q_pe rotated in place, q_nope into the latent space through k_b, both side by side in qcat
@@ -6679,15 +6763,28 @@ struct Model::Impl {
                                 D, T, ik_pre);
             dbg("indexer_gate", l.il, gp, gp.ivt, T, 2 * D, D, D);
             dbg("indexer_q", l.il, gp, gp.iq, T, (size_t) IH * D);
-            k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, kv_q8);
             // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
             const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
-            if (g1 > g0)
-                k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                           l.pooled, si, kv_q8);
+            if (rw_.on) {
+                // (a rows window: each row's value|gate rows into its own ring, its completed groups pooled into its
+                //  own keys - the row's store before the row's pool, the stream in order)
+                for (size_t r = 0; r < rw_.pos.size(); ++r) {
+                    k::store_rows(gp.ivt + (size_t) rw_.at[r] * 2 * D, rw_.nn[r], 2 * D, rw_.ivg[(size_t) l.il][r],
+                                  ring, gp.pos + rw_.at[r], si, kv_q8);
+                    const int64_t rg0 = rw_.pos[r] / KP, rg1 = (rw_.pos[r] + rw_.nn[r]) / KP;
+                    if (rg1 > rg0)
+                        k::ix_pool(rw_.ivg[(size_t) l.il][r], ring, (int) rg0, (int) (rg1 - rg0), KP, D, l.ix_ape,
+                                   l.ix_pnorm, g.eps, R, l.base, rw_.pooled[(size_t) l.il][r], si, kv_q8);
+                }
+            } else {
+                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, kv_q8);
+                if (g1 > g0)
+                    k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                               l.pooled, si, kv_q8);
+            }
             ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
             dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
-            if (!kv_q8) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
+            if (!kv_q8 && !rw_.on) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
             part(gp, "attn: the indexer's projections and pools", T);
             const int npool_ld = (int) (o.max_ctx / KP + 1), maxk = g.ix_top_k + KP;
             const int top = g.ix_top_k / KP - 1;
@@ -6873,7 +6970,34 @@ struct Model::Impl {
             const bool split = tpm >= 0 && tp > 1 && ix_split && !ix_check && tp_ixw && tp_ixf && T > W &&
                                p0 >= (int64_t) (top + 1) * KP && p0 + T > (int64_t) ix_split_from &&
                                (int64_t) o.max_ctx / KP < 65536 && gp.row0 + T <= Tc && top <= ixw_ld;
-            if (split) {
+            if (rw_.on) {
+                // (a rows window: the picks and the attention per row, over the row's own pooled keys and cache -
+                //  a sub-batch never crosses two conversations.  One row covering the whole window keeps the combine's
+                //  own q8 rows for v_b (vb8); with several rows v_b's mm_heads makes them from the window's rows.)
+                for (size_t r = 0; r < rw_.pos.size(); ++r) {
+                    const int at = rw_.at[r], ts = rw_.nn[r];
+                    const int n_pool = (int) ((rw_.pos[r] + ts - 1) / KP);
+                    k::ix_score(gp.iq + (size_t) at * IH * D, gp.wt + (size_t) at * IH, ts, IH, D,
+                                rw_.pooled[(size_t) l.il][r], gp.pos + at, KP, n_pool, gp.score, npool_ld, si, kv_q8);
+                    k::ix_select(gp.score, npool_ld, ts, gp.pos + at, KP, top, gp.keys + (size_t) at * maxk, maxk,
+                                 gp.knk + at, si);
+                }
+                part(gp, "attn: the indexer's scores and picks", T);
+                if (!joined) {   // (the indexer forked - its picks made, the attention after them)
+                    CK(cudaEventRecord(gp.evj, gp.s4));
+                    CK(cudaStreamWaitEvent(s, gp.evj, 0));
+                    joined = true;
+                }
+                for (size_t r = 0; r < rw_.pos.size(); ++r) {
+                    const int at = rw_.at[r], ts = rw_.nn[r];
+                    const bool vo = vb8 && at == 0 && ts == T;
+                    k::attention(gp.qcat + (size_t) at * H * KR, ts, H, KL, R, rw_.kv[(size_t) l.il][r], 0,
+                                 gp.keys + (size_t) at * maxk, maxk, nullptr, gp.knk + at, maxk, scale, l.sinks,
+                                 gp.ws, gp.o + (size_t) at * H * KL, s, kv_q8, q8o(vo, gp.xq, gp.xd));
+                    vb_pre = vb_pre || vo;
+                    part(gp, "attn: gathering kernel", T);
+                }
+            } else if (split) {
                 // member j's sub-batches: [j nsb / tp, (j + 1) nsb / tp) - its rows' picks made here, packed into the
                 // host's rows (gp.row0 on), its flag v; then every other member's unpacked once its flag says v
                 const int nsb = (T + kSub - 1) / kSub;
@@ -6948,20 +7072,33 @@ struct Model::Impl {
                          df.ws ? df.ws : gp.ws, gp.o, s, kv_q8);
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
-            // (NVIDIA, the prompt path: the whole chunk's window attention in one attn_flash launch)
-            const bool fl = T > W && !l.wrapped() && flash_on() &&
-                            k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa, scale,
-                                          l.sinks, gp.o, s, kv_q8);
-            if (fl) part(gp, "attn: one pass (flash)", T);
-            for (int t0 = 0; !fl && t0 < T; t0 += kSub) {
-                const int ts = std::min(kSub, T - t0);
-                if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq)) continue;
-                const bool vo = vb8 && t0 == 0 && ts == T;
-                k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
-                             gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
-                             q8o(vo, gp.xq, gp.xd));
-                vb_pre = vb_pre || vo;
-                part(gp, "attn: gathering kernel", T);
+            if (rw_.on) {
+                // (a rows window: each row's window attention over its own ring's rows, its own positions' window)
+                for (size_t r = 0; r < rw_.pos.size(); ++r) {
+                    const int at = rw_.at[r], ts = rw_.nn[r];
+                    const bool vo = vb8 && at == 0 && ts == T;
+                    k::attention(gp.qcat + (size_t) at * H * KR, ts, H, KL, R, rw_.kv[(size_t) l.il][r], l.ring,
+                                 nullptr, 0, gp.lo + at, gp.nk + at, g.n_swa, scale, l.sinks, gp.ws,
+                                 gp.o + (size_t) at * H * KL, s, kv_q8, q8o(vo, gp.xq, gp.xd));
+                    vb_pre = vb_pre || vo;
+                    part(gp, "attn: gathering kernel", T);
+                }
+            } else {
+                // (NVIDIA, the prompt path: the whole chunk's window attention in one attn_flash launch)
+                const bool fl = T > W && !l.wrapped() && flash_on() &&
+                                k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa,
+                                              scale, l.sinks, gp.o, s, kv_q8);
+                if (fl) part(gp, "attn: one pass (flash)", T);
+                for (int t0 = 0; !fl && t0 < T; t0 += kSub) {
+                    const int ts = std::min(kSub, T - t0);
+                    if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq)) continue;
+                    const bool vo = vb8 && t0 == 0 && ts == T;
+                    k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
+                                 gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
+                                 q8o(vo, gp.xq, gp.xd));
+                    vb_pre = vb_pre || vo;
+                    part(gp, "attn: gathering kernel", T);
+                }
             }
         }
         part0(gp);
@@ -8481,10 +8618,19 @@ struct Model::Impl {
         hot.pend_on[(size_t) l.il] = 1;
     }
     // the last token window's rows before position `end` kept - their routes into the window's picks - the others
-    // dropped (a forward from an earlier position reads them again: drafts not kept)
-    void hot_settle(int64_t end) {
+    // dropped (a forward from an earlier position reads them again: drafts not kept).  A rows window's rows (unit 3)
+    // are all kept (no drafts on this path): they count whole, whatever `end` says.
+    void hot_settle(int64_t end, bool whole = false) {
         if (hot.pend_T <= 0) return;
-        const int keep = (int) std::max<int64_t>(0, std::min<int64_t>(hot.pend_T, end - hot.pend_pos));
+        const int keep = (whole || hot.pend_rows)
+                             ? hot.pend_T
+                             : (int) std::max<int64_t>(0, std::min<int64_t>(hot.pend_T, end - hot.pend_pos));
+        hot_count_keep(keep);
+    }
+    // (forward_rows) the window before this one's routes - a rows window's or a single one's - all kept: the next
+    // call reads other positions, none of them back
+    void hot_settle_all() { hot_settle(0, true); }
+    void hot_count_keep(int keep) {
         const int nu = g.n_used;
         const std::vector<Layer>& LL = lane_layers();
         for (int il = 0; keep > 0 && il < g.n_layer; ++il) {
@@ -8501,6 +8647,7 @@ struct Model::Impl {
         hot.win_tokens += keep;
         std::fill(hot.pend_on.begin(), hot.pend_on.end(), 0);
         hot.pend_T = 0;
+        hot.pend_rows = false;
     }
     // the kept picks folded into the scores (the old ones fading by the kept tokens), then up to max_swaps swaps of
     // a layer's lowest scored VRAM experts with its highest scored CPU-lane ones.  Between requests only (idle()):
@@ -10032,6 +10179,101 @@ struct Model::Impl {
     void engram_gather(int e, int T, int64_t p0) {
         for (int t = 0; t < T; ++t) engram_row(e, t, p0);
     }
+    // (forward_rows, unit 3) The token at position p of row r: the window's ids at and past the row's position, the
+    // row's tail before it (its last kStateTail tokens - an n-gram of at most 8 reaches at most 7 back), -1 before
+    // the conversation's start (the pad, as engram_row's p - sft < 0)
+    int32_t row_tok(size_t r, int64_t p) const {
+        const int64_t pos = rw_.pos[r];
+        if (p >= pos) return rw_.ids[(size_t) rw_.at[r] + (size_t) (p - pos)];
+        if (p < pos - kStateTail) return -1;
+        return rw_.tail[r][(size_t) (p % kStateTail)];
+    }
+    // (forward_rows) A rows window's lookups: every module's rows of every token, each token's history from its own
+    // row (engram_row's, per row - the window's ids and the rows' tails in place of the one conversation's tokens)
+    void engram_gather_rows() {
+        for (int e = 0; e < pk.eg.modules; ++e)
+            for (size_t r = 0; r < rw_.pos.size(); ++r)
+                for (int t = rw_.at[r]; t < rw_.at[r] + rw_.nn[r]; ++t) engram_row_rows(e, t, r);
+    }
+    void engram_row_rows(int e, int t, size_t r) {
+        const Engram& eg = pk.eg;
+        const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
+        const uint64_t* mult = eg.mult.data() + (size_t) e * n;
+        const uint64_t* primes = eg.primes.data() + (size_t) e * cols;
+        const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
+        uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * hd;
+        float* const v_dst = eg_wslot ? pp.valid2 : h_valid;
+        float* const s_dst = eg_wslot ? pp.egs2 : h_egs;
+        auto cid = [&](int tk) -> int64_t {
+            return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
+        };
+        {
+            const int64_t p = rw_.pos[r] + (t - (int64_t) rw_.at[r]);
+            uint64_t toks[8];
+            const int64_t c0 = cid(row_tok(r, p));
+            const bool dead = c0 < 0;
+            toks[0] = (uint64_t) (dead ? eg.pad : c0);
+            for (int sft = 1; sft < n; ++sft) {
+                const int64_t c = p - sft < 0 ? -1 : cid(row_tok(r, p - sft));
+                toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
+            }
+            uint64_t rolling = toks[0] * mult[0];
+            for (int oo = 1; oo < n; ++oo) {
+                rolling ^= toks[oo] * mult[oo];
+                for (int h = 0; h < eg.heads; ++h) {
+                    const int col = (oo - 1) * eg.heads + h;
+                    const uint64_t row = rolling % primes[col] + offs[col];
+                    std::memcpy(dst + ((size_t) t * cols + col) * hd, eg_table + row * (uint64_t) hd, (size_t) hd);
+                    float sc = 1.0f;
+                    if (eg_scale != nullptr) {
+                        uint16_t sb;
+                        std::memcpy(&sb, eg_scale + row * 2, 2);
+                        bf16_to_f32(&sb, 1, &sc);
+                        s_dst[((size_t) e * Tc + (size_t) t) * cols + col] = sc;
+                    }
+                }
+            }
+            if (e == 0) v_dst[t] = dead ? 0.0f : 1.0f;
+        }
+    }
+    // (forward_rows) a rows window's rows' pages asked for first, as engram_willneed's (MADV_WILLNEED, per token)
+    void engram_willneed_rows() {
+        if (!eg_willneed_on() || eg_table == nullptr) return;
+        for (int e = 0; e < pk.eg.modules; ++e)
+            for (size_t r = 0; r < rw_.pos.size(); ++r)
+                for (int t = rw_.at[r]; t < rw_.at[r] + rw_.nn[r]; ++t) {
+#if !defined(_WIN32)
+                    const Engram& eg = pk.eg;
+                    const int n = eg.ngram, hd = eg.head_dim;
+                    auto cid = [&](int tk) -> int64_t {
+                        return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
+                    };
+                    const uint64_t* mult = eg.mult.data() + (size_t) e * n;
+                    const uint64_t* primes = eg.primes.data() + (size_t) e * eg.cols();
+                    const uint64_t* offs = eg.offsets.data() + (size_t) e * eg.cols();
+                    const int64_t p = rw_.pos[r] + (t - (int64_t) rw_.at[r]);
+                    uint64_t toks[8];
+                    const int64_t c0 = cid(row_tok(r, p));
+                    toks[0] = (uint64_t) (c0 < 0 ? eg.pad : c0);
+                    for (int sft = 1; sft < n; ++sft) {
+                        const int64_t c = p - sft < 0 ? -1 : cid(row_tok(r, p - sft));
+                        toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
+                    }
+                    uint64_t rolling = toks[0] * mult[0];
+                    for (int oo = 1; oo < n; ++oo) {
+                        rolling ^= toks[oo] * mult[oo];
+                        for (int h = 0; h < eg.heads; ++h) {
+                            const int col = (oo - 1) * eg.heads + h;
+                            const uint64_t row = rolling % primes[col] + offs[col];
+                            const uintptr_t a = (uintptr_t) (eg_table + row * (uint64_t) hd), b = a & ~(uintptr_t) 4095;
+                            (void) madvise((void*) b, (a - b) + (size_t) hd, MADV_WILLNEED);
+                        }
+                    }
+#else
+                    (void) e, (void) r, (void) t;
+#endif
+                }
+    }
     // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
     // are looked up on several threads (eg_crew)
     void engram_row(int e, int t, int64_t p0) {
@@ -11092,10 +11334,11 @@ struct Model::Impl {
 
     // (HY4_LOGIT_HASH: every window's logits rows hashed, bit by bit, as they come - printed with the reports at the
     //  end; two builds or settings that print the same hash made the same logits for every row)
-    bool window(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
+    bool window(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err,
+                bool logits_dev = false) {
         if (grow_cap < o.max_ctx && !grow_fit(p0 + T, err)) return false;   // (HY4_KV_GROW: the rows not lent)
-        if (!window_run(ids, T, p0, want, logits_out, err)) return false;
-        if (logit_hash && want > 0 && logits_out != nullptr) {
+        if (!window_run(ids, T, p0, want, logits_out, err, logits_dev)) return false;
+        if (logit_hash && want > 0 && logits_out != nullptr && !logits_dev) {
             const size_t n = (size_t) want * g.n_vocab;
             for (size_t i = 0; i < n; ++i) {
                 uint32_t b;
@@ -11118,6 +11361,10 @@ struct Model::Impl {
         int* const hp = pos ? pos : h_pos;
         win_t0 = now_s();
         cur_p0 = p0;
+        if (rw_.on && T > W) {
+            err = "a rows window takes at most " + std::to_string(W) + " tokens";
+            return false;
+        }
         if (T > W && ps.on && T >= ps.min_T) {   // (HY4_PSTREAM: the first passes copied ahead)
             if (!ps_chunk(err)) return false;
         } else {
@@ -11157,6 +11404,10 @@ struct Model::Impl {
                     for (int i = w; i < n_look; i += nt) engram_row(i / T, i % T, p0);
                 });
                 eg_crew->wait();
+            } else if (rw_.on) {
+                // (a rows window: every token's n-grams from its own row's tail and the window's ids)
+                engram_willneed_rows();
+                engram_gather_rows();
             } else {
                 if (T <= W) engram_willneed(T, p0);
                 for (int e = 0; e < pk.eg.modules; ++e) engram_gather(e, T, p0);
@@ -11164,18 +11415,35 @@ struct Model::Impl {
             eg_last_s = now_s() - te;
             st.engram_ms += eg_last_s * 1e3;
         }
-        for (int t = 0; t < T; ++t) {
-            const int64_t p = p0 + t;
-            hp[t] = (int) p;
-            hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
-            hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
+        if (rw_.on) {
+            for (size_t r = 0; r < rw_.pos.size(); ++r)
+                for (int t = rw_.at[r]; t < rw_.at[r] + rw_.nn[r]; ++t) {
+                    const int64_t p = rw_.pos[r] + (t - rw_.at[r]);
+                    hp[t] = (int) p;
+                    hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
+                    hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
+                }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const int64_t p = p0 + t;
+                hp[t] = (int) p;
+                hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
+                hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
+            }
         }
         return true;
     }
-    bool window_run(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
+    bool window_run(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err,
+                    bool logits_dev = false) {
         if (!win_begin(ids, T, p0, err)) return false;
         const int E = g.n_embd, hc = g.hc;
-        if (tp > 1) return window_tp(ids, T, p0, want, logits_out, err);
+        if (tp > 1) {
+            if (logits_dev) {
+                err = "a logits window on the card needs one GPU (tensor parallel copies to the host)";
+                return false;
+            }
+            return window_tp(ids, T, p0, want, logits_out, err);
+        }
 
         // (HY4_FETCH_PROF=1, one GPU's token windows: the host's time to queue the layers, the GPU's from the first
         //  layer to the head, the wall time - reported at the end)
@@ -11269,7 +11537,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
             if (!hand_off(cur, head_gpu, hg.x, G[(size_t) cur].x, sizeof(float) * T * hc * E, err)) return false;
         }
-        if (!head_tail(ids, T, p0, want, logits_out, err)) return false;
+        if (!head_tail(ids, T, p0, want, logits_out, err, logits_dev)) return false;
         CK(cudaStreamSynchronize(hg.s));
         if (wprof) {
             float ms = 0.0f;
@@ -11290,7 +11558,7 @@ struct Model::Impl {
     // then the wanted rows' logits, and the MTP block over the chunk (its own caches).  Queued, not waited for.
     // (HY4_PP: x_in - a pipelined chunk's final state in pp.hx, stage 1's copy of it; null: hg.x, as before)
     bool head_tail(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err,
-                   const float* x_in = nullptr) {
+                   bool logits_dev = false, const float* x_in = nullptr) {
         const int E = g.n_embd, hc = g.hc;
         Gpu& hg = G[(size_t) head_gpu];
         k::hc_head(x_in ? x_in : hg.x, T, hc, E, hh_fn, hh_scale, hh_base, g.eps, g.hc_eps, hg.hcur, hg.s, hc_el());
@@ -11320,7 +11588,10 @@ struct Model::Impl {
                 std::fprintf(stderr, "DUMP logits[last] %.4f %.4f %.4f ... %.4f %.4f %.4f\n", lr[0], lr[1], lr[2],
                              lr[lr.size() - 3], lr[lr.size() - 2], lr[lr.size() - 1]);
             }
-            CK(cudaMemcpyAsync(logits_out, hg.logits, sizeof(float) * want * g.n_vocab, cudaMemcpyDeviceToHost, hg.s));
+            // (the head's rows into the caller's buffer: on the card when the window is the host's on this GPU
+            //  (logits_dev), else to the host - the same bytes either way)
+            CK(cudaMemcpyAsync(logits_out, hg.logits, sizeof(float) * want * g.n_vocab,
+                               logits_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, hg.s));
         }
         if (M.mtp && (T > W || mtp_eager)) {
             if (p0 > mtp_done && !mtp_catch_up(p0, err)) return false;
@@ -11798,7 +12069,8 @@ struct Model::Impl {
             int* const hp = pp.pos[k % 3];
             CK(cudaMemcpyAsync(hg.pos, hp, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
             pp_hpos = hp;
-            const bool okh = head_tail(ids + off[(size_t) k], cT[(size_t) k], cp0[(size_t) k], w, logits_out, err, pp.hx);
+            const bool okh = head_tail(ids + off[(size_t) k], cT[(size_t) k], cp0[(size_t) k], w, logits_out, err, false,
+                                       pp.hx);
             pp_hpos = nullptr;
             if (!okh) return false;
             CK(cudaSetDevice(hg.dev));
@@ -13963,11 +14235,13 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
     return true;
 }
 
-bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
+bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
+                    bool logits_dev) {
     if (n <= 0) {
         err = "an empty forward";
         return false;
     }
+    m->rw_.on = false;   // (one conversation's window: a rows window's, if any, is over)
     if (m->o.external_state && !m->bound) {
         err = "external state: no conversation is bound";
         return false;
@@ -13996,6 +14270,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
             m->hot.rec = true;
             m->hot.pend_pos = pos0;
             m->hot.pend_T = n;
+            m->hot.pend_rows = false;
         }
     }
     m->ring_lo = ring_lo_at(pos0, m->ring_lo, m->end, m->ring);   // (#1091)
@@ -14020,6 +14295,10 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     const int Tc = Impl::fwd_chunk(n, m->Tc), last = std::min(n, Tc), head = n - last;
     int done = 0;
     if (m->pp_go(n)) {   // (HY4_PP=1 - the chunks pipelined over the two GPUs, end and st.tokens with them)
+        if (logits_dev) {
+            err = "HY4_PP copies the logits to the host: a logits window on the card needs HY4_PP unset";
+            return false;
+        }
         if (!m->pp_forward(ids, n, pos0, want, logits_out, err)) {
             m->name_fault(err);
             return false;
@@ -14030,7 +14309,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         const int T = done < head ? std::min(Tc, head - done) : last;
         if (m->spill() && !m->spill_flush(pos0 + done, pos0 + done, err)) return false;
         if (!m->snap_take(pos0 + done, err)) return false;   // (restore points the window may write over)
-        if (!m->window(ids + done, T, pos0 + done, done + T == n ? want : 0, logits_out, err)) {
+        if (!m->window(ids + done, T, pos0 + done, done + T == n ? want : 0, logits_out, err, logits_dev)) {
             m->name_fault(err);
             return false;
         }
@@ -14048,6 +14327,74 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     }
     m->hot.rec = false;
     if (m->inject) m->inject_report();
+    return true;
+}
+bool Model::forward_rows(std::span<const RowCall> rows, const int* ids, int want, float* logits_out,
+                         bool logits_dev, std::string& err) {
+    Impl& x = *m;
+    if (!x.o.external_state) {
+        err = "forward_rows: this start keeps its own conversation";
+        return false;
+    }
+    if (rows.empty()) {
+        err = "forward_rows: no rows";
+        return false;
+    }
+    int64_t total = 0;
+    for (const RowCall& rc : rows) {
+        if (rc.n <= 0) {
+            err = "forward_rows: a row without tokens";
+            return false;
+        }
+        total += rc.n;
+    }
+    want = std::max(0, std::min(want, (int) total));
+    x.tops_n = 0;
+    x.rw_.on = false;   // (until bind_rows names this call's rows: a stale window must not serve)
+    // (HY4_HOT: the window before this one's routes - all kept: the next call reads other positions, none of them back)
+    x.hot_settle_all();
+    // (HY4_LEND: a token window's - the decode carve, resumed where a picture or a failed prompt left a GPU suspended)
+    if (!x.lend_enter(W, err)) {
+        x.name_fault(err);
+        return false;
+    }
+    const StateShape s = state_shape();
+    // the rows in groups of at most W tokens (the token path's): one window a group, its rows' tokens back to back
+    size_t r0 = 0;
+    int64_t done = 0;
+    while (r0 < rows.size()) {
+        size_t r1 = r0;
+        int64_t ng = 0;
+        while (r1 < rows.size() && ng + rows[r1].n <= W) {
+            ng += rows[r1].n;
+            ++r1;
+        }
+        if (ng == 0) {   // (a row of more than W tokens: the host's steps are one token a row)
+            err = "forward_rows: a row of more than " + std::to_string(W) + " tokens";
+            return false;
+        }
+        if (!x.bind_rows(rows.subspan(r0, r1 - r0), s, err)) return false;
+        const int64_t p0 = x.rw_.pos.front();
+        // the group's wanted logits: the last `want` tokens of the whole window, those of this group's span
+        const int64_t w0 = std::max<int64_t>(done, total - want), w1 = std::min<int64_t>(done + ng, total);
+        float* out = logits_out != nullptr ? logits_out + (size_t) (w0 - (total - want)) * (size_t) x.g.n_vocab : nullptr;
+        x.hot.rec = x.hot.on && !x.hot.quiet;
+        if (x.hot.rec) {
+            x.hot.pend_pos = p0;
+            x.hot.pend_T = (int) ng;
+            x.hot.pend_rows = true;
+        }
+        if (!x.window(ids + done, (int) ng, p0, (int) (w1 - w0), out, err, logits_dev)) {
+            x.hot.rec = false;
+            x.name_fault(err);
+            return false;
+        }
+        x.hot.rec = false;
+        x.st.tokens += ng;
+        done += ng;
+        r0 = r1;
+    }
+    x.rw_ = Impl::RowsWin{};   // (the window is over: the layers' own pointers serve the next single conversation's)
     return true;
 }
 void Model::answered(int64_t end) {

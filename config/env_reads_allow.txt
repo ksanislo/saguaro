@@ -26,6 +26,7 @@ engines/qfn/include/saguaro_qfn/core/geometry_table.hpp	SAGUARO_QWEN4_PATH
 engines/qfn/include/saguaro_qfn/core/kv_elastic_vram.hpp	SAGUARO_KV_ELASTIC_VRAM
 engines/qfn/include/saguaro_qfn/core/kv_elastic_vram.hpp	SAGUARO_KV_ELASTIC_VRAM_LOG_S
 engines/qfn/include/saguaro_qfn/core/kv_elastic_vram.hpp	SAGUARO_KV_ELASTIC_VRAM_STEP
+engines/qfn/include/saguaro_qfn/core/mmq_load_notes.hpp	SAGUARO_DENSE_MMQ
 engines/qfn/include/saguaro_qfn/core/pin_budget.hpp	SAGUARO_PIN_RESERVE_MIB
 engines/qfn/include/saguaro_qfn/core/pin_budget.hpp	SAGUARO_TEST_PIN_BUDGET_MIB
 engines/qfn/include/saguaro_qfn/core/pin_budget.hpp	SAGUARO_TEST_PIN_LEFT_KIB
@@ -922,6 +923,7 @@ models/qfn/qfn_prompt.cpp	SAGUARO_STAGE_SERVE
 models/qfn/qfn_prompt.cpp	SAGUARO_TEST_PINNED_SHARE
 models/qfn/qfn_read.cpp	SAGUARO_FAST_LANE
 models/qfn/qfn_read.cpp	SAGUARO_PLE_GATHER_PIECE
+models/qfn/qfn_read.cpp	SAGUARO_READ_STOP_LAYER
 models/qfn/qfn_read.cpp	SAGUARO_READ_TURNS
 models/qfn/qfn_resident.cpp	SAGUARO_KEEP_MAPPING
 models/qfn/qfn_resident.cpp	SAGUARO_KV_HOST_ELASTIC
@@ -958,6 +960,7 @@ saguaro.py	SAGUARO_SH
 saguaro.py	SAGUARO_UPDATE_REEXEC
 serve/admin.py	SAGUARO_MOCK_RELOAD_S
 serve/admin.py	SAGUARO_RESTART_ON_UPDATE
+serve/families/ik2.py	SAGUARO_IK2_SLOT_DIR
 serve/frontend.py	SAGUARO_DS4_KEEP_THINKING
 serve/httpserver.py	SAGUARO_HTTP_BACKLOG
 serve/lifeline.py	SAGUARO_LIFELINE
@@ -1020,6 +1023,7 @@ serve/server.py	SAGUARO_REQUEST_QUIET_S
 serve/server.py	SAGUARO_REQUEST_TIMEOUT_S
 serve/server.py	SAGUARO_RESERVE_RESTARTED
 serve/server.py	SAGUARO_RESTART_ON_UPDATE
+serve/server.py	SAGUARO_SERVER_HEAP_TRIM
 serve/server.py	SAGUARO_SERVER_LOG
 serve/server.py	SAGUARO_START_RETRY_S
 serve/server.py	SAGUARO_SUPERVISOR
@@ -2013,6 +2017,8 @@ src/ik2/ik2_main.cu	SAGUARO_IK2_GRP
 src/ik2/ik2_main.cu	SAGUARO_IK2_HEADROOM_MB
 src/ik2/ik2_main.cu	SAGUARO_IK2_HFETCH
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST
+src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_DRIVE
+src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_GIVE
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_STAGE
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOT
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOT_FILE

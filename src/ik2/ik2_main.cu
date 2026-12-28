@@ -155,9 +155,33 @@ namespace k = ik2::k;
 #ifdef SAGUARO_IK2_HOSTED
 struct HostedLoadError { std::string what; };
 std::function<bool(std::vector<ik2::host::HostLayer>&, std::string&)> g_hosted_experts;
+std::function<bool(ik2::host::DriveSource&, std::string&)> g_hosted_drive;   // (ik2-drive: Config::drive's callback)
 size_t g_hosted_keep = 0;
 thread_local bool g_hosted_load = false;   // (the engine's thread while it loads: a refusal goes back to the host)
+// (ik2-drive: SAGUARO_IK2_HOST_DRIVE=1, hosted only - the family's experts do not all stand in RAM: the cache path
+//  serves every expert through the host (copy_in's drive branch), no page of the store is registered, and a give-way
+//  returns the store's RAM at a quiet point (hosted_give_ram).  OFF until measured on a card; one line at the load
+//  says it is on.)
+bool g_host_drive = false;
+std::vector<const uint8_t*> g_drive_table;   // [n_layer * E]: a standing copy's place, null where the copy is gone
+std::function<bool(int, int, const uint8_t**, std::string&)> g_drive_miss;
+std::function<uint64_t(uint64_t, std::vector<const uint8_t*>&)> g_drive_give;
+std::string g_drive_err;             // (a drive read that failed: the step ends with it, never with wrong numbers)
+cudaEvent_t g_drive_ev = nullptr;    // (the last gone expert's copy: its staging slot is free once it has landed)
 #endif
+// (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE=1, hosted only - the offload tier's pools stand on reclaimable ranges
+//  and give way to the conversations.  OFF until measured on a card (ref/RULES.md); one line at the load says it
+//  is on.  Declared beyond the HOSTED guard because the pool planning reads it on every build; only the hosted
+//  load ever sets it.)
+bool g_host_give = false;
+// (ik2-give, REVIEW-RESULT finding 4: the load's fits decision - every expert beside the full context - kept
+//  beyond the block that makes it: the offload cache's sizing checks it there, where a give-way is not wired)
+bool g_experts_all_fit = false;
+// (ik2-give, unit 3 step 1: the state at the load's cells (Config::keep_now) - what the offload path's cache is
+//  sized with when SAGUARO_IK2_HOST_GIVE is on; the chats' growth takes the rest back through hosted_give)
+size_t g_hosted_keep_now = 0;
+// (the dynamic cache's ghost window multiple, kept for the refresh after a give / take: ghost_win = n * it)
+int g_dc_gmult = 2;
 [[noreturn]] inline void fatal_exit() {
     std::fflush(stderr);
 #ifdef SAGUARO_IK2_HOSTED
@@ -323,6 +347,7 @@ struct MatSeg {
 struct Layer {
     int dev = 0;   // the GPU it runs on (--gpus: the layers in equal runs)
     bool sliding;
+    int li = -1;   // (ik2-drive) its index in Model::L - the drive table's row key (copy_in's drive branch)
     // FP16 [out][in] (fused projections on !g_dense_q8, or when quant types match on g_dense_q8)
     Mat wq, wk, wv, wr, wgate, wo;
     Mat wqkvrg, wqrg, wk_dyn, wv_dyn;
@@ -1496,6 +1521,10 @@ struct ExpertCache {
         //  (kv_take); hruns keeps the pinned host RAM the demoted experts' bytes rest in, so their slots'
         //  table entries can point at them and their picks still run, over the bus)
         ik2::vmm::Range resv;
+        // (ik2-give, unit 3: the pool's size at the load - what a take commits back to (first_mapped, 0 on a pool
+        // whose range did not open) and the slots it comes back up to (n_first).  Set after the range opens.)
+        size_t first_mapped = 0;
+        int n_first = 0;
         std::vector<uint8_t*> hruns;
         std::vector<int> owner;         // slot -> expert idx (l * E + e), -1 if free
         std::vector<uint64_t> used;     // slot -> last tick
@@ -1727,6 +1756,8 @@ struct ExpertCache {
                                  pi, verr.c_str());
             }
             if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+            P.n_first = P.n_slots;   // (ik2-give, unit 3: the load's size - a take commits back to it)
+            P.first_mapped = P.resv.base ? P.resv.mapped : 0;
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -1901,6 +1932,8 @@ struct ExpertCache {
                                  p, verr.c_str());
             }
             if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+            P.n_first = P.n_slots;   // (ik2-give, unit 3: the load's size - a take commits back to it)
+            P.first_mapped = P.resv.base ? P.resv.mapped : 0;
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -2020,6 +2053,33 @@ struct ExpertCache {
     }
     bool has(int l, int e) const { return loc[l * E + e] >= 0; }
     void copy_in(const Layer& Ly, int e, uint8_t* dst, cudaStream_t st) {
+#ifdef SAGUARO_IK2_HOSTED
+        if (g_host_drive) {   // (ik2-drive: the family's store - a standing copy from its place in the table, a gone
+            const size_t key = (size_t) Ly.li * E + e;   // one read from the pack file into a staging slot first;
+            const uint8_t* src = key < g_drive_table.size() ? g_drive_table[key] : nullptr;
+            const bool gone = !src;
+            if (gone) {
+                if (!g_drive_miss) {
+                    g_drive_err = "the host gave no expert " + std::to_string(e) + " of layer " + std::to_string(Ly.li);
+                    return;
+                }
+                // (the last gone copy has landed: the family lets its staging slot go with the hold's end)
+                if (g_drive_ev) CU(cudaEventSynchronize(g_drive_ev));
+                std::string why;
+                if (!g_drive_miss(Ly.li, e, &src, why)) {   // (step 4: no copy - the step ends with it, never wrong numbers)
+                    g_drive_err = why;
+                    return;
+                }
+            }
+            CU(cudaMemcpyAsync(dst, src, Ly.slot_bytes, cudaMemcpyHostToDevice, st));
+            if (gone) {   // (its staging slot is the family's until the copy lands: the next miss waits for this)
+                if (!g_drive_ev) CU(cudaEventCreateWithFlags(&g_drive_ev, cudaEventDisableTiming));
+                CU(cudaEventRecord(g_drive_ev, st));
+            }
+            bytes_up += Ly.slot_bytes;
+            return;
+        }
+#endif
         if (!Ly.nopin.empty() && Ly.nopin[e]) {   // (not in host memory: from the files' mapping, in the slot's order)
             size_t off = 0;
             for (int r = 0; r < 3; ++r) {
@@ -12927,6 +12987,25 @@ int main(int argc, char** argv) {
 #ifdef MAYA_USE_HIP   // (an AMD APU: the RAM is its memory, nothing to gain - the cache path where they do not fit)
         if (g_apu && off_set != 1) g_off_want = false;
 #endif
+#ifdef SAGUARO_IK2_HOSTED
+        // (ik2-drive: SAGUARO_IK2_HOST_DRIVE=1, hosted only - the family's experts may not all stand in RAM (a load
+        //  whose experts do not fit the RAM starts with the rest from the drive).  The cache path serves every expert
+        //  through the host (copy_in's drive branch): the offload path's GPU fetch reads registered memory only, and
+        //  no page of the store is registered on this path, so no page a give-way may return is ever read.  OFF
+        //  until measured on a card (ref/RULES.md); this is the one line at the load that says it is on.  Inert on a
+        //  pair or --tp (the hosted single-card load only), as SAGUARO_IK2_HOST_GIVE's is there.)
+        if (const char* v = getenv("SAGUARO_IK2_HOST_DRIVE"); v && std::atoi(v) != 0) {
+            maya::platform::protocol_printf("SAGUARO_IK2_HOST_DRIVE is on: the experts the RAM does not hold are read from the drive; the "
+                        "cache path serves them through the host and a give-way returns the store's RAM\n");
+            if (g_tpn <= 1 && !g_two.want) {
+                g_host_drive = true;
+                g_off_want = false;
+            } else {
+                maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_DRIVE is inert on this start - it is for the hosted "
+                                "single-card load (one GPU, no split)\n");
+            }
+        }
+#endif
         if (g_tpn > 1 && !g_fast_want)
             tp_refuse("--tp: a member's share of the experts does not fit in VRAM beside the dense weights and its K / V cache "
                 "at this context (a smaller --max-context)");
@@ -12949,10 +13028,30 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        // (REVIEW-RESULT finding 4: the fits decision, kept for the cache sizing beyond this block - it is final
+        //  here: nothing below reads or changes it again)
+        g_experts_all_fit = fits;
 #ifdef MAYA_USE_HIP   // (AMD: the offload path where the experts do not fit - checked on an RX 9070 XT, gfx1201)
         if (g_off_want && off_set != 1)
             maya::platform::protocol_printf("NOTE saguaro ik2: AMD - the offload path (checked on RDNA 4, gfx1201; SAGUARO_IK2_OFF=0: the "
                         "cache path instead)\n");
+#endif
+#ifdef SAGUARO_IK2_HOSTED
+        // (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE=1, hosted only - the offload tier's pools stand on reclaimable
+        //  ranges and give way to the conversations' growth (hosted_give / hosted_take), and the offload path's
+        //  cache is sized with the state at the load's cells (Config::keep_now).  OFF until measured on a card
+        //  (ref/RULES.md); this is the one line at the load that says it is on.  The conditions below are checked
+        //  again where the pools open and where a give runs - a start that does not run the offload path's
+        //  dynamic cache keeps its size and gives no way.)
+        if (const char* v = getenv("SAGUARO_IK2_HOST_GIVE"); v && std::atoi(v) != 0) {
+            g_host_give = true;
+            if (!g_off_want || !g_off_dynamic)
+                maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_GIVE is on, but this start does not run the offload "
+                            "path's dynamic cache - the expert tier keeps its size and gives no way\n");
+            else
+                maya::platform::protocol_printf("SAGUARO_IK2_HOST_GIVE is on: the offload tier's pools stand on reclaimable ranges; the "
+                            "cache is sized with the state at the load's cells and gives way as the chats grow\n");
+        }
 #endif
         if (g_off_want) g_dense_q8 = true;
         size_t chunk_extra = 0;   // (the auto chunk's VRAM beyond the plan's: the room checks below count it)
@@ -12987,7 +13086,9 @@ int main(int argc, char** argv) {
                     : g_off_want ? "the experts in host memory, a tier of them in VRAM, the rest fetched by the GPU"
                                  : "the experts in host memory, a cache of them in VRAM");
 #ifdef SAGUARO_IK2_HOSTED
-        if (!g_fast_want && (g_tpn > 1 || !g_off_want || !g_off_dynamic || !g_hosted_experts || S.sv))
+        // (ik2-drive: with the switch on the cache path serves the experts through the host - the family's store and
+        //  the drive's reads - so the dynamic offload cache is not the only hosted way they can stand)
+        if (!g_fast_want && !g_host_drive && (g_tpn > 1 || !g_off_want || !g_off_dynamic || !g_hosted_experts || S.sv))
             die("the experts do not fit in VRAM, and the host path keeps them in RAM only on one GPU with the dynamic cache");
 #endif
         // Drafting's defaults by layout (Ken 11-23, logs/saguaro/REPORT-ik2-draft-gain.md; each one set only where the
@@ -13087,6 +13188,7 @@ int main(int argc, char** argv) {
     for (int d = 0; d < std::min(n_gpu, 16); ++d) f_dense0[d] = free_on(d);
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
     M.L.resize(c.n_layer);
+    for (int l = 0; l < c.n_layer; ++l) M.L[l].li = l;   // (ik2-drive: the drive table's row key)
     Model* const M0p = &M;
     const int tpN = g_tpn;
     int tm = 0;   // (--tp: the member being loaded - its slices of the file's rows)
@@ -13147,7 +13249,10 @@ int main(int argc, char** argv) {
     size_t host_total = 0;
     for (tm = 0; tm < tpN; ++tm) {   // (--tp: each member's model on its GPU; one pass without)
     Model& M = *(tm ? g_tpm[tm] : M0p);
-    if (tm) M.c = M0p->c, M.c.tp_m = tm, M.L.resize(c.n_layer);
+    if (tm) {
+        M.c = M0p->c, M.c.tp_m = tm, M.L.resize(c.n_layer);
+        for (int l = 0; l < c.n_layer; ++l) M.L[l].li = l;   // (ik2-drive: the drive table's row key)
+    }
     if (tpN > 1) use_dev(tm);
     // a member's rows [tm n, (tm + 1) n) of a matrix of tpN n rows (MatPart), and the same for load_mat
     auto prt = [&](const std::string& n, int rows) {
@@ -13682,6 +13787,25 @@ int main(int argc, char** argv) {
         maya::platform::protocol_printf("experts: %.1f GiB, pinned once the VRAM tier is planned (only the ones it does not hold)\n",
                     host_total / 1073741824.0);
 #ifdef SAGUARO_IK2_HOSTED
+    } else if (g_host_drive) {   // (ik2-drive: the family's store may not hold every expert - the cache path serves
+        //  every expert through the host (copy_in's drive branch): a standing copy from its place in the table, a
+        //  gone one read from the pack file into a staging slot first.  No page of the store is registered here, so
+        //  no page a give-way may return is ever read by the card nor by a copy in flight when it goes back.)
+        ik2::host::DriveSource ds;
+        std::string why;
+        if (!g_hosted_drive) die("SAGUARO_IK2_HOST_DRIVE is on, but the host gave no drive source");
+        if (!g_hosted_drive(ds, why)) die(why);
+        if (ds.table.size() != (size_t) c.n_layer * c.E)
+            die("the host gave a drive table of " + std::to_string(ds.table.size()) + " experts, not " +
+                std::to_string((size_t) c.n_layer * c.E));
+        g_drive_table = std::move(ds.table);
+        g_drive_miss = std::move(ds.miss);
+        g_drive_give = std::move(ds.give);
+        for (int l = 0; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+            Ly.slot_bytes = Ly.eb[0] + Ly.eb[1] + Ly.eb[2];
+            Ly.stride[0] = Ly.stride[1] = Ly.stride[2] = Ly.slot_bytes;
+        }
     } else if (g_off_want) {   // (the host's RAM store: each layer registered whole, read by the GPU where it is)
         std::vector<ik2::host::HostLayer> hl;
         std::string why;
@@ -14330,7 +14454,23 @@ int main(int argc, char** argv) {
                       : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : 1024.0) << 20
                                    : (size_t) 2 << 30;
 #ifdef SAGUARO_IK2_HOSTED
-    fr -= std::min(fr, g_hosted_keep);
+    // (ik2-give, unit 3 step 1: with SAGUARO_IK2_HOST_GIVE the offload path's cache is sized with the state at
+    //  the load's cells (keep_now) instead of the full context's - a load at 1M starts with as many experts on
+    //  the card as one at 32K, and the chats' growth takes the rest back (hosted_give, asked by the host's
+    //  CardBudget).  The fits decision above used `keep` (the full context), as the plan says; where every
+    //  expert fits beside the full context nothing changes - that load has no RAM copies and no give-way.
+    //  (REVIEW-RESULT finding 4: the sizing follows the wiring - where every expert fits the host's plan books
+    //  the cache full (gives_way() false, no give-way wired), so keep_now is not applied there either: the
+    //  forced-offload corner, SAGUARO_IK2_OFF=1, would otherwise start a cache below what `keep` allows with
+    //  nothing to give it back or take it back.)
+    size_t keep_use = g_hosted_keep;
+    const bool give_sizing = g_host_give && g_off_want && d == 0 && g_off_dynamic &&
+                             g_hosted_keep_now > 0 && g_hosted_keep_now < g_hosted_keep;
+    if (give_sizing && !g_experts_all_fit)
+        keep_use = g_hosted_keep_now;
+    else if (give_sizing)
+        maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_GIVE is on, but every expert fits beside the full context - the cache keeps the full context's size and gives no way (the host's plan books it full)\n");
+    fr -= std::min(fr, keep_use);
 #endif
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0),
                                    fr > room + g_lookup_room ? fr - room - g_lookup_room : (size_t) 0);
@@ -14461,12 +14601,46 @@ int main(int argc, char** argv) {
     // (the card row 11-29, b4: on an elastic VMM start the pools stand on growable address ranges, so a context
      //  that grows past the committed start step can take their tails back for its chunks (kv_take); the plain
      //  layouts - no elastic start, the offload tier with its own lending machinery, split experts (--tp), two
-     //  GPUs - keep the cudaMalloc pools and the grow's old behaviour)
-    EC.pools_vmm = g_kv_vmm && d == 0 && !g_off_want && !dual() && !g_tp;
+     //  GPUs - keep the cudaMalloc pools and the grow's old behaviour.  ik2-give, unit 3 step 2: with
+     //  SAGUARO_IK2_HOST_GIVE the offload path's pools stand on ranges too - hosted only, the dynamic cache -
+     //  so hosted_give can return whole units to the driver as the chats grow)
+    EC.pools_vmm = (g_kv_vmm && d == 0 && !g_off_want && !dual() && !g_tp)
+                || (g_host_give && g_off_want && g_off_dynamic && d == 0 && !dual() && !g_tp);
     // (a Strata pack whose experts all stay in VRAM: each expert packed in a pool of its own size)
     const bool packed = S.sv && !g_off_want && !dual() && !g_tp && EC.init_packed(M.L, c.n_layer, c.E, budget);
     if (!packed)
         EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, tier_budget, off_value.empty() ? nullptr : &off_value, c.core0, c.core1, c.n_pass);
+#ifdef SAGUARO_IK2_HOSTED
+    if (g_host_give && g_off_want && g_off_dynamic && d == 0 && !EC.pools.empty()) {
+        // (ik2-give, unit 3 step 2: one pool whose range did not open - the switch goes off for this load and the
+        //  cache is sized with `keep` again, before any expert is copied: the pools are released and planned at
+        //  the old budget.  A give that could only move some pools is a give the host's budget cannot book.)
+        bool all_range = true;
+        for (const auto& P : EC.pools)
+            if (P.resv.base == 0) all_range = false;
+        if (!all_range) {
+            g_host_give = false;
+            // (REVIEW-RESULT finding 5: the pools_vmm flag goes with the switch - the re-init lands the pools on
+            //  plain cudaMalloc, and the flag left true would have every later reader retry a range open on the
+            //  pool that just refused one, printing its "not reclaimable" line again)
+            EC.pools_vmm = false;
+            for (auto& P : EC.pools) {
+                if (P.resv.base) P.resv.close();
+                else if (P.data) cudaFree(P.data);
+                P.data = nullptr;
+            }
+            EC.pools.clear();
+            CU(mem_info(&fr, &tot));
+            fr -= std::min(fr, g_hosted_keep);
+            const size_t budget2 = std::min((size_t) (cache_gb * 1073741824.0),
+                                            fr > room + g_lookup_room ? fr - room - g_lookup_room : (size_t) 0);
+            maya::platform::protocol_printf("NOTE saguaro ik2: the offload tier's pools would not all stand on reclaimable ranges - "
+                        "SAGUARO_IK2_HOST_GIVE is off for this load and the cache is sized with the full context's state\n");
+            EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget2, off_value.empty() ? nullptr : &off_value,
+                    c.core0, c.core1, c.n_pass);
+        }
+    }
+#endif
     if (g_off_want && d == 0) g_lend.value = off_value;
     maya::platform::protocol_printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
                 EC.pools.size(), EC.total_bytes() / 1073741824.0, now() - t_start);
@@ -14903,6 +15077,7 @@ int main(int argc, char** argv) {
             CU(cudaMemset(g_offs.dcache_ghost, 0, n_keys * sizeof(uint32_t)));
             const int mf = getenv("SAGUARO_IK2_MAX_FREQ") ? std::clamp(std::atoi(getenv("SAGUARO_IK2_MAX_FREQ")), 1, 63) : 7;
             const int gmult = getenv("SAGUARO_IK2_GHOST_MULT") ? std::max(1, std::atoi(getenv("SAGUARO_IK2_GHOST_MULT"))) : 2;
+            g_dc_gmult = gmult;   // (REVIEW-RESULT finding 3: the load's own multiplier - a give / take's refresh uses it, so an env above the default 2 carries through)
             g_offs.dcache.resize(EC.pools.size());
             for (size_t p = 0; p < EC.pools.size(); ++p) {
                 const auto& P = EC.pools[p];
@@ -15126,6 +15301,9 @@ int main(int argc, char** argv) {
                 }
             }
             CU(cudaStreamSynchronize(g_cs));
+#ifdef SAGUARO_IK2_HOSTED
+            if (!g_drive_err.empty()) die("the drive read failed while the experts were copied in: " + g_drive_err);   // (ik2-drive step 4)
+#endif
             for (int f : rel_fd)
                 if (f >= 0) file_close(f);
             ++EC.tick;
@@ -17865,11 +18043,17 @@ int main(int argc, char** argv) {
 // load's locals live
 namespace {
 struct HostedCall {
+    // (ik2-give, unit 3 step 3: a second kind of call - the offload tier gives or takes VRAM back instead of
+    // running rows.  Both run on the engine's thread like a step, the streams idle first.)
+    enum class Kind { kStep, kGive, kTake, kGiveRam } kind = Kind::kStep;   // (kGiveRam: ik2-drive - the family's
+    //  expert RAM store gives bytes back, the engine's thread, no step under way: a copy in flight has landed)
     std::span<const ik2::host::Row> rows;   // one row: its tokens are read; several: one token each, one step
     float* logits = nullptr;                // [rows][n_vocab], each row's last token's
     int dev = -1;
     const std::atomic<bool>* stop = nullptr;
     int64_t done = 0;
+    uint64_t bytes = 0;   // (give / take: the bytes asked for)
+    uint64_t got = 0;     // (give / take: the bytes really moved - what mapped fell / rose by)
     std::string err;
 };
 ik2::host::CallGate<HostedCall> g_hgate;
@@ -17888,6 +18072,232 @@ uint64_t g_htick = 0;
 
 void hosted_drop(FastGraph& G) {
     if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
+}
+
+// (ik2-give, unit 3 step 7: every conversation's graphs gone - a give or a take moved the tier's slots under
+// them (the one-token graphs hold the dynamic cache's `n` and data by value, the kernels the slots' owners on
+// the card), so each chat's next token records its graphs once more.  Gives are few (64 MiB units), so the
+// re-recordings are few too.)
+void hosted_drop_all() {
+    const int cur = g_hcur >= 0 ? g_hcur : g_hcur <= -2 ? -2 - g_hcur : -1;
+    for (size_t s = 0; s < g_hslots.size(); ++s) {
+        HostedSlot& S = g_hslots[s];
+        for (int i = 0; i < 4; ++i) {
+            hosted_drop((int) s == cur ? g_fgraph[i] : S.f[i]);
+            hosted_drop((int) s == cur ? g_tpgraph[i] : S.tp[i]);
+        }
+        for (auto& G : g_pgraph)
+            if (G.first & (2 << (int) s)) hosted_drop(G.second);
+    }
+    g_hcur = -1;   // (the bound slot's graphs went with it: the next step binds and records again)
+}
+
+// (ik2-give, unit 3 step 3: the offload tier gives `bytes` of VRAM back to the driver.  On the engine's thread
+// (the CallGate), both streams idle and the look-ahead finished: whole units come off the pools' ends - the
+// pool with the most slots over a layer's E first - and the slots past the new end give their experts up with
+// no copy back (an expert in VRAM is a copy of the RAM one; the next miss fetches it again).  The dynamic
+// cache's counts, the host's mirrors and the layer tables follow, every slot's graphs are dropped, and the
+// ranges shrink.  The answer is what `mapped` really fell by.)
+void hosted_give(Model& M, HostedCall& c) {
+    ExpertCache& EC = g_dev[0].EC;
+    if (!g_host_give || !g_off || !g_off_dynamic || EC.pools.empty() || g_offs.dcache.size() != EC.pools.size()) {
+        c.err = "the offload tier does not give way on this start";
+        return;
+    }
+    bool any_range = false;
+    for (const auto& P : EC.pools)
+        if (P.resv.base != 0) any_range = true;
+    if (!any_range) {
+        c.err = "the expert pools are not reclaimable on this start";
+        return;
+    }
+    // (nothing in flight may read a slot or a table being rewritten: every stream waited for - the give-back's
+    //  shape, kv_give_back's wait - and the look-ahead's side stream)
+    for (auto& D : g_dev) {
+        CU(cudaStreamSynchronize(D.s));
+        CU(cudaStreamSynchronize(D.cs));
+    }
+    if (g_kv_cs) CU(cudaStreamSynchronize(g_kv_cs));
+    if (g_ahead.on) CU(cudaStreamSynchronize(g_ahead.s));
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    CU(cudaSetDevice(0));
+    std::vector<ik2plan::GivePool> pins(EC.pools.size());
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        const auto& P = EC.pools[p];
+        // (the floor: the plan's cache_min_slots - a layer's experts; a pool that loaded with fewer keeps those)
+        pins[p] = {P.n_slots, P.slot_bytes, P.resv.unit, P.resv.mapped, P.first_mapped, P.n_first,
+                   std::min(EC.E, P.n_load)};
+    }
+    const auto steps = ik2plan::tier_give_plan(pins, c.bytes);
+    size_t given = 0;
+    for (const auto& st : steps) {
+        ExpertCache::Pool& P = EC.pools[(size_t) st.pool];
+        k::OffCache& dc = g_offs.dcache[(size_t) st.pool];
+        const int n0 = P.n_slots;
+        const size_t before = P.resv.mapped;
+        int code = 0;
+        const bool shrunk = P.resv.shrink(st.mapped_new, &code);
+        const size_t after = P.resv.mapped;
+        if (after >= before) {
+            std::fprintf(stderr, "saguaro ik2 give: pool %d's give-back unmap was refused (code %d): its units stay mapped\n",
+                         st.pool, code);
+            continue;   // (the bookkeeping below follows what really went back)
+        }
+        // (the slots past the new end give their experts up: dc.owner says what each held, the tables lose it,
+        //  and no copy goes back - the RAM store holds every one)
+        const int n1 = (int) std::min<size_t>((size_t) n0, after / P.slot_bytes);
+        std::vector<int> own((size_t) (n0 - n1));
+        if (!own.empty())
+            CU(cudaMemcpy(own.data(), dc.owner + n1, own.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < (int) own.size(); ++i) {
+            const int s = n1 + i, key = own[(size_t) i];
+            if (key >= 0) EC.loc[(size_t) key] = -1;
+            P.owner[(size_t) s] = -1;
+        }
+        if (!own.empty()) {
+            std::vector<int> free_tail((size_t) (n0 - n1), -1);
+            CU(cudaMemcpy(dc.owner + n1, free_tail.data(), free_tail.size() * sizeof(int), cudaMemcpyHostToDevice));
+        }
+        dc.n = n1;
+        dc.ghost_win = (uint32_t) ((size_t) n1 * (size_t) g_dc_gmult);
+        int hand = 0;
+        CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
+        hand = n1 > 0 ? hand % n1 : 0;
+        CU(cudaMemcpy(dc.hand, &hand, sizeof(int), cudaMemcpyHostToDevice));
+        // (the host's mirrors follow the pool's new size, as kv_take's step 4 does: the queues reset with the
+        //  free list - nothing refills a given slot until a miss fetches into it again)
+        P.n_slots = P.n_active = n1;
+        P.owner.resize((size_t) n1, -1), P.used.resize((size_t) n1, 0), P.sseq.resize((size_t) n1, 0);
+        P.qid.resize((size_t) n1, 0), P.freq.resize((size_t) n1, 0);
+        P.prev.resize((size_t) n1, -1), P.next.resize((size_t) n1, -1);
+        for (int s = 0; s < n1; ++s) P.prev[(size_t) s] = P.next[(size_t) s] = -1, P.qid[(size_t) s] = 0;
+        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
+        P.prob_sz = P.main_sz = 0;
+        ExpertCache::rebuild_free(P);
+        given += before - after;
+        std::fprintf(stderr, "saguaro ik2 give: pool %d gave %d experts, unmapped %zu of %zu units (%.2f GiB)\n",
+                     st.pool, n0 - n1, (before - after) / P.resv.unit, before / P.resv.unit,
+                     (before - after) / 1073741824.0);
+    }
+    if (given) {
+        // (the tables: the given experts' entries null - the next miss fetches them.  off_tables rebuilds from
+        //  EC.loc, which the clears above updated; the device loc table follows the host's.)
+        CU(cudaMemcpy(g_offs.dcache_loc, EC.loc.data(), EC.loc.size() * sizeof(int), cudaMemcpyHostToDevice));
+        hosted_drop_all();
+        g_offs.tick = ~0ull;
+        off_tables(M);
+        size_t fr = 0, tot = 0;
+        mem_info(&fr, &tot);
+        std::fprintf(stderr, "saguaro ik2 give: the expert tier gave %.2f GiB back to the card (%.2f GiB free now)\n",
+                     given / 1073741824.0, fr / 1073741824.0);
+    }
+    cudaSetDevice(prev_dev);
+    cudaGetLastError();
+    c.got = given;
+}
+
+// (ik2-give, unit 3 step 4: the tier takes `bytes` of VRAM back at a quiet point - each pool's range commits up
+// to the size it stood at the load, the new slots free, the same refresh as a give.  They fill by misses: no
+// expert is copied here, the cache fetches what the next tokens pick.)
+void hosted_take(Model& M, HostedCall& c) {
+    ExpertCache& EC = g_dev[0].EC;
+    if (!g_host_give || !g_off || !g_off_dynamic || EC.pools.empty() || g_offs.dcache.size() != EC.pools.size()) {
+        c.err = "the offload tier does not take back on this start";
+        return;
+    }
+    bool below = false;
+    for (const auto& P : EC.pools)
+        if (P.resv.base != 0 && P.resv.mapped < P.first_mapped) below = true;
+    if (!below) {
+        c.err = "the expert tier stands at its load's size already";
+        return;
+    }
+    for (auto& D : g_dev) {
+        CU(cudaStreamSynchronize(D.s));
+        CU(cudaStreamSynchronize(D.cs));
+    }
+    if (g_kv_cs) CU(cudaStreamSynchronize(g_kv_cs));
+    if (g_ahead.on) CU(cudaStreamSynchronize(g_ahead.s));
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    CU(cudaSetDevice(0));
+    std::vector<ik2plan::GivePool> pins(EC.pools.size());
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        const auto& P = EC.pools[p];
+        pins[p] = {P.n_slots, P.slot_bytes, P.resv.unit, P.resv.mapped, P.first_mapped, P.n_first,
+                   std::min(EC.E, P.n_load)};
+    }
+    const auto steps = ik2plan::tier_take_plan(pins, c.bytes);
+    size_t taken = 0;
+    for (const auto& st : steps) {
+        ExpertCache::Pool& P = EC.pools[(size_t) st.pool];
+        k::OffCache& dc = g_offs.dcache[(size_t) st.pool];
+        const int n0 = P.n_slots;
+        const size_t before = P.resv.mapped;
+        std::string cerr;
+        if (!P.resv.commit(st.mapped_new, cerr)) {
+            std::fprintf(stderr, "saguaro ik2 give: pool %d's commit back was refused (%s): its slots stay few\n",
+                         st.pool, cerr.c_str());
+            continue;
+        }
+        const size_t after = P.resv.mapped;
+        if (after <= before) continue;
+        // (the new slots are free - owner -1, no expert points at them; the cache fills them by misses)
+        const int n1 = (int) std::min<size_t>((size_t) P.n_first, after / P.slot_bytes);
+        if (n1 > n0) {
+            std::vector<int> fresh((size_t) (n1 - n0), -1);
+            CU(cudaMemcpy(dc.owner + n0, fresh.data(), fresh.size() * sizeof(int), cudaMemcpyHostToDevice));
+            std::vector<uint32_t> z((size_t) (n1 - n0), 0);
+            CU(cudaMemcpy(dc.used + n0, z.data(), z.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            std::vector<uint8_t> zf((size_t) (n1 - n0), 0);
+            CU(cudaMemcpy(dc.freq + n0, zf.data(), zf.size(), cudaMemcpyHostToDevice));
+        }
+        dc.n = n1;
+        dc.ghost_win = (uint32_t) ((size_t) n1 * (size_t) g_dc_gmult);
+        int hand = 0;
+        CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
+        hand = n1 > 0 ? hand % n1 : 0;
+        CU(cudaMemcpy(dc.hand, &hand, sizeof(int), cudaMemcpyHostToDevice));
+        P.n_slots = P.n_active = n1;
+        P.owner.resize((size_t) n1, -1), P.used.resize((size_t) n1, 0), P.sseq.resize((size_t) n1, 0);
+        P.qid.resize((size_t) n1, 0), P.freq.resize((size_t) n1, 0);
+        P.prev.resize((size_t) n1, -1), P.next.resize((size_t) n1, -1);
+        for (int s = 0; s < n1; ++s) P.prev[(size_t) s] = P.next[(size_t) s] = -1, P.qid[(size_t) s] = 0;
+        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
+        P.prob_sz = P.main_sz = 0;
+        ExpertCache::rebuild_free(P);
+        taken += after - before;
+        std::fprintf(stderr, "saguaro ik2 give: pool %d took %d slots back, committed %zu of %zu units (%.2f GiB)\n",
+                     st.pool, n1 - n0, (after - before) / P.resv.unit, after / P.resv.unit,
+                     (after - before) / 1073741824.0);
+    }
+    if (taken) {
+        CU(cudaMemcpy(g_offs.dcache_loc, EC.loc.data(), EC.loc.size() * sizeof(int), cudaMemcpyHostToDevice));
+        hosted_drop_all();
+        g_offs.tick = ~0ull;
+        off_tables(M);
+        size_t fr = 0, tot = 0;
+        mem_info(&fr, &tot);
+        std::fprintf(stderr, "saguaro ik2 give: the expert tier took %.2f GiB back (%.2f GiB free now)\n",
+                     taken / 1073741824.0, fr / 1073741824.0);
+    }
+    cudaSetDevice(prev_dev);
+    cudaGetLastError();
+    c.got = taken;
+}
+
+// (ik2-drive step 2: the family's expert RAM store gives `bytes` back, coldest first (RamStore::give_way,
+// ram_store.cpp:248).  On the engine's thread (the CallGate), no step under way: every copy a step issued has landed,
+// so no given-away page is read by a copy in flight; an expert a reader holds is never given - the store's fence
+// waits for it (NcExperts::give_ram, nc_experts.cpp:870-877).  The answer is what really went back.)
+void hosted_give_ram(Model& M, HostedCall& c) {
+    (void) M;
+    if (!g_host_drive || !g_drive_give) {
+        c.err = "the experts' RAM store does not give way on this start";
+        return;
+    }
+    c.got = g_drive_give(c.bytes, g_drive_table);
 }
 
 // the slot of a state (`since`: slots used from this tick on are the step's own); its graphs dropped where it is new
@@ -17970,10 +18380,16 @@ bool hosted_row(Model& M, HostedCall& c, size_t r) {
     std::vector<int> am;
     double t_exp = 0;
     const int read = ik2::host::in_passes(R.n, g_hchunk, c.stop, [&](int at, int n, bool last) {
+        if (!g_drive_err.empty()) return;   // (ik2-drive step 4: a drive read failed - the passes after it do not run)
         forward(M, R.tokens + at, n, (int) R.pos + at, false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
                 std::string(), lo, &am, t_exp);
         c.done += n;
     });
+    if (!g_drive_err.empty()) {   // (ik2-drive step 4: a drive read failed - the answer ends with it, never with wrong numbers)
+        c.err = std::move(g_drive_err);
+        g_drive_err.clear();
+        return false;
+    }
     if (read == R.n) {
         for (int m = g_tpn - 1; m >= 0; --m) {
             use_dev(m);
@@ -18018,6 +18434,11 @@ void hosted_par(Model& M, HostedCall& c) {
     par_step(M, T, tok, pos, sl, c.logits != nullptr, am);
     for (size_t v = 0; v < M.V.size(); ++v) M.V[v].kv_cap = caps[v];
     c.done += T;
+    if (!g_drive_err.empty()) {   // (ik2-drive step 4: a drive read failed - the answer ends with it, never with wrong numbers)
+        c.err = std::move(g_drive_err);
+        g_drive_err.clear();
+        return;
+    }
     if (!c.logits) return;
     for (int i = 0; i < T; ++i)
         CU(cudaMemcpyAsync(c.logits + (size_t) by[i].second * M.c.n_vocab, dev_work(0).logits + (size_t) i * M.c.n_rows,
@@ -18026,6 +18447,9 @@ void hosted_par(Model& M, HostedCall& c) {
 }
 
 void hosted_run(Model& M, HostedCall& c) {
+    if (c.kind == HostedCall::Kind::kGive) return hosted_give(M, c);   // (ik2-give, unit 3: no rows, no state check)
+    if (c.kind == HostedCall::Kind::kTake) return hosted_take(M, c);
+    if (c.kind == HostedCall::Kind::kGiveRam) return hosted_give_ram(M, c);   // (ik2-drive: no rows, no state check)
     for (const auto& R : c.rows)
         if (R.st->size() != (size_t) M.c.n_visit * g_tpn) {
             c.err = "the state has " + std::to_string(R.st->size()) + " visits, not " + std::to_string(M.c.n_visit * g_tpn);
@@ -18063,7 +18487,9 @@ bool load(const Config& cfg, std::string& err) {
     if (!g_hgate.begin(err)) return false;
     g_hchunk = cfg.chunk;
     g_hosted_keep = cfg.keep;
+    g_hosted_keep_now = cfg.keep_now;   // (ik2-give, unit 3 step 1: the state at the load's cells - 0: as before)
     g_hosted_experts = cfg.experts;
+    g_hosted_drive = cfg.drive;   // (ik2-drive: the family's drive source, where the host set one)
     std::thread([cfg] {
         std::vector<std::string> a = {"saguaro-ik2", "--model", cfg.model, "--serve", "--max-context", std::to_string(cfg.ctx),
                                       "--chunk", std::to_string(cfg.chunk), "--tp", std::to_string(cfg.tp),
@@ -18091,6 +18517,44 @@ bool forward(std::span<const Row> rows, float* logits, int dev, const std::atomi
     const bool ok = g_hgate.call(c, err);
     done = c.done;
     return ok;
+}
+
+uint64_t give(int dev, uint64_t bytes, std::string& err) {
+    // (REVIEW-RESULT finding 2: with SAGUARO_IK2_HOST_GIVE off the answer is the base class's - 0, silently.  The
+    //  refusal words below matter only where the switch is on: a host give ask then learns why nothing moved.)
+    if (!g_host_give) return 0;
+    if (dev != 0) {
+        err = "the offload tier gives way on card 0 only";
+        return 0;
+    }
+    HostedCall c;
+    c.kind = HostedCall::Kind::kGive;
+    c.bytes = bytes;
+    const bool ok = g_hgate.call(c, err);
+    return ok ? c.got : 0;
+}
+
+uint64_t take(int dev, uint64_t bytes, std::string& err) {
+    if (!g_host_give) return 0;   // (as give: 0 and no line with the switch off)
+    if (dev != 0) {
+        err = "the offload tier gives way on card 0 only";
+        return 0;
+    }
+    HostedCall c;
+    c.kind = HostedCall::Kind::kTake;
+    c.bytes = bytes;
+    const bool ok = g_hgate.call(c, err);
+    return ok ? c.got : 0;
+}
+
+uint64_t give_ram(uint64_t bytes, std::string& err) {
+    // (ik2-drive: with SAGUARO_IK2_HOST_DRIVE off the answer is the base class's - 0, silently (as give / take's))
+    if (!g_host_drive) return 0;
+    HostedCall c;
+    c.kind = HostedCall::Kind::kGiveRam;
+    c.bytes = bytes;
+    const bool ok = g_hgate.call(c, err);
+    return ok ? c.got : 0;
 }
 }  // namespace ik2::host
 #endif

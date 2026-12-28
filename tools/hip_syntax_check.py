@@ -467,6 +467,10 @@ def prepare(rocm: Path, work: Path) -> dict:
     return info
 
 
+# the families saguaro-model can carry beside its own (CMakeLists.txt's SAGUARO_HOST_<name> options): all of them
+HOST_FAMILIES = ("DS4", "GLM", "HY4", "IK2", "LING", "MM3")
+
+
 def configure_args(cfg: Path, rocm: Path, ggml: Path, arch: str, info: dict) -> list:
     """The cmake configure of the build's own HIP line (saguaro.py's compile_engine_hip for the QFN target)
     plus the toolchain adaptations documented above."""
@@ -474,6 +478,7 @@ def configure_args(cfg: Path, rocm: Path, ggml: Path, arch: str, info: dict) -> 
             "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF",
             "-DMAYA_PREFILL_MMQ=ON", "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
             "-DSAGUARO_QFN=ON", "-DSAGUARO_QFN_HOST=ON", f"-DCMAKE_HIP_ARCHITECTURES={arch}",
+            *(f"-DSAGUARO_HOST_{f}=ON" for f in HOST_FAMILIES),
             f"-DCMAKE_HIP_COMPILER={info['clang']}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={info['detect_root']}",
             "-DCMAKE_PREFIX_PATH=" + ";".join(info["prefix"]),
             f"-DCMAKE_HIP_FLAGS={HIP_FLAGS}", f"-DCMAKE_CXX_FLAGS={CXX_FLAGS}",

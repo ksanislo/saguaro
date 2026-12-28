@@ -56,11 +56,14 @@ On the host the Store owns those bytes and a call points the layers at them (`Mo
 2. **The CPU lane's RAM.** `DevicePlace::host_bytes` carries the pinned staging (`hy4_scratch.hpp` `pinned_bytes`). The
    mapped model file (43 to 90 GB, plus the n-gram table) is page cache; the host has no line for "wants to stay cached".
    Said in the placement's notes only. The lane's 4-bit copies need `Placement::expert_ram_bytes` (the ports' merge).
-3. **A step of several chats.** The engine's `forward()` runs one conversation. The adapter runs a step's rows one
-   after the other: correct, no gain from sharing. A batched step is unit 3.
+ 3. **A step of several chats.** The engine's `forward()` runs one conversation; `forward_rows()` (unit 3, built here)
+    runs a step's rows in one window over the conversations' memory each. The adapter's default still runs the rows one
+    after the other until a card run measures `SAGUARO_HY4_ROWS=1` (off until then).
 4. **Reads beside decode.** `reads_beside()` stays false: one scratch, one stream.
-5. **Logits on the card.** `forward()` copies the logits to the host; the placement says `logits_dev = -1` and the host
-   picks on the CPU. The card's picker needs the head's buffer as the window (unit 2).
+ 5. **Logits on the card.** `forward()` copies the logits to the host by default; with `logits_dev` (unit 2, built
+    here) the copy stays on the card and the placement says `logits_dev`, so the host picks on the head's card. Off
+    until a card run measures `SAGUARO_HY4_DEV_LOGITS=1` (the placement then says `logits_dev = -1`, the host picks on
+    the CPU).
 6. **A pack that is a folder.** `family_of()` opens `--pack` as a GGUF. The Hy4 pack is a folder (`hy4.txt`,
    `tensors.txt`, `engram.bin`): start with `--family hy4`. A Hy4 GGUF is recognised by its architecture and described
    from its header; binding it needs the packed folder and says so.
@@ -72,8 +75,8 @@ Each at most about 2,000 moved lines, each builds alone.
 | Unit | What | State |
 |---|---|---|
 | 1 | `models/hy4/`: spec, reader (folder and GGUF header), placement, registration, CPU tests; the engine's external state (`Options::external_state`, `Model::bind_state`); load, prefill and decode of one chat on one card | this branch, see `REPORT-hy4-host-143.md` |
-| 2 | the logits left on the card in the host's window; the stop flag between chunks | open |
-| 3 | rows of several chats in one step: `window()` over (chat, position) rows; `attn_core` takes the state a row | open |
+| 2 | the logits left on the card in the host's window; the stop flag between chunks | this branch, see `REPORT-hy4-rows-144.md` (`SAGUARO_HY4_DEV_LOGITS=1`, off until measured on a card) |
+| 3 | rows of several chats in one step: `forward_rows()` over (chat, position) rows; `attn_core` takes the state a row | this branch, see `REPORT-hy4-rows-144.md` (`SAGUARO_HY4_ROWS=1`, off until measured on a card) |
 | 4 | `give_way` / `take_back` over `kv_give_experts`; the placer driven by the host's slots; `HY4_HOT` in `quiet()` | open |
 | 5 | several cards: the layer split first (parts per card, `StatePart::dev`), then tensor parallel | open |
 | 6 | the drafters: `hring` as a part, the MTP block's rows as parts, then DFly2 | open |
