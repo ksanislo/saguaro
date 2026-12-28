@@ -33,19 +33,18 @@ public:
     }
 
     bool pick(std::span<PickRow> rows, int vocab) override {
-        // staged in one copy: [the tokens' slots] then each row's drafts and history
+        // staged in one copy: [the tokens' slots] then each row's history
         size_t outs = 0, in = 0;
         for (const PickRow& r : rows)
             if (r.card_can()) {
                 outs += (size_t) r.n;
-                in += (size_t) (r.n - 1) + (r.hist ? (size_t) r.n * (size_t) r.hist_len : 0);
+                in += r.hist ? (size_t) r.n * (size_t) r.hist_len : 0;
             }
         if (outs == 0) return true;
         if (cudaSetDevice(dev_) != cudaSuccess || !room(outs + in)) return false;
         size_t at = outs;
         for (const PickRow& r : rows) {
             if (!r.card_can()) continue;
-            at = put(at, r.drafts, (size_t) (r.n - 1));
             if (r.hist) at = put(at, r.hist, (size_t) r.n * (size_t) r.hist_len);
         }
         if (in && cudaMemcpyAsync(card_ + outs, host_ + outs, in * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
@@ -56,18 +55,16 @@ public:
         for (size_t i = 0; i < rows.size(); ++i) {
             const PickRow& r = rows[i];
             if (!r.card_can()) continue;
-            const int32_t* drafts = card_ + at;
-            at += (size_t) (r.n - 1);
             const int32_t* hist = r.hist ? card_ + at : nullptr;
             if (r.hist) at += (size_t) r.n * (size_t) r.hist_len;
             const int h = r.hist ? r.hist_len : 0;
-            // accept.hpp's methods: a greedy request by exact match, a sampled one by rejection (no q list: point masses)
-            if (greedy_request(r.p)) {
-                be_.sample_tokens(r.logits, r.n, vocab, hist, h, r.p, card_ + o, stream_);
-                launched_[i] = 1;
-            } else {
-                launched_[i] = be_.sample_tokens_spec(r.logits, r.n, vocab, hist, h, r.p, drafts, nullptr, 0, card_ + o, stream_);
-            }
+            // QFN's default verify (its verify.cpp falls back to sample_tokens whenever the window carries no
+            // q list): every cell the plain draw at (seed, its position), a greedy request's argmax - the
+            // caller's accepted_prefix keeps a draft iff it equals the cell's plain pick, so a seed gives one
+            // text whatever the draft widths were (repeat-seed-144).  The acceptance share is p(draft) either
+            // way - no speed cost.
+            be_.sample_tokens(r.logits, r.n, vocab, hist, h, r.p, card_ + o, stream_);
+            launched_[i] = 1;
             o += (size_t) r.n;
         }
         if (cudaMemcpyAsync(host_, card_, outs * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||

@@ -1212,7 +1212,7 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
 }
 
 bool HostLoop::pick_on_host(const sample::PickRow& r, int32_t* out) {
-    sample::LogitsWindow lw;   // the row's cells as a verify window
+    sample::LogitsWindow lw;   // the row's cells as a window
     lw.rows = r.logits;
     lw.n_rows = r.n;
     lw.vocab = vocab_;
@@ -1222,8 +1222,14 @@ bool HostLoop::pick_on_host(const sample::PickRow& r, int32_t* out) {
         if (!mem_.copy(window_host_.data(), -1, r.logits, cfg_.head_dev, n * sizeof(float))) return false;
         lw.rows = window_host_.data();
     }
-    sampler_.verify(lw, nullptr, 0, std::span<const int32_t>(r.drafts, (size_t) (r.n - 1)), r.p, r.hist, r.hist_len, out,
-                    nullptr, r.mask);
+    // QFN's default verify (engines/qfn/src/core/verify.cpp:4284 - sample_tokens over every row of the window,
+    // its spec branch running only where the drafter handed a q list): each cell is the plain draw at
+    // (seed, its position), and the caller's accepted_prefix keeps a draft iff it equals the cell's plain
+    // pick - so a seed gives one text whatever the draft widths were (repeat-seed-144: the rejection
+    // method's accept/residual draws decided a cell by the offers around it, and a width of another shape
+    // offered them elsewhere).  The acceptance share is p(draft) either way - no speed cost.
+    sampler_.sample(lw, std::span<const sample::Params>(&r.p, 1), r.hist, r.hist_len,
+                    std::span<int32_t>(out, (size_t) r.n), r.mask);
     return true;
 }
 
