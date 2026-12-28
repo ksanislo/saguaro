@@ -59,6 +59,7 @@ class QfnHost(unittest.TestCase):
             out, load = self.convert(config(), ARGS + more)
             self.assertEqual(out["draft"], draft, more)
             self.assertEqual("--suffix-draft" in load["args"], "--suffix-draft" in more)
+            self.assertEqual(load["args"][load["args"].index("--spec") + 1], "3", more)   # (the drafter's own width, as configured)
 
     def test_a_chat_at_rest(self):
         keys = {"SAGUARO_ELASTIC_IDLE": "1", "SAGUARO_ELASTIC_SLOTS": "1", "SAGUARO_ELASTIC_SLOTS_GIVE": "1"}
