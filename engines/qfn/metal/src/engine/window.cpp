@@ -793,9 +793,9 @@ Window::Slot* Window::slot_alloc(strata::core::SessionState* ss) {
     else x->pleHist = A(4 * 9 * HCD);
     for (int l = 0; l < NL; ++l) {
         if (l % 4 != 3) {
-            x->gst.push_back(x->hosted ? mtl::Buffer{} : A(4 * 128 * HV * 128));
-            x->ghist[0].push_back(A(4 * CCH * 3));
-            x->ghist[1].push_back(A(4 * CCH * 3));
+            x->gst.push_back(x->hosted ? mtl::Buffer{} : A(gst_bytes(HV)));
+            x->ghist[0].push_back(A(hist_bytes(CCH)));
+            x->ghist[1].push_back(A(hist_bytes(CCH)));
         } else {
             x->tail.push_back(A(tail_bytes(MAXT), saguaro::mem::Owner::kv));
             x->dead.push_back(A(4 * 128, saguaro::mem::Owner::kv));
@@ -824,6 +824,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_ff != NFF || g.n_expert != NEXP || g.n_layers != NL) {
         err = geo::kQwen4 ? "metal window: the geometry differs from Qwen4-35B-A3B's (this build's shape)"
                           : "metal window: the geometry differs from Qwen3.8-Flash-Next's";
+        return false;
+    }
+    if (!state_shape_fits(g, HV, CCH)) {
+        err = "metal window: the model's recurrence or index has a shape this build's window does not hold";
         return false;
     }
     eps_ = 1e-6f;
@@ -1962,7 +1966,7 @@ void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t ro
 bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err) {
     (void) err;
     if (s_->pend_fold > 0) flush_fold(s_);   // the last fold first: the checkpoint is the state after it
-    const size_t gs = 4 * 128 * HV * 128, hs = 4 * CCH * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    const size_t gs = gst_bytes(HV), hs = hist_bytes(CCH), ts = tail_bytes(0), dsz = HostSlotSizes::kTailRow;
     c.gdn.resize(s_->gst.size() * (gs + hs));
     for (size_t i = 0; i < s_->gst.size(); ++i) {
         std::memcpy(c.gdn.data() + i * (gs + hs), s_->gst[i].ptr, gs);
@@ -1987,9 +1991,9 @@ void Window::reset() {
     last_T_ = 0;
     auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
     for (size_t i = 0; i < s_->gst.size(); ++i) {
-        zero(s_->gst[i], 4 * 128 * HV * 128);
-        zero(s_->ghist[0][i], 4 * CCH * 3);
-        zero(s_->ghist[1][i], 4 * CCH * 3);
+        zero(s_->gst[i], gst_bytes(HV));
+        zero(s_->ghist[0][i], hist_bytes(CCH));
+        zero(s_->ghist[1][i], hist_bytes(CCH));
     }
     zero(s_->pleHist, 4 * 9 * HCD);
     for (size_t j = 0; j < s_->tail.size(); ++j) {
@@ -2006,7 +2010,7 @@ void Window::reset() {
 }
 
 std::array<uint64_t, 5> Window::checkpoint_sizes() const {
-    const size_t gs = 4 * 128 * HV * 128, hs = 4 * CCH * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    const size_t gs = gst_bytes(HV), hs = hist_bytes(CCH), ts = tail_bytes(0), dsz = HostSlotSizes::kTailRow;
     return {s_->gst.size() * (gs + hs), (uint64_t) 4 * 9 * HCD, s_->tail.size() * ts, s_->dead.size() * dsz, 0};
 }
 
@@ -2021,7 +2025,7 @@ bool Window::checkpoint_check(const strata::core::ConversationCheckpoint& c, std
 }
 
 bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
-    const size_t gs = 4 * 128 * HV * 128, hs = 4 * CCH * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    const size_t gs = gst_bytes(HV), hs = hist_bytes(CCH), ts = tail_bytes(0), dsz = HostSlotSizes::kTailRow;
     if (!checkpoint_check(c, err)) return false;
     s_->pend_fold = 0;   // the restored state replaces whatever was pending
     s_->pend_fold_hp = -1;
@@ -3881,7 +3885,7 @@ bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fres
     Slot* const x = slot_of(&ss);
     if (x == nullptr || !x->hosted) return err = "metal window: no slot for this seat", false;
     if (!fresh && !clear && cells == x->cap) return true;
-    const HostSlotSizes z{4 * 128 * (size_t) HV * 128, 4 * (size_t) CCH * 3};
+    const HostSlotSizes z{gst_bytes(HV), hist_bytes(CCH)};
     if (ss.qsa_alloc != (int64_t) x->kq.size() || ss.gdn_alloc != (int64_t) x->gst.size() || cells < 4 || cells % 4 != 0 || cells > max_cells_ + 4096)
         return err = "metal window: the seat's session is not this model's", false;
     if (fresh || clear) {
@@ -3928,7 +3932,7 @@ bool Window::slot_settle(Slot* x) {
     if (!x->hosted || !x->ahead || x->gdn == nullptr) return true;
     if (open_.holds(x)) return false;   // (its last window has no verdict yet: which rows stand is not known)
     flush_fold(x);
-    const HostSlotSizes z{4 * 128 * (size_t) HV * 128, 4 * (size_t) CCH * 3};
+    const HostSlotSizes z{gst_bytes(HV), hist_bytes(CCH)};
     for (size_t i = 0; i < x->gst.size(); ++i) host_slot_store_hist(z, x->gdn, i, x->ghist[x->hp][i].ptr);
     for (size_t j = 0; j < x->tail.size(); ++j) host_slot_store_tail(x->ptail[j], x->pdead[j], x->tail[j].as<float>(), x->dead[j].as<float>());
     x->ahead = false;

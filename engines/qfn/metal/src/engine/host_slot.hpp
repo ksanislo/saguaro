@@ -16,6 +16,16 @@
 
 namespace strata::metal_engine {
 
+// A recurrent layer's state: [kState][v heads][kState] floats, and the last kConvKept inputs of its convolution.  The
+// kernels are written for these; state_shape_fits() refuses a model of another shape at the load.
+constexpr int kState = 128, kConvKept = 3;
+constexpr size_t gst_bytes(int v_heads) { return 4 * (size_t) kState * (size_t) v_heads * kState; }
+constexpr size_t hist_bytes(int channels) { return 4 * (size_t) channels * kConvKept; }
+template <class Geometry> bool state_shape_fits(const Geometry& g, int v_heads, int channels) {
+    return g.ssm_state_size == kState && g.ssm_d_conv == kConvKept + 1 && g.ssm_v_heads == v_heads && g.ssm_conv_channels == channels &&
+           g.idx_block == kTailCells && g.idx_key_dim == kTailDim;
+}
+
 struct HostSlotSizes {
     size_t gst = 0, hist = 0;                        // bytes of a layer's recurrence and conv history: [gst][hist] a layer
     static constexpr size_t kTailRow = 4 * (size_t) kTailDim, kTailKept = (size_t) (kTailCells - 1) * kTailRow;
