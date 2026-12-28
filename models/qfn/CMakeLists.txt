@@ -77,7 +77,9 @@ if(MAYA_BUILD_TESTS)
   add_executable(qfn_arena_host_test tests/qfn_arena_host_test.cpp)
   target_include_directories(qfn_arena_host_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                           ${PROJECT_SOURCE_DIR}/engines/qfn/include
-                                                          ${PROJECT_SOURCE_DIR}/runtime/mem/include)
+                                                          ${PROJECT_SOURCE_DIR}/runtime/mem/include
+                                                          ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                                                          ${PROJECT_SOURCE_DIR}/runtime/sample/include)
   target_link_libraries(qfn_arena_host_test PRIVATE Threads::Threads maya_warnings)
   add_test(NAME qfn_arena_host_test COMMAND qfn_arena_host_test)
 endif()

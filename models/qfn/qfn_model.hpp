@@ -75,6 +75,7 @@ public:
     int64_t expert_ram_held() const override;
     uint64_t expert_cache_held() const override;
     void quiet() override;
+    double turn(const IdleChats& chats) override;
     int64_t progress() const override;
     void stalled() override;
 

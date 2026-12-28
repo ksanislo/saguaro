@@ -6,6 +6,7 @@
 #pragma once
 
 #include "card_room.hpp"
+#include "saguaro/model/model.hpp"
 #include "saguaro/mem/unified_drain.hpp"
 
 #include <algorithm>
@@ -63,8 +64,16 @@ public:
         const std::lock_guard<std::mutex> lk(mu_);
         asks_.push_back(r);
     }
-    // macOS's asks as one decision, then the regrow's next look.
-    void tick() {
+    // macOS's asks as one decision, then the regrow's next look.  `chats`: an idle one's cells may go for the arena.
+    void tick(const Model::IdleChats& chats = {}) {
+        chats_ = &chats;
+        look();
+        chats_ = nullptr;
+    }
+    const saguaro::mem::UnifiedGiveDrain& drain() const { return drain_; }
+
+private:
+    void look() {
         std::vector<saguaro::mem::PressureRequest> asks;
         {
             const std::lock_guard<std::mutex> lk(mu_);
@@ -77,9 +86,6 @@ public:
         if (!asks.empty()) (void) drain_.run_batch(asks);
         (void) drain_.tick(o_.now_ms());
     }
-    const saguaro::mem::UnifiedGiveDrain& drain() const { return drain_; }
-
-private:
     saguaro::mem::UnifiedGiveDrain::Ops drain_ops() {
         saguaro::mem::UnifiedGiveDrain::Ops d;
         d.give = [this](size_t n) { return (size_t) o_.give(n); };
@@ -87,12 +93,15 @@ private:
         d.arena_given = o_.given, d.cap_room = o_.cap_room, d.pct = o_.pct, d.level = o_.level, d.now_ms = o_.now_ms, d.phys = o_.phys;
         if (o_.held) d.held = [this](size_t n) { return (size_t) o_.held(n); };
         d.running = [this] { return running_; };
+        d.idle_kv = [this] { return chats_ && chats_->any && chats_->any(saguaro::mem::kUnifiedKvIdleS); };
+        d.kv_yield = [this] { return chats_ && chats_->give ? chats_->give(saguaro::mem::kUnifiedKvIdleS) : (uint64_t) 0; };
         d.log = o_.log;
         return d;
     }
 
     Ops o_;
     bool pressure_, running_ = false;
+    const Model::IdleChats* chats_ = nullptr;   // (while tick() runs)
     double gpu_s_ = 0, gave_at_ = -1e18;
     uint64_t gave_ = 0, back_ = 0;   // given in the last moments; come back and not booked yet
     std::mutex mu_;

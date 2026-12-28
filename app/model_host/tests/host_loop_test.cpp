@@ -275,6 +275,8 @@ struct LanedModel final : sm::Model {
         for (const Late& x : it->second) std::memcpy(x.at, x.bytes.data(), x.bytes.size());
         late.erase(it), ++settled_late;
     }
+    std::function<double(const IdleChats&)> on_turn;
+    double turn(const IdleChats& c) override { return on_turn ? on_turn(c) : -1; }
     LanedModel(std::unique_ptr<sm::Model> inner, int lanes) : m(std::move(inner)), n(lanes) {}
     bool busy(uint64_t conv) const {
         for (const auto& [l, u] : under)
@@ -1230,6 +1232,70 @@ void rest_cases(bool device) {
         CHECK(r.loop->step() && rested(71) && !rested(72) && !rested(73));
         CHECK(r.loop->step() && rested(72) && !rested(73));
         CHECK(r.loop->step() && rested(73) && !rested(74) && !r.loop->step());
+    }
+    {   // chats and the family's cache share one memory (Model::turn): beside an answer the chat idle longest goes to its
+        // file, written first, and comes back as it was; nothing goes while a request waits or without a session folder
+        auto now = steady_clock::now();
+        for (const bool folder : {true, false}) {
+            const std::string dir = folder ? temp_dir("turn", device) : "";
+            Rig r(device, 4, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                sc.clock = [&now] { return now; };
+                hc.save_delay_s = 100000;
+            }, 2);
+            std::vector<int32_t> again[2];
+            for (const int k : {0, 1}) {
+                now += seconds(1);
+                r.submit(0, prompt_of(81 + k, 20 + k), 4);
+                r.run();
+                again[k] = r.store->records().at((size_t) k)->fed;
+                again[k].insert(again[k].end(), {5, 6, 7});
+            }
+            conv::Record *x = r.store->records().at(0), *y = r.store->records().at(1);
+            std::vector<uint64_t> gave;
+            bool seen = false;
+            auto& lm = static_cast<LanedModel&>(*r.model);
+            lm.on_turn = [&](const sm::Model::IdleChats& c) {
+                seen = c.any(30);
+                if (seen) gave.push_back(c.give(30));
+                return -1.0;
+            };
+            r.submit(1, prompt_of(83, 20), 60);
+            r.loop->step();
+            CHECK(!seen && gave.empty());   // (idle for a moment only)
+            now += seconds(28);
+            for (int i = 0; i < 3; ++i) r.loop->step();
+            CHECK(!seen);
+            now += seconds(1);   // (x: 30 s, y: 29 s)
+            const uint64_t held = r.store->device_bytes(*x);
+            r.loop->step();
+            if (!folder) {
+                CHECK(!seen && gave.empty() && x->tier == conv::Tier::device);
+                r.run();
+                continue;
+            }
+            CHECK(seen && gave.size() == 1 && gave[0] == 0 && x->tier == conv::Tier::device);   // its file first
+            for (int i = 0; i < 2000 && x->tier == conv::Tier::device; ++i) r.loop->step(), std::this_thread::sleep_for(std::chrono::microseconds(200));
+            CHECK(x->tier == conv::Tier::file && gave.back() == held && held > 0 && y->tier == conv::Tier::device);
+            lm.on_turn = {};
+            r.run();
+            for (const int k : {0, 1}) {   // x from its file, y from its cells: as in a store where neither ever left
+                Rig q(device, 4, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, {}, 2);
+                q.submit(0, again[k], 8);
+                q.run();
+                r.submit(0, again[k], 8);
+                r.run();
+                CHECK(r.ev.s[0].toks.size() >= 8 && std::equal(q.ev.s[0].toks.end() - 8, q.ev.s[0].toks.end(), r.ev.s[0].toks.end() - 8));
+            }
+        }
+        // nothing runs: the loop still gives the family its turn when it asked for one
+        Rig r(device, 1, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, {}, 2);
+        std::atomic<int> turns{0};
+        static_cast<LanedModel&>(*r.model).on_turn = [&](const sm::Model::IdleChats&) { return ++turns, 0.002; };
+        std::thread t([&] { r.loop->run(); });
+        for (int i = 0; i < 20000 && turns < 20; ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        r.loop->quit();
+        t.join();
+        CHECK(turns >= 20);
     }
     {   // the RAM for chats is full: the chat stays on the card, or goes to its file when that is current
         auto now = steady_clock::now();

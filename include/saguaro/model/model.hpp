@@ -625,6 +625,15 @@ public:
     // A quiet point: no row in flight (the host calls it when its loop goes idle). A family with a cache to
     // settle (NemoChonk's expert refill) does it here, off every step's path.
     virtual void quiet() {}
+    // The host's turn, on its thread, also while steps are under way or nothing runs: where chats and the family's own cache
+    // share one memory, an idle chat can give its cells back for that cache.  any(s): one is idle for `s` seconds or more.
+    // give(s): the one used longest ago goes to its file, the bytes; 0: not yet (it is being written first), or none can.
+    // Returns the seconds after which the family wants its next turn though nothing runs (< 0: none).
+    struct IdleChats {
+        std::function<bool(double)> any;
+        std::function<uint64_t(double)> give;
+    };
+    virtual double turn(const IdleChats& /*chats*/) { return -1; }
     // The layer split the load chose where ModelConfig::layout left it open, as a layout's text (empty: as described).
     // The host describes the model again with it: the state parts and their cards follow.
     virtual std::string bound_layout() const { return {}; }

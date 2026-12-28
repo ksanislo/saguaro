@@ -385,6 +385,9 @@ private:
     double idle_due() const;   // the seconds to the next chat's rest (HostConfig::idle_give_s; < 0: none)
     double rest_after(const conv::Record& rec) const;   // the seconds until this idle chat is due for it
     bool rest_idle();     // the chats due go to RAM; true: one did
+    conv::Record* idle_for(double s);   // the chat used longest ago of those idle for `s` seconds or more
+    uint64_t give_idle(double s);       // ... goes to its file (Model::IdleChats)
+    double turn_due_ = -1;              // the seconds to the family's next turn while nothing runs
     double save_due();    // the turn saves that are due begin (the session dir); the seconds to the next one (< 0: none)
     // The picture step (host-pictures-141 step 1): one encode at a time on its own thread, so a text
     // answer keeps running beside an encode.  `encode_loop` is that thread; `pic_start` books an admitted

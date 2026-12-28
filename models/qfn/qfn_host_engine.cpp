@@ -189,7 +189,6 @@ public:
             read_->step_begins();
             if (!read_->step_due(e)) return false;
             vram_floor();
-            arena_tick();
             return true;
         };
         // An allocation the card refused (a window graph, the drafter's records) asks the expert cache for its room.
@@ -439,9 +438,9 @@ public:
     void quiet() override {
         const strata::core::OnDevice on_main(main_);
         if (experts_) experts_->quiet();
-        arena_tick();
         profile_due();
     }
+    double turn(const Model::IdleChats& chats) override { return arena_tick(chats); }
 
     int64_t vocab() const override { return vocab_; }
     std::vector<int64_t> split() const override {
@@ -606,19 +605,24 @@ private:
         pressure_ = std::make_unique<saguaro::mem::PressureMonitor>(c, s, [a = arena_.get()](saguaro::mem::PressureRequest r) { a->post(r); });
         pressure_->start();
     }
-    // Once a second, with nothing on the GPU and no read between two chunks.
-    void arena_tick() {
+    // Once a second, also while nothing runs (macOS asks then too); nothing is on the GPU between two of the host's calls,
+    // but for a read's chunks.  The seconds to the next look.
+    double arena_tick(const Model::IdleChats& chats) {
+        if (!pressure_) return -1;
         const auto now = std::chrono::steady_clock::now();
-        if (!arena_ || now - arena_seen_ < std::chrono::seconds(1) || (read_ && read_->reading())) return;
-        arena_seen_ = now;
-        arena_->tick();
+        if (now - arena_seen_ >= std::chrono::seconds(1) && !(read_ && read_->reading())) {
+            const strata::core::OnDevice on_main(main_);
+            arena_seen_ = now;
+            arena_->tick(chats);
+        }
+        return 1;
     }
     std::unique_ptr<ArenaHost> arena_;
     std::unique_ptr<saguaro::mem::PressureMonitor> pressure_;   // (posts to arena_: gone before it)
     std::chrono::steady_clock::time_point arena_seen_{};
 #else
     void arena_init() {}
-    void arena_tick() {}
+    double arena_tick(const Model::IdleChats&) { return -1; }
 #endif
     // Looked at once a second, at a step's start; beside a read only a card that has nearly nothing left waits for its part.
     void vram_floor() {
