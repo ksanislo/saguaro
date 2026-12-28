@@ -309,7 +309,7 @@ static void check_buffers(const std::string& path, const fam::Geometry& g) {
     const DevicePlace d = fam::describe(g, cfg).placement->devices[0];
     // one expert: 12288 values, 6912 bytes as NVFP4 (layers 0 - 2), 13056 as Q8_0 (layer 3)
     expect(g.layer_expert == std::vector<uint64_t>({6912, 6912, 6912, 13056}), "an expert's bytes a layer");
-    const uint64_t rest = (1ull << 30) + 32 * 12, K = (uint64_t) g.c.K, mib2 = 2ull << 20;
+    const uint64_t rest = ((uint64_t) fam::kRoomMb << 20) + 32 * 12, K = (uint64_t) g.c.K, mib2 = 2ull << 20;
     expect(d.cache_stream_bytes == rest + mib2 + K * (13056 + 8), "a looped core: one stage, of its largest expert");
     fam::Geometry flat = g;
     flat.c.n_pass = 1;

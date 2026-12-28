@@ -287,6 +287,7 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     // is never declared here: model.hpp's DraftKind note (runtime-provided, not a family's declaration).
     if (!cfg.mtp_pack.empty()) s.caps.drafts = {DraftKind::dspark};
     s.det = DeterminismClass::E1;
+    s.point_every = 16384;   // (Qwen's grid, qfn_spec.hpp: also what a closed thinking or an edited turn goes back to)
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
         if (row.family == std::string_view(kFamily)) s.answer_reserve = row.cells;
     s.must.push_back({"dense", g.dense_bytes, g.dense_quant, LayerRange{0, c.n_layer}});
