@@ -160,6 +160,9 @@ public:
         auto e = std::make_unique<::mm3::Model>();
         if (!e->load(o, err)) return Status::fail("mm3: " + err);
         for (const std::string& l : e->info_lines()) std::fprintf(stderr, "[mm3] %s\n", l.c_str());
+        // (mm3-joined-144 step 4, unit 8: the switch's load line, as hy4's bind says its own)
+        if (dev_logits_on())
+            std::fprintf(stderr, "[mm3] the logits window stays on the card (SAGUARO_MM3_DEV_LOGITS=1): the picks run there\n");
         if (e->vocab() != (int) spec_.info.vocab || e->seqs() != o.seqs) return Status::fail("mm3: the engine loaded another shape than declared");
         engine_ = std::move(e);
         // (unit 5: the DSpark drafter - the engine's draft behind the host's seat, when the switch is on.  The
@@ -192,8 +195,9 @@ public:
         if (Status s = seat_images(ctx.pictures); !s.ok) return s;
         if (Status s = seat(0, row, (int64_t) ids.size()); !s.ok) return s;
         float* out = nullptr;
+        bool dev = false;
         if (ctx.logits != nullptr)
-            if (Status s = window(*ctx.logits, 1, 1, out); !s.ok) return s;   // (a prefill's ReadCtx window stays width 1)
+            if (Status s = window(*ctx.logits, 1, 1, out, dev); !s.ok) return s;   // (a prefill's ReadCtx window stays width 1)
         engine_->bind(0);
         bind_ring(row);   // (unit 5: the draft's context feed writes the prompt's taps into the conversation's ring)
         std::string err;
@@ -207,7 +211,8 @@ public:
             }
             const size_t m = std::min(step, n - a);
             const bool last = a + m == n && out != nullptr;
-            if (!engine_->forward(ids.data() + a, (int) m, (int) (row.pos + (int64_t) a), last ? 1 : 0, last ? out : nullptr, err))
+            if (!engine_->forward(ids.data() + a, (int) m, (int) (row.pos + (int64_t) a), last ? 1 : 0,
+                                  last ? out : nullptr, err, dev))
                 return Status::fail("mm3: " + err);
         }
         return {};
@@ -227,7 +232,8 @@ public:
         if (drafter_ == nullptr && W != 1)
             return Status::fail("mm3: a step of width " + std::to_string(W) + " needs the DSpark drafter (none here)");
         float* lg = nullptr;
-        if (Status s = window(out.logits, (int) n, W, lg); !s.ok) return s;
+        bool dev = false;
+        if (Status s = window(out.logits, (int) n, W, lg, dev); !s.ok) return s;
         if (drafter_ != nullptr) {
             // (row by row: each row's W tokens at its position, its W logits at its window cell, its ring bound and
             // the engine's sequence bound before the forward whose context feed writes this step's taps to the ring -
@@ -240,7 +246,7 @@ public:
                 engine_->bind((int) r);
                 const int32_t* tok = step.tokens.data() + r * (size_t) W;
                 float* row_out = lg + r * (size_t) W * v;   // (= out.logits.cell_at(r, 0): the host reads it there)
-                if (!engine_->forward(tok, W, (int) step.rows[r].pos, W, row_out, err))
+                if (!engine_->forward(tok, W, (int) step.rows[r].pos, W, row_out, err, dev))
                     return Status::fail("mm3: " + err);
             }
             return {};
@@ -253,7 +259,7 @@ public:
             pos[r] = (int) step.rows[r].pos;
         }
         std::string err;
-        if (!engine_->forward_rows(step.tokens.data(), seq, pos, (int) n, lg, err)) return Status::fail("mm3: " + err);
+        if (!engine_->forward_rows(step.tokens.data(), seq, pos, (int) n, lg, err, dev)) return Status::fail("mm3: " + err);
         return {};
     }
 
@@ -317,11 +323,15 @@ private:
         if (!engine_->set_host_kv(s, caches_.data(), err)) return Status::fail("mm3: " + err);
         return {};
     }
-    // the host's logits window: host memory (the placement's logits_dev -1), rows x width x vocab
-    Status window(const sample::LogitsWindow& w, int rows, int width, float*& out) const {
-        if (w.where == sample::Where::kDevice) return Status::fail("mm3: the logits window is host memory, not a card's");
+    // the logits window: host memory (the placement's logits_dev -1) or - with SAGUARO_MM3_DEV_LOGITS=1 and the
+    // placement's logits_dev naming the head card (mm3-joined-144 step 4, unit 8) - the head card's: rows x width
+    // x vocab either way.  `dev` says which, and the engine's copy follows (mm3_model.cu's chunk_).
+    Status window(const sample::LogitsWindow& w, int rows, int width, float*& out, bool& dev) const {
+        if (w.where != sample::Where::kHost && w.where != sample::Where::kDevice)
+            return Status::fail("mm3: the logits window is host memory or the head card's, not a unified one");
         if (w.rows == nullptr || w.n_rows < rows || w.width != width || w.vocab != (int) spec_.info.vocab)
             return Status::fail("mm3: the logits window does not hold " + std::to_string(rows) + " rows of the vocabulary");
+        dev = w.where == sample::Where::kDevice;
         out = const_cast<float*>(w.cell_at(0, 0));   // (the runtime's buffer, written by the model: ARCH 3.1)
         return {};
     }
