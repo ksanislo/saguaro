@@ -22,6 +22,10 @@ if(MAYA_BUILD_TESTS AND NOT WIN32)
   # the geometry, the parts, the visits' addresses, the placement and the refusals over a synthetic GGUF: no GPU
   add_executable(ik2_host_test tests/ik2_host_test.cpp)
   target_link_libraries(ik2_host_test PRIVATE ik2_model maya_warnings)
+  # (ik2-kvstream-144: the plan check - host_plan.hpp's card_demand over the declared parts, with the window's
+  # cells and the host tier's per-cell bytes booked once; it includes the store's and the picture cache's headers)
+  target_include_directories(ik2_host_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/conv/include
+                                                   ${PROJECT_SOURCE_DIR}/runtime/sched/include)
   add_test(NAME ik2_host_test COMMAND ik2_host_test)
   # a conversation's save and restore through the host's store, in host memory
   add_executable(ik2_store_test tests/ik2_store_test.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
