@@ -1,6 +1,6 @@
 # MiniMax-M3.1-Flash (mm3) on the shared model host
 
-State 2026-12-28: units 1 to 5 are written, not run on a card (see REPORT-mm3-host-143.md, REPORT-mm3-pictures-144.md and REPORT-mm3-dspark-144.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
+State 2026-12-28: units 1 to 5 and 8 are written, not run on a card (REPORT-mm3-host-143.md, REPORT-mm3-pictures-144.md, REPORT-mm3-dspark-144.md and REPORT-mm3-joined-144.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
 `mm3` (`saguaro-model --family mm3 --pack <the pack folder>`: a pack is `mm3.txt` + `tensors.txt` beside the model's files, so
 the family is named, not read from a GGUF header).
 
@@ -10,7 +10,7 @@ the family is named, not read from a GGUF header).
 |---|---|---|
 | `mm3_main.cpp`: stdin protocol, queue, `--parallel` slots, stop / pause / wrap, sampling, DSpark verify, saved chats (`SlotStore`), parks, `INFO` / `VRAM` lines, profile file, `--calibrate-prefill`, `--ppl` | 3,157 | host (`runtime/sched`, `conv`, `serve`, `sample`), except: the two measuring modes (stay in `saguaro-mm3`); DSpark verify is the host's now (unit 5, below); the profile file is the family's (unit 3: loaded from and saved at `quiet()` to the settings' `profile` / `profile_out`) |
 | `mm3_park.hpp`, `mm3_state_gate.hpp`, `mm3_slots.hpp`, `mm3_serve_wire.hpp`, `mm3_sample.hpp`, `mm3_cands.hpp`, `mm3_kv_host_growth.hpp`, `mm3_kv_relief.hpp` | 1,040 | host; they go when `saguaro-mm3` goes |
-| `mm3_model.cu`: load, layer split, residency, pinned pool, promotions, CPU lane calls, the token / window / prompt paths, graphs, card pipeline; and K/V ring, elastic index keys, `state_save`, park jobs | 5,910 | family, through `Options::host_kv`; the second half of the list is the host's and is skipped in that mode |
+| `mm3_model.cu`: load, layer split, residency, pinned pool, promotions, CPU lane calls, the token / window / prompt paths, graphs, card pipeline; and K/V ring, elastic index keys, `state_save`, park jobs | 6,061 | family, through `Options::host_kv`; the second half of the list is the host's and is skipped in that mode |
 | `mm3_kernels.cu`, `mm3_exl3.cu`, `mm3_gguf.cu`, `mm3_gv.cu`, `src/ds4/ds4_iq*` | 7,270 + ds4 | family, called as they are |
 | `mm3_cpu*.cpp`, `mm3_lane_plan.hpp` | 790 | family (CPU lane) |
 | `mm3_tp.cu` (tensor parallel, EXL3 packs, one chat) | 3,530 | unit 7 |
@@ -29,7 +29,9 @@ the family is named, not read from a GGUF header).
   CPU lane, then the files, as today. `give_way` / `take_back` move the coldest experts (needs CUDA's virtual memory; on AMD
   `give_way` answers 0). A card whose experts may be asked back runs no host-free layers and no graphs.
 - Before each call `set_host_kv` seats the rows' memory in the engine's sequence slots; graphs are dropped when an address moved.
-- Logits: the engine reads them to the host, so the window is host memory (`logits_dev` -1) and the host picks.
+- Logits: the engine reads them to the host, so the window is host memory (`logits_dev` -1) and the host picks - unless
+  `SAGUARO_MM3_DEV_LOGITS=1` (unit 8, off until measured): the placement then names the head's card, the host's window and its
+  device picker go there, and the engine's copy stays card to card (`mm3_model.cu`'s `chunk_`).
 
 ## The K/V window (unit 2)
 
@@ -88,12 +90,32 @@ never), as before.  The serve/ switch-over (unit 9) fills the config; until then
   program's DSpark loop runs (`mm3_main.cpp`'s rounds).  Without the drafter the step is width 1 and the batched path serves it as
   before.  `settle()` returns once the ring write behind a step is done, so the host may move, copy or free the ring without racing
   the card.
-- Known card-run checks: the ring is recurrent (`rewind` 0), so a checkpoint or a saved chat rolled back past the reply start
-  rebuilds the draft state rather than reading it - the ring's 64-token slack could serve a few positions back, left for a measured
-  card.  And the draft's taps are written on the head card's stream: a tap layer off the head copies its output rows there
-  (`copy_peer`), and the context feed is enqueued after an all-device sync, so `settle()` is the host's sync point before the ring
-  moves - a card run with concurrent rows must check a step's bind / feed does not interleave with a neighbour's decode on the
-  head's stream (the old program was single-threaded).
+- The ring is carried whole by every move - park, restore, the checkpoint and the undo (the store's fixed-part paths; pinned by
+  `mm3_spec_test`'s `test_ring_moves`) - so a rolled-back chat's ring is exactly what it was and there is no window where drafts
+  are off for one.  `rewind` 0 stands until a measured card says the ring's 64-token slack could serve a few positions back.
+- The draft's taps are one engine-wide buffer: a tap layer off the head writes them on its own device's stream (`copy_peer`) while
+  the previous forward's feed reads them on the head's stream.  The feed's event orders that - `feed_ev`, recorded on the head's
+  stream after every feed (succeeded or not) and waited on every tap device's stream at the top of the next forward
+  (`mm3_model.cu`'s `chunk_`; the race the dspark report left open, mm3-joined-144 step 1).  The rest of the ordering is the
+  host's one engine thread - every prefill, decode, read and propose runs on the loop's thread even with a picture's encode going
+  beside (pinned by `host_pictures_test`'s `engine_threads_case`) - and a card run with concurrent rows must still check it holds.
+
+## Logits on the head's card (unit 8, mm3-joined-144 step 4)
+
+- The switch: `SAGUARO_MM3_DEV_LOGITS=1` (only 1; `mm3_spec.hpp`'s `dev_logits_on()`, as hy4's unit 2).  Off until measured on a
+  card: the window in host memory, the picks on the host, as every unit before had it.
+- On: `describe()` names the head card (the last stage's, where the head's rows and the draft are) as the placement's
+  `logits_dev`, with the note saying so.  The host's side needed no change - `host_main.cpp` takes `head_dev` from that
+  declaration on a device seat, `host_loop.cpp` allocates the window on `head_dev` and sets its `where` to `kDevice` with it, and
+  the device picker runs there (unless `--pick host`).  The family's `window()` takes `kDevice` as well as `kHost` (a unified
+  window is still refused by name) and says which it is; `bind()` says the switch's load line.
+- The engine's side: `Model::forward` / `forward_rows` take `logits_dev` (default false - every other caller untouched) and
+  `chunk_`'s head copy stays card to card (`cudaMemcpyDeviceToDevice` on the head's stream, both the fast head's GEMV path and
+  the `kHeadRows`-blocked path), ordered before the call returns by the all-device sync below it.  Host memory keeps the pinned
+  staging buffer, the sync and the host's memcpy, byte for byte as before.  The tensor-parallel path refuses the switch by name
+  (its copies go to the host), and the family refuses tensor parallel anyway.
+- The declaration is pinned by `mm3_spec_test`'s `test_dev_logits`; the card-to-card copy and the picker's run are the card's
+  side, in the list below.
 
 ## What the host lacks for this model
 
@@ -112,14 +134,79 @@ never), as before.  The serve/ switch-over (unit 9) fills the config; until then
 
 ## Units left, in order (each buildable alone)
 
-2. **K/V window**: written, see below.
+2. **K/V window**: written, see above.
 3. **Learned expert profile**: written (unit 3): load / save in the family (`quiet()` saves to the settings' `profile_out`,
-   atomically, when routings moved), items 1 and 2 above in the host (item 2 closed by `ModelConfig::settings`).
+    atomically, when routings moved), items 1 and 2 above in the host (item 2 closed by `ModelConfig::settings`).
 4. **Pictures**: written (unit 4), see above: `Vision` behind `vision::Tower`, its room from the engine's lender; `set_images`
-   from `ReadCtx::pictures`.  Not run on a card.
+    from `ReadCtx::pictures`.  Not run on a card.
 5. **DSpark**: written (unit 5), see above: its ring as a state part, `propose()` over `draft()`, steps of width > 1 row by row
-   through `forward()`.  Not run on a card.
+    through `forward()`.  Not run on a card.
 6. **Several stages at once**: `lanes()` / `begin()` / `finish()` over `pipe_tick`, and a read beside steps. ~800 lines.
 7. **Tensor parallel** (`mm3_tp.cu`): needs its K/V shards as parts. ~2,000 lines.
-8. **Logits on the head's card** with the device picker. ~150 lines.
+8. **Logits on the head's card**: written (unit 8), see above: `SAGUARO_MM3_DEV_LOGITS=1` (off until measured), the placement's
+    `logits_dev` naming the head's card, the family's window taking it and the engine's copy staying card to card.  Not run on a
+    card.
 9. The switch-over in `serve/` and `families/minimax.py` after the card gates; then the host's half of `src/mm3` is deleted.
+
+## The card tests, in order (smallest machine first)
+
+One machine has held this model: mangonel, 4 x T4 (sm_75); hold the cards first (`tools/card_hold.py`).  `P=/opt/llm/models/MiniMax-M3.1-Flash-Maya-S/pack`,
+32K context unless a step says otherwise, and the learned profile at `/opt/llm/saguaro/data/expert-profile-mm3.bin`.  None of
+these commands was run - the branch had no card.  The smallest machine that holds the model goes first: try one card with
+`--devices 0 --max-context 8192` (the dspark report's fallback), else two, else the four.  This engine is not bit-repeatable:
+where a step compares two runs, run the reference twice and compare against that spread.
+
+1. **Drafts on / off, and the old program** (unit 5's gates, still open; the dspark report's list).  Drafts on:
+
+       SAGUARO_MM3_PROFILE=/opt/llm/saguaro/data/expert-profile-mm3.bin build-host/saguaro-model --family mm3 --pack $P \
+         --devices 0,1,2,3 --parallel 1 --max-context 32768 --chunk 1024 --draft 6 --serve
+
+   Reference A - the same host, drafts off:
+
+       build-host/saguaro-model --family mm3 --pack $P --devices 0,1,2,3 --parallel 1 --max-context 32768 --chunk 1024 --serve
+
+   Reference B - the old program with DSpark:
+
+       build-host/saguaro-mm3 --pack $P --gpus 0,1,2,3 --max-context 32768 --chunk 1024 --kv-streaming off --dspark on
+
+   Pass: the load finishes and each card's used memory is at most the plan's figure (`--plan`, the same flags with `--draft 6`);
+   the head card carries about 2414.74 MiB more work than the drafts-off plan and the ring part is booked per chat (40.62 MiB);
+   the drafts-on answer reads correctly and its first 32 tokens match Reference A within that spread, and match Reference B
+   within it; `--parallel 2` with two chats answers both correctly, and one chat parked in mid-answer and brought back keeps its
+   draft state (the ring is its state part, carried whole, `settle()` having ordered the write).
+
+2. **The logits window on the card** (unit 8; the same machine and flags as step 1's drafts-on run, plus the switch):
+
+       SAGUARO_MM3_DEV_LOGITS=1 SAGUARO_MM3_PROFILE=/opt/llm/saguaro/data/expert-profile-mm3.bin \
+         build-host/saguaro-model --family mm3 --pack $P \
+         --devices 0,1,2,3 --parallel 1 --max-context 32768 --chunk 1024 --draft 6 --serve
+
+   Pass: the load line "the logits window stays on the card (SAGUARO_MM3_DEV_LOGITS=1): the picks run there" and the placement's
+   note say it; the picks run on the card (the device picker); the greedy tokens match step 1's drafts-on run within its spread
+   (the copy is the same bytes either way) and the acceptance rate stands; no CUDA error on stderr.
+
+3. **The vision lender** (unit 4's known check; one card holds it): a picture chat beside text chats, the lender's room forced:
+
+       SAGUARO_MM3_VISION_LEND=1 build-host/saguaro-model --family mm3 --pack $P \
+         --devices 0 --max-context 8192 --parallel 2 --serve
+
+   with one chat carrying a picture (an IMG1 blob, `serve/img1.py`'s layout) that asks about its content, and the other a text
+   chat.  Pass: the picture's answer reflects the picture (the rows are the picture's - a question the picture answers, asked of
+   it), the text chat's tokens match its run without the lender within its spread, the encode runs on the card (no CPU-path
+   refusal), and neither chat hangs or ends in error.
+
+4. **The taps' order under concurrent rows** (mm3-joined-144 step 1; two cards or more - a tap layer off the head is what the
+   race needs): the drafts-on run of step 1 with two chats decoding at once, on two cards so the layer split puts tap layers on
+   both:
+
+       SAGUARO_MM3_PROFILE=/opt/llm/saguaro/data/expert-profile-mm3.bin \
+         build-host/saguaro-model --family mm3 --pack $P \
+         --devices 0,1 --parallel 2 --max-context 8192 --chunk 1024 --draft 6 --serve
+
+   Pass: both chats' answers read correctly; the draft acceptance rate matches the one-chat run's (a taps buffer read mid-feed
+   would show as a collapsing acceptance rate or garbled drafts); no hang, no CUDA error on stderr.
+
+5. **The whole join** (this branch's premise end to end; two cards or more): several chats decoding with drafts, a long read
+   going on beside them, a picture chat among them - the load of step 4 with `--parallel 3` or more and the requests arriving
+   together.  Pass: every chat finishes; each chat's greedy tokens match its solo run within its spread; the loop's per-step lines
+   show the chats' steps and the read interleaving; no error lines on stderr.
