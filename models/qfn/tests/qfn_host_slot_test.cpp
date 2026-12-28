@@ -136,6 +136,14 @@ int main() {
     check(L.z.gst_at((size_t) L.gdn) == spec.state[kGdn].fixed_bytes, "the recurrences and histories fill their part");
     check((size_t) L.qsa * 4 * me::HostSlotSizes::kTailRow == spec.state[kTail].fixed_bytes, "the tails and dead keys fill theirs");
     check(g.idx_block == me::kTailCells && g.idx_key_dim == me::kTailDim, "the indexer's block and key");
+    check(L.z.gst == me::gst_bytes((int) g.ssm_v_heads) && L.z.hist == me::hist_bytes((int) g.ssm_conv_channels), "the window's own sizes are the parts'");
+    {   // a model of another shape is refused at the load, whichever figure differs
+        const int H = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
+        check(me::state_shape_fits(g, H, C) && !me::state_shape_fits(g, H + 16, C) && !me::state_shape_fits(g, H, C + 2048), "this shape fits, by heads and channels");
+        auto a = g, b = g, c = g, d = g;
+        a.ssm_state_size *= 2, b.ssm_d_conv += 1, c.idx_block *= 2, d.idx_key_dim *= 2;
+        for (const auto& x : {a, b, c, d}) check(!me::state_shape_fits(x, H, C), "another state, history, block or key does not");
+    }
     check((size_t) L.qsa * me::HostSlotSizes::kTailRow / 4 == spec.state[kPooled].bytes_per_cell, "a pooled row a block");
 
     // ---- a save names the values' order, and only where a build has its own
