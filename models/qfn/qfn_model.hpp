@@ -77,6 +77,10 @@ public:
     void quiet() override;
     int64_t progress() const override;
     void stalled() override;
+    // A device fault the engine goes on over (Model::recovers()/after_fault(); qwen-after-fault-144): the engine lets
+    // go of every step and read under way and the memory seat takes work again, so the other chats go on.
+    bool recovers() const override;
+    saguaro::model::Status after_fault(const std::function<bool()>& recover) override;
 
     // The family's declaration (the geometry the pack gave; qfn_spec.hpp).
     const Geometry& geometry() const;
