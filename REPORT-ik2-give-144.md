@@ -47,7 +47,10 @@ the engine; `qfn_host_engine.cpp:415,420` give through the card's evictor and ta
 `qfn_expert_host.cpp:219` gives whole VMM-range granules (`ev->give_chunks`) - ik2's give is the same shape over
 the pool ranges. NemoChonk: `nc_model.cpp:2995` gives whole chunks coldest-first and invalidates the captured
 graphs (`graph_cache_.invalidate()`, nc_model.cpp:3012) - ik2's `hosted_drop_all` is the equivalent, and
-`nc_model.cpp:3024` takes back. NemoChonk's RAM tier: `nc_experts.cpp:870` `give_ram` -> `tier_->give_way`.
+ `nc_model.cpp:3024` takes back. NemoChonk's RAM tier: `nc_experts.cpp:870` `give_ram` -> `tier_->give_way`.
+ Glimmer: `glm_model.cpp:627` gives the card's held slots back newest-first (`dev_free` per held slot, the room
+ given so far is the answer) and `glm_model.cpp:645` takes them back - ik2's give / take over the pool ranges is
+ the same shape at the tier's level.
 
 **Shared parts used instead of new ones:** the pools' `vmm::Range` and `pool_vmm_open` (step 2), the
 give-back's all-streams wait (step 3), the host's `CardBudget` give-way wiring and `Model::give_way/take_back`
