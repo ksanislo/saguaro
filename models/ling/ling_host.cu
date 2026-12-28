@@ -245,7 +245,10 @@ public:
         if (chunk.empty()) return {};
         return run(row, (int64_t) chunk.size(), [&]() -> int64_t {
             if (const Status s = set_pictures(ctx); !s.ok) throw std::runtime_error(s.message);
-            const float* lg = engine_->prefill(chunk.data(), (int) chunk.size(), (int) row.pos);
+            engine_->host_yield(ctx.yield);
+            std::function<bool(int, int)> told;
+            if (ctx.read_to) told = [&](int done, int) { return ctx.read_to(done), true; };
+            const float* lg = engine_->prefill(chunk.data(), (int) chunk.size(), (int) row.pos, nullptr, told);
             const int64_t done = engine_->host_read();
             if (ctx.logits && done == (int64_t) chunk.size()) copy_logits(lg, *ctx.logits, 0, 0);
             return done;
@@ -439,6 +442,10 @@ public:
     spec::ModelDrafter* drafter() override { return drafter_.get(); }
 
     // Two or more cards take turns on a chunk's blocks: enough of them that the later cards are not idle.
+    // A chat alone reads in long calls: the engine keeps the K/V it expanded for the earlier blocks only within a call
+    // (43K tokens on a T4: 88 s in calls of 1024, 81 s whole).  It gives way at the next block; a point a call's end.
+    int64_t lone_read() const override { return std::max<int64_t>(kPointEvery, read_chunk()); }
+    bool reads_yield() const override { return true; }
     int read_chunk() const override { return shape_.devices.size() > 1 ? shape_.chunk * 2 * (int) shape_.devices.size() : shape_.chunk; }
 
     // (ling-batch-144 step 3) Reads beside answers by the host's turn rules: the engine binds one state a call,
