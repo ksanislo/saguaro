@@ -16,7 +16,7 @@ CPU-side work only so far: no card has run any of this.
 | `ling_gguf.hpp`: file set and geometry | the family (`models/ling/ling_spec.hpp` reads the same code) |
 | `ling_model.cu`: load, layer split, read pipeline, step, expert pool, CPU lane | the family, by calling `ling::Model` (`models/ling/ling_host.cu`); no second copy of a kernel |
 | `ling_kernels.cu` 2,983 lines | the family, unchanged |
-| `ling_drafting.hpp`, `Model::mtp_*`, `step_window`: the MTP drafter | not on the host yet (unit 3) |
+| `ling_drafting.hpp`, `Model::mtp_*`, `step_window`: the MTP drafter | not on the host yet (unit 4) |
 | `ling_vision.cu`: the picture tower | not on the host yet (unit 5) |
 | `ling_parity.*`: file and kernel checks | stays with `saguaro-ling` |
 
@@ -80,6 +80,17 @@ pictures, a step wider than one token a row.
 | `pool_give_gpu`, `pool_take_gpu` | `Residency` with the pool as its `Mover` |
 
 ## 3. What the host lacks for Ling
+
+From the user's side the host path cannot do two things `saguaro-ling` does today - pictures and drafts. Both are
+refused by name at the switch (`serve/families/ling.py`), never dropped in silence, and the jobs that fill them are
+units 5 and 4 below. The rest of this section is speed or robustness - nothing a user would name as a missing feature.
+
+| feature | `saguaro-ling` | host (today) | job |
+|---|---|---|---|
+| **Pictures** - `--mmproj` and the vision flags | reads them: `ling_vision.cu`'s tower encodes a picture with its 3-axis positions | refused by name: `--mmproj` / `--vision` / `--image` ("the model host serves no Ling pictures yet") | unit 5 - pictures through the host's tower lending |
+| **Drafts** - MTP speculative decoding | `--drafting mtp` / `--mtp` / `--spec-k`: the MTP drafter (`ling_drafting.hpp`) drafts the tokens, `step_window` verifies them | one token a step; `--mtp`, `--spec-k` over 0 and `--drafting mtp` are refused by name ("the model host serves no Ling drafts yet"), and `--drafting off` / `auto` is taken but resolves to none | unit 4 - drafter: two parts, `ModelDrafter`, windows |
+
+The gaps in detail:
 
 1. **Giving RAM back.** The experts' RAM is booked at the load and stays: parked chats that need more go to the session
    files. The shared RAM store gives way by expert; Ling gets that by moving onto it.

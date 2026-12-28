@@ -235,12 +235,18 @@ def _sampling_kv(sampling: dict, stop_ids) -> dict:
             kv["top_k"] = tk if 1 <= tk <= 64 else 64
     pens = {"repetition_penalty": "penalty_repeat", "frequency_penalty": "penalty_freq",
             "presence_penalty": "penalty_present"}
+    # penalty_last_n=0 is llama.cpp's "no penalties at all" (docs/SETTINGS.md's Repetition penalties), and the line
+    # driver sends no penalty key for it (StrataEngine.penalty_keys, serve/server.py): this table sends none either,
+    # so the same request gets the same answer on the host as on the engine (ling-server-144 step 2)
+    n0 = sampling.get("penalty_last_n")
+    no_pen = isinstance(n0, int) and not isinstance(n0, bool) and n0 == 0
     on = False
-    for k, w in pens.items():
-        v = sampling.get(k)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != (1.0 if k == "repetition_penalty" else 0.0):
-            kv[w] = float(v)
-            on = True
+    if not no_pen:
+        for k, w in pens.items():
+            v = sampling.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != (1.0 if k == "repetition_penalty" else 0.0):
+                kv[w] = float(v)
+                on = True
     if on:
         n = sampling.get("penalty_last_n")
         if isinstance(n, int) and not isinstance(n, bool) and n > 0:
