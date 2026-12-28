@@ -40,10 +40,10 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_draft_test PRIVATE glm_model maya_warnings)
   add_test(NAME glm_draft_test COMMAND glm_draft_test)
 
-  # the batched drafts' rule (src/core/glm_draft_batch.hpp, PLAN-glm-draft-batch-144 item 1): which of a step's
-  # conversations the host drafts together, the group and slot of the NextN block's draft buffers each takes, and
-  # why each one left out sits out - the rule the engine's host_draft_batch_run runs, pure host C++ (no GPU, no
-  # engine, no pack)
+  # the batched drafts' rule (src/core/glm_draft_batch.hpp, PLAN-glm-draft-batch-144 items 1 and 3): which of a step's
+  # conversations the host drafts together, the group and slot of the NextN block's draft buffers each takes, why each
+  # one left out sits out, and that the window-cache fill reads no picture rows - the rule the engine's
+  # host_draft_batch_run runs, pure host C++ (no GPU, no engine, no pack)
   add_executable(glm_draft_batch_test tests/glm_draft_batch_test.cpp)
   target_include_directories(glm_draft_batch_test PRIVATE ${PROJECT_SOURCE_DIR}/src/core)
   target_link_libraries(glm_draft_batch_test PRIVATE maya_warnings)
