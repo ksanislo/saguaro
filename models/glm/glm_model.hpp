@@ -3,7 +3,9 @@
 // read, a step of one token a row (all rows together, a lane a card: the next group starts while later cards still work
 // on the one before), the expert pool giving way, and - when the config wants them (ModelConfig::draft) and the pack
 // carries the NextN block - the verify windows and the block's drafts (Model::drafter() over host_draft_run, the kept
-// rows through Model::keep). Refused by name: pictures, EXL3 packs. docs/design/GLM-ON-HOST.md has the rest, in order.
+// rows through Model::keep). A read runs beside the steps on the prompt path's View (Model::read_begin, unit 7: the
+// run on a thread of its own, the row's mark written at its end). Refused by name: pictures, EXL3 packs.
+// docs/design/GLM-ON-HOST.md has the rest, in order.
 #pragma once
 
 #include "saguaro/model/model.hpp"
@@ -19,6 +21,12 @@ public:
     ~GlmModel() override;
     Status bind(const BindInput& in) override;
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override;
+    // A read under way beside the steps (unit 7): prefill() cut in two - the read on the prompt path's View, on a
+    // thread of its own, while the steps go on; read_finish() waits for it and carries its Status
+    bool reads_beside() const override;
+    Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override;
+    bool read_landed() override;
+    Status read_finish() override;
     Status decode(const Step& step, StepOut& out) override;
     int lanes() const override;
     Status begin(int lane, const Step& step, StepOut& out) override;
