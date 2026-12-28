@@ -2285,7 +2285,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         why = QF.unsupported(QF.best_gpus(usable) or usable or found,   #  and only for a PC that cannot run at all
                              mem_gb()[0])                      #  (below the true minimum), priced on the cards the
         if why:                                                #  picker could take at all: the same cc filter
-            fail(why)                                          #  choose_gpus applies (a card below MIN_CC cannot
+            fail(why, "a PC with more RAM / VRAM, or another model")   #  choose_gpus applies (a card below MIN_CC cannot
                                                                #  be named by --gpus either) and the layout
                                                                #  best_gpus would take; --gpus is guarded on the
                                                                #  chosen cards below)
@@ -2314,7 +2314,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if family == "qfn":                                # (the cards picked: above the true minimum - --gpus can
         why = QF.unsupported(chosen, mem_gb()[0])      #  name a small card the picker would not take)
         if why:
-            fail(why)
+            fail(why, "a PC with more RAM / VRAM, or another model")   # (setup-hunt-144: the way out beside the
+                                                               #  numbers, as the first refusal above and step 2
+                                                               #  say it)
     archs = sorted({int(g["arch"]) for g in chosen})
     if getattr(a, "cuda_arch", None):        # (#1 item 9: name the architectures instead of the cards' own -
         cards = archs                        #  cross-builds, or a card whose compute_cap nvidia-smi misreports)
