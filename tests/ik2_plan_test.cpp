@@ -335,6 +335,48 @@ int main() {
                "a take commits a pool back to its first size and its slots");
     }
 
+    // ik2-chats (item 4): the joined step's expert plan over several chats' rows - the rounds cut the rows so
+    // that a round's picks (rows x K) stay within the fetch list's kOffMaxK, whole rows a round, at least one;
+    // a geometry whose one row's K picks are past the cap cannot run the joined path (the rows run one after
+    // another, as before).
+    {
+        const int cap = 64;   // k::kOffMaxK: the fetch list's entries (ik2_off.cuh)
+        // Inkling 2 Mini: 8 rows x 8 picks = 64 - the whole step in one round.
+        expect(par_join_rows_per_round(8, 8, cap) == 8, "8x8: the whole step in one round");
+        expect(par_join_rounds(8, 8, cap) == 1, "8x8: one round");
+        expect(par_join_rows_per_round(3, 8, cap) == 3, "3 rows: all in one round");
+        expect(par_join_rounds(3, 8, cap) == 1, "3 rows: one round");
+        expect(par_join_rows_per_round(1, 8, cap) == 1, "1 row: its own round");
+        // more picks than the cap: whole rows a round, every round within it
+        expect(par_join_rows_per_round(8, 16, cap) == 4, "8x16: 4 rows a round");
+        expect(par_join_rounds(8, 16, cap) == 2, "8x16: two rounds");
+        expect(par_join_rows_per_round(8, 64, cap) == 1, "8x64: one row a round");
+        expect(par_join_rounds(8, 64, cap) == 8, "8x64: eight rounds");
+        expect(par_join_rows_per_round(7, 64, cap) == 1, "7x64: one row a round");
+        expect(par_join_rounds(7, 64, cap) == 7, "7x64: seven rounds");
+        // one row's picks past the cap: the geometry cannot run the joined path
+        expect(par_join_rows_per_round(8, 65, cap) == 0, "K past the cap: no round");
+        expect(par_join_rounds(8, 65, cap) == 0, "K past the cap: no rounds");
+        // not-positive figures
+        expect(par_join_rows_per_round(0, 8, cap) == 0 && par_join_rounds(0, 8, cap) == 0, "no rows: no rounds");
+        expect(par_join_rows_per_round(8, 0, cap) == 0 && par_join_rounds(8, 0, cap) == 0, "no picks: no rounds");
+        expect(par_join_rows_per_round(8, 8, 0) == 0 && par_join_rounds(8, 8, 0) == 0, "no cap: no rounds");
+        // the invariant over the grid: every row in some round, no round's picks past the cap, at least one row
+        for (int T = 1; T <= 8; ++T)
+            for (int K = 1; K <= 80; ++K) {
+                const int r = par_join_rows_per_round(T, K, cap);
+                const int rounds = par_join_rounds(T, K, cap);
+                if (K > cap) {
+                    expect(r == 0 && rounds == 0, "K past the cap: refused");
+                    continue;
+                }
+                expect(r >= 1 && r <= T, "at least one row, at most T");
+                expect(rounds * r >= T && (rounds - 1) * r < T, "the rounds cover every row");
+                expect(r * K <= cap, "no round's picks past the cap");
+                expect(rounds == (T + r - 1) / r, "the rounds' count");
+            }
+    }
+
     std::printf("ik2_plan_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }
