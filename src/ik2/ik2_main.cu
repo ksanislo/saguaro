@@ -156,17 +156,18 @@ namespace k = ik2::k;
 struct HostedLoadError { std::string what; };
 std::function<bool(std::vector<ik2::host::HostLayer>&, std::string&)> g_hosted_experts;
 size_t g_hosted_keep = 0;
-// (ik2-give, unit 3 step 1: the state at the load's cells (Config::keep_now) - what the offload path's cache is
-// sized with when SAGUARO_IK2_HOST_GIVE is on; the chats' growth takes the rest back through hosted_give)
-size_t g_hosted_keep_now = 0;
-// (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE=1, hosted only - the offload tier's pools stand on reclaimable ranges
-// and give way to the conversations.  OFF until measured on a card (ref/RULES.md); one line at the load says it
-// is on.  Set at the load, read by the sizing, the pool opens and hosted_give / hosted_take)
-bool g_host_give = false;
-// (the dynamic cache's ghost window multiple, kept for the refresh after a give / take: ghost_win = n * it)
-int g_dc_gmult = 2;
 thread_local bool g_hosted_load = false;   // (the engine's thread while it loads: a refusal goes back to the host)
 #endif
+// (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE=1, hosted only - the offload tier's pools stand on reclaimable ranges
+//  and give way to the conversations.  OFF until measured on a card (ref/RULES.md); one line at the load says it
+//  is on.  Declared beyond the HOSTED guard because the pool planning reads it on every build; only the hosted
+//  load ever sets it.)
+bool g_host_give = false;
+// (ik2-give, unit 3 step 1: the state at the load's cells (Config::keep_now) - what the offload path's cache is
+//  sized with when SAGUARO_IK2_HOST_GIVE is on; the chats' growth takes the rest back through hosted_give)
+size_t g_hosted_keep_now = 0;
+// (the dynamic cache's ghost window multiple, kept for the refresh after a give / take: ghost_win = n * it)
+int g_dc_gmult = 2;
 [[noreturn]] inline void fatal_exit() {
     std::fflush(stderr);
 #ifdef SAGUARO_IK2_HOSTED
@@ -1505,6 +1506,10 @@ struct ExpertCache {
         //  (kv_take); hruns keeps the pinned host RAM the demoted experts' bytes rest in, so their slots'
         //  table entries can point at them and their picks still run, over the bus)
         ik2::vmm::Range resv;
+        // (ik2-give, unit 3: the pool's size at the load - what a take commits back to (first_mapped, 0 on a pool
+        // whose range did not open) and the slots it comes back up to (n_first).  Set after the range opens.)
+        size_t first_mapped = 0;
+        int n_first = 0;
         std::vector<uint8_t*> hruns;
         std::vector<int> owner;         // slot -> expert idx (l * E + e), -1 if free
         std::vector<uint64_t> used;     // slot -> last tick
@@ -1736,6 +1741,8 @@ struct ExpertCache {
                                  pi, verr.c_str());
             }
             if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+            P.n_first = P.n_slots;   // (ik2-give, unit 3: the load's size - a take commits back to it)
+            P.first_mapped = P.resv.base ? P.resv.mapped : 0;
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -1910,6 +1917,8 @@ struct ExpertCache {
                                  p, verr.c_str());
             }
             if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+            P.n_first = P.n_slots;   // (ik2-give, unit 3: the load's size - a take commits back to it)
+            P.first_mapped = P.resv.base ? P.resv.mapped : 0;
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -14496,12 +14505,42 @@ int main(int argc, char** argv) {
     // (the card row 11-29, b4: on an elastic VMM start the pools stand on growable address ranges, so a context
      //  that grows past the committed start step can take their tails back for its chunks (kv_take); the plain
      //  layouts - no elastic start, the offload tier with its own lending machinery, split experts (--tp), two
-     //  GPUs - keep the cudaMalloc pools and the grow's old behaviour)
-    EC.pools_vmm = g_kv_vmm && d == 0 && !g_off_want && !dual() && !g_tp;
+     //  GPUs - keep the cudaMalloc pools and the grow's old behaviour.  ik2-give, unit 3 step 2: with
+     //  SAGUARO_IK2_HOST_GIVE the offload path's pools stand on ranges too - hosted only, the dynamic cache -
+     //  so hosted_give can return whole units to the driver as the chats grow)
+    EC.pools_vmm = (g_kv_vmm && d == 0 && !g_off_want && !dual() && !g_tp)
+                || (g_host_give && g_off_want && g_off_dynamic && d == 0 && !dual() && !g_tp);
     // (a Strata pack whose experts all stay in VRAM: each expert packed in a pool of its own size)
     const bool packed = S.sv && !g_off_want && !dual() && !g_tp && EC.init_packed(M.L, c.n_layer, c.E, budget);
     if (!packed)
         EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, tier_budget, off_value.empty() ? nullptr : &off_value, c.core0, c.core1, c.n_pass);
+#ifdef SAGUARO_IK2_HOSTED
+    if (g_host_give && g_off_want && g_off_dynamic && d == 0 && !EC.pools.empty()) {
+        // (ik2-give, unit 3 step 2: one pool whose range did not open - the switch goes off for this load and the
+        //  cache is sized with `keep` again, before any expert is copied: the pools are released and planned at
+        //  the old budget.  A give that could only move some pools is a give the host's budget cannot book.)
+        bool all_range = true;
+        for (const auto& P : EC.pools)
+            if (P.resv.base == 0) all_range = false;
+        if (!all_range) {
+            g_host_give = false;
+            for (auto& P : EC.pools) {
+                if (P.resv.base) P.resv.close();
+                else if (P.data) cudaFree(P.data);
+                P.data = nullptr;
+            }
+            EC.pools.clear();
+            CU(mem_info(&fr, &tot));
+            fr -= std::min(fr, g_hosted_keep);
+            const size_t budget2 = std::min((size_t) (cache_gb * 1073741824.0),
+                                            fr > room + g_lookup_room ? fr - room - g_lookup_room : (size_t) 0);
+            maya::platform::protocol_printf("NOTE saguaro ik2: the offload tier's pools would not all stand on reclaimable ranges - "
+                        "SAGUARO_IK2_HOST_GIVE is off for this load and the cache is sized with the full context's state\n");
+            EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget2, off_value.empty() ? nullptr : &off_value,
+                    c.core0, c.core1, c.n_pass);
+        }
+    }
+#endif
     if (g_off_want && d == 0) g_lend.value = off_value;
     maya::platform::protocol_printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
                 EC.pools.size(), EC.total_bytes() / 1073741824.0, now() - t_start);
