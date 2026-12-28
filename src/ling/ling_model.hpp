@@ -27,6 +27,7 @@
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
+#include "saguaro/mem/backend.hpp"
 
 namespace saguaro::mem {
 struct HostBook;   // (the host's RAM book: its ledger and its free RAM - model.hpp's BindInput::ram)
@@ -403,6 +404,7 @@ private:
         uint8_t* host_blobs = nullptr;
         size_t host_bytes = 0;
         bool host_pinned = false;
+        bool tier_pinned = false;                 // (host_state: the store's copies are pinned, fl.hptr names them)
         bool host_registered = false;
         bool host_nohuge = false;
         int n_res = 0;
@@ -634,6 +636,7 @@ private:
     sys::RestoreExpect restore_expect_;
     std::unique_ptr<hy4::Lane> lane_;
     std::vector<std::unique_ptr<sys::DirectGgufReader>> ssd_readers_;   // one a shard
+    std::unique_ptr<saguaro::mem::Backend> tier_pins_;   // (the tiers' pinned memory; outlives tier_)
     std::unique_ptr<HostExpertTier> tier_;   // (host_state: the experts' tiers on the shared expert code)
     std::unique_ptr<saguaro::experts::Residency> res_;   // (host_state: the pool's give-way / take-back decided by the shared policy, unit 3 step 3)
     std::vector<Gpu> gpus_;
@@ -757,6 +760,9 @@ private:
     size_t kv_drop_conv(Gpu& gp, int conv);       // kv-priority: a parked conversation's trunk span gives way (the
                                                   //  drafter pair is kept - it has no restore point); records the eviction
     void kv_conv_advance(int64_t tok_end);       // every entry that writes cache rows: back, raise rope, track hi
+    int tables_from_card(Gpu& gp);
+    void seed_residency();
+    void residency_from_card(Gpu& gp);
     size_t pool_give_gpu(Gpu& gp, size_t need_b);   // unback expert-slot granules (host/SSD copies exist); graphs off
     bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
     static void graph_set_drop(Gpu::GraphSet& gs);
