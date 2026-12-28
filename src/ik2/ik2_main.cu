@@ -18430,10 +18430,35 @@ void hosted_rollback(Model& M, const std::vector<ik2::host::VisitState>& st, int
     }
 }
 
+// (ik2-pictures-144) the call's pictures seated for the engine's g_img (ik2_host.hpp's Row::pics): each
+// picture's rows copied into g_img.rows - the GENI path's own shape (ik2_main.cu:2399's Pictures) - and
+// row_at over the positions they cover, so place_pictures (:2446) and the single-token guards (:10168,
+// :10348, :10363) read them as they read the GENI path's.  Positions outside the seated spans read -1 (a
+// token), as row_at does past the GENI prompt.  The rows are the host's (the encoded file outlives the read,
+// model.hpp:320) and the call runs to the end before the family lets them go: the copy is the call's own.
+void hosted_seat(Model& M, const ik2::host::Row& R) {
+    g_img.clear();
+    if (R.pics.empty()) return;
+    const size_t C = M.c.C;
+    int64_t end = 0;
+    size_t total = 0;
+    for (const auto& p : R.pics) end = std::max<int64_t>(end, p.pos + p.n), total += (size_t) p.n;
+    g_img.rows.resize(total * C);
+    g_img.row_at.assign((size_t) end, -1);
+    int r = 0;
+    for (const auto& p : R.pics) {
+        std::memcpy(g_img.rows.data() + (size_t) r * C, p.rows, (size_t) p.n * C * 4);
+        for (int t = 0; t < p.n; ++t) g_img.row_at[(size_t) p.pos + t] = r + t;
+        r += p.n;
+    }
+    g_img.n = (int) total;
+}
+
 // row r's tokens through forward(), its last token's logits where wanted; false: stopped between two passes
 bool hosted_row(Model& M, HostedCall& c, size_t r) {
     const auto& R = c.rows[r];
     if (c.stop && c.stop->load(std::memory_order_relaxed)) return false;
+    hosted_seat(M, R);   // (ik2-pictures-144) this row's pictures for this call's passes - none for a text read
     hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
     if (R.pos == 0) hosted_clear_convs(M, *R.st);
     // (ik2-joined: a width-1 step (or a read) whose pos falls inside the conversation's last verify window has its
@@ -18478,6 +18503,7 @@ bool hosted_row(Model& M, HostedCall& c, size_t r) {
 
 // several rows of one token each in one pass (par_step): one GPU that holds every expert
 void hosted_par(Model& M, HostedCall& c) {
+    g_img.clear();   // (ik2-pictures-144) a decode's rows carry no pictures: the last read's rows are its no more
     const int T = (int) c.rows.size();
     const uint64_t since = g_htick + 1;
     std::vector<std::pair<int, int>> by;   // (par_step takes its rows by slot)
@@ -18553,6 +18579,9 @@ void host_recs(Model& M) {
 //  (off_cache_plan over g_offs.host), the fallback's the ExpertCache's (copy_in - the drive's miss branch under
 //  SAGUARO_IK2_HOST_DRIVE, ik2_main.cu:2057).)
 void hosted_window(Model& M, HostedCall& c) {
+    g_img.clear();   // (ik2-pictures-144) a verify window is a decode's: its token-path fallback runs forward(),
+                     // which reads g_img - the last read's rows must not be there for it (hosted_row seats a
+                     // read's own; a window carries none)
     const int V = M.c.n_vocab;
     std::vector<float> lo;
     const bool graph = g_graph;

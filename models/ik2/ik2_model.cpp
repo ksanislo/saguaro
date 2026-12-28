@@ -108,7 +108,7 @@ bool Ik2Model::drive_source(::ik2::host::DriveSource& ds, std::string& why, mem:
 #endif
 
 Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w,
-                     const std::atomic<bool>* stop) {
+                     const std::atomic<bool>* stop, std::span<const ::ik2::host::Picture> pics) {
     if (!bound_) return Status::fail("ik2: not bound");
     // (ik2-drive step 2: at the step's quiet point what a give-way took is read in again beside it, as far as the
     // plan's grant allows (RamRefill's thread, as QFN's repin does - qfn_expert_host.cpp:249's quiet))
@@ -141,6 +141,7 @@ Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tok
     for (size_t r = 0; r < rows.size(); ++r) {
         ::ik2::host::Row h;
         h.st = &st[r], h.tokens = tokens.data() + r * n, h.n = (int) n, h.pos = rows[r].pos, h.conv = rows[r].conv;
+        h.pics = pics;   // (ik2-pictures-144) the read's pictures for this row's call (empty: a text read, a decode)
         DraftMeta* m = window_meta(rows[r]);
         if (m) h.win_base = m->win_base, h.win_n = m->win_n;
         metas.push_back(m);
@@ -163,9 +164,40 @@ Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tok
     return s;
 }
 
+// (ik2-pictures-144: the read's pictures' rows at their positions.  The host's picture step encoded the request's
+// IMG1 blob with the family's tower and built the rows (host_loop.cpp's pic_build: pos >= 0, n > 0, inside the
+// prompt, spans not overlapping); every prefill chunk carries the whole set (host_loop.cpp:1013) and intersects it
+// with its positions here (model.hpp:318 - a chunk may hold part of a span; the positions never move).  The rows'
+// width is the model's - another width is another model's answer, refused by name - and the prompt's picture
+// positions carry the image token, as the GENI path's own matching does (ik2_main.cu's load_pictures: "the prompt
+// has more image tokens than its pictures have rows" / "... do not match").  A read without pictures carries none,
+// as before this unit.)
 Status Ik2Model::prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
-    if (!ctx.pictures.empty()) return Status::fail("ik2: pictures are not on the host path yet");
-    return run({&row, 1}, chunk, ctx.logits, stop_);
+    std::vector<::ik2::host::Picture> pics;
+    if (!ctx.pictures.empty()) {
+        const int64_t at = row.pos, end = row.pos + (int64_t) chunk.size();
+        int64_t seated = 0;
+        for (const PictureRows& p : ctx.pictures) {
+            if (p.n_embd != geo_.c.C)
+                return Status::fail("ik2: the pictures' rows are " + std::to_string(p.n_embd) + " wide, the model's " +
+                                    std::to_string(geo_.c.C));
+            if (!p.rows || p.pos < 0 || p.n <= 0) return Status::fail("ik2: a picture's rows are not placed");
+            const int64_t a = std::max(at, p.pos), b = std::min(end, p.pos + p.n);
+            if (a >= b) continue;   // (this chunk holds none of the picture's span)
+            for (int64_t t = a; t < b; ++t)
+                if (chunk[(size_t) (t - at)] != ::ik2::host::kImageToken)
+                    return Status::fail("ik2: the prompt's picture at position " + std::to_string(p.pos) +
+                                        " does not carry the image token where its rows go: the prompt and its "
+                                        "pictures do not match");
+            pics.push_back({a, p.rows + (size_t) (a - p.pos), (int) (b - a)});
+            seated += b - a;
+        }
+        int64_t seen = 0;
+        for (int32_t t : chunk) seen += t == ::ik2::host::kImageToken;
+        if (seen != seated)
+            return Status::fail("ik2: the prompt has more image tokens than its pictures have rows");
+    }
+    return run({&row, 1}, chunk, ctx.logits, stop_, pics);
 }
 
 // (ik2-joined) The conversation's last verify window, or null where it does not have the draft_meta part (an older

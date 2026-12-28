@@ -67,7 +67,10 @@ public:
     uint64_t expert_cache_held() const override;   // (ik2-drive) the drive's read cache beside it
 
 private:
-    Status run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w, const std::atomic<bool>* stop);
+    // `pics` (ik2-pictures-144): the read's pictures' rows at their positions, intersected with the rows' tokens
+    // by prefill() (ik2_host.hpp's Row::pics); empty for a text read and for every decode.
+    Status run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w,
+               const std::atomic<bool>* stop, std::span<const ::ik2::host::Picture> pics = {});
     // (ik2-drive) the engine's drive source: the store's table, its miss path and its give (step 1-2)
     bool drive_source(::ik2::host::DriveSource& ds, std::string& why, mem::Ledger* ledger);
     // A decode step of width > 1 (a verify window: docs/design/IK2-ON-HOST.md unit 2): each row's tokens through the
