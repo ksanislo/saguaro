@@ -14531,6 +14531,10 @@ int main(int argc, char** argv) {
             if (P.resv.base == 0) all_range = false;
         if (!all_range) {
             g_host_give = false;
+            // (REVIEW-RESULT finding 5: the pools_vmm flag goes with the switch - the re-init lands the pools on
+            //  plain cudaMalloc, and the flag left true would have every later reader retry a range open on the
+            //  pool that just refused one, printing its "not reclaimable" line again)
+            EC.pools_vmm = false;
             for (auto& P : EC.pools) {
                 if (P.resv.base) P.resv.close();
                 else if (P.data) cudaFree(P.data);
