@@ -16,6 +16,22 @@ line. `saguaro-glm` stays the default (`DEFAULT_HOST` in `serve/families/glm.py`
 foot of this file). Setup pairs the GLM build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in
 `saguaro.py`). No card has run any of this.
 
+State 2026-12-28 (glm-draft-batch-144): the host's drafts batch. One engine call now drafts every conversation of a
+step - the ones that can together in groups of `hd_slots_` rows through the NextN block, one wait a step instead of
+one a conversation a step (`host_draft_batch_run`, src/core/glm_host.cu:1194, over src/core/glm_draft_batch.hpp's
+plan) - behind `SAGUARO_GLM_HOST_DRAFT_BATCH`, off by default: `host_draft_run`'s serial chain (:1410) stays
+byte-identical until a card measures it. A conversation that cannot draft (no window record, one the request's anchor
+does not stand on, one whose rows were never committed, none asked, text that does not reach the anchor) sits out
+without holding the others, and a call that cannot run at all drafts nothing and ends no request. The window-cache
+fill reads no picture rows on this path (`mtpw_cache_rows`' `no_img`, src/core/glm_mtp_rows.cu:859 -
+glm-pictures-144's known gap 2: an interleaved text chat's empty seat cleared an image chat's rows before its
+window-cache fill read them); the old program's `mtpw_draft_queue` keeps the default and is unchanged. And the
+position mark gained a third field (`HostMark::win`, glm_host.cu:27): a width-1 step after a partly refused window
+rolls every recurrent state back through the window's record before it trusts the mark (`host_win_rollback`, :260;
+the rule is glm_draft_batch.hpp's `win_step`, :149) - the shape IK2's `hosted_rollback` runs. CPU:
+`glm_draft_batch_test` 75 checks; nvcc 13.1 sm_75 and ROCm clang (gfx1201, `-fsyntax-only` over the changed files)
+clean. No card has run any of this (REPORT-glm-draft-batch-144.md).
+
 ## Who does what
 
 | today | file | on the host |
@@ -29,7 +45,7 @@ foot of this file). Setup pairs the GLM build with a `saguaro-model` that carrie
 | weights, expert cache, RAM tier, CPU lane, kernels, the step | src/core/glm_*, src/kernels | family, unchanged |
 | prompt path (chunks, streamed experts, read help) | src/core/glm_prefill.cu | family, unchanged |
 | layer split | glm_auto_bounds, glm_search_bounds | family: `--layout K1,K2,..`, else shared out by the cards' memory |
-| MTP / DFlash drafts | glm_mtp*.cu, glm_dflash*.cu, src/spec | MTP: unit 4, joined (host_draft_run over the window's record); card gate below. DFlash: open, refused by name |
+| MTP / DFlash drafts | glm_mtp*.cu, glm_dflash*.cu, src/spec | MTP: unit 4, joined (host_draft_run over the window's record; batched behind SAGUARO_GLM_HOST_DRAFT_BATCH, glm-draft-batch-144); card gate below. DFlash: open, refused by name |
 | pictures | tools/vision, generate.cpp's image rows | host: the external vision-glm program behind vision::Tower (unit 6: glm_pictures.hpp's loan, glm_tower.hpp's GlmTower over the config's mmproj); the rows seated at the image tokens' places by prefill (seat_image_rows); a picture that does not fit ends that request alone (a card's refusal falls back to the CPU inside the tower's encode; refused on both, encode answers false and the host's fail() ends the request - pinned in glm_pic_tower_test, tower reusable after) |
 
 ## How a call works
@@ -108,16 +124,28 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    from HostConv rather than the sequences. Widths, sampling and acceptance are the host's; a drafter error hands back no
    drafts and ends no answer. The card invariants (greedy drafts on == off, one seed one text, two chats, a chat parked
    mid-answer) are the manager's. DFlash stays open (the host refuses SAGUARO_GLM_DFLASH).
-   Two join findings (REPORT-glm-joined-144.md): `host_draft_run` runs each conversation's chain serially and synchronizes
-   every step (src/core/glm_host.cu:1113, :1214), so R conversations x W steps are R*W single-row launches where the old
-   engine's `mtpw_draft_queue` batches n <= 16 into W batched rows (src/core/glm_mtp_rows.cu:1041,
-   SAGUARO_GLM_MULTI_MTP_DRAFT_ROWS on by default). Correctness is unaffected - the window verifies, a wrong or missing
-   draft is simply not accepted - so batching is a throughput follow-up if it matters on a card (item 5). A give-way while
-   a drafted step runs is safe under the single-thread host-loop contract: `host_window` and `host_draft_run` each
-   synchronize within their call (glm_host.cu:947, :1214) and the draft chain's expert reads (`rows_moe`, :1196) complete
-   before either returns, while the store's give-way (`host_give` -> `give_ram` -> `pool_give`) fires at the loop thread's
-   quiet points (`Store::host_room` / `settle`), so the pool never moves with a draft or window in flight (glm_host.cu:613,
-   :664-666); the encode thread runs the vision tower and never gives way (item 3).
+   The join's first finding (REPORT-glm-joined-144.md) - `host_draft_run` runs each conversation's chain serially and
+   synchronizes every step (src/core/glm_host.cu:1410, :1552), so R conversations x W steps are R*W single-row launches
+   where the old engine's `mtpw_draft_queue` batches n <= 16 into W batched rows (src/core/glm_mtp_rows.cu:1005,
+   SAGUARO_GLM_MULTI_MTP_DRAFT_ROWS on by default) - is glm-draft-batch-144's, behind SAGUARO_GLM_HOST_DRAFT_BATCH, off
+   by default so the serial chain stays byte-identical until measured: `host_draft_batch_run` (:1194) runs a step's
+   requests as groups of `hd_slots_` rows through the NextN block once a step - glm_draft_batch.hpp's plan says which
+   conversations draft, how many drafts each and which group and slot of the draft buffers each takes, and why each one
+   left out sits out - one wait a step instead of one a conversation a step. Correctness is unaffected either way - the
+   window verifies, a wrong or missing draft is simply not accepted. The window-cache fill reads no picture rows on this
+   path (`mtpw_cache_rows`' `no_img`, src/core/glm_mtp_rows.cu:859; glm-pictures-144's known gap 2: an interleaved text
+   chat's empty seat cleared an image chat's rows before its window-cache fill read them - the host has no sequences to
+   seat a picture in, so the fill reads the token's own embedding). The mark's third field (item 4): a window that ran
+   and was never committed leaves the position mark saying a window is under way (`HostMark::win`, glm_host.cu:27;
+   `host_window` writes it, :1049-1063), and every path that binds or opens a conversation - `host_bind_part`,
+   `host_begin`, `host_win_issue` - rolls the recurrent states back through the window's record first
+   (`host_win_rollback`, :260; the rule is glm_draft_batch.hpp's `win_step`, :149), the shape IK2's `hosted_rollback`
+   runs (docs/design/IK2-ON-HOST.md); off, nothing is written and nothing rolls back. A give-way while a drafted step
+   runs is safe under the single-thread host-loop contract: `host_window` and `host_draft_run` each synchronize within
+   their call (glm_host.cu:1032, :1384/:1552) and the draft chain's expert reads (`rows_moe`, :1361/:1534) complete
+   before either returns, while the store's give-way (`host_give` -> `give_ram` -> `pool_give`) fires at the loop
+   thread's quiet points (`Store::host_room` / `settle`), so the pool never moves with a draft or window in flight
+   (glm_host.cu:667-669, :688-690); the encode thread runs the vision tower and never gives way (item 3).
 5. K/V streaming on the host's windowed parts. Joined (glm-kvwindow): the window's shape and its booking are done and
    CPU-tested (models/glm/tests/glm_kvwindow_test.cpp, 39 checks - the plan books the drafter, the window staging and the
    tower each once, all on and all off; `host_open` offsets each latent run by `-split` and records `dsa_lat_host` /
@@ -205,7 +233,7 @@ Run in order; each expects the previous to have passed.
 
    Four chats drafting while `--keep 1` (and a low `SAGUARO_GLM_RAM_GB`, or a second process filling VRAM) forces
    give-way / parking under load. Expect: no corruption and no crash; the drafts verify; the pool moves only at the loop
-   thread's quiet points (a draft step or window is never in flight when `pool_give` runs - glm_host.cu:613, :664-666);
+   thread's quiet points (a draft step or window is never in flight when `pool_give` runs - glm_host.cu:667-669, :688-690);
    every answer completes.
 
 6. **Unit 5 / join item 1 - the K/V window with a context past the window.**
@@ -237,3 +265,22 @@ Run in order; each expects the previous to have passed.
    `--vision-exe` (from the config's vision entry / `--vision-mmproj`) and `--draft` (from `--spec N`, N >= 2 -> N - 1);
    drafts, the K/V window and pictures are no longer refused by name. DFlash (`--dflash`), the profiles and the refused
    engine switches still are, by name. Without `SAGUARO_GLM_HOST=1` the run is `saguaro-glm` (the default, unchanged).
+
+9. **glm-draft-batch-144 - the batched drafts, on == off (several cards, several chats).**
+
+   ```sh
+   CUDA_VISIBLE_DEVICES=0,1,2,3 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> \
+       --mtp <mtp-pack> --draft 3 --parallel 4 --serve
+   SAGUARO_GLM_HOST_DRAFT_BATCH=1 CUDA_VISIBLE_DEVICES=0,1,2,3 ./scratch/build-card/saguaro-model \
+       --family glm --pack <pack-dir> --mtp <mtp-pack> --draft 3 --parallel 4 --serve
+   ```
+
+   Send 4+ chats at once, each run to completion. Expect: identical output with and without the switch (the batches
+   only propose, the window verifies - the accepted tokens are the trunk's greedy ones either way); the load line's
+   groups' note naming the switch when it is on ("one call drafts a step's conversations together, in groups of N rows
+   (SAGUARO_GLM_HOST_DRAFT_BATCH)"); and a shorter draft phase per step (groups x W launches instead of R x W - the
+   manager's measurement; the switch stays off until then). Then unit 4's four invariants again with the switch on
+   (greedy drafts on == off, one seed one text, two chats drafting at once, a chat parked mid-answer), and the
+   pictures' known gap 2's shape: an image chat and an interleaved text chat drafting together with the switch on -
+   the text chat's empty seat must not clear the image chat's rows before its window-cache fill reads them (the host's
+   fill reads the token's own embedding; the old program's queue keeps the image rows).
