@@ -48,6 +48,8 @@ public:
     // drafts - a drafter error never ends an answer.
     spec::ModelDrafter* drafter() override;
     int read_chunk() const override { return geo_.chunk; }
+    // A read and the answers take turns of about a second (the engine binds one state a call).
+    double read_turn_ms() const override { return 1000; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
     // (ik2-give, unit 3 step 6: the host's CardBudget rounds to slots and asks; the engine's units are larger,
     // so a request above zero gives one unit more and the answer is what was really given - the bytes mapped
