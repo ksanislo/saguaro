@@ -118,6 +118,11 @@ Status Ds4Model::bind(const BindInput& in) {
     o.host_chunk = (int) w.rows;
     if (!p.cfg.cache_slots.empty() && p.cfg.cache_slots[0] >= 0)
         o.host_cache_bytes = p.cfg.cache_slots[0] * (int64_t) p.pack.expert_max;
+    // (DS4_HOST_GIVE_WAY, unit 2: the take room - the plan's cache gives way between the load and the full
+    // context (ModelConfig::cache_take_bytes, the host's plan sizes it); the engine's tail band is sized to it.
+    // The switch is the engine's (DS4_HOST_GIVE_WAY), off until measured; 0: the take does not stand.)
+    if (!p.cfg.cache_take_bytes.empty() && p.cfg.cache_take_bytes[0] > 0)
+        o.host_take_bytes = p.cfg.cache_take_bytes[0];
     std::string err;
     if (!p.engine.load(o, err)) return Status::fail("ds4: " + err);
     // the state the host was told about is the state the engine reads

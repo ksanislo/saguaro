@@ -89,6 +89,12 @@ struct Options {
     int64_t host_cache_bytes = -1;
     int host_chunk = 0;
     int64_t host_ram_bytes = -1;   // the RAM the experts copied off the card may take (-1: this file's own rule alone)
+    // (DS4_HOST_GIVE_WAY, unit 2) the bytes the experts may give to the growing conversations: the plan's cache at
+    // the load less its figure at the full context, x the slot's bytes (ModelConfig::cache_take_bytes; the host's
+    // plan sizes it).  The engine's tail band is sized to it and el_open makes the pool under host_state with no
+    // conversation buffers.  0: the take does not stand.  Needs Options::host_state and the DS4_HOST_GIVE_WAY
+    // switch (off until measured); the legacy program never sets it.
+    int64_t host_take_bytes = 0;
 };
 
 /// What a conversation's state is made of, as the caller of Options::host_state allocates it (one GPU): each trunk
