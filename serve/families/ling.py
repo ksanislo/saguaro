@@ -26,6 +26,8 @@ SWITCH = "SAGUARO_LING_HOST"
 DEFAULT_HOST = False        # (PLAN-ling-server-144 step 1, the one constant: True serves a Ling config on the model
                             #  host by default where this install's saguaro-model carries the family; False - until
                             #  the card tests pass - keeps saguaro-ling the default)
+PROGRAM = "saguaro-ling"    # (the old engine: serve/server.py's one loop names it when the host does not serve)
+SHOWN = "Ling-3.2-air"      # (the load's line: "the model host ... serves this Ling-3.2-air config")
 
 # read by saguaro-ling's own serve loop and driver alone (src/ling/ling_main.cu:1206, :1458): the model host does not
 # run that loop, so the start names the ones that are set instead of dropping them.  The engine's own environment

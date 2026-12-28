@@ -23,6 +23,8 @@ from serve import qfn_host
 SWITCH = "SAGUARO_IK2_HOST"
 HOST_DEFAULT = False            # (the plan's one constant: saguaro-ik2 stays the default until the card tests pass -
                                 #  docs/design/IK2-ON-HOST.md unit 9; True flips an Inkling 2 config to the host)
+PROGRAM = "saguaro-ik2"         # (the old engine: serve/server.py's one loop names it when the host does not serve)
+SHOWN = "Inkling 2"             # (the load's line: "the model host ... serves this Inkling 2 config")
 
 # the build stamp: app/model_host/families.hpp's ik2 row ({"ik2", ..., {"inkling2", "inkling2_loop"}}) compiles the
 # literal into saguaro-model only with -DSAGUARO_HOST_IK2=ON; serve/qfn_host.py reads the QFN line the same way
