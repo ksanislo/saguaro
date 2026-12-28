@@ -35,8 +35,9 @@ DEFAULT_HOST = False        # (PLAN-ling-server-144 step 1, the one constant: Tr
 IGNORED_ENV = frozenset({"SAGUARO_LING_RESTORE_BG", "SAGUARO_LING_READ_PIECE"})
 
 # the host does these in its own way: option -> what stands there instead (one line at the load, serve/server.py's
-# "its own way:" - never dropped in silence).  The value-dependent ones (--drafting, --lookahead, --lookup,
-# --spec-k, --offload) are not here: to_host() reads their values and refuses the ones the host does not run.
+# "its own way:" - never dropped in silence).  The value-dependent ones are not here: to_host() reads their values -
+# the drafting ones (--drafting, --spec-k, --mtp) become the host's "draft" (unit 4: the engine's MTP drafter is on
+# the host now), --offload and --lookahead / --lookup are taken or refused by name.
 HOST_WAY = {
     "--serve": "the host serves",
     "--prefill": "the host's plan prices the prompt chunk from the card's room at its load",
@@ -61,10 +62,6 @@ REFUSED = {
     "--mmi1": "the model host serves no Ling pictures yet",
     "--image": "the model host serves no Ling pictures yet",
     "--vision-dump-emb": "the model host serves no Ling pictures yet",
-    "--mtp": "the model host serves no Ling drafts yet",
-    "--mtp-check": "the model host serves no Ling drafts yet",
-    "--draft-floor": "the model host serves no Ling drafts yet",
-    "--draft-cum": "the model host serves no Ling drafts yet",
     "--tp": "tensor parallel is not on the model host (saguaro-ling --tp serves it)",
     "--layer-split": "a hand layer split is not on the model host (its split is the family's even one)",
     "--ram-cap-gib": "the model host's plan sizes the experts' RAM store; --ram-cap-gib has no key there",
@@ -245,31 +242,61 @@ def to_host(cfg: dict, args: list) -> dict:
         else:
             raise ValueError(f"--offload {off} is not served by the model host: its engine measures the split at its "
                              f"load - start with {SWITCH}=0")
+    # (unit 4: the engine's MTP drafter is on the model host now (models/ling/ling_draft.hpp).  --lookahead and
+    # --lookup are the old program's lookup (suffix) drafter, which Ling's host family does not carry - its drafter
+    # is the MTP block only - so "on" is still refused by name and "off" a no-op said.)
     for k in ("--lookahead", "--lookup"):
         v = opts.pop(k, None)
         if v is not None:
             if str(v).lower() in ("off", "0"):
-                way.append(f"{k} off: the model host serves no Ling drafts")
+                way.append(f"{k} off: the model host runs no Ling lookup drafts (the MTP block is the only drafter)")
             else:
-                raise ValueError(f"{k} {v} is not served by the model host: it serves no Ling drafts - start with "
-                                 f"{SWITCH}=0")
-    sk = opts.pop("--spec-k", None)
-    if sk is not None:
-        if str(sk) == "0":
-            way.append("--spec-k 0: the model host serves no Ling drafts")
-        else:
-            raise ValueError(f"--spec-k {sk} is not served by the model host: it serves no Ling drafts - start with "
-                             f"{SWITCH}=0")
-    dr = opts.pop("--drafting", None)
-    if dr is not None:
-        d = str(dr).lower()
-        if d in ("off", "none", "0"):
-            way.append("--drafting off: the model host serves no Ling drafts: none run")
-        elif d == "auto":
-            way.append("--drafting auto: the model host serves no Ling drafts: auto resolves to none")
-        else:
-            raise ValueError(f"--drafting {dr} is not served by the model host: its drafter is not on the host - "
-                             f"start with {SWITCH}=0")
+                raise ValueError(f"{k} {v} is not served by the model host: it runs no Ling lookup drafts - start "
+                                 f"with {SWITCH}=0")
+    # (--drafting and --spec-k are the old program's two spellings of one setting; the last in the args wins, as the
+    # engine's parse takes the last.  The host's "draft": 0 offers none, a number its window clamps to kWindow - 1,
+    # and -1 the drafter's own most - which the host's DraftWidth then weighs per step, in place of the old program's
+    # one-start measurement.  With neither flag the host's own default (0, none) stands: the old program's default
+    # for this model, which serve/models.py's ling_draft_of also reads as "none".)
+    draft = None
+    for k in [k for k in opts if k in ("--drafting", "--spec-k")]:   # (the args' own order)
+        v = opts.pop(k)
+        if v is True:
+            raise ValueError(f"the config's args carry {k} without its value")
+        if k == "--spec-k":
+            if str(v) == "auto":
+                draft = -1
+                way.append("--spec-k auto: the MTP block drafts; the host's DraftWidth weighs the width per step "
+                           "(no one-start measurement)")
+            else:
+                n = _whole("--spec-k", v)
+                draft = n if n > 0 else 0
+                way.append(f"--spec-k {n}: the host offers " +
+                           ("none" if draft == 0 else "up to that many drafts a row, its window clamping the width"))
+        else:   # --drafting
+            d = str(v).lower()
+            if d in ("off", "none", "0"):
+                draft = 0
+                way.append("--drafting off: no drafts run (the host's draft is 0)")
+            elif d in ("auto", "on", "mtp", "1"):
+                draft = -1
+                way.append(f"--drafting {d}: the MTP block drafts; the host's DraftWidth weighs the width per step")
+            else:
+                raise ValueError(f"--drafting {v} is not a value the engine takes (off, none, 0, auto, on, mtp, 1)")
+    # (--mtp loads the MTP block - which the host loads by default where the pack carries it and the head card has
+    # room - so there is nothing to set; on its own the old program drafts nothing with it (its spec-k stays 0), and
+    # the host's default (0) keeps that.  --mtp-check verifies the block at the start, which the host does not do;
+    # --draft-floor / --draft-cum cut the old draft chain by confidence, a part the host's DraftWidth plays instead.
+    # Each is said, not dropped.)
+    if opts.pop("--mtp", None) is not None:
+        way.append("--mtp: the host loads the MTP block by default where the pack carries it; --drafting / --spec-k "
+                   "choose the drafts (on its own the old program drafts nothing with it)")
+    if opts.pop("--mtp-check", None) is not None:
+        way.append("--mtp-check: the host loads the MTP block but runs no start-up block check")
+    for k in ("--draft-floor", "--draft-cum"):
+        v = opts.pop(k, None)
+        if v is not None:
+            way.append(f"{k} {v}: the host's DraftWidth weighs the draft width per step; these have no part there")
 
     # the engine's own environment: the calibration file and the expert profile it reads wherever it runs
     cal = take("--cal-file")
@@ -302,6 +329,8 @@ def to_host(cfg: dict, args: list) -> dict:
         out["max_context"] = ctx
     if isinstance(kv, str):
         out["kv"] = kv
+    if draft is not None:   # (unit 4: --drafting / --spec-k -> the host's "draft"; absent: the host's own default)
+        out["draft"] = draft
     out["session_dir"] = str(cfg.get("session_dir") or (Path(pack).parent / "saguaro-ling" / "host"))
     out["env"] = dict(env, **{SWITCH: "1"})
     out["host_notes"] = sorted(way) + notes
