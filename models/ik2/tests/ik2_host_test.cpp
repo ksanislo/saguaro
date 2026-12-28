@@ -146,6 +146,20 @@ static void check_drive(const std::string& path, const fam::Geometry& g) {
     const std::string drv = path + ".drive";
     std::filesystem::copy_file(path, drv, std::filesystem::copy_options::overwrite_existing);
 
+    // (ik2-drive step 3) the plan books what is really held: with the switch on a smaller grant is a plan and the
+    // staging is booked beside the store; with it off, as before this unit
+    ModelConfig bcfg;
+    bcfg.pack = path, bcfg.max_context = 4096, bcfg.devices = {0};
+    ::setenv("SAGUARO_IK2_HOST_DRIVE", "1", 1);
+    const ModelSpec bs = fam::describe(g, bcfg);
+    expect(bs.placement && !bs.placement->expert_ram_must, "the switch on: a grant under everything is still a plan");
+    expect(bs.placement && bs.placement->expert_file_bytes == fam::drive_cache_bytes(g.expert_max),
+           "the switch on: the drive's staging is booked beside the store");
+    ::unsetenv("SAGUARO_IK2_HOST_DRIVE");
+    const ModelSpec bs0 = fam::describe(g, bcfg);
+    expect(bs0.placement && bs0.placement->expert_ram_must && bs0.placement->expert_file_bytes == 0,
+           "the switch off: the whole store is required and nothing is booked for the drive");
+
     // a store with a grant past everything: every expert stands, table() full
     {
         fam::HostExperts h;
