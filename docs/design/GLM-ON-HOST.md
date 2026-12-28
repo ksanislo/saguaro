@@ -90,7 +90,18 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    from HostConv rather than the sequences. Widths, sampling and acceptance are the host's; a drafter error hands back no
    drafts and ends no answer. The card invariants (greedy drafts on == off, one seed one text, two chats, a chat parked
    mid-answer) are the manager's. DFlash stays open (the host refuses SAGUARO_GLM_DFLASH).
-5. K/V streaming on the host's windowed parts. About 700 lines.
+5. K/V streaming on the host's windowed parts. Decode path written; CPU-tested, CUDA + HIP clean; card. About 700 lines
+   was the estimate; the decode half is here. `describe_placed` declares the kv part `Tier::both` with `caps.kv_host_tier`
+   (glm_pack.hpp), as `describe()` and glimmer / mm3 have it; `row_regions` validates the windowed PartView and `host_open`
+   offsets each DSA layer's latent run by `-split` and records the host-tier run's base per layer (glm_host.cu,
+   glm_model.cpp); the two-tier read - a cell's latent row from the host's pinned region below the split, else from the
+   card's window, both by absolute position - threads `lat_host` + `split` through the five mla kernels and MlaToks (per
+   token for the rows), the mla / mla_attend / mla_attend_batch / mla_attend_rows entry points as trailing args defaulted
+   null / 0, and fast_dsa / rows_dsa / fast_dsa_window via RowSeq.dsa_lat_host / lat_split; mla_split_attend refuses the
+   window's v70 one-pass. Feature-OFF (split 0) is byte-identical and the old program is unchanged. Not done: the prompt
+   path - glm_prefill.cu reads the windowed `V.dsa_lat` (prefill_begin:4686) through glm_batch.cu with no two-tier read,
+   so a prompt past the window size would read host-tier positions wrong with the window on - and unit 7. The card
+   invariants (greedy KL against saguaro-glm across the split, a slide / grow dropping the graphs) are the manager's.
 6. Pictures: the tower's room lent from the expert pool, rows injected at image positions. About 500 lines.
 7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. About 500 lines.
 8. Smaller: the expert profile and usage file as host settings, a small checkpoint, EXL3 packs,
