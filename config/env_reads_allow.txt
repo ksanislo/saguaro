@@ -2021,6 +2021,7 @@ src/ik2/ik2_main.cu	SAGUARO_IK2_HFETCH
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_DRIVE
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_GIVE
+src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_JOIN
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_STAGE
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOT
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOT_FILE
