@@ -569,6 +569,7 @@ public:
     // Reads that cannot run beside steps take turns with the answers, a call and as much decoding of this long each (0: the
     // host's own share).
     virtual double read_turn_ms() const { return 0; }
+    virtual int64_t read_turn_least() const { return 1024; }   // ... and the fewest tokens such a turn takes
     virtual Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) { return prefill(row, chunk, ctx); }
     virtual bool read_landed() { return true; }
     virtual Status read_finish() { return {}; }
