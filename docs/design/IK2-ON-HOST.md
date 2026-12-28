@@ -18,7 +18,8 @@ kernel exists once. `saguaro-ik2` stays the default program for this model until
 | `spec_step`, `fast_block`, ik2_draft.cu (drafting) | `hosted_window` runs a window over `fast_block(kLogits)` under the engine's own gate for the block path (`g_fast || g_off_dynamic`, ik2_main.cu:10359/:17837), and over the token path where it does not - drive ON forces the cache path (g_off_want false, ik2_main.cu:13002), so a window there runs through the token path (ik2-joined-144); ik2_draft.cu as `spec::ModelDrafter` (`hosted_draft`; unit 2, done) |
 | `par_step` (several chats in a step) | the engine, called by `decode` with several rows (`hosted_par`) |
 | experts in RAM behind a VRAM cache (one card) | the engine's dynamic offload path over runtime/experts' RAM store |
-| the CPU lane, expert pairs, K/V streaming | not yet |
+| the CPU lane, expert pairs | not yet |
+| K/V streaming (a chat's K/V past the card) | the host's K/V window: `kv_global` is `Tier::both`, the store slides it, the engine reads the host rows through its staging pair (ik2-kvstream-144, done); the engine's streaming ring is not run |
 | pictures, Strata packs, src/ik2/metal | pictures: the host's picture input with the family's tower behind `vision::Tower` (ik2_tower.hpp, driving vision-glm over the mmproj; ik2-pictures-144, done). Strata packs, src/ik2/metal: not yet |
 
 ## The conversation's state
@@ -57,7 +58,9 @@ gain. A full visit's rows are found at `position % cells`, so chats of different
 A pair that cannot hold every expert, too little RAM for the experts (refused by name only with
 `SAGUARO_IK2_HOST_DRIVE` off; with it on the rest is read from the pack file), q4 K/V, cards
 not numbered from 0, more than two cards, two cards without tensor parallelism, builds without CUDA or HIP. Drafting is
-not refused any more (unit 2, and serve/families/ik2.py translates it since ik2-joined-144).
+not refused any more (unit 2, and serve/families/ik2.py translates it since ik2-joined-144).  Nor is `--kv-streaming`
+(unit 5, ik2-kvstream-144: the host slides its own K/V window - serve/families/ik2.py translates it; the window is one
+card's, so a pair and more than two cards refuse it by name).
 
 ## Feature, by where it runs (unit 9: serve/families/ik2.py)
 
@@ -77,7 +80,7 @@ below, or says what is done.
 | Saved conversations | `SAGUARO_IK2_SLOT_DIR` | the host's `--session-dir`: a `host` folder beside the old engine's, its files never read by the other | done |
 | Drafting (`--drafting`, `--draft`) | `spec_step`, `fast_block`, ik2_draft.cu | the verify window (`hosted_window`, `decode` at width > 1) over the prompt lookup and the DSpark drafter; `--drafting on/auto` and `--draft` translate to the host's `draft` / `mtp_pack` (serve/families/ik2.py, ik2-joined-144), `--drafting off` stays the default; a pair serves the prompt lookup only | done - unit 2, translated since ik2-joined-144 |
 | K/V formats | f16, fp8 (and q4 through the engine) | f16, fp8 only; q4 refused (kv_value_bytes, ik2_spec.hpp:112) | a later unit |
-| K/V streaming | `--kv-streaming on` | refused | unit 5 |
+| K/V streaming | `--kv-streaming on` | the host slides its own K/V window: `kv_global` is `Tier::both` (ik2_spec.hpp's `window_cells`), the store keeps the newest cells on the card and the older ones in the pinned host tier, the engine reads them through its staging pair (`stage_visit`, ik2_main.cu); translated as a HOST_WAY note (serve/families/ik2.py), the window is one card's (a pair and >2 cards refuse it by name); the engine's streaming ring is not run | done - ik2-kvstream-144 |
 | The CPU lane | `--threads` (the engine's lane) | refused - the host's path has no CPU lane | unit 4 |
 | Expert pairs, four cards | the engine's pair path | refused (>2 cards) | unit 6 |
 | Pictures | GENI + the vision tower | the host's picture input: the family's tower (`ik2::Ik2Tower`, models/ik2/ik2_tower.hpp) drives vision-glm over the config's mmproj behind the `vision::Tower` seat; the server sizes every picture to the tower's grid and budget (serve/families/ik2_vision.py) and the rows are seated at the prompt's image tokens (`Row::pics`, ik2_host.hpp); a picture that does not fit ends that request alone | done - ik2-pictures-144 |
@@ -122,7 +125,16 @@ Each is at most about 2,000 moved lines and builds alone.
    file so a given page is never read).
 4. A shared step with experts in RAM (the offload plan over several rows); the CPU lane. **Not done** (with experts in
    RAM the rows run one after another).
-5. K/V streaming: the `kv_global` part as `Tier::both`, the engine's reads of host rows by `split`. **Not done.**
+5. K/V streaming: the `kv_global` part as `Tier::both`, the engine's reads of host rows by `split`.
+   **Done** (REPORT-ik2-kvstream-144, commits 32db364a46 / 3238f8d7df / c79027ae9c / 8f8f1d84d7): the family's
+   `kv_global` is `Tier::both` with `cfg.kv_window > 0` on one card (ik2_spec.hpp's `window_cells`, the plan books
+   the window's cells and the staging pair once); the store slides it (runtime/conv's `StoreConfig::window_cells`);
+   `visit_states` places a windowed visit - the host tier's rows ride with it (`hk` / `hv`), the card's pointer sits
+   `split` rows before its run (ik2_state.cpp); the engine reads them through its prompt staging pair
+   (`stage_visit` / `stage_write_back`, ik2_main.cu - the engine's own `--kv-streaming` ring is never run here, the
+   load passes it "off"); the serve side translates `--kv-streaming` as a HOST_WAY note, the window is one card's
+   (serve/families/ik2.py).  The window's reads, the verify window and park / restore / checkpoint with cells in RAM:
+   ik2_store_test's windowed round-trip.
 6. Expert pairs and four cards. **Not done.**
 7. Pictures through the host's picture input; Strata packs. **Pictures done** (REPORT-ik2-pictures-144: the tower
    behind `vision::Tower` with its loan booked - `kVisionLoan`, 1290 MiB, the T4 measurement docs/INKLING2.md keeps -
