@@ -3343,12 +3343,18 @@ def engine_stamp_options(backend: str, archs, nvcc=None, rocm=None, host_compile
 def engine_targets(target: str, backend: str, archs) -> list:
     """The targets one build of `target` makes.  saguaro-qfn and saguaro-model go together: the model host carries the
     QFN engine and serves Qwen's configs (serve/qfn_host.py), so a Qwen build makes both, and so does a model host
-    build where saguaro-qfn is installed.  saguaro-qfn alone: a Mac, Windows, and cards below compute capability 6.1, which the
-    model host does not run on."""
+    build where saguaro-qfn is installed.  saguaro-ik2 and saguaro-model too (unit 9, serve/families/ik2.py): the host
+    carries the ik2 family (-DSAGUARO_HOST_IK2) so SAGUARO_IK2_HOST=1 can serve the config over it - saguaro-ik2 itself
+    is built beside it and stays the default until the card tests pass.  Each alone: a Mac, Windows, and cards below
+    compute capability 6.1, which the model host does not run on."""
     pair = [QFN_TARGET, MODEL_HOST_TARGET]
-    if WIN or target not in pair or backend not in ("cuda", "hip"):
+    if WIN or backend not in ("cuda", "hip"):
         return [target]
     if backend == "cuda" and any(int(x) < 61 for x in archs or [] if str(x).isdigit()):
+        return [target]
+    if target == IK2_TARGET:
+        return [IK2_TARGET, MODEL_HOST_TARGET]
+    if target not in pair:
         return [target]
     return pair if target == QFN_TARGET or qfn_exe().exists() else [target]
 
@@ -3409,6 +3415,9 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
             conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
+    if IK2_TARGET in targets and MODEL_HOST_TARGET in targets:
+        conf.append("-DSAGUARO_HOST_IK2=ON")         # (unit 9: saguaro-model carries the ik2 family and its engine -
+                                                     #  src/ik2 as ik2_engine, models/ik2's Model beside it)
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
@@ -3772,6 +3781,8 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     if QFN_TARGET in targets:                      # (engines/qfn by the top project for these archs: <build>/qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
                  f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
+    if IK2_TARGET in targets and MODEL_HOST_TARGET in targets:
+        conf.append("-DSAGUARO_HOST_IK2=ON")         # (unit 9, as in compile_engine: the host carries the ik2 family)
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     # The engine build stamp (PLAN-build-stamp-1310 item 1), as compile_engine's for CUDA: this tree + these options
@@ -4225,10 +4236,10 @@ def engine_stamp_verdict(cfg: dict, aside: Path | None = None) -> tuple:
         if engine_outputs_missing(Path(str(exe)), aside) or \
                 stamp_binary_stale(aside if aside is not None else Path(str(exe)), stamp_path):
             verdict = "rebuild"
-    mate = engine_mate(target, read_json(STAMP)) if verdict == "current" and target == QFN_TARGET else None
-    if mate and (not exe_for_target(mate).is_file()        # (the model host that serves this Qwen config)
+    mate = engine_mate(target, read_json(STAMP)) if verdict == "current" and target in (QFN_TARGET, IK2_TARGET) else None
+    if mate and (not exe_for_target(mate).is_file()        # (the model host that serves this Qwen config - or, for
                  or BS.verdict(ROOT, mate, BS.read_stamp(BUILD / f"{mate}.stamp"))[0] != "current"):
-        verdict = "rebuild"
+        verdict = "rebuild"                                 #  an ik2 config, the one SAGUARO_IK2_HOST=1 would serve)
     return (verdict, target, expected)
 
 
