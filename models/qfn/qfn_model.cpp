@@ -233,6 +233,13 @@ int64_t QfnModel::progress() const { return p_->engine ? p_->engine->progress() 
 void QfnModel::stalled() {
     if (p_->engine) p_->engine->stalled();
 }
+// (qwen-after-fault-144) the family goes on over a device fault where its engine does: the engine lets go of every
+// step and read under way and the memory seat's recover() is its; unbound there is nothing to go on over.
+bool QfnModel::recovers() const { return p_->engine && p_->engine->recovers(); }
+Status QfnModel::after_fault(const std::function<bool()>& recover) {
+    if (!p_->engine) return Status::fail("qfn: after_fault: not bound");
+    return p_->engine->after_fault(recover);
+}
 vision::Tower* QfnModel::tower() { return p_->tower.get(); }
 
 const Geometry& QfnModel::geometry() const { return p_->geometry; }

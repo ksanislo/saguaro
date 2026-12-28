@@ -770,6 +770,49 @@ void recover_cases(bool device) {
     CHECK(both > 60);
 }
 
+// qwen-after-fault-144 on the toy seat: a fault in a read, a draft or a verify step, beside 1 and beside 4 other
+// chats.  Where the family recovers (Model::after_fault - what Qwen lacked before this change), every chat goes on
+// with its right text, as the no-fault reference gives them, and the recoveries below say the fault was met and got
+// over.  (Where nothing recovers - CUDA, HIP, or a family without after_fault - the session ends instead: the
+// "where nothing recovers" case in recover_cases.)
+void recover_beside_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a fault beside others" : "host seat, a fault beside others";
+    struct Clean { ~Clean() { toy::faults() = toy::Faults{}; } } const clean;
+    const auto rig = [&](int draft) {
+        return std::make_unique<Rig>(device, 4, draft, 8, 64, "", 8, 5, toy::kContext, nullptr, 2048,
+                                     [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.undo_every = 24, hc.stuck_ms = 20000; }, 1);
+    };
+    int got_over = 0;
+    for (const int others : {1, 4}) {
+        const int n = 1 + others;
+        std::vector<std::vector<int32_t>> prompts;
+        for (int i = 0; i < n; ++i) prompts.push_back(prompt_of(101 + i, 50 + 13 * i));
+        auto ref = rig(0);
+        for (int i = 0; i < n; ++i) ref->submit(i, prompts[(size_t) i], 30);
+        ref->run();
+        for (const int draft : {0, 3})            // a verify step (no drafts) and a draft step
+            for (const bool read : {false, true})   // a fault in the step, or in a read
+                for (const int at : {5, 11}) {
+                    toy::faults() = toy::Faults{};
+                    auto r = rig(draft);
+                    (read ? toy::faults().read_at : toy::faults().fail_at) = at;
+                    toy::faults().lose = toy::faults().recovers = true;
+                    for (int i = 0; i < n; ++i) r->submit(i, prompts[(size_t) i], 30);
+                    r->run();
+                    bool same = r->ev.lost_msg.empty();
+                    for (int i = 0; i < n; ++i)
+                        same &= r->ev.s.count(i) != 0 && r->ev.s[i].toks == ref->ev.s[i].toks &&
+                                r->ev.s[i].finish == "length" && r->ev.s[i].error.empty();
+                    CHECK(same);
+                    if (!same)
+                        std::fprintf(stderr, "  beside %d, a %s fault at %d, %s\n", others, read ? "read" : "step", at,
+                                     draft ? "draft" : "verify");
+                    got_over += r->mem->recoveries;
+                }
+    }
+    CHECK(got_over > 0);   // the faults were met and got over
+}
+
 std::string temp_dir(const char* what, bool device) {
     const auto d = std::filesystem::temp_directory_path() /
                    (std::string("host_loop_test-") + what + "-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"));
@@ -3851,7 +3894,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), recover_beside_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
     sampling_parse_case();
     read_join_cases(false);
     read_join_cases(true);

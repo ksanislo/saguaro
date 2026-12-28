@@ -116,6 +116,7 @@ public:
                          o.adapt_every, o.adapt_swaps, o.pcie_frac_auto ? "automatic" : "fixed");
         }
         stage_serve();
+        loaded_ = true;
         return true;
     }
 
@@ -269,6 +270,37 @@ public:
     void set_stop_flag(const std::atomic<bool>* flag) override {
         stop_ = flag;
         if (read_) read_->stop = flag;
+    }
+    // Model::recovers()/after_fault() (qwen-after-fault-144): the engine goes on over a device fault whose error
+    // stays.  recovers(): a loaded engine has the weights and can take work again, so it has this (the picture
+    // reader is another process - its encode is not on these cards' context, as Glimmer's in-process tower is, so
+    // there is nothing to stand down here).  after_fault(): let go of every step and read under way, then the
+    // memory seat's recover(), with none of the engine's threads at work.
+    bool recovers() const override { return loaded_; }
+    Status after_fault(const std::function<bool()>& recover) override {
+        const strata::core::OnDevice on_main(main_);
+        // The read under way is let go of first: its thread is joined and what it half wrote is dropped, not
+        // settled - the host's store puts the conversation back to its last kept state (HostLoop::go_on's
+        // go_back) and nothing of the read stands pending to write over it.  recover() allows no other thread on
+        // the card (metal.hpp's recover: "No other thread may use the GPU meanwhile"), so the read's thread ends
+        // before it.  A failed step needs nothing here: the call that failed already wrecked its windows
+        // (StepPipe::wreck - the steps under way end, the draft windows' deferred commits run so no pending fold
+        // writes the failed call's rows back) and freed their seats (StepPipe::finish's error path keeps them);
+        // the drafter's rows of a failed step are those commits and the residuals the next window overwrites, and
+        // the chat drafts no more until its next prompt (qfn_faults.hpp's DraftFault).  The adaptive tier, if on,
+        // stands still.  Then the memory seat's recover(), and the engine stands ready for new calls.
+        // (On Metal the window keeps a copy for every seat - the conv history it turned for the step, each QSA
+        // layer's indexer tail and the pending fold: those per-seat copies must be reset here too, where
+        // engines/qfn/metal/src/engine/window.cpp's ghist, mtail_/mdead_ and pend_fold stand.  That port is on
+        // another branch; this is the CUDA/HIP engine's, whose windows work in the seats' own sessions.)
+        if (read_ && read_->reading()) {
+            read_->cut_short();
+            (void) read_->finish();
+            read_beside(false);
+        }
+        if (tier_) (void) tier_->quiesce();
+        if (!recover()) return Status::fail("qfn: the device takes no work any more");
+        return {};
     }
 
     bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) override {
@@ -753,6 +785,7 @@ private:
     const std::atomic<bool>* stop_ = nullptr;
     int main_ = 0;                     // the engine's first card: current in every call, whatever the host left
     int64_t vocab_ = 0;
+    bool loaded_ = false;              // load() returned: the engine can go on over a fault (recovers())
 };
 
 }  // namespace
