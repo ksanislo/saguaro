@@ -5,8 +5,10 @@
 // binds a conversation by pointing them at the host's regions: the fixed part (seq_layout's arena without the latent
 // rows) is `state_`, the latent rows and the pooled indexer keys are regions of their own, reached by the distance from
 // it - as the elastic layout reaches its caches inside one reservation, pool_x_ null.
+#include "glm_draft_batch.hpp"
 #include "glm_rows_state.hpp"
 #include "saguaro/core/glm_kv_window.hpp"
+#include "saguaro/platform/env_switch.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -23,8 +25,21 @@ namespace {
 struct HostMark {
     uint64_t magic = 0;
     int64_t pos = -1;
+    int64_t win = -1;   // (a verify window ran over the states and was never committed: its first position.  The
+                        // states stand past pos until rolled back through the window's record - host_win_rollback.
+                        // -1: no window under way.  Read with glm_draft_batch.hpp's win_step.)
 };
 constexpr uint64_t kHostMagic = 0x31484d4c47ull;   // "GLMH1"
+
+// SAGUARO_GLM_HOST_DRAFT_BATCH (off by default, ref/RULES.md): one host_draft_run call drafts every request of the
+// step, the ones that can together in groups of hd_slots_ rows (glm_draft_batch.hpp's plan, host_draft_batch_run).
+// Off - the default - the chain is host_draft_run's own, one row a step, and nothing below it runs.  (Read through
+// getenv so tools/check_env_ban.py sees the read and config/env_reads_allow.txt carries it: the lint's two C++
+// shapes are saguaro_env("X") and getenv("SAGUARO_X"), and maya::platform::env_switch is neither.)
+bool host_draft_batch_on() {
+    static const bool on = maya::platform::env_switch_value(std::getenv("SAGUARO_GLM_HOST_DRAFT_BATCH"));
+    return on;
+}
 
 int64_t floats_from(const float* base, const void* p) {
     return ((int64_t) (intptr_t) p - (int64_t) (intptr_t) base) / (int64_t) sizeof(float);
@@ -246,6 +261,23 @@ void Glm5Model::host_route_clear() {
     if (cudaStreamSynchronize(fast_->cs) == cudaSuccess && fast_->route_error_h) *fast_->route_error_h = 0;
 }
 
+// The recurrent states back through the window's record: the states as they were before the window under way
+// (rec_bak, host_win_issue's restore point), one copy a layer - host_win_commit's copy-back without the replay.
+// A window that ran and was never committed leaves the states past the position mark's position; every path that
+// binds or opens a conversation rolls them back first and clears the mark's window (SAGUARO_GLM_HOST_DRAFT_BATCH;
+// PLAN-glm-draft-batch-144 item 4, docs/design/IK2-ON-HOST.md's hosted_rollback).  Nothing to roll back with no
+// KDA layers or no record.
+void Glm5Model::host_win_rollback(const HostConv& c, cudaStream_t s) {
+    if (c.n_kda <= 0 || c.rec_bak == nullptr) return;
+    int64_t kin_of = 0;
+    for (int il = l0_; il < l1_; ++il) {
+        if (!g_.is_recr(il)) continue;
+        cudaMemcpyAsync(c.state + c.kda_S[(size_t) il], c.rec_bak + kin_of * c.run_floats,
+                        (size_t) c.run_floats * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        ++kin_of;
+    }
+}
+
 bool Glm5Model::host_bind_part(const HostState& s, int64_t pos, std::string& err) {
     const std::string who = "glm host: CUDA" + std::to_string(dev_) + ": ";
     HostConv c;
@@ -262,6 +294,13 @@ bool Glm5Model::host_bind_part(const HostState& s, int64_t pos, std::string& err
         if (!stands_at(m, pos, err)) {
             err = who + err;
             return false;
+        }
+        if (glmhost::win_step(host_draft_batch_on(), m.win) == glmhost::WinStep::rollback) {
+            // (item 4: a verify window ran over this conversation and was never committed - the recurrent states
+            // stand past pos until rolled back through the window's record, and the mark's window is cleared)
+            host_win_rollback(c, fast_->cs);
+            const HostMark cleared{kHostMagic, pos, -1};
+            cudaMemcpy((char*) s.fixed + fixed - kHostMarkBytes, &cleared, sizeof cleared, cudaMemcpyHostToDevice);
         }
     }
     host_use(c);
@@ -304,6 +343,7 @@ bool Glm5Model::host_unbind(bool ok, std::string& err) {
         HostMark k;
         k.magic = kHostMagic;
         k.pos = ok ? pos : -1;   // (a call that failed left the recurrent states anywhere)
+        k.win = -1;              // (the conversation leaves the bound state: no window under way)
         if (e == cudaSuccess)
             e = cudaMemcpy((char*) m->state_ + m->state_bytes_ - kHostMarkBytes, &k, sizeof k, cudaMemcpyHostToDevice);
         if (e != cudaSuccess) {
@@ -474,6 +514,7 @@ bool Glm5Model::host_begin(int lane, const std::vector<HostRow>& rows, bool on_d
     }
     // from here on the rows' states are written: a failure marks them (host_settle)
     const uint64_t mark_at = kHostMarkBytes;
+    const bool roll = host_draft_batch_on();
     k = 0;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++k) {
         HostLane::Part& P = L.part[k];
@@ -484,8 +525,23 @@ bool Glm5Model::host_begin(int lane, const std::vector<HostRow>& rows, bool on_d
             char* const S = (char*) P.row[(size_t) i].state;
             P.now[i].magic = kHostMagic;
             P.now[i].pos = rows[(size_t) i].pos + 1;
+            P.now[i].win = -1;
             if (rows[(size_t) i].pos > 0) {
-                cudaMemcpyAsync(P.was + i, S + fixed - mark_at, sizeof(HostMark), cudaMemcpyDeviceToHost, m->fast_->cs);
+                if (roll) {
+                    // (item 4: read synchronously - a window under way is undone before this step's layers are
+                    // queued below, which an async read could not decide in time.  A failed read poisons the mark
+                    // (magic 0) so host_settle's stands_at refuses the step, as a garbage async read would.)
+                    if (cudaMemcpy(P.was + i, S + fixed - mark_at, sizeof(HostMark), cudaMemcpyDeviceToHost) !=
+                        cudaSuccess) {
+                        cudaGetLastError();
+                        P.was[i] = HostMark{};
+                    } else if (glmhost::win_step(roll, P.was[i].win) == glmhost::WinStep::rollback) {
+                        m->host_win_rollback(P.row[(size_t) i], m->fast_->cs);
+                    }
+                } else {
+                    cudaMemcpyAsync(P.was + i, S + fixed - mark_at, sizeof(HostMark), cudaMemcpyDeviceToHost,
+                                    m->fast_->cs);
+                }
             } else {
                 P.was[i] = HostMark{kHostMagic, 0};
                 cudaMemsetAsync(S, 0, (size_t) fixed, m->fast_->cs);
@@ -752,20 +808,33 @@ bool Glm5Model::host_draft_alloc(std::string& err) {
         hd_slots_ = std::max(1, host_rows_);
         const size_t S = (size_t) hd_slots_;
         const size_t q2 = (size_t) (2 * E / 32) * 36;
+        // the two pinned buffers hold one row while one conversation drafts at a time (host_draft_run's chain) and a
+        // group's rows while they are batched (host_draft_batch_run, SAGUARO_GLM_HOST_DRAFT_BATCH): the device rows
+        // (hd_demb / hd_mh / hd_dh / hd_catq) are hd_slots_ of them either way
+        const size_t pinned = host_draft_batch_on() ? S : (size_t) 1;
         if (cudaMalloc((void**) &hd_demb, S * (size_t) E * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &hd_mh, S * (size_t) E * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &hd_dh, S * (size_t) E * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &hd_catq, S * q2) != cudaSuccess ||
-            cudaHostAlloc((void**) &hd_cemb, (size_t) host_draft_width() * (size_t) E * sizeof(float),
+            cudaHostAlloc((void**) &hd_cemb, pinned * (size_t) host_draft_width() * (size_t) E * sizeof(float),
                           cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &hd_demb_h, (size_t) E * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+            cudaHostAlloc((void**) &hd_demb_h, pinned * (size_t) E * sizeof(float), cudaHostAllocPortable) !=
+                cudaSuccess) {
             cudaGetLastError();
             return fail("the NextN block's draft buffers");
         }
     }
+    const bool batched = mtp_il_ >= 0 && host_draft_batch_on();
+    // (the groups' note is a std::string built here and passed as c_str(): a string object itself must never reach
+    // fprintf's %s - clang's -Wnon-pod-varargs refuses it, and the bytes of the object are not a char*)
+    const std::string groups = batched
+                                   ? " - one call drafts a step's conversations together, in groups of " +
+                                         std::to_string(std::max(1, host_rows_)) + " rows (SAGUARO_GLM_HOST_DRAFT_BATCH)"
+                                   : std::string();
     std::fprintf(stderr, "glm host: CUDA%d verify windows of %d rows (%d drafts), %d rows a group: the window's and the "
-                         "drafts' working buffers%s\n",
-                 dev_, host_draft_width(), host_drafts_, rows_max(), mtp_il_ >= 0 ? " and the NextN block's draft rows" : "");
+                         "drafts' working buffers%s%s\n",
+                 dev_, host_draft_width(), host_drafts_, rows_max(),
+                 mtp_il_ >= 0 ? " and the NextN block's draft rows" : "", groups.c_str());
     return true;
 }
 
@@ -855,6 +924,22 @@ bool Glm5Model::host_win_issue(HostWin& W, const std::vector<HostRow>& rows, boo
                     err = "glm host: a verify window at " + std::to_string(r.pos) + " of " + std::to_string(width) +
                           " rows passes the conversation's cells";
                     return false;
+                }
+                if (host_draft_batch_on()) {
+                    // (item 4: a window under way from an earlier call is undone before this window's record is
+                    // taken - the bind lambda below copies the states as they stand into rec_bak.  Only the window
+                    // at this very anchor is undone; one at another position leaves the states anywhere and the
+                    // mark says so (host_window's, or host_settle's {magic, -1}))
+                    Glm5Model* mp = parts[(size_t) k];
+                    cudaSetDevice(mp->dev_);
+                    const uint64_t fx = mp->host_part().fixed_bytes;
+                    HostMark mk;
+                    if (cudaMemcpy(&mk, (char*) convs[(size_t) k][(size_t) c].state + fx - kHostMarkBytes, sizeof mk,
+                                   cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        mk.magic == kHostMagic && mk.win == r.pos &&
+                        glmhost::win_step(true, mk.win) == glmhost::WinStep::rollback)
+                        mp->host_win_rollback(convs[(size_t) k][(size_t) c], mp->fast_->cs);
+                    cudaGetLastError();
                 }
             }
         int32_t tokens[gf::kMaxMvNt];
@@ -1005,6 +1090,25 @@ bool Glm5Model::host_window(int lane, const std::vector<HostRow>& rows, bool on_
     // kept rows (keep == 0) must never stand on an anchor (host_draft_run takes it for none).
     for (const HostRow& r : rows)
         host_draft_[(uint64_t) r.conv] = HostDraftRec{(uint64_t) r.conv, r.pos, 0, width, true};
+    // (item 4, SAGUARO_GLM_HOST_DRAFT_BATCH: the mark records the window under way - the recurrent states stand
+    // past r.pos (the window ran) until host_commit's replay or a rollback (host_win_rollback) puts them back at
+    // it, and every path that binds or opens the conversation rolls them back first.  Off (the default) the mark
+    // is left as it is and nothing reads the window.)
+    if (host_draft_batch_on()) {
+        for (const HostRow& r : rows) {
+            for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+                if ((size_t) m->part_ >= r.parts.size()) continue;
+                cudaSetDevice(m->dev_);
+                HostConv c;
+                std::string e;
+                if (!m->host_open(r.parts[(size_t) m->part_], r.pos, c, e)) continue;
+                const HostMark wm{kHostMagic, r.pos, r.pos};
+                cudaMemcpy((char*) c.state + m->host_part().fixed_bytes - kHostMarkBytes, &wm, sizeof wm,
+                           cudaMemcpyHostToDevice);
+            }
+        }
+        cudaGetLastError();
+    }
     return true;
 }
 
@@ -1092,6 +1196,7 @@ bool Glm5Model::host_win_commit(HostWin& W, std::span<const int> keeps, std::str
             HostMark mk;
             mk.magic = kHostMagic;
             mk.pos = W.rows[i].pos + keep;
+            mk.win = -1;   // (the window's rows are committed: no window under way, host_window's mark cleared)
             cudaMemcpy((char*) c.state + fixed - kHostMarkBytes, &mk, sizeof mk, cudaMemcpyHostToDevice);
         }
         auto it = host_draft_.find(W.rows[i].conv);
@@ -1120,6 +1225,241 @@ bool Glm5Model::host_commit(int lane, std::span<const int> keeps, std::string& e
 
 void Glm5Model::host_draft_forget(uint64_t conv) { host_draft_.erase(conv); }
 
+// ---- one call drafts a step's conversations together (SAGUARO_GLM_HOST_DRAFT_BATCH; PLAN-glm-draft-batch-144
+// items 1 and 3)
+//
+// The chain in host_draft_run below walks the step's requests one after another and each one's drafts a step at a
+// time: R conversations x W steps of single-row launches, every step's id read back before the next one feeds on it.
+// The old program runs the same step for the whole group at once - mtpw_draft_queue (src/core/glm_mtp_rows.cu)
+// collects the conversations that draft that far and mtpw_draft_rows runs the NextN block once for all of them.  This
+// is that on the host's regions: glm_draft_batch.hpp's plan says which conversations draft and which group and slot
+// of the NextN block's draft buffers each takes, and the groups run here - a group's chain steps as batched rows, one
+// wait a step instead of one a conversation a step.
+//
+// A conversation whose regions will not open sits out without holding the others (one note on stderr, as the rest of
+// this file reports a refusal); a group that cannot run at all fails the call with every request's drafts at zero -
+// the host's loop decodes without them, which ends no answer (models/glm's GlmDrafter::propose).
+bool Glm5Model::host_draft_batch_run(const std::vector<HostDraftReq>& reqs, HostDraftOut& out, int stride,
+                                     std::string& err) {
+    Glm5Model* L = this;
+    while (L->split_next_) L = L->split_next_.get();   // the part holding the NextN block
+    const Glm5Geometry& g = L->g_;
+    const int64_t E = g.n_embd;
+    const int il = L->mtp_il_;
+    FastState* F = L->fast_;
+    RowsState* S = L->rows_;
+    const auto& Ly = F->L[(size_t) il];
+    const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) L->pack_emb_type_);
+    if (tt == nullptr || tt->to_float == nullptr || L->pack_emb_src_ == nullptr) {
+        err = "glm host: no embedding dequantizer";
+        return false;
+    }
+    const size_t emb_row = ggml_row_size((ggml_type) L->pack_emb_type_, g.n_embd);
+    const WSlot& ow = L->ws_map_.at("output.weight");
+    const size_t q2 = (size_t) (2 * E / 32) * 36;
+    const int width = host_draft_width();
+    // (the draft buffers live on the part holding the block: the plan's groups are cut over hd_slots_ of them)
+    const int slots = L->hd_slots_;
+    // ---- the plan: which of the step's conversations draft, in which group and slot
+    std::vector<glmhost::DraftReqFacts> facts(reqs.size());
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        glmhost::DraftReqFacts& f = facts[i];
+        f.conv = reqs[i].conv;
+        const auto rec = host_draft_.find(reqs[i].conv);
+        f.have_rec = rec != host_draft_.end();
+        if (f.have_rec) {
+            f.rec_valid = rec->second.valid;
+            f.rec_p0 = rec->second.p0;
+            f.rec_keep = rec->second.keep;
+        }
+        f.anchor = reqs[i].anchor;
+        f.max_drafts = reqs[i].max_drafts;
+        f.text_len = (int64_t) reqs[i].text.size();
+    }
+    const glmhost::DraftPlan plan = glmhost::plan_draft_batch(facts, host_drafts_, stride, slots);
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        err = "glm host: the drafts' event did not create";
+        return false;
+    }
+    bool ok = true;
+    bool told = false;
+    for (int grp = 0; grp < plan.groups && ok; ++grp) {
+        // ---- the group's rows: the requests the plan put in it whose regions open, in the plan's order.  One that
+        //      does not open sits out - it holds no buffer and no launch of the others (the call's rule, item 1)
+        std::vector<int> who, want, n_out;
+        std::vector<int64_t> d_p;
+        std::vector<int32_t> d_tok;
+        std::vector<HostConv> conv;
+        std::string e;
+        for (size_t i = 0; i < plan.rows.size(); ++i) {
+            const glmhost::DraftRowPlan& rp = plan.rows[i];
+            if (rp.sits_out || rp.group != grp) continue;
+            const HostDraftReq& rq = reqs[i];
+            HostConv c;
+            e.clear();
+            if (!L->host_open(rq.state, rq.anchor, c, e) || c.hx == nullptr) {
+                if (!told) {
+                    told = true;
+                    std::fprintf(stderr, "glm host: CUDA%d a conversation sits out of the step's drafts: %s\n", L->dev_,
+                                 e.empty() ? "its regions carry no hidden-state rows" : e.c_str());
+                }
+                continue;
+            }
+            who.push_back((int) i);
+            want.push_back(rp.want);
+            n_out.push_back(0);
+            d_p.push_back(rp.p0 + rp.keep - 1);
+            d_tok.push_back(rq.text[(size_t) (rp.p0 + rp.keep - 1)]);
+            conv.push_back(c);
+        }
+        const int nr = (int) who.size();
+        if (nr == 0) continue;
+        // the rows are cut over the group's slots from row 0 up (mv_nt reads the block's rows one after another), so
+        // a row that sat out above gives its slot to the next: the plan's slot names the buffer, this names the row
+        cudaStream_t s = F->cs;
+        std::vector<RowSeq> rr((size_t) nr);
+        for (int r = 0; r < nr; ++r) {
+            const HostConv& c = conv[(size_t) r];
+            RowSeq& q = rr[(size_t) r];
+            // a group's rows are one conversation each and their positions are not consecutive: rows_dsa takes every
+            // one's run as its own (glm_rows.cu's run0), which is what the serial chain's one row always was
+            q.seq = r;
+            q.state = c.state;
+            q.ring = L->ik_ring_;
+            q.kda_S = &c.kda_S;
+            q.kda_conv = &c.kda_conv;
+            q.dsa_lat = &c.dsa_lat;
+            q.dsa_lat_host = &c.dsa_lat_host;
+            q.lat_split = c.split;
+            q.dsa_ik = &c.dsa_ik;
+            q.dsa_ig = &c.dsa_ig;
+            q.dsa_pool = &c.dsa_pool;
+            q.pool = c.state;
+            q.res = q.Rc = c.state;
+            q.Ro = c.state + (int64_t) g.hc * E;
+            q.kv = nullptr;
+            // the NextN block's DSA caches: entries p0 .. p0 + keep - 2 from the window's trunk hidden states and the
+            // tokens after them (mtpw_cache_rows, bound to this conversation's regions).  no_img: the host has no
+            // sequences to seat a picture in, and an interleaved text chat's empty seat clears an image chat's rows
+            // before this fill reads them (glm-pictures-144's known gap 2, item 3 of this plan)
+            const glmhost::DraftRowPlan& rp = plan.rows[(size_t) who[(size_t) r]];
+            if (rp.keep > 1) {
+                const HostDraftReq& rq = reqs[(size_t) who[(size_t) r]];
+                RowSeq rb;
+                rb.seq = L->cur_seq_;
+                rb.state = c.state;
+                rb.ring = L->ik_ring_;
+                rb.dsa_lat = &c.dsa_lat;
+                rb.dsa_lat_host = &c.dsa_lat_host;
+                rb.lat_split = c.split;
+                rb.dsa_ik = &c.dsa_ik;
+                rb.dsa_ig = &c.dsa_ig;
+                rb.dsa_pool = &c.dsa_pool;
+                rb.pool = c.state;
+                rb.kv = nullptr;
+                if (!L->mtpw_cache_rows(rb, rp.p0, rp.keep - 1, c.hx, rq.text.data() + rp.p0 + 1,
+                                        L->hd_cemb + (size_t) r * (size_t) width * (size_t) E, err,
+                                        glmhost::kHostDraftFillSkipsImageRows)) {
+                    ok = false;
+                    break;
+                }
+            }
+            // the chain's first step starts at the last kept row's hidden state and the token just written there
+            cudaMemcpyAsync(L->hd_dh + (size_t) r * (size_t) E, c.hx + (size_t) (rp.keep - 1) * (size_t) E,
+                            (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        }
+        if (!ok) break;
+        // ---- the chain: step j of every row that drafts that far, queued together; the step's ids read back once
+        int steps = 0;
+        for (int r = 0; r < nr; ++r) steps = std::max(steps, want[(size_t) r]);
+        for (int j = 0; j < steps && ok; ++j) {
+            int idx[gf::kMaxMvNt];   // the group's row of each packed row
+            RowSeq rw[gf::kMaxMvNt];
+            int nj = 0;
+            for (int r = 0; r < nr; ++r) {
+                if (want[(size_t) r] <= j) continue;
+                idx[nj] = r;
+                rw[(size_t) nj] = rr[(size_t) r];
+                rw[(size_t) nj].p = d_p[(size_t) r] + j;
+                // (the step before it was waited for: no copy still reads the pinned row)
+                tt->to_float(L->pack_emb_src_ + (size_t) d_tok[(size_t) r] * emb_row,
+                             L->hd_demb_h + (size_t) r * (size_t) E, g.n_embd);
+                cudaMemcpyAsync(L->hd_demb + (size_t) r * (size_t) E, L->hd_demb_h + (size_t) r * (size_t) E,
+                                (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s);
+                ++nj;
+            }
+            if (nj == 0) continue;
+            for (int r = 0; r < nj; ++r)
+                // (a chat that drafts no further leaves the packed rows: the buffers are the group's, by idx)
+                gf::mtp_in(L->hd_demb + (size_t) idx[r] * (size_t) E, L->hd_dh + (size_t) idx[r] * (size_t) E, Ly.enorm,
+                           Ly.hnorm, g.norm_eps, g.n_embd, L->hd_catq + (size_t) r * q2, s);
+            gf::MvJob eh = {Ly.eh.q, L->hd_catq, nullptr, L->hd_mh, nullptr, 1.0f, Ly.eh.type, (int) (2 * E), (int) E};
+            if (!gf::mv_nt(&eh, 1, nj, s)) {
+                err = "glm host: the drafts' eh_proj";
+                ok = false;
+                break;
+            }
+            for (int r = 0; r < nj; ++r)
+                gf::rms_q8(L->hd_mh + (size_t) r * (size_t) E, nullptr, Ly.attn_norm, g.norm_eps, g.n_embd,
+                           glmrows::row_at(S->x, E, r), glmrows::rowq_at(S->xq, E, r), s);
+            if (!L->rows_dsa(il, rw, nj, err)) {
+                ok = false;
+                break;
+            }
+            for (int r = 0; r < nj; ++r)
+                gf::rms_q8(L->hd_mh + (size_t) r * (size_t) E, glmrows::row_at(S->mixer, E, r), Ly.ffn_norm,
+                           g.norm_eps, g.n_embd, glmrows::row_at(S->x, E, r), glmrows::rowq_at(S->xq, E, r), s);
+            if (!L->rows_moe(il, rw, nj, err)) {
+                ok = false;
+                break;
+            }
+            for (int r = 0; r < nj; ++r)
+                gf::rms_q8(L->hd_mh + (size_t) r * (size_t) E, glmrows::row_at(S->ffn, E, r), Ly.shnorm, g.norm_eps,
+                           g.n_embd, glmrows::row_at(S->head_x, E, r), glmrows::rowq_at(S->head_xq, E, r), s);
+            for (int r = 0; r < nj; ++r)
+                cudaMemcpyAsync(L->hd_dh + (size_t) idx[r] * (size_t) E, glmrows::row_at(S->head_x, E, r),
+                                (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            gf::MvJob o = {ow.q, S->head_xq, S->head_x, S->logits, nullptr, 1.0f, ow.type, (int) E, g.n_vocab};
+            if (ow.type == 0) o.w = ow.f32;
+            if (!gf::mv_nt(&o, 1, nj, s)) {
+                err = "glm host: the drafts' head";
+                ok = false;
+                break;
+            }
+            for (int r = 0; r < nj; ++r)
+                gf::argmax(glmrows::row_at(S->logits, g.n_vocab, r), g.n_vocab, F->mtp_tok + r, s);
+            // (the ids the rows that sat out above left in mtp_tok are none of this step's: only the first nj are
+            //  read back, and F->mtp_tok holds 16 of them - glm_fast_path.cu's 64 bytes)
+            cudaMemcpyAsync(F->mtp_tok_h, F->mtp_tok, (size_t) nj * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+            cudaEventRecord(ev, s);
+            if (!glmfast::wait_event(ev, "glm host drafts", err) || !F->route_ok(err)) {
+                ok = false;
+                break;
+            }
+            for (int r = 0; r < nj; ++r) {
+                const int slot = idx[(size_t) r];
+                // (a draft that is no token id: the token before it in its place - glmfast::draft_id, #860)
+                d_tok[(size_t) slot] = glmfast::draft_id(F->mtp_tok_h[r], d_tok[(size_t) slot], g.n_vocab, "glm host");
+                out.tokens[(size_t) who[(size_t) slot] * (size_t) stride + (size_t) j] = d_tok[(size_t) slot];
+                ++n_out[(size_t) slot];
+            }
+        }
+        for (int r = 0; r < nr; ++r) out.n[(size_t) who[(size_t) r]] = n_out[(size_t) r];
+    }
+    cudaEventDestroy(ev);
+    if (!ok) {   // (item 2: a call that cannot run at all drafts nothing, and ends no request)
+        for (size_t i = 0; i < reqs.size(); ++i) out.n[i] = 0;
+        cudaSetDevice(dev_);
+        return false;
+    }
+    if (gf::launch_errors() > 0)
+        err = "glm host: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
+    cudaSetDevice(dev_);
+    return ok;
+}
+
 bool Glm5Model::host_draft_run(const std::vector<HostDraftReq>& reqs, HostDraftOut& out, std::string& err) {
     if (!host_win_ok(err)) return false;
     Glm5Model* L = this;
@@ -1139,6 +1479,9 @@ bool Glm5Model::host_draft_run(const std::vector<HostDraftReq>& reqs, HostDraftO
         return false;
     }
     for (size_t i = 0; i < reqs.size(); ++i) out.n[i] = 0;
+    // SAGUARO_GLM_HOST_DRAFT_BATCH (off by default): the step's requests as one call's groups below; off, the chain
+    // here, one row a step, untouched
+    if (host_draft_batch_on()) return host_draft_batch_run(reqs, out, stride, err);
     cudaSetDevice(L->dev_);
     cudaStream_t s = L->fast_->cs;
     FastState* F = L->fast_;
