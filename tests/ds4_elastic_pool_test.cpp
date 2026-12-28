@@ -466,6 +466,23 @@ int main() {
         check(pool.audit().empty(), "the books agree");
     }
 
+    // ---- DS4_HOST_GIVE_WAY step 4's retry undo: tail_drop releases the tail whole - the mapped granules
+    // back to the driver, the reservation freed, the record reset - and a granule already given to the free
+    // list stands (the pool's now; the books follow it)
+    {
+        gf::configure(c);
+        el::Pool pool;
+        check(pool.init({0}, 1, real.get()), "init");
+        check(pool.tail_alloc(0, 4 * M) != nullptr, "tail_alloc backs a 2-granule tail");
+        check(pool.tail_give(0, 1), "one granule given to the free list");
+        check(pool.taken_in[0] == 1 && gf::allocated_bytes() == 4 * M, "the tail's 2 granules stand");
+        pool.tail_drop(0);
+        check(gf::allocated_bytes() == 2 * M, "the mapped granule went back to the driver; the given one stands");
+        check(pool.tails[0].va == 0 && pool.tails[0].h.empty(), "the record is reset");
+        check(pool.taken_in[0] == 1 && pool.idle[0].size() == 1 && pool.audit().empty(),
+              "the given granule stays the pool's, the books agree");
+    }
+
     // ---- audit names a disagreement (a granule counted in two places)
     {
         gf::configure(c);
