@@ -263,6 +263,7 @@ int main() {
     ReadCtx rc;
     const int32_t t = 1;
     expect(has(m->prefill(SeqView{}, {&t, 1}, rc).message, "not bound"), "a read before bind is refused");
+    expect(m->give_way(0, 1 << 20) == 0 && m->take_back(0, 1 << 20) == 0, "unbound: the tier gives and takes nothing");
 #ifndef IK2_MODEL_ENGINE
     expect(has(m->bind({}).message, "no Inkling 2 kernels"), "a CPU build refuses to bind");
 #endif

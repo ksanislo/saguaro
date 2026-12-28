@@ -34,6 +34,11 @@ public:
     Status decode(const Step& step, StepOut& out) override;
     int read_chunk() const override { return kChunk; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
+    // (ik2-give, unit 3 step 6: the host's CardBudget rounds to slots and asks; the engine's units are larger,
+    // so a request above zero gives one unit more and the answer is what was really given - the bytes mapped
+    // fell / rose by.  The plan needs no new field.)
+    uint64_t give_way(int dev, uint64_t bytes) override;
+    uint64_t take_back(int dev, uint64_t bytes) override;
 
 private:
     Status run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w, const std::atomic<bool>* stop);
