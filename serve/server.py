@@ -219,6 +219,7 @@ import config_names  # noqa: E402  (tools/) the config name family: saguaro-<mod
 import config_values as CV  # noqa: E402  (tools/) where a config keeps its context, answers at once, cards and files
 from serve import host_copies  # noqa: E402  (several engines of one model behind this server)
 from serve import qfn_host  # noqa: E402  (a saguaro-qfn config over the model host)
+from serve.families import ik2 as ik2_host  # noqa: E402  (a saguaro-ik2 config over the model host, unit 9)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -12365,7 +12366,7 @@ def chat_template_path(tpath) -> Path:
 
 # A model-host config's "family" -> its MODEL_DEFAULTS row (review F5): one explicit map, no other family's
 # row by fallback.  NemoChonk's row is "mistral5"; a family absent here, or a row absent there, has none.
-HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5"}
+HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5", "ik2": "ik2"}
 
 
 def host_sampling_defaults(cfg: dict) -> dict:
@@ -13383,6 +13384,22 @@ def main() -> int:
             if unused := cfg.pop("host_ignored"):
                 print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
             atexit.register(Path(cfg["env"][qfn_host.FILE]).unlink, True)
+    if kind == "line" and ik2_host.wanted(cfg):         # (an Inkling 2 config over the shared model host: unit 9,
+        if a.gpu is not None:                           #  docs/design/IK2-ON-HOST.md - saguaro-ik2 stays the default
+            cfg["gpu"] = a.gpu                          #  until the card tests pass; HOST_DEFAULT flips it)
+        try:
+            cfg, why = ik2_host.served(cfg, lambda: engine_args(cfg))
+        except ValueError as e:
+            ap.error(f"{e}.  {ik2_host.WAY_BACK}")
+        kind = engine_kind(cfg)
+        if why:
+            print(f"[saguaro] saguaro-ik2 serves this config: {why}", flush=True)
+        else:
+            way_back = ik2_host.WAY_BACK
+            print("[saguaro] the model host (saguaro-model) serves this Inkling 2 config; its own way: "
+                  + "; ".join(cfg.pop("host_notes")), flush=True)
+            if unused := cfg.pop("host_ignored"):
+                print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")
