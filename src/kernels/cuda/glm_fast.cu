@@ -5,6 +5,7 @@
 // from ggml-common.h.  Every reduction below is parallel, so the summation ORDER differs from the
 // serial reference kernels - the values agree to float rounding, which the fast-vs-reference check in
 // glm_pack_test pins on the real model.
+#include "saguaro/core/glm_kv_window.hpp"   // window_base: the two-tier read's base choice (one description)
 #include "saguaro/kernels/glm_fast.hpp"
 #include "saguaro/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
 #include "saguaro/kernels/exl3.hpp"
@@ -2906,7 +2907,7 @@ __device__ __forceinline__ float lat8_f(const uint8_t* rec, int kv_lora, int c) 
 // record base is just a pointer choice.  split == 0: no window - every position is in lat (the path
 // before the window), and every helper below reduces to the byte-identical expression it was.
 __device__ __forceinline__ const uint16_t* lat_base(const uint16_t* lat, const uint16_t* lat_host, long long split, int cell) {
-    return (split > 0 && lat_host != nullptr && cell < split) ? lat_host : lat;
+    return maya::core::window_base(lat, lat_host, split, cell);
 }
 // latent value c of cell: FP16 rows or INT8 records
 __device__ __forceinline__ float lat_any(const uint16_t* lat, const uint16_t* lat_host, long long split, bool q8, int kv_lora, int cell, int c) {
