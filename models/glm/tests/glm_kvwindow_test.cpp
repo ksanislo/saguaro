@@ -182,6 +182,43 @@ int main() {
         CHECK(app::card_demand(s, {0}, 2, 1, &d, ctx, ctx).empty());
         CHECK(d.kv_resident_cells == 0 && d.device_kv_bytes_per_token[0] == kv_cell + ix_cell);
     }
+    // ---- item 2 (glm-joined-144): drafter, window staging and tower each booked once, all on and all off ---------
+    {   // all on: the drafter's rows and the indexer's (with the drafter's pooled key's run) whole in VRAM, the
+        //        windowed kv part as its window on the card with its whole K/V in the host tier, the tower's loan
+        ModelConfig c = cfg;
+        c.draft = 2;
+        ModelSpec s = gs::describe_config(c);
+        CHECK(s.state.size() == 4);                       // kv, indexer, rings, drafter
+        VisionSpec v;                                     // the tower's loan, a known figure (the config's mmproj sets it)
+        v.peak_bytes = 2ull << 30;
+        v.tokens_per_picture = 4096;
+        v.served = true;
+        v.on_card = true;
+        s.vision = v;
+        s.caps.images = true;
+        const uint64_t ix_d = 4 * 16;                     // the indexer's runs past the trunk's: the drafter's pooled key
+        mem::ModelDemand d;
+        CHECK(app::card_demand(s, {0}, 2, 1, &d, ctx, W).empty());
+        CHECK(d.kv_resident_cells == (uint64_t) W);
+        CHECK(d.device_window_bytes_per_token[0] == kv_cell);   // the window staging on the card
+        CHECK(d.device_pinned_bytes_per_token[0] == kv_cell);   // its whole K/V in the host tier
+        CHECK(d.kv_bytes_per_token == kv_cell);
+        CHECK(d.device_kv_bytes_per_token[0] == ix_d + 64);     // the indexer (drafter's pooled key's run) and the drafter's rows
+        CHECK(d.vision_loan_bytes == v.peak_bytes);             // the tower's loan, once
+        // (each part in one place only: the windowed kv in the window, the indexer and drafter in the whole VRAM -
+        //  no part counted in two of the demand's places)
+        CHECK(d.device_window_bytes_per_token[0] + d.device_kv_bytes_per_token[0] == kv_cell + ix_d + 64);
+    }
+    {   // all off: no drafter part, no window, no tower - nothing booked for any of them
+        const ModelSpec s = gs::describe_config(cfg);
+        CHECK(s.state.size() == 3);                       // (the config asks for no drafts: no drafter part)
+        CHECK(!s.vision.has_value());
+        mem::ModelDemand d;
+        CHECK(app::card_demand(s, {0}, 2, 1, &d, ctx).empty());
+        CHECK(d.kv_resident_cells == 0 && d.device_window_bytes_per_token.empty());
+        CHECK(d.vision_loan_bytes == 0);
+        CHECK(d.device_kv_bytes_per_token[0] == kv_cell + ix_cell);   // (kv + indexer whole in VRAM, the drafter's not there)
+    }
     std::filesystem::remove_all(root);
     std::printf("glm_kvwindow_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
