@@ -29,6 +29,19 @@ inline bool host_draft_on() {
     return v != nullptr && std::atoi(v) != 0;
 }
 
+// (DS4_HOST_DRAFT, unit 4) how many drafts a row of a step may offer.  The engine runs a step's verify windows
+// through one forward of at most Model::verify_max() rows in all (src/ds4/ds4_model.cu's step_runs), and a row's
+// window is the step's whole width - the host repeats a row's last cell past its drafts (host_loop.cpp) and this
+// family cannot tell a repeat from a draft - so every conversation of a step gets an even share of that window:
+// saguaro-ds4's own round takes it the same way (src/ds4/ds4_main.cpp: share = m.verify_max() / nn).  `told` is
+// ModelConfig::draft (-1: the drafter's own most), `block` the engine's Model::draft_block().  0: no drafts fit and
+// the host offers none; ds4_runtime.cpp's max_drafts() answers it and decode() refuses a step past the window.
+inline int draft_width(int block, int told, int verify_max, int seqs) {
+    int d = block;
+    if (told >= 0) d = std::min(d, told);
+    return std::max(0, std::min(d, verify_max / std::max(1, seqs) - 1));
+}
+
 struct Pack {
     Geometry g;
     std::string arch, format;
@@ -263,9 +276,10 @@ struct Work {
     uint64_t lane = 0;      // the pulls' slots, only on a card that does not hold every expert
     uint64_t pinned = 0;    // host: the embedding as BF16 rows, a prompt chunk's rows, the stages
     uint64_t engram = 0;    // host: the Engram rows' cache (plain RAM)
+    uint64_t spec = 0;      // (DS4_HOST_DRAFT, unit 4) card: the verify windows' backups, with the drafter on
     size_t rows = 0;        // the prompt chunk planned: the engine takes no longer one (Options::host_chunk)
     bool lends = false;     // its rows lie in expert slots
-    uint64_t card() const { return window + chunk + ring + multi + own_kv; }
+    uint64_t card() const { return window + chunk + ring + multi + own_kv + spec; }
 };
 inline constexpr int64_t kOwnKvPositions = 4096;     // (ds4_model.cu's kHostScratch)
 
@@ -285,6 +299,29 @@ inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t v
         w.own_kv += (rows * s.ckv_row + 255) / 256 * 256 + (c.ik ? (rows * s.ik_row + 255) / 256 * 256 : 0);
     }
     w.lane = files ? 16 * ((p.expert_max + 255) / 256 * 256) : 0;
+    // (DS4_HOST_DRAFT, unit 4) the verify windows' backups, with the drafter on.  The engine allocates them at the
+    // load once spec_bufs() stands (src/ds4/ds4_model.cu's layer_state, :8522 and :8631): a trunk layer's ring
+    // backups (kWin rows of a ring row), and on a KV source of ratio > 1 its compressor's snapshot (a ratio group a
+    // conversation) and its rows (kWin of them) - and the DSpark blocks' own window rings, which seq_attach points
+    // at the host's `drafter_rings` part instead.  Booked so the plan's work_bytes is what the load really takes:
+    // ds4_runtime.cpp's bind compares the two and says a difference (ref/RULES.md's "book every new buffer").  The
+    // head device's own few stay out - d.tap's rows of the hidden state, d_confv, d_ints, d_specq (:5528-5530),
+    // under a MiB between them; `taken` below stays as it was (it never carried the blocks' weights either), so the
+    // prompt chunk's rows are planned as before.
+    if (s.drafter_rings > 0) {
+        using namespace maya::ds4::work_mem;
+        const uint64_t hd = (uint64_t) p.g.head_dim, kwin = W;
+        const auto round256 = [](uint64_t b) { return (b + 255) / 256 * 256; };
+        Sum sum;
+        sum.add((size_t) p.g.layers, round256(kwin * win_row_bytes(p.g.head_dim)));   // the trunk layers' ring backups
+        for (const auto& c : s.sources)
+            if (c.ratio > 1) {
+                sum.add((size_t) 2 * c.ratio * hd * (size_t) std::max(1, chats), 4);   // c_snap
+                sum.add((size_t) 2 * kwin * hd, 4);                                   // c_rows
+            }
+        sum.add((size_t) s.drafter_rings, round256(s.drafter_ring_bytes));   // the blocks' own window rings
+        w.spec = sum.n;
+    }
     // what the card has for experts with every chat at the whole context, as bind() keeps it free
     const uint64_t slabs = maya::ds4::chunk_work_bytes(g, (size_t) vram, 0);
     uint64_t taken = p.dense_bytes + w.window + slabs + w.ring + w.multi + w.own_kv + w.lane, cells = 0;
