@@ -3622,6 +3622,97 @@ void giveway_table_cases(bool device) {
     }
 }
 
+// (hy4-give-144, design 6.7) a family that gives way is asked while a chat grows: host_main's book_as_used wiring
+// (cards.give_way / take_back to the family itself - the single give_way, no table) asked through the Store's
+// growth, and a settled quiet point taking back what the chats no longer fill (the host's on_ended path).  The
+// family records every ask; the answer is the reference's.
+namespace {
+
+// The fake family of the single give_way path: a per-dev pool it gives from, recording every ask.
+struct GwModel {
+    std::vector<std::pair<int, uint64_t>> asked;   // (give_way: dev, want)
+    std::vector<uint64_t> took;                    // (take_back: want)
+    std::map<int, uint64_t> pool, given;           // dev -> bytes it can give / has given
+    uint64_t give(int dev, uint64_t want) {
+        asked.push_back({dev, want});
+        uint64_t left = 0;
+        if (auto it = pool.find(dev); it != pool.end()) left = it->second - given[dev];
+        uint64_t n = want < left ? want : left;
+        given[dev] += n;
+        return n;
+    }
+    uint64_t take(int, uint64_t want) {
+        took.push_back(want);
+        return want;   // (the fake takes it all back)
+    }
+};
+
+}  // namespace
+
+void giveway_family_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), give-way family" : "host seat, give-way family";
+    app::CacheFit f;
+    f.slots = {10};
+    f.floor = {4};
+    f.slot_bytes = {100};   // room = (10 - 4) x 100 = 600; whole slots of 100
+
+    {   // a settled quiet point takes back what the chats no longer fill: after a give, take_back is asked with the
+        // budget's surplus over what is used (the bytes the family took are booked out of given and state)
+        app::CardBudget b;
+        b.init({0}, {1000}, f);
+        GwModel fam;
+        fam.pool[0] = 1000;
+        b.give_way = [&fam](int dev, uint64_t w) { return fam.give(dev, w); };
+        b.take_back = [&fam](int dev, uint64_t w) { return fam.take(dev, w); };
+        // shortfall: used 1000 + 300 wanted against state 1000 -> want 300, the family gives it
+        const uint64_t got = b.make_room(0, 1000, 300, false, 42);
+        CHECK(got == 300);
+        CHECK((fam.asked == std::vector<std::pair<int, uint64_t>>{{0, 300}}));
+        CHECK(b.given[0] == 300 && b.state[0] == 1300);
+        const uint64_t back = b.quiet(0, 1000, true);
+        CHECK(back == 300);
+        CHECK((fam.took == std::vector<uint64_t>{300}));
+        CHECK(b.state[0] == 1000 && b.given[0] == 0);
+    }
+
+    if (!device) return;   // (the Store's growth path is the card's: a host seat never calls make_room)
+
+    {   // a chat grows past the budget: the family's give_way is asked through the Store's growth (host_main's
+        // wiring - sc.make_room / sc.shortfall over the budget's cards), the bytes it gave are booked into the
+        // budget's state, and the answer is the reference's (the give moves the experts, never the tokens)
+        struct Wiring {
+            app::CardBudget cards;
+            conv::Store* store = nullptr;
+        };
+        auto w = std::make_shared<Wiring>();
+        GwModel fam;
+        fam.pool[0] = 100000;   // (plenty: every growth is covered)
+        auto set = [&](conv::StoreConfig& sc, sched::HostConfig&) {
+            w->cards.init({0}, {500}, f);   // (state 500: the chat's first growth is short of it)
+            w->cards.give_way = [&fam](int dev, uint64_t b) { return fam.give(dev, b); };
+            w->cards.take_back = [&fam](int dev, uint64_t b) { return fam.take(dev, b); };
+            sc.make_room = [w](int dev, size_t bytes, bool failed, uint64_t conv) {
+                if (w->store) w->cards.make_room(dev, w->store->card_bytes(dev), bytes, failed, conv);
+            };
+            sc.shortfall = [w](int dev, size_t bytes) -> uint64_t {
+                return w->store ? w->cards.shortfall(dev, w->store->card_bytes(dev), bytes) : 0;
+            };
+        };
+        const auto p1 = prompt_of(71, 20);
+        Rig r(device, 2, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        w->store = r.store.get();
+        r.submit(0, p1, 300);
+        r.run();
+        CHECK(!fam.asked.empty());                                   // (the family was asked while the chat grew)
+        for (const auto& a : fam.asked) CHECK(a.second > 0 && a.first == 0);
+        CHECK(w->cards.given[0] > 0 && w->cards.state[0] > 500);     // (what it gave is booked)
+        CHECK(r.ev.s[0].finish != "memory" && r.ev.s[0].finish != "error");
+        const auto ref = toy::toy_greedy(p1, 300);
+        CHECK(r.ev.s[0].toks.size() <= ref.size() &&
+              std::equal(r.ev.s[0].toks.begin(), r.ev.s[0].toks.end(), ref.begin()));
+    }
+}
+
 // The wire's sampling table as QFN's request path reads it (engines/qfn's admission_parse.hpp adm_parse:221-287):
 // an absent top_p is 1.0 - the cut off - not the Params struct's 0.95 (a request that names no top_p sampled the
 // whole top_k list on saguaro-qfn and would answer differently here); min_p clamps to 0..1 (adm_parse's
@@ -3894,7 +3985,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), recover_beside_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), recover_beside_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d), giveway_family_cases(d);
     sampling_parse_case();
     read_join_cases(false);
     read_join_cases(true);

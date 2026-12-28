@@ -89,6 +89,12 @@ struct Options {
     int64_t host_cache_bytes = -1;
     int host_chunk = 0;
     int64_t host_ram_bytes = -1;   // the RAM the experts copied off the card may take (-1: this file's own rule alone)
+    // (DS4_HOST_GIVE_WAY, unit 2) the bytes the experts may give to the growing conversations: the plan's cache at
+    // the load less its figure at the full context, x the slot's bytes (ModelConfig::cache_take_bytes; the host's
+    // plan sizes it).  The engine's tail band is sized to it and el_open makes the pool under host_state with no
+    // conversation buffers.  0: the take does not stand.  Needs Options::host_state and the DS4_HOST_GIVE_WAY
+    // switch (off until measured); the legacy program never sets it.
+    int64_t host_take_bytes = 0;
 };
 
 /// What a conversation's state is made of, as the caller of Options::host_state allocates it (one GPU): each trunk
@@ -395,6 +401,15 @@ public:
     size_t el_surplus(int di, size_t band_bytes) const;
     size_t el_give_back_n(int di, size_t bytes, const char* why);
     size_t el_take_n(int di, size_t bytes, const char* why);
+    /// (DS4_HOST_GIVE_WAY, unit 2 step 5) the model host's give-way over the expert tail.  host_give(dev, bytes):
+    /// el_take takes the tail's granules on `dev` into the pool and give_out hands them to the driver - the driver's
+    /// memory stands for the host's own conversation regions.  The bytes given (whole granules).  host_take(dev,
+    /// bytes): refill makes the given granules again, el_give_back gives `bytes` of them back to the expert tail, and
+    /// give_out hands what was not used back to the driver.  The bytes taken.  Both restore the current device and
+    /// answer 0 where the take does not stand (no pool, or the DS4_HOST_GIVE_WAY switch off: el_take / el_give_back
+    /// refuse there, as they do for the Broker's reads).
+    uint64_t host_give(int dev, uint64_t bytes);
+    uint64_t host_take(int dev, uint64_t bytes);
     size_t el_take_releasable(int di) const;
     void el_claim_geometry(int64_t& pool_cells, int64_t& bytes_per_cell) const;
     /// (Options::host_state) the layout; conversation s's state from here on: `h`'s regions, standing at position `at`

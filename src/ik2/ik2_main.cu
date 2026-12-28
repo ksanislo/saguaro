@@ -18411,12 +18411,36 @@ void hosted_taps(const ik2::host::Row& R, int64_t p0, int64_t n) {
     g_hdraft_ctx = std::max(g_hdraft_ctx, p0 + n);
 }
 
+// A conversation's convs rolled back to n of its last window's tokens (ik2_host.hpp's Row contract): the records are
+// the conversation's own - its draft_rec part's rec_old / rec_x, the same bytes the block path's rollback_block reads
+// (ik2_main.cu's host_recs) - one visit's four convs at a time.  The engine's rollback() (ik2_main.cu:11315) reads
+// the bound visits' instead; this reads the VisitStates directly, so a call that runs before the block path is bound
+// (hosted_row, hosted_par) rolls back too.  NemoChonk's begin rolls its window back the same way (nc_model.cpp:1170).
+void hosted_rollback(Model& M, const std::vector<ik2::host::VisitState>& st, int n) {
+    const Config& c = M.c;
+    const int KD = c.KV * c.D, C = c.C;
+    for (size_t v = 0; v < st.size(); ++v) {
+        const auto& x = st[v];
+        float* hist[4] = {x.h_k, x.h_v, x.h_attn, x.h_mlp};
+        const int cc[4] = {KD, KD, C, C};
+        for (int i = 0; i < 4; ++i) {
+            if (!x.rec_old[i] || !x.rec_x[i]) continue;   // (a conversation without the records: nothing to undo)
+            k::conv_hist_after(x.rec_old[i], x.rec_x[i], n, cc[i], hist[i], g_s);
+        }
+    }
+}
+
 // row r's tokens through forward(), its last token's logits where wanted; false: stopped between two passes
 bool hosted_row(Model& M, HostedCall& c, size_t r) {
     const auto& R = c.rows[r];
     if (c.stop && c.stop->load(std::memory_order_relaxed)) return false;
     hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
     if (R.pos == 0) hosted_clear_convs(M, *R.st);
+    // (ik2-joined: a width-1 step (or a read) whose pos falls inside the conversation's last verify window has its
+    //  convs rolled back to pos first - a step between two windows must not read the rejected tail's conv history,
+    //  and the family disarms the window after the call (run's draft_meta clear, ik2_model.cpp).)
+    if (ik2::host::window_open(R.win_base, R.win_n, R.pos))
+        hosted_rollback(M, *R.st, (int) (R.pos - R.win_base));
     std::vector<float> lo;
     std::vector<int> am;
     double t_exp = 0;
@@ -18473,6 +18497,11 @@ void hosted_par(Model& M, HostedCall& c) {
         if (!M.L[V.l].sliding) V.kv_cap = cap;
         else V.kv_cap = (*c.rows[0].st)[caps.size() - 1].cap;
     }
+    // (ik2-joined: each row whose pos falls inside its last verify window has its convs rolled back to pos first,
+    //  as hosted_row does - a shared step reads the convs like any other call.)
+    for (const auto& R : c.rows)
+        if (ik2::host::window_open(R.win_base, R.win_n, R.pos))
+            hosted_rollback(M, *R.st, (int) (R.pos - R.win_base));
     par_step(M, T, tok, pos, sl, c.logits != nullptr, am);
     g_hdraft_taps = false;   // (par_step leaves no taps of its rows in g_taps: the last pass's are another's or stale)
     for (size_t v = 0; v < M.V.size(); ++v) M.V[v].kv_cap = caps[v];
@@ -18509,17 +18538,26 @@ void host_recs(Model& M) {
     CU(cudaMemcpy(g_blk.recs, recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
 }
 
-// The rows' verify windows through the block path, one row at a time (ik2_host.hpp's window()): each row's n tokens at
-// pos are one window, every cell's logits to c.logits [rows][n][n_vocab]. A row whose pos falls inside its last window
-// (win_base / win_n, the conversation's draft_meta) has its convs rolled back to it first (block_rollback), so a partly
-// accepted window's conv tail is undone. The block path's graph bakes one conversation's addresses and the rows are
-// several conversations, so the window runs its launches one by one (g_graph off for the call; a per-slot block graph
-// is a later unit).
+// The rows' verify windows, one row at a time (ik2_host.hpp's window()): each row's n tokens at pos are one window,
+// every cell's logits to c.logits [rows][n][n_vocab]. A row whose pos falls inside its last window (win_base / win_n,
+// the conversation's draft_meta) has its convs rolled back to it first, so a partly accepted window's conv tail is
+// undone. The block path's graph bakes one conversation's addresses and the rows are several conversations, so the
+// window runs its launches one by one (g_graph off for the call; a per-slot block graph is a later unit).
+// (ik2-joined, item 1: the block path runs where the engine itself runs it - every expert resident (g_fast) or the
+//  dynamic cache (g_off_dynamic), the use_block gate of the spec and prompt paths (ik2_main.cu:10359, :17837). Where
+//  it does not run - the cache path with experts the card does not all hold, which SAGUARO_IK2_HOST_DRIVE forces (its
+//  load registers no page of the store: the offload path's GPU fetch reads registered memory only) - the window runs
+//  through the token path instead: one forward pass over the row's tokens with every cell's logits, the convs recorded
+//  (g_rec) for the next call's rollback, as the engine's own fallback runs a window (ik2_main.cu:17837, :17864).
+//  Neither branch reads a page a give-way may have returned: the block branch's misses are the dynamic cache's own
+//  (off_cache_plan over g_offs.host), the fallback's the ExpertCache's (copy_in - the drive's miss branch under
+//  SAGUARO_IK2_HOST_DRIVE, ik2_main.cu:2057).)
 void hosted_window(Model& M, HostedCall& c) {
     const int V = M.c.n_vocab;
     std::vector<float> lo;
     const bool graph = g_graph;
     g_graph = false;
+    const bool block = g_fast || g_off_dynamic;
     for (size_t r = 0; r < c.rows.size(); ++r) {
         const auto& R = c.rows[r];
         if (R.n < 1 || R.n > kBlockMax) {
@@ -18529,11 +18567,27 @@ void hosted_window(Model& M, HostedCall& c) {
             return;
         }
         hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
-        host_recs(M);   // (the block path's records point at this conversation's)
-        if (R.win_base >= 0 && R.win_n > 0 && R.pos >= R.win_base && R.pos < R.win_base + R.win_n)
-            block_rollback((int) (R.pos - R.win_base));   // (undo the last window's conv tail to here)
+        const bool in_win = ik2::host::window_open(R.win_base, R.win_n, R.pos);
         lo.clear();
-        fast_block(M, R.tokens, R.n, (int) R.pos, OutMode::kLogits, lo, nullptr);
+        if (block) {
+            host_recs(M);   // (the block path's records point at this conversation's)
+            if (in_win) block_rollback((int) (R.pos - R.win_base));   // (undo the last window's conv tail to here)
+            fast_block(M, R.tokens, R.n, (int) R.pos, OutMode::kLogits, lo, nullptr);
+        } else {
+            if (in_win) hosted_rollback(M, *R.st, (int) (R.pos - R.win_base));
+            std::vector<int> am;
+            double t_exp = 0;
+            const bool rec = g_rec;
+            g_rec = true;   // the window's conv records for the next call's rollback, as the block path's are
+            forward(M, R.tokens, R.n, (int) R.pos, true, OutMode::kLogits, std::string(), lo, &am, t_exp);
+            g_rec = rec;
+            if (!g_drive_err.empty()) {   // (ik2-drive step 4: a drive read failed - the call ends with it, never with wrong numbers)
+                c.err = std::move(g_drive_err);
+                g_drive_err.clear();
+                g_graph = graph;
+                return;
+            }
+        }
         hosted_taps(R, R.pos, R.n);   // (the drafter's context for the window's rows; the last row's taps are the fresh ones)
         c.done += R.n;
         if (!c.logits) continue;
