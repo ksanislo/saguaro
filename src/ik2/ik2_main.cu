@@ -3322,6 +3322,7 @@ struct OffState {
     std::vector<k::OffStage> stage;     // a pool a slot size
     std::vector<k::OffCache> dcache;    // [EC.pools.size()] GPU-side dynamic cache pools (SAGUARO_IK2_OFF_DYNAMIC=1)
     int* dcache_loc = nullptr;          // shared [n_layer * E] device loc table
+    bool host_books = false;            // the host holds the cache's books now (cache_to_host / cache_to_card)
     uint32_t* dcache_ghost = nullptr;   // shared [n_layer * E] device ghost table
     // (prompts: the staging slots as a ring - an event a slot for its copy, one for the expert that read it)
     std::vector<std::vector<cudaEvent_t>> ring_free, ring_full;
@@ -5897,6 +5898,54 @@ constexpr int kHrQuiet = 3;
 constexpr int kWlBatch = 16;   // experts a batch where the tokens' fetches share the bus (a prompt waits for the one in flight)
 constexpr int kWlKeep = 128;   // rows of a work buffer a token or window may use (windows: 8 tokens at most)
 
+// The dynamic cache's books (which slot holds which expert, their use) have one owner at a time: the card's token plans
+// (off_cache_plan), or the host's paths (a prompt's passes, a give-way), which move slots through EC.  Each side takes
+// them whole before it reads or moves a slot.
+void cache_to_host() {
+    if (!g_off_dynamic || !g_offs.dcache_loc || g_offs.host_books) return;
+    ExpertCache& EC = g_dev[0].EC;
+    CU(cudaStreamSynchronize(g_s));
+    CU(cudaMemcpy(EC.loc.data(), g_offs.dcache_loc, EC.loc.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        ExpertCache::Pool& P = EC.pools[p];
+        const k::OffCache& dc = g_offs.dcache[p];
+        const size_t n = (size_t) P.n_slots;
+        int hand = 0;
+        if (n) {
+            CU(cudaMemcpy(P.owner.data(), dc.owner, n * sizeof(int), cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(P.freq.data(), dc.freq, n, cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
+        }
+        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
+        P.prob_sz = P.main_sz = 0;
+        for (size_t s = 0; s < n; ++s) {
+            P.used[s] = 0, P.sseq[s] = 0, P.qid[s] = 0, P.prev[s] = P.next[s] = -1;
+            P.freq[s] = std::min<uint8_t>(P.freq[s], ExpertCache::kMaxFreq);
+        }
+        for (size_t i = 0; i < n; ++i) {   // (from the clock's hand on: the card's next victims go first here too)
+            const int s = (int) (((size_t) hand + i) % n);
+            if (P.owner[(size_t) s] >= 0) ExpertCache::push_back(P, P.freq[(size_t) s] ? 2 : 1, s);
+        }
+        ExpertCache::rebuild_free(P);
+    }
+    g_offs.host_books = true;
+}
+void cache_to_card() {
+    if (!g_offs.host_books) return;
+    ExpertCache& EC = g_dev[0].EC;
+    CU(cudaStreamSynchronize(g_cs));   // (the slots' copies landed)
+    CU(cudaStreamSynchronize(g_s));
+    g_offs.host_books = false;
+    CU(cudaMemcpy(g_offs.dcache_loc, EC.loc.data(), EC.loc.size() * sizeof(int), cudaMemcpyHostToDevice));
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        const ExpertCache::Pool& P = EC.pools[p];
+        const k::OffCache& dc = g_offs.dcache[p];
+        if (!P.n_slots) continue;
+        CU(cudaMemcpy(dc.owner, P.owner.data(), (size_t) P.n_slots * sizeof(int), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dc.freq, P.freq.data(), (size_t) P.n_slots, cudaMemcpyHostToDevice));
+    }
+}
+
 void off_tables(Model& M) {
     ExpertCache& EC = g_dev[0].EC;
     if (g_offs.tick == EC.tick) return;
@@ -7735,6 +7784,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     Work& W = dev_work(0);
     lend_check(M, pos + 1, true);
     wl_token(M);
+    cache_to_card();
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
         if (g_lt.on) lane_tune_token(out_mode != OutMode::kNone);
@@ -8652,6 +8702,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     lane_tune_break();
     lend_check(M, pos0 + T, true);
     wl_token(M);
+    cache_to_card();
     if (!g_blk.ready) block_init(M);
     Work& W = dev_work(0);
     const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
@@ -10388,10 +10439,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     }
     wl_back(M);   // (the work buffers' rows are this chunk's)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);
-    if (g_off_dynamic && T > 1 && g_offs.dcache_loc) {
-        ExpertCache& EC0 = dev_cache(0);
-        CU(cudaMemcpy(EC0.loc.data(), g_offs.dcache_loc, (size_t) c.n_layer * c.E * sizeof(int), cudaMemcpyDeviceToHost));
-    }
+    cache_to_host();
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
     use_dev(M.L[0].dev);
     off_keep_sync(c.E);
@@ -11113,6 +11161,7 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     CU(cudaStreamSynchronize(g_cs));
     CU(cudaStreamSynchronize(g_s));
     g_seq_done = g_seq_next - 1;
+    cache_to_host();
     uint8_t* base = EC.lend(p, k);
     if (!base) return W.T_sup;
     bs.h = W.h, bs.r = W.r, bs.tmp = W.tmp, bs.blocks = W.blocks, bs.gu32 = W.gu32, bs.qkv = W.qkv, bs.y32 = W.y32;
@@ -11160,6 +11209,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     lend_check(M, pos0 + T);
     wl_back(M);
     use_dev(M.L[0].dev);
+    cache_to_host();
     off_keep_sync(c.E);
     Work& W = dev_work(g_cur);
     ExpertCache& EC = dev_cache(g_cur);
@@ -18145,6 +18195,7 @@ void hosted_give(Model& M, HostedCall& c) {
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
     CU(cudaSetDevice(0));
+    cache_to_host();
     std::vector<ik2plan::GivePool> pins(EC.pools.size());
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const auto& P = EC.pools[p];
@@ -18167,20 +18218,12 @@ void hosted_give(Model& M, HostedCall& c) {
                          st.pool, code);
             continue;   // (the bookkeeping below follows what really went back)
         }
-        // (the slots past the new end give their experts up: dc.owner says what each held, the tables lose it,
-        //  and no copy goes back - the RAM store holds every one)
+        // (the slots past the new end give their experts up; no copy goes back - the RAM store holds every one)
         const int n1 = (int) std::min<size_t>((size_t) n0, after / P.slot_bytes);
-        std::vector<int> own((size_t) (n0 - n1));
-        if (!own.empty())
-            CU(cudaMemcpy(own.data(), dc.owner + n1, own.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        for (int i = 0; i < (int) own.size(); ++i) {
-            const int s = n1 + i, key = own[(size_t) i];
-            if (key >= 0) EC.loc[(size_t) key] = -1;
+        for (int s = n1; s < n0; ++s) {
+            ExpertCache::unlink(P, s);
+            if (P.owner[(size_t) s] >= 0) EC.loc[(size_t) P.owner[(size_t) s]] = -1;
             P.owner[(size_t) s] = -1;
-        }
-        if (!own.empty()) {
-            std::vector<int> free_tail((size_t) (n0 - n1), -1);
-            CU(cudaMemcpy(dc.owner + n1, free_tail.data(), free_tail.size() * sizeof(int), cudaMemcpyHostToDevice));
         }
         dc.n = n1;
         dc.ghost_win = (uint32_t) ((size_t) n1 * (size_t) g_dc_gmult);
@@ -18188,15 +18231,10 @@ void hosted_give(Model& M, HostedCall& c) {
         CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
         hand = n1 > 0 ? hand % n1 : 0;
         CU(cudaMemcpy(dc.hand, &hand, sizeof(int), cudaMemcpyHostToDevice));
-        // (the host's mirrors follow the pool's new size, as kv_take's step 4 does: the queues reset with the
-        //  free list - nothing refills a given slot until a miss fetches into it again)
         P.n_slots = P.n_active = n1;
         P.owner.resize((size_t) n1, -1), P.used.resize((size_t) n1, 0), P.sseq.resize((size_t) n1, 0);
         P.qid.resize((size_t) n1, 0), P.freq.resize((size_t) n1, 0);
         P.prev.resize((size_t) n1, -1), P.next.resize((size_t) n1, -1);
-        for (int s = 0; s < n1; ++s) P.prev[(size_t) s] = P.next[(size_t) s] = -1, P.qid[(size_t) s] = 0;
-        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
-        P.prob_sz = P.main_sz = 0;
         ExpertCache::rebuild_free(P);
         given += before - after;
         std::fprintf(stderr, "saguaro ik2 give: pool %d gave %d experts, unmapped %zu of %zu units (%.2f GiB)\n",
@@ -18204,9 +18242,6 @@ void hosted_give(Model& M, HostedCall& c) {
                      (before - after) / 1073741824.0);
     }
     if (given) {
-        // (the tables: the given experts' entries null - the next miss fetches them.  off_tables rebuilds from
-        //  EC.loc, which the clears above updated; the device loc table follows the host's.)
-        CU(cudaMemcpy(g_offs.dcache_loc, EC.loc.data(), EC.loc.size() * sizeof(int), cudaMemcpyHostToDevice));
         hosted_drop_all();
         g_offs.tick = ~0ull;
         off_tables(M);
@@ -18245,6 +18280,7 @@ void hosted_take(Model& M, HostedCall& c) {
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
     CU(cudaSetDevice(0));
+    cache_to_host();
     std::vector<ik2plan::GivePool> pins(EC.pools.size());
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const auto& P = EC.pools[p];
@@ -18269,12 +18305,8 @@ void hosted_take(Model& M, HostedCall& c) {
         // (the new slots are free - owner -1, no expert points at them; the cache fills them by misses)
         const int n1 = (int) std::min<size_t>((size_t) P.n_first, after / P.slot_bytes);
         if (n1 > n0) {
-            std::vector<int> fresh((size_t) (n1 - n0), -1);
-            CU(cudaMemcpy(dc.owner + n0, fresh.data(), fresh.size() * sizeof(int), cudaMemcpyHostToDevice));
             std::vector<uint32_t> z((size_t) (n1 - n0), 0);
             CU(cudaMemcpy(dc.used + n0, z.data(), z.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-            std::vector<uint8_t> zf((size_t) (n1 - n0), 0);
-            CU(cudaMemcpy(dc.freq + n0, zf.data(), zf.size(), cudaMemcpyHostToDevice));
         }
         dc.n = n1;
         dc.ghost_win = (uint32_t) ((size_t) n1 * (size_t) g_dc_gmult);
@@ -18286,9 +18318,6 @@ void hosted_take(Model& M, HostedCall& c) {
         P.owner.resize((size_t) n1, -1), P.used.resize((size_t) n1, 0), P.sseq.resize((size_t) n1, 0);
         P.qid.resize((size_t) n1, 0), P.freq.resize((size_t) n1, 0);
         P.prev.resize((size_t) n1, -1), P.next.resize((size_t) n1, -1);
-        for (int s = 0; s < n1; ++s) P.prev[(size_t) s] = P.next[(size_t) s] = -1, P.qid[(size_t) s] = 0;
-        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
-        P.prob_sz = P.main_sz = 0;
         ExpertCache::rebuild_free(P);
         taken += after - before;
         std::fprintf(stderr, "saguaro ik2 give: pool %d took %d slots back, committed %zu of %zu units (%.2f GiB)\n",
@@ -18296,7 +18325,6 @@ void hosted_take(Model& M, HostedCall& c) {
                      (after - before) / 1073741824.0);
     }
     if (taken) {
-        CU(cudaMemcpy(g_offs.dcache_loc, EC.loc.data(), EC.loc.size() * sizeof(int), cudaMemcpyHostToDevice));
         hosted_drop_all();
         g_offs.tick = ~0ull;
         off_tables(M);
