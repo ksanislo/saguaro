@@ -578,6 +578,7 @@ bool Glm5Geometry::from_gguf(const maya::GgufFile& g, Glm5Geometry& out, std::st
 Glm5Model::~Glm5Model() {
     ckpt_join();
     host_free();
+    host_draft_free();   // (the window's / the drafts' working buffers and the commit's replay scratch, beside the lanes')
     if (split_next_) split_next_.reset();   // the tail half first (its service thread, its device)
     cudaSetDevice(dev_);   // every free below belongs to this half's device
     if (!seq_.empty()) {   // SAGUARO_GLM_SEQS: sequence 0 goes back to the members (freed below), the others here
