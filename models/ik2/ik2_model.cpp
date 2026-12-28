@@ -6,6 +6,7 @@
 
 #include "ik2_lookup.hpp"
 #include "ik2_spark.hpp"
+#include "ik2_tower.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -45,6 +46,18 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     // at the load's cells; the chats' growth takes the rest back through give_way / take_back)
     c.keep_now = (size_t) host_keep(s, 0, load_cells(ctx_), cfg_.parallel);
     if (!ram_for_experts(cfg_, geo_, s, err)) return Status::fail("ik2: " + err);   // (before the card takes any weights)
+    // (ik2-pictures-144: the picture reader (ik2_tower.hpp) - nothing starts here (Q9): the tower is built at
+    // the bind, a missing file named there, and the program starts at the first encode.  Before the engine's
+    // load, as QFN's (qfn_model.cpp:94): the loan is already counted in the plan (ik2_spec.hpp's vision fact).)
+    if (!cfg_.mmproj.empty()) {
+        Ik2Tower::Config tc;
+        tc.exe = cfg_.vision_exe, tc.mmproj = cfg_.mmproj, tc.n_embd = geo_.c.C, tc.loan = kVisionLoan;
+        try {
+            tower_ = std::make_unique<Ik2Tower>(tc);
+        } catch (const std::exception& e) {
+            return Status::fail(std::string("ik2: ") + e.what());
+        }
+    }
     if (tp_ == 1) {
         if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
             c.cache_gb = (double) cfg_.cache_slots[0] * (double) s.placement->devices[0].cache_slot_bytes / 1073741824.0;
@@ -95,7 +108,7 @@ bool Ik2Model::drive_source(::ik2::host::DriveSource& ds, std::string& why, mem:
 #endif
 
 Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w,
-                     const std::atomic<bool>* stop) {
+                     const std::atomic<bool>* stop, std::span<const ::ik2::host::Picture> pics) {
     if (!bound_) return Status::fail("ik2: not bound");
     // (ik2-drive step 2: at the step's quiet point what a give-way took is read in again beside it, as far as the
     // plan's grant allows (RamRefill's thread, as QFN's repin does - qfn_expert_host.cpp:249's quiet))
@@ -128,6 +141,7 @@ Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tok
     for (size_t r = 0; r < rows.size(); ++r) {
         ::ik2::host::Row h;
         h.st = &st[r], h.tokens = tokens.data() + r * n, h.n = (int) n, h.pos = rows[r].pos, h.conv = rows[r].conv;
+        h.pics = pics;   // (ik2-pictures-144) the read's pictures for this row's call (empty: a text read, a decode)
         DraftMeta* m = window_meta(rows[r]);
         if (m) h.win_base = m->win_base, h.win_n = m->win_n;
         metas.push_back(m);
@@ -150,9 +164,40 @@ Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tok
     return s;
 }
 
+// (ik2-pictures-144: the read's pictures' rows at their positions.  The host's picture step encoded the request's
+// IMG1 blob with the family's tower and built the rows (host_loop.cpp's pic_build: pos >= 0, n > 0, inside the
+// prompt, spans not overlapping); every prefill chunk carries the whole set (host_loop.cpp:1013) and intersects it
+// with its positions here (model.hpp:318 - a chunk may hold part of a span; the positions never move).  The rows'
+// width is the model's - another width is another model's answer, refused by name - and the prompt's picture
+// positions carry the image token, as the GENI path's own matching does (ik2_main.cu's load_pictures: "the prompt
+// has more image tokens than its pictures have rows" / "... do not match").  A read without pictures carries none,
+// as before this unit.)
 Status Ik2Model::prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
-    if (!ctx.pictures.empty()) return Status::fail("ik2: pictures are not on the host path yet");
-    return run({&row, 1}, chunk, ctx.logits, stop_);
+    std::vector<::ik2::host::Picture> pics;
+    if (!ctx.pictures.empty()) {
+        const int64_t at = row.pos, end = row.pos + (int64_t) chunk.size();
+        int64_t seated = 0;
+        for (const PictureRows& p : ctx.pictures) {
+            if (p.n_embd != geo_.c.C)
+                return Status::fail("ik2: the pictures' rows are " + std::to_string(p.n_embd) + " wide, the model's " +
+                                    std::to_string(geo_.c.C));
+            if (!p.rows || p.pos < 0 || p.n <= 0) return Status::fail("ik2: a picture's rows are not placed");
+            const int64_t a = std::max(at, p.pos), b = std::min(end, p.pos + p.n);
+            if (a >= b) continue;   // (this chunk holds none of the picture's span)
+            for (int64_t t = a; t < b; ++t)
+                if (chunk[(size_t) (t - at)] != ::ik2::host::kImageToken)
+                    return Status::fail("ik2: the prompt's picture at position " + std::to_string(p.pos) +
+                                        " does not carry the image token where its rows go: the prompt and its "
+                                        "pictures do not match");
+            pics.push_back({a, p.rows + (size_t) (a - p.pos), (int) (b - a)});
+            seated += b - a;
+        }
+        int64_t seen = 0;
+        for (int32_t t : chunk) seen += t == ::ik2::host::kImageToken;
+        if (seen != seated)
+            return Status::fail("ik2: the prompt has more image tokens than its pictures have rows");
+    }
+    return run({&row, 1}, chunk, ctx.logits, stop_, pics);
 }
 
 // (ik2-joined) The conversation's last verify window, or null where it does not have the draft_meta part (an older
@@ -302,6 +347,10 @@ spec::ModelDrafter* Ik2Model::drafter() {
 #endif
     return lookup_.get();
 }
+
+// (ik2-pictures-144) the host's picture step asks it between encodes (model.hpp's Model::tower()); null
+// without the config's mmproj - the family serves text only, as before this unit.
+vision::Tower* Ik2Model::tower() { return tower_.get(); }
 
 bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
                      const std::function<uint64_t()>& available) {

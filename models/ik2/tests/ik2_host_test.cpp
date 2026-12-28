@@ -3,6 +3,7 @@
 #include "../../../app/model_host/host_ram.hpp"
 #include "../../../tests/ik2_synth_model.hpp"
 #include "ik2/ik2_model.hpp"
+#include "ik2/ik2_tower.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -382,6 +383,56 @@ int main() {
     expect(s.placement->expert_ram_bytes == g.expert_bytes + 12 * 4096 && s.placement->expert_ram_whole, "the RAM they would take: all of them");
     expect(s.placement->logits_dev == 0 && s.caps.drafts.empty() && !s.caps.images && !s.caps.kv_host_tier, "nothing unfinished is declared");
     check_views(g, s, 1, 4096, 100);
+    // (ik2-pictures-144 step 1: the vision fact - where the config names the mmproj the declaration carries the
+    // picture reader's loan (kVisionLoan, the T4 measurement docs/INKLING2.md's section 10 keeps) and the seat's
+    // worst case (kPictureTokens), served on the card; the host's picture_facts keeps it and the planner counts
+    // it (host_plan.hpp:243, host_main.cpp:492).  Without one: none, as the check above says.)
+    {
+        ModelConfig vc = cfg;
+        vc.mmproj = "/m/mmproj-BF16.gguf";
+        const ModelSpec vs = fam::describe(g, vc);
+        expect(vs.vision.has_value() && vs.vision->peak_bytes == fam::kVisionLoan &&
+                   vs.vision->tokens_per_picture == fam::kPictureTokens && vs.vision->served && vs.vision->on_card &&
+                   !vs.vision->in_pack,
+               "the vision fact: the loan the plan counts, the seat's worst case, served on the card");
+        expect(vs.caps.images, "the announcement carries the pictures' fact");
+        expect(vs.vision->peak_bytes > 0, "a tower that takes pictures never answers 0 (model.hpp:481)");
+        // (the tower itself: a missing reader or mmproj is named at construction - the bind's refusal (ik2_model.cpp)
+        //  - and nothing is started here (Q9).  The files' presence is all it checks.)
+        fam::Ik2Tower::Config tc;
+        tc.loan = fam::kVisionLoan;
+        bool threw = false;
+        try {
+            fam::Ik2Tower t(tc);
+        } catch (const std::exception& e) {
+            threw = has(e.what(), "is not named");
+        }
+        expect(threw, "the reader is not named: by name");
+        tc.exe = path, tc.mmproj = path + ".none";
+        threw = false;
+        try {
+            fam::Ik2Tower t(tc);
+        } catch (const std::exception& e) {
+            threw = has(e.what(), "is not a file");
+        }
+        expect(threw, "the mmproj is not a file: by name");
+        tc.mmproj = path;
+        threw = false;
+        try {
+            const fam::Ik2Tower t(tc);
+            expect(t.peak_bytes() == fam::kVisionLoan && t.tokens_per_picture() == 4096 && !t.on_gpu(),
+                   "the tower's figures: the loan, the cap, nothing started (Q9)");
+        } catch (const std::exception&) {
+            expect(false, "the tower stands over its two files");
+        }
+        tc.gpu = false;
+        try {
+            const fam::Ik2Tower t(tc);
+            expect(t.peak_bytes() == 0, "a tower the config keeps off the card lends nothing");
+        } catch (const std::exception&) {
+            expect(false, "the tower stands over its two files");
+        }
+    }
 
     ::setenv("SAGUARO_IK2_KV", "fp8", 1);
     ModelSpec s8 = f->describe(cfg);
@@ -427,6 +478,32 @@ int main() {
     ReadCtx rc;
     const int32_t t = 1;
     expect(has(m->prefill(SeqView{}, {&t, 1}, rc).message, "not bound"), "a read before bind is refused");
+    // (ik2-pictures-144: the read's pictures' rows - the host's picture step's answer (model.hpp's PictureRows,
+    //  pic_build's validation) intersected with the chunk by prefill (model.hpp:318) and seated for the call
+    //  (ik2_host.hpp's Row::pics).  The refusals are the GENI path's own matching's (ik2_main.cu's
+    //  load_pictures); a valid set passes the checks and reaches the call (unbound here, as above).)
+    {
+        std::vector<float> rows(2 * 64, 0.5f);   // (the synthetic model's C: 64)
+        const PictureRows pr{1, 2, 64, rows.data(), 1, 2};
+        const int32_t good[] = {1, ::ik2::host::kImageToken, ::ik2::host::kImageToken, 3};
+        auto with = [&](const PictureRows& p, std::span<const int32_t> chunk) {
+            const std::vector<PictureRows> ps{p};
+            rc.pictures = ps;
+            return m->prefill(SeqView{}, chunk, rc);
+        };
+        expect(has(with(pr, good).message, "not bound"), "a valid picture set passes the checks");
+        expect(has(with({1, 2, 63, rows.data(), 1, 2}, good).message, "wide, the model's"), "the rows' width is the model's");
+        expect(has(with({1, 2, 64, nullptr, 1, 2}, good).message, "not placed"), "the rows are placed");
+        const int32_t bad[] = {1, 7, ::ik2::host::kImageToken, 3};
+        expect(has(with(pr, bad).message, "does not carry the image token"), "the picture's positions carry the image token");
+        const int32_t many[] = {::ik2::host::kImageToken, ::ik2::host::kImageToken, ::ik2::host::kImageToken};
+        expect(has(with(pr, many).message, "more image tokens than its pictures have rows"),
+               "... and no more of them than the pictures have rows");
+        // (a chunk that holds none of the picture's span seats none: the picture is the next chunk's)
+        const int32_t other[] = {1, 2, 3};
+        expect(has(with({10, 2, 64, rows.data(), 1, 2}, other).message, "not bound"),
+               "a chunk without the picture's span seats none");
+    }
     expect(m->give_way(0, 1 << 20) == 0 && m->take_back(0, 1 << 20) == 0, "unbound: the tier gives and takes nothing");
 #ifndef IK2_MODEL_ENGINE
     expect(has(m->bind({}).message, "no Inkling 2 kernels"), "a CPU build refuses to bind");

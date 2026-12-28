@@ -168,9 +168,6 @@ def to_host(cfg: dict, args: list) -> dict:
     if kv not in KV_OK:
         raise ValueError(f"the model host keeps Inkling 2's K/V as f16 or fp8, this config asks for {kv} "
                          f"(SAGUARO_IK2_KV)")
-    if isinstance(cfg.get("vision"), dict) and cfg["vision"]:
-        raise ValueError("pictures are not on the host path yet (docs/design/IK2-ON-HOST.md): start with "
-                         f"{SWITCH}=0")
     model = opts.pop("--model", None)
     if not isinstance(model, str) or not model:
         raise ValueError("the config's args have no --model: the model host reads the GGUF")
@@ -193,6 +190,26 @@ def to_host(cfg: dict, args: list) -> dict:
     if tp == 2 and n == 1:
         raise ValueError("--tp 2 with one card: the model host's tensor parallel runs on a pair")
     notes = [f"{k}: {HOST_WAY[k]}" for k in sorted(opts) if k in HOST_WAY]
+    # (ik2-pictures-144 item 3: pictures - the config's "vision" entry becomes the host's tower, as QFN's does
+    # (serve/qfn_host.py:319): mmproj + vision_exe are the host's --mmproj / --vision-exe (app/model_host/
+    # host_main.cpp:847-851), the family's declaration carries the vision fact (models/ik2/ik2_spec.hpp's
+    # describe) and the plan books the loan (host_main.cpp:492, D-031).  The encoder's "gpu" does not carry
+    # over: the host's picture step decides per encode (R1's order - ik2_tower.hpp's place), and a card encode
+    # that fails is read on the CPU for that request (the reader's own fallback, maya_vision.cpp:120).  The
+    # server's picture step reads the geometry from the mmproj itself (serve/families/ik2_vision.py).)
+    vision = cfg.get("vision")
+    if isinstance(vision, dict) and vision:
+        mmproj = vision.get("mmproj")
+        if not isinstance(mmproj, str) or not mmproj:
+            raise ValueError('the config\'s "vision" entry names no mmproj file: the host reads Inkling 2\'s '
+                             "pictures with it (the encoder's own file, the config's \"vision\" entry)")
+        if not str(vision.get("exe") or ""):
+            raise ValueError('the config\'s "vision" entry names no encoder ("exe"): the host starts the '
+                             "picture reader from it (vision-glm, tools/vision/)")
+        out["mmproj"] = str(mmproj)
+        out["vision_exe"] = str(vision["exe"])
+        notes.append('"vision": the host reads the pictures with its own tower (the mmproj and the encoder '
+                     "named here), not a resident encoder; the loan is booked in the plan")
     if gpus == 2 or tp == 2:
         out["layout"] = "tp2"
         notes.append("--gpus 2 / --tp 2: the host runs a pair as tensor parallel (tp2), not the old engine's split")

@@ -310,6 +310,10 @@ class ModelHostEngine:
         self.args = known_args(self.args, env)
         self.stop_ids = [int(s) for s in stop_ids]
         self.picture_limits = dict(cfg.get("picture_limits") or {})   # (a family whose pictures the server resizes to a limit)
+        # (ik2-pictures-144: the tower's mmproj file - the family's server-side preprocessor reads the picture
+        # geometry from it (serve/families/ik2_vision.py); empty for a family whose tower needs no server-side
+        # geometry, as the host's config names none)
+        self.mmproj = str(cfg.get("mmproj") or "")
         self.log_path, self.env = log_path, env
         # (what the server's card check asks before a start: what this command line keeps on each card)
         self.spawn = (self.args[0], self.args[1:], None, log_path, env)

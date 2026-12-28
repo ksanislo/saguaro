@@ -34,6 +34,14 @@ inline constexpr int kDraftRecX = 8;         // rec_x: the window's inputs (the 
 inline constexpr uint64_t kRamHeadroom = 2ull << 30;   // the RAM left to the system beside the experts
 inline constexpr uint64_t kReserve = 3ull << 29;   // the room the engine keeps beside weights at load (ik2_main.cu)
 
+// (ik2-pictures-144: the picture reader's VRAM while it encodes - the T4 measurement docs/INKLING2.md's section 10
+// keeps ("The encoder measures 1.29 GB on a T4 (4,096 image tokens; once, kept in vision-memory.json)"), booked as
+// 1290 MiB.  The planner counts it in must(d) (D-031) and the broker lends it while an encode runs; between encodes
+// nothing stands (Q9).  The reader's own input cap is 4,096 image tokens (tools/vision/inkling2v_patch.py's
+// set_limit_image_tokens(1, 4096)) - the seat's tokens_per_picture, the worst case the loan is sized against.)
+inline constexpr uint64_t kVisionLoan = 1290ull << 20;
+inline constexpr int kPictureTokens = 4096;
+
 // (ik2-drive: SAGUARO_IK2_HOST_DRIVE, OFF until measured - the family and the engine read it alike: the experts the
 // RAM does not hold are read from the pack file, a give-way returns the store's RAM, and the cache path - every
 // expert copy issued by the host - serves them.  With it off everything is as before this unit.)
@@ -351,6 +359,19 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     }
     s.placement = p;
     for (DevicePlace& d : s.placement->devices) d.host_bytes += pinned_bytes(g);
+    // (ik2-pictures-144: the picture reader (ik2_tower.hpp), an external program on the first card - the QFN
+    // shape (qfn_spec.hpp:519): the vision fact where the config names the mmproj, the loan the planner counts
+    // (kVisionLoan, the T4 measurement) and the seat's worst case (kPictureTokens).  No mmproj: no fact - the
+    // host's picture_facts (host_plan.hpp:243) drops it and the family serves text only.)
+    if (!cfg.mmproj.empty()) {
+        VisionSpec v;
+        v.peak_bytes = kVisionLoan;
+        v.tokens_per_picture = kPictureTokens;
+        v.served = true;
+        v.on_card = true;
+        s.vision = v;
+        s.caps.images = true;
+    }
     return s;
 }
 
