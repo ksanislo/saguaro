@@ -11668,6 +11668,88 @@ def lan_addresses() -> list[str]:
     return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
 
 
+# ------------------------------------------------- the heap's freed pages back to the OS (long-soak-toy-144)
+# The 20,000-request soak measured this server's RSS growing ~1 KB per request while every figure it keeps itself
+# stayed flat; the growth sat in glibc's per-thread arena tops - HTTP/1.0 gives every request its own connection
+# thread - and nothing here handed the freed pages back.  The host does (app/model_host/host_ram.hpp:49, QFN's
+# heap_trim_beside); this is that port.  QFN will not trim for under 256 MiB of mallinfo2 free heap
+# (engines/qfn/include/saguaro_qfn/core/idle_host_ram.hpp:125); the soak measured that figure flat at ~12.8 MB
+# while the RSS grew - the growth is arena tops, which fordblks does not count - so the port keeps the interval
+# and drops the gate (RULES: invent only where neither has an answer, and say so).
+HEAP_TRIM_EVERY_S = 20.0   # (QFN: at most once in 60 s; the server churns a thread per request - ~80/s in the
+                           #  soak - and 20 s was the measured rate here: halved the 16k growth, rps unmoved)
+_heap_trim_fn = None       # (None: not looked up yet; False: this system has no malloc_trim)
+
+
+def _heap_trim_call():
+    global _heap_trim_fn
+    if _heap_trim_fn is None:
+        try:
+            import ctypes
+            import ctypes.util
+            fn = ctypes.CDLL(ctypes.util.find_library("c")).malloc_trim
+            fn.argtypes = [ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            _heap_trim_fn = fn
+        except (ImportError, OSError, AttributeError):
+            _heap_trim_fn = False
+    return _heap_trim_fn
+
+
+def heap_trim_now() -> bool:
+    """One malloc_trim(0) - glibc's walk that hands the heap's freed pages back.  False: no such call here."""
+    fn = _heap_trim_call()
+    return False if fn is False else bool(fn(0))
+
+
+class HeapTrimmer:
+    """QFN's heap_trim_beside (engines/qfn/include/saguaro_qfn/core/idle_host_ram.hpp:125), as the host ports it
+    (app/model_host/host_ram.hpp:49): the heap's freed pages back to the OS, at most once in `every_s`, off the
+    request threads (the walk takes about 0.5 s a GiB and holds one arena's lock at a time)."""
+
+    def __init__(self, every_s: float = HEAP_TRIM_EVERY_S, trim=None):
+        self.every_s = every_s
+        self._trim = heap_trim_now if trim is None else trim
+        self._last = 0.0
+        self.stop = threading.Event()
+
+    def maybe_trim(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        if self._last and now - self._last < self.every_s:
+            return False
+        self._last = now
+        return bool(self._trim())
+
+    def run(self) -> None:
+        while not self.stop.wait(self.every_s):
+            try:
+                self.maybe_trim()
+            except Exception:
+                pass
+
+
+_heap_trimmer: HeapTrimmer | None = None
+
+
+def start_heap_trim() -> threading.Thread | None:
+    """The server's one trim thread, started from serve(); SAGUARO_SERVER_HEAP_TRIM ("0": off) and the one line
+    at load that says it is on (RULES).  None: off, no malloc_trim here, or already running."""
+    global _heap_trimmer
+    if os.environ.get("SAGUARO_SERVER_HEAP_TRIM", "1") == "0":
+        return None
+    if _heap_trimmer is not None or _heap_trim_call() is False:
+        return None
+    t = HeapTrimmer()
+    _heap_trimmer = t
+    th = threading.Thread(target=t.run, name="heap-trim", daemon=True)
+    th.start()
+    print(f"[saguaro] heap trim is on: malloc_trim(0) every {HEAP_TRIM_EVERY_S:g} s on its own thread "
+          f"(QFN's heap_trim_beside, engines/qfn/include/saguaro_qfn/core/idle_host_ram.hpp:125, as the host "
+          f"ports it at app/model_host/host_ram.hpp:49; QFN's 256 MiB gate dropped - measured flat while RSS "
+          f"grew: the growth is arena tops, which fordblks does not count)", flush=True)
+    return th
+
+
 def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPServer:
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
@@ -11678,6 +11760,7 @@ def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPS
     # (poll 0.05, not the 0.5 default: shutdown() waits out the loop's sleep - every test class that starts a
     #  server per test paid a fixed 0.5 s in tearDown for it, and the loading page's hand-over waits on it too)
     threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
+    start_heap_trim()   # (the server's own heap trim, long-soak-toy-144; one thread and one line per process)
     return httpd
 
 
