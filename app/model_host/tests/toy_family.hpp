@@ -182,4 +182,10 @@ struct ReadCounts {
 };
 ReadCounts& read_counts_of(saguaro::model::Model& m);
 
+// (mm3-joined-144 step 1) the threads the model's engine calls came from, in order: every prefill, decode
+// (and so begin), the shared read and the drafter's propose.  The engine's ordering - the feeds, the taps
+// buffer, the ring - assumes they are all one thread (src/mm3/mm3_model.cu's chunk_ runs on the host loop's);
+// a case pins exactly that, even with a picture's encode running on its own thread beside.
+std::vector<std::thread::id> call_threads_of(saguaro::model::Model& m);
+
 }  // namespace toy

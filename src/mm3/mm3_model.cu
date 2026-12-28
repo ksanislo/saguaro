@@ -1205,6 +1205,10 @@ struct Model::Impl {
     std::vector<std::pair<uint8_t*, size_t>> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node, mapped + registered)
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
+    cudaEvent_t feed_ev = nullptr;   // (mm3-joined-144 step 1: the taps buffer is the engine's - recorded after each
+                                     //  draft feed, so the next forward's tap rows wait for the feed that reads them)
+    bool feed_pending = false;       // the last feed is still in flight (its event not yet waited on)
+    std::vector<int> tap_devs;       // the devices holding a tap layer (their streams write the taps buffer)
     double draft_plan = 0.0;         // plan_memory's room for it (bytes: the draft, its taps, a margin)
     bool draft_failed_ = false;      // (Options::host_kv) the draft's context feed failed on this conversation: log once,
                                      // decode without drafts from here on (a drafter error never ends an answer)
@@ -1353,6 +1357,7 @@ struct Model::Impl {
                          st.help_experts, st.cpu_experts);
         graphs_clear();
         for (cudaEvent_t e : pf.ev) cudaEventDestroy(e);
+        if (feed_ev) cudaEventDestroy(feed_ev);
         for (Dev& d : D)
             for (vmm::Range& r : d.kgr)
                 if (r.base) {
@@ -2745,6 +2750,13 @@ struct Model::Impl {
                 }
                 tap_of[(size_t) tl[j]] = (int) j;
             }
+            // (mm3-joined-144 step 1: the taps buffer's writers - every device holding a tap layer.  The next forward
+            // writes them while the previous forward's feed may still read them on the head's stream; the feed's event
+            // orders that, see feed_pending at the top of chunk_.)
+            CK(cudaEventCreateWithFlags(&feed_ev, cudaEventDisableTiming));
+            for (size_t li = 0; li < g.n_layers; ++li)
+                if (tap_of[li] >= 0 && std::find(tap_devs.begin(), tap_devs.end(), L[li].dev) == tap_devs.end())
+                    tap_devs.push_back(L[li].dev);
             acat = kADraft;
             const bool tok = dalloc(hd.id, taps, tl.size() * (size_t) o.chunk * g.dim, err);
             acat = kAAct;
@@ -4799,6 +4811,15 @@ struct Model::Impl {
             CK(cudaSetDevice(d.id));
             refresh_slots(d);
         }
+        if (feed_pending) {   // (mm3-joined-144 step 1: the taps buffer is the engine's - the rows this forward's tap
+                              // layers write wait for the previous forward's draft feed, which reads them on the head's
+                              // stream (recorded at the feed, fed here on each tap device's stream))
+            for (int di : tap_devs) {
+                CK(cudaSetDevice(D[(size_t) di].id));
+                CK(cudaStreamWaitEvent(D[(size_t) di].s, feed_ev, 0));
+            }
+            feed_pending = false;
+        }
         const bool rows = !rseq.empty();   // (forward_rows: row t is sequence rseq[t]'s token at rpos[t])
         cur_pos = rows ? *std::max_element(rpos.begin(), rpos.end()) : pos0 + T - 1;
         if ((rows ? cur_pos + 1 : pos0 + T) > o.max_ctx) {
@@ -4933,7 +4954,12 @@ struct Model::Impl {
             }
         if (draftm && !rows) {
             CK(cudaSetDevice(D[(size_t) head_dev].id));
-            if (!draftm->context(taps, T, pos0, err)) {
+            const bool fed = draftm->context(taps, T, pos0, err);
+            // (mm3-joined-144 step 1: recorded whether the feed succeeded or not - it may have enqueued reads of the
+            // taps on the head's stream before failing, and those reads are what the next forward's tap rows wait for)
+            CK(cudaEventRecord(feed_ev, D[(size_t) head_dev].s));
+            feed_pending = true;
+            if (!fed) {
                 // (the model host, Options::host_kv: a drafter error never ends an answer - the target's own forward
                 // is done and valid, so log once and decode without drafts from here on; the next load turns it on)
                 if (o.host_kv) {
