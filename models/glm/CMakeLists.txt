@@ -30,6 +30,14 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_host_pack_test PRIVATE glm_model maya_warnings)
   add_test(NAME glm_host_pack_test COMMAND glm_host_pack_test)
 
+  # the drafts' plan (unit 4): with the config asking for drafts, the fixed part books the window's record, the
+  # fourth ("drafter") part and the block's pooled keys' run are declared on the card holding the NextN block, the
+  # window's working buffers are booked, and the plan refuses a last card without a DSA layer - the made-up pack's
+  # shape, CPU only (no GPU, no engine)
+  add_executable(glm_draft_test tests/glm_draft_test.cpp)
+  target_link_libraries(glm_draft_test PRIVATE glm_model maya_warnings)
+  add_test(NAME glm_draft_test COMMAND glm_draft_test)
+
   # the Ledger route (src/core/glm_mem_route.hpp): the record/un-record pairing against the Ledger
   # (the owner rows, the per-slot backed bytes, the ambient scope's tag) - no GPU, no engine (the fake
   # is the route's own refusing backend; the pointers are integers, never touched)
