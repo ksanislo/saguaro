@@ -1,11 +1,13 @@
 # models/glm/CMakeLists.txt - the GLM family (GLM-5.3-Flash) for the model host: its declaration and plan (glm_spec.hpp,
-# glm_pack.hpp - host code, every build) and its Model over the engine (glm_model.cpp - with CUDA or HIP; without them
-# bind() refuses).
-add_library(glm_model STATIC glm_model.cpp register.cpp)
+# glm_pack.hpp - host code, every build), its picture tower over the external vision-glm program (glm_tower.cpp -
+# host code, every build; the program's process driver is glimmer_vision's, as QFN's reader's is), and its Model over
+# the engine (glm_model.cpp - with CUDA or HIP; without them bind() refuses).
+add_library(glm_model STATIC glm_model.cpp glm_tower.cpp register.cpp)
 target_include_directories(glm_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                            ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
                            ${PROJECT_SOURCE_DIR}/runtime/sample/include)
-target_link_libraries(glm_model PRIVATE maya_warnings)
+target_include_directories(glm_model PRIVATE ${PROJECT_SOURCE_DIR}/runtime/sched/include)   # img1.hpp (the tower's blob)
+target_link_libraries(glm_model PRIVATE glimmer_vision maya_warnings)   # (the external reader's process: glm_proc.hpp)
 if(TARGET maya_engine)
   target_compile_definitions(glm_model PRIVATE SAGUARO_GLM_ENGINE=1)
   target_include_directories(glm_model PRIVATE ${_maya_gpu_include_directories})
@@ -46,4 +48,32 @@ if(MAYA_BUILD_TESTS)
                            ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/include)
   target_link_libraries(glm_mem_route_test PRIVATE maya_warnings)
   add_test(NAME glm_mem_route_test COMMAND glm_mem_route_test)
+
+  # the picture tower (glm-pictures-144 unit 6, step 1): the lifecycle of the tower over the external
+  # vision-glm program on a FAKE program (tests/fake_vision_glm.cpp - deterministic records, no mtmd, no
+  # mmproj, no device): the refusals, the cold encode, the answer's join, the seat's facts, R1's place,
+  # the backend's flip, the card-fallback, the abandon, the elastic facts. The fake program's file is
+  # handed to the test as FAKE_VISION_GLM (the glimmer fake_vision_reader pattern).  (Named glm_pic_tower_test:
+  # glimmer's glm_tower_test is a different family's tower test and CMake target names are global.)
+  add_executable(fake_vision_glm tests/fake_vision_glm.cpp)
+  set_target_properties(fake_vision_glm PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+  add_executable(glm_pic_tower_test tests/glm_pic_tower_test.cpp)
+  target_compile_definitions(glm_pic_tower_test PRIVATE FAKE_VISION_GLM="$<TARGET_FILE:fake_vision_glm>")
+  target_include_directories(glm_pic_tower_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/sched/include)   # img1.hpp
+  add_dependencies(glm_pic_tower_test fake_vision_glm)
+  target_link_libraries(glm_pic_tower_test PRIVATE glm_model maya_warnings)
+  add_test(NAME glm_pic_tower_test COMMAND glm_pic_tower_test)
+  set_tests_properties(glm_pic_tower_test PROPERTIES TIMEOUT 300)
+
+  # the family's picture helpers (glm-pictures-144 unit 6, step 2): seat_image_rows - the read's pictures as the
+  # engine's image rows (one absolute position a row, the rows contiguous in prompt order, the two refusals by
+  # name) - and the loan / cap figures and the tuning's roads, pinned.  Pure (glm_pictures.hpp - no device, no
+  # engine, no pack); the prefill splice that hands it to the engine needs the engine and is the manager's card
+  # check (the REPORT names it).
+  add_executable(glm_pictures_test tests/glm_pictures_test.cpp)
+  target_include_directories(glm_pictures_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                           ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                           ${PROJECT_SOURCE_DIR}/runtime/sample/include)
+  target_link_libraries(glm_pictures_test PRIVATE maya_warnings)
+  add_test(NAME glm_pictures_test COMMAND glm_pictures_test)
 endif()
