@@ -232,6 +232,73 @@ class LingHostServerParity(unittest.TestCase):
                 SimpleNamespace(engine_kind=kind, engine=None, model_name_pretty=None)), want, kind)
 
 
+class LingHostSamplingParity(unittest.TestCase):
+    """(PLAN-ling-server-144 step 2: sampling the same as saguaro-ling's through the server.  The host's bgen
+    sampling table (serve/model_host.py's _sampling_kv) mirrors the line driver's GEN keys (StrataEngine.
+    sampling_keys, serve/server.py) - the same key names, the same top_k cap of 64, the same penalty window; a
+    drift between the two would move an answer on one path and not the other.)"""
+
+    CORE = ("temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_freq", "penalty_present",
+            "penalty_last_n", "seed")
+
+    def line(self, sampling):
+        """sampling_keys' GEN line as {key: number}, the core sampling keys only."""
+        out = {}
+        for w in server.StrataEngine.sampling_keys(sampling).split():
+            k, _, v = w.partition("=")
+            if k in self.CORE:
+                out[k] = float(v)
+        return out
+
+    def host(self, sampling):
+        return {k: float(v) for k, v in model_host._sampling_kv(sampling, ()).items() if k in self.CORE}
+
+    def test_the_sampled_request_encodes_the_same(self):
+        s = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05, "seed": 7}
+        self.assertEqual(self.line(s), self.host(s))
+        self.assertEqual(self.host(s), {"temperature": 1.0, "top_p": 0.95, "top_k": 20.0, "min_p": 0.05, "seed": 7.0})
+
+    def test_the_top_k_cap_agrees(self):
+        for tk, want in ((0, 64), (50, 50), (100, 64), (1, 1)):
+            s = {"temperature": 0.8, "top_k": tk}
+            self.assertEqual(self.line(s)["top_k"], want, tk)
+            self.assertEqual(self.host(s)["top_k"], want, tk)
+
+    def test_the_penalty_window_agrees(self):
+        pen = {"repetition_penalty": 1.1}
+        for pln, want in ((-1, server.PENALTY_WINDOW_MAX), (128, 128), (None, 64), (5, 5)):
+            s = {**pen, "temperature": 0.8, "penalty_last_n": pln}
+            self.assertEqual(self.line(s).get("penalty_last_n"), want, pln)
+            self.assertEqual(self.host(s).get("penalty_last_n"), want, pln)
+            self.assertEqual(self.line(s).get("penalty_repeat"), 1.1, pln)
+            self.assertEqual(self.host(s).get("penalty_repeat"), 1.1, pln)
+
+    def test_penalty_last_n_zero_sends_no_penalty_on_either(self):
+        """(docs/SETTINGS.md: penalty_last_n 0 is "no penalties at all".  The line driver sends no penalty key for
+        it - and before ling-server-144 step 2 the host's table sent the penalty over its 64 default, a request the
+        two paths answered differently.  Both now send none.)"""
+        s = {"temperature": 0.8, "repetition_penalty": 1.1, "frequency_penalty": 0.5, "penalty_last_n": 0}
+        self.assertNotIn("penalty_repeat", self.line(s))
+        self.assertNotIn("penalty_last_n", self.line(s))
+        self.assertNotIn("penalty_repeat", self.host(s))
+        self.assertNotIn("penalty_last_n", self.host(s))
+        self.assertNotIn("penalty_freq", self.host(s))
+        # ... while a window the request names still goes out on both
+        s2 = {**s, "penalty_last_n": 64}
+        self.assertEqual(self.line(s2)["penalty_last_n"], 64)
+        self.assertEqual(self.host(s2)["penalty_last_n"], 64)
+
+    def test_greedy_is_greedy_on_both(self):
+        # the line driver says temperature=0; the host's table leaves temperature out ("no temperature = greedy") -
+        # and neither sends the sampled path's top_p / top_k / min_p with it
+        self.assertEqual(self.line({"temperature": 0}), {"temperature": 0.0})
+        self.assertEqual(self.host({"temperature": 0}), {})
+        self.assertEqual(self.line({}), self.host({}))
+        for s in ({"temperature": 0, "top_p": 0.9, "top_k": 30}, {"top_p": 0.9, "top_k": 30}):
+            self.assertNotIn("top_p", self.host(s))
+            self.assertNotIn("top_k", self.host(s))
+
+
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
 class LingHostWiring(unittest.TestCase):
     def test_the_server_moves_a_ling_config_onto_the_host(self):
