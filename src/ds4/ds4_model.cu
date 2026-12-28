@@ -11457,6 +11457,16 @@ struct Model::Impl {
     };
     std::vector<ElTake> elt;      // [device]
     std::vector<size_t> el_rmax;  // [device] the take room asked for
+    // (DS4_HOST_GIVE_WAY, unit 2: the model host's give-way - the experts give their tail's granules to the
+    // growing conversations through the driver (elastic::Pool's give_out) and take them back at a quiet point
+    // (refill + el_give_back).  The switch is the env's, off until measured; the mode stands where the host asked
+    // for take room (Options::host_take_bytes) under host_state - el_fill sets host_take_on, place_experts clears
+    // it where a tail cannot give, and one load line says the bytes that can move.)
+    static bool host_give_way_env() {
+        const char* v = saguaro_env("DS4_HOST_GIVE_WAY");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    bool host_take_on = false;   // the take stands (el_fill's host mode; place_experts clears it)
     std::vector<size_t> el_hold_g;   // [device] DS4_DBG_TAKE_HOLD: the forced take's granules, never given back
     std::vector<std::vector<uint8_t>> el_mark;   // [layer][expert] taken
     static bool el_budget_mode() {
@@ -11516,7 +11526,10 @@ struct Model::Impl {
         //  every member's shape and take room)
         if (c.tp_lend && !c.x3_lend) return el_group_take_refusal(di);
         if (el_rmax.size() <= di || el_rmax[di] == 0) return "no take room asked";
-        if (recent_n > 0 && !c.x3_lend) return "DS4_RECENT's slots";
+        // (DS4_HOST_GIVE_WAY unit 2 step 2: under the host's take a GGUF card's recent slots give too -
+        //  el_take_solo takes the cache's copy out as the EXL3 branch does and the slot comes back empty; the
+        //  refusal stands wherever the take does not, as it always did)
+        if (recent_n > 0 && !c.x3_lend && !host_take_on) return "DS4_RECENT's slots";
         if (copy_swap) return "DS4_COPY_SWAP";
         for (const Layer& l : L)
             if (l.dev == (int) di && !l.mtp && l.n_exp > 0 &&
@@ -11841,17 +11854,31 @@ struct Model::Impl {
                         ++nram;   // (hh is its RAM copy: it counts as "from RAM" in the take's line)
                         continue;
                     }
+                    // (DS4_HOST_GIVE_WAY unit 2 step 2: a GGUF layer's recent slot under the host's take - the
+                    //  cache's copy of a CPU-lane expert.  The granule's giving takes the copy out as the EXL3
+                    //  branch does (rc_exp / rc_fill / rc_land cleared, no fill may stream into the slot while it
+                    //  is gone - el_slot_given), but with no RAM slot and no file readahead: the expert's bytes
+                    //  never left the CPU lane's path (its file mapping / RAM tier), and on the way back the slot
+                    //  comes back empty, to be filled again)
+                    const int ri = l.rc_n > 0 && sl >= l.rc_base ? sl - l.rc_base : -1;
+                    const bool rc_slot = host_take_on && ri >= 0 && ri < l.rc_n;
                     XpEdit xe(xp_v(l.il, e));   // (DS4_PREFETCH: out of VRAM, into a RAM slot)
-                    const int rs = el_to_ram(di, l, e, sl, blob);   // (its bytes still mapped: this granule is not given yet)
+                    int rs = -1;
+                    if (!rc_slot) rs = el_to_ram(di, l, e, sl, blob);   // (its bytes still mapped: this granule is not given yet)
                     nram += rs >= 0;
+                    if (rc_slot) {
+                        if (l.rc_exp[(size_t) ri] == e) l.rc_exp[(size_t) ri] = -1;
+                        if (l.rc_fill[(size_t) ri] == e) l.rc_fill[(size_t) ri] = -1;
+                        if (l.rc_land[(size_t) ri] == e) l.rc_land[(size_t) ri] = -1;
+                    }
                     l.slot[(size_t) e] = -1;
-                    l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
+                    if (!rc_slot) l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
                     --l.n_vram;
                     if (el_mark.size() < L.size()) el_mark.resize(L.size());
                     if (el_mark[(size_t) l.il].empty()) el_mark[(size_t) l.il].assign((size_t) l.n_exp, 0);
                     el_mark[(size_t) l.il][(size_t) e] = 1;
                     if (!tab_entry(l, e)) lend_broken = true;
-                    if (l.ram.empty() || l.ram[(size_t) e] < 0)   // (its pages read ahead: the CPU lane reads them now)
+                    if (!rc_slot && (l.ram.empty() || l.ram[(size_t) e] < 0))   // (its pages read ahead: the CPU lane reads them now)
                         for (int r = 0; r < 3; ++r)
                             if (l.mx_file[r] >= 0)
                                 os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
@@ -12068,15 +12095,21 @@ struct Model::Impl {
             if (bad_in(r.off, align256(unit(l)))) {   // (its bytes not back: it stays on the CPU lane, its slot unused)
                 ++kept;
             } else if (l.slot[(size_t) r.e] < 0) {
+                // (DS4_HOST_GIVE_WAY unit 2 step 2: a GGUF recent slot's record under the host's take - the slot
+                //  comes back empty: the expert stays on the CPU lane (its bytes never left the CPU lane's path),
+                //  its table entry stays out, and the slot is for the next fill.  The books' n_vram follows the
+                //  take's count, as everywhere here.)
+                const bool rc_out = host_take_on && l.rc_n > 0 && l.lay.fmt == gg::kFmtMXFP4 &&
+                                    r.slot >= l.rc_base && r.slot < l.rc_base + l.rc_n;
                 XpEdit xe(xp_v(l.il, r.e));   // (DS4_PREFETCH: its RAM slot released)
                 if (r.ram >= 0 && !l.ram.empty() && l.ram[(size_t) r.e] == r.ram) {   // (its RAM slot free again)
                     l.ram[(size_t) r.e] = -1;
                     t.ram_free.push_back(r.ram);
                 }
-                l.slot[(size_t) r.e] = r.slot;
+                if (!rc_out) l.slot[(size_t) r.e] = r.slot;
                 // (PLAN-bl21: an MXFP4 expert's file mapping is dropped; an EXL3 expert's host is its hh copy, left as
                 // the take found it - the CPU lane reads hh, not host)
-                if (l.lay.fmt == gg::kFmtMXFP4) l.host[(size_t) r.e] = nullptr;
+                if (l.lay.fmt == gg::kFmtMXFP4 && !rc_out) l.host[(size_t) r.e] = nullptr;
                 ++l.n_vram;
                 // (PLAN-bl21: an EXL3 lender's recent slot - the cache's copy of the expert goes back with it, if the
                 // slot has not been taken by the cache meanwhile)
@@ -12084,7 +12117,7 @@ struct Model::Impl {
                     const int ri = r.slot - l.rc_base;
                     if (ri >= 0 && ri < l.rc_n && l.rc_exp[(size_t) ri] < 0) l.rc_exp[(size_t) ri] = r.e;
                 }
-                if (!tab_entry(l, r.e)) lend_broken = true;
+                if (!rc_out && !tab_entry(l, r.e)) lend_broken = true;
                 ++nexp;
             }
             el_mark[(size_t) r.il][(size_t) r.e] = bad_in(r.off, align256(unit(l))) ? 1 : 0;
