@@ -4,6 +4,14 @@
 Today's program `saguaro-glm` (src/program/generate.cpp) stays the default until the new path is measured on cards.
 Status words: done = in the tree and built; card = needs a card test; open = not written.
 
+State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-glm` config runs on the model host with
+`SAGUARO_GLM_HOST=1` (`serve/families/glm.py`; the shared machinery is `serve/families/host_port.py`): every old setting
+is translated to the host's own way or refused BY NAME (this file's open units are refused by name - drafts, profiles,
+KV-resident, the refused engine switches); a layout the host does not run yet falls back to `saguaro-glm` with one log
+line. `saguaro-glm` stays the default (`DEFAULT_HOST` in `serve/families/glm.py`, flipped after the card tests). Setup
+pairs the GLM build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in `saguaro.py`). No card has
+run any of this.
+
 ## Who does what
 
 | today | file | on the host |
