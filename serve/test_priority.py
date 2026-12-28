@@ -1494,7 +1494,9 @@ class QuietReadsPreempt(Env):
         self.tok = ByteTokenizer()
 
     def race(self, par: int, keep: bool = True, second: int = PRIORITY_NORMAL):
-        path = Path(tempfile.mkdtemp()) / "saguaro-quiet-line.py"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        path = root / "saguaro-quiet-line.py"
         path.write_text(QUIET_READ_ENGINE)
         path.chmod(0o755)
         engine = StrataEngine(str(path), [str(par)] + (["keepread"] if keep else []))
@@ -1591,7 +1593,9 @@ class TheReadKeepDriver(Env):
     left for a line predating BOTH words.  An engine neither named nor saying the word is not given it."""
 
     def start(self, kind, ready="stop"):
-        path = Path(tempfile.mkdtemp()) / "saguaro-x.py"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        path = root / "saguaro-x.py"
         path.write_text(INFO_KIND_ENGINE)
         path.chmod(0o755)
         try:

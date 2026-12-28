@@ -20,6 +20,16 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>   // _getpid: the unique temp-folder names (the CRT's own)
+#define TEST_GETPID() _getpid()
+#else
+#include <unistd.h>   // the temp names' getpid; the sweep below is POSIX-only
+#define TEST_GETPID() ::getpid()
+#include <cctype>
+#include <csignal>
+#endif
+
 using namespace strata::core;
 namespace fs = std::filesystem;
 
@@ -126,9 +136,45 @@ SessionDir::Options opts(const fs::path& d, const SessionFileIdentity& id, int s
     for (int k = 0; k < stages; ++k) o.limits.stages.emplace_back();
     return o;
 }
+// The run's folders, removed on every way out: check()'s exit(1) runs atexit handlers (a local RAII object's
+// destructor does not run), and a run killed before either leaves its folders for the next run's sweep below.
+std::vector<fs::path> g_temp_dirs;
+void remove_temp_dirs() {
+    std::error_code ec;
+    for (const auto& d : g_temp_dirs) fs::remove_all(d, ec);
+}
+void guard_temp_dir(const fs::path& d) {
+    static const bool registered = [] { std::atexit(remove_temp_dirs); return true; }();
+    (void) registered;
+    g_temp_dirs.push_back(d);
+}
+#ifndef _WIN32
+// A run killed before its guard ran (kill -9, a power cut): the next run removes this test's own old folders -
+// the same prefix, the pid in the name gone (kill(pid, 0)'s answer, as engines/qfn/metal's window.cpp asks) -
+// and never another's (a running twin's pid is alive, and a pid a living process has taken over is left be).
+void sweep_stale_temp_dirs(const std::string& prefix) {
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(fs::temp_directory_path(), ec)) {
+        if (!e.is_directory()) continue;
+        const std::string name = e.path().filename().string();
+        if (name.rfind(prefix, 0) != 0) continue;
+        size_t i = prefix.size();
+        while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
+        if (i == prefix.size()) continue;                       // no pid after the prefix: not this test's name
+        const long pid = std::strtol(name.substr(prefix.size(), i - prefix.size()).c_str(), nullptr, 10);
+        if (pid <= 0) continue;
+        if (pid != (long) ::getpid() && (kill((pid_t) pid, 0) == 0 || errno == EPERM)) continue;
+        fs::remove_all(e.path(), ec);
+    }
+}
+#else
+inline void sweep_stale_temp_dirs(const std::string&) {}   // (no cheap pid answer here: a killed run's folder stays)
+#endif
+
 } // namespace
 
 int main() {
+    sweep_stale_temp_dirs("strata-sessiondir-");
     {   // issue #4: the exit save's budget (session_dir.hpp exit_save_budget_s)
         check(exit_save_budget_s(0, 0.0) == kExitSaveMinS, "nothing to write: the floor");
         // 7.57 GB (the 548K conversation) at an NVMe's 1.5 GB/s: 7.6 s + 5 = 12.6 s
@@ -146,9 +192,11 @@ int main() {
 #endif
     // Q11: with SAGUARO_CKPT_SPREAD on (the default) a file carries the spread set; this suite pins the OFF rule
     // for its one-checkpoint expectations (the spread pick itself: conversation_file_test, conversation_cache_test)
-    const fs::path dir = fs::temp_directory_path() / ("strata-sessiondir-test-" + std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count()));
+    const fs::path dir = fs::temp_directory_path() /
+        ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-test-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
+    guard_temp_dir(dir);
     const SessionFileIdentity id{0xabcdef0123456789ull, 0x1122334455667788ull};
 
     const auto a = tokens(1000, 4000);
@@ -350,9 +398,11 @@ int main() {
     // is the one restored, and a truly foreign file goes as before
     for (const bool append : {false, true}) {
         if (append && !session_log_supported()) continue;
-        const fs::path dr = fs::temp_directory_path() / ("strata-sessiondir-retired-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path dr = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-retired-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(dr);
+        guard_temp_dir(dr);
         auto names = [&] {
             std::set<std::string> n;
             for (const auto& e : fs::directory_iterator(dr)) n.insert(e.path().filename().string());
@@ -459,9 +509,11 @@ int main() {
     // rereads its prompt) instead of re-taking the kept entry and being refused again forever, the file stays in
     // the folder, and a later turn with the admission open reads it back
     {
-        const fs::path d5 = fs::temp_directory_path() / ("strata-sessiondir-refused-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d5 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-refused-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d5);
+        guard_temp_dir(d5);
         const auto r = tokens(500000, 2500);
         auto rp = r; rp.push_back(9);
         {
@@ -494,9 +546,11 @@ int main() {
     // F5 (Qwen4-35B-A3B on an M2 Max, 12-04): saved straight from the GPU, the same conversation + 1 turn reads it
     // back from disk, though an older, longer log of it matches first and is refused for RAM (the whole log, 290 MiB)
     {
-        const fs::path d6 = fs::temp_directory_path() / ("strata-sessiondir-direct-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d6 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-direct-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d6);
+        guard_temp_dir(d6);
         auto count = [&](const char* ext) {
             size_t n = 0;
             for (const auto& e : fs::directory_iterator(d6)) n += e.path().extension() == ext;
@@ -543,9 +597,11 @@ int main() {
     // F5: the floors as the engine sets them - a request's own mapped read needs 512 MiB free beyond its copies,
     // a whole .sessionlog read and the background preload keep the 2560 MiB floor
     {
-        const fs::path d7 = fs::temp_directory_path() / ("strata-sessiondir-floors-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d7 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-floors-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d7);
+        guard_temp_dir(d7);
         const uint64_t MiB = 1ull << 20;
         std::atomic<uint64_t> free_ram{600 * MiB};
         auto floor_of = [&](uint64_t floor) {
@@ -773,9 +829,11 @@ int main() {
         fs::remove_all(d2);
     }
     {   // appending files (session_log.hpp): a conversation's next save extends its own file
-        const fs::path d3 = fs::temp_directory_path() / ("strata-sessiondir-test-log-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d3 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-test-log-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d3);
+        guard_temp_dir(d3);
         auto log_files = [&] {
             size_t n = 0;
             for (const auto& e : fs::directory_iterator(d3)) n += e.path().extension() == kSessionLogExt;
@@ -903,9 +961,11 @@ int main() {
     // P125d: the exit save is bounded - flush_until ends at its deadline with writes left, drop_queued gives up on
     // them (the conversations stay saved from their last turn), and the shutdown after that waits for nothing
     {
-        const fs::path d4 = fs::temp_directory_path() / ("strata-sessiondir-exit-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d4 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-exit-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d4);
+        guard_temp_dir(d4);
         {
             SessionDir::Options stall = opts(d4, id);
             std::atomic<bool> writing{false};
@@ -934,9 +994,11 @@ int main() {
     // not conversations (another engine's, a killed write's temporary one) - the least recently used conversations
     // go BEFORE a write that would cross it; a live conversation's file and one being written never go
     {
-        const fs::path d6 = fs::temp_directory_path() / ("strata-sessiondir-cap-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d6 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-cap-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d6);
+        guard_temp_dir(d6);
         auto grown = [&](const std::vector<int32_t>& ids, uint8_t seed) {
             SavedConversation c = conv(ids, seed);
             c.kv[0].k.resize(ids.size() * 64);
@@ -1079,9 +1141,11 @@ int main() {
         check(aut.why().find("free on disk") != std::string::npos, "floor: the log says what it came from");
 
         // through the folder: the disk fills up beside it, the cap shrinks and the least recently used go
-        const fs::path d7 = fs::temp_directory_path() / ("strata-sessiondir-floor-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d7 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-floor-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d7);
+        guard_temp_dir(d7);
         // the disk as the folder sees it: `room` bytes for the folder and what is free beside it (the folder's writes
         // take from the free space, its deletions give back)
         std::atomic<uint64_t> room{1000 * G};
@@ -1152,9 +1216,11 @@ int main() {
     // over the reserve again and after the restart the newer file is kept while the older one is gone: its request
     // re-reads from 0 (no restore line), the newer one restores.  Pinned end to end through the folder.
     {
-        const fs::path d8 = fs::temp_directory_path() / ("strata-sessiondir-mortars-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d8 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-mortars-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d8);
+        guard_temp_dir(d8);
         auto grown = [&](const std::vector<int32_t>& ids, uint8_t seed) {
             SavedConversation c = conv(ids, seed);
             c.kv[0].k.resize(ids.size() * 64);
@@ -1250,9 +1316,11 @@ int main() {
     // its fetch site.  The bytes are the ones fetch() would have read: the same match, the same read_file.
     {
         // no pool (fetch_threads 0): submit_fetch is a no-op and fetch() reads inline, exactly as before
-        const fs::path d5 = fs::temp_directory_path() / ("strata-sessiondir-f10-nopool-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d5 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-f10-nopool-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d5);
+        guard_temp_dir(d5);
         {
             SessionDir::Options o = opts(d5, id);
             o.fetch_threads = 0;
@@ -1292,9 +1360,11 @@ int main() {
         }
 
         // the pool reads several files at once (up to fetch_threads) and each pre-read returns its own conversation
-        const fs::path d6 = fs::temp_directory_path() / ("strata-sessiondir-f10-pool-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d6 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-f10-pool-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d6);
+        guard_temp_dir(d6);
         {
             const int N = 4;
             SessionDir::Options o = opts(d6, id);
@@ -1331,9 +1401,11 @@ int main() {
         // take_fetch_job: a settled job is taken at once; an older unclaimed job is dropped; a pending one is
         // claimed and stays for a pool thread to read.  A gate holds the single reader on a blocker job so the
         // takes below see the queue exactly as submitted.
-        const fs::path d7 = fs::temp_directory_path() / ("strata-sessiondir-f10-take-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d7 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-f10-take-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d7);
+        guard_temp_dir(d7);
         {
             SessionDir::Options o = opts(d7, id);
             o.fetch_threads = 1;
@@ -1374,9 +1446,11 @@ int main() {
 
         // a pre-read never takes a conversation back from the writer (only the writer holds it): the job settles
         // empty and the request's inline fetch takes it back, so a request that never arrives loses nothing
-        const fs::path d9 = fs::temp_directory_path() / ("strata-sessiondir-f10-noback-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d9 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-f10-noback-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d9);
+        guard_temp_dir(d9);
         {
             SessionDir::Options o = opts(d9, id);
             o.fetch_threads = 1;
@@ -1399,9 +1473,11 @@ int main() {
         fs::remove_all(d9);
 
         // a job a pool thread settled before its request came is kept for that request (take_fetch_job finds it)
-        const fs::path d8 = fs::temp_directory_path() / ("strata-sessiondir-f10-ready-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path d8 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-f10-ready-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(d8);
+        guard_temp_dir(d8);
         {
             SessionDir::Options o = opts(d8, id);
             o.fetch_threads = 1;
@@ -1424,9 +1500,11 @@ int main() {
         // recorded a passed_ key for it - and that key suppressed the NEXT pre-read of the same ids, leaving the
         // following request to read its conversation inline.  take_fetch_job now notes the take; request_passed
         // consumes the note and records nothing.
-        const fs::path dA3 = fs::temp_directory_path() / ("strata-sessiondir-f10-took-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path dA3 = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-f10-took-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(dA3);
+        guard_temp_dir(dA3);
         {
             SessionDir::Options o = opts(dA3, id);
             o.fetch_threads = 1;
@@ -1479,9 +1557,11 @@ int main() {
         fs::remove_all(dg);
     }
     {   // a stray temporary file an earlier run's interrupted write left goes at open: counted toward the cap otherwise
-        const fs::path dt = fs::temp_directory_path() / ("strata-sessiondir-tmp-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path dt = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-tmp-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(dt);
+        guard_temp_dir(dt);
         { std::ofstream(dt / ".0123456789abcdef.session.deadbeef.tmp") << std::string(4096, 'x'); }
         { std::ofstream(dt / "keep.txt") << "x"; }   // (not ours: counted, never deleted)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1494,9 +1574,11 @@ int main() {
         fs::remove_all(dt);
     }
     {   // evict-skip-saved: already_saved / land_turn - the "already saved at N tokens: no write" decision
-        const fs::path de = fs::temp_directory_path() / ("strata-sessiondir-evictskip-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path de = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-evictskip-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(de);
+        guard_temp_dir(de);
         {
             SessionDir sd(opts(de, id));
             sd.open();
@@ -1558,9 +1640,11 @@ int main() {
         // A queued turn save is what a request continuing it deeper waits for; `beat` is the floor, and
         // ids the save does not continue are not waited for.  (A save that lands, fails or waits out
         // its delay: turn_save_test, where the writer is real.)
-        const fs::path da = fs::temp_directory_path() / ("strata-sessiondir-ahead-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path da = fs::temp_directory_path() /
+            ("strata-sessiondir-" + std::to_string((long) TEST_GETPID()) + "-ahead-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(da);
+        guard_temp_dir(da);
         {
             // not opened: no writer thread, the job stays queued (as the land_turn test's stays)
             SessionDir sd(opts(da, id));
