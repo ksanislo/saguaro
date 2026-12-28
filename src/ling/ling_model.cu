@@ -2488,11 +2488,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         for (int il = c_.n_dense_lead; il < c_.n_layers; ++il)
             layer_node.push_back(gpus_[(size_t) layers_[(size_t) il].dev_idx].numa_node);
         const saguaro::mem::HostBook* book = o_.host_book;
+        // (the RAM that can still be taken: the host's book when it has one; with no book at all, the
+        // machine's own reading - as host_quiet's does; a book without a reading: no limit but its room)
+        std::function<uint64_t()> free_ram;
+        if (book != nullptr && book->free) free_ram = book->free;
+        else if (book == nullptr) free_ram = [] { return hy4::ram_available(); };
         tier_ = std::make_unique<HostExpertTier>();
         std::string terr;
         if (!tier_->open(layout, ranked, ram_budget_bytes, expert_file_bytes(layout.max_blob()), layer_node,
-                         book && book->free ? book->free : std::function<uint64_t()>{},
-                         o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
+                         free_ram, o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
                          book ? book->expert_room() : ~uint64_t{0}))
             throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
         std::fprintf(stderr,
