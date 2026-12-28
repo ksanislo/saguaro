@@ -2812,7 +2812,9 @@ std::vector<std::vector<uint8_t>> g_tp_down;   // (--tp, at load: the members' c
 
 // (kCand: sampling's candidates - the resident token path finds the largest logits on the device, g_cand; any other
 // path gives the logits as kLogits does and leaves g_cand.n at -1)
-enum class OutMode { kNone, kArgmax, kLogits, kCand };
+enum class OutMode { kNone, kArgmax, kLogits, kCand, kDevice };   // (kDevice: a token's logits stay on the card, g_dev_logits)
+constexpr int kOutModes = 5;
+const float* g_dev_logits = nullptr;   // the last kDevice call's logits on the card; null: they came as kLogits' do
 constexpr int kCandK = 1000, kCandCap = 4096;   // the largest logits sampling looks at; the candidates a token keeps
 struct Cand {
     int n = -1;                    // candidates of the last kCand token (-1: its logits were given instead)
@@ -4071,7 +4073,7 @@ struct FastGraph {
     cudaGraphExec_t exec = nullptr;
     std::vector<cudaEvent_t> ev;   // [2 * visit] the offload's split fork: the plan's, the copy stream's done
 };
-FastGraph g_fgraph[4];      // by OutMode
+FastGraph g_fgraph[kOutModes];      // by OutMode
 bool g_graph_full = false;  // the card has no device memory left for one more graph: no new ones, the launches go one by one
 // G's capture has ended: its graph instantiated.  False when the card has no device memory left for it (a graph's
 // executable holds device memory, and --parallel records one a set of conversations): then G stays empty, no graph is
@@ -5816,7 +5818,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             CU(cudaMemcpyAsync(W.cand_h, W.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
         } else {
             k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-            CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+            if (out_mode != OutMode::kDevice)
+                CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
         }
     }
 }
@@ -7826,6 +7829,8 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     CU(cudaStreamSynchronize(g_s));
     if (out_mode == OutMode::kArgmax) {
         argmax_out->assign(1, W.argmax_h[0]);
+    } else if (out_mode == OutMode::kDevice) {
+        g_dev_logits = W.logits;
     } else if (out_mode == OutMode::kLogits) {
         logits_out.insert(logits_out.end(), W.logits_h, W.logits_h + c.n_vocab);
     } else if (out_mode == OutMode::kCand) {
@@ -7869,7 +7874,7 @@ struct BlockBufs {
 };
 BlockBufs g_blk;
 bool g_block_split = false;   // SAGUARO_IK2_BLOCK_SPLIT
-FastGraph g_bgraph[kBlockMax + 1][4];   // by window size and OutMode (ev: BLOCK_SPLIT's fork events)
+FastGraph g_bgraph[kBlockMax + 1][kOutModes];   // by window size and OutMode (ev: BLOCK_SPLIT's fork events)
 
 // A verify window's experts through the one-token kernels, a pick at a time (SAGUARO_IK2_WIN_PICKS, on where it applies:
 // NVIDIA, IQ2_XXS / IQ2_XS gate and up, an IQ down - Inkling 2 Small): those kernels' rows are the window kernels' to
@@ -9860,7 +9865,7 @@ struct TpMember {
 };
 std::vector<TpMember> g_tpx;
 size_t g_tp_cap = 0;       // floats a receive slot holds
-FastGraph g_tpgraph[4];    // a token's launches on every member, by OutMode
+FastGraph g_tpgraph[kOutModes];    // a token's launches on every member, by OutMode
 
 void tp_init(Model& M, int chunk) {
     const int N = g_tpn;
@@ -10415,6 +10420,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         if (!img) {
             OutMode om = out_mode;
             if (om == OutMode::kCand) om = OutMode::kLogits, g_cand.n = -1;   // (as below: the logits)
+            if (om == OutMode::kDevice) om = OutMode::kLogits;
             const int ntap = g_final_tap + 1;
             const size_t pl = (size_t) g_taps_ld * C;
             for (int a = 0; a < T; a += kBlockMax) {
@@ -10441,6 +10447,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);
     cache_to_host();
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
+    if (out_mode == OutMode::kDevice) out_mode = OutMode::kLogits;
     use_dev(M.L[0].dev);
     off_keep_sync(c.E);
     Work* Wp = &dev_work(g_cur);
@@ -14499,9 +14506,15 @@ int main(int argc, char** argv) {
     }
     CU(mem_info(&fr, &tot));
     // (what is left free: 2 GiB beside a cache that streams experts in and out; a quarter of one when every expert
-    //  stays in VRAM - nothing more is allocated but a token's graph; the offload path: SAGUARO_IK2_ROOM_MB, 1 GiB)
+    //  stays in VRAM - nothing more is allocated but a token's graph; the offload path: SAGUARO_IK2_ROOM_MB, 1 GiB, and
+    //  256 MiB on the model host, which books the conversations and the kernels' scratch itself: ik2_spec.hpp kRoomMb)
+#ifdef SAGUARO_IK2_HOSTED
+    constexpr double room_mb = 256.0;
+#else
+    constexpr double room_mb = 1024.0;
+#endif
     const size_t room = g_fast_want ? (size_t) 256 << 20
-                      : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : 1024.0) << 20
+                      : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : room_mb) << 20
                                    : (size_t) 2 << 30;
 #ifdef SAGUARO_IK2_HOSTED
     // (ik2-give, unit 3 step 1: with SAGUARO_IK2_HOST_GIVE the offload path's cache is sized with the state at
@@ -18136,7 +18149,7 @@ int64_t g_hdraft_ctx = 0;    // its rows: [0, g_hdraft_ctx) (the tail may be a r
 // its own (g_fgraph / g_tpgraph are the bound slot's) and a state at other addresses takes the slot longest unused.
 struct HostedSlot {
     std::vector<ik2::host::VisitState> st;
-    FastGraph f[4], tp[4];
+    FastGraph f[kOutModes], tp[kOutModes];
     uint64_t used = 0;
 };
 std::vector<HostedSlot> g_hslots;
@@ -18155,7 +18168,7 @@ void hosted_drop_all() {
     const int cur = g_hcur >= 0 ? g_hcur : g_hcur <= -2 ? -2 - g_hcur : -1;
     for (size_t s = 0; s < g_hslots.size(); ++s) {
         HostedSlot& S = g_hslots[s];
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kOutModes; ++i) {
             hosted_drop((int) s == cur ? g_fgraph[i] : S.f[i]);
             hosted_drop((int) s == cur ? g_tpgraph[i] : S.tp[i]);
         }
@@ -18365,7 +18378,7 @@ int hosted_slot(Model& M, const std::vector<ik2::host::VisitState>& st, uint64_t
         }
         use_dev(0);
         HostedSlot& S = g_hslots[s];
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kOutModes; ++i) {
             hosted_drop(s == g_hcur ? g_fgraph[i] : S.f[i]);
             hosted_drop(s == g_hcur ? g_tpgraph[i] : S.tp[i]);
         }
@@ -18388,7 +18401,7 @@ void hosted_bind(Model& M, int s) {
     if (s == g_hcur) return;
     const int was = g_hcur >= 0 ? g_hcur : g_hcur <= -2 ? -2 - g_hcur : -1;
     if (was != s) {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kOutModes; ++i) {
             if (was >= 0) std::swap(g_hslots[was].f[i], g_fgraph[i]), std::swap(g_hslots[was].tp[i], g_tpgraph[i]);
             std::swap(g_hslots[s].f[i], g_fgraph[i]), std::swap(g_hslots[s].tp[i], g_tpgraph[i]);
         }
@@ -18499,7 +18512,9 @@ bool hosted_row(Model& M, HostedCall& c, size_t r) {
     double t_exp = 0;
     const int read = ik2::host::in_passes(R.n, g_hchunk, c.stop, [&](int at, int n, bool last) {
         if (!g_drive_err.empty()) return;   // (ik2-drive step 4: a drive read failed - the passes after it do not run)
-        forward(M, R.tokens + at, n, (int) R.pos + at, false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
+        g_dev_logits = nullptr;
+        forward(M, R.tokens + at, n, (int) R.pos + at, false,
+                !(last && c.logits) ? OutMode::kNone : c.dev == 0 && g_tpn == 1 ? OutMode::kDevice : OutMode::kLogits,
                 std::string(), lo, &am, t_exp);
         hosted_taps(R, R.pos + at, n);   // (the drafter's context for the chunk's rows, as they run)
         c.done += n;
@@ -18516,7 +18531,10 @@ bool hosted_row(Model& M, HostedCall& c, size_t r) {
         }
         if (!c.logits) return true;
         float* to = c.logits + r * (size_t) M.c.n_vocab;
-        if (c.dev < 0) std::memcpy(to, lo.data(), (size_t) M.c.n_vocab * 4);
+        if (g_dev_logits) {   // (left on the card the host samples on)
+            CU(cudaMemcpyAsync(to, g_dev_logits, (size_t) M.c.n_vocab * 4, cudaMemcpyDeviceToDevice, g_s));
+            CU(cudaStreamSynchronize(g_s));
+        } else if (c.dev < 0) std::memcpy(to, lo.data(), (size_t) M.c.n_vocab * 4);
         else {
             use_dev(c.dev);
             CU(cudaMemcpy(to, lo.data(), (size_t) M.c.n_vocab * 4, cudaMemcpyHostToDevice));

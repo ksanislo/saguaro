@@ -430,6 +430,9 @@ private:
     bool host_room(size_t bytes);   // false: the machine has no RAM for them, whatever else gave way
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
     bool slide(Record& r, int64_t need, std::string& err);
+    // a fixed part's bytes at position `pos` out of its region / back into it (a ring: its live rows only)
+    bool fixed_out(size_t i, const model::PartRegion& reg, int64_t pos, std::vector<uint8_t>& out) const;
+    bool fixed_in(size_t i, const model::PartRegion& reg, int64_t pos, const std::vector<uint8_t>& in) const;
     int each_fixed(Record& r, const std::function<bool(size_t, const model::PartRegion&)>& copy) const;
     void recount(Record& r);
     void free_views(Record& r);
