@@ -5047,6 +5047,55 @@ def stage_update_prev(src: Path, stage: Path) -> Path:
     return dst
 
 
+def _backup_bytes(srcs) -> int:
+    """The bytes the backup copies of `srcs` add up to (best effort: a file that cannot be stat'd counts as 0)."""
+    total = 0
+    for s in srcs:
+        try:
+            total += Path(s).stat().st_size
+        except (OSError, TypeError):
+            pass
+    return total
+
+
+def _human_bytes(n: int) -> str:
+    """A byte count in plain words for the full disk's line: B / KiB / MiB / GiB, one decimal at the top."""
+    if n >= 2**30:
+        return f"{n / 2**30:.1f} GiB"
+    if n >= 2**20:
+        return f"{n / 2**20:.0f} MiB"
+    if n >= 2**10:
+        return f"{n / 2**10:.0f} KiB"
+    return f"{n} B"
+
+
+def backup_space_or_raise(srcs) -> None:
+    """Refuse a backup that cannot fit before any of it is written (update-lock-144 row 3e): a full disk used to
+    end --update in a traceback from stage_update_prev's copy, outside the per-config try.  Raises the OSError the
+    copy would raise, so the caller's one plain line names the free and the needed space and no half-written
+    backup is left.  A disk whose space cannot be read is not refused here - the copy tries and says if it fails."""
+    need = _backup_bytes(srcs)
+    try:
+        free = shutil.disk_usage(BUILD).free
+    except OSError:
+        return
+    if free < need:
+        import errno
+        raise OSError(errno.ENOSPC, "No space left on device", str(BUILD))
+
+
+def backup_space_line(srcs) -> str:
+    """The one plain line a full disk's backup copy says (update-lock-144 row 3e): the space the copies need and
+    the space free on the build folder's disk - the two numbers an operator needs to fix it."""
+    need = _backup_bytes(srcs)
+    try:
+        free = shutil.disk_usage(BUILD).free
+    except OSError:
+        free = 0
+    return (f"the backup of the files from before could not be written: it needs {_human_bytes(need)} "
+            f"and this disk has {_human_bytes(free)} free")
+
+
 # CTX-8 / D-033 (P3 item 12): --update checks every installed config against the NEW release's planner BEFORE the
 # update commits to it (ARCH 5.2b): each config's just-built engine answers `--plan --settings-file <config> --json`
 # - the format p3-plan-at-load's --plan adds.  Valid: the update goes on as before.  Invalid: the update stops on
@@ -5966,38 +6015,61 @@ def do_update(a) -> int:
         stage = BUILD / UPDATE_PREV_DIR / p.stem
         shutil.rmtree(stage, ignore_errors=True)
         backup, lib_stage = None, []
-        mate_backup = stage_update_prev(mate_old, stage) if mate_old is not None and mate_old.is_file() else None
-        if exe_before is not None:
-            backup = stage_update_prev(old, stage)
-            for lib in engine_runtimes(old):
-                lib_stage.append((lib, stage_update_prev(lib, stage)))
-        vis = cfg.get("vision")
-        if isinstance(vis, dict) and vis.get("exe"):
-            vexe = Path(str(vis["exe"])).resolve()
-        elif cfg.get("vision_exe") and Path(str(cfg["vision_exe"])).name.startswith("vision-glimmer"):
-            # (gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" - its backup and
-            #  stamp go with the engine's, as a "vision" reader's do, so a failed rebuild leaves it in place)
-            vexe = Path(str(cfg["vision_exe"])).resolve()
-        else:
-            vexe = None
-        reader_records = files_before(*(
-            [GLIMMER_VSTAMP if vexe.name.startswith("vision-glimmer")
-             else QFN_VSTAMP if vexe.name.startswith("vision-qfn") else VSTAMP] if vexe else []))
-        vold, vaside = vexe, None
-        vbackup = None
-        if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
-            vold, vaside, why = aside_if_in_use(vexe)          #  failed build must leave it in place too; the
-            if why:                                            #  resident encoder is a running .exe on Windows as
-                warn(f"{p.name}: its picture reader ({vexe}) is in use and could not be moved aside ({why}): stop "
-                     f"the server that runs it, then run {ME} --update again")
-                shutil.rmtree(stage, ignore_errors=True)       #  well: this config is not updated, and the engine's
-                if aside is not None:                          #  copies - if any were taken - go with the undone
-                    os.replace(aside, exe)                     #  move, so the config is left exactly as the
-                if mate_aside is not None:
-                    os.replace(mate_aside, mate_exe)
-                failed.append(p)                               #  update found it
-                continue
-            vbackup = stage_update_prev(vold, stage)           # (the reader from before, kept out of the build's way)
+        prev_files, vold, vaside = [], None, None
+        try:
+            # (update-lock-144 row 3e: these backup copies sit outside the per-config try below, so a full disk
+            #  used to end the run in a traceback from stage_update_prev's copy.  Now the space is checked before
+            #  any copy (no half-written backup is left), and a copy that still fails - the disk filled between
+            #  the check and the copy - takes the same one plain line: the space free and the space needed, the
+            #  engine from before stays (the old version still starts), and the run goes on with the next config.)
+            prev_files = [s for s in (mate_old, old, *(engine_runtimes(old) if exe_before is not None else ()))
+                          if s is not None and Path(s).is_file()]
+            backup_space_or_raise(prev_files)
+            mate_backup = stage_update_prev(mate_old, stage) if mate_old is not None and mate_old.is_file() else None
+            if exe_before is not None:
+                backup = stage_update_prev(old, stage)
+                for lib in engine_runtimes(old):
+                    lib_stage.append((lib, stage_update_prev(lib, stage)))
+            vis = cfg.get("vision")
+            if isinstance(vis, dict) and vis.get("exe"):
+                vexe = Path(str(vis["exe"])).resolve()
+            elif cfg.get("vision_exe") and Path(str(cfg["vision_exe"])).name.startswith("vision-glimmer"):
+                # (gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" - its backup and
+                #  stamp go with the engine's, as a "vision" reader's do, so a failed rebuild leaves it in place)
+                vexe = Path(str(cfg["vision_exe"])).resolve()
+            else:
+                vexe = None
+            reader_records = files_before(*(
+                [GLIMMER_VSTAMP if vexe.name.startswith("vision-glimmer")
+                 else QFN_VSTAMP if vexe.name.startswith("vision-qfn") else VSTAMP] if vexe else []))
+            vold, vaside = vexe, None
+            vbackup = None
+            if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
+                vold, vaside, why = aside_if_in_use(vexe)          #  failed build must leave it in place too; the
+                if why:                                            #  resident encoder is a running .exe on Windows as
+                    warn(f"{p.name}: its picture reader ({vexe}) is in use and could not be moved aside ({why}): stop "
+                         f"the server that runs it, then run {ME} --update again")
+                    shutil.rmtree(stage, ignore_errors=True)       #  well: this config is not updated, and the engine's
+                    if aside is not None:                          #  copies - if any were taken - go with the undone
+                        os.replace(aside, exe)                     #  move, so the config is left exactly as the
+                    if mate_aside is not None:
+                        os.replace(mate_aside, mate_exe)
+                    failed.append(p)                               #  update found it
+                    continue
+                vbackup = stage_update_prev(vold, stage)           # (the reader from before, kept out of the build's way)
+        except OSError:
+            warn(f"{p.name}: {backup_space_line(prev_files + ([vold] if vold is not None else []))} - the engine "
+                 f"from before stays as it is (the old version still starts) and this config is not updated: "
+                 f"free space on this disk, then run {ME} --update again")
+            shutil.rmtree(stage, ignore_errors=True)
+            if aside is not None:
+                os.replace(aside, exe)
+            if mate_aside is not None:
+                os.replace(mate_aside, mate_exe)
+            if vaside is not None:
+                os.replace(vaside, vexe)
+            failed.append(p)
+            continue
         say(f"{p.name}: checking the engine ...")
         phase, broken, unchecked = "engine", False, None
         try:

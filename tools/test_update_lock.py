@@ -21,6 +21,7 @@ No GPU, no real compile, no network.
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -134,6 +135,11 @@ class FakeInstall:
 
 class LockTestBase(unittest.TestCase):
     def setUp(self):
+        self._drop_lock()   # (start clean: in a single-process `unittest discover` run an earlier module's
+                            #  do_update / main left this process's SAGUARO_INSTALL_LOCK marker set, and
+                            #  acquire_install_lock would then read the folder as this process's own lock and
+                            #  hand back None instead of taking it - so every test here begins with the marker
+                            #  cleared and any held fd closed)
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.addCleanup(self._drop_lock)
@@ -264,7 +270,61 @@ class TestTheFolderLock(LockTestBase):
         self.assertFalse(want(import_model="/some/folder"))      # (import alone changes no checkout or build)
 
 
-# (the full-disk backup tests - update-lock-144 step 2 - come with that step's fix)
+class TestTheFullDiskBackup(LockTestBase):
+    def setUp(self):
+        super().setUp()
+        if not HAVE_GIT:
+            self.skipTest("git is not installed")
+        self.inst = FakeInstall(self.tmp / "prod")
+
+    def run_update(self, **patches):
+        built = []
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for pt in self.inst.patches(built):
+                stack.enter_context(pt)
+            for pt in patches.values():
+                stack.enter_context(pt)
+            stack.enter_context(contextlib.redirect_stdout(out))
+            rc = SG.do_update(self.inst.args())
+        return rc, out.getvalue(), built
+
+    def test_a_full_disk_says_one_plain_line_and_keeps_the_old_engine(self):
+        # (the disk has no room for the backup copy: the run ends on this config with one plain line naming the
+        #  free and the needed space - not a traceback - the engine from before stays (the old version still
+        #  starts) and no half-written copy is left.  free=0 is under any file's size, so the space check refuses
+        #  before any copy starts - the copy2 tripwire below must never fire.)
+        tiny = SimpleNamespace(total=0, used=0, free=0)
+        rc, text, built = self.run_update(
+            disk=patch("shutil.disk_usage", return_value=tiny),
+            copy=patch("shutil.copy2", side_effect=AssertionError("no copy may start on a full disk")))
+        self.assertEqual(rc, 1)                                  # (the config is not updated)
+        self.assertEqual(built, [])                              # (nothing was built)
+        self.assertIn("needs", text)
+        self.assertIn("free", text)
+        self.assertNotIn("Traceback", text)
+        self.assertEqual(self.inst.exe.read_text(), "engine-glm-before")   # (the old engine is in place)
+        self.assertFalse((self.inst.build / SG.UPDATE_PREV_DIR).exists())  # (no half-written copy left)
+
+    def test_a_copy_that_fails_midway_says_the_same_line(self):
+        # (the space check passed and the disk filled before the copy finished (another program's doing): the
+        #  copy's OSError becomes the same one plain line, and the config is not updated)
+        rc, text, built = self.run_update(
+            copy=patch("shutil.copy2", side_effect=OSError(errno.ENOSPC, "No space left on device")))
+        self.assertEqual(rc, 1)
+        self.assertEqual(built, [])
+        self.assertIn("needs", text)
+        self.assertIn("free", text)
+        self.assertNotIn("Traceback", text)
+        self.assertEqual(self.inst.exe.read_text(), "engine-glm-before")
+        self.assertFalse((self.inst.build / SG.UPDATE_PREV_DIR).exists())
+
+    def test_a_free_disk_still_backs_up_and_updates(self):
+        # (the fix changes nothing on a disk with room: the update completes as before)
+        rc, text, built = self.run_update()
+        self.assertEqual(rc, 0)
+        self.assertEqual(built, ["maya"])
+        self.assertEqual(self.inst.exe.read_text(), "engine-maya-after")
 
 
 if __name__ == "__main__":
