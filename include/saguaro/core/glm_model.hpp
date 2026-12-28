@@ -1172,7 +1172,9 @@ public:
     std::vector<HostWin*> host_win_;                       // the head's, one a lane
     std::map<uint64_t, HostDraftRec> host_draft_;          // the head's: a conversation's last window
     // the NextN block's draft working buffers (the last part, host_draft_alloc): a draft step's rows and the chain's
-    // hidden state (device) and the cache rows' / draft steps' embeddings (pinned), hd_slots_ slots (host_rows_)
+    // hidden state (device) and the cache rows' / draft steps' embeddings (pinned), hd_slots_ slots (host_rows_).
+    // Serially (the default) one conversation drafts at a time, so the two pinned buffers hold one row each; with
+    // SAGUARO_GLM_HOST_DRAFT_BATCH on a group's rows are batched and they hold hd_slots_ of them (host_draft_alloc).
     float *hd_demb = nullptr, *hd_mh = nullptr, *hd_dh = nullptr, *hd_cemb = nullptr, *hd_demb_h = nullptr;
     uint8_t* hd_catq = nullptr;
     int hd_slots_ = 0;
@@ -1185,8 +1187,22 @@ public:
     bool host_draft_alloc(std::string& err);
     void host_draft_free();
     bool host_win_ok(std::string& err) const;              // host_drafts() on, the NextN block loaded, the rows' arena
+    /// SAGUARO_GLM_HOST_DRAFT_BATCH (on): the step's requests as one call's groups - the conversations that can draft
+    /// cut into groups of hd_slots_ rows (src/core/glm_draft_batch.hpp's plan), each group's chain steps run through
+    /// the NextN block as batched rows (the old program's mtpw_draft_queue / mtpw_draft_rows, src/core/glm_mtp_rows.cu).
+    /// host_draft_run dispatches here after it has zeroed every request's drafts; a group that cannot run fails the
+    /// call with all of them at zero (the host's loop decodes without drafts, which ends no answer).  Off (the
+    /// default): host_draft_run's serial chain, one row a step.
+    bool host_draft_batch_run(const std::vector<HostDraftReq>& reqs, HostDraftOut& out, int stride, std::string& err);
     bool host_win_issue(HostWin& W, const std::vector<HostRow>& rows, bool on_device, std::string& err);
     bool host_win_commit(HostWin& W, std::span<const int> keeps, std::string& err);
+    /// SAGUARO_GLM_HOST_DRAFT_BATCH (on): the recurrent states back through the window's record - host_window's
+    /// restore point (rec_bak), one copy a layer, host_win_commit's copy-back without the replay.  A window that ran
+    /// and was never committed leaves the states past the position mark's position; every path that binds or opens a
+    /// conversation rolls them back first and clears the mark's window (HostMark::win, glm_draft_batch.hpp's
+    /// win_step; PLAN-glm-draft-batch-144 item 4, docs/design/IK2-ON-HOST.md's hosted_rollback).  Off (the default):
+    /// host_window writes no window under way and nothing is ever rolled back.
+    void host_win_rollback(const HostConv& c, cudaStream_t s);
     bool host_ready(int64_t end, std::string& err) const {
         if (!host_state_ || (state_ != nullptr && end <= host_cells_)) return true;
         err = state_ == nullptr ? "glm host: no conversation is bound" : "glm host: the call passes the conversation's cells";
@@ -1342,8 +1358,14 @@ private:
                    const maya::kernels::SamplerParams* sps, Glm5Model* prev, bool last, std::string& err);
     int mtpw_window() const;                              // a window's rows at most (1: off)
     void mtpw_bind(int sq, RowSeq& r) const;
+    /// The NextN block's DSA caches for one conversation: entries p0 .. p0 + n - 1 from the trunk's hidden states h
+    /// and the tokens after them (next[i] the one at p0 + i + 1).  no_img (the host's batched drafts,
+    /// glm_draft_batch.hpp's kHostDraftFillSkipsImageRows): no picture rows are read - the engine's image rows belong
+    /// to a sequence (seq_), which the host has none of, and an interleaved text chat's empty seat clears them before
+    /// an image chat's window-cache fill reads them (glm-pictures-144's known gap 2).  False (the old program's
+    /// mtpw_draft_queue): the picture at the entry's position stands in, as ever.
     bool mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float* h, const int32_t* next, float* emb_h,
-                         std::string& err);
+                         std::string& err, bool no_img = false);
     bool mtpw_draft_rows(RowSeq* rr, const int* slot, int nr, std::string& err);
     size_t mtpw_kin_offset(int il) const;                 // a layer's record in a conversation's KDA inputs
     bool mtpw_commit_part(const int* seqs, const int* counts, const int* keep, int n, std::string& err);

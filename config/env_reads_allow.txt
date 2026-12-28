@@ -1203,6 +1203,7 @@ src/core/glm_fast_path.cu	SAGUARO_GLM_WIN_X3_POOLS
 src/core/glm_fast_path.cu	SAGUARO_GLM_X3_OVERSUB
 src/core/glm_fast_state.hpp	SAGUARO_GLM_FLUSH
 src/core/glm_fast_state.hpp	SAGUARO_GLM_PREFILL_FLUSH
+src/core/glm_host.cu	SAGUARO_GLM_HOST_DRAFT_BATCH
 src/core/glm_memory.hpp	SAGUARO_GLM_COMPLETE_POOL
 src/core/glm_memory.hpp	SAGUARO_GLM_GROUP_EXPERTS
 src/core/glm_memory.hpp	SAGUARO_GLM_SKIP_EMPTY
