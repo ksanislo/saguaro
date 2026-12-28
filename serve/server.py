@@ -11729,18 +11729,21 @@ class HeapTrimmer:
 
 
 _heap_trimmer: HeapTrimmer | None = None
+_heap_trim_lock = threading.Lock()   # (the check-then-set below is one act; QFN guards its heap_trim_beside with a
+                                     #  mutex + busy flag, engines/qfn/include/saguaro_qfn/core/idle_host_ram.hpp:125)
 
 
 def start_heap_trim() -> threading.Thread | None:
-    """The server's one trim thread, started from serve(); SAGUARO_SERVER_HEAP_TRIM ("0": off) and the one line
-    at load that says it is on (RULES).  None: off, no malloc_trim here, or already running."""
+    """The server's one trim thread, started from serve() and from main(); SAGUARO_SERVER_HEAP_TRIM ("0": off) and the
+    one line at load that says it is on (RULES).  None: off, no malloc_trim here, or already running."""
     global _heap_trimmer
     if os.environ.get("SAGUARO_SERVER_HEAP_TRIM", "1") == "0":
         return None
-    if _heap_trimmer is not None or _heap_trim_call() is False:
-        return None
-    t = HeapTrimmer()
-    _heap_trimmer = t
+    with _heap_trim_lock:
+        if _heap_trimmer is not None or _heap_trim_call() is False:
+            return None
+        t = HeapTrimmer()
+        _heap_trimmer = t
     th = threading.Thread(target=t.run, name="heap-trim", daemon=True)
     th.start()
     print(f"[saguaro] heap trim is on: malloc_trim(0) every {HEAP_TRIM_EVERY_S:g} s on its own thread "
@@ -11759,8 +11762,9 @@ def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPS
     httpd.response_service = svc
     # (poll 0.05, not the 0.5 default: shutdown() waits out the loop's sleep - every test class that starts a
     #  server per test paid a fixed 0.5 s in tearDown for it, and the loading page's hand-over waits on it too)
+    start_heap_trim()   # (the server's own heap trim, long-soak-toy-144; one thread and one line per process -
+                        #  before serve_forever starts, so the load line is out before any request line can reach it)
     threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
-    start_heap_trim()   # (the server's own heap trim, long-soak-toy-144; one thread and one line per process)
     return httpd
 
 
@@ -13438,7 +13442,10 @@ def main() -> int:
         ap.error(f"port {a.port} is already in use - is Saguaro (or another server) already running? "
                  f"Close it, or start this one with a different --port")
     load_state.port = httpd.server_address[1]
-    load_state.start_flags = given                      # (the page's "start again" buttons ask the refusal first)
+    start_heap_trim()   # (the server's own heap trim, long-soak-toy-144: production starts HERE - main() serves via
+                        #  serve_loading()/take_over() and never calls serve() - so the one trim thread and its load
+                        #  line start from the first bind, for the whole life of the server, load included)
+    load_state.start_flags = given              # (the page's "start again" buttons ask the refusal first)
     if cfg.get("copies") and kind != "host":
         print('[saguaro] "copies" has no effect here: only the model host (saguaro-model) runs several', flush=True)
     if kind == "host" and cfg.get("tokenizer") == "gguf":   # (the pack's own tokenizer and template, from its GGUF)
