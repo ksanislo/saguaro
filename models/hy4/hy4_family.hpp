@@ -24,6 +24,13 @@ public:
     // The host's stop flag (a quit, or the cancel of the chat being read): a read's prefill looks at it before its
     // chunk (between the chunks) and ends the read there (unit 2; the engine's chunk is this call's whole chunk).
     void set_stop_flag(const std::atomic<bool>* flag) override;
+    // (unit 4, design 6.4) the expert VRAM gives way to a growing chat: the host's budget asks for what a chat's
+    // growth needs (give_way), a quiet point takes back what the chats no longer fill (take_back), and the loop's
+    // idle counts the routes and moves the experts (quiet).  One card on this path (bind checked): 0 for another;
+    // SAGUARO_HY4_GIVE_WAY=1 gates the give-way itself - off: 0, the defaults as before
+    uint64_t give_way(int dev, uint64_t bytes) override;
+    uint64_t take_back(int dev, uint64_t bytes) override;
+    void quiet() override;
 
 private:
     struct Impl;

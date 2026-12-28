@@ -340,6 +340,16 @@ inline bool rows_on() {
     return e != nullptr && std::atoi(e) == 1;
 }
 
+// (unit 4, SAGUARO_HY4_GIVE_WAY=1) The expert VRAM gives way to the chats' growth: the load keeps the chats' memory
+// at their first cells (the Store's initial_cells) and reserves each layer's expert slots in blocks behind one range
+// each; a growing chat asks the engine for the room back (Model::give_vram) and a quiet point takes it back
+// (Model::take_vram).  Off until measured on a card: the defaults - the full context kept out of the experts at the
+// load, Impl::give_way freeing whole layers when an allocation fails.
+inline bool give_way_on() {
+    const char* e = std::getenv("SAGUARO_HY4_GIVE_WAY");
+    return e != nullptr && std::atoi(e) == 1;
+}
+
 inline ModelSpec empty_spec() {
     ModelSpec s;
     s.info.family = kFamily;
