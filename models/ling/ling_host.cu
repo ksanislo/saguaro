@@ -227,8 +227,7 @@ private:
         b.meta = &meta;
         if (shape_.drafter) {
             DrafterState ds;
-            const std::string why = drafter_states(index_, row.kv, end, lat_row_bytes(engine_->cfg(), shape_.q8),
-                                                   mtp_ring_bytes(engine_->cfg()), &ds);
+            const std::string why = drafter_states(index_, row.kv, end, mtp_ring_bytes(engine_->cfg()), &ds);
             if (!why.empty()) return Status::fail(why);
             h.mtp_lat = ds.lat;
             h.mtp_k_pe = ds.k_pe;
@@ -282,10 +281,14 @@ private:
                 err = "the MTP block is not loaded";
                 return false;
             }
-            // (the drafts' rows stand past the conversation's length: the region must hold them)
-            if (index_.mtp_kv >= 0 && (int64_t) req.row.kv.parts[(size_t) index_.mtp_kv].vram.cells < req.row.pos + max + 1) {
-                err = "the drafter's K/V region is short for the drafts";
-                return false;
+            // (the drafts' rows stand past the conversation's length: both K/V regions must hold them)
+            if (index_.mtp_lat >= 0) {
+                const int64_t need = req.row.pos + max + 1;
+                if ((int64_t) req.row.kv.parts[(size_t) index_.mtp_lat].vram.cells < need ||
+                    (int64_t) req.row.kv.parts[(size_t) index_.mtp_kpe].vram.cells < need) {
+                    err = "the drafter's K/V region is short for the drafts";
+                    return false;
+                }
             }
             if (const Status s = bind_row(req.row, 1, b); !s.ok) {
                 err = s.message;
