@@ -620,6 +620,11 @@ struct Glm5Model::PrefillState {
         // reads and writes the read's stream through here, never kv_ (the bound sequence's).  Null: not streamed
         // (no --kv-streaming, or no DSA layer on this part)
         KvStream* kv = nullptr;
+        // the K/V window (unit 5): the host tier's latent run per DSA layer (absolute position; empty without a
+        // window) and the split - dsa_lat is the card's window, offset by -host_split.  Captured at prefill_begin
+        // with the rest of the layout, so the prompt path's reads and writes cross the split like the decode's
+        std::vector<uint16_t*> dsa_lat_host;
+        int64_t host_split = 0;
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool, img_pos;
         std::vector<float> img_rows;
         const float* image_row(int64_t p, int E) const {
@@ -2834,6 +2839,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             }
         }
         uint16_t* const lat = kv_host != nullptr ? (uint16_t*) S->kv_stage : (uint16_t*) (V.state + V.dsa_lat[(size_t) il]);
+        // The K/V window (unit 5): the host tier's run for this layer (null without a window, or on the streamed
+        // read's staging copy - which holds every position in order and never crosses a split).  The prompt path's
+        // reads and writes below the split take it; at or above it, `lat` (offset by -split: an absolute position
+        // indexes both the same way) - as the decode's two-tier read does (glm_fast.cu's lat_base)
+        const uint16_t* const lat_host =
+            kv_host == nullptr && V.host_split > 0 && (size_t) il < V.dsa_lat_host.size()
+                ? V.dsa_lat_host[(size_t) il]
+                : nullptr;
+        const int64_t lat_split = lat_host != nullptr ? V.host_split : 0;
 
         // ---- the mixer, in sub-batches of S->sub tokens (the recurrences carry their state across)
         for (int t0 = 0; t0 < T; t0 += S->sub) {
@@ -2932,6 +2946,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     d.lat_table = V.kv->map[(size_t) il].page_table;
                     d.lat_page = V.kv->page;
                 }
+                if (lat_host != nullptr) {   // the window's host tier (unit 5): a position below the split is written there
+                    d.win_host = lat_host;
+                    d.win_split = lat_split;
+                }
                 d.lat_q8 = lat_q8_;
                 d.kv_lora = g.kv_lora;
                 d.ik_raw = B.ik_raw;
@@ -3006,15 +3024,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (use_f16q)
                     gb::mla_attn_f16q((const uint16_t*) B.q_abs, lat, B.cells,
                                       B.n_sel, g.n_sel_max(), g.n_head, g.kv_lora, 1.0f / std::sqrt((float) g.qk_nope), tn,
-                                      B.ctx, s, lat_q8_);
+                                      B.ctx, s, lat_q8_, lat_host, lat_split);
                 else if (use_wmma2)
                     gb::mla_attn_wmma2(B.q_abs, lat, B.cells,
                                        B.n_sel, g.n_sel_max(), g.n_head, g.kv_lora, 1.0f / std::sqrt((float) g.qk_nope), tn,
-                                       B.ctx, s, lat_q8_);
+                                       B.ctx, s, lat_q8_, lat_host, lat_split);
                 else
 #endif
                 gb::mla_attn(B.q_abs, lat, B.cells, B.n_sel, g.n_sel_max(), g.n_head,
-                             g.kv_lora, 1.0f / std::sqrt((float) g.qk_nope), tn, B.ctx, s, lat_q8_);
+                             g.kv_lora, 1.0f / std::sqrt((float) g.qk_nope), tn, B.ctx, s, lat_q8_, lat_host,
+                             lat_split);
                 S->mark("dsa_attn", s);
                 // out[t][h] = wv_b[h] (v_head x kv_lora) . ctx[t][h]
 #if defined(MAYA_USE_HIP)
@@ -4684,6 +4703,8 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
         v.kda_S = m->kda_S_;
         v.kda_conv = m->kda_conv_;
         v.dsa_lat = m->dsa_lat_;
+        v.dsa_lat_host = m->host_split_ > 0 && !m->dsa_lat_host_.empty() ? m->dsa_lat_host_ : std::vector<uint16_t*>();
+        v.host_split = m->host_split_;
         v.dsa_ik = m->dsa_ik_;
         v.dsa_ig = m->dsa_ig_;
         v.dsa_pool = m->dsa_pool_;

@@ -3,7 +3,8 @@
 # and plans; its bind() refuses by name.
 set(_ling_inc ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/src/ling ${PROJECT_SOURCE_DIR}/include
               ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
-              ${PROJECT_SOURCE_DIR}/runtime/sample/include ${PROJECT_SOURCE_DIR}/runtime/experts/include)
+              ${PROJECT_SOURCE_DIR}/runtime/sample/include ${PROJECT_SOURCE_DIR}/runtime/experts/include
+              ${PROJECT_SOURCE_DIR}/runtime/sched/include)
 add_library(ling_model STATIC register.cpp)
 target_include_directories(ling_model PRIVATE ${_ling_inc} INTERFACE ${PROJECT_SOURCE_DIR}/models)
 target_link_libraries(ling_model PRIVATE maya_warnings)
@@ -49,4 +50,14 @@ if(MAYA_BUILD_TESTS)
   add_executable(ling_rows_test tests/ling_rows_test.cpp)
   target_include_directories(ling_rows_test PRIVATE ${_ling_inc})
   add_test(NAME ling_rows_test COMMAND ling_rows_test)
+  # LingTower's place() (REVIEW-RESULT F1, unit 5): R1's order as a pure function of the facts - a request the
+  # facts place off the card ends that request only, so the next request with the room it needs now is placed on
+  # the card again.  place() reads the facts and the backend flag alone: no card, no encode, the tower never
+  # loads.  The seat adapter lives in ling_host.cu, so the test runs over the engine build - on the host.
+  if(TARGET ling_engine)
+    add_executable(ling_tower_test tests/ling_tower_test.cpp)
+    target_include_directories(ling_tower_test PRIVATE ${_ling_inc})
+    target_link_libraries(ling_tower_test PRIVATE ling_model)
+    add_test(NAME ling_tower_test COMMAND ling_tower_test)
+  endif()
 endif()

@@ -69,6 +69,10 @@ struct Glm5Model::RowSeq {
     int ring = 0;
     const std::vector<int64_t> *kda_S = nullptr, *kda_conv = nullptr, *dsa_lat = nullptr, *dsa_ik = nullptr,
                                *dsa_ig = nullptr, *dsa_pool = nullptr;
+    // the K/V window (unit 5): this sequence's host-tier latent runs (null: no window) and its split - a latent row
+    // below the split is read from the host's region, the rest from the card's window (dsa_lat, offset by -split)
+    const std::vector<uint16_t*>* dsa_lat_host = nullptr;
+    int64_t lat_split = 0;
     float* pool = nullptr;   // the dsa_pool offsets' base: the side arena of the sequence's pooled indexer keys
                              // (rows_bind; the static fast path) - its state arena when the cache rides there
     const float* img = nullptr;

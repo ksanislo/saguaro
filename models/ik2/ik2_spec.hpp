@@ -26,7 +26,7 @@
 namespace saguaro::model::ik2 {
 
 inline constexpr const char* kFamily = "ik2";
-inline constexpr int kChunk = 2048;          // the engine's --chunk default
+inline constexpr int kChunk = 2048;          // the engine's --chunk default (Geometry::chunk: the config's)
 inline constexpr int kPartsPerMember = 5;    // kv_global, kv_ring, conv_hist, draft_rec, draft_meta
 inline constexpr int kDraftRecConvs = 4;     // the verify window's records: every visit's k, v, attn and mlp convs
 inline constexpr int kDraftRecOld = 3;       // rec_old: the conv history's rows before the window
@@ -70,6 +70,8 @@ struct Geometry {
     std::string dense_quant, expert_quant;
     std::vector<int> visit_layer;            // [n_visit]: the layer a visit runs
     int n_full = 0, n_slide = 0;             // the visits by kind
+    int chunk = kChunk;                      // the tokens a read pass takes at most: the work buffers, the sliding rings
+    void set_chunk(int asked) { chunk = asked > 0 ? std::clamp(asked, 256, 8192) : kChunk; }
 
     bool sliding(int visit) const { return c.sliding[(size_t) visit_layer[(size_t) visit]] != 0; }
 };
@@ -147,6 +149,16 @@ inline int kv_value_bytes() {
 inline int64_t context_of(const ModelConfig& cfg, const Geometry& g) {
     return cfg.max_context > 0 ? cfg.max_context : g.trained_context;
 }
+// (ik2-kvstream-144, docs/design/IK2-ON-HOST.md unit 5: the K/V window. The host's Store keeps the newest cells of
+// kv_global on the card and the older ones in its pinned host tier (Tier::both; runtime/conv's store.hpp window rule,
+// the shape QFN's --kv-resident, GLM's glm-kvwindow and mm3's K/V window run). The engine's own --kv-streaming ring
+// is never used here (the hosted load passes it "off", ik2_main.cu's ik2::host::load): the family reads the host rows
+// through the split (ik2_state.cpp's visit_states). 0: no window - every cell in VRAM and the plan byte-identical to
+// before this unit. The window is one card's: a pair runs tensor parallel, where the old engine refuses --tp with
+// --kv-streaming on (ik2_main.cu:12486), so kv_global stays Tier::vram under tp2.)
+inline int64_t window_cells(const ModelConfig& cfg, int64_t ctx) {
+    return cfg.kv_window > 0 && cfg.kv_window < ctx ? cfg.kv_window : 0;
+}
 // The cells at the load (ik2-give, unit 3 step 1): the conversations' first state size - the host's plan books
 // them at `--cells`, else the ceiling's 4096 (host_main.cpp's cells0).  The family does not see `--cells`, so it
 // takes the default; a host run with a different `--cells` books a keep_now above or below the truth, and the
@@ -155,7 +167,7 @@ inline int64_t load_cells(int64_t ctx) {
     return std::min<int64_t>(ctx > 0 ? ctx : 0, 4096);
 }
 inline int64_t ring_rows(const Geometry& g, int64_t ctx) {
-    return std::min<int64_t>(ctx, g.c.window + kChunk);
+    return std::min<int64_t>(ctx, g.c.window + g.chunk);
 }
 
 // The verify window's conv records' bytes, a member's (docs/design/IK2-ON-HOST.md unit 2): every visit's four convs'
@@ -195,9 +207,13 @@ inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp)
 
 // The VRAM one member allocates at load beside the weights: ik2_main.cu's "the work buffers" in its order, at the hosted
 // chunk and with no layer-major pass (T_sup 0). Where a path takes less (the offload path's compact buffers), the larger.
-inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volta = false) {
+// `window` > 0 (ik2-kvstream-144): the K/V window is on - the engine's staging pair is booked too (its own --kv-streaming
+// books the same figure as the swing visit's VRAM, ik2_main.cu:12927's vis_b): a prompt chunk's attention over a host
+// visit reads every row many times, so the rows so far go to one VRAM staging pair first and the kernels read those
+// (ik2_main.cu:3180's comment); the pair holds one visit's K and V over the whole context.
+inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volta = false, int64_t window = 0) {
     const auto& c = g.c;
-    const uint64_t T = kChunk, C = c.C, H = c.H / tp, KV = c.KV / tp, HD = H * c.D, KD = KV * c.D, F = c.F / tp, S = T * c.K, E = c.E;
+    const uint64_t T = (uint64_t) g.chunk, C = c.C, H = c.H / tp, KV = c.KV / tp, HD = H * c.D, KD = KV * c.D, F = c.F / tp, S = T * c.K, E = c.E;
     const uint64_t R = H * (uint64_t) c.d_rel, dense16 = (2 * HD + 2 * KD + R) * C;
     const uint64_t lg = std::max<uint64_t>(8 * H * (uint64_t) ctx + 8 * H * 128 * 130, 64ull << 20);
     uint64_t f = 7 * T * C + 3 * T * HD + 4 * T * KD + T * R + T * H + 8 * T * KV;      // the streams, the projections
@@ -217,13 +233,14 @@ inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volt
     if (kv_value_bytes() == 1) b += 4 * (uint64_t) std::min<int64_t>(ctx, 32768) * KD;  // FP8 rows unpacked for cuBLAS
     if (tp > 1) b += 2 * (uint64_t) (tp - 1) * T * C * 4;                               // the sums' receive slots
     if (pre_volta) b += 4 * (std::min<uint64_t>(dense16, 20000000) + T * C);               // its prompt products' F32 upcasts
+    if (window > 0) b += 2 * (uint64_t) ctx * KD * (uint64_t) std::max(1, kv_value_bytes());   // the staging pair
     return b;
 }
 
 // The pinned host memory of a member's work buffers.
 inline uint64_t pinned_bytes(const Geometry& g) {
     const auto& c = g.c;
-    const uint64_t T = kChunk, S = T * c.K, rg = std::min<uint64_t>(96 * (uint64_t) c.K, T);
+    const uint64_t T = (uint64_t) g.chunk, S = T * c.K, rg = std::min<uint64_t>(96 * (uint64_t) c.K, T);
     return 56 * S + 8 * T + (T + 8) * c.C * 4 + 4ull * c.n_rows + 4 * 8192 + 4 * (2 + 2 * 4096) + 76 * ((uint64_t) c.E + rg / 8) + 16 * rg;
 }
 
@@ -251,13 +268,16 @@ inline uint64_t offload_bytes(const Geometry& g) {
 }
 
 // The VRAM card `dev` keeps for the host's own allocations: `rows` conversations' state at the full context, the room its
-// growth copies through, the logits and the host's margin (host_plan.hpp card_demand's terms).
-inline uint64_t host_keep(const ModelSpec& s, int dev, int64_t ctx, int rows) {
+// growth copies through, the logits and the host's margin (host_plan.hpp card_demand's terms). `window` > 0
+// (ik2-kvstream-144): a Tier::both part stands on the card at the window's cells, not the context's - the older ones
+// are in the host tier, and the engine is left this much less to keep free.
+inline uint64_t host_keep(const ModelSpec& s, int dev, int64_t ctx, int rows, int64_t window = 0) {
     const uint64_t R = (uint64_t) std::max(1, rows);
     uint64_t b = (R + 1) * (uint64_t) s.info.vocab * 4 + (256ull << 20), grow = 0;
     for (const StatePart& p : s.state) {
         if (p.dev != dev) continue;
-        const uint64_t full = p.fixed_bytes + p.bytes_per_cell * (uint64_t) ctx;
+        const int64_t pc = p.tiers == Tier::both && window > 0 ? std::min<int64_t>(ctx, window) : ctx;
+        const uint64_t full = p.fixed_bytes + p.bytes_per_cell * (uint64_t) pc;
         b += R * (full + (2ull << 20));
         if (p.bytes_per_cell) grow = std::max(grow, (full + 1) / 2);
     }
@@ -282,6 +302,10 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     // What the host path does today; the engine's own modes not here yet are in docs/design/IK2-ON-HOST.md.
     s.caps.layer_pause = false;
     s.caps.parallel = {ParallelMode::tp};
+    // (ik2-kvstream-144: the family's K/V may live in host RAM behind the host's window (Tier::both's kv_global);
+    // the host's own rule takes the window where the whole context does not fit beside the experts, as it does for
+    // QFN, GLM and mm3 - host_main.cpp's resolve_window.)
+    s.caps.kv_host_tier = true;
     // The DSpark drafter the family can serve (ik2_spark.hpp), where the config names a drafter pack; the engine's
     // own fit is a second refusal (it leaves the drafter out where it does not fit, and says so). The prompt lookup
     // is never declared here: model.hpp's DraftKind note (runtime-provided, not a family's declaration).
@@ -296,6 +320,7 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     int tp = 1;
     const std::string why = layout_of(cfg, g, tp);
     const int64_t ctx = context_of(cfg, g);
+    const int64_t window = window_cells(cfg, ctx);   // (ik2-kvstream-144: 0 - no window, the plan as before)
     const uint64_t KD = (uint64_t) (c.KV / tp) * c.D, el = (uint64_t) std::max(1, kv_value_bytes());
     bool pre_volta = cfg.topology.devices.empty();   // (a card whose capability is not known counts as one)
     for (const auto& f : cfg.topology.devices) pre_volta = pre_volta || f.cc_major < 7;
@@ -304,10 +329,10 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     if (!why.empty()) p.notes.push_back("ik2: " + why);
     for (int m = 0; m < tp; ++m) {
         const std::string at = "@" + std::to_string(m);
-        auto part = [&](const char* name, uint64_t cell, uint64_t fixed, int blocks) {
+        auto part = [&](const char* name, uint64_t cell, uint64_t fixed, int blocks, Tier tiers = Tier::vram) {
             StatePart q;
             q.name = name + at;
-            q.tiers = Tier::vram;
+            q.tiers = tiers;
             q.bytes_per_cell = cell;
             q.fixed_bytes = fixed;
             q.blocks = blocks;
@@ -315,7 +340,11 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
             q.dev = m;
             s.state.push_back(q);
         };
-        part("kv_global", 2 * (uint64_t) g.n_full * KD * el, 0, 2 * g.n_full);
+        // (ik2-kvstream-144: with the window on (one card only), kv_global is the host's windowed part - the Store
+        // keeps its newest cells on the card and the older ones in the pinned host tier, and the engine reads the
+        // host rows through the split. Without it: Tier::vram, every cell in VRAM, as before this unit.)
+        part("kv_global", 2 * (uint64_t) g.n_full * KD * el, 0, 2 * g.n_full,
+             tp == 1 && window > 0 ? Tier::both : Tier::vram);
         part("kv_ring", 0, 2 * (uint64_t) g.n_slide * (uint64_t) ring_rows(g, ctx) * KD * el, 2 * g.n_slide);
         s.state.back().ring = ring_rows(g, ctx);   // (a checkpoint keeps the window's rows, and a draft window's more)
         s.state.back().ring_live = std::min<int64_t>(ring_rows(g, ctx), g.c.window + 64);
@@ -349,9 +378,13 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
             d.cache_stream_bytes = offload_bytes(g);
         }
         d.scratch_bytes = 256ull << 20;                                    // cuBLAS, the kernels' code, a token's graph
-        d.work_bytes = std::max(work_bytes(g, ctx, tp, pre_volta), kReserve - d.scratch_bytes);
+        d.work_bytes = std::max(work_bytes(g, ctx, tp, pre_volta, window), kReserve - d.scratch_bytes);
         p.devices.push_back(d);
     }
+    if (why.empty() && window > 0)
+        p.notes.push_back("ik2: the K/V window - the newest " + std::to_string(window) +
+                          " cells of kv_global on the card, the older ones in host RAM (the engine reads them through "
+                          "the split; the staging pair is booked in the work buffers)");
     if (why.empty()) p.logits_dev = 0;
     if (why.empty() && tp == 1) {   // (a card that cannot hold them all reads the others from RAM, which then holds every one)
         p.expert_ram_bytes = g.expert_bytes + (uint64_t) (c.n_layer * c.E) * 4096;   // (each in whole pages)
@@ -385,6 +418,7 @@ inline ModelSpec describe_config(const ModelConfig& cfg) {
     std::string err;
     try {
         if (!read_geometry(cfg.pack, g, err)) return empty_spec();
+        g.set_chunk(cfg.read_chunk);
     } catch (const std::exception&) {
         return empty_spec();
     }

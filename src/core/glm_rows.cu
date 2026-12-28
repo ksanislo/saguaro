@@ -596,6 +596,8 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
     const uint16_t* a_lat[gf::kMaxMvNt];
     const int* a_cells[gf::kMaxMvNt];
     int a_nsel[gf::kMaxMvNt];
+    const uint16_t* a_lat_host[gf::kMaxMvNt];   // the K/V window (unit 5): each row's host-tier latent base (null: none)
+    long long a_split[gf::kMaxMvNt];            // ... and the split its cells below the split are read at
     if (attn) gf::mla_q_abs(S->q, qd, Ly.k_b, g.n_head, g.qk_nope, g.kv_lora, n, S->aq, ad, s);
     gf::DsaSelectRows sr;   // (with the rows' attention: the rows' selections in one launch, then each one resolved)
     int n_sr = 0;
@@ -648,6 +650,10 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
         const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);
         int* const sel = attn ? S->acells + (size_t) i * nsm : F->cells;
         uint16_t* const lat = (uint16_t*) (rw[i].state + (*rw[i].dsa_lat)[(size_t) il]);
+        // the K/V window (unit 5): this row's sequence's host-tier latent runs and split (null / 0 with no window)
+        const uint16_t* const lat_host_i =
+            rw[i].dsa_lat_host != nullptr ? (*rw[i].dsa_lat_host)[(size_t) il] : nullptr;
+        const long long split_i = lat_host_i != nullptr ? rw[i].lat_split : 0;
         if (attn) {
             if (all) {
                 gf::dsa_select_all(pool_done, g.idx_kpool, n_sel, (int) p, sel, s);
@@ -661,6 +667,8 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
                 ++n_sr;
             }
             a_lat[i] = lat;
+            a_lat_host[i] = lat_host_i;
+            a_split[i] = split_i;
             a_nsel[i] = n_sel;
             continue;
         }
@@ -669,7 +677,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
         const int* cells = kv_attend_cells(rw[i].kv, il, lat, F->cells, n_sel, F->slot_cells, s);
         gf::mla(rows(S->q, qd, i), Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head,
                 g.qk_nope, g.kv_lora, g.v_head, rows_q(S->attn_q, (int64_t) g.n_head * g.v_head, i), s,
-                lat_q8_, nullptr, true);   // (a decode row: the token path's kernels)
+                lat_q8_, nullptr, true, lat_host_i, split_i);   // (a decode row: the token path's kernels)
     }
     if (attn) {
         if (n_sc > 0) gf::dsa_score_rows(sc, n_sc, g.idx_key, g.idx_heads, s);
@@ -704,7 +712,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
         }
         if (n_kr > 0) gf::glm_kv_resolve_rows(kr, n_kr, kr_row, kr_page, s);
         if (!gf::mla_attend_rows(S->aq, ad, a_lat, a_cells, a_nsel, n, g.n_head, g.qk_nope, g.kv_lora, S->actx, ad,
-                                 S->apart, S->apart_tokens, s, lat_q8_)) {
+                                 S->apart, S->apart_tokens, s, lat_q8_, a_lat_host, a_split)) {
             err = "glm rows: the rows' attention is not available here";   // (mla_rows_ok said it was)
             return false;
         }

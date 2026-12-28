@@ -3,6 +3,9 @@
 // a BMP with the blob's pixels), its SVE1 records joined in prompt order, its refusals said by name, the READY
 // width check against the model's, the backend the loop tells it (set_gpu) and release() / release_idle()'s card
 // going back.  No GPU, no model, no card: the reader is the fake's, the blob is written here.
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>   // _NSGetExecutablePath
+#endif
 #include "ik2/ik2_tower.hpp"
 
 #include "saguaro/sched/img1.hpp"
@@ -30,9 +33,14 @@ namespace {
 // the fake reader beside this binary (the CMake target ik2_fake_vision, built before this one)
 std::string fake_path() {
     char buf[4096];
+#if defined(__APPLE__)
+    uint32_t size = sizeof(buf);
+    if (::_NSGetExecutablePath(buf, &size) != 0) return {};
+#else
     const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n <= 0) return {};
     buf[n] = 0;
+#endif
     return (std::filesystem::path(buf).parent_path() / "ik2_fake_vision").string();
 }
 

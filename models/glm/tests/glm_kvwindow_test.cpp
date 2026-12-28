@@ -1,12 +1,16 @@
 // models/glm/tests/glm_kvwindow_test.cpp - the K/V window's declaration and plan (unit 5): the placed spec's kv part
 // is the windowed one (Tier::both, caps.kv_host_tier) while the indexer's pooled keys, the drafter's rows and the
-// rings stay in VRAM, and the host's plan books a windowed part as its window of cells on the card with the rest of
-// the K/V in the host tier. CPU only: a made-up pack folder (the shape glm_host_pack_test writes), no GPU, no engine.
+// rings stay in VRAM, the host's plan books a windowed part as its window of cells on the card with the rest of
+// the K/V in the host tier, and the window's layout arithmetic (glm_kv_window.hpp - the bounds row_regions and
+// host_open check, the -split offsets, the two-tier reads' base choice) holds to its one description. CPU only: a
+// made-up pack folder (the shape glm_host_pack_test writes), no GPU, no engine.
 #include "glm/glm_model.hpp"
 #include "glm/glm_pack.hpp"
 
 #include "../../../app/model_host/host_plan.hpp"
+#include "saguaro/core/glm_kv_window.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -113,6 +117,15 @@ static std::string write_pack(const std::filesystem::path& root) {
 
 int main() {
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "glm_kvwindow_test";
+    // (ref/RULES.md 12-28: a test removes every folder and file it makes in /tmp, also when it fails - the guard
+    // takes the folder down on every way out, a throw between here and the end included)
+    struct Guard {
+        std::filesystem::path root;
+        ~Guard() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } guard{root};
     const std::string dir = write_pack(root);
     unsetenv("SAGUARO_GLM_KV_INT8");
 
@@ -219,7 +232,73 @@ int main() {
         CHECK(d.vision_loan_bytes == 0);
         CHECK(d.device_kv_bytes_per_token[0] == kv_cell + ix_cell);   // (kv + indexer whole in VRAM, the drafter's not there)
     }
-    std::filesystem::remove_all(root);
+
+    // ---- the window's layout (glm_kv_window.hpp - the one description row_regions, host_open and the two-tier
+    // reads hold to): the bounds per branch, the -split offsets re-derived, the base choice -------------------------
+    {
+        namespace wc = maya::core;
+        const int64_t S = 40, W = 16, H = 64, X = 96;   // the split, the card's window, the host region, the indexer
+        const std::string who = "glm: card 0's ";
+        const int vram_base = 1, host_base = 2;   // (fake bases: pointers as integers, never touched)
+        auto view = [&](int64_t split, int64_t vc, int64_t hc, const void* vb, const void* hb, bool both) {
+            wc::WindowView w;
+            w.split = split;
+            w.vram_cells = vc;
+            w.host_cells = hc;
+            w.vram = vb;
+            w.host = hb;
+            w.indexer_cells = X;
+            w.both = both;
+            return w;
+        };
+        CHECK(wc::window_why(view(S, W, H, &vram_base, &host_base, true), who).empty());   // (the window holds)
+        CHECK(wc::window_why(view(0, X, 0, &vram_base, nullptr, false), who).empty());     // (split 0: no window)
+        CHECK(!wc::window_why(view(-1, W, H, &vram_base, &host_base, true), who).empty());   // a negative split
+        CHECK(!wc::window_why(view(S, W, H, &vram_base, &host_base, false), who).empty());  // (not Tier::both)
+        CHECK(!wc::window_why(view(S, W, S - 1, &vram_base, &host_base, true), who).empty());   // host short of split
+        CHECK(!wc::window_why(view(S, W, H, &vram_base, nullptr, true), who).empty());     // (no host region)
+        CHECK(!wc::window_why(view(S, 0, H, nullptr, &host_base, true), who).empty());     // (no VRAM window)
+        CHECK(!wc::window_why(view(S, X - S + 1, H, &vram_base, &host_base, true), who).empty());   // past indexer
+        CHECK(!wc::window_why(view(0, W, 0, &vram_base, nullptr, false), who).empty());    // (split 0, caches differ)
+        // the refusal names the numbers (as the load line's discipline says what it is)
+        CHECK(wc::window_why(view(-1, W, H, &vram_base, &host_base, true), who).find("-1") != std::string::npos);
+        CHECK(wc::window_why(view(S, X - S + 1, H, &vram_base, &host_base, true), who).find(std::to_string(X)) !=
+              std::string::npos);
+    }
+    {   // the offsets re-derived (host_open's): the card's run offset by -split, the host's absolute - every
+        // position of the conversation lands in its run's bytes, at the cell the reads index
+        namespace wc = maya::core;
+        const int64_t row = 64, S = 40, W = 16, H = 64;
+        for (int64_t run = 0; run < 3; ++run) {
+            const int64_t card = wc::window_card_run(run, W, row, S);   // run * W * row - S * row
+            const int64_t hostb = wc::window_host_run(run, H, row);     // run * H * row
+            CHECK(card == run * W * row - S * row && hostb == run * H * row);
+            for (int64_t p = 0; p < S + W; ++p) {
+                const int64_t tier = wc::window_tier(p, S), cell = wc::window_cell(p, S);
+                // the card's base moved up by split rows, so an absolute position indexes it the same way
+                const int64_t at = tier == 0 ? hostb + cell * row : card + p * row;
+                CHECK(tier == 0 ? (at >= hostb && at < hostb + H * row && cell == p)
+                                : (at >= card + S * row && at < card + (S + W) * row && cell == p - S));
+            }
+            // split 0 (and the window's cells == the context's) reduces to the offset before the window
+            CHECK(wc::window_card_run(run, W, row, 0) == run * W * row);
+            CHECK(wc::window_tier(7, 0) == 1 && wc::window_cell(7, 0) == 7);
+        }
+    }
+    {   // the base choice (window_base - lat_base in glm_fast.cu / glm_batch.cu): the host's below the split,
+        // the card's at or above it, lat alone without a window (the fake bases are integers, never touched)
+        namespace wc = maya::core;
+        const uint16_t* const lat = (const uint16_t*) (intptr_t) 0x1000;
+        const uint16_t* const host = (const uint16_t*) (intptr_t) 0x2000;
+        CHECK(wc::window_base(lat, host, 40, 0) == host);
+        CHECK(wc::window_base(lat, host, 40, 39) == host);   // (the last cell below the split)
+        CHECK(wc::window_base(lat, host, 40, 40) == lat);    // (the first cell at it)
+        CHECK(wc::window_base(lat, host, 40, 1000) == lat);
+        CHECK(wc::window_base(lat, (const uint16_t*) nullptr, 40, 3) == lat);   // (no host tier: the card's alone)
+        CHECK(wc::window_base(lat, host, 0, 3) == lat);       // (no window: the card's alone)
+        CHECK(wc::window_base(lat, host, 0, 1000) == lat);
+    }
+
     std::printf("glm_kvwindow_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }
