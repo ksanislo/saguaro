@@ -170,11 +170,69 @@ int main(int argc, char** argv) {
         CHECK(s2.placement->devices[0].weight_bytes == p.dense_bytes + p.mtp_bytes);
         // the part's bytes are the plan's: a conversation's fixed state books drafter_rings (host_plan.hpp:172)
         CHECK(s2.caps.keep_read);
+        // (unit 4) the plan books the verify windows' backups too (ref/RULES.md: book every new buffer): with the
+        // drafter on the engine's spec_bufs() stands and the load allocates a trunk layer's ring backups, the KV
+        // sources' compressor snapshot and rows, and the blocks' own window rings.  work_of() says them, and the
+        // declaration's work_bytes - the figure bind() compares the load's own against - carries them.
+        const ds4::Work woff = ds4::work_of(p, l, 1048576, 0, 2);
+        const ds4::Work won = ds4::work_of(p, l2, 1048576, 0, 2);
+        CHECK(woff.spec == 0 && won.spec > 0);
+        CHECK(won.card() == woff.card() + won.spec);
+        CHECK(s2.placement->devices[0].work_bytes == woff.card() + won.spec);
+        {   // the three terms, from the layout's own published figures (kWin is the engine's 16, ds4_kernels.cuh:22)
+            const uint64_t hd = 512, kwin = 16;   // (the fixture: head_dim 512; kWin, ds4_kernels.cuh:22)
+            uint64_t want = (uint64_t) p.g.layers * ((kwin * ds4::win_row_bytes(512) + 255) / 256 * 256);
+            uint64_t srcs = 0;
+            for (const auto& c : l2.sources)
+                if (c.ratio > 1) {
+                    ++srcs;
+                    // c_snap: 2 x ratio x head_dim floats a conversation, c_rows: 2 x kWin x head_dim
+                    want += (2 * (uint64_t) c.ratio * hd * 2 * 4 + 255) / 256 * 256 + (2 * kwin * hd * 4 + 255) / 256 * 256;
+                }
+            want += (ring + 255) / 256 * 256;   // (one block's ring: l2.drafter_rings of them)
+            CHECK(srcs > 0);
+            CHECK(won.spec == want);
+            // the snapshot is a conversation's worth each: two chats book twice what one does
+            CHECK(ds4::work_of(p, l2, 1048576, 0, 1).spec < won.spec);
+        }
         unsetenv("SAGUARO_DS4_HOST_DRAFT");
         // off again: the declaration is the block above's (no drafter part), the switch reads clean
         const sm::ModelSpec s3 = ds4::describe_host(cfg);
         CHECK(s3.state.size() == 5 && part(s3, "drafter_rings") == nullptr && s3.caps.drafts.empty());
         CHECK(s3.placement->devices[0].weight_bytes == p.dense_bytes);
+    }
+
+    // ---- (DS4_HOST_DRAFT, unit 4) the drafter's width.  The engine runs a step's verify windows through one
+    // forward of at most verify_max() rows in all, and a row's window is the step's whole width (the host repeats
+    // its last cell past its drafts, and this family cannot tell a repeat from a draft), so a row's share is an
+    // even one of that window - ds4_runtime.cpp's max_drafts() answers it and decode() refuses a step past it.
+    // Without the share (the block's own most) a step of several conversations asks for more rows than the
+    // engine's backups cover: the property below is what fails, and what step_runs enforces at run time.
+    {
+        CHECK(ds4::draft_width(5, -1, 16, 1) == 5);   // (a lone chat: the block whole - 16/1 - 1 = 15 does not cut it)
+        CHECK(ds4::draft_width(5, -1, 16, 2) == 5);   // (2 conversations x 6 rows = 12, inside 16)
+        CHECK(ds4::draft_width(5, -1, 16, 3) == 4);   // (the share is 16/3 - 1 = 4: 3 x 5 = 15)
+        CHECK(ds4::draft_width(5, -1, 16, 4) == 3);   // (4 x 4 = 16, exactly the window)
+        CHECK(ds4::draft_width(5, -1, 16, 8) == 1);
+        CHECK(ds4::draft_width(5, 2, 16, 1) == 2);    // (ModelConfig::draft cuts it further)
+        CHECK(ds4::draft_width(0, -1, 16, 1) == 0);   // (no blocks loaded)
+        CHECK(ds4::draft_width(-1, -1, 16, 1) == 0);
+        // more conversations than the window has rows: no drafts at all (a width-1 step of them is past the window
+        // too - the engine's own limit, not the drafter's)
+        CHECK(ds4::draft_width(5, -1, 16, 16) == 0 && ds4::draft_width(5, -1, 16, 17) == 0);
+        CHECK(ds4::draft_width(5, -1, 16, 64) == 0 && ds4::draft_width(5, 0, 16, 1) == 0);
+        // the property both decode() and step_runs need: every conversation of a step, at the width this answers,
+        // is inside the engine's verify window - and the answer never goes past the block or what the host told
+        for (int block : {0, 1, 3, 5, 8, 16})
+            for (int told : {-1, 0, 1, 4, 32})
+                for (int vm : {16, 32})
+                    for (int seqs : {1, 2, 3, 4, 7, 8, 16}) {
+                        const int w = ds4::draft_width(block, told, vm, seqs);
+                        CHECK(w >= 0);
+                        CHECK(w <= block);
+                        CHECK(told < 0 || w <= told);
+                        CHECK((int64_t) seqs * (w + 1) <= vm);
+                    }
     }
 
     // ---- the engine's own buffers: V4.1-Flash's numbers, each sum's known terms and what they grow with
