@@ -11,6 +11,78 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.4 (draft)
+
+Fixes since 1.4.3-rc1, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
+plus new settings for Pascal cards (off by default):
+
+- **Three or more chats that the card had no memory for no longer wait for each other for ever, without an error.**
+  A read refused for card memory now parks one idle chat to make room and tries the rest again; before, three or more
+  chats could wait for ever.
+- **Glimmer: after a card fails, the chats go on from their last kept state** - the answer so far included - instead
+  of the session ending; a fault before a chat's first token re-reads the chat from the start. The other families
+  still end the session, as before.
+- Mac: a command buffer macOS ended no longer ends the session: the runtime takes work again, Glimmer drops the
+  read's threads and the steps in its lanes, and its drafter drafts again when the device was what failed it. A
+  drafter that failed stays off until the next load, said once, and a device error fails the step instead of ending
+  the program. A fault in Saguaro itself still ends the session.
+- A card that fails while a chat gets its memory now ends the session, on CUDA and HIP too; before it looked like a
+  shortage (the chat waited for good) or like one chat's error, and every later chat got the same.
+- **The model host takes the same sampling defaults as `saguaro-qfn`:** a request that names no `top_p` is no longer
+  cut at 0.95, a `min_p` above 1 is limited to 1, and a `penalty_last_n` outside 0 to 4,096 is limited to those
+  values; a `penalty_last_n` of -1 - the whole context - now counts over the whole context instead of the last 64
+  tokens. The same request answered differently on the two engines; it no longer does.
+- A refused picture file now reaches the page like every refusal, and a host that ends before its hello says why
+  there; on a Mac the model host refuses a picture file in plain words. A video sent to a model without its picture
+  file is told that, not that pictures work.
+- The picture readers: with `--gpu` and no GPU device, one plain line says pictures are read on the CPU instead of
+  the loader's ERROR lines, and the CPU reader no longer initialises the GPU backends (0.4 to 0.7 GB of VRAM it
+  would have taken).
+- The Models page's switch line names the model loaded before and the one it switches to (before, it named the
+  target twice). The start banner names the engine that runs - a Qwen config the model host serves is
+  `saguaro-model`'s, not `saguaro-qfn`'s. A HIP build takes `--gpus 0` as `--gpu 0` does.
+- Cancelling `--update` now leaves the install as it was: every config the run already updated goes back, not only
+  the one that was refused.
+
+The model host's saved chats:
+
+- Two chats with the same beginning no longer save over one file's name; before, one of them could be gone after a
+  restart.
+- After you went back to an earlier message in a chat, or stopped before the next save, a restart could bring back
+  the chat as it was before that. It no longer does.
+- A chat that pauses for memory is settled before it is saved to RAM: it goes on from the state of its answer so
+  far, not from before its last step.
+- A chat whose KV window is smaller than two of the engine's K/V pages no longer hangs when its window slides;
+  before, the request could wait for ever.
+- When you stop the server, the save of the chats follows the disk's own pace: it goes on while bytes are written
+  and ends once nothing was written for 20 s, says the time still left every 10 s, and its last line names the
+  chats saved, already current and left, with why.
+
+Three new settings for Pascal cards (compute capability 6.x; only the Tesla P40 is measured), all off by default
+and bit for bit the same results, thanks to Bg983HjPD992:
+
+- `sm61_hc_fp32_rows` (#59): the prompt's hyper-connection rows are written as FP32 once instead of widened before
+  each of the two products that read them - the same bits, one conversion launch less. It takes a buffer (8192 rows
+  of Qwen4-35B-A3B: 256 MiB a card) and stands down where the expert cache does not hold every expert of its
+  layers. The model host takes it too, after the prompt paths are up.
+- `sm61_batch_gdn` (#60): a decode window of 2 to 8 `--batch` slots runs its GatedDeltaNet convolution, recurrence
+  and commit in one launch for all the slots. Needs `gdn_p40`.
+- `sm61_batch_attn` (#61): the same window's block scores, K/V fetch and attention run in one launch each for all
+  its rows. Needs `attn_p40`, `scores_p40` and int8 K/V.
+
+Each of these, with `prefill_mmq_skip`, `sm61_dense_mmq`, `sm61_dense_mmq_skip` and `--vram-elastic`, now says at
+the load what it took or why it did not - `ACTIVE` or the reason - when it is on, and is silent when off.
+
+Three switches, all off until measured:
+
+- `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
+  as `saguaro-qfn` feeds waiting reads with the running ones.
+- `SAGUARO_HOST_POINTS`: Glimmer and NemoChonk declare a restore point every 16,384 tokens of a read, as Qwen's
+  does, so a long chat's edited turn can go back to its point instead of reading from the start.
+- `SAGUARO_READ_STOP_LAYER`: a cancelled long prompt read stops between two layers of its chunk instead of at the
+  chunk's end - before, the chunk ran to its end first (4.6 s on two and four Tesla T4s, 3.1 s on an RX 9070 XT;
+  `saguaro-qfn` stops in 2.5 s).
+
 ### Saguaro 1.4.3-rc1 (prerelease)
 
 - **Qwen4-35B-A3B and Qwen3.8-Flash-Next now run on Saguaro's model host** (`saguaro-model`), the program that serves
