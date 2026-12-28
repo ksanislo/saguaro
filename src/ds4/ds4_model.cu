@@ -2094,22 +2094,30 @@ struct Model::Impl {
         if (el_tried) return el.get();
         el_tried = true;
         const int asked = el_env();
-        if (asked == 0 || o.seqs < 1 || o.host_state) return nullptr;   // (host_state: the caller's regions grow)
-        if (asked < 0 && !el_layers_ok()) {
-            // (PLAN-bl21: an EXL3 pack on a host whose CPU lane has no EXL3 kernels cannot take - the whole context
-            // stays.  Say why once; a TP or mixed layer's refusal is as silent as it always was, and DS4_ELASTIC_TAKE=0
-            // is the user's own off, not a reason to print)
-            if (el_take_env()) {
-                for (const Layer& l : L) {
-                    if (l.mtp || l.n_exp == 0 || l.nm != 1 || l.n_cls != 1) continue;
-                    if (l.lay.fmt != gg::kFmtMXFP4 && !kc::exl3_cpu_available()) {
-                        std::fprintf(stderr, "saguaro ds4: elastic KV: an EXL3 layer's experts have no CPU-lane reader "
-                                             "on this host (a non-x86 build) - every conversation's KV allocated whole\n");
-                        break;
+        // (DS4_HOST_GIVE_WAY, unit 2 step 3: under the model host's take the pool stands under host_state too -
+        // with no conversation buffers (the host's regions are its own allocations); it carries the expert tail's
+        // granules as they go to the driver (give_out) and come back (refill).  Without the switch, host_state
+        // keeps its refusal: the caller's regions grow.)
+        const bool host_give = o.host_state && host_give_way_env() && o.host_take_bytes > 0;
+        if (o.seqs < 1 || (o.host_state && !host_give)) return nullptr;
+        if (!o.host_state) {
+            if (asked == 0) return nullptr;
+            if (asked < 0 && !el_layers_ok()) {
+                // (PLAN-bl21: an EXL3 pack on a host whose CPU lane has no EXL3 kernels cannot take - the whole context
+                // stays.  Say why once; a TP or mixed layer's refusal is as silent as it always was, and DS4_ELASTIC_TAKE=0
+                // is the user's own off, not a reason to print)
+                if (el_take_env()) {
+                    for (const Layer& l : L) {
+                        if (l.mtp || l.n_exp == 0 || l.nm != 1 || l.n_cls != 1) continue;
+                        if (l.lay.fmt != gg::kFmtMXFP4 && !kc::exl3_cpu_available()) {
+                            std::fprintf(stderr, "saguaro ds4: elastic KV: an EXL3 layer's experts have no CPU-lane reader "
+                                                 "on this host (a non-x86 build) - every conversation's KV allocated whole\n");
+                            break;
+                        }
                     }
                 }
+                return nullptr;
             }
-            return nullptr;
         }
         std::vector<int> ids;
         for (const Dev& d : devs) ids.push_back(d.id);
@@ -2121,6 +2129,13 @@ struct Model::Impl {
             el.reset();
             std::fprintf(stderr, "saguaro ds4: elastic KV: no virtual memory on these GPUs - every conversation's KV "
                                  "allocated whole, as without it%s\n", asked > 0 ? " (DS4_ELASTIC_CONV=1)" : "");
+        }
+        if (el != nullptr && host_give) {
+            // (DS4_HOST_GIVE_WAY unit 2 step 3: no conversation buffers - the host's regions are its own
+            // allocations - and every sequence stands at the context, so seq_backed, el_cover and seq_reserve are
+            // no-ops and the engine grows nothing of its own; the pool carries the tail's granules only)
+            for (elastic::Pool::Seq& q : el->seqs) q.tokens = o.max_context;
+            host_take_on = true;
         }
         return el.get();
     }
@@ -5523,7 +5538,10 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
-                if (el_open() != nullptr) {   // (elastic KV: conversation 0's too, backed as it is used)
+                // (DS4_HOST_GIVE_WAY unit 2 step 3: under the host's take the pool stands but carries no
+                // conversation buffers - the load's own scratch KV keeps its plain allocation, as the window
+                // buffers' do)
+                if (el_open() != nullptr && !o.host_state) {   // (elastic KV: conversation 0's too, backed as it is used)
                     if ((s.ckv[di] != nullptr && (s.ckv[di] = el->add(0, (int) di, ckv_rb(), s.ratio, s.cap)) == nullptr) ||
                         (s.ik[di] != nullptr && (s.ik[di] = el->add(0, (int) di, ik_rb(), s.ratio, s.cap)) == nullptr)) {
                         err = "elastic KV: no address space for conversation 0's KV";
@@ -5883,7 +5901,11 @@ struct Model::Impl {
                     (chunks[di]->x3_lend || !chunks[di]->tp_lend ||
                      el_group_take_refusal(di, false).empty()))
                     can_take = true;
-            if (!can_take && el_env() < 0) {
+            // (DS4_HOST_GIVE_WAY unit 2 step 3: under the host's take the pool stands but carries no conversation
+            // buffers - the load's scratch K/V is plain already (the srcs loop's guard) and the host's regions are
+            // its own allocations; there is nothing here to fall back to whole.  A card that lends no tail is
+            // place_experts's to clear the take over (step 4), not this fallback's to undo.)
+            if (!can_take && el_env() < 0 && !o.host_state) {
                 std::fprintf(stderr, "saguaro ds4: elastic KV: no card's expert tail can give the pool granules (no "
                                      "prompt-path tail, or only a tensor-parallel one): every conversation's "
                                      "caches allocated whole\n");
@@ -11460,13 +11482,15 @@ struct Model::Impl {
     // (DS4_HOST_GIVE_WAY, unit 2: the model host's give-way - the experts give their tail's granules to the
     // growing conversations through the driver (elastic::Pool's give_out) and take them back at a quiet point
     // (refill + el_give_back).  The switch is the env's, off until measured; the mode stands where the host asked
-    // for take room (Options::host_take_bytes) under host_state - el_fill sets host_take_on, place_experts clears
-    // it where a tail cannot give, and one load line says the bytes that can move.)
+    // for take room (Options::host_take_bytes) under host_state - el_open sets host_take_on, el_fill's host
+    // branch reads it, place_experts clears it where a tail cannot give, and one load line says the bytes that
+    // can move.)
     static bool host_give_way_env() {
         const char* v = saguaro_env("DS4_HOST_GIVE_WAY");
         return v != nullptr && std::atoi(v) != 0;
     }
-    bool host_take_on = false;   // the take stands (el_fill's host mode; place_experts clears it)
+    bool host_take_on = false;   // the take stands (el_open's host mode; place_experts clears it)
+    bool el_take_line = false;   // the load line said once (el_fill runs twice at load: alloc_seqs's, then the re-settle's)
     std::vector<size_t> el_hold_g;   // [device] DS4_DBG_TAKE_HOLD: the forced take's granules, never given back
     std::vector<std::vector<uint8_t>> el_mark;   // [layer][expert] taken
     static bool el_budget_mode() {
@@ -12334,6 +12358,24 @@ struct Model::Impl {
         return v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 1048576;
     }
     bool el_fill(int n, std::string& err) {
+        // (DS4_HOST_GIVE_WAY unit 2 step 3: under the host's take the pool makes no granules - the host's regions
+        // are its own allocations - and the take room is what the host asked for, plus two granules of slack.  One
+        // load line says the bytes that can move (and the pinned RAM the take can hold: a granule's page and a
+        // copy-tier slot, unit 2 step 6).
+        if (host_take_on) {
+            el_rmax.assign(devs.size(), 0);
+            elt.assign(devs.size(), ElTake{});
+            for (size_t di = 0; di < devs.size(); ++di) el_rmax[di] = el->up((size_t) o.host_take_bytes) + 2 * el->gran;
+            if (!el_take_line) {   // (el_fill runs twice at load - alloc_seqs's, then the re-settle's - and the
+                                   // bytes that can move are said once)
+                el_take_line = true;
+                std::fprintf(stderr, "saguaro ds4: DS4_HOST_GIVE_WAY: the experts may give up to %.0f MB to the growing "
+                                     "conversations (the tail's band below the prompt path's room); the take's pinned RAM "
+                                     "at most %.0f MB (the granules' pages and the copy-tier slots)\n",
+                             (double) o.host_take_bytes / 1e6, 2.0 * (double) o.host_take_bytes / 1e6);
+            }
+            return true;
+        }
         // (the Ledger's owner scope: the elastic pool's granules are the conversations' K/V - unit 1's
         // route, MEM-1; the claim-spanning growth is unit 2's)
         const mem_route::Scope owner_scope(saguaro::mem::Owner::kv);

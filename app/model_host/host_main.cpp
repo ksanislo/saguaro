@@ -1036,6 +1036,13 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         cfg.stream_width.assign(a.devices.size(), -1);
         for (size_t i = 0; i < a.devices.size(); ++i)
             if (hp.cache.width[i] > 0) cfg.stream_width[i] = hp.cache.width[i];
+        // (DS4_HOST_GIVE_WAY, unit 2: the slots the plan's cache gives way between the load and the full context,
+        // x the slot's bytes - the family's engine takes them as its take room, under its own switch)
+        cfg.cache_take_bytes.assign(a.devices.size(), 0);
+        for (size_t i = 0; i < a.devices.size(); ++i)
+            if (hp.cache.slot_bytes[i] && hp.cache.slots[i] > hp.cache.full[i])
+                cfg.cache_take_bytes[i] =
+                    (hp.cache.slots[i] - hp.cache.full[i]) * (int64_t) hp.cache.slot_bytes[i];
     }
     if (mp.expert_ram_asked) cfg.expert_ram_bytes = (int64_t) mp.expert_ram;
     HostRam ram(mp);   // (before the model: it goes after it)
