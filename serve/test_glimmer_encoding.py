@@ -696,7 +696,7 @@ class Family(unittest.TestCase):
         with mock.patch.dict(server.maya_quants.MODEL_DEFAULTS, rows, clear=True):
             self.assertEqual(server.host_sampling_defaults({**host, "family": "nemochonk"}), {})
             self.assertEqual(server.host_sampling_defaults({**host, "family": "mistral5"}), {})
-            self.assertEqual(server.host_sampling_defaults({**host, "family": "glm"}), {})
+            self.assertEqual(server.host_sampling_defaults({**host, "family": "unknown"}), {})
             self.assertEqual(server.host_sampling_defaults(host), {})
         with mock.patch.dict(server.maya_quants.MODEL_DEFAULTS, {"mistral5": ({"temperature": 0.15}, "high")}):
             self.assertEqual(server.host_sampling_defaults({**host, "family": "nemochonk"}), {"temperature": 0.15})
