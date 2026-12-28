@@ -121,9 +121,16 @@ Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tok
     Status s;
 #ifdef IK2_MODEL_ENGINE
     std::vector<::ik2::host::Row> hr;
+    // (ik2-joined: each row's last verify window - a row whose pos falls inside it has its convs rolled back first
+    //  (the engine, ik2_host.hpp's Row contract: a width-1 step between two windows must not read the rejected
+    //  tail's conv history), and the window is the conversation's no more after the call)
+    std::vector<DraftMeta*> metas;
     for (size_t r = 0; r < rows.size(); ++r) {
         ::ik2::host::Row h;
         h.st = &st[r], h.tokens = tokens.data() + r * n, h.n = (int) n, h.pos = rows[r].pos, h.conv = rows[r].conv;
+        DraftMeta* m = window_meta(rows[r]);
+        if (m) h.win_base = m->win_base, h.win_n = m->win_n;
+        metas.push_back(m);
         hr.push_back(h);
     }
     const int dev = w && w->where == sample::Where::kDevice ? 0 : -1;
@@ -135,6 +142,7 @@ Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tok
         s.done += done;
         if (done < (int64_t) (k * n)) break;
     }
+    for (DraftMeta* m : metas) clear_window_meta(m);   // (the call was not the window: it is the conversation's no more)
     s.stopped = s.done < (int64_t) tokens.size();
 #else
     (void) stop;
@@ -145,6 +153,23 @@ Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tok
 Status Ik2Model::prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
     if (!ctx.pictures.empty()) return Status::fail("ik2: pictures are not on the host path yet");
     return run({&row, 1}, chunk, ctx.logits, stop_);
+}
+
+// (ik2-joined) The conversation's last verify window, or null where it does not have the draft_meta part (an older
+// layout: no window is read or written - run_window is the strict one, a window step fails by name without it).
+DraftMeta* window_meta(const SeqView& r) {
+    if (r.kv.parts.size() < (size_t) kPartsPerMember) return nullptr;
+    const PartView& mp = r.kv.parts[kPartsPerMember - 1];   // member 0's draft_meta (the window is the conversation's)
+    if (!mp.host.base || mp.host.bytes < kDraftMetaBytes) return nullptr;
+    return (DraftMeta*) mp.host.base;
+}
+
+void clear_window_meta(DraftMeta* m) {
+    // (the window is the conversation's no more: NemoChonk clears its window at every begin, nc_model.cpp:1215-1216 -
+    //  a step between two windows never rolls back through a stale record)
+    if (!m) return;
+    m->win_base = -1;
+    m->win_n = 0;
 }
 
 Status Ik2Model::decode(const Step& step, StepOut& out) {
