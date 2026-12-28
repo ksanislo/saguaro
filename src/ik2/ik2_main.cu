@@ -18238,7 +18238,8 @@ struct HostedCall {
     int stride = 0;
     int* n = nullptr;
 };
-ik2::host::CallGate<HostedCall> g_hgate;
+// (never destroyed: the engine's thread waits on it until the process ends, and exit() would wait for that thread)
+ik2::host::CallGate<HostedCall>& g_hgate = *new ik2::host::CallGate<HostedCall>;
 int g_hchunk = 0;
 
 // The DSpark drafter (ik2_draft.cu, Config::draft) and the state its context needs (docs/design/IK2-ON-HOST.md
