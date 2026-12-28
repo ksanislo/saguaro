@@ -1,10 +1,11 @@
-// models/ik2/tests/ik2_lookup_test.cpp - the family's drafter (ik2-draft-144's step 2): the prompt lookup's
+// models/ik2/tests/ik2_lookup_test.cpp - the family's drafters (ik2-draft-144's steps 2 / 3): the prompt lookup's
 // proposals over the runtime's SuffixDrafter - one index a conversation, synced to the host's text every round -
-// and the model's drafter() wiring. No GPU.
+// the DSpark wrapper's shape and its refusals without the engine, and the model's drafter() wiring. No GPU.
 #include "../../../tests/ik2_synth_model.hpp"
 
 #include "ik2/ik2_lookup.hpp"
 #include "ik2/ik2_model.hpp"
+#include "ik2/ik2_spark.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -96,6 +97,27 @@ static void check_lookup() {
     expect(one_round(d, 1, hist, 3, 7, tok, n).ok && n[0] == 7 && tok[0] == 4, "an evicted conversation rebuilds");
 }
 
+static void check_spark() {
+    fam::SparkDrafter d;
+    expect(d.kind() == DraftKind::dspark, "the DSpark wrapper's kind is dspark");
+    expect(d.max_drafts() == 7, "the DSpark wrapper's most is the block's 7 (the window's room)");
+    // a propose without the engine: refused, never a crash - the host's refusal path decodes without drafts
+    std::vector<int32_t> tok(8, 0);
+    std::vector<int> n(1, -1);
+    spec::DraftReq q;
+    q.row.conv = 1, q.anchor = 3, q.max_drafts = 7, q.row.pos = 10;
+    spec::DraftOut out{tok, {}, n, 8, nullptr};
+    const Status st = d.propose(std::span<const spec::DraftReq>(&q, 1), out);
+#ifdef IK2_MODEL_ENGINE
+    expect(!st.ok, "a propose before the engine's load is refused");
+#else
+    expect(!st.ok && st.message.find("no Inkling 2 kernels") != std::string::npos, "a CPU build's propose refuses by name");
+#endif
+    std::vector<int32_t> small(4, 0);
+    spec::DraftOut out2{small, {}, n, 8, nullptr};
+    expect(!d.propose(std::span<const spec::DraftReq>(&q, 1), out2).ok, "a small token buffer is refused");
+}
+
 static void check_wiring(const std::string& path) {
     ModelConfig cfg;
     cfg.pack = path, cfg.max_context = 4096, cfg.devices = {0};
@@ -123,10 +145,19 @@ static void check_wiring(const std::string& path) {
     }
     cfg.drafter = false;
     expect(f->factory(cfg)->drafter() == nullptr, "drafter off: no drafter");
+    // the DSpark pack named: the family declares the kind (describe), and on a CPU build the lookup still serves
+    // (the DSpark wrapper needs the engine's load, which a CPU build refuses)
+    cfg.drafter = true;
+    cfg.mtp_pack = path + ".dspark";
+    const ModelSpec sd = f->describe(cfg);
+    expect(sd.caps.drafts.size() == 1 && sd.caps.drafts[0] == DraftKind::dspark, "a drafter pack: the kind declared");
+    auto ms = f->factory(cfg);
+    expect(ms->drafter() != nullptr && ms->drafter()->kind() == DraftKind::lookup, "the CPU build's drafter is the lookup");
 }
 
 int main() {
     check_lookup();
+    check_spark();
     std::string err;
     const std::string path =
         (std::filesystem::temp_directory_path() / ("ik2_lookup_test_" + std::to_string((long) ::getpid()) + ".gguf")).string();

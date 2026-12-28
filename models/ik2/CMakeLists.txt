@@ -31,8 +31,8 @@ if(MAYA_BUILD_TESTS AND NOT WIN32)
   add_executable(ik2_hosted_call_test tests/ik2_hosted_call_test.cpp)
   target_link_libraries(ik2_hosted_call_test PRIVATE Threads::Threads maya_warnings)
   add_test(NAME ik2_hosted_call_test COMMAND ik2_hosted_call_test)
-  # the family's drafter (ik2-draft-144's step 2): the prompt lookup's proposals over synthetic text and the
-  # model's drafter() wiring. No GPU.
+  # the family's drafters (ik2-draft-144's steps 2 / 3): the prompt lookup's proposals over synthetic text, the
+  # DSpark wrapper's shape and its refusals without the engine, and the model's drafter() wiring. No GPU.
   add_executable(ik2_lookup_test tests/ik2_lookup_test.cpp)
   target_link_libraries(ik2_lookup_test PRIVATE ik2_model maya_warnings)
   add_test(NAME ik2_lookup_test COMMAND ik2_lookup_test)

@@ -32,9 +32,11 @@ public:
     Status bind(const BindInput& in) override;
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override;
     Status decode(const Step& step, StepOut& out) override;
-    // The family's drafter (ARCH 8's spec::Drafter for the model host): the prompt-lookup drafter over the
-    // runtime's SuffixDrafter (ik2_lookup.hpp); nullptr where ModelConfig::drafter is off.  The host asks it
-    // only with --draft above 0, and a refusal decodes without drafts.
+    // The family's drafter (ARCH 8's spec::Drafter for the model host): the DSpark head's wrapper
+    // (ik2_spark.hpp) where a drafter pack was named (ModelConfig::mtp_pack) and the engine's load took one,
+    // else the prompt-lookup drafter over the runtime's SuffixDrafter (ik2_lookup.hpp); nullptr where
+    // ModelConfig::drafter is off.  The host asks it only with --draft above 0, and a refusal decodes without
+    // drafts - a drafter error never ends an answer.
     spec::ModelDrafter* drafter() override;
     int read_chunk() const override { return kChunk; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
@@ -54,7 +56,8 @@ private:
     int64_t ctx_ = 0;
     bool bound_ = false;
     HostExperts experts_;   // filled only when the card does not hold them all; outlives the engine's thread's use of it
-    std::unique_ptr<spec::ModelDrafter> drafter_;   // the prompt lookup (ik2_lookup.hpp), where cfg wants one
+    std::unique_ptr<spec::ModelDrafter> lookup_;   // the prompt lookup (ik2_lookup.hpp), where cfg wants one
+    std::unique_ptr<spec::ModelDrafter> spark_;    // the DSpark head's wrapper (ik2_spark.hpp), where a pack was named
     const std::atomic<bool>* stop_ = nullptr;
 };
 

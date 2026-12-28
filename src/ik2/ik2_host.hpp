@@ -22,6 +22,7 @@ struct HostLayer {
 
 struct Config {
     std::string model;     // the GGUF (its first shard)
+    std::string draft;     // the DSpark drafter pack (mtp.safetensors or a GGUF of it, ik2_draft.hpp's load); empty: none
     int ctx = 0;           // the context (sizes the attention's work buffers)
     int chunk = 2048;      // the most tokens a forward pass reads; the sliding layers' rings hold window + chunk rows
     int tp = 1;            // the members: visible GPUs 0 .. tp - 1
@@ -67,6 +68,8 @@ struct Row {
     int64_t pos = 0;
     int64_t win_base = -1;
     int win_n = 0;
+    uint64_t conv = 0;   // the conversation's id (the host's), for the drafter's context (draft()): which
+                         // conversation's rows the engine's last pass ran and the context cache holds
 };
 inline constexpr int kMaxRows = 8;   // the rows one pass takes (the engine's kParMax)
 inline constexpr int kWindowMax = 8; // the block path's most tokens in a verify window (ik2_main.cu's kBlockMax)
@@ -80,8 +83,29 @@ bool forward(std::span<const Row> rows, float* logits, int dev, const std::atomi
 // the engine's block path (fast_block). Each row's n tokens at pos .. pos + n - 1 are one window; every cell's logits
 // go to logits [rows][n][n_vocab] floats, in device memory (dev >= 0) or host memory (-1). A row whose pos falls inside
 // its last window (win_base) has its convs rolled back to it first. The convs end each window as if all n of its tokens
-// were accepted; the host verifies and the next call's win_base / pos undoes the tail. done: the rows written. One
+// were accepted; the host verifies and the next call's win_base / pos undoes the tail. done: the tokens written. One
 // window at a time (the block path is one window); a row past the block path's most (kBlockMax) is refused.
 bool window(std::span<const Row> rows, float* logits, int dev, int64_t& done, std::string& err);
+
+// One row's draft request (draft() below): the conversation (its id), the anchor (the last sampled token, at pos,
+// not run yet) and the most drafts the row's step leaves.
+struct DraftRow {
+    uint64_t conv = 0;
+    int32_t anchor = 0;
+    int64_t pos = 0;
+    int max_drafts = 0;
+};
+
+// Whether the load took a DSpark drafter (Config::draft named and the engine's own fit kept it).
+bool has_drafter();
+
+// The rows' drafts through the engine's DSpark drafter (ik2_draft.cu), one row at a time: out [rows][stride] tokens,
+// n[r] the drafts written for it (0: none - the drafter's context is not that conversation's current one, or the
+// engine has none). The drafter's context is one cache (the engine's rule since the CLI: a drafter's state is one
+// conversation's), so a row drafts only where the engine's last pass ran its conversation and the context holds its
+// rows; elsewhere it proposes nothing - the host verifies every token, so no drafts is always safe. Widths, sampling
+// and acceptance are the host's; the proposals are the drafter's best tokens (no noise). false + err where the call
+// itself failed (no drafter loaded, the engine stopped).
+bool draft(std::span<const DraftRow> rows, int32_t* out, int stride, int* n, std::string& err);
 
 }  // namespace ik2::host
