@@ -1551,6 +1551,7 @@ bool Store::mount_root(Record& r, Record& root, std::string& err) {
         restart(r);
         return false;
     }
+    r.dirty = true;   // the chat stands at the shared opening now: its file still holds the chat that was (a save writes it anew)
     touch(root);
     ++stats_.root_uses;
     return true;
@@ -1644,6 +1645,7 @@ void Store::restart(Record& r) {
     r.points.clear();
     r.undo = {};
     r.mark = 0;
+    r.dirty = true;   // the chat starts over: its file still holds the chat that was (a save writes it anew)
     if (r.tier != Tier::device) return;
     bool moved = false;
     for (size_t i = 0; i < r.views.size(); ++i)
