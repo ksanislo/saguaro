@@ -12,8 +12,12 @@ of its own, behind SAGUARO_SERVER_HEAP_TRIM ("0": off), one line at load that sa
 import contextlib
 import io
 import os
+import queue
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -22,6 +26,23 @@ if ROOT not in sys.path:
     sys.path[:0] = [ROOT]
 
 from serve import server as SV  # noqa: E402
+
+
+def _stop(p: subprocess.Popen) -> None:
+    """End a started server child (test cleanup): asked with SIGTERM - main() handles it and ends - then killed if it
+    stands; the output pipe is closed after, as test_stop's Proc.close does.  Never leaves a server (or its port)."""
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=5)
+    if p.stdout is not None:
+        try:
+            p.stdout.close()
+        except (OSError, ValueError):
+            pass
 
 
 class HeapTrimmerTest(unittest.TestCase):
@@ -82,6 +103,50 @@ class HeapTrimmerTest(unittest.TestCase):
         dropped_kb = int(r.stdout.strip().splitlines()[-1])
         self.assertGreaterEqual(dropped_kb, 16 * 1024,
                                 f"the trim gave back only {dropped_kb} KB of the ~37 MB freed")
+
+    def test_production_start_starts_the_trim(self):
+        # (The review's HIGH finding: production never calls serve() - main() serves through serve_loading()/take_over()
+        #  - so the trim has to start from main() too, or the fix is inert on the path the soak measured.  This runs the
+        #  real entry point (python -m serve.server --engine mock) and waits for its one load line.  Before the wiring
+        #  the line never comes and the child's "ready:" line ends the wait, so the test fails in about a second.)
+        with tempfile.TemporaryDirectory() as tmpd:
+            e = dict(os.environ, SAGUARO_SERVER_HEAP_TRIM="1", SAGUARO_SERVER_LOG="0", SAGUARO_NOTES_DIR=tmpd)
+            for k in ("SAGUARO_SUPERVISOR", "SAGUARO_RESTART_ON_UPDATE", "SAGUARO_SWITCH"):
+                e.pop(k, None)
+            p = subprocess.Popen([sys.executable, "-m", "serve.server", "--engine", "mock", "--port", "0"],
+                                 env=e, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, encoding="utf-8", errors="replace", bufsize=1)
+            self.addCleanup(_stop, p)
+            lines = queue.Queue()
+
+            def pump():
+                try:
+                    for line in p.stdout:
+                        lines.put(line)
+                except (OSError, ValueError):    # (the pipe closed under us at cleanup: the child has ended)
+                    pass
+                finally:
+                    lines.put(None)
+
+            threading.Thread(target=pump, daemon=True).start()
+            seen = []
+            found = False
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                try:
+                    line = lines.get(timeout=max(0.05, end - time.monotonic()))
+                except queue.Empty:
+                    break
+                if line is None:                      # (the child ended: its whole output is in `seen`)
+                    break
+                seen.append(line)
+                if "heap trim is on" in line:
+                    found = True
+                    break
+                if "ready: http://" in line:          # (the server is fully up: a load line, if it came, came before)
+                    break
+            self.assertTrue(found, "main() came up but the heap-trim load line never did - the production start path "
+                                   "does not start the trim:\n" + "".join(seen[-25:]))
 
 
 if __name__ == "__main__":
