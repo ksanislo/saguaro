@@ -1,6 +1,6 @@
 # models/mm3 - MiniMax-M3.1-Flash on the model host (docs/design/MM3-ON-HOST.md): plain C++ over the engine's headers
 # without a GPU include; the engine itself is the root's mm3_engine, linked where that is built.
-add_library(mm3_model STATIC mm3_runtime.cpp register.cpp)
+add_library(mm3_model STATIC mm3_runtime.cpp mm3_tower.cpp register.cpp)
 target_include_directories(mm3_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                              ${PROJECT_SOURCE_DIR}/runtime/mem/include
                                              ${PROJECT_SOURCE_DIR}/runtime/exec/include

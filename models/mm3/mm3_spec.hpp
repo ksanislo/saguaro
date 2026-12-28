@@ -286,7 +286,7 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
             s.caps.images = true;
             VisionSpec v;
             v.peak_bytes = ::mm3::vision_room_max(vg);
-            v.tokens_per_picture = (int) ((int64_t) vg.max_pixels / ((int64_t) vg.factor() * vg.factor()));
+            v.tokens_per_picture = (int) ::mm3::vision_tokens_per_picture(vg);
             v.served = true;   // (the engine's tower encodes: the family's Mm3Tower)
             v.on_card = true;
             v.in_pack = true;
