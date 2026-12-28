@@ -80,6 +80,8 @@ def is_ik2(cfg: dict) -> bool:
 def switch(cfg: dict) -> str:
     """The switch as set: "1", "0", or "" (not set)."""
     v = str((cfg.get("env") or {}).get(SWITCH, os.environ.get(SWITCH, ""))).strip()
+    if v not in ("0", "1"):   # (mmap / pinned: saguaro-ik2's older setting of this name, where the experts' copy lies)
+        v = ""
     return v if v in ("", "1") else "0"
 
 

@@ -12377,6 +12377,14 @@ bool keep_read_on() {
     return on;
 }
 
+// SAGUARO_IK2_HOST=mmap / pinned: where the experts' host copy lies.  0 and 1 are the server's word under the same
+// name (this model on the model host or not): no choice here.
+std::string host_copy_env() {
+    const char* const v = getenv("SAGUARO_IK2_HOST");
+    const std::string s = v ? v : "";
+    return s == "0" || s == "1" ? std::string() : s;
+}
+
 #ifdef SAGUARO_IK2_HOSTED
 void hosted_serve(Model& M, ik2::draft::Drafter* drafter);
 int engine_main(int argc, char** argv) {
@@ -12534,7 +12542,7 @@ int main(int argc, char** argv) {
         for (const char* b : bad)
             if (getenv(b) && *getenv(b) && std::string(getenv(b)) != "0") tp_refuse(std::string("--tp with ") + b);
         // (the members' slices are read where the file is mapped: the pinned host paths know one model's experts)
-        if (getenv("SAGUARO_IK2_HOST") && std::string(getenv("SAGUARO_IK2_HOST")) != "mmap")
+        if (!host_copy_env().empty() && host_copy_env() != "mmap")
             tp_refuse("--tp: SAGUARO_IK2_HOST=mmap only");
         if (getenv("SAGUARO_IK2_FAST") && !std::atoi(getenv("SAGUARO_IK2_FAST")))
             tp_refuse("--tp with SAGUARO_IK2_FAST=0 (tensor parallel runs on the resident path)");
@@ -13837,7 +13845,7 @@ int main(int argc, char** argv) {
     // (the resident path keeps every expert in VRAM, so no pinned host copy is needed: the experts go from where the
     //  files are mapped straight to their slots, and stay in the page cache for the next load - SAGUARO_IK2_HOST=pinned: as
     //  for the other models)
-    const bool host_mmap = !S.sv && (getenv("SAGUARO_IK2_HOST") ? std::string(getenv("SAGUARO_IK2_HOST")) == "mmap" : g_fast_want);
+    const bool host_mmap = !S.sv && (!host_copy_env().empty() ? host_copy_env() == "mmap" : g_fast_want);
 #if defined(SAGUARO_IK2_PASCAL) && !defined(_WIN32)
     // (Pascal's PCs - a P40 beside 32 GB of RAM: the experts' pages of the mapped files read ahead a layer at a time
     //  as the resident path copies it to VRAM, then dropped from this process and the page cache - nothing reads them
