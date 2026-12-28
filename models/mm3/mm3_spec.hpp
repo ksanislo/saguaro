@@ -186,12 +186,12 @@ inline bool dev_logits_on() {
 
 // (mm3-stages-144 unit 6, SAGUARO_MM3_STAGES=1) Several stages at once and a read beside the steps: the host's
 // lanes over the engine's pipe_tick (models/mm3/mm3_stages.hpp's StagesDrive), the prompt read through read_begin /
-// read_landed / read_finish beside the answers.  Off until measured on a card: one step at a time through forward,
-// the read blocking, as the units before had it.  The pipeline's logits come back to the host (pipe_tick's D2H), so
+// read_landed / read_finish beside the answers.  On by default (two T4: two chats 3.2 tok/s each, before 3.0); 0: one
+// step at a time through forward, the read blocking.  The pipeline's logits come back to the host (pipe_tick's D2H), so
 // it does not combine with the logits window on the card - refusal_of says so by name.
 inline bool stages_on() {
     const char* e = std::getenv("SAGUARO_MM3_STAGES");
-    return e != nullptr && std::atoi(e) == 1;
+    return e == nullptr || *e == 0 ? !dev_logits_on() : std::atoi(e) == 1;
 }
 
 // Why this family cannot serve the config (empty: it can).

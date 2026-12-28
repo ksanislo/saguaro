@@ -217,6 +217,13 @@ static void test_refusals(const std::string& pack, const std::string& broken) {
     unsetenv("SAGUARO_MM3_DEV_LOGITS");
     CHECK(why(config(pack, {0})).empty());
     unsetenv("SAGUARO_MM3_STAGES");
+    CHECK(fam::stages_on());   // (on by default; the card window alone turns it off, no refusal)
+    setenv("SAGUARO_MM3_DEV_LOGITS", "1", 1);
+    CHECK(!fam::stages_on() && why(config(pack, {0})).empty());
+    unsetenv("SAGUARO_MM3_DEV_LOGITS");
+    setenv("SAGUARO_MM3_STAGES", "0", 1);
+    CHECK(!fam::stages_on());
+    unsetenv("SAGUARO_MM3_STAGES");
 }
 
 static void test_caches(const std::string& pack) {

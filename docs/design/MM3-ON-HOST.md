@@ -111,7 +111,7 @@ never), as before.  The serve/ switch-over (unit 9) fills the config; until then
 
 ## Several stages at once (unit 6, mm3-stages-144)
 
-- The switch: `SAGUARO_MM3_STAGES=1` (only 1; `mm3_spec.hpp`'s `stages_on()`).  Off until measured on a card: one lane,
+- The switch: `SAGUARO_MM3_STAGES` (`mm3_spec.hpp`'s `stages_on()`), on by default since 2026-12-28; `=0`: one lane,
   `begin()` is `decode()`, no read beside - every path byte for byte as before, and `bind()` says the switch's load line when
   it is on.  `SAGUARO_MM3_DEV_LOGITS=1` with it is refused by name (`refusal_of`, pinned cardless by `mm3_spec_test`'s
   `test_refusals`): the pipeline's logits come back to the host (`pipe_tick`'s D2H), so a window on the card is not served, and
@@ -187,7 +187,7 @@ never), as before.  The serve/ switch-over (unit 9) fills the config; until then
     from `ReadCtx::pictures`.  Not run on a card.
 5. **DSpark**: written (unit 5), see above: its ring as a state part, `propose()` over `draft()`, steps of width > 1 row by row
     through `forward()`.  Not run on a card.
-6. **Several stages at once**: written (unit 6), see above: `SAGUARO_MM3_STAGES=1` (off until measured), `StagesDrive` over
+6. **Several stages at once**: written (unit 6), see above: `SAGUARO_MM3_STAGES` (on by default), `StagesDrive` over
    `pipe_tick` - lanes, begin / finish and a read beside the steps, the DEV_LOGITS pair refused by name.  Not run on a card.
 7. **Tensor parallel** (`mm3_tp.cu`): needs its K/V shards as parts. ~2,000 lines.
 8. **Logits on the head's card**: written (unit 8), see above: `SAGUARO_MM3_DEV_LOGITS=1` (off until measured), the placement's
@@ -272,3 +272,16 @@ where a step compares two runs, run the reference twice and compare against that
    going on beside them, a picture chat among them - the load of step 4 with `--parallel 3` or more and the requests arriving
    together.  Pass: every chat finishes; each chat's greedy tokens match its solo run within its spread; the loop's per-step lines
    show the chats' steps and the read interleaving; no error lines on stderr.
+
+## Measured (two Tesla T4, 2026-12-28, Maya-S, 65K context, `--parallel 2`, greedy, 80-token answers)
+
+| | host | `saguaro-mm3` |
+|---|---|---|
+| one chat | 5.8-5.9 tok/s, first word 0.4-0.8 s | 4.4-4.7 tok/s, 0.5-2.1 s |
+| two chats at once | 3.2 + 3.2 tok/s | 3.2 + 3.2 tok/s |
+| a fresh 6K read | 32 s | 35 s |
+| a short prompt that arrives in a 6K read | first word 34 s | 32 s |
+| a picture (shapes, colours, text) | right; 21 s, the next turn 4.6 s | right; 19 s, 8.6 s |
+
+Before the host set the CPU lane's threads (`Options::cpu_threads`, which only `mm3_main.cpp` did) it ran no lane: 3.4 tok/s.
+Not run: four cards, the K/V window past the cards, DSpark, a restart in mid-chat.
