@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -90,6 +91,15 @@ public:
     virtual void stalled() {}
     virtual void side_thread() {}   // Model's call of the same name
     virtual void set_stop_flag(const std::atomic<bool>* flag) { (void) flag; }
+    // Model::recovers()/after_fault() (qwen-after-fault-144): the engine goes on after a device fault whose error
+    // stays.  recovers(): it has this, now.  after_fault(): let go of every step and read under way - the window's
+    // working copies a failed call half wrote (the conv history, the indexer tail, a pending fold) and the drafter's
+    // rows are dropped or restored, never written back later - call recover() (the memory seat's) with none of its
+    // threads at work, and stand ready for new calls.  The default refuses: the engine starts anew after a fault.
+    virtual bool recovers() const { return false; }
+    virtual Status after_fault(const std::function<bool()>& /*recover*/) {
+        return Status::fail("qfn: this engine starts anew after a fault");
+    }
 };
 
 using HostEngineFactory = std::unique_ptr<HostEngine> (*)();
