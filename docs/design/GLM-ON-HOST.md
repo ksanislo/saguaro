@@ -91,7 +91,12 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    drafts and ends no answer. The card invariants (greedy drafts on == off, one seed one text, two chats, a chat parked
    mid-answer) are the manager's. DFlash stays open (the host refuses SAGUARO_GLM_DFLASH).
 5. K/V streaming on the host's windowed parts. About 700 lines.
-6. Pictures: the tower's room lent from the expert pool, rows injected at image positions. About 500 lines.
+6. Pictures. Done, CPU-tested; card. The external vision-glm program behind vision::Tower (glm_tower.hpp's GlmTower over
+   the config's mmproj, glm_pictures.hpp's 2 GiB loan estimate and 4096-token cap); the plan books the loan on the first
+   card's line (D-031 - not the expert pool's lent slots, the sketch's first idea) and the 512 MiB picture cache on the
+   host; the rows seated at the image tokens' places by prefill; a picture that does not fit ends that request alone.
+   serve/families/glm.py is ports-server-144's; what it must pass, the card commands and the known gaps are in
+   REPORT-glm-pictures-144.md.
 7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. About 500 lines.
 8. Smaller: the expert profile and usage file as host settings, a small checkpoint, EXL3 packs,
    the split search from the pack alone.
