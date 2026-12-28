@@ -1,4 +1,4 @@
-"""tools/test_tests_leave_nothing.py - the check tests-tmp-144's fix promised: a list of quick tests, each run
+"""tools/check_tests_leave_nothing.py - the check tests-tmp-144's fix promised: a list of quick tests, each run
 alone with TMPDIR set to a fresh empty folder of this worktree's scratch/, whose folder must be empty after the
 run ends.  A test that leaves a folder or file behind - the run's own, a killed run's, a failed check's - fails
 the check by name (exit 1).  A test whose own checks failed but whose folder is empty passed this check's
@@ -8,8 +8,8 @@ build folders given (--build-dir, repeatable; or
 SAGUARO_TEST_BUILD_TOP / SAGUARO_TEST_BUILD_QFN; or ./build and ./build/qfn) and skipped, saying so, when a
 build folder names no binary.  No GPU: both visible-device variables are emptied for every child.
 
-    python3 tools/test_tests_leave_nothing.py
-    python3 tools/test_tests_leave_nothing.py --build-dir scratch/tmp144/build-top --build-dir scratch/tmp144/build-qfn
+    python3 tools/check_tests_leave_nothing.py
+    python3 tools/check_tests_leave_nothing.py --build-dir scratch/tmp144/build-top --build-dir scratch/tmp144/build-qfn
 """
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ def main() -> int:
     if not build_dirs:
         build_dirs = [Path(os.environ.get("SAGUARO_TEST_BUILD_TOP", str(ROOT / "build"))),
                       Path(os.environ.get("SAGUARO_TEST_BUILD_QFN", str(ROOT / "build" / "qfn")))]
-    base = ROOT / "scratch" / "test_tests_leave_nothing"
+    base = ROOT / "scratch" / "check_tests_leave_nothing"
     base.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="run-", dir=str(base)))
     results: list[tuple[str, str, str]] = []
@@ -166,7 +166,7 @@ def main() -> int:
     failed_clean = [r for r in results if r[1] == "FAILED"]
     skipped = [r for r in results if r[1] == "SKIP"]
     clean = len(results) - len(bad) - len(failed_clean) - len(skipped)
-    print(f"\ntest_tests_leave_nothing: {clean} clean, {len(bad)} bad (left something behind or timed out), "
+    print(f"\ncheck_tests_leave_nothing: {clean} clean, {len(bad)} bad (left something behind or timed out), "
           f"{len(failed_clean)} failed their own checks but left nothing, {len(skipped)} skipped (no binary)")
     for name, verdict, detail in bad + failed_clean:
         print(f"  {verdict} {name}: {detail}")

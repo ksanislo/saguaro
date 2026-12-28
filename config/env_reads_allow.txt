@@ -2297,6 +2297,8 @@ tools/card_tests/test_batch_stamp.py	SAGUARO_TEST_EXE
 tools/card_tests/test_host_grow_edge.py	SAGUARO_TEST_EXE
 tools/card_tests/test_port_batch.py	SAGUARO_ONE
 tools/check_non_linux.py	SAGUARO_GGML_DIR
+tools/check_tests_leave_nothing.py	SAGUARO_TEST_BUILD_QFN
+tools/check_tests_leave_nothing.py	SAGUARO_TEST_BUILD_TOP
 tools/ds4/concurrent_check.py	SAGUARO_API_KEY
 tools/gate/g0.py	SAGUARO_G0_KERNEL_CMD
 tools/gate/run.py	SAGUARO_CLOCK_CMD
@@ -2345,8 +2347,6 @@ tools/test_setup_ds4.py	SAGUARO_DS4_NUMA_STAGE
 tools/test_setup_ds4.py	SAGUARO_DS4_RING_MB
 tools/test_setup_ds4.py	SAGUARO_VRAM_RESERVE_SETUP_MB
 tools/test_setup_hy4.py	SAGUARO_HY4_HOT
-tools/test_tests_leave_nothing.py	SAGUARO_TEST_BUILD_QFN
-tools/test_tests_leave_nothing.py	SAGUARO_TEST_BUILD_TOP
 tools/test_update_cli.py	SAGUARO_UPDATE_REEXEC
 tools/test_win_syntax_check.py	SAGUARO_WIN_SYNTAX
 tools/vision_cache_e2e.py	SAGUARO_TEST_ENCODER_TRACE

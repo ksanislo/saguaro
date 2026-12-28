@@ -11,6 +11,7 @@ the stress must see (HostStressFaultTest).
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
 import http.client
 import io
@@ -1023,7 +1024,7 @@ def stress_round(seed, deadline_s=STRESS_DEADLINE_S, plan=None):
     if plan is None:
         plan = _stress_leak_plan() if seed == STRESS_LEAK_SEED else draw_plan(rng, seed)
     d = Path(tempfile.mkdtemp(prefix="host-stress-"))
-    self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+    atexit.register(shutil.rmtree, d, True)
     failures = []
     e = None
     threads = []
