@@ -66,6 +66,8 @@ class LingHostTranslation(unittest.TestCase):
         line = model_host.host_args(out)
         for flag, value in (("--family", "ling"), ("--pack", "/m/ling-3.2-air.gguf"), ("--devices", "0"),
                             ("--parallel", "1"), ("--max-context", "262144"), ("--kv", "f16"),
+                            ("--draft", "3"),   # (ARGS' --drafting auto -> the host's draft: the family's ceiling,
+                                                #  kWindow - 1; the scheduler drafts at any number > 0, capped there)
                             ("--session-dir", "/m/saguaro-ling/host")):
             self.assertEqual(line[line.index(flag) + 1], value, flag)
         self.assertTrue(model_host.is_model_host(out))
@@ -114,10 +116,11 @@ class LingHostTranslation(unittest.TestCase):
             self.assertIn(flag, notes, flag)
 
     def test_what_the_host_does_not_do_is_refused_by_name(self):
+        # (unit 4: --drafting mtp / --spec-k / --mtp are translated now, not refused - LingHostDrafting below pins
+        #  them.  What is still refused: the lookup drafter the host does not carry, and an unknown --drafting value.)
         for extra, flag in ((["--mmproj", "/m/mm.gguf"], "--mmproj"), (["--tp", "2"], "--tp"),
-                            (["--ram-cap-gib", "12"], "--ram-cap-gib"), (["--drafting", "mtp"], "--drafting"),
+                            (["--ram-cap-gib", "12"], "--ram-cap-gib"), (["--drafting", "maybe"], "--drafting"),
                             (["--lookahead", "on"], "--lookahead"), (["--lookup", "1"], "--lookup"),
-                            (["--spec-k", "3"], "--spec-k"), (["--mtp"], "--mtp"),
                             (["--layer-split", "18,32"], "--layer-split"), (["--offload", "cpu"], "--offload"),
                             (["--cpu-threads", "8"], "--cpu-threads"), (["--expert-vram-gib", "4"], "--expert-vram-gib"),
                             (["--prompt", "hi"], "--prompt"), (["--weird"], "--weird")):
@@ -137,6 +140,114 @@ class LingHostTranslation(unittest.TestCase):
         self.assertEqual(out["pack"], "/m/l.gguf")
         with self.assertRaises(ValueError):
             ling.to_host(config(), ["--gguf"])            # (no value: the engine's parse would not have one either)
+
+    def test_a_repeated_flag_takes_its_last_value_wherever_it_stood(self):
+        """(REVIEW-RESULT-ling-joined-144 N2: take() reads the flags in the args' order, so a repeated flag must
+        ride at its last position with its last value - the engine's sequential parse ends there.)"""
+        out = ling.to_host(config(), ["--gguf", "/m/first.gguf", "--ctx", "8192", "--gguf", "/m/last.gguf"])
+        self.assertEqual(out["pack"], "/m/last.gguf")
+        self.assertEqual(out["max_context"], 8192)
+
+
+class LingHostDrafting(unittest.TestCase):
+    """(unit 4 / PLAN-ling-joined-144 question 4: the engine's MTP drafter is on the model host now, so the old
+    drafting settings are translated to the host's "draft" instead of refused by name.  The host's "draft": 0 offers
+    none, a number its window clamps to kWindow - 1 - and a value <= 0 turns drafting OFF outright (the scheduler's
+    max_draft > 0 gate, runtime/sched/src/host_loop.cpp), so the old program's "drafts by the engine's own window"
+    (-1, auto/on/mtp/1) maps to the family's ceiling 3: the loop caps the width at the drafter's own most and the
+    plan books 1 + draft cells a row, so 3 matches the engine's window exactly.  The width is fixed at that number -
+    Ling's drafter does not weigh it per step (width_by_cost false) - and the notes say what the host really does.
+    With none of the settings the host's own default (0) stands: the old program's default for this model, which
+    serve/models.py's ling_draft_of also reads as "none".)"""
+
+    def convert(self, args):
+        return ling.to_host(config(), ["--gguf", "/m/l.gguf"] + args)
+
+    def test_every_drafting_on_setting_offers_drafts_the_host_actually_runs(self):
+        """(REVIEW-RESULT-ling-joined-144 F1: the host's scheduler reads every --draft <= 0 as drafting OFF
+        (runtime/sched/src/host_loop.cpp's max_draft > 0 gate), so every setting the old program had draft must
+        translate to a number > 0 - this fails on the old -1 mapping, which silently turned drafting off.)"""
+        for extra in (["--drafting", "auto"], ["--drafting", "on"], ["--drafting", "mtp"], ["--drafting", "1"],
+                      ["--spec-k", "auto"], ["--spec-k", "3"]):
+            with self.subTest(extra=extra):
+                self.assertGreater(self.convert(extra)["draft"], 0)
+
+    def test_drafting_mtp_on_and_one_offer_the_family_ceiling(self):
+        for v in ("mtp", "on", "1"):
+            with self.subTest(v=v):
+                self.assertEqual(self.convert(["--drafting", v])["draft"], ling.DRAFT_MAX)
+
+    def test_drafting_auto_drafts_at_the_ceiling_and_says_what_the_host_does(self):
+        out = self.convert(["--drafting", "auto"])
+        self.assertEqual(out["draft"], ling.DRAFT_MAX)
+        note = next(n for n in out["host_notes"] if n.startswith("--drafting auto:"))
+        self.assertIn("the width is fixed", note)          # (the host does not weigh it per step for Ling)
+        self.assertNotIn("DraftWidth", note)
+        self.assertIn("no one-start measurement", note)    # (auto's measurement is not the host's to run)
+
+    def test_drafting_off_none_and_zero_offer_none(self):
+        for v in ("off", "none", "0"):
+            with self.subTest(v=v):
+                self.assertEqual(self.convert(["--drafting", v])["draft"], 0)
+
+    def test_an_unknown_drafting_value_is_refused_by_name(self):
+        with self.assertRaises(ValueError):
+            self.convert(["--drafting", "maybe"])
+
+    def test_spec_k_becomes_the_hosts_draft(self):
+        self.assertEqual(self.convert(["--spec-k", "3"])["draft"], 3)
+        self.assertEqual(self.convert(["--spec-k", "1"])["draft"], 1)
+        self.assertEqual(self.convert(["--spec-k", "0"])["draft"], 0)
+        self.assertEqual(self.convert(["--spec-k", "auto"])["draft"], ling.DRAFT_MAX)
+        self.assertEqual(self.convert(["--spec-k", "-1"])["draft"], 0)   # (the engine clamps a negative to 0)
+
+    def test_spec_k_over_the_ceiling_is_clamped_as_the_old_program_clamped_at_parse(self):
+        """(REVIEW-RESULT-ling-joined-144 N1: the old program clamped --spec-k to kMaxWin - 1 at parse
+        (src/ling/ling_main.cu's max(0, min(kMaxWin - 1, atoi))); the host's plan books 1 + draft cells a row while
+        the loop caps the width at 3, so an unclamped number would book cells the host never drafts with.)"""
+        out = self.convert(["--spec-k", "512"])
+        self.assertEqual(out["draft"], ling.DRAFT_MAX)
+        note = next(n for n in out["host_notes"] if n.startswith("--spec-k 512:"))
+        self.assertIn("clamps 512", note)                 # (the clamp is said, not done in silence)
+        self.assertEqual(self.convert(["--spec-k", "4"])["draft"], ling.DRAFT_MAX)
+
+    def test_the_last_of_drafting_and_spec_k_wins_as_the_engine_parse_takes_the_last(self):
+        self.assertEqual(self.convert(["--spec-k", "2", "--drafting", "off"])["draft"], 0)
+        self.assertEqual(self.convert(["--drafting", "off", "--spec-k", "2"])["draft"], 2)
+
+    def test_a_repeated_flag_takes_its_last_as_the_engine_parse_takes_the_last(self):
+        """(REVIEW-RESULT-ling-joined-144 N2: options() folded a repeated flag into a single entry at its FIRST
+        position, so --spec-k 2 --drafting off --spec-k 3 translated to draft 0 while the old engine's sequential
+        parse ends at 3 (src/ling/ling_main.cu).  A repeat now rides at its last position with its last value.)"""
+        self.assertEqual(self.convert(["--spec-k", "2", "--drafting", "off", "--spec-k", "3"])["draft"], 3)
+        self.assertEqual(self.convert(["--drafting", "off", "--drafting", "on"])["draft"], ling.DRAFT_MAX)
+        self.assertEqual(self.convert(["--drafting", "on", "--drafting", "off"])["draft"], 0)
+
+    def test_mtp_alone_keeps_the_hosts_default_the_old_program_s_own_default(self):
+        # (the old program with --mtp alone leaves spec-k at 0 - it loads the block, it drafts nothing; the host
+        #  loads the block by default and so keeps its own default of none)
+        out = self.convert(["--mtp"])
+        self.assertNotIn("draft", out)
+        self.assertTrue(any(n.startswith("--mtp:") for n in out["host_notes"]))
+
+    def test_mtp_check_and_the_confidence_cuts_are_said_not_dropped(self):
+        out = self.convert(["--mtp-check", "--draft-floor", "0.5", "--draft-cum", "0.25"])
+        notes = "; ".join(out["host_notes"])
+        for frag in ("--mtp-check", "--draft-floor", "--draft-cum"):
+            self.assertIn(frag, notes)
+        self.assertNotIn("draft", out)
+
+    def test_with_no_drafting_setting_the_hosts_default_stands(self):
+        self.assertNotIn("draft", self.convert([]))       # (the host's own default: 0, none - the old program's)
+
+    def test_lookahead_and_lookup_on_are_still_refused_and_off_is_said(self):
+        for extra in (["--lookahead", "on"], ["--lookup", "1"]):
+            with self.subTest(extra=extra):
+                with self.assertRaises(ValueError):
+                    self.convert(extra)
+        out = self.convert(["--lookahead", "off", "--lookup", "0"])
+        self.assertTrue(any("lookup" in n for n in out["host_notes"]))
+        self.assertNotIn("draft", out)
 
 
 class LingHostSwitch(unittest.TestCase):

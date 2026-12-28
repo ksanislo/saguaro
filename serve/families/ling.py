@@ -26,6 +26,9 @@ SWITCH = "SAGUARO_LING_HOST"
 DEFAULT_HOST = False        # (PLAN-ling-server-144 step 1, the one constant: True serves a Ling config on the model
                             #  host by default where this install's saguaro-model carries the family; False - until
                             #  the card tests pass - keeps saguaro-ling the default)
+DRAFT_MAX = 3               # (kWindow - 1: models/ling/ling_spec.hpp:44's window holds kWindow = 4 tokens a step, so
+                            #  a row drafts at most 3; the host's scheduler caps cfg_.max_draft at the drafter's own
+                            #  most - LingDrafter's is kWindow - 1 - and the plan books 1 + draft cells a row)
 
 # read by saguaro-ling's own serve loop and driver alone (src/ling/ling_main.cu:1206, :1458): the model host does not
 # run that loop, so the start names the ones that are set instead of dropping them.  The engine's own environment
@@ -35,8 +38,9 @@ DEFAULT_HOST = False        # (PLAN-ling-server-144 step 1, the one constant: Tr
 IGNORED_ENV = frozenset({"SAGUARO_LING_RESTORE_BG", "SAGUARO_LING_READ_PIECE"})
 
 # the host does these in its own way: option -> what stands there instead (one line at the load, serve/server.py's
-# "its own way:" - never dropped in silence).  The value-dependent ones (--drafting, --lookahead, --lookup,
-# --spec-k, --offload) are not here: to_host() reads their values and refuses the ones the host does not run.
+# "its own way:" - never dropped in silence).  The value-dependent ones are not here: to_host() reads their values -
+# the drafting ones (--drafting, --spec-k, --mtp) become the host's "draft" (unit 4: the engine's MTP drafter is on
+# the host now), --offload and --lookahead / --lookup are taken or refused by name.
 HOST_WAY = {
     "--serve": "the host serves",
     "--prefill": "the host's plan prices the prompt chunk from the card's room at its load",
@@ -61,10 +65,6 @@ REFUSED = {
     "--mmi1": "the model host serves no Ling pictures yet",
     "--image": "the model host serves no Ling pictures yet",
     "--vision-dump-emb": "the model host serves no Ling pictures yet",
-    "--mtp": "the model host serves no Ling drafts yet",
-    "--mtp-check": "the model host serves no Ling drafts yet",
-    "--draft-floor": "the model host serves no Ling drafts yet",
-    "--draft-cum": "the model host serves no Ling drafts yet",
     "--tp": "tensor parallel is not on the model host (saguaro-ling --tp serves it)",
     "--layer-split": "a hand layer split is not on the model host (its split is the family's even one)",
     "--ram-cap-gib": "the model host's plan sizes the experts' RAM store; --ram-cap-gib has no key there",
@@ -175,7 +175,10 @@ def host_exe(cfg: dict) -> str:
 
 
 def options(args: list) -> dict:
-    """--name -> its value (True: none); the engine's short spellings (-m) ride too."""
+    """--name -> its value (True: none); the engine's short spellings (-m) ride too.  A flag repeated in the args
+    keeps its LAST value at its LAST position, so a consumer reading the dict in order sees what the engine's
+    sequential parse ends at (REVIEW-RESULT-ling-joined-144 N2: folding a repeat into its FIRST position made
+    `--spec-k 2 --drafting off --spec-k 3` translate to draft 0, where the old engine ends at 3)."""
     out, i = {}, 0
     args = [str(a) for a in args]
     while i < len(args):
@@ -183,7 +186,9 @@ def options(args: list) -> dict:
         i += 1
         if not (k.startswith("--") or (len(k) == 2 and k.startswith("-"))):
             raise ValueError(f"the config's args hold {k!r} where an option is expected")
-        out[k] = True
+        if k in out:
+            del out[k]           # (a repeat rides at its last position with its last value: the engine's parse
+        out[k] = True            #  takes the last, so consumers in dict order see the same ending)
         if i < len(args) and not re.match(r"-{1,2}[a-zA-Z]", args[i]):
             out[k] = args[i]
             i += 1
@@ -245,31 +250,81 @@ def to_host(cfg: dict, args: list) -> dict:
         else:
             raise ValueError(f"--offload {off} is not served by the model host: its engine measures the split at its "
                              f"load - start with {SWITCH}=0")
+    # (unit 4: the engine's MTP drafter is on the model host now (models/ling/ling_draft.hpp).  --lookahead and
+    # --lookup are the old program's lookup (suffix) drafter, which Ling's host family does not carry - its drafter
+    # is the MTP block only - so "on" is still refused by name and "off" a no-op said.)
     for k in ("--lookahead", "--lookup"):
         v = opts.pop(k, None)
         if v is not None:
             if str(v).lower() in ("off", "0"):
-                way.append(f"{k} off: the model host serves no Ling drafts")
+                way.append(f"{k} off: the model host runs no Ling lookup drafts (the MTP block is the only drafter)")
             else:
-                raise ValueError(f"{k} {v} is not served by the model host: it serves no Ling drafts - start with "
-                                 f"{SWITCH}=0")
-    sk = opts.pop("--spec-k", None)
-    if sk is not None:
-        if str(sk) == "0":
-            way.append("--spec-k 0: the model host serves no Ling drafts")
-        else:
-            raise ValueError(f"--spec-k {sk} is not served by the model host: it serves no Ling drafts - start with "
-                             f"{SWITCH}=0")
-    dr = opts.pop("--drafting", None)
-    if dr is not None:
-        d = str(dr).lower()
-        if d in ("off", "none", "0"):
-            way.append("--drafting off: the model host serves no Ling drafts: none run")
-        elif d == "auto":
-            way.append("--drafting auto: the model host serves no Ling drafts: auto resolves to none")
-        else:
-            raise ValueError(f"--drafting {dr} is not served by the model host: its drafter is not on the host - "
-                             f"start with {SWITCH}=0")
+                raise ValueError(f"{k} {v} is not served by the model host: it runs no Ling lookup drafts - start "
+                                 f"with {SWITCH}=0")
+    # (--drafting and --spec-k are the old program's two spellings of one setting; the last in the args wins, as the
+    # engine's parse takes the last.  The host's "draft": 0 offers none and a number its window clamps to kWindow - 1;
+    # a value <= 0 is drafting OFF outright - the scheduler's gate reads > 0 (runtime/sched/src/host_loop.cpp's
+    # max_draft > 0 ? m_.drafter() : nullptr) - so the old program's "drafts by the engine's own window" (-1 in
+    # src/ling/ling_drafting.hpp, --spec-k auto, --drafting auto/on/mtp/1) maps to the family's ceiling DRAFT_MAX:
+    # the loop caps the width at the drafter's own most and the plan books 1 + draft cells a row, so 3 matches the
+    # engine's window exactly and the load line stays true.  The width is fixed at that number - Ling's drafter does
+    # not weigh it per step (LingDrafter::width_by_cost() false, models/ling/ling_draft.hpp) - and the notes say what
+    # the host really does (the load-line honesty rule behind fd366b1122).  With neither flag the host's own default
+    # (0, none) stands: the old program's default for this model, which serve/models.py's ling_draft_of also reads as
+    # "none".)
+    draft = None
+    for k in [k for k in opts if k in ("--drafting", "--spec-k")]:   # (the args' own order)
+        v = opts.pop(k)
+        if v is True:
+            raise ValueError(f"the config's args carry {k} without its value")
+        if k == "--spec-k":
+            if str(v) == "auto":
+                draft = DRAFT_MAX
+                way.append(f"--spec-k auto: the MTP block drafts at the family's ceiling - up to {DRAFT_MAX} drafts a "
+                           f"row, {DRAFT_MAX + 1} tokens at most a step; the host runs no one-start measurement and "
+                           "the width is fixed, it does not follow acceptance per step")
+            else:
+                n = _whole("--spec-k", v)
+                # (clamped as the old program clamped at parse - src/ling/ling_main.cu's max(0, min(kMaxWin - 1,
+                # atoi)) - because the host's plan books 1 + draft cells a row (host_main.cpp:588) while the loop
+                # caps the width at 3: an unclamped --spec-k 512 would book 513 cells for 3 drafts)
+                draft = min(n, DRAFT_MAX) if n > 0 else 0
+                if draft == 0:
+                    way.append(f"--spec-k {n}: the host offers none")
+                elif n > DRAFT_MAX:
+                    way.append(f"--spec-k {n}: the host offers up to {draft} drafts a row - its window clamps {n} "
+                               "to the family's ceiling")
+                else:
+                    way.append(f"--spec-k {n}: the host offers up to {draft} drafts a row, its window clamping the "
+                               "width")
+        else:   # --drafting
+            d = str(v).lower()
+            if d in ("off", "none", "0"):
+                draft = 0
+                way.append("--drafting off: no drafts run (the host's draft is 0)")
+            elif d in ("auto", "on", "mtp", "1"):
+                draft = DRAFT_MAX
+                measure = (" the host runs no one-start measurement and" if d == "auto" else "")
+                way.append(f"--drafting {d}: the MTP block drafts at the family's ceiling - up to {DRAFT_MAX} drafts "
+                           f"a row, {DRAFT_MAX + 1} tokens at most a step;{measure} the width is fixed, it does not "
+                           "follow acceptance per step")
+            else:
+                raise ValueError(f"--drafting {v} is not a value the engine takes (off, none, 0, auto, on, mtp, 1)")
+    # (--mtp loads the MTP block - which the host loads by default where the pack carries it and the head card has
+    # room - so there is nothing to set; on its own the old program drafts nothing with it (its spec-k stays 0), and
+    # the host's default (0) keeps that.  --mtp-check verifies the block at the start, which the host does not do;
+    # --draft-floor / --draft-cum cut the old draft chain by confidence - the host has no part of that for Ling: its
+    # draft width is fixed (LingDrafter::width_by_cost() false), nothing weighs it per step.  Each is said, not
+    # dropped.)
+    if opts.pop("--mtp", None) is not None:
+        way.append("--mtp: the host loads the MTP block by default where the pack carries it; --drafting / --spec-k "
+                   "choose the drafts (on its own the old program drafts nothing with it)")
+    if opts.pop("--mtp-check", None) is not None:
+        way.append("--mtp-check: the host loads the MTP block but runs no start-up block check")
+    for k in ("--draft-floor", "--draft-cum"):
+        v = opts.pop(k, None)
+        if v is not None:
+            way.append(f"{k} {v}: the host runs a fixed draft width for Ling - no confidence cut has a part there")
 
     # the engine's own environment: the calibration file and the expert profile it reads wherever it runs
     cal = take("--cal-file")
@@ -302,6 +357,8 @@ def to_host(cfg: dict, args: list) -> dict:
         out["max_context"] = ctx
     if isinstance(kv, str):
         out["kv"] = kv
+    if draft is not None:   # (unit 4: --drafting / --spec-k -> the host's "draft"; absent: the host's own default)
+        out["draft"] = draft
     out["session_dir"] = str(cfg.get("session_dir") or (Path(pack).parent / "saguaro-ling" / "host"))
     out["env"] = dict(env, **{SWITCH: "1"})
     out["host_notes"] = sorted(way) + notes
