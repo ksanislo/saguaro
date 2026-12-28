@@ -31,4 +31,12 @@ if(MAYA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(ling_spec_test PRIVATE Threads::Threads)
   add_test(NAME ling_spec_test COMMAND ling_spec_test)
+
+  # unit 3 (PLAN-ling-experts-144): the experts on the shared expert tiers - the layout from the GGUF, the RAM
+  # store and the drive's read cache behind one source, the give-way and its way back.  No GPU, no engine: the
+  # tier is host code (src/ling/ling_expert_tier.hpp over runtime/experts).
+  add_executable(ling_expert_tier_test tests/ling_expert_tier_test.cpp)
+  target_include_directories(ling_expert_tier_test PRIVATE ${_ling_inc} ${PROJECT_SOURCE_DIR}/runtime/experts/include)
+  target_link_libraries(ling_expert_tier_test PRIVATE saguaro_experts_tier Threads::Threads)
+  add_test(NAME ling_expert_tier_test COMMAND ling_expert_tier_test)
 endif()
