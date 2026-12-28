@@ -906,7 +906,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     serve::FrameIO io(0, maya::platform::protocol_fd());
     serve::EngineServer es(io);
     // (host-pictures-141 step 1: the family is described before the handshake so the announcement
-    //  carries the pictures' fact - caps images=1 when the config names the tower's mmproj and the family serves it;
+    //  carries the pictures' fact - caps images=1 when the config names the tower's mmproj, or the tower is
+    //  the pack's own and the family serves it (mm3's, mm3-pictures-144 unit 4);
     //  serve/model_host.py reads it, and the server sends picture requests only to a host that
     //  said it serves them.  describe() is total - it lands an empty spec on a pack that will not
     //  declare, and bind() names the error below, as before)
