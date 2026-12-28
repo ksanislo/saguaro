@@ -5,7 +5,10 @@
 #include "saguaro_qfn/core/session_dir.hpp"
 #include "saguaro_qfn/program/slot_grid.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <unistd.h>
 
 using namespace strata::core;
 namespace fs = std::filesystem;
@@ -117,13 +121,49 @@ template<class Bytes> std::pair<size_t, size_t> checkpoint_cycle(int answers,
     if (before_end) before_end();
     return {rss > live / MI ? rss - live / MI : 0, live / MI};
 }
+// The run's folders, removed on every way out: check()'s exit(1) runs atexit handlers (a local RAII object's
+// destructor does not run), and a run killed before either leaves its folders for the next run's sweep below.
+std::vector<fs::path> g_temp_dirs;
+void remove_temp_dirs() {
+    std::error_code ec;
+    for (const auto& d : g_temp_dirs) fs::remove_all(d, ec);
+}
+fs::path make_temp_dir(const std::string& name) {
+    static const bool registered = [] { std::atexit(remove_temp_dirs); return true; }();
+    (void) registered;
+    const auto d = fs::temp_directory_path() / name;
+    std::error_code ec;
+    fs::remove_all(d, ec);
+    fs::create_directories(d);
+    g_temp_dirs.push_back(d);
+    return d;
+}
+// A run killed before its guard ran (kill -9, a power cut): the next run removes this test's own old folders -
+// the same prefix, the pid in the name gone (kill(pid, 0)'s answer, as engines/qfn/metal's window.cpp asks) -
+// and never another's (a running twin's pid is alive, and a pid a living process has taken over is left be).
+void sweep_stale_temp_dirs(const std::string& prefix) {
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(fs::temp_directory_path(), ec)) {
+        if (!e.is_directory()) continue;
+        const std::string name = e.path().filename().string();
+        if (name.rfind(prefix, 0) != 0) continue;
+        size_t i = prefix.size();
+        while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
+        if (i == prefix.size()) continue;                       // no pid after the prefix: not this test's name
+        const long pid = std::strtol(name.substr(prefix.size(), i - prefix.size()).c_str(), nullptr, 10);
+        if (pid <= 0) continue;
+        if (pid != (long) ::getpid() && (kill((pid_t) pid, 0) == 0 || errno == EPERM)) continue;
+        fs::remove_all(e.path(), ec);
+    }
+}
+
 }  // namespace
 
 int main() {
+    sweep_stale_temp_dirs("saguaro-idle-ram-test-");
     if (anon_resident_bytes() == 0) { std::printf("idle_host_ram_test: no RssAnon here - skipped\n"); return 0; }
-    const fs::path dir = fs::temp_directory_path() / ("saguaro-idle-ram-test-" + std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(dir);
+    const fs::path dir = make_temp_dir("saguaro-idle-ram-test-" + std::to_string((long) ::getpid()) + "-" +
+                                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     constexpr int kSlots = 8, kAnswers = 16;
     const size_t one = capture(0)->bytes();
     check(one >= 34 * MI, "a capture holds the whole K/V and the running state");
