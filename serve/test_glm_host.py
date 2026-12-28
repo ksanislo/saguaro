@@ -4,11 +4,13 @@ The translation's whole story is checked here: every setting the setup writes (a
 may carry) is translated, the host's own way, or refused by name - never dropped in silence.  The switch's default
 (PLAN-ports-server-144: saguaro-glm until the card tests pass; one constant flips it), the carries marker
 (app/model_host/main.cpp's line, read from the file), and the server-side parity point the host path needs (the
-family's sampling defaults) follow.  The last class moves the whole server onto the host with SAGUARO_GLM_HOST=1
-and the toy host standing in for saguaro-model: it refuses the GLM family by name, and that refusal is the proof
-the host - not saguaro-glm - was asked to serve (it skips without MODEL_HOST_TEST_TOY, as serve/test_model_host.py's
-do).  It FAILS without serve/server.py's loop over the families' modules and without app/model_host/main.cpp's
-marker line - the proof the plan asks for.
+family's sampling defaults) follow.  The last class starts the whole server with SAGUARO_GLM_HOST=1 and the toy
+host standing in for saguaro-model, both ways: where the toy carries no GLM family the start is refused before
+anything launches - in plain words, with the way back beside it (small-fixes2-144 item 5) - and where the toy
+carries it (its marker appended) the server translates the config and starts the host with it.  Both are the
+proof serve/server.py's loop asked the family module (it skips without MODEL_HOST_TEST_TOY, as
+serve/test_model_host.py's do).  They FAIL without serve/server.py's loop over the families' modules, without
+the check, and without app/model_host/main.cpp's marker line - the proof the plan asks for.
 """
 from __future__ import annotations
 
@@ -197,6 +199,21 @@ class GlmHostSwitch(WithFolder):
         with self.assertRaises(ValueError):
             glm.served(cfg, cfg["args"])
 
+    def test_served_refuses_a_host_without_the_family_when_asked(self):
+        """(small-fixes2-144 item 5: SAGUARO_GLM_HOST=1 where the installed saguaro-model does not carry the GLM
+        family - installs do not build it (saguaro.py's HOST_PAIRED): the start is refused here in plain words,
+        with the way back beside it (serve/server.py's ap.error), rather than started to fail inside the engine.)"""
+        d = self.folder()
+        (d / "saguaro-glm").write_bytes(b"x")
+        (d / "saguaro-model").write_bytes(b"ELF not carrying the family")
+        cfg = {"exe": str(d / "saguaro-glm"), "backend": "cuda", "gpu": [0], "args": list(ARGS),
+               "env": {glm.SWITCH: "1"}}
+        with self.assertRaises(ValueError) as cm:
+            glm.served(cfg, cfg["args"])
+        self.assertIn(glm.SWITCH, str(cm.exception))
+        self.assertIn("not built with the glm family", str(cm.exception))
+        self.assertIn(str(d / "saguaro-model"), str(cm.exception))
+
     def test_served_says_why_when_the_host_cannot(self):
         cfg = config(self, args=list(ARGS) + ["--dflash", "/m/d"])   # (DEFAULT_HOST below: wanted where carried)
         with mock.patch.object(glm, "DEFAULT_HOST", True), mock.patch.object(sys, "platform", "linux"):
@@ -231,17 +248,60 @@ class GlmHostParity(unittest.TestCase):
 
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
 class GlmHostWiring(unittest.TestCase):
-    def test_the_server_moves_a_glm_config_onto_the_host(self):
+    def test_the_server_refuses_the_start_when_the_host_lacks_the_family(self):
         """SAGUARO_GLM_HOST=1: the server translates the saguaro-glm config and starts the model host with it.
-        The toy host stands in for saguaro-model: it refuses the GLM family by name - and that refusal, in the
-        load's own words, is the proof the host (not saguaro-glm) was asked to serve.  Without serve/server.py's
-        loop this start would reach for the config's saguaro-glm instead and never say the host's line."""
+        The toy host stands in for saguaro-model and carries no GLM family (installs do not build it:
+        saguaro.py's HOST_PAIRED), so the start is refused before anything launches - in plain words, with the
+        way back beside it (small-fixes2-144 item 5).  Without serve/server.py's loop this start would reach for
+        the config's saguaro-glm instead; without the check it would launch the toy and fail inside the engine
+        ("no family 'glm' is registered")."""
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         cfg = {"exe": str(d / "saguaro-glm"), "backend": "cuda", "gpu": [0],
                "args": ["--serve", "--glm-pack", str(d / "pack"), "--max-context", "4096"],
                "tokenizer": "bytes", "model_name": "glm-tiny",
                "log": str(d / "engine.log"), "host_exe": TOY}
+        (d / "cfg.json").write_text(json.dumps(cfg))
+        port = free_port()
+        with open(d / "server.log", "wb") as lf:
+            proc = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--config", str(d / "cfg.json"),
+                                     "--port", str(port)], stdout=lf, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, SAGUARO_SERVER_LOG="0", SAGUARO_GLM_HOST="1"), cwd=str(ROOT))
+            try:
+                try:
+                    rc = proc.wait(90)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    self.fail("the server kept running: the start was not refused")
+                log = (d / "server.log").read_text()
+                self.assertNotEqual(rc, 0)
+                self.assertIn("SAGUARO_GLM_HOST=1 asks for the model host", log)
+                self.assertIn("was not built with the glm family", log)
+                self.assertIn("starts this config on saguaro-glm instead", log)   # (the way back, beside it)
+                self.assertNotIn("serves this GLM-5.3-Flash config", log)         # (the host was never started)
+                self.assertNotIn("no family 'glm' is registered", log)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(30)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+    def test_the_server_moves_a_glm_config_onto_the_host(self):
+        """The carried side of the same wiring: the toy with the GLM marker appended stands in for a saguaro-model
+        built with the family, so the check passes and the server translates the config and starts the host with
+        it.  The toy registers no GLM family, so its own refusal - in the load's words - is the proof the host,
+        not saguaro-glm, was asked to serve."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        host = d / "saguaro-model"
+        host.write_bytes(Path(TOY).read_bytes() + b" " + glm.CARRIES)   # (an ELF keeps running with bytes after it)
+        os.chmod(host, 0o755)
+        cfg = {"exe": str(d / "saguaro-glm"), "backend": "cuda", "gpu": [0],
+               "args": ["--serve", "--glm-pack", str(d / "pack"), "--max-context", "4096"],
+               "tokenizer": "bytes", "model_name": "glm-tiny",
+               "log": str(d / "engine.log"), "host_exe": str(host)}
         (d / "cfg.json").write_text(json.dumps(cfg))
         port = free_port()
         with open(d / "server.log", "wb") as lf:
