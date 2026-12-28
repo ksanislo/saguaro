@@ -167,7 +167,15 @@ public:
     struct HostState {
         void *fixed = nullptr, *lat = nullptr, *pool = nullptr;
         uint64_t fixed_bytes = 0;
-        int64_t cells = 0;
+        int64_t cells = 0;   // the pooled keys' cells - the whole context (the indexer part is VRAM whole, glm_pack.hpp)
+        // The K/V window (unit 5; the spec's kv part is Tier::both): positions [0, split) live in `lat_host` (the
+        // host's pinned, device-mapped region), [split, split + lat_cells) in `lat` (the card's window).  split 0:
+        // every cell is in `lat` and lat_cells == cells - the path before the window.  The engine indexes the latent
+        // rows by absolute position: host_open offsets `lat` by -split so a position p >= split lands at
+        // (p - split), and the reads below split take `lat_host` (dsa_lat_host, glm_host.cu).  host_cells is the
+        // host region's capacity (>= split).
+        void* lat_host = nullptr;
+        int64_t split = 0, lat_cells = 0, host_cells = 0;
         // the NextN block's own per-position rows (the spec's fourth part, "drafter": one latent row and one pooled
         // key row of it a position); null with host_drafts() off
         void* drafter = nullptr;
@@ -529,6 +537,12 @@ private:
     // DSA pool cache lives in its own side arena (pool_x_) and dsa_pool_ indexes that; every consumer takes its base
     // from pool_base().  The elastic layout and the reference path keep the cache inside state_ (pool_x_ null).
     std::vector<int64_t> kda_S_, kda_conv_, dsa_lat_, dsa_ik_, dsa_ig_, dsa_pool_;
+    // the K/V window (unit 5, the host path): per DSA layer, the host-tier latent run's base (the host's pinned,
+    // device-mapped region, absolute position - a position p is at dsa_lat_host_[il] + p * lat_row).  The card's run
+    // is dsa_lat_[il], offset by -host_split_ so a position p >= host_split_ lands at p - host_split_.  Empty and
+    // host_split_ 0 with no window: every cell is in dsa_lat_[il] (the path before the window).
+    std::vector<uint16_t*> dsa_lat_host_;
+    int64_t host_split_ = 0;
     float* pool_x_ = nullptr;                     // the static state's pooled indexer keys (null: in state_)
     int64_t pool_xcap_ = 0;                       // its pools per DSA layer
     uint64_t pool_xbytes_ = 0;                    // ... and its bytes (the state/KV report follows the growth)
@@ -1121,7 +1135,7 @@ public:
     void host_settle(HostLane& L);
     int host_steps_ = 0;                                   // begun since the parts' last boundary
     int64_t host_cells_ = 0;                               // the bound conversation's cells (0: none bound)
-    std::map<const void*, std::array<const void*, 3>> host_seen_;   // fixed part -> the caches its graphs were captured with
+    std::map<const void*, std::array<const void*, 6>> host_seen_;   // fixed part -> the caches its graphs were captured with
     HostPart host_part() const;
     bool host_open(const HostState& s, int64_t pos, HostConv& c, std::string& err);   // the regions checked, the offsets
     void host_use(const HostConv& c);                      // the members every single-conversation path reads
