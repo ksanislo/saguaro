@@ -17,7 +17,9 @@
 // host memory underneath, so this is still a CPU test.  Further: copies that will not go through at a park, a restore
 // or a checkpoint (the store says no and changes nothing it cannot finish), and a crash in the middle of a write - the
 // chat's file cut short or one byte garbled at any place, a new store on the folder: the chat comes back whole, older
-// or refused, never wrong.
+// or refused, never wrong.  The pictures' keys: twins opened over the same tokens with different pictures are two
+// chats - neither serves the other's state, a request with no pictures is served by neither, and the keys come back
+// from the file with the chat.
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "gpu_fake.hpp"   // (store-hunt2-144) the fake device backend behind the device seat
@@ -264,6 +266,7 @@ struct Run {
         int64_t hint = 0;
         std::vector<int32_t> fed;
         bool in_sync = true;   // the state equals a fresh read of fed (the test's own figure of it)
+        std::vector<uint64_t> keys;   // (store-hunt2-144 area 4) the pictures' keys the state was read from (empty: text-only)
     };
     std::vector<Chat> chats;
     int64_t next_hint = 1;
@@ -412,8 +415,26 @@ struct Run {
             CHECK(state_of(toy, *x, 0, true), "the opening's bytes");
         }
         a->busy = b->busy = false;
-        chats.push_back({h1, opening, true});
-        chats.push_back({h2, opening, true});
+        // (store-hunt2-144 area 4) the pictures' keys: the same tokens opened twice are two chats when the pictures
+        // differ - each one's state was read from its own pictures, and neither serves the other.  The keys come
+        // from the hints (no draws: the stream stays as it was) and differ, neither a prefix of the other.
+        a->img_keys = {(uint64_t) h1 * 0x9E3779B97F4A7C15ull + 0xA11CEull};
+        b->img_keys = {(uint64_t) h2 * 0x9E3779B97F4A7C15ull + 0xB0Bull};
+        chats.push_back({h1, opening, true, a->img_keys});
+        chats.push_back({h2, opening, true, b->img_keys});
+        // a request that goes on from the opening with b's pictures is b's chat: its own state serves it, never the
+        // other's; one carrying a's pictures and more is a's; one with no pictures is served by neither keyed chat
+        std::vector<int32_t> prompt = opening;
+        prompt.push_back(999999);
+        const conv::Match mb = st->match(prompt, h2, b->img_keys);
+        CHECK(mb.rec == b, "the request with its own pictures is served by its own chat's state");
+        CHECK(mb.rec != a, "two chats with the same tokens and different pictures never share a state");
+        std::vector<uint64_t> more = a->img_keys;
+        more.push_back(0xC0FFEEull);
+        const conv::Match ma = st->match(prompt, h1, more);
+        CHECK(ma.rec == a, "the request carries the opening's pictures and more: it is that chat's continuation");
+        const conv::Match mt = st->match(prompt, h2, {});
+        CHECK(mt.rec != a && mt.rec != b, "a keyed chat's state is not served to a request with no pictures");
     }
 
     void op_open() {
@@ -452,6 +473,7 @@ struct Run {
             CHECK(b->fed == root->fed, "the mounted chat starts at the shared opening");
             CHECK(state_of(toy, *b, 0, false), "the mounted state is a fresh read of the opening's tokens");
             chats.back().fed = b->fed;
+            chats.back().keys = b->img_keys;   // (the shared opening carries no pictures' keys: the mounted chat is text-only)
             return;
         }
         {   // a fork: another chat's history stays its own
@@ -469,7 +491,7 @@ struct Run {
             if (!x) return;   // (no point at pos any more: thinned)
             CHECK(x->fed.size() == (size_t) pos, "the fork holds the opening: %zu of %lld", x->fed.size(), (long long) pos);
             CHECK(state_of(toy, *x, 0, false), "the fork's state is a fresh read of the opening");
-            chats.push_back({h2, x->fed, true});
+            chats.push_back({h2, x->fed, true, x->img_keys});   // (a fork carries its parent's pictures' keys)
             return;
         }
     }
@@ -852,7 +874,7 @@ struct Run {
         std::vector<int32_t> prompt = c.fed;   // a true continuation: the chat's whole history, then new tokens
         prompt.push_back((int32_t) (1 + rng() % 30000));
         if (rng() % 2) prompt.push_back((int32_t) (1 + rng() % 30000));
-        const conv::Match m = st->match(prompt, c.hint);
+        const conv::Match m = st->match(prompt, c.hint, c.keys);   // (area 4) the request carries the chat's pictures' keys
         CHECK(m.rec == r, "the continuation matches the chat it goes on from");
         if (m.rec == r) CHECK(m.reuse == (int64_t) c.fed.size(), "it matches at the chat's whole history: %lld of %zu",
                               (long long) m.reuse, c.fed.size());
@@ -901,10 +923,11 @@ struct Run {
         struct Expected {
             int64_t hint;
             std::vector<int32_t> fed;
+            std::vector<uint64_t> keys;   // (store-hunt2-144 area 4) the pictures' keys the chat carries through the file
         };
         std::vector<Expected> expected;
         for (Chat& c : chats)
-            if (!c.fed.empty()) expected.push_back({c.hint, c.fed});
+            if (!c.fed.empty()) expected.push_back({c.hint, c.fed, c.keys});
         struct Pre {
             bool exists = false;
             size_t fed = 0;
@@ -974,6 +997,9 @@ struct Run {
                 continue;
             }
             CHECK(state_of(toy, *r, 0, false), "the restarted chat's state is a fresh read of its tokens");
+            CHECK(r->img_keys == e.keys,
+                  "the restarted chat carries its own pictures' keys (hint %lld): its file has %zu, the chat %zu",
+                  (long long) e.hint, r->img_keys.size(), e.keys.size());
         }
         sync_chats();
     }
