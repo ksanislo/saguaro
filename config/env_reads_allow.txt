@@ -1592,6 +1592,7 @@ src/ds4/ds4_model.cu	SAGUARO_DS4_HELPER_GB
 src/ds4/ds4_model.cu	SAGUARO_DS4_HELPER_SHARED
 src/ds4/ds4_model.cu	SAGUARO_DS4_HIP_PEER_AR
 src/ds4/ds4_model.cu	SAGUARO_DS4_HOST_FREE
+src/ds4/ds4_model.cu	SAGUARO_DS4_HOST_GIVE_WAY
 src/ds4/ds4_model.cu	SAGUARO_DS4_INDEX_CHECK
 src/ds4/ds4_model.cu	SAGUARO_DS4_INPLACE_TRIM_GB
 src/ds4/ds4_model.cu	SAGUARO_DS4_INPLACE_TRIM_MS
