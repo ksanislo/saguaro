@@ -636,6 +636,8 @@ private:
     sys::RestoreExpect restore_expect_;
     std::unique_ptr<hy4::Lane> lane_;
     std::vector<std::unique_ptr<sys::DirectGgufReader>> ssd_readers_;   // one a shard
+    float* mtp_rd_ = nullptr;   // (host_state: the drafter's rows of a prompt read, mtp_rd_rows_ of them)
+    int mtp_rd_rows_ = 0;
     std::unique_ptr<saguaro::mem::Backend> tier_pins_;   // (the tiers' pinned memory; outlives tier_)
     std::unique_ptr<HostExpertTier> tier_;   // (host_state: the experts' tiers on the shared expert code)
     std::unique_ptr<saguaro::experts::Residency> res_;   // (host_state: the pool's give-way / take-back decided by the shared policy, unit 3 step 3)
