@@ -250,6 +250,11 @@ void StepPipe::feed_runs() {
     }
 }
 
+bool StepPipe::logits_across(int t, float* card) {
+    const float* const from = stage(lanes() - 1).device_logits(t);
+    return from != nullptr && cudaMemcpyAsync(card, from, (size_t) s_.vocab * sizeof(float), cudaMemcpyDeviceToDevice, copy_) == cudaSuccess;
+}
+
 bool StepPipe::logits_down(int t, float* host) {
     strata::core::Verifier& v = stage(lanes() - 1);
 #if defined(SAGUARO_GPU_METAL)
@@ -262,7 +267,7 @@ bool StepPipe::logits_down(int t, float* host) {
 bool StepPipe::land_runs(Window& w, std::string& err) {
     strata::core::Verifier& v = stage(lanes() - 1);
     const OnDevice on(v.device());
-    const size_t row = (size_t) s_.vocab, res = (size_t) s_.residual;
+    const size_t res = (size_t) s_.residual;
     const float* const R = v.final_R_all();
     bool ok = true;
     for (int t = 0, c = 0; t < w.S && ok; ++t) {
@@ -270,8 +275,7 @@ bool StepPipe::land_runs(Window& w, std::string& err) {
         RowRun& r = runs_[(size_t) w.run[t]];
         if (v.nonfinite_in(t) && r.err.empty()) r.err = "non-finite logits (#879) at position " + std::to_string(w.pos[t]);
         if (r.dst != nullptr && (int64_t) w.cell[t] + 1 == r.n)
-            ok = r.on_device ? cudaMemcpyAsync(r.dst, v.device_logits(t), row * sizeof(float), cudaMemcpyDeviceToDevice, copy_) == cudaSuccess
-                             : logits_down(t, r.dst);
+            ok = r.on_device ? logits_across(t, r.dst) : logits_down(t, r.dst);
         if (ok && R != nullptr)
             ok = cudaMemcpyAsync(const_cast<float*>(residuals(w.rows[t])) + (size_t) c * res, R + (size_t) t * res, res * sizeof(float),
                                  cudaMemcpyDeviceToDevice, copy_) == cudaSuccess;
@@ -413,7 +417,7 @@ bool StepPipe::land(Window& w, std::string& err) {
             }
         }
         ok = to.where != sample::Where::kHost
-                 ? cudaMemcpyAsync(dst + w.cell[t] * row, v.device_logits(t), row * sizeof(float), cudaMemcpyDeviceToDevice, copy_) == cudaSuccess
+                 ? logits_across(t, dst + w.cell[t] * row)
                  : logits_down(t, dst + w.cell[t] * row);
         if (ok && R != nullptr)
             ok = cudaMemcpyAsync(const_cast<float*>(residuals(w.rows[t])) + (size_t) c * res, R + (size_t) t * res, res * sizeof(float),

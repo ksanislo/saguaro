@@ -6286,6 +6286,15 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     if (nf_row_ >= 0) nf_pos_ = strata::core::nonfinite_row_pos(nf_row_, pos_b, last_pos0_);
 }
 
+const float* Verifier::device_logits(int t) const {
+#if defined(SAGUARO_GPU_METAL)
+    return strata::core::model_step().window_logits_row(metal_, t);   // (the window's own rows; one memory)
+#else
+    if (next_ != nullptr) return next_->device_logits(t);
+    return head_logits_ == nullptr || t < 0 ? nullptr : head_logits_ + (size_t) t * (size_t) n_vocab_;
+#endif
+}
+
 bool Verifier::copy_logits(int t, float* host) const {
 #if defined(SAGUARO_GPU_METAL)
     return strata::core::model_step().window_copy_logits(metal_, t, host);
