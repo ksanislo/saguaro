@@ -8,8 +8,9 @@ to_host() gives the model-host config that serve/model_host.py starts, from the 
 from: every engine option the config makes is either the host's (a key of the model-host config), the engine's
 own (an environment variable the DS4 engine reads wherever it runs), the host's own way (a note beside it), or
 refused by name - never dropped in silence.  The DeepSeek family's host side is models/ds4 over src/ds4's engine
-(docs/design/DS4-ON-HOST.md, unit 1b done): one card - tensor parallel, several cards, the drafters, the pictures,
-the RAM/SSD expert store and ERNIE's MLA caches are refused by name until their units land.
+(docs/design/DS4-ON-HOST.md, unit 1b done): one card - tensor parallel, several cards, the pictures, the RAM/SSD
+expert store and ERNIE's MLA caches are refused by name until their units land; the drafters are done (ds4-joined
+item 4: --dspark is translated, not refused).
 
 CPU only; no GPU, no engine, no card.
 """
@@ -27,9 +28,14 @@ FAMILY = "ds4"
 CARRIES = b"saguaro-model: carries the DeepSeek family"   # (app/model_host/main.cpp: in a build with SAGUARO_HOST_DS4=ON)
 WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on {PROGRAM} instead'
 
+DRAFT_WIDTH = 15             # (the host's drafting width: the verify window holds kWin = 16 tokens
+                             # (src/ds4/ds4_kernels.cuh:22), so a window carries at most 15 drafts beside the step's
+                             # own token; the host weighs the width it offers by the drafter's block and the
+                             # conversations at once (its draft_width), so this is the cap the config names)
+
 # the host does these in its own way, whatever their value: option -> what stands there instead (one note at the
 # start, never a silent drop).  The value-dependent ones (--dspark, --vision, --tp) are not here: Ds4Port.translate
-# reads their values and refuses the ones the host does not run.
+# reads their values - --dspark's are the host's now (translated), the ones the host does not run are refused.
 HOST_WAY = {
     "--serve": "the host serves",
     "--threads": "the model host does not run the engine's thread lane; its read path prices the prompt chunk at "
@@ -48,7 +54,6 @@ HOST_WAY = {
 
 # refused by name: the host has no part of it, or running it would change what a request does
 REFUSED = {
-    "--dspark-conf": "the model host serves no DeepSeek drafts yet (a later unit)",
     "--mmap-experts": "the model host's plan sizes the experts' RAM store; --mmap-experts is a later unit",
     "--ssd-cache": "the model host's plan sizes the experts' RAM/SSD store; --ssd-cache is a later unit",
     "--ssd-policy": "the model host's plan sizes the experts' RAM/SSD store; --ssd-policy is a later unit",
@@ -82,24 +87,24 @@ REFUSED = {
 # multi-GPU AMD box, which this port refuses by name anyway - the key is named here too, never dropped
 REFUSED_ENV = ("SAGUARO_DS4_EP",)
 
-# read by saguaro-ds4's own serve loop alone: the host keeps its own conversation store beside the model
-IGNORED_ENV = frozenset({"SAGUARO_DS4_SLOT_DIR", "SAGUARO_DS4_SLOT_KEEP"})
+# read by saguaro-ds4's own serve loop alone: the host keeps its own conversation store beside the model's, and
+# weighs the width it offers by the drafts' probabilities and acceptance rates (its DraftWidth) - so
+# SAGUARO_DS4_DRAFT_COST, the old program's width policy, is named here too, never dropped
+IGNORED_ENV = frozenset({"SAGUARO_DS4_SLOT_DIR", "SAGUARO_DS4_SLOT_KEEP", "SAGUARO_DS4_DRAFT_COST"})
 
 
 class Ds4Port(host_port.Port):
     """DeepSeek's reading of the shared shape (host_port.Port): one card (the host's DeepSeek runs on one until
-    its several-cards unit), no drafters, no pictures, no ERNIE."""
+    its several-cards unit), its drafters (translated), no pictures, no ERNIE."""
 
     def translate(self, cfg: dict, opts: dict, env: dict, var, way: list) -> tuple[dict, list]:
         inst = cfg.get("installer") or {}
         if str(inst.get("ds4_quant") or inst.get("quant") or "").lower().startswith("ernie"):
             self.refuse("ERNIE-5.5's MLA caches are not on the model host yet")
         ds = self.take(opts, "--dspark")
-        if ds is not None:
-            if str(ds).lower() == "none":
-                way.append("--dspark none: the model host serves no DeepSeek drafts: none run")
-            else:
-                self.refuse(f"--dspark {ds} is not served by the model host: its drafters are a later unit")
+        if self.take(opts, "--dspark-conf") is not None:
+            way.append("--dspark-conf: the host has no confidence floor to set; its DraftWidth weighs the width it "
+                       "offers by the drafts' own probabilities and acceptance rates")
         vis = self.take(opts, "--vision")
         if vis is not None:
             if str(vis).lower() == "off":
@@ -116,6 +121,27 @@ class Ds4Port(host_port.Port):
         updates = self.base(cfg, opts, way)
         if len(updates["devices"]) > 1:
             self.refuse("the model host runs DeepSeek on one card yet; several cards are a later unit")
+        # (ds4-joined-144 item 4: drafting - the host does it, so it is translated, not refused.  The old program's
+        # --dspark has three values (src/ds4/ds4_main.cpp:5406-5411): none (o.dspark false - not even loaded), off
+        # (loaded, spec off - nothing drafts it), on (loaded and drafting).  The host loads its drafter with the
+        # pack's env SAGUARO_DS4_HOST_DRAFT (models/ds4/ds4_pack.hpp's host_draft_on: the drafter's rings and
+        # weights are planned with it) and offers drafts only with the config's "draft" above 0
+        # (host_loop.cpp:175-177), so the three values map one to one: on -> the env and the window's width;
+        # off -> the env alone (loaded, nothing offered); none -> neither.  The old program drafted across
+        # --parallel's rows too (ds4_main.cpp:446), as the host does across its conversations.)
+        if ds is not None:
+            v = str(ds).lower()
+            if v == "none":
+                way.append("--dspark none: the host plans no drafter for this config: none run")
+            else:
+                env["SAGUARO_DS4_HOST_DRAFT"] = "1"
+                if v == "off":
+                    way.append("--dspark off: the host loads the drafter and offers nothing from it (the old "
+                               "program's off: loaded, nothing drafts)")
+                else:
+                    updates["draft"] = DRAFT_WIDTH
+                    way.append(f"--dspark on: the host drafts at the verify window's width (up to {DRAFT_WIDTH} of "
+                               f"the {DRAFT_WIDTH + 1} tokens a window holds; its own policy weighs the width)")
         return updates, []
 
 
