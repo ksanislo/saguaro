@@ -6,6 +6,7 @@
 
 #include "ik2_lookup.hpp"
 #include "ik2_spark.hpp"
+#include "ik2_tower.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -45,6 +46,18 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     // at the load's cells; the chats' growth takes the rest back through give_way / take_back)
     c.keep_now = (size_t) host_keep(s, 0, load_cells(ctx_), cfg_.parallel);
     if (!ram_for_experts(cfg_, geo_, s, err)) return Status::fail("ik2: " + err);   // (before the card takes any weights)
+    // (ik2-pictures-144: the picture reader (ik2_tower.hpp) - nothing starts here (Q9): the tower is built at
+    // the bind, a missing file named there, and the program starts at the first encode.  Before the engine's
+    // load, as QFN's (qfn_model.cpp:94): the loan is already counted in the plan (ik2_spec.hpp's vision fact).)
+    if (!cfg_.mmproj.empty()) {
+        Ik2Tower::Config tc;
+        tc.exe = cfg_.vision_exe, tc.mmproj = cfg_.mmproj, tc.n_embd = geo_.c.C, tc.loan = kVisionLoan;
+        try {
+            tower_ = std::make_unique<Ik2Tower>(tc);
+        } catch (const std::exception& e) {
+            return Status::fail(std::string("ik2: ") + e.what());
+        }
+    }
     if (tp_ == 1) {
         if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
             c.cache_gb = (double) cfg_.cache_slots[0] * (double) s.placement->devices[0].cache_slot_bytes / 1073741824.0;
@@ -302,6 +315,10 @@ spec::ModelDrafter* Ik2Model::drafter() {
 #endif
     return lookup_.get();
 }
+
+// (ik2-pictures-144) the host's picture step asks it between encodes (model.hpp's Model::tower()); null
+// without the config's mmproj - the family serves text only, as before this unit.
+vision::Tower* Ik2Model::tower() { return tower_.get(); }
 
 bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
                      const std::function<uint64_t()>& available) {
