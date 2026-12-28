@@ -36,8 +36,19 @@ static void open_queues(int dev) {
 #include <string>
 
 int main(int argc, char** argv) {
-#if defined(SAGUARO_QFN_HOST_ENGINE)   // (serve/qfn_host.py looks for this line in the program: it serves Qwen's configs)
-    if (argc == 2 && std::string(argv[1]) == "--engines") return std::puts("saguaro-model: carries the QFN engine") < 0;
+#if defined(SAGUARO_QFN_HOST_ENGINE) || defined(SAGUARO_HOST_LING)
+    // (serve/qfn_host.py and serve/families/ling.py look for these lines in the program - they read the file, they
+    //  never run it; --engines is for a person asking what this build carries)
+    if (argc == 2 && std::string(argv[1]) == "--engines") {
+        int bad = 0;
+#if defined(SAGUARO_QFN_HOST_ENGINE)   // (it serves Qwen's configs)
+        bad |= std::puts("saguaro-model: carries the QFN engine") < 0;
+#endif
+#if defined(SAGUARO_HOST_LING)   // (models/ling over src/ling's engine: it serves Ling-3.2-air's configs)
+        bad |= std::puts("saguaro-model: carries the Ling family") < 0;
+#endif
+        return bad;
+    }
 #endif
 #if !defined(SAGUARO_GPU_METAL)   // (no Metal kernels: its CPU ones cannot read the GPU's addresses)
     nemochonk::model::register_nemochonk();
