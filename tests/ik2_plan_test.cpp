@@ -274,6 +274,67 @@ int main() {
                "the 64K card row's floor is above what it left free");
     }
 
+    {   // ik2-give (unit 3, step 5): the offload tier's give / take arithmetic - which pool, how many whole
+        // units, the new n, the floor.  Two pools of different slot sizes (the design's "two pools of different
+        // slots"): the small-slot pool with the most slots over the floor gives first; a want above zero gives
+        // one unit more than the want needs; nothing drops under the floor; the gives and the takes back sum to
+        // the first size.
+        const size_t MiB = (size_t) 1 << 20;
+        const size_t unit = 64 * MiB;   // (the pool range's unit: memory leaves in whole units)
+        using P = ik2plan::GivePool;
+        std::vector<P> pools = {
+            {100, 40 * MiB, unit, 4032 * MiB, 4032 * MiB, 100, 12},   // (100 x 40 MiB, mapped 63 units)
+            {50, 56 * MiB, unit, 2816 * MiB, 2816 * MiB, 50, 12},     // (50 x 56 MiB, mapped 44 units)
+        };
+        expect(ik2plan::tier_give_plan(pools, 0).empty(), "no want, no give");
+        const auto g1 = ik2plan::tier_give_plan(pools, 1);
+        expect(g1.size() == 1 && g1[0].pool == 0 && g1[0].units == 1, "a want above zero gives one unit, from the pool with the most over the floor");
+        expect(g1[0].n_new == 99 && g1[0].mapped_new == 4032 * MiB - unit && g1[0].delta == unit,
+               "the new n is the whole slots below the new end");
+        const auto g2 = ik2plan::tier_give_plan(pools, 4000 * MiB);
+        expect(g2.size() == 2 && g2[0].pool == 0 && g2[1].pool == 1, "the walk: the most slots over the floor first, then the next");
+        expect(g2[0].units == 55 && g2[0].n_new == 12 && g2[0].mapped_new == 512 * MiB && g2[0].delta == 55 * unit,
+               "the first pool gives to its floor: 55 units, 12 slots left");
+        expect(g2[1].units == 8 && g2[1].n_new == 41 && g2[1].delta == 8 * unit, "the rest from the second pool");
+        const auto g3 = ik2plan::tier_give_plan(pools, (size_t) 100 << 30);
+        expect(g3.size() == 2 && g3[0].units == 55 && g3[1].units == 33,
+               "a want past what the tier holds: every unit down to the floors, no more");
+        expect(g3[1].n_new == 12 && g3[1].mapped_new == 704 * MiB, "and the second pool stops at its floor too");
+        for (const auto& st : {g1, g2, g3})
+            for (const auto& s : st) {
+                expect(s.n_new >= pools[(size_t) s.pool].floor, "never under the floor (cache_min_slots)");
+                expect(s.units * unit == s.delta && s.mapped_new % unit == 0, "whole units only");
+            }
+        std::vector<P> at_floor = pools;
+        at_floor[0].n = 12;
+        expect(ik2plan::tier_give_plan(at_floor, (size_t) 100 << 30).size() == 1, "a pool at its floor gives nothing");
+        // (the round trip: the gives above applied, then the takes back - every pool at its first mapped size
+        // and its first slot count, the sum of the deltas the bytes really moved)
+        std::vector<P> after = pools;
+        size_t given = 0;
+        for (const auto& s : g2) {
+            after[(size_t) s.pool].mapped = s.mapped_new;
+            after[(size_t) s.pool].n = s.n_new;
+            given += s.delta;
+        }
+        const auto t2 = ik2plan::tier_take_plan(after, given);
+        size_t taken = 0;
+        bool whole = true;
+        for (const auto& s : t2) {
+            whole &= s.mapped_new == pools[(size_t) s.pool].first_mapped && s.n_new == pools[(size_t) s.pool].n_first;
+            taken += s.delta;
+        }
+        expect(whole && taken == given, "the takes back sum to the first size: every pool whole again");
+        const auto t1 = ik2plan::tier_take_plan(pools, given);   // (nothing given: nothing to take)
+        expect(t1.empty(), "a tier at its load's size takes nothing back");
+        std::vector<P> one_below = pools;
+        one_below[0].mapped -= unit;
+        one_below[0].n = 99;
+        const auto tb = ik2plan::tier_take_plan(one_below, unit);
+        expect(tb.size() == 1 && tb[0].pool == 0 && tb[0].mapped_new == 4032 * MiB && tb[0].n_new == 100,
+               "a take commits a pool back to its first size and its slots");
+    }
+
     std::printf("ik2_plan_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }
