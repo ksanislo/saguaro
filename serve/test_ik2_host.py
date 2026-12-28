@@ -131,7 +131,6 @@ class Ik2Host(unittest.TestCase):
             for args, env, word in (
                     (ARGS + ["--drafting", "maybe"], {}, "--drafting"),
                     (ARGS + ["--spec", "/m/spec.gguf"], {}, "--spec"),
-                    (ARGS + ["--kv-streaming", "on"], {}, "--kv-streaming"),
                     (ARGS + ["--kv-resident", "8"], {}, "--kv-resident"),
                     (ARGS, {"SAGUARO_IK2_KV": "q4"}, "SAGUARO_IK2_KV"),
                     (ARGS, {"SAGUARO_IK2_EP": "1"}, "SAGUARO_IK2_EP"),
@@ -144,6 +143,31 @@ class Ik2Host(unittest.TestCase):
                 self.assertIn(word, why)
                 with self.assertRaisesRegex(ValueError, word):
                     ik2.served({**mine, "env": env | {ik2.SWITCH: "1"}}, args)
+
+    def test_kv_streaming_goes_as_the_host_asks_it(self):
+        # (ik2-kvstream-144 unit 5: --kv-streaming is translated, not refused - the host slides its own K/V window
+        # (the family's kv_global is Tier::both, the engine reads the host rows through its staging pair); the
+        # window is the host's own rule's (resolve_window), the flag does not size it.  The window is one card's:
+        # a pair runs tensor parallel, where the engine refuses --kv-streaming on, so a pair refuses it by name.
+        #  More than one socket pair (mangonel's four cards) never streams in lockstep: the card count refuses it.)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ik2, "HOST_DEFAULT", True):
+            cfg = toy_host(d)
+            for v in ("on", "auto", "off"):
+                out = self.convert(cfg, ARGS + ["--kv-streaming", v])
+                self.assertTrue(any("--kv-streaming" in n and "window" in n for n in out["host_notes"]))
+                self.assertNotIn("kv_window", out)          # (the host's own rule sizes the window, not the flag)
+                line = model_host.host_args(out)
+                self.assertNotIn("--kv-window", line)
+            pair = {**cfg, "gpu": [0, 1]}
+            pair_args = ARGS[:1] + ARGS[1:2] + ["--gpus", "2", "--chunk", "8192", "--threads", "8", "--drafting", "off"]
+            with self.assertRaisesRegex(ValueError, "one card"):
+                self.convert(pair, pair_args + ["--kv-streaming", "on"])
+            tp_args = ARGS[:1] + ARGS[1:2] + ["--tp", "2", "--kv-streaming", "on"]
+            with self.assertRaisesRegex(ValueError, "one card"):
+                self.convert(pair, tp_args)
+            four = ARGS[:1] + ARGS[1:2] + ["--gpus", "4"] + ["--kv-streaming", "on"]
+            with self.assertRaisesRegex(ValueError, "one or two cards"):
+                self.convert(cfg, four)
 
     def test_pictures_go_as_the_host_asks_them(self):
         # (ik2-pictures-144 item 3: the config's "vision" entry is translated, not refused - mmproj +

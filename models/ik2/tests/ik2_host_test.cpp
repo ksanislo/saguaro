@@ -1,5 +1,6 @@
 // models/ik2/tests/ik2_host_test.cpp - the family over the synthetic model (tests/ik2_synth_model.hpp): the geometry, the
 // declared parts against the engine's sizes, the visits' addresses inside the parts, the placement, the refusals. No GPU.
+#include "../../../app/model_host/host_plan.hpp"
 #include "../../../app/model_host/host_ram.hpp"
 #include "../../../tests/ik2_synth_model.hpp"
 #include "ik2/ik2_model.hpp"
@@ -76,9 +77,43 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
         expect(apart, "no two pieces overlap");
     }
     expect(fam::visit_states(g, tp, ctx, kv, cells + 1, err).empty() && has(err, "positions"), "a call past the region is refused");
+    // (ik2-kvstream-144) a split is the K/V window: accepted - the host tier's rows ride with the visit (hk / hv),
+    // the card's pointer sits split rows before its run (pointer + q * row is position q for every q); a window
+    // without its host tier is refused, and so is a window under a pair (the window is one card's)
     pv[0].split = 1;
-    expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "host memory"), "host rows are refused");
-    pv[0].split = 0, pv[3].vram.dev = 7;   // (draft_rec: a part the visits' records live in, on another card)
+    err.clear();
+    expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, tp == 1 ? "host tier" : "one card"),
+           "a window without its host tier is refused");
+    if (tp == 1) {
+        const int64_t hcells = 8, split = 3;
+        const StatePart& kp0 = s.state[0];
+        std::vector<uint8_t> hmem((size_t) kp0.bytes_per_cell * (uint64_t) hcells);
+        pv[0].split = split;
+        pv[0].host = {hmem.data(), hmem.size(), hcells, -1};
+        err.clear();
+        const auto wst = fam::visit_states(g, tp, ctx, KvView{pv}, split + cells, err);
+        expect(wst.size() == (size_t) g.c.n_visit && err.empty(), "the windowed visits are laid out");
+        int full = 0;
+        for (int v = 0; v < g.c.n_visit && !wst.empty(); ++v) {
+            const auto& x = wst[(size_t) v];
+            if (!g.sliding(v)) {
+                const uint8_t* base = mem[0].data();
+                expect(x.cap == (int) (split + cells) && x.split == (int) split, "the window's cap and split");
+                expect((const uint8_t*) x.k == base + (size_t) ((int64_t) (2 * full) * cells - split) * (int64_t) row,
+                       "the window's card pointer sits split rows before its run");
+                expect((const uint8_t*) x.v == (const uint8_t*) x.k + (size_t) cells * row, "the window's V run");
+                expect((const uint8_t*) x.hk == hmem.data() + (size_t) (2 * full) * hcells * row, "the window's host K run");
+                expect((const uint8_t*) x.hv == (const uint8_t*) x.hk + (size_t) hcells * row, "the window's host V run");
+                ++full;
+            } else expect(x.split == 0 && x.hk == nullptr, "a sliding visit has no window");
+        }
+        pv[0].split = 0, pv[0].host = {};
+    } else {
+        err.clear();
+        expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "one card"), "a window under a pair is refused");
+    }
+    pv[3].vram.dev = 7;   // (draft_rec: a part the visits' records live in, on another card)
+    err.clear();
     expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "card"), "a part on another card is refused");
     pv[3].vram.dev = 0;
 }
@@ -381,8 +416,55 @@ int main() {
     expect(d0.weight_bytes == g.dense_bytes && d0.cache_slots == 4 * 3, "one card: the dense weights, the experts as a cache");
     expect((uint64_t) d0.cache_slots * d0.cache_slot_bytes >= g.expert_bytes && d0.host_bytes == fam::pinned_bytes(g), "the slots hold them all");
     expect(s.placement->expert_ram_bytes == g.expert_bytes + 12 * 4096 && s.placement->expert_ram_whole, "the RAM they would take: all of them");
-    expect(s.placement->logits_dev == 0 && s.caps.drafts.empty() && !s.caps.images && !s.caps.kv_host_tier, "nothing unfinished is declared");
+    expect(s.placement->logits_dev == 0 && s.caps.drafts.empty() && !s.caps.images && s.caps.kv_host_tier,
+           "nothing unfinished is declared (the K/V host tier is: ik2-kvstream-144)");
     check_views(g, s, 1, 4096, 100);
+    // (ik2-kvstream-144, unit 5: the K/V window. With it (cfg.kv_window > 0, one card): kv_global is the host's
+    // windowed part (Tier::both), the work buffers book the engine's staging pair, host_keep counts the window's
+    // cells, and the plan books the window's cells on the card and the whole K/V in the pinned host tier - once,
+    // at the load. Without it (the default): kv_global stays Tier::vram and every figure is as before this unit.)
+    {
+        ModelConfig wc = cfg;
+        wc.kv_window = 1024;
+        const ModelSpec ws = fam::describe(g, wc);
+        expect(ws.state[0].tiers == Tier::both && ws.state[0].bytes_per_cell == s.state[0].bytes_per_cell &&
+                   ws.state[0].blocks == s.state[0].blocks && ws.state[0].dev == 0,
+               "the window on: kv_global is the host's windowed part, the same bytes a cell");
+        bool rest = ws.state.size() == s.state.size();
+        for (size_t i = 1; rest && i < ws.state.size(); ++i)
+            rest = ws.state[i].tiers == s.state[i].tiers && ws.state[i].bytes_per_cell == s.state[i].bytes_per_cell &&
+                   ws.state[i].fixed_bytes == s.state[i].fixed_bytes;
+        expect(rest, "the window on: every other part is as before");
+        const uint64_t KD = (uint64_t) g.c.KV * g.c.D, el = (uint64_t) fam::kv_value_bytes();
+        expect(fam::work_bytes(g, 4096, 1, false, 1024) == fam::work_bytes(g, 4096, 1, false, 0) + 2 * 4096 * KD * el,
+               "the window on: the staging pair (one visit's K and V over the context) is booked in the work buffers");
+        expect(fam::host_keep(ws, 0, 4096, 1, 1024) < fam::host_keep(ws, 0, 4096, 1, 0) &&
+                   fam::host_keep(s, 0, 4096, 1) == fam::host_keep(s, 0, 4096, 1, 0),
+               "the window on: the engine keeps the window's cells free, not the context's; off: as before");
+        // the plan (host_plan.hpp's card_demand): the window's cells on the card, the whole K/V in the pinned total
+        saguaro::mem::ModelDemand q0, q1;
+        expect(saguaro::app::card_demand(s, {0}, 1, 1, &q0, 4096, 0).empty(), "the plan without a window");
+        expect(saguaro::app::card_demand(ws, {0}, 1, 1, &q1, 4096, 1024).empty(), "the plan with the window");
+        expect(q1.kv_resident_cells == 1024 && q1.device_window_bytes_per_token.size() == 1 &&
+                   q1.device_window_bytes_per_token[0] == s.state[0].bytes_per_cell &&
+                   q1.device_pinned_bytes_per_token[0] == s.state[0].bytes_per_cell &&
+                   q1.kv_bytes_per_token == q0.kv_bytes_per_token + s.state[0].bytes_per_cell,
+               "the window on: the window's cells and the RAM part are booked once");
+        expect(q0.device_window_bytes_per_token.empty() && q0.device_pinned_bytes_per_token.empty() &&
+                   q0.device_kv_bytes_per_token[0] == s.state[0].bytes_per_cell && q0.kv_resident_cells == 0,
+               "the window off: every cell in VRAM, as before this unit");
+        // a window at or past the context is no window (host_main.cpp's fit_plan zeroes it): the plan as before
+        ModelConfig wide = cfg;
+        wide.kv_window = 4096;
+        expect(fam::describe(g, wide).state[0].tiers == Tier::vram, "a window at the context: no window, all in VRAM");
+        // the pair: the window is one card's - a pair runs tensor parallel, where the old engine refuses --tp with
+        // --kv-streaming on (ik2_main.cu:12486)
+        ModelConfig pc = cfg;
+        pc.devices = {0, 1}, pc.kv_window = 1024;
+        fam::Geometry g2 = g;
+        g2.c.H = 16;
+        expect(fam::describe(g2, pc).state[0].tiers == Tier::vram, "a pair keeps kv_global in VRAM (streaming is one card's)");
+    }
     // (ik2-pictures-144 step 1: the vision fact - where the config names the mmproj the declaration carries the
     // picture reader's loan (kVisionLoan, the T4 measurement docs/INKLING2.md's section 10 keeps) and the seat's
     // worst case (kPictureTokens), served on the card; the host's picture_facts keeps it and the planner counts
