@@ -255,6 +255,8 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     on = lambda k: _int(var(k)) != 0  # noqa: E731
     if not isinstance(load.get("--native"), str):
         raise ValueError("the config's args have no --native: the model host reads the GGUF")
+    if sys.platform == "darwin":
+        load.setdefault("--kv", "int8")   # (the Metal window's only one: a Mac's config does not name it)
     if load.get("--kv", "fp16") != "int8":
         raise ValueError(f"the model host keeps Qwen's K/V as int8, this config asks for {load.get('--kv', 'fp16')} (--kv)")
     for k in ("--pack", "--expert-profile"):

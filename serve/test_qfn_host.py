@@ -61,6 +61,16 @@ class QfnHost(unittest.TestCase):
             self.assertEqual("--suffix-draft" in load["args"], "--suffix-draft" in more)
             self.assertEqual(load["args"][load["args"].index("--spec") + 1], "3", more)   # (the drafter's own width, as configured)
 
+    def test_a_mac_config_names_no_kv(self):
+        bare = [x for i, x in enumerate(ARGS) if x != "--kv" and (i == 0 or ARGS[i - 1] != "--kv")]
+        with mock.patch.object(sys, "platform", "darwin"):
+            args = self.convert(config(), bare)[1]["args"]
+            self.assertEqual(args[args.index("--kv") + 1], "int8")
+            with self.assertRaisesRegex(ValueError, "--kv"):
+                self.convert(config(), ARGS + ["--kv", "fp16"])
+        with mock.patch.object(sys, "platform", "linux"), self.assertRaisesRegex(ValueError, "--kv"):
+            self.convert(config(), bare)
+
     def test_a_chat_at_rest(self):
         keys = {"SAGUARO_ELASTIC_IDLE": "1", "SAGUARO_ELASTIC_SLOTS": "1", "SAGUARO_ELASTIC_SLOTS_GIVE": "1"}
         for env, want in ((keys | {"SAGUARO_ELASTIC_IDLE_S": "300"}, 300.0), (keys, 120.0), ({}, None),
