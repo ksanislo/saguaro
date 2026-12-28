@@ -149,11 +149,61 @@ static void meta_guard() {
     (void) none;
 }
 
+// ---- the draft's hold on the conversation's rope level -----------------------------------------------------------------
+
+// REVIEW-RESULT-ling-draft-144 finding 1, the other half: bind_row() sets a SECOND in-call sentinel - when the call
+// turns the rows it marks the conversation's rope level kMixed over [0, pos) - and run() puts both back while
+// draft_row() and keep() put back neither, so an elastic-YaRN chat died exactly at the trained-context crossing:
+// the step whose row stands at pos == ctx_train has draft_row bind first, turn the rows, leave kMixed standing, and
+// the same step's decode refuses the chat (bind_row reads kMixed and fails).  RopeGuard is that put-back; this pins
+// the span it covers and that it runs on every exit, a failure included.  The engine's own turning needs a card.
+static void rope_guard() {
+    std::vector<uint8_t> levels(64, (uint8_t) lg::kPlain);
+    sm::PartView rope;
+    rope.host.base = levels.data();
+    rope.host.bytes = levels.size();
+    std::vector<sm::PartView> parts{rope};
+    sm::KvView kv{parts};
+    lg::PartIndex ix;
+    ix.rope = 0;
+    // a call that turned the rows: the mark stands inside it, and the level the engine is at goes back over [0, pos)
+    lg::set_row_level(ix, kv, 0, 64, lg::kMixed);
+    CHECK(lg::row_level(ix, kv, 40) == lg::kMixed);
+    {
+        lg::RopeGuard g{&ix, &kv, true, 40, [] { return true; }};   // (the engine crossed: YaRN)
+        CHECK(lg::row_level(ix, kv, 40) == lg::kMixed);
+    }
+    CHECK(lg::row_level(ix, kv, 40) == lg::kYarn);
+    CHECK(levels[0] == (uint8_t) lg::kYarn && levels[39] == (uint8_t) lg::kYarn);
+    CHECK(levels[40] == (uint8_t) lg::kMixed);   // (the span bind_row() marked is exactly [0, pos), no wider)
+    // a failed draft puts it back too: the answer goes on without drafts, and the step's decode is not refused
+    lg::set_row_level(ix, kv, 0, 64, lg::kMixed);
+    try {
+        lg::RopeGuard g{&ix, &kv, true, 40, [] { return false; }};
+        throw std::runtime_error("the draft failed");
+    } catch (...) {
+    }
+    CHECK(lg::row_level(ix, kv, 40) == lg::kPlain);
+    // a call that did not turn the rows marks nothing, so it puts nothing back either
+    lg::set_row_level(ix, kv, 0, 64, lg::kYarn);
+    {
+        lg::RopeGuard g{&ix, &kv, false, 40, [] { return false; }};
+    }
+    CHECK(lg::row_level(ix, kv, 40) == lg::kYarn);
+    // a conversation with no rope part (the context is within the trained one): nothing to put back, nothing to read
+    lg::PartIndex plain;
+    sm::KvView none{};
+    lg::RopeGuard g{&plain, &none, true, 40, [] { return true; }};
+    (void) g;
+    CHECK(lg::row_level(plain, none, 40) == lg::kPlain);
+}
+
 int main() {
     window_rules();
     window_log();
     drafter();
     meta_guard();
+    rope_guard();
     std::printf("ling_draft_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
