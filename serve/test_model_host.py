@@ -5,7 +5,9 @@ MODEL_HOST_TEST_TOY names the binary (ctest sets it: host_e2e_py); without it th
 Checked: greedy equals the toy's reference (toy_greedy, mirrored below), with drafting too; two requests at once;
 a cancel ends its request and the host goes on; a continuation reuses the history; park + restore (resident 1);
 the session dir across a restart; the server's chat completions, streaming and not, equal, two at once, and an
-early-closed stream.
+early-closed stream; and - driver-hunt-144 - a seeded random stress of the driver under disorder (clients that
+leave at any moment, a full queue, a host unloaded, ended or writing half a line), with the three driver faults
+the stress must see (HostStressFaultTest).
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ import io
 import json
 import math
 import queue
+import random
 import os
 import socket
 import re
@@ -702,6 +705,386 @@ class HostPicturesTest(unittest.TestCase):
         self.assertEqual(plan("toy-pic", *mm)["pools"]["vision_loan_bytes"], 0)      # the tower runs on the CPU
         self.assertEqual(plan("toy-pic-card")["pools"]["vision_loan_bytes"], 0)      # the config names no mmproj
         self.assertEqual(plan("toy")["pools"]["vision_loan_bytes"], 0)
+
+
+# ---- driver-hunt-144: the server's side of the model host under a seeded random mix --------------------------
+#
+# host_stress_test.cpp stresses the host's loop from the inside; this stresses serve/model_host.py from the
+# client's side: 1-16 clients over the toy host, streaming and not, each leaving at its moment (before the
+# first token, in the middle, after the last), stops, a tool turn's continuation, pictures, a full queue, a
+# host unloaded or ended while answers run, a slow host, a host that ends mid-answer or writes half a line.
+# After every round: every request had exactly one end, a whole answer equals the toy's text (a leave's is a
+# prefix of it), no thread or slot stays taken, and the next request works.  A failing seed prints its seed
+# (MODEL_HOST_TEST_STRESS_SEEDS widens the fixed set); HostStressFaultTest proves the round sees the three
+# driver faults (PLAN-driver-hunt-144 step 2).
+
+STRESS_SEEDS = tuple(range(1, 10))     # the suite's fixed set, under 20 s; seed 9 is the leak's stage (below)
+STRESS_DEADLINE_S = 10.0               # a client's join bound: one past it is a hung request, the round's first failure
+STRESS_LEAK_SEED = 9                   # not drawn: the fixed set's leak stage (a slow host, one row, long tails)
+
+
+def stress_seeds():
+    """The seeds the suite runs: MODEL_HOST_TEST_STRESS_SEEDS names them ("12" or "1-40", off-suite runs)."""
+    spec = os.environ.get("MODEL_HOST_TEST_STRESS_SEEDS")
+    if not spec:
+        return STRESS_SEEDS
+    out = []
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.extend(range(int(a), int(b) + 1))
+        elif part:
+            out.append(int(part))
+    return tuple(out)
+
+
+def stress_spec(label, prompt, max_new, behavior, stop_ids, k=0, stream=True, logprobs=False, conv=None,
+                rank=None, blob=None, extra=(), max_new2=0):
+    """One client's request as the round checks it: `behavior` says when the client leaves; `want` the toy's
+    answer the round holds it to - whole for a client that stays (full / follow / close_after), a prefix for
+    one that leaves mid-answer (cancel_early / cancel_mid / close_mid)."""
+    stop = tuple(stop_ids)
+    if behavior in ("full", "follow", "close_after"):
+        kind, want = "full", toy_greedy(prompt, max_new, stop)
+    else:
+        kind, want = "prefix", toy_greedy(prompt, min(max_new, 1100), stop)
+    return {"label": label, "prompt": list(prompt), "max_new": max_new, "behavior": behavior, "k": k,
+            "stream": stream, "logprobs": logprobs, "conv": conv, "rank": rank, "blob": blob,
+            "extra": list(extra), "max_new2": max_new2, "kind_check": kind, "want": want,
+            "stop_ids": stop, "blob_path": None}
+
+
+def _stress_blob(path, start, color):
+    """An IMG1 blob (HostPicturesTest.write_img1's): one 2x2 picture of one colour at `start`."""
+    import struct
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4si", b"IMG1", 1))
+        f.write(struct.pack("<qii", start, 2, 2))
+        f.write(bytes([color]) * 12)
+
+
+def draw_plan(rng, seed):
+    """One seed's scenario: the engine's pack, the clients' mix and a mid-round disorder.  Every draw is a
+    legitimate scenario - the round must hold for all of them."""
+    if seed % 7 == 5:
+        flavor = "fake-half" if seed % 2 else "fake-ends"
+    else:
+        slow, pic = seed % 4 == 3, seed % 5 == 2
+        flavor = "toy-slow-pic" if slow and pic else "toy-slow" if slow else "toy-pic" if pic else "toy"
+    chaos = None
+    if not flavor.startswith("fake-"):
+        r = rng.random()
+        if r < 0.25:
+            chaos = "unload"
+        elif r < 0.5:
+            chaos = "ends"
+        if chaos:
+            flavor = {"toy": "toy-slow", "toy-pic": "toy-slow-pic"}.get(flavor, flavor)
+    fake = flavor.startswith("fake-")
+    parallel = 1 if fake else rng.randint(1, 3)
+    draft = 0 if flavor.endswith("pic") else rng.randint(0, 3)
+    n = rng.randint(1, 3) if fake else rng.randint(1, 6) if flavor.startswith("toy-slow") else rng.randint(1, 16)
+    draws = []
+    for i in range(n):
+        if flavor.endswith("pic") and rng.random() < 0.4:
+            head = [rng.randrange(250) for _ in range(rng.randint(4, 12))]
+            prompt = head + [250] * 4 + [rng.randrange(250) for _ in range(rng.randint(1, 8))]
+            blob = {"start": len(head), "color": rng.randrange(1, 256)}
+        else:
+            prompt = [rng.randrange(250) for _ in range(rng.randint(4, 32))]
+            blob = None
+        behavior = rng.choices(("full", "follow", "cancel_mid", "close_mid", "cancel_early", "close_after"),
+                               weights=(30, 15, 15, 15, 10, 15))[0]
+        if behavior in ("full", "follow", "close_after"):
+            max_new, k = rng.randint(1, 40), 0
+        elif behavior == "cancel_early":
+            max_new, k = rng.choice((rng.randint(1, 40), 1 << 20)), 0
+        else:
+            max_new = rng.choice((rng.randint(1, 40), rng.randint(100, 400), 1 << 20))
+            k = rng.randint(1, min(max_new, 30))
+        conv = (seed * 100 + i) if behavior == "follow" and rng.random() < 0.5 else None
+        draws.append({"prompt": prompt, "blob": blob, "behavior": behavior, "max_new": max_new, "k": k,
+                      "stream": rng.random() < 0.5, "conv": conv,
+                      # (the fake hosts write no blp rows - a logprobs request against them is the driver's
+                      #  refusal of a host that does not write its rows, tested in FakeHostTest, not here)
+                      "logprobs": not flavor.startswith("fake-")
+                      and behavior in ("full", "follow") and rng.random() < 0.15,
+                      "extra": [rng.randrange(250) for _ in range(rng.randint(1, 4))],
+                      "max_new2": rng.randint(1, 20)})
+    stop_ids = ()
+    if rng.random() < 0.4:
+        # a stop token: often the first token of one client's answer (the stop lands at the answer's very
+        # start), else a token from the vocabulary (the answer runs to its length, or the context's end)
+        first = toy_greedy(draws[rng.randrange(n)]["prompt"], 1)[0]
+        stop_ids = (first,) if rng.random() < 0.6 else (rng.randrange(250),)
+    clients = [stress_spec(f"client{i}", dr["prompt"], dr["max_new"], dr["behavior"], stop_ids, k=dr["k"],
+                           stream=dr["stream"], logprobs=dr["logprobs"], conv=dr["conv"],
+                           rank=rng.randint(1, 9) if dr["conv"] else None, blob=dr["blob"],
+                           extra=dr["extra"], max_new2=dr["max_new2"])
+               for i, dr in enumerate(draws)]
+    return {"flavor": flavor, "parallel": parallel, "draft": draft, "stop_ids": stop_ids,
+            "chaos": chaos, "clients": clients}
+
+
+def _stress_leak_plan():
+    """The leak's stage (STRESS_LEAK_SEED): a slow host over one row and four clients that leave mid-answer
+    with tails long enough to decode for seconds.  A driver that leaks a slot - no bstop on an early leave -
+    holds each row for its whole tail, so the round's deadline sees them; healthy, each leave bstops at its
+    token and the round passes in a fraction of a second."""
+    clients = [stress_spec(f"client{i}", [(97 + i * 11 + j * 3) % 250 for j in range(8)], 1 << 20,
+                           "cancel_mid", (), k=5)
+               for i in range(4)]
+    return {"flavor": "toy-slow", "parallel": 1, "draft": 0, "stop_ids": (), "chaos": None,
+            "clients": clients}
+
+
+STRESS_FAKE_HOST = r'''#!@PY@
+# The stress's stand-in host (host-logprobs-142's FAKE_HOST's cousin): a script speaking wire-3 that ends
+# mid-answer ("ends": two tokens, then the pipe closes with no bdone) or writes half a line ("half": a bdone
+# whose length says more than the pipe gives).  The real host cannot be made to do either, and the driver
+# must end every request exactly once against both.
+import os
+import struct
+import sys
+
+sys.path.insert(0, "@ROOT@")
+from serve import wire
+from serve.wire import handshake
+
+MODE = "@MODE@"
+
+
+def read_frame():
+    head = sys.stdin.buffer.read(4)
+    if len(head) < 4:
+        raise EOFError
+    (n,) = struct.unpack("<I", head)
+    data = sys.stdin.buffer.read(n)
+    if len(data) < n:
+        raise EOFError
+    return head + data
+
+
+out = sys.stdout.buffer
+out.write(handshake.engine_hello("toy", "0", "fake"))
+out.flush()
+read_frame()                                    # (the hello_ack)
+out.write(wire.encode("info", {"entries": {"family": "toy", "multi": 1}}))
+out.write(wire.encode("ready", {"max_context": 1024, "stop": True}))
+out.flush()
+while True:
+    try:
+        name, f = wire.decode_frame(read_frame())
+    except EOFError:
+        break
+    if name == "quit":
+        break
+    if name not in ("bgen", "bgeni"):
+        continue
+    out.write(wire.encode("bplace", {"slot": 0, "mode": "new", "tier": "none"}))
+    for i in range(2):
+        out.write(wire.encode("batch_token", {"req": 0, "tokens": [100 + i], "flags": 0}))
+    out.flush()
+    if MODE == "ends":
+        os._exit(0)                             # (the host ends mid-answer: no bdone, the pipe closes)
+    m = wire.encode("bdone", {"slot": 0, "produced": 2, "finish": "length", "ms": 1.0})
+    out.write(m[:8] + b"\x01\x02\x03\x04\x05")  # (a half-written frame: the length says more than the pipe gives)
+    out.flush()
+    os._exit(0)
+'''
+
+
+def _stress_engine(plan, d):
+    """The round's engine: the real toy host over the plan's pack, or the fake host that ends or writes
+    half a line.  A picture pack carries the synthetic tower (mmproj), as HostPicturesTest's does."""
+    flavor = plan["flavor"]
+    log = str(d / "host.log")
+    if flavor.startswith("fake-"):
+        script = d / f"fake-{flavor}"
+        script.write_text(STRESS_FAKE_HOST.replace("@PY@", sys.executable).replace("@ROOT@", str(ROOT))
+                          .replace("@MODE@", flavor[len("fake-"):]))
+        script.chmod(0o755)
+        return model_host.ModelHostEngine({"engine": "model-host", "exe": str(script), "pack": "toy",
+                                           "family": "toy"}, stop_ids=plan["stop_ids"], log_path=log)
+    cfg = {"engine": "model-host", "exe": TOY, "pack": flavor, "family": "toy",
+           "parallel": plan["parallel"], "draft": 0 if flavor.endswith("pic") else plan["draft"]}
+    if flavor.endswith("pic"):
+        cfg["mmproj"] = "toy-mmproj"
+    return model_host.ModelHostEngine(cfg, stop_ids=plan["stop_ids"], log_path=log)
+
+
+def _stress_client(e, spec, recs, first_tok):
+    """One client, as a thread: every request it makes gets exactly one end recorded - the round's first
+    invariant.  `behavior` is when this client leaves: before its first token (cancel_early), in the middle
+    (cancel_mid / close_mid), after the last (close_after), or not at all (full); follow makes the chat's
+    next turn after the answer, as a tool turn's continuation does."""
+    stop = tuple(spec["stop_ids"])
+    cur = None
+
+    def sampling():
+        s = {}
+        if spec["logprobs"]:
+            s["logprobs"] = True
+            s["top_logprobs"] = 2
+        if spec["conv"] is not None:
+            s["_conv_id"] = spec["conv"]
+            s["_rank"] = spec["rank"]
+        return s
+
+    def new_rec(kind, want, label):
+        nonlocal cur
+        cur = {"kind": kind, "want": want, "tokens": [], "end": None, "exc": None, "died": False,
+               "label": label}
+        recs.append(cur)
+        return cur
+
+    def take(g, rec, cancel):
+        """The generator's tokens into the record, to its one end; a mid-answer leave fires here."""
+        for t in g:
+            if t is not None:
+                rec["tokens"].append(int(t))
+                first_tok.set()
+                if spec["behavior"] == "cancel_mid" and len(rec["tokens"]) == spec["k"]:
+                    cancel.set()
+                elif spec["behavior"] == "close_mid" and len(rec["tokens"]) == spec["k"]:
+                    g.close()
+                    break
+        rec["end"] = "return"
+
+    try:
+        behavior = spec["behavior"]
+        if behavior == "follow":
+            rec = new_rec("full", spec["want"], spec["label"])
+            take(e.generate(spec["prompt"], spec["max_new"], sampling(), threading.Event(),
+                            embeddings=spec["blob_path"]), rec, None)
+            prompt2 = spec["prompt"] + rec["tokens"] + spec["extra"]
+            rec2 = new_rec("full", toy_greedy(prompt2, spec["max_new2"], stop), spec["label"] + " (turn 2)")
+            take(e.generate(prompt2, spec["max_new2"], sampling(), threading.Event(),
+                            embeddings=spec["blob_path"]), rec2, None)
+            return
+        rec = new_rec(spec["kind_check"], spec["want"], spec["label"])
+        cancel = threading.Event()
+        if behavior == "cancel_early":
+            cancel.set()                       # (cancelled before its first token ever goes out)
+        g = e.generate(spec["prompt"], spec["max_new"], sampling(), cancel, embeddings=spec["blob_path"])
+        if behavior == "full" and not spec["stream"]:
+            rec["tokens"] = [int(t) for t in g if t is not None]
+            rec["end"] = "return"
+            return
+        take(g, rec, cancel)
+    except BaseException as ex:
+        if cur is not None and cur["end"] is None:
+            cur["end"] = "raise"
+            cur["exc"] = f"{type(ex).__name__}: {ex}"
+            cur["died"] = isinstance(ex, e.Died)
+
+
+def stress_round(seed, deadline_s=STRESS_DEADLINE_S, plan=None):
+    """One seeded round: the plan's clients run against the plan's engine, each to its one end.  Checks the
+    round's invariants - every request ended exactly once, a whole answer equals the toy's (a leave's is a
+    prefix of it), no thread or slot stays taken, the next request works - and returns the failures, each
+    naming the seed so a fault found out of the suite is replayable.  Empty means the round held."""
+    rng = random.Random(seed)
+    if plan is None:
+        plan = _stress_leak_plan() if seed == STRESS_LEAK_SEED else draw_plan(rng, seed)
+    d = Path(tempfile.mkdtemp(prefix="host-stress-"))
+    failures = []
+    e = None
+    threads = []
+    client_recs = [[] for _ in plan["clients"]]
+    try:
+        e = _stress_engine(plan, d)
+        for i, spec in enumerate(plan["clients"]):
+            if spec["blob"] is not None:
+                spec["blob_path"] = str(d / f"pic{i}.img1")
+                _stress_blob(spec["blob_path"], spec["blob"]["start"], spec["blob"]["color"])
+        first_tok = threading.Event()
+        for i, spec in enumerate(plan["clients"]):
+            threads.append(threading.Thread(target=_stress_client, daemon=True,
+                                            args=(e, spec, client_recs[i], first_tok)))
+        for t in threads:
+            t.start()
+        if plan["chaos"]:
+            # (the disorder lands while answers run: the first token says one is under way)
+            first_tok.wait(timeout=1.0)
+            if plan["chaos"] == "unload":
+                e.close()
+            else:
+                e.proc.kill()
+                try:
+                    e.proc.wait(timeout=5)     # (reaped: the engine is dead, not mid-kill - alive() must not
+                except subprocess.TimeoutExpired:
+                    pass                       #  race the kill and read the corpse as a live host)
+        end = time.monotonic() + deadline_s
+        for t in threads:
+            t.join(max(0.0, end - time.monotonic()))
+            if t.is_alive():
+                failures.append(f"seed {seed}: a client thread was still running {deadline_s}s in (hung)")
+        faulty = plan["flavor"].startswith("fake-")
+        for recs in client_recs:
+            for rec in recs:
+                label = f"seed {seed}: {rec['label']}"
+                if rec["end"] is None:
+                    failures.append(f"{label} never ended (hung)")
+                elif rec["end"] == "raise":
+                    if not ((plan["chaos"] or faulty) and rec["died"]):
+                        failures.append(f"{label} ended with {rec['exc']} with the host alive")
+                elif rec["kind"] == "full":
+                    if rec["tokens"] != rec["want"]:
+                        failures.append(f"{label} answered {rec['tokens']} but the toy says {rec['want']}")
+                elif rec["tokens"] != rec["want"][:len(rec["tokens"])]:
+                    failures.append(f"{label} answered {rec['tokens']} which is not a prefix of the toy's "
+                                    f"{rec['want']}")
+        if e.alive() and not faulty:
+            busy = [i for i, q in enumerate(e.slots) if q.qsize()]
+            if busy:
+                failures.append(f"seed {seed}: slot queues still hold frames after the round: {busy[:8]}")
+        # (the next request works: the engine itself if it lives, a restart after the disorder - which ended
+        # the host by design, however alive() reads it - a fresh host after a fake one that ended)
+        if faulty:
+            e.close()
+            e = _stress_engine({"flavor": "toy", "parallel": 2, "draft": 0, "stop_ids": plan["stop_ids"],
+                                "clients": [], "chaos": None}, d)
+        elif plan["chaos"] or not e.alive():
+            e.restart()
+        p_next = [(seed * 13 + i * 5) % 250 for i in range(12)]
+        got = [None, None]
+
+        def nxt():
+            try:
+                got[0] = [int(t) for t in e.generate(p_next, 12, {}, threading.Event()) if t is not None]
+            except BaseException as ex:
+                got[1] = f"{type(ex).__name__}: {ex}"
+
+        th = threading.Thread(target=nxt, daemon=True)
+        th.start()
+        th.join(deadline_s)
+        want_next = toy_greedy(p_next, 12, tuple(e.stop_ids))
+        if th.is_alive():
+            failures.append(f"seed {seed}: the next request hung after the round")
+        elif got[1] is not None:
+            failures.append(f"seed {seed}: the next request failed after the round: {got[1]}")
+        elif got[0] != want_next:
+            failures.append(f"seed {seed}: the next request answered {got[0]} but the toy says {want_next}")
+    finally:
+        if e is not None:
+            e.close()
+        for t in threads:
+            t.join(2.0)
+        shutil.rmtree(d, ignore_errors=True)
+    return failures
+
+
+@unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
+class HostStressTest(unittest.TestCase):
+    """driver-hunt-144: the server's side of the model host under a seeded random mix - see the block above.
+    A seed that fails prints its seed; MODEL_HOST_TEST_STRESS_SEEDS widens the set for an off-suite run."""
+
+    def test_seeded_rounds(self):
+        for seed in stress_seeds():
+            with self.subTest(seed=seed):
+                self.assertEqual(stress_round(seed), [])
 
 
 def free_port() -> int:
