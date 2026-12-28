@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -22,6 +23,15 @@
 namespace saguaro::conv {
 
 namespace fs = std::filesystem;
+
+// SAGUARO_DEBUG (host-texts-144 item 3): the server's existing verbose switch - serve/server.py's _debug_req,
+// "Set SAGUARO_DEBUG=1 to enable".  The host process inherits the server's environment, so the lines that repeat
+// per give stay for whoever set it, and a normal run's log carries only what a user is told.  Read per call: a
+// give is rare beside the work it frees, and a run that turns the switch on keeps it on.
+bool debug_lines() {
+    const char* v = std::getenv("SAGUARO_DEBUG");
+    return v && v[0] == '1';
+}
 
 const char* tier_name(Tier t) {
     switch (t) {
@@ -915,9 +925,11 @@ uint64_t Store::give_window(int dev, uint64_t want, uint64_t conv) {
     if (freed) {
         ++stats_.window_gives;
         stats_.window_give_bytes += freed;
-        std::fprintf(stderr, "[host] card %d: mem.give owner=kv-window bytes=%llu (%.2f MiB) for_conv=%llu - "
-                             "the window gives first\n",
-                     dev, (unsigned long long) freed, (double) freed / (1 << 20), (unsigned long long) conv);
+        if (debug_lines())   // (host-texts-144 item 3: one line per give repeats per chat and per read or step
+                             // under a need and tells a user nothing - the stats count it either way)
+            std::fprintf(stderr, "[host] card %d: mem.give owner=kv-window bytes=%llu (%.2f MiB) for_conv=%llu - "
+                                 "the window gives first\n",
+                         dev, (unsigned long long) freed, (double) freed / (1 << 20), (unsigned long long) conv);
     }
     return freed;
 }

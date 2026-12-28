@@ -1139,11 +1139,69 @@ int main() {
             CHECK(st.resize_window(16, err), "window shrink: window shrinks while parked (%s)", err.c_str());
             CHECK(st.make_resident(*r, err), "window shrink: restore after the shrink (%s)", err.c_str());
             if (r->tier == conv::Tier::device) CHECK(bad_cells(*r, 1000) == 0, "window shrink: every position's bytes kept through the restore");
-            if (r->tier == conv::Tier::device) CHECK(r->views[0].split + r->views[0].vram.cells >= 1000 && r->views[0].vram.cells <= 16,
+             if (r->tier == conv::Tier::device) CHECK(r->views[0].split + r->views[0].vram.cells >= 1000 && r->views[0].vram.cells <= 16,
                   "window shrink: restored at the new window (split %lld, VRAM %lld)",
                   (long long) r->views[0].split, (long long) r->views[0].vram.cells);
         }
     }
+
+    // (host-texts-144 item 3) the window's give line says one per give - a chat's and a read's or a step's under
+    // a need - and nothing a user is told: it sits behind SAGUARO_DEBUG, the server's existing verbose switch
+    // (the host process inherits the server's environment), while the stats count every give either way.
+#ifndef _WIN32
+    {
+        struct CardMemory : FakeMemory {   // (a seat that reports a card: give_window's own check - the host's
+            void mem_info(int, size_t* free_bytes, size_t* total_bytes) override {   // plain host seat gives nothing)
+                *free_bytes = 0;
+                *total_bytes = 16 << 20;
+            }
+            const char* name() const override { return "card"; }
+        };
+        model::ModelSpec wg;
+        wg.info.family = "window-give-line";
+        wg.state = {model::StatePart{"kv", model::Tier::both, 8, 0, {}, {}, 0, 2},
+                    model::StatePart{"keys", model::Tier::vram, 4, 0, {}, {}, 0, 1}};
+        const auto config = [&] {
+            conv::StoreConfig c;
+            c.initial_cells = 16;
+            c.max_cells = 1024;
+            c.window_cells = 64;
+            c.window_floor = 16;
+            c.host_step_cells = 32;
+            c.part_dev = {0, 0};
+            return c;
+        };
+        CardMemory mem;
+        conv::Store st(wg, mem, config());
+        std::string err;
+        conv::Record* r = st.create(1, err);
+        CHECK(r != nullptr && st.ensure_cells(*r, 300, err), "window give: create and grow (%s)", err.c_str());
+        unsetenv("SAGUARO_DEBUG");
+        const fs::path dq = root / "window-give-quiet";
+        fs::create_directories(dq);
+        uint64_t freed = 0;
+        const std::string quiet = capture_stderr(dq, [&] { freed = st.give_window(0, (uint64_t) 1 << 20, 1); });
+        CHECK(freed > 0, "window give: the need frees bytes");
+        CHECK(st.stats().window_gives == 1, "window give: counted without SAGUARO_DEBUG (%llu)",
+              (unsigned long long) st.stats().window_gives);
+        CHECK(quiet.find("mem.give owner=kv-window") == std::string::npos, "window give: silent without SAGUARO_DEBUG");
+        setenv("SAGUARO_DEBUG", "1", 1);
+        CardMemory mem2;
+        conv::Store st2(wg, mem2, config());
+        std::string err2;
+        conv::Record* r2 = st2.create(1, err2);
+        CHECK(r2 != nullptr && st2.ensure_cells(*r2, 300, err2), "window give: create and grow again (%s)", err2.c_str());
+        const fs::path dl = root / "window-give-loud";
+        fs::create_directories(dl);
+        uint64_t freed2 = 0;
+        const std::string loud = capture_stderr(dl, [&] { freed2 = st2.give_window(0, (uint64_t) 1 << 20, 1); });
+        CHECK(freed2 > 0, "window give: the need frees bytes again");
+        CHECK(st2.stats().window_gives == 1, "window give: counted with SAGUARO_DEBUG=1 (%llu)",
+              (unsigned long long) st2.stats().window_gives);
+        CHECK(loud.find("mem.give owner=kv-window") != std::string::npos, "window give: said with SAGUARO_DEBUG=1");
+        unsetenv("SAGUARO_DEBUG");
+    }
+#endif
 
     // all of it together: chats of two windowed parts, the window from full (no cap, or a cap of the whole context) to
     // small and back, parked chats, saves and restores in between; every position's bytes at every step
