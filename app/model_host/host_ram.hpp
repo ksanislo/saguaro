@@ -70,7 +70,8 @@ public:
     /// What a family that keeps its own store of experts says it holds (Model::expert_ram_held; -1: it says nothing, or
     /// its store is in the ledger already); asked after the load and at a quiet point.
     void family_holds(int64_t bytes, bool pinned) {
-        const uint64_t now = bytes > 0 ? (uint64_t) bytes : 0;
+        const uint64_t all = bytes > 0 ? (uint64_t) bytes : 0, noted = experts() - family_;   // (noted: by a store on `book`)
+        const uint64_t now = all > noted ? all - noted : 0;
         if (now == family_) return;
         mem::Tag t;
         t.owner = mem::Owner::experts;
