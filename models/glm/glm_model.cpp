@@ -231,8 +231,15 @@ Status GlmModel::bind(const BindInput& in) {
     if (m.drafts > 0) m.drafter = std::make_unique<GlmDrafter>(m.spec, m.cards, m.engine.get(), m.drafts);
     const std::string draft_word =
         m.drafts > 0 ? std::to_string(m.drafts) + " drafts a row" : std::string("drafts off");
-    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, %s, reads of %d tokens, %d step(s) under way at once\n",
-                 m.cards.size(), (long long) ctx, draft_word.c_str(), m.engine->prefill_chunk(), m.engine->host_lanes());
+    // (the K/V window, unit 5: the host settled it in the config - the spec's kv part is Tier::both and the Store
+    // slides it; 0: every cell in VRAM, the path before the window)
+    const std::string window_word =
+        m.cfg.kv_window > 0 && m.cfg.kv_window < ctx
+            ? ", K/V window " + std::to_string(m.cfg.kv_window) + " (the older positions in the host's RAM)"
+            : std::string();
+    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, %s, reads of %d tokens, %d step(s) under way at once%s\n",
+                 m.cards.size(), (long long) ctx, draft_word.c_str(), m.engine->prefill_chunk(), m.engine->host_lanes(),
+                 window_word.c_str());
     return {};
 }
 

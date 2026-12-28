@@ -419,17 +419,26 @@ inline PoolBytes pool_bytes(const ModelConfig& cfg, const Geometry& g, const Car
 // abilities the family's Model has here (docs/design/GLM-ON-HOST.md lists the rest).  With `drafts` (the engine's
 // host_drafts() value the Model serves): the fourth ("drafter") part on the card holding the NextN block, the
 // block's pooled keys' run in that card's indexer part, and the drafts' cap.
+//
+// The K/V host tier IS declared (unit 5): the kv part is Tier::both - the Store's windowed part (model.hpp's
+// PartView: positions [0, split) in the host's pinned RAM, [split, split + vram.cells) in the card's VRAM; the
+// window slides only when the host runs one, StoreConfig::window_cells, and split is 0 without it - every cell in
+// VRAM, the path the engine took before the window).  The indexer's pooled keys stay in VRAM whole (the indexer
+// scores every completed pool a token - glm_rows.cu's dsa_score reads them all - so they are read from the card,
+// and at 128 bytes a position a layer they are an eighth of the latent rows); so do the drafter's rows (the NextN
+// block stands on the head card alone) and the rings.  caps.kv_host_tier follows the kv part, as describe() has it.
 inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards, int drafts = 0) {
     const Geometry& g = p.geometry;
     ModelSpec s = describe(g);
-    s.caps.read_beside = s.caps.layer_pause = s.caps.images = s.caps.kv_host_tier = false;
+    s.caps.read_beside = s.caps.layer_pause = s.caps.images = false;
     s.caps.drafts = drafts > 0 ? std::vector<DraftKind>{DraftKind::mtp} : std::vector<DraftKind>{};
     s.vision.reset();
     s.state.clear();
-    const auto part = [&](const char* name, const Card& c, uint64_t per_cell, uint64_t fixed, int blocks = -1) {
+    const auto part = [&](const char* name, const Card& c, uint64_t per_cell, uint64_t fixed, int blocks = -1,
+                          Tier tiers = Tier::vram) {
         StatePart x;
         x.name = cards.size() == 1 ? name : std::string(name) + "." + std::to_string(&c - cards.data());
-        x.tiers = Tier::vram;
+        x.tiers = tiers;
         x.bytes_per_cell = per_cell;
         x.fixed_bytes = fixed;
         x.layers = LayerRange{c.l0, c.l1};
@@ -446,7 +455,7 @@ inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards, int dr
         // trunk's (glm_host.cu's host_open), one run more than the card's DSA layers
         const bool last = drafts > 0 && i + 1 == cards.size();
         if (c.dsa > 0) {
-            c.part_kv = part("kv", c, (uint64_t) c.dsa * kv_row_bytes(g), 0);
+            c.part_kv = part("kv", c, (uint64_t) c.dsa * kv_row_bytes(g), 0, -1, Tier::both);
             const int runs = c.dsa + (last ? 1 : 0);
             c.part_index = part("indexer", c, (uint64_t) runs * pool_row_bytes(g), 0, runs);
         }
