@@ -87,6 +87,8 @@ Status Hy4Family::bind(const BindInput&) {
     o.vision = false;
     o.gpu_fetch = "off";
     o.external_state = true;
+    o.give_way = give_way_on();   // (unit 4: the expert VRAM gives way to the chats' growth; SAGUARO_HY4_GIVE_WAY=1,
+                                  //  off until measured - the load's line says what it kept)
     o.copies_ram_bytes = std::max<int64_t>(x.cfg.expert_ram_bytes, 0);   // (none asked: none booked, none made)
     // the host's slots as the engine's share of every layer's experts
     const Weights w = weights(x.geo.pack);
@@ -101,7 +103,22 @@ Status Hy4Family::bind(const BindInput&) {
         state += b * std::max(1, x.cfg.parallel);
         largest = std::max(largest, b);
     }
-    o.reserve_gb += (state + largest / 2) / 1e9;
+    // (unit 4, design 6.5) with the give-way on the chats' memory is kept at their first cells (the Store's
+    // initial_cells - the host's default 4096, or --cells, which the family cannot see) and the rest is lent: a
+    // growing chat asks the engine for the room back from the expert blocks (Model::give_vram), and a quiet point
+    // takes it back (Model::take_vram)
+    int64_t cells = ctx;
+    double state0 = state;
+    if (o.give_way) {
+        cells = std::min<int64_t>(ctx, 4096);
+        state0 = 0;
+        for (const StatePart& p : state_parts(g, x.shape, x.cfg.devices[0])) {
+            if (p.tiers == Tier::host) continue;
+            const double b = (double) p.fixed_bytes + (double) p.bytes_per_cell * (double) cells;
+            state0 += b * std::max(1, x.cfg.parallel);
+        }
+    }
+    o.reserve_gb += ((o.give_way ? state0 : state) + largest / 2) / 1e9;
     o.reserve_given = true;
     auto e = std::make_unique<::hy4::Model>();
     std::string err;
@@ -112,9 +129,16 @@ Status Hy4Family::bind(const BindInput&) {
         return Status::fail("hy4: the engine's rings hold " + std::to_string(s.ring) + " positions, the declared parts " +
                             std::to_string(x.shape.ring));
     x.engine = std::move(e);
-    std::fprintf(stderr, "hy4: on the model host (SAGUARO_HY4_HOST=1): one card, chats' memory with the host, %.0f%% of "
-                 "the experts asked for on the card, %.2f GB kept for the chats, chunk %d\n", o.vram_experts * 100,
-                 (state + largest / 2) / 1e9, kChunk);
+    if (o.give_way)   // (unit 4, design 6.5) one line says both sizes: what the first cells keep, what the full context would
+        std::fprintf(stderr, "hy4: on the model host (SAGUARO_HY4_HOST=1): one card, chats' memory with the host, %.0f%% of "
+                     "the experts asked for on the card, %.2f GB kept for the chats' first %lld cells (%.2f GB for the "
+                     "full context - the give-way lends the rest as they grow, SAGUARO_HY4_GIVE_WAY=1), chunk %d\n",
+                     o.vram_experts * 100, (state0 + largest / 2) / 1e9, (long long) cells,
+                     (state + largest / 2) / 1e9, kChunk);
+    else
+        std::fprintf(stderr, "hy4: on the model host (SAGUARO_HY4_HOST=1): one card, chats' memory with the host, %.0f%% of "
+                     "the experts asked for on the card, %.2f GB kept for the chats, chunk %d\n", o.vram_experts * 100,
+                     (state + largest / 2) / 1e9, kChunk);
     if (dev_logits_on())
         std::fprintf(stderr, "hy4: the logits window stays on the card (SAGUARO_HY4_DEV_LOGITS=1): the picks run there\n");
     if (rows_on())
@@ -184,6 +208,40 @@ Status Hy4Family::decode(const Step& step, StepOut& out) {
 #else
     (void) step, (void) out;
     return Status::fail("hy4: not bound");
+#endif
+}
+
+// (unit 4, design 6.4) the expert VRAM gives way to a growing chat: the host's budget asks for what a chat's growth
+// needs (give_way), and at a quiet point takes back what the chats no longer fill (take_back).  One card on this
+// path (bind checked): the engine's blocks answer for it, 0 for another.  SAGUARO_HY4_GIVE_WAY=1 gates the give-way
+// itself - off: 0, the defaults as before (the engine's blocks never form, and the load's NOTE line says so)
+uint64_t Hy4Family::give_way(int dev, uint64_t bytes) {
+#if defined(HY4_FAMILY_ENGINE)
+    Impl& x = *p_;
+    return x.engine ? give_way_to(*x.engine, x.cfg.devices[0], dev, bytes, give_way_on()) : 0;
+#else
+    (void) dev, (void) bytes;
+    return 0;
+#endif
+}
+
+uint64_t Hy4Family::take_back(int dev, uint64_t bytes) {
+#if defined(HY4_FAMILY_ENGINE)
+    Impl& x = *p_;
+    return x.engine ? take_back_to(*x.engine, x.cfg.devices[0], dev, bytes, give_way_on()) : 0;
+#else
+    (void) dev, (void) bytes;
+    return 0;
+#endif
+}
+
+// (unit 4, design 6.4) the loop went idle with no row in flight: the routes of the rows fed are counted (there are
+// no drafts on this path - answered(-1) says every row fed), and HY4_HOT moves the experts in VRAM to what the
+// scores call for (idle) - the only place it moves them, so an answer runs on one placement
+void Hy4Family::quiet() {
+#if defined(HY4_FAMILY_ENGINE)
+    Impl& x = *p_;
+    if (x.engine) quiet_to(*x.engine);
 #endif
 }
 
