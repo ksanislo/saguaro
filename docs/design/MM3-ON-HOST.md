@@ -1,6 +1,6 @@
 # MiniMax-M3.1-Flash (mm3) on the shared model host
 
-State 2026-12-28: units 1 to 5 and 8 are written, not run on a card (REPORT-mm3-host-143.md, REPORT-mm3-pictures-144.md, REPORT-mm3-dspark-144.md and REPORT-mm3-joined-144.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
+State 2026-12-28: units 1 to 6 and 8 are written, not run on a card (REPORT-mm3-host-143.md, REPORT-mm3-pictures-144.md, REPORT-mm3-dspark-144.md, REPORT-mm3-joined-144.md and REPORT-mm3-stages-144.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
 `mm3` (`saguaro-model --family mm3 --pack <the pack folder>`: a pack is `mm3.txt` + `tensors.txt` beside the model's files, so
 the family is named, not read from a GGUF header).
 
@@ -38,7 +38,8 @@ any of this.
   `give_way` answers 0). A card whose experts may be asked back runs no host-free layers and no graphs.
 - Before each call `set_host_kv` seats the rows' memory in the engine's sequence slots; graphs are dropped when an address moved.
 - Logits: the engine reads them to the host, so the window is host memory (`logits_dev` -1) and the host picks - unless
-  `SAGUARO_MM3_DEV_LOGITS=1` (unit 8, off until measured): the placement then names the head's card, the host's window and its
+  `SAGUARO_MM3_DEV_LOGITS=1` (unit 8, off until measured; never with `SAGUARO_MM3_STAGES=1`, unit 6 refuses the pair by
+  name): the placement then names the head's card, the host's window and its
   device picker go there, and the engine's copy stays card to card (`mm3_model.cu`'s `chunk_`).
 
 ## The K/V window (unit 2)
@@ -108,6 +109,43 @@ never), as before.  The serve/ switch-over (unit 9) fills the config; until then
   host's one engine thread - every prefill, decode, read and propose runs on the loop's thread even with a picture's encode going
   beside (pinned by `host_pictures_test`'s `engine_threads_case`) - and a card run with concurrent rows must still check it holds.
 
+## Several stages at once (unit 6, mm3-stages-144)
+
+- The switch: `SAGUARO_MM3_STAGES=1` (only 1; `mm3_spec.hpp`'s `stages_on()`).  Off until measured on a card: one lane,
+  `begin()` is `decode()`, no read beside - every path byte for byte as before, and `bind()` says the switch's load line when
+  it is on.  `SAGUARO_MM3_DEV_LOGITS=1` with it is refused by name (`refusal_of`, pinned cardless by `mm3_spec_test`'s
+  `test_refusals`): the pipeline's logits come back to the host (`pipe_tick`'s D2H), so a window on the card is not served, and
+  the pair is refused rather than silently downgraded.
+- `models/mm3/mm3_stages.hpp`'s `StagesDrive` is the host's scheduler - CPU-safe, no engine / CUDA / `Model` include, so the
+  fake-card test builds without a GPU: a lane per engine stage; a group of rows enters `pipe_tick` one at a time (the engine
+  seats each group's rows in sequence slots of its own), each group's logits come back when it reaches the last stage
+  (`pipe_take`) and are stored into its lane's window; a failed tick or seat wrecks every lane under way (the engine's
+  `pipe_drop`, the reason said to each lane, the others' chats untouched).  A step of width > 1 - a drafted step; the pipe
+  carries one token a row - or a machine without a pipeline runs alone through the engine's `forward` with the pipe empty, as
+  today's `decode()` did.  A read takes one of the engine's sequences beside the steps (`read_begin` / `read_landed` /
+  `read_finish`).  `models/qfn/qfn_step.cpp`'s `StepPipe` is the shape this follows.
+- `models/mm3/mm3_runtime.cpp` is the seat, wired in `bind()` (the drive's eleven ops over the engine's `pipe_stages` /
+  `seqs` / `vocab` / `pipe_busy` / `pipe_tick` / `pipe_take` / `pipe_drop` and the family's own seat, window and chunk calls);
+  `lanes()` is the drive's lane count, `reserve()` refuses rows past the engine's sequences by name, and `prefill()` under the
+  switch is that read machinery run synchronously (nothing decodes during a lone prefill, so the pipe is empty).  `settle()`,
+  `give_way()` and `take_back()` drain the pipe first - the sequences the groups hold are the engine's to move.
+- The single engine thread holds (the plan's rule, mm3-joined-144): every engine call the drive makes happens inside the loop's
+  own `begin()` / `landed()` / `finish()` / `read_landed()` calls, on the loop's thread.  The drafter shares the head card's
+  stream and the conversations' rings (`draftm` loads with the head stream and the head's weights, its context feed writing the
+  ring), so `Mm3Drafter` grows a `gate_` the seat sets to drain: the pipe is emptied before every `propose()` - a no-op with the
+  pipe empty, which it is whenever every step is drafted.
+- Known gaps, honest: a drafted step always runs alone, so with `--draft` the pipeline mostly serves the width-1 steps; a read's
+  chunk runs inside one `read_landed()`, blocking the loop while it runs (QFN's reads run on their own thread, mm3's cannot
+  without breaking the rule above); `pipe_tick`'s enter passes `can_take = pipe_busy() == 0`, so a group admitted under VRAM
+  pressure while another is in flight can fail by name ("elastic context: ... needs its experts' VRAM with work in flight") -
+  that wreck is the lane's error, not a hang; the lanes carry no `bad` marking of their own.
+- Pinned without a card by `mm3_stages_test` (12 cases over a fake pipe: the wiring and lane count; begin / landed / finish with
+  the slot given back; re-begin refused by name; two lanes in begin order; the drafted step's drain-then-alone; slot exhaustion
+  refused by name; the read's slot, drained then run; a failing tick wrecking every lane with the pipe dropped once; a failing
+  begin's tick wrecking the other lane and freeing the failing one; one stage - alone path only; `settle()` landing the
+  conversation's lane; every engine call on one thread).  It cannot build on the base (the drive is new here) and a stub forcing
+  the alone path fails 23 of its checks.  The card's side is the step below.
+
 ## Logits on the head's card (unit 8, mm3-joined-144 step 4)
 
 - The switch: `SAGUARO_MM3_DEV_LOGITS=1` (only 1; `mm3_spec.hpp`'s `dev_logits_on()`, as hy4's unit 2).  Off until measured on a
@@ -149,7 +187,8 @@ never), as before.  The serve/ switch-over (unit 9) fills the config; until then
     from `ReadCtx::pictures`.  Not run on a card.
 5. **DSpark**: written (unit 5), see above: its ring as a state part, `propose()` over `draft()`, steps of width > 1 row by row
     through `forward()`.  Not run on a card.
-6. **Several stages at once**: `lanes()` / `begin()` / `finish()` over `pipe_tick`, and a read beside steps. ~800 lines.
+6. **Several stages at once**: written (unit 6), see above: `SAGUARO_MM3_STAGES=1` (off until measured), `StagesDrive` over
+   `pipe_tick` - lanes, begin / finish and a read beside the steps, the DEV_LOGITS pair refused by name.  Not run on a card.
 7. **Tensor parallel** (`mm3_tp.cu`): needs its K/V shards as parts. ~2,000 lines.
 8. **Logits on the head's card**: written (unit 8), see above: `SAGUARO_MM3_DEV_LOGITS=1` (off until measured), the placement's
     `logits_dev` naming the head's card, the family's window taking it and the engine's copy staying card to card.  Not run on a
@@ -214,7 +253,22 @@ where a step compares two runs, run the reference twice and compare against that
    Pass: both chats' answers read correctly; the draft acceptance rate matches the one-chat run's (a taps buffer read mid-feed
    would show as a collapsing acceptance rate or garbled drafts); no hang, no CUDA error on stderr.
 
-5. **The whole join** (this branch's premise end to end; two cards or more): several chats decoding with drafts, a long read
+5. **Several stages at once** (unit 6; two cards or more - the pipeline needs two stages; the machine of step 4, minus its
+   `--draft 6` at first - a drafted step runs alone, the pipeline is what this step tests - plus the switch):
+
+       SAGUARO_MM3_STAGES=1 SAGUARO_MM3_PROFILE=/opt/llm/saguaro/data/expert-profile-mm3.bin \
+         build-host/saguaro-model --family mm3 --pack $P \
+         --devices 0,1 --parallel 2 --max-context 8192 --chunk 1024 --serve
+
+   Pass: the load line "the stages switch is on (SAGUARO_MM3_STAGES=1): the engine's 2 stages run as the host's lanes, a read
+   beside the steps" (or the engine's stage count on more cards); both chats' answers read correctly and their greedy tokens
+   match step 1's drafts-off run within its spread; a long read going on beside them shows its lines interleaving with both
+   chats' step lines - in bursts, the read's chunk running inside one `read_landed()`; no hang, no CUDA error on stderr.  With
+   `--draft 6` added: the acceptance rate stands (the pipe is drained before every propose; a drafted step runs alone).  With
+   both switches at once the family refuses by name - the placement's note carries "SAGUARO_MM3_STAGES and
+   SAGUARO_MM3_DEV_LOGITS are not combined yet" and the host does not start.
+
+6. **The whole join** (this branch's premise end to end; two cards or more): several chats decoding with drafts, a long read
    going on beside them, a picture chat among them - the load of step 4 with `--parallel 3` or more and the requests arriving
    together.  Pass: every chat finishes; each chat's greedy tokens match its solo run within its spread; the loop's per-step lines
    show the chats' steps and the read interleaving; no error lines on stderr.
