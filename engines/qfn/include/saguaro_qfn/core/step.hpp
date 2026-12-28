@@ -138,7 +138,7 @@ public:
     virtual void mtp_kv_register(const QsaState* st, const SessionState* owner) = 0;
     virtual bool mtp_load(const std::string& rt_dir, int max_t, std::string& err) = 0;
     // The model host: the draft layer's K/V is the memory `kv` points at, `cells` cells; `rows` are the last layer's its
-    // drafter reads (elsewhere null: the window's own).  window_rows: those of what the window ran last, for the host's copy.
+    // drafter reads (elsewhere null: the window's own).  window_rows: where a batch window leaves them, for the host's copy.
     virtual bool mtp_point(const QsaState* /*kv*/, int64_t /*cells*/, std::string& /*err*/) { return true; }
     virtual const float* window_rows(void* /*w*/) { return nullptr; }
     virtual bool mtp_prefill(const QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
