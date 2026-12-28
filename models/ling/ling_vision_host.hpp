@@ -105,11 +105,17 @@ public:
     // Where the LAST encode ran (R1's order answered per encode; the loan is the tower's peak_bytes()).
     bool on_gpu() const override { return on_gpu_; }
 
-    // R1's order (QfnTower::place's, models/qfn/qfn_tower.cpp): the free VRAM now; else the park, then the
-    // encode; else - here, a refusal at the next encode, for Ling has no CPU reader to fall back to.
+    // R1's order (QfnTower::place's, models/qfn/qfn_tower.cpp:99-112): the free VRAM now; else the park, then the
+    // encode; else - here, a refusal at the next encode, for Ling has no CPU reader to fall back to.  A pure
+    // function of the facts (REVIEW-RESULT F1): it reads no per-request state, so a request placed off the card
+    // ends that request only and the next request is placed from the facts of its own moment.
     vision::PlacePlan place(const vision::PlaceFacts& f) const override;
 
-    void set_gpu(bool gpu) override { want_gpu_ = gpu; }
+    // The backend the loop's place answered for the next encode (host_loop.cpp's run_tower tells it, on the
+    // encoder thread, before each encode).  Atomic (REVIEW-RESULT F2, the external twin's own member,
+    // models/glimmer/vision/glm_tower.hpp:105): set_gpu and encode run on the encoder thread today, but this is
+    // the tower's one mutable per-request state and place() must never read it - lock-free for any caller.
+    void set_gpu(bool gpu) override { want_gpu_.store(gpu); }
     void set_device(int dev) override;
     // The card the encodes run on (-1: none told yet).
     int device() const override { return dev_; }
@@ -129,7 +135,7 @@ private:
     ::ling::VisionGeo geo_;
     std::unique_ptr<::ling::VisionTower> tw_;
     int dev_ = -1;
-    bool want_gpu_ = true;
+    std::atomic<bool> want_gpu_{true};
     bool on_gpu_ = false;
 };
 
