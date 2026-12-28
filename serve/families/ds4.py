@@ -1,0 +1,161 @@
+"""serve/families/ds4.py - a saguaro-ds4 config served by the shared model host (saguaro-model) instead.
+
+One switch, SAGUARO_DS4_HOST (in the config's "env", or in the shell): not set, saguaro-ds4 serves - the plan's
+default until the card tests pass (DEFAULT_HOST below is the one constant that flips it); 0: saguaro-ds4;
+1: the model host or no start.  On a Mac or Windows saguaro-ds4 serves unless asked.  The shared shape is
+serve/families/host_port.py (PLAN-ports-server-144); this module is DeepSeek's own tables and reading of them.
+to_host() gives the model-host config that serve/model_host.py starts, from the same file saguaro-ds4 is started
+from: every engine option the config makes is either the host's (a key of the model-host config), the engine's
+own (an environment variable the DS4 engine reads wherever it runs), the host's own way (a note beside it), or
+refused by name - never dropped in silence.  The DeepSeek family's host side is models/ds4 over src/ds4's engine
+(docs/design/DS4-ON-HOST.md, unit 1b done): one card - tensor parallel, several cards, the drafters, the pictures,
+the RAM/SSD expert store and ERNIE's MLA caches are refused by name until their units land.
+
+CPU only; no GPU, no engine, no card.
+"""
+from __future__ import annotations
+
+from serve.families import host_port
+
+SWITCH = "SAGUARO_DS4_HOST"
+DEFAULT_HOST = False        # (PLAN-ports-server-144, the one constant: True serves a DeepSeek config on the model
+                            #  host by default where this install's saguaro-model carries the family; False -
+                            #  until the card tests pass - keeps saguaro-ds4 the default)
+PROGRAM = "saguaro-ds4"
+SHOWN = "DeepSeek-V4.1-Flash"
+FAMILY = "ds4"
+CARRIES = b"saguaro-model: carries the DeepSeek family"   # (app/model_host/main.cpp: in a build with SAGUARO_HOST_DS4=ON)
+WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on {PROGRAM} instead'
+
+# the host does these in its own way, whatever their value: option -> what stands there instead (one note at the
+# start, never a silent drop).  The value-dependent ones (--dspark, --vision, --tp) are not here: Ds4Port.translate
+# reads their values and refuses the ones the host does not run.
+HOST_WAY = {
+    "--serve": "the host serves",
+    "--threads": "the model host does not run the engine's thread lane; its read path prices the prompt chunk at "
+                 "its load",
+    "--reserve-mib": "the host's plan prices the card's room at its load",
+    "--vram-experts": "the host's plan sizes the experts' cache from the card's room",
+    "--prefill-chunk": "the host's plan prices the prompt chunk at its load; the engine takes no longer chunk "
+                       "than the planned one",
+    "--expert-profile": "the model host reads the expert profile at the pack's own path; the file --expert-profile "
+                        "names is not its key (placement only, the answers the same)",
+    "--profile-readonly": "the model host reads the expert profile read-only already",
+    "--eos": "the tokenizer's",
+    "--verbose": "the host's own log lines",
+    "-v": "the host's own log lines",
+}
+
+# refused by name: the host has no part of it, or running it would change what a request does
+REFUSED = {
+    "--dspark-conf": "the model host serves no DeepSeek drafts yet (a later unit)",
+    "--mmap-experts": "the model host's plan sizes the experts' RAM store; --mmap-experts is a later unit",
+    "--ssd-cache": "the model host's plan sizes the experts' RAM/SSD store; --ssd-cache is a later unit",
+    "--ssd-policy": "the model host's plan sizes the experts' RAM/SSD store; --ssd-policy is a later unit",
+    "--cpu-threads": "the host's engine takes the PC's cores for its lane",
+    "--layer-split": "a hand layer split is not on the model host (its split is the family's even one)",
+    "--images": "a one-shot flag; the model host serves no DeepSeek pictures yet",
+    "--encode-image": "a one-shot flag; the model host serves no DeepSeek pictures yet",
+    "--dump-image": "a one-shot flag; the model host serves no DeepSeek pictures yet",
+    "--size": "a one-shot flag; the model host serves no DeepSeek pictures yet",
+    "--ids": "a one-shot flag; the server's requests carry their own prompts",
+    "--n": "a one-shot flag; the server's requests carry their own max_new",
+    "--window": "a bench flag; the host serves requests",
+    "--dump-logits": "a bench flag; the host serves requests",
+    "--ppl": "a measuring mode; it stays in saguaro-ds4",
+    "--ablate": "an ablation; it stays in saguaro-ds4",
+    "--ablate-layer": "an ablation; it stays in saguaro-ds4",
+    "--ablate-scale": "an ablation; it stays in saguaro-ds4",
+    "--multi-check": "a test flag; it stays in saguaro-ds4",
+    "--parts-check": "a test flag; it stays in saguaro-ds4",
+    "--yield-check": "a test flag; it stays in saguaro-ds4",
+    "--marks-check": "a test flag; it stays in saguaro-ds4",
+    "--rewind-check": "a test flag; it stays in saguaro-ds4",
+    "--pack-info": "a describing mode; it stays in saguaro-ds4",
+    "--profile-run": "a measuring mode; it stays in saguaro-ds4",
+    "--profile-out": "the host does not save an expert profile",
+    "--spec-eval": "a measuring mode; it stays in saguaro-ds4",
+    "--sampler-test": "a test flag; it stays in saguaro-ds4",
+}
+
+# expert-parallel decode is not on the host (docs/design/DS4-ON-HOST.md's item 4): the setup writes it on a
+# multi-GPU AMD box, which this port refuses by name anyway - the key is named here too, never dropped
+REFUSED_ENV = ("SAGUARO_DS4_EP",)
+
+# read by saguaro-ds4's own serve loop alone: the host keeps its own conversation store beside the model
+IGNORED_ENV = frozenset({"SAGUARO_DS4_SLOT_DIR", "SAGUARO_DS4_SLOT_KEEP"})
+
+
+class Ds4Port(host_port.Port):
+    """DeepSeek's reading of the shared shape (host_port.Port): one card (the host's DeepSeek runs on one until
+    its several-cards unit), no drafters, no pictures, no ERNIE."""
+
+    def translate(self, cfg: dict, opts: dict, env: dict, var, way: list) -> tuple[dict, list]:
+        inst = cfg.get("installer") or {}
+        if str(inst.get("ds4_quant") or inst.get("quant") or "").lower().startswith("ernie"):
+            self.refuse("ERNIE-5.5's MLA caches are not on the model host yet")
+        ds = self.take(opts, "--dspark")
+        if ds is not None:
+            if str(ds).lower() == "none":
+                way.append("--dspark none: the model host serves no DeepSeek drafts: none run")
+            else:
+                self.refuse(f"--dspark {ds} is not served by the model host: its drafters are a later unit")
+        vis = self.take(opts, "--vision")
+        if vis is not None:
+            if str(vis).lower() == "off":
+                way.append("--vision off: the model host serves no DeepSeek pictures yet")
+            else:
+                self.refuse("--vision on is not served by the model host: its pictures are a later unit")
+        tp = self.take(opts, "--tp")
+        if tp is not None:
+            if str(tp) == "1":
+                way.append("--tp 1: the model host runs DeepSeek on one card")
+            else:
+                self.refuse(f"--tp {tp} is not served by the model host: tensor parallelism is a later unit "
+                            f"(ds4: bind() refuses tp > 1)")
+        updates = self.base(cfg, opts, way)
+        if len(updates["devices"]) > 1:
+            self.refuse("the model host runs DeepSeek on one card yet; several cards are a later unit")
+        return updates, []
+
+
+PORT = Ds4Port(
+    family=FAMILY, inst_family="deepseek", program=PROGRAM, shown=SHOWN, carries=CARRIES, switch_name=SWITCH,
+    exe_prefixes=("saguaro-ds4", "maya-ds4", "strata-ds4"),
+    host_way=HOST_WAY, refused=REFUSED, refused_env=REFUSED_ENV, ignored_env=IGNORED_ENV)
+
+
+def is_ds4(cfg: dict) -> bool:
+    """Whether this config is a DeepSeek-V4.1-Flash one: its installer record, or the engine's name."""
+    return PORT.is_cfg(cfg)
+
+
+def switch(cfg: dict) -> str:
+    """The switch as set: "1", "0", or "" (not set)."""
+    return PORT.switch(cfg)
+
+
+def carries_ds4(exe) -> bool:
+    """Whether this saguaro-model was built with the DeepSeek family (read from the file, nothing is started)."""
+    return PORT.carries_exe(exe)
+
+
+def wanted(cfg: dict) -> bool:
+    """Whether the model host serves this saguaro-ds4 config."""
+    return PORT.wanted(cfg, DEFAULT_HOST)
+
+
+def served(cfg: dict, args) -> tuple[dict, str]:
+    """(the config the server starts, why saguaro-ds4 serves it although the model host is wanted - or "")."""
+    return PORT.served(cfg, args, DEFAULT_HOST)
+
+
+def host_exe(cfg: dict) -> str:
+    """saguaro-model of the same install: build/saguaro-model beside build/saguaro-ds4."""
+    return PORT.host_exe(cfg)
+
+
+def to_host(cfg: dict, args: list) -> dict:
+    """The model-host config for a saguaro-ds4 config whose engine options are `args`; ValueError names what the
+    host does not do."""
+    return PORT.to_host(cfg, args)
