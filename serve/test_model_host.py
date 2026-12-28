@@ -1087,6 +1087,61 @@ class HostStressTest(unittest.TestCase):
                 self.assertEqual(stress_round(seed), [])
 
 
+@unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
+class HostStressFaultTest(unittest.TestCase):
+    """driver-hunt-144 step 2: a test that cannot fail counts as nothing.  Each of the three breaks below -
+    drop a done, answer the wrong slot, leak a slot - makes the round fail within its deadline, while the
+    same round without the break passes.  (The real mutations of serve/model_host.py are run the same way;
+    REPORT-driver-hunt-144.md carries them.)"""
+
+    META_DEADLINE_S = 2.0     # (the proofs' rounds are small: a healthy one passes in a fraction of this)
+
+    @staticmethod
+    def _simple():
+        """Two whole answers on the fast host - the stage for the drop-a-done and wrong-slot proofs."""
+        return {"flavor": "toy", "parallel": 2, "draft": 3, "stop_ids": (), "chaos": None,
+                "clients": [stress_spec("client0", [11, 12, 13, 14, 15, 16], 10, "full", ()),
+                            stress_spec("client1", [51, 52, 53, 54, 55, 56], 10, "full", ())]}
+
+    def test_the_proof_rounds_pass_without_their_faults(self):
+        # (a round that cannot pass proves nothing when it fails: the same deadline, the same plans, healthy)
+        self.assertEqual(stress_round(9001, deadline_s=self.META_DEADLINE_S, plan=self._simple()), [])
+        self.assertEqual(stress_round(9002, deadline_s=self.META_DEADLINE_S, plan=_stress_leak_plan()), [])
+
+    def test_dropping_a_done_is_seen(self):
+        orig = model_host.ModelHostEngine._on_message
+
+        def drop(self, name, fields):
+            return True if name == "bdone" else orig(self, name, fields)
+
+        with mock.patch.object(model_host.ModelHostEngine, "_on_message", drop):
+            failures = stress_round(9003, deadline_s=self.META_DEADLINE_S, plan=self._simple())
+        self.assertTrue(failures, "the stress did not see the dropped done")
+        self.assertTrue(any("never ended" in f or "hung" in f for f in failures), failures)
+
+    def test_answering_the_wrong_slot_is_seen(self):
+        orig = model_host.ModelHostEngine._on_message
+
+        def wrong(self, name, fields):
+            if name not in ("bplace", "conv_sent", "badm"):
+                s = fields.get("slot")
+                if isinstance(s, int) and not isinstance(s, bool) and 0 <= s < model_host.MAX_SLOTS:
+                    fields = {**fields, "slot": (s + 1) % model_host.MAX_SLOTS}
+            return orig(self, name, fields)
+
+        with mock.patch.object(model_host.ModelHostEngine, "_on_message", wrong):
+            failures = stress_round(9004, deadline_s=self.META_DEADLINE_S, plan=self._simple())
+        self.assertTrue(failures, "the stress did not see the wrong slot")
+        self.assertTrue(any("never ended" in f or "hung" in f or "prefix" in f or "but the toy says" in f
+                            for f in failures), failures)
+
+    def test_leaking_a_slot_is_seen(self):
+        with mock.patch.object(model_host.ModelHostEngine, "_stop", lambda self, slot, q: None):
+            failures = stress_round(9005, deadline_s=self.META_DEADLINE_S, plan=_stress_leak_plan())
+        self.assertTrue(failures, "the stress did not see the leaked slot")
+        self.assertTrue(any("never ended" in f or "hung" in f for f in failures), failures)
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
