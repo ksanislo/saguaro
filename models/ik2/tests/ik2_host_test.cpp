@@ -77,9 +77,43 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
         expect(apart, "no two pieces overlap");
     }
     expect(fam::visit_states(g, tp, ctx, kv, cells + 1, err).empty() && has(err, "positions"), "a call past the region is refused");
+    // (ik2-kvstream-144) a split is the K/V window: accepted - the host tier's rows ride with the visit (hk / hv),
+    // the card's pointer sits split rows before its run (pointer + q * row is position q for every q); a window
+    // without its host tier is refused, and so is a window under a pair (the window is one card's)
     pv[0].split = 1;
-    expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "host memory"), "host rows are refused");
-    pv[0].split = 0, pv[3].vram.dev = 7;   // (draft_rec: a part the visits' records live in, on another card)
+    err.clear();
+    expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, tp == 1 ? "host tier" : "one card"),
+           "a window without its host tier is refused");
+    if (tp == 1) {
+        const int64_t hcells = 8, split = 3;
+        const StatePart& kp0 = s.state[0];
+        std::vector<uint8_t> hmem((size_t) kp0.bytes_per_cell * (uint64_t) hcells);
+        pv[0].split = split;
+        pv[0].host = {hmem.data(), hmem.size(), hcells, -1};
+        err.clear();
+        const auto wst = fam::visit_states(g, tp, ctx, KvView{pv}, split + cells, err);
+        expect(wst.size() == (size_t) g.c.n_visit && err.empty(), "the windowed visits are laid out");
+        int full = 0;
+        for (int v = 0; v < g.c.n_visit && !wst.empty(); ++v) {
+            const auto& x = wst[(size_t) v];
+            if (!g.sliding(v)) {
+                const uint8_t* base = mem[0].data();
+                expect(x.cap == (int) (split + cells) && x.split == (int) split, "the window's cap and split");
+                expect((const uint8_t*) x.k == base + (size_t) ((int64_t) (2 * full) * cells - split) * (int64_t) row,
+                       "the window's card pointer sits split rows before its run");
+                expect((const uint8_t*) x.v == (const uint8_t*) x.k + (size_t) cells * row, "the window's V run");
+                expect((const uint8_t*) x.hk == hmem.data() + (size_t) (2 * full) * hcells * row, "the window's host K run");
+                expect((const uint8_t*) x.hv == (const uint8_t*) x.hk + (size_t) hcells * row, "the window's host V run");
+                ++full;
+            } else expect(x.split == 0 && x.hk == nullptr, "a sliding visit has no window");
+        }
+        pv[0].split = 0, pv[0].host = {};
+    } else {
+        err.clear();
+        expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "one card"), "a window under a pair is refused");
+    }
+    pv[3].vram.dev = 7;   // (draft_rec: a part the visits' records live in, on another card)
+    err.clear();
     expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "card"), "a part on another card is refused");
     pv[3].vram.dev = 0;
 }
