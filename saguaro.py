@@ -5310,6 +5310,25 @@ def restore_reader_prev(p_name: str, vexe: Path | None, vaside: Path | None,
     return vaside
 
 
+def restore_config_before_update(p_name: str, exe: Path, aside: Path | None, backup: Path | None,
+                                 lib_stage: list, stamp_before: bytes | None, engine_records: dict,
+                                 mate_exe: Path | None, mate_aside: Path | None, mate_backup: Path | None,
+                                 vexe: Path | None, vaside: Path | None, vbackup: Path | None,
+                                 reader_records: dict) -> tuple:
+    """A config's files from before go back TOGETHER (update-walk-144 scenario 2): a CTX-8 cancel that stops
+    the run un-updates EVERY config this run already updated, not only the refused one - the engine and its
+    mate, their build-stamp records, the picture reader and its stamp.  do_update's cancel branch and the
+    committed-configs rollback share it, so a config cannot be un-updated by two different rules.  Returns
+    (aside, mate_aside, vaside) after the restore."""
+    if mate_exe is not None:
+        mate_aside = restore_engine_prev(p_name, mate_exe, mate_aside, mate_backup, [], stamp_before)
+    aside = restore_engine_prev(p_name, exe, aside, backup, lib_stage, stamp_before)
+    put_files_back(engine_records)
+    vaside = restore_reader_prev(p_name, vexe, vaside, vbackup)
+    put_files_back(reader_records)
+    return aside, mate_aside, vaside
+
+
 def write_update_blocked_note(cfg_path: Path, verdict: dict, why: str | None = None,
                               choices: tuple | None = None) -> None:
     """The CTX-8 block, noted where the server shows it (/health's update_blocked - serve/server.py's
@@ -5679,6 +5698,12 @@ def do_update(a) -> int:
         ren_table = ren_deleted = None
         warn(f"the renamed env switches' sources cannot be read ({e}): their env entries stay for this run")
     failed, skipped = [], []
+    # update-walk-144 scenario 2: the configs this run has already updated (engine rebuilt, plan check passed).
+    # A CTX-8 cancel on a LATER config stops the whole run, so these go back to their files from before too -
+    # "cancel and stay" means the install stays as it was, not just the config the planner refused.  Each entry
+    # is restore_config_before_update's arguments, in order.
+    committed = []
+    stamp_run_before = STAMP.read_bytes() if STAMP.exists() else None   # the shared stamp before the first build
     for p in paths:
         cfg = read_json(p)
         if not cfg:
@@ -5811,8 +5836,10 @@ def do_update(a) -> int:
         # failed build must leave it in place): the copy goes to the build folder's own root (UPDATE_PREV_DIR - a
         # linker deleting its target, or fresh_qfn_build dropping a folder of old STRATA_* cache, cannot reach it)
         # together with the runtime libraries beside the engine (engine_runtimes), so the engine from before comes
-        # back with its own set.  A leftover of an interrupted --update goes first.
-        stage = BUILD / UPDATE_PREV_DIR
+        # back with its own set.  A leftover of an interrupted --update goes first.  The copies live in a
+        # per-config subfolder (update-walk-144 scenario 2): a later config's cancel rolls an earlier config
+        # back, so no config's cleanup may wipe another's copies - the whole folder goes at the run's end.
+        stage = BUILD / UPDATE_PREV_DIR / p.stem
         shutil.rmtree(stage, ignore_errors=True)
         backup, lib_stage = None, []
         mate_backup = stage_update_prev(mate_old, stage) if mate_old is not None and mate_old.is_file() else None
@@ -5969,12 +5996,19 @@ def do_update(a) -> int:
                      f" - the update stopped before switching.  The choices: {choices_text}.  The note is at "
                      f"{UPDATE_BLOCKED}, the server shows it under /health until an update completes")
                 write_update_blocked_note(p, verdict, why_stopped)
-                if mate_exe is not None:
-                    mate_aside = restore_engine_prev(p.name, mate_exe, mate_aside, mate_backup, [], stamp_before)
-                aside = restore_engine_prev(p.name, exe, aside, backup, lib_stage, stamp_before)
-                put_files_back(engine_records)
-                vaside = restore_reader_prev(p.name, vexe, vaside, vbackup)
-                put_files_back(reader_records)
+                aside, mate_aside, vaside = restore_config_before_update(
+                    p.name, exe, aside, backup, lib_stage, stamp_before, engine_records,
+                    mate_exe, mate_aside, mate_backup, vexe, vaside, vbackup, reader_records)
+                # (update-walk-144 scenario 2: the configs this run already updated go back too - the cancel
+                #  stops the whole run, so the install stays as it was, not just the refused config.  Reverse
+                #  order, then the shared stamp as it was before the run's first build: a config updated before
+                #  this one must not be left on the new engine over a checkout that just went back.)
+                for done in reversed(committed):
+                    restore_config_before_update(*done)
+                if stamp_run_before is not None:
+                    STAMP.write_bytes(stamp_run_before)
+                elif STAMP.exists():
+                    STAMP.unlink()
                 if prev_ref:
                     r = _git(ROOT, "checkout", prev_ref)    # (D-033's "stay": the checkout goes back to the
                     if r.returncode:                        #  ref this run moved it from - the old release
@@ -5983,12 +6017,13 @@ def do_update(a) -> int:
                     else:
                         ok(f"the checkout is back where it was ({prev_ref[:12]}) - the update stopped before "
                            f"switching")
-                shutil.rmtree(stage, ignore_errors=True)
+                shutil.rmtree(BUILD / UPDATE_PREV_DIR, ignore_errors=True)   # (the run's per-config copies: done)
                 clear_aside(mate_aside, p.name)
                 clear_aside(aside, p.name)
                 clear_aside(vaside, p.name)
                 return 1
-        shutil.rmtree(stage, ignore_errors=True)          # (the copies from before: done with them)
+        # (update-walk-144 scenario 2: this config's copies from before stay in their per-config subfolder - a
+        #  later config's cancel rolls this one back too, so the run's end (or the cancel) clears the folder.)
         clear_aside(mate_aside, p.name)
         clear_aside(aside, p.name)
         clear_aside(vaside, p.name)
@@ -5999,6 +6034,9 @@ def do_update(a) -> int:
             skipped.append(p)
             continue
         ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
+        committed.append((p.name, exe, aside, backup, lib_stage, stamp_before, engine_records,
+                          mate_exe, mate_aside, mate_backup, vexe, vaside, vbackup, reader_records))
+    shutil.rmtree(BUILD / UPDATE_PREV_DIR, ignore_errors=True)   # (the run's per-config copies: done with them)
     graft_qwen4_models(paths)
     say()
     ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed) - len(skipped)}/{len(paths)} configs current (engine, and "
