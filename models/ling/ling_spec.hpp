@@ -202,10 +202,11 @@ inline uint64_t lat_row_bytes(const ::ling::Config& c, bool q8) {
 }
 
 // The drafter's own buffers on the block's card (ling::Model's MtpWeights): the embedding row it builds, the two
-// quantised halves of it, the ring of hidden rows and the row it hands the output head, and the small ones.
+// quantised halves of it, the row it hands the output head and the small ones.  The ring of hidden rows is NOT here:
+// it is the conversation's own state part (mtp_h), booked per conversation.
 inline uint64_t mtp_work_bytes(const ::ling::Config& c) {
     const uint64_t E = c.n_embd;
-    return E * 4 + 2 * E + (2 * E / 32) * 4 + (uint64_t) kMtpRing * E * 4 + E * 4 + (256 << 10);
+    return E * 4 + 2 * E + (2 * E / 32) * 4 + E * 4 + (256 << 10);
 }
 
 // The MTP block's K/V: its lat rows then its k_pe rows, one part of two runs (StatePart::blocks 2).
