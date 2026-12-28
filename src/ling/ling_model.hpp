@@ -310,6 +310,26 @@ public:
                    std::vector<float>& confs, float floor0 = 0.0f, float cum_min = 0.0f,
                    std::vector<std::vector<float>>* draft_logits_out = nullptr);
 
+    // (ling-batch-144 step 2) The MTP block's drafts for several rows in one call - the shared step's draft phase
+    // through the same path: each row's own MTP state and book (the row's mtp_lat / mtp_k_pe / mtp_hring as
+    // host_bind_rows bound them and the family's MtpBook, swapped in and out for the row's turn), the catch-up over
+    // the ring and the draft loop mtp_draft()'s own, per row.  A row whose base_pos is past its book or whose K/V
+    // regions are short drafts nothing (0 drafts for it); the others go on.  Per row: the drafts and their
+    // probabilities, in the request's order.
+    struct DraftRowReq {
+        void* mtp_lat = nullptr;        // the row's MTP block lat rows (null: the row drafts nothing)
+        uint16_t* mtp_k_pe = nullptr;
+        float* mtp_hring = nullptr;
+        MtpBook* book = nullptr;        // the row's bookkeeping (swapped in for the row's turn)
+        int base_tok = 0;               // the anchor (the last sampled token, not yet in the row's state)
+        int base_pos = 0;               // its position
+        int max_k = 0;
+        int level = 0;                  // the row's stored rows' rope level (the call runs the block at it)
+        int64_t kv_cells = 0;           // the row's K/V regions' cells (the room check mtp_draft_rows makes)
+    };
+    void mtp_draft_rows(std::span<const DraftRowReq> reqs, std::vector<std::vector<int>>& drafts,
+                        std::vector<std::vector<float>>& confs);
+
     int argmax_logits(const float* logits_dev);
     void argmax_rows(const float* logits_dev, int W, int* out_ids);
 

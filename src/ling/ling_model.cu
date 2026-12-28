@@ -7181,6 +7181,77 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
     mtp_done_ = base_pos;
 }
 
+// (ling-batch-144 step 2) The MTP block's drafts for several rows in one call - the shared step's draft phase
+// through the same path: a row's own MTP state and book bound for its turn (pointer swaps and the book swap, as
+// host_bind / host_mtp_swap do for one), the catch-up over the ring and the draft loop mtp_draft()'s own.  A row
+// that cannot draft (no state, no book, no room, a past position) gets nothing and the others go on.
+void Model::mtp_draft_rows(std::span<const DraftRowReq> reqs, std::vector<std::vector<int>>& drafts,
+                           std::vector<std::vector<float>>& confs) {
+    drafts.assign(reqs.size(), {});
+    confs.assign(reqs.size(), {});
+    if (!mtp_loaded_ || reqs.empty()) return;
+    wait_warmup();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
+    const int E = c_.n_embd;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const DraftRowReq& r = reqs[i];
+        if (r.mtp_lat == nullptr || r.mtp_k_pe == nullptr || r.mtp_hring == nullptr || r.book == nullptr) continue;
+        if (r.max_k <= 0 || r.base_pos <= 0) continue;
+        // (the drafts' rows must stand in the row's K/V regions, as draft_row's room check has them)
+        if (r.kv_cells > 0 && r.base_pos + r.max_k + 1 > r.kv_cells) continue;
+        // (the row's own state and book bound for its turn)
+        mtp_.layer.lat = r.mtp_lat;
+        mtp_.layer.k_pe = r.mtp_k_pe;
+        mtp_.hring = r.mtp_hring;
+        host_mtp_swap(*r.book);
+        // (the block's rope runs at the row's level - the rows it drafts stand at, as the trunk's do)
+        if (rope_level_ != r.level) {
+            rope_level_ = r.level;
+            for (Gpu& gp : gpus_) {
+                set_dev(gp.dev);
+                rope_apply_level(gp, gp.s);
+            }
+        }
+        check_token_id(r.base_tok, "mtp_draft_rows");
+        std::vector<int>& d = drafts[i];
+        std::vector<float>& q = confs[i];
+        const int base_tok = r.base_tok, base_pos = r.base_pos, max_k = r.max_k;
+        const int lo = std::max(mtp_done_, std::max(0, base_pos - MtpWeights::kRing + 1));
+        for (int p = lo; p < base_pos - 1; ++p) {
+            if (p + 1 >= (int) mtp_tokens_.size()) break;
+            const float* h_p = mtp_.hring + (size_t) (p % MtpWeights::kRing) * E;
+            const int next_t = mtp_tokens_[(size_t) (p + 1)];
+            (void) mtp_step(h_p, next_t, p + 1);
+        }
+        int cur_tok = base_tok;
+        const float* cur_h = mtp_.hring + (size_t) ((base_pos - 1) % MtpWeights::kRing) * E;
+        float cum_p = 1.0f;
+        for (int k = 0; k < max_k; ++k) {
+            const int p_mtp = base_pos + k;
+            if (p_mtp >= o_.ctx - 1) break;
+            const float* lg = mtp_step(cur_h, cur_tok, p_mtp);
+            set_dev(gl.dev);
+            k::top1_prob_f32(lg, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_top_pair, gl.s);
+            CK(cudaMemcpyAsync(gl.h_top_pair, gl.d_top_pair, 2 * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
+            CK(cudaStreamSynchronize(gl.s));
+            int id = 0;
+            std::memcpy(&id, &gl.h_top_pair[0], sizeof(int));
+            const float prob = gl.h_top_pair[1];
+            if (id < 0 || id >= c_.vocab || !std::isfinite(prob)) break;
+            cum_p *= prob;
+            d.push_back(id);
+            q.push_back(prob);
+            if (prob < 0.0f || k + 1 == max_k) break;
+            CK(cudaMemcpyAsync(mtp_.h_tmp, gl.hn, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, gl.s));
+            cur_h = mtp_.h_tmp;
+            cur_tok = id;
+        }
+        mtp_done_ = base_pos;
+        host_mtp_swap(*r.book);
+    }
+    host_sync();
+}
+
 // ------------------------------ MTP block ------------------------------
 
 const float* Model::mtp_step(const float* h_nextn_dev, int next_token, int pos) {

@@ -4,8 +4,9 @@
 // layer's expert work grouped over all the rows' tokens; a step that cannot share - a turning row, rows at
 // another rope level - runs its rows one after another, as saguaro-ling --parallel does.  A step of more than one
 // token a row is the engine's step_window(), and what the host kept of it is committed by commit_window()
-// (ling-draft-144 step 2).  The MTP block drafts through the host's drafter interface
-// (ling-draft-144 step 3): the widths, the sampling and the acceptance are the host's.
+// (ling-draft-144 step 2).  The MTP block drafts through the host's drafter interface (ling-draft-144 step 2;
+// ling-batch-144 step 2: the step's rows' drafts in one engine call): the widths, the sampling and the acceptance
+// are the host's.
 #include "ling/ling_host.hpp"
 
 #include "ling/ling_draft.hpp"
@@ -94,12 +95,12 @@ public:
                              "in one forward, up to %d rows x %d tokens a row\n",
                              o.host_step_rows, kWindow);
             vocab_ = engine_->cfg().vocab;
-            if (shape_.drafter) drafter_ = std::make_unique<LingDrafter>([this](const spec::DraftReq& r, int max,
-                                                                                 std::vector<int>& tokens,
-                                                                                 std::vector<float>& q, std::string& err) {
-                return draft_row(r, max, tokens, q, err);
-            },
-                                                                         max_drafts());
+            if (shape_.drafter) drafter_ = std::make_unique<LingDrafter>(
+                [this](std::span<const spec::DraftReq> reqs, int max, std::vector<std::vector<int>>& tokens,
+                       std::vector<std::vector<float>>& q, std::string& err) {
+                    return draft_rows(reqs, max, tokens, q, err);
+                },
+                max_drafts());
             return {};
         } catch (const std::exception& e) {
             engine_.reset();
@@ -438,41 +439,43 @@ private:
         }
     }
 
-    // One row's drafts (the drafter's seam): the row's state bound, the engine's mtp_draft over its book, the
-    // drafts and their probabilities out.  False: this row drafts nothing and the answer goes on.
-    bool draft_row(const spec::DraftReq& req, int max, std::vector<int>& tokens, std::vector<float>& q, std::string& err) {
-        Bound b;
+    // (ling-batch-144 step 2) The step's rows' drafts in one engine call (mtp_draft_rows): every row's MTP state
+    // and book bound for its turn within the call - the shared step's draft phase through the same path as its
+    // verify step.  A row that cannot draft (no room, a past position, a mixed rope level) gets nothing and the
+    // others go on; only a call that cannot run at all fails (the step's rows go on without drafts).
+    bool draft_rows(const std::span<const spec::DraftReq>& reqs, int max, std::vector<std::vector<int>>& tokens,
+                    std::vector<std::vector<float>>& q, std::string& err) {
         try {
             if (!engine_ || !engine_->has_mtp()) {
                 err = "the MTP block is not loaded";
                 return false;
             }
-            // (the drafts' rows stand past the conversation's length: both K/V regions must hold them)
-            if (index_.mtp_lat >= 0) {
-                const int64_t need = req.row.pos + max + 1;
-                if ((int64_t) req.row.kv.parts[(size_t) index_.mtp_lat].vram.cells < need ||
-                    (int64_t) req.row.kv.parts[(size_t) index_.mtp_kpe].vram.cells < need) {
-                    err = "the drafter's K/V region is short for the drafts";
-                    return false;
-                }
+            std::vector<::ling::Model::DraftRowReq> rr(reqs.size());
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                const spec::DraftReq& r = reqs[i];
+                rr[i].base_tok = r.anchor;
+                rr[i].base_pos = (int) r.row.pos;
+                rr[i].max_k = std::min(r.max_drafts, max);
+                const RowLevel lv = row_level(index_, r.row.kv, r.row.pos);
+                if (lv == kMixed) continue;   // (this row drafts nothing; the others go on)
+                rr[i].level = lv == kYarn ? 1 : 0;
+                DrafterState ds;
+                // (the drafts' rows stand past the conversation's length: both K/V regions must hold them -
+                // drafter_states' room check, as draft_row's had)
+                const std::string why =
+                    drafter_states(index_, r.row.kv, r.row.pos + rr[i].max_k + 1, mtp_ring_bytes(engine_->cfg()), &ds);
+                if (!why.empty()) continue;   // (no room for this row's drafts; the others go on)
+                rr[i].mtp_lat = ds.lat;
+                rr[i].mtp_k_pe = ds.k_pe;
+                rr[i].mtp_hring = ds.hring;
+                rr[i].kv_cells =
+                    std::min((int64_t) r.row.kv.parts[(size_t) index_.mtp_lat].vram.cells,
+                             (int64_t) r.row.kv.parts[(size_t) index_.mtp_kpe].vram.cells);
+                rr[i].book = &books_[(uint64_t) r.row.conv];
             }
-            if (const Status s = bind_row(req.row, 1, b); !s.ok) {
-                err = s.message;
-                return false;
-            }
-            // (the draft writes no new trunk rows: the conversation stands where it stood, and the two sentinels
-            // bind_row() set go back on every exit - a failure included - or the same step's decode is refused)
-            const MetaGuard guard{b.meta, req.row.pos};
-            const RopeGuard rope{&index_, &req.row.kv, b.turns, req.row.pos,
-                                 [this] { return engine_->rope_level() != 0; }};
-            std::vector<float> confs;
-            engine_->mtp_draft(req.anchor, (int) req.row.pos, max, 0.0f, tokens, confs);
-            engine_->host_sync();
-            unbind(b);
-            q.assign(confs.begin(), confs.end());
+            engine_->mtp_draft_rows(rr, tokens, q);
             return true;
         } catch (const std::exception& e) {
-            unbind(b);
             err = e.what();
             return false;
         }
