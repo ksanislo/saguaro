@@ -15,6 +15,7 @@
 
 #include "ling_gguf.hpp"
 #include "ling_host_seam.hpp"
+#include "ling_expert_tier.hpp"   // (unit 3: the experts' tiers - the drive's read cache's one figure)
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
 
@@ -433,6 +434,10 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
     // the copies of the experts outside VRAM, whole layers; what the plan does not grant is read from the drive
     for (const LayerFacts& l : f.layers) p.expert_ram_bytes += l.blob * (uint64_t) f.c.n_expert;
     p.expert_ram_whole = true;
+    // (unit 3 step 4: the drive's read cache behind the experts - 16 whole slots of the largest expert, the one
+    //  figure ::ling::expert_file_bytes gives and the engine opens with (src/ling/ling_expert_tier.hpp), as
+    //  nemochonk books its own (models/nemochonk/model/nc_spec.hpp:208))
+    p.expert_file_bytes = ::ling::expert_file_bytes(f.max_blob);
     return p;
 }
 
