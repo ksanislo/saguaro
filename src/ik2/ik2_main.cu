@@ -17995,7 +17995,7 @@ void hosted_drop_all() {
 // ranges shrink.  The answer is what `mapped` really fell by.)
 void hosted_give(Model& M, HostedCall& c) {
     ExpertCache& EC = g_dev[0].EC;
-    if (!g_host_give || !g_off || !g_off_dynamic || EC.pools.empty()) {
+    if (!g_host_give || !g_off || !g_off_dynamic || EC.pools.empty() || g_offs.dcache.size() != EC.pools.size()) {
         c.err = "the offload tier does not give way on this start";
         return;
     }
@@ -18097,7 +18097,7 @@ void hosted_give(Model& M, HostedCall& c) {
 // expert is copied here, the cache fetches what the next tokens pick.)
 void hosted_take(Model& M, HostedCall& c) {
     ExpertCache& EC = g_dev[0].EC;
-    if (!g_host_give || !g_off || !g_off_dynamic || EC.pools.empty()) {
+    if (!g_host_give || !g_off || !g_off_dynamic || EC.pools.empty() || g_offs.dcache.size() != EC.pools.size()) {
         c.err = "the offload tier does not take back on this start";
         return;
     }
