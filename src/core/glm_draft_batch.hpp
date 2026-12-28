@@ -33,6 +33,14 @@
 namespace maya::core {
 namespace glmhost {
 
+// The host's window-cache fill reads no picture rows (PLAN-glm-draft-batch-144 item 3, glm-pictures-144's known
+// gap 2): mtpw_cache_rows' no_img.  The engine's image rows are seated per sequence (seq_, image_row / image_row_in)
+// and the host has no sequences - so an interleaved text chat's empty seat clears an image chat's rows before its
+// window-cache fill reads them, and the fill would embed the wrong row for the entry.  The host's fill reads the
+// token's own embedding instead, which is what it has.  The old program's mtpw_draft_queue keeps reading them
+// (mtpw_cache_rows' default), unchanged.
+constexpr bool kHostDraftFillSkipsImageRows = true;
+
 // One request as the planner sees it: what host_draft_run reads off the request and off the conversation's window
 // record (HostDraftRec), and nothing else.  have_rec false is the record's absence; the rest are its fields.
 struct DraftReqFacts {

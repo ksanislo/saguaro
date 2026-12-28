@@ -1,8 +1,8 @@
 // models/glm/tests/glm_draft_batch_test.cpp - the GLM host's batched drafts' rule (src/core/glm_draft_batch.hpp,
-// PLAN-glm-draft-batch-144 item 1): which of a step's conversations draft together, which group and slot of the
-// NextN block's draft buffers each takes, and why each one the planner left out sits out.  CPU only: the rule is
-// pure host C++ (no GPU, no engine, no pack) - the engine's half (glm_host.cu's host_draft_batch_run) runs the
-// groups this file pins.
+// PLAN-glm-draft-batch-144 items 1 and 3): which of a step's conversations draft together, which group and slot of
+// the NextN block's draft buffers each takes, why each one the planner left out sits out, and that the window-cache
+// fill reads no picture rows.  CPU only: the rule is pure host C++ (no GPU, no engine, no pack) - the engine's half
+// (glm_host.cu's host_draft_batch_run) runs the groups this file pins.
 #include "glm_draft_batch.hpp"
 
 #include <cstdio>
@@ -201,6 +201,14 @@ static void test_group_shape() {
     CHECK(!drafts_step(q.rows[1], 0) && group_steps(q, 5) == 0 && group_depth(q, 5) == 0);
 }
 
+// ---- the host's window-cache fill reads no picture rows (item 3, glm-pictures-144's known gap 2)
+
+static void test_the_fill_skips_the_image_rows() {
+    // (the rule's value is what the engine hands mtpw_cache_rows' no_img; pinned here so a flip is a test failure,
+    // not a quiet change of what the drafts' cache entries are filled from)
+    CHECK(gh::kHostDraftFillSkipsImageRows);
+}
+
 int main() {
     test_every_rule_sits_a_row_out();
     test_a_row_that_drafts_carries_the_record();
@@ -209,6 +217,7 @@ int main() {
     test_sitting_rows_take_no_group();
     test_empty_and_all_out();
     test_group_shape();
+    test_the_fill_skips_the_image_rows();
     std::printf("glm_draft_batch_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }
