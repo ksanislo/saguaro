@@ -123,7 +123,7 @@ Each is at most about 2,000 moved lines and builds alone.
    **Done** (REPORT-ik2-give-144: `hosted_give` / `hosted_take`, `SAGUARO_IK2_HOST_GIVE`) - and its RAM half landed
    with the drive (REPORT-ik2-drive-144: `hosted_give_ram`, `SAGUARO_IK2_HOST_DRIVE`, the miss re-reading the pack
    file so a given page is never read).
-4. A shared step with experts in RAM (the offload plan over several rows); the CPU lane. **Not done** (with experts in
+4. A shared step with experts in RAM: **done, on by default** (SAGUARO_IK2_HOST_JOIN; two chats on a T4 20.7 tok/s each, one after another 17.1). The CPU lane: **not done** (with experts in
    RAM the rows run one after another).
 5. K/V streaming: the `kv_global` part as `Tier::both`, the engine's reads of host rows by `split`.
    **Done** (REPORT-ik2-kvstream-144, commits 32db364a46 / 3238f8d7df / c79027ae9c / 8f8f1d84d7): the family's
