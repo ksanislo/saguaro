@@ -1,101 +1,120 @@
-# FIX-REPORT-long-soak-toy-144 - review fixes (1.4.4)
+# FIX-REPORT-ik2-draft-144 - review fixes (Inkling 2 drafting on the model host)
 
-Base: 2b748d96a1 (the reviewed commit). This responds to REVIEW-RESULT.md (VERDICT: FIX-FIRST). One code commit
-(62d87f3ad1: serve/server.py + serve/test_heap_trim.py) and this report. CPU build and the toy host only; nothing here
-touches a GPU, starts an engine, or leaves a process running.
+Base: 3764d2be66 (the review's own commit; the reviewed code is c00d894616 + 7376ad030a). This responds to
+REVIEW-RESULT.md (VERDICT: FIX-FIRST) on branch saguaro/q1-ik2-draft-144. Every FIX-FIRST ground and every nit is
+fixed; four commits, one per fix:
+
+- be0c63f79f - step 2: the prompt lookup drafter (finding 1)
+- ab82f2f6d4 - step 3: the DSpark drafter as spec::ModelDrafter (finding 2; nit 2's comment rode with it, same file)
+- b8622e2c8c - nit 1: run_window's stopped path writes draft_meta for the rows that ran
+- 8ff823adfb - the report's exact card test commands (finding 3)
+
+No card, no engine start, no GPU used (the plan's and the brief's rule); ref/RULES.md binds and is checked at the end.
 
 ## Finding -> what I changed (or why not)
 
-### HIGH - the fix never ran on the production start path (plan item 3 not done) - CHANGED
+1. Step 2 missing (no `drafter()` override; the host kept max_draft 0; step 1 inert) - fixed in be0c63f79f.
+   - The open decision settled first, as the plan delegates ("Nobody reads questions: decide, write the reason,
+     finish"): `DraftKind` gains `lookup` (include/saguaro/model/model.hpp). The reason: the enum's own contract
+     (model.hpp:56-58) names lookup / suffix as runtime-provided, never a family's declaration, so `Caps::drafts`
+     stays free of it and nothing switches on the kind's value; the review pointed at the same contract.
+   - `models/ik2/ik2_lookup.hpp` (new): `LookupDrafter` wraps the runtime's `maya::spec::SuffixDrafter` (CPU, no
+     weights) behind `spec::ModelDrafter` - one index per conversation synced from `DraftReq.text` (the store's
+     `fed`, which only grows), a 64-entry LRU, q the host's 1.0 (a point mass; the host samples and accepts). The
+     family precedent is models/qfn/qfn_lookup.hpp (the review's reference).
+   - The review's note for the fix, not a separate ground, is covered: `max_drafts() = ::ik2::host::kWindowMax - 1 =
+     7`, so the host's width can never drive run_window past kWindowMax (the suffix drafter's max_match of 32 is not
+     exposed as the width).
+   - `Ik2Model::drafter()` returns it where `ModelConfig::drafter` is on; a refusal still decodes without drafts
+     (host_loop.cpp:1906, untouched).
+   - The plan's test that fails without the change: `models/ik2/tests/ik2_lookup_test.cpp` (new). Proof, run here:
+     with `drafter()` stubbed to nullptr it reports "FAIL: the family has a drafter (ModelConfig::drafter on)" -
+     116 checks, 1 failed; restored, 120 checks, 0 failed (scratch/lookup_proof.txt, scratch/build-proof.log).
 
-`start_heap_trim()` had one call site, inside `serve()`; production never calls `serve()` - `main()` serves through
-`serve_loading()` / `take_over()` - so on the very path the 20,000-request soak measured, the trim thread never started
-and the RSS growth was left unfixed.
+2. Step 3 missing (ik2_draft.cu not a spec::ModelDrafter) - fixed in ab82f2f6d4.
+   - `models/ik2/ik2_spark.hpp` (new): `SparkDrafter` wraps the engine's DSpark drafter (`ik2::draft`) behind
+     `spec::ModelDrafter` of `DraftKind::dspark`; `max_drafts() = kWindowMax - 1 = 7` (the review's cap note). On a
+     CPU build (no engine) `propose()` fails by name ("no Inkling 2 kernels") - the host's refusal path keeps a
+     drafter error from ending an answer, as the plan requires; that refusal is what the CPU test checks.
+   - `src/ik2/ik2_host.hpp`: `Config::draft` (the drafter pack), `Row.conv` (the row's conversation), `DraftRow`,
+     `draft()` / `has_drafter()` - the hosted draft call.
+   - `src/ik2/ik2_main.cu` (the SAGUARO_IK2_HOSTED block, the only GPU code that changes): the engine's own
+     `--draft <path>` load takes the drafter (its fit, its head fold, its taps' rows - no second loading path);
+     `hosted_taps()` writes the drafter's context from the passes that just ran (a read's chunks as they run, a
+     window's rows whole; a pass at position 0 takes the context over); `hosted_draft()` answers `draft()` one row at
+     a time. A row drafts only where the drafter's one context cache and the engine's last taps-filling pass are its
+     conversation's - the engine's rule since the CLI, "a drafter's state is one conversation's" - else `n = 0`. The
+     host verifies every token, so no drafts is always safe, only slower. The parallel step invalidates the taps (its
+     rows leave none in g_taps). Per-conversation contexts are a later unit (DRAFT-3), noted in the report.
+   - `models/ik2/ik2_model.cpp`: `bind()` names the pack (`c.draft = tp_ == 1 ? cfg_.mtp_pack : ""` - the engine's
+     `--draft` is one GPU only, so a pair serves the prompt lookup; the engine dies on --draft past one GPU, the
+     family never asks); `drafter()` prefers the DSpark head where the engine's load took one, else the lookup;
+     `run()` / `run_window()` carry each row's `conv`.
+   - `models/ik2/ik2_spec.hpp`: `describe()` declares `caps.drafts = {DraftKind::dspark}` where the config names a
+     drafter pack; the engine's own fit is a second refusal (it leaves the drafter out where it does not fit, and says
+     so in a NOTE line).
+   - Off until measured (RULES): `--draft` defaults 0, the host asks a drafter only above 0, and `Config::draft` is
+     empty without `mtp_pack` - the feature-off build is unchanged.
 
-- **serve/server.py**: `main()` now calls `start_heap_trim()` right after the first bind (`serve_loading()` succeeds,
-  beside `load_state.port = ...`), so the one trim thread and its load line start for the whole life of the server,
-  load included. `serve()` keeps its call (the test/scratch harness path); the singleton guard makes the two safe.
-- **serve/test_heap_trim.py**: `test_production_start_starts_the_trim` runs the real entry point
-  (`python -m serve.server --engine mock`) as a child and asserts the `[saguaro] heap trim is on` load line; it ends
-  the wait on the child's `ready:` line so it fails fast when the wiring is missing.
-- **Shown to fail before the fix, pass after**: against the base `server.py` (HEAD, no `main()` call) the new test
-  fails in 1.6 s - "main() came up but the heap-trim load line never did", with the child's `ready:` line in the
-  output; with the fix it passes in under 1 s. (Demonstrated by restoring the base file from git, running, then
-  restoring the fix.)
+3. The plan's "exact card test commands (one T4 first)" deferred - fixed in 8ff823adfb. REPORT-ik2-draft-144.md now
+   carries them: the sm_75 build; the ik2_card_test baseline (--chats 2, --slots for experts in RAM); the engine-side
+   tools/ik2/t4_check.sh; the model host's lookup run (two configs, draft 0 vs 7, the same greedy request, answers
+   byte-identical - a flip is a finding, not noise; two chats at once; a chat parked in mid-answer) and the DSpark run
+   (one more config key, mtp_pack). What a card run must show is written out (the engine's INFO dspark= / drafting=
+   line, the host's per-request draft line at host_loop.cpp:2325, the booked draft_rec / draft_meta). The report's
+   Done / Not done / Known gaps sections were updated with steps 2 / 3 (they were stale after the fixes).
 
-### MEDIUM - no test covered the production path - CHANGED (with HIGH)
+Nits:
 
-Nothing in the suite started the server the way production does (`main()`), which is why the gap went unnoticed. The
-new `test_production_start_starts_the_trim` is exactly that test; it is the wiring check the review asked for.
+- run_window's stopped path (models/ik2/ik2_model.cpp) - fixed in b8622e2c8c: before returning stopped it writes
+  draft_meta for the rows the engine reached (done / W of them), so a stop ever added to window() leaves no
+  conversation ahead of its window. Unreachable today (the review says so; window() is all-or-error), and the fix is
+  inside #ifdef IK2_MODEL_ENGINE, so the CPU build cannot reach it - it is compile-verified under CUDA (ik2_model
+  builds with IK2_MODEL_ENGINE=1).
+- src/ik2/ik2_host.hpp:83's comment ("done: the rows written" -> "done: the tokens written") - fixed in ab82f2f6d4
+  (same file as step 3; the review says "fix alongside steps 2/3").
+- SAGUARO_IK2_PFX_WIN's reachability (INFO) - no action, as the review itself states: defaults are unchanged, the
+  path runs its windows back to back with no rollback, "no stale-records hazard; noted only because a dormant path's
+  reachability moved". Nothing to fix; noted here for completeness.
 
-### NIT 1 - serve/test_heap_trim.py had no newline at end of file - CHANGED
+## Verification run here (builds and CPU tests only - no GPU used)
 
-Added the trailing newline.
+- CPU tests, one at a time, from scratch/build-cpu at the fix commits: ik2_lookup_test "126 checks, 0 failed" (new;
+  step 2's version was 120/0 before the spark checks), ik2_host_test "311 checks, 0 failed", ik2_store_test "29
+  checks, 0 failed", ik2_hosted_call_test "15 checks, 0 failed" - the review's three numbers unchanged. saguaro-model
+  (CPU build) builds clean with the changed enum and family.
+- CUDA build of the changed targets (nvcc /usr/local/cuda-13.1/bin/nvcc, -DCMAKE_CUDA_ARCHITECTURES=75, -j6,
+  nice -n 10, scratch/build-cuda): ik2_engine (the changed SAGUARO_IK2_HOSTED block), ik2_model (IK2_MODEL_ENGINE=1,
+  so run_window's engine branch and the stopped-path fix compile), saguaro-model and saguaro-ik2 (the old program -
+  unchanged and still builds): all clean, only pre-existing warnings (the same ones as the review's
+  scratch/cuda_ik2_main.log - 14099's unreachable loop, 7496's unused K, 255's Shards::num, 2162's g_apu; none of
+  them is at a line this branch changed).
+- HIP: -fsyntax-only through scratch/hip-ik2/configure/compile_commands.json (configured once with
+  tools/hip_syntax_check.py for gfx1201, the review's configure) on the one branch-changed GPU file,
+  src/ik2/ik2_main.cu (the ik2_engine entry with SAGUARO_IK2_HOSTED): compiles clean; the 236 warning lines are the
+  pre-existing ones (ik2_vmm.hpp's nodiscard and friends; the only one in a line range near this branch's edits is
+  hosted_drop's, code that exists at the merge base - src/ik2/ik2_main.cu:17890 there - the branch does not add or
+  remove it, the line only moved). The full 668-file sweep was not run (the integration runs it once). The other
+  changed files (models/ik2/*.hpp/.cpp, the two tests, include/saguaro/model/model.hpp,
+  src/ik2/ik2_host.hpp) are CPU C++ with no HIP part - they need no HIP check; the CPU build covers them.
+- Fail-without-change proof for step 2 above (scratch/lookup_proof.txt). Step 3's wrapper refusal ("no Inkling 2
+  kernels" without the engine) is checked by ik2_lookup_test's spark section on every run.
 
-### NIT 2 - `start_heap_trim()` ran after the `serve_forever` thread in `serve()` - CHANGED
+## GPU tests left to the manager (none run here, per the no-GPU rule)
 
-Moved the call above the `serve_forever` thread start, so the one load line is out before any request line can reach
-stdout (the review noted a request log line could in principle precede it).
+The plan's card runs, now writable - the exact commands are in REPORT-ik2-draft-144.md ("Card test commands (one T4
+first)"): the sm_75 build; ik2_card_test's greedy baseline with --chats 2 and --slots; tools/ik2/t4_check.sh; the
+model host's lookup drafting run (draft 0 vs 7, greedy same tokens, two chats, a chat parked in mid-answer, experts
+in RAM) and the DSpark run (mtp_pack). The engine's INFO line and the host's per-request draft line say what each run
+must show.
 
-### NIT 3 - check-then-act race on the `_heap_trimmer` global - CHANGED
+## Rules checked
 
-The check-and-set is now under a module-level `threading.Lock` (`_heap_trim_lock`), so two concurrent starts cannot
-each spawn a trim thread - the same guard QFN puts around its `heap_trim_beside`
-(engines/qfn/include/saguaro_qfn/core/idle_host_ram.hpp:125). The lock is held only for the check-and-set; the thread
-start and the load line are outside it, and nothing re-enters it, so there is no deadlock path.
-
-### NIT 4 - ref/RULES.md line 7 wants a change "OFF until measured"; the switch ships ON by default - NOT CHANGED (decision)
-
-Left ON by default. Why:
-
-- The change **is** measured: the soak ran it on vs off back to back (12,000 requests each, scratch/soak-fix-on.log /
-  soak-fix-off.log) - RSS flat over the last 3k with the trim on against +3.3 MB with it off, rps unmoved. "OFF until
-  measured" is satisfied by that measurement.
-- The review itself rules it "noted, not required to change."
-- Shipping it OFF by default would make the plan's growth fix (item 3, "fix what grows or slows") inert by default -
-  the unbounded RSS growth would continue unless every operator opts in - which is the opposite of what this branch is
-  for.
-- If the manager prefers OFF until its own card-run measurement, it is a one-line default flip
-  (`SAGUARO_SERVER_HEAP_TRIM` default `"1"` -> `"0"` in `start_heap_trim()`); the switch and the load-line machinery
-  already support it. This is a preference the review flagged, not a required change, so it is decided here and said,
-  not deferred.
-
-## What I ran (CPU-only, one module at a time; no GPU, no engine, no model start)
-
-- `python -m unittest serve.test_heap_trim` - **5 tests, 1.0 s, OK** (the four existing plus the new production-path
-  test; the plan's test for this fix, well under 15 s).
-- `python -m unittest serve.test_cut_tail` - 3 tests, OK (regression; the review's set).
-- `python -m unittest serve.test_conversations` - 40 tests, OK (regression; the review's set - both start servers
-  through `serve()`, which this branch's reorder touches).
-- `python -m unittest serve.test_starting` - 24 tests, OK (due diligence: this module runs `main()` as a child, the
-  path this branch changes; its assertions are substring/HTTP/exit-code, so the one extra load line and the daemon
-  trim thread - whose first trim is 20 s out - do not affect it). The ResourceWarnings shown are pre-existing
-  (`serve/telemetry.py` reading `/proc`), not from this change.
-
-No process was left running: the test children are stopped by pid in cleanup (verified - no `serve.server` process of
-this worktree remains).
-
-## HIP / CUDA
-
-The change touches only `serve/server.py` and `serve/test_heap_trim.py` - both Python. **No changed file has a HIP
-part, so no HIP syntax check is needed** (and none was run); **no CUDA target is touched, so there is nothing to
-build** - not deferred, there is simply no GPU code in this diff. The branch adds no C++/CUDA/HIP file.
-
-## GPU tests left to the manager (none run here, per the plan's CPU-only scope)
-
-Now that the wiring is fixed, the manager's card run with the real engine must show:
-
-1. The load line `[saguaro] heap trim is on: malloc_trim(0) every 20 s on its own thread ...` **once at start** -
-   now on the production `main()` path (before this branch it did not appear there at all).
-2. Over a long card run, **no unbounded server RSS growth** - the shape to beat is the flat tail of the report's
-   on-run; the trim walk costs about 0.5 s per GiB (QFN's figure, idle_host_ram.hpp:123) and holds one arena's lock at
-   a time.
-3. **Output bit-identical** between a run with the trim on and the same run with `SAGUARO_SERVER_HEAP_TRIM=0`.
-
-## Rules
-
-- ref/RULES.md: the change stays behind its own switch (`SAGUARO_SERVER_HEAP_TRIM`) with its one load line; "OFF until
-  measured" is addressed under nit 4 above. QFN is the reference throughout (the trim is its `heap_trim_beside` port;
-  the new mutex is its guard).
-- D-069: no decision by a card's product name anywhere in the diff.
-- No push - the branch carries the commits locally; pushing is the manager's job.
+- ref/RULES.md: every change behind its own switch, off until measured (--draft defaults 0; Config::draft empty
+  without mtp_pack; the feature-off build is byte-for-byte the old behaviour - width stays 1, the old program is
+  untouched and builds); QFN is the reference (qfn_lookup.hpp is the lookup's precedent; NemoChonk's window pattern
+  is step 1's, already reviewed); new buffers booked (draft_rec / draft_meta, step 1, unchanged here); the report
+  says exactly what a card run must show.
+- D-069 (the review's named rule): not touched - no code decides by a card's product name; "one T4 first" is the
+  plan's own card-test requirement, sm_75 / gfx1201 are compile targets, and the report states its memory figures are
+  the plan's, not measured.
