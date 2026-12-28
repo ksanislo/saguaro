@@ -87,7 +87,7 @@ public:
     // `room`: called before a card's windows take that many bytes more.
     bool fit_window(const RowState& row, int64_t end, int& dev, const std::function<void(int dev, uint64_t bytes)>& room = {});
     // The engine keeps some of a bound state beside its parts until settled() (Metal's window): a conversation that lost its
-    // seat before that has old parts, and bind() says so unless a restore point was put back since.
+    // seat or moved before that has old parts, and bind() says so unless a restore point was put back since.
     bool works_beside = false;
     void settled(int seat);
     std::function<void()> grows;                              // before a seat's own arrays take card memory (unset: nothing)

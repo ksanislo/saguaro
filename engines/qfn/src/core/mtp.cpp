@@ -69,21 +69,6 @@
 #endif
 #include <saguaro_qfn/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
-#if defined(SAGUARO_GPU_METAL)
-// The Metal backend's MTP drafter (metal/src/engine/window.cpp, beside the decode window it reads): load, prefill and
-// draft hand over to it; bind has nothing to bind there.
-namespace strata::metal_engine {
-bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
-void mtp_kv_register(const strata::core::QsaState* st, const strata::core::SessionState* owner);   // the drafter's K/V
-                                                          // state and the session that owns it: the window binds `st`
-                                                          // to the slot that holds `owner` (one set per slot)
-bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
-                 std::string& err);
-bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
-               int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err);
-}  // namespace strata::metal_engine
-#endif
-
 namespace strata::core {
 namespace {
 

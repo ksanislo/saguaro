@@ -306,6 +306,7 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
         s.at.clear();
         return false;
     }
+    if (!other && moved && s.beside) m.left[row.conv] = s.stamp;   // (its memory went elsewhere before settled())
     s.seq = (SeqState*) row.kv.parts[m.seq_part].host.base;
     if (s.seq == nullptr) {
         err = "the state part seq has no memory";
@@ -343,7 +344,7 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
             const bool old = it->second == s.seq->stamp;
             m.left.erase(it);
             if (old) {
-                err = "conversation " + std::to_string(row.conv) + " lost its seat before its state was settled";
+                err = "conversation " + std::to_string(row.conv) + " lost its seat or moved before its state was settled";
                 s.seq->bound = 0;   // (no later call may take it for whole)
                 return false;
             }
