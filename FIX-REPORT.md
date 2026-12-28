@@ -1,117 +1,156 @@
-# FIX-REPORT-glm-draft-144 — the review's findings, each mapped to the change
+# FIX-REPORT-glm-kvwindow-144
 
-Task: fix every FIX-FIRST finding and the cheap nits in `./REVIEW-RESULT.md` (the review of this branch against
-`./PLAN-glm-draft-144.md`), commit each fix, and this report.  Rules: `./ref/RULES.md`.  No GPU was used:
-every check below is a build, a `-fsyntax-only`, or a CPU-only test.  The card runs are listed at the end for
-the manager.
+The review's verdict is FIX-FIRST (`REVIEW-RESULT.md`): two FIX-FIRST grounds (FF-1, FF-2), one MEDIUM (M-1),
+two LOW (L-1, L-2) and one process note for the manager (P-1, no verdict weight). All five code/doc findings are
+fixed, each in its own commit on the local branch; nothing is pushed. No card, no model start: every check below
+is a build, a compile or a CPU-only test.
 
-Verdict on the review: **every FIX-FIRST ground and every MEDIUM / LOW finding is fixed here.**  Nothing was
-deferred; nothing is blocked (no `BLOCKED.md`).  The four card invariants are the plan's own card-run boundary
-(the review's #15, "the manager's"), so they are listed, not run.
+## Finding → change
 
-## What I ran (no GPU, no model start - the cards serve other work)
+### FF-1 — unit 5's prompt path read host-tier positions wrong. FIXED (`1171a22a52`, step 4)
 
-- **CUDA build of the touched targets**: `cmake --build build --target maya_engine glm_model glm_draft_test
-  glm_host_pack_test glm_spec_test glm_mem_route_test -j 6` (nvcc 13.1, `CMAKE_CUDA_ARCHITECTURES=90`,
-  Release, `nice -n 10`) — clean; the only warnings are the two pre-existing `glm_fast_path.cu` ones the
-  report names (#549-D, #177-D), in code this change does not touch.
-- **HIP `-fsyntax-only` of the changed files**: through the commands in the HIP configure's
-  `scratch/hip-syntax/configure/compile_commands.json` (ROCm clang++, gfx1201, the entry's own flags, nothing
-  added), via `scratch/hip_check_changed.py` — the five changed files the HIP build compiles (`src/core/
-  glm_host.cu`, `glm_model.cu`, `glm_mtp_rows.cu`, `glm_fast_path.cu`, `models/glm/glm_model.cpp`) are **all
-  clean**.  The shared headers (`include/saguaro/core/glm_model.hpp`, `models/glm/glm_model.hpp`,
-  `glm_pack.hpp`) have no compile entry of their own and are covered by those TUs; `glm_draft_test.cpp` is
-  not in the HIP build (the configure does not build tests).  No changed file the HIP build compiles lacks a
-  check.  (The configure was run once with `tools/hip_syntax_check.py --rocm <rocm-7.1-syntax> --ggml
-  <llama.cpp-3cf03257> --arch gfx1201`; its 668-file sweep is the integration's to run once - this run
-  checked the changed files only.)
-- **CPU-only test modules the plan names, one at a time**: `glm_spec_test: ok`, `glm_host_pack_test: 78
-  checks, 0 failed`, `glm_mem_route_test: ok`, `glm_draft_test: 38 checks, 0 failed`.
-- **The test that fails without the change, proven**: with the family files reverted to `563f2484e7`,
-  `glm_draft_test` fails 18 of its 38 checks (exit 1); restored, 38/0 (commit `3c3a234cbf`).
+`prefill_begin` captured the windowed `V.dsa_lat` into the prompt path's View with no host tier beside it, so a
+prompt position below the split read (and wrote) before the layer's window region — wrong data, and for run 0 out
+of bounds. The fix:
 
-## Plan-conformance grounds (the FIX-FIRST verdict)
+- `PrefillState::View` carries the host tier's per-layer run (`dsa_lat_host`) and the split, captured with the
+  rest of the layout (`src/core/glm_prefill.cu`).
+- `glm_batch.cu`'s `lat_base` picks the base per cell exactly as `glm_fast.cu`'s does, and every latent site goes
+  through it: the ten prompt attention kernels (F32 16-head, tiled F32, the tensor-core tc / tc2 / tc_reg / mma /
+  v70 ones, the HIP wmma / wmma2 / mfma twins) read a cell's row from either tier.
+- `dsa_prep` writes a position below the split to the host's pinned region (`win_host` / `win_split` on
+  `DsaPrepArgs`). The write is a device write to the host tier — the same device-reachability assumption as step
+  3's in-place read, now reads and writes alike (REPORT card invariant 4).
+- `mla_attn` / `mla_attn_f16q` / `mla_attn_wmma2` take the pair as trailing arguments defaulted to null / 0, so
+  every pre-window caller compiles to the bits it did; `mla_decode_v70` keeps its defaults (the decode's
+  `mla_split_attend` already refuses it under the window). The NextN block's caches are the drafter part's (VRAM
+  whole, never windowed) and stay untouched.
 
-| # | review item | what I changed |
-|---|-------------|----------------|
-| 5 | "a REAL port. The part moves onto the shared code (runtime/, app/model_host, serve/); the old program's loop is never called or wrapped for it" | The family half lands in `models/glm/glm_model.cpp` + `glm_pack.hpp` (commit `fec9158eb3`): the GLM Model now implements the shared `Model` interface the host already drives - `drafter()` (a `GlmDrafter` over the engine's `host_draft_run`, a fresh chain over the NextN block, **not** a wrap of the old `mtpw_draft_queue`), `begin` routing a width the window holds to `host_window`, `keep` replaying the kept rows through `host_commit`.  `runtime/sched`'s host loop already drives `propose`/`begin`/`finish`/`keep` (`host_loop.cpp:1883/1942/1968/2034`) and `app/model_host` already passes `--draft` into `ModelConfig::draft` and the plan's demand (`host_main.cpp:855/1217`), so neither needed an edit - the part moves onto the shared code path through the family's Model, and the old program's loop is never called. |
-| 7 | "Reference for how a family does it: models/nemochonk, models/glimmer, models/qfn (quote file:line in the report)" | Added to `REPORT-glm-draft-144.md` (*How a family does it*): nemochonk's `NcDrafter` (`models/nemochonk/model/nc_model.cpp:145-157`, `:243`, `draft_rows` `:2849` with its span checks `:2852-2854`), glimmer's `GlimmerDrafter` (`models/glimmer/glm_model.cpp:361-466`, `drafter()` `:3027`, the per-request drafter part `:423-428`, turn-off-on-error `:374-383`), qfn's `MtpDrafter` (`engines/qfn/include/saguaro_qfn/core/mtp.hpp:43`, `bind_kv` `:58`, `drafter()` `:612`). |
-| 11 | "the NextN rows as a fourth part" | `glm_pack.hpp`: `describe_placed` declares the fourth (`"drafter"`) part on the card holding the NextN block (one latent row a position, `kv_row_bytes(g)` a cell) and sizes that card's indexer part one run more (the block's pooled keys, `pool_row_bytes(g)` a cell); `fixed_bytes` books the window's record.  `glm_model.cpp`: `regions()` hands the fourth part's regions to the engine.  (`glm_spec.hpp` already declared the `"drafter"` `StatePart`; the placed spec follows the trunk's placement - no change needed there.) |
-| 12 | "Model::drafter()" | `glm_model.cpp`: `GlmDrafter` (a `spec::ModelDrafter`, `kind() = mtp`, `max_drafts()` = the engine's clamped width, `propose` over `host_draft_run`) and `GlmModel::drafter()`; built in `bind` when the config wants drafts.  The drafter hands the engine the anchor's **position** (`rec.p0 + rec.keep`), the engine's convention. |
-| 14 | "A drafter error never ends an answer" (M-2) | Engine, `glm_host.cu`: `host_draft_run` treats `keep < 1` as no record (skip), and a failed window records nothing and marks the states (see M-2 / L-3 below), so no anchor ever stands on an uncommitted window and the out-of-span read is gone.  The family's `GlmDrafter::propose` returns a failure the host loop carries as "decoding without drafts" (`host_loop.cpp:1906`). |
-| 17 | "plus one that FAILS without your change (prove it: take the change out, show the failure)" | `models/glm/tests/glm_draft_test.cpp` (38 checks, CPU-only) + its CMake target (commit `3c3a234cbf`).  Proven: family files reverted to `563f2484e7` -> 18 of 38 checks fail (exit 1); restored -> 38/0. |
-| 19 | "update the state in the engine's docs/design/*-ON-HOST.md" | `docs/design/GLM-ON-HOST.md` (commit `0cd9c39103`): the table's "MTP / DFlash drafts ... open (unit 4)" -> "MTP: card (unit 4); DFlash: open", and unit 4's "About 900 lines, not started" -> "Done, CPU-tested; card" with what landed. |
+The review's L-1 point — the prompt path's `kv_host` / `kv_stage` branch is dead on the host path, so a two-base
+read has no stage to fall back on — is why this fix reads and writes the host tier **in place** (as the decode
+half does), with no staging copy: a 1M-context host tier is too big to stage. The dead branch is untouched.
 
-The other plan-conformance items (#1-#4, #6, #8-#10, #13, #16, #18, #20-#23) the review already marked done;
-#15 (the four card invariants) is the plan's own card-run boundary - listed at the end, not run here.
+The review's aggravating factor — `caps.kv_host_tier` now makes GLM eligible for the host's auto-window
+(`host_main.cpp:611-640`) — is covered: the prompt path is now correct under an auto-enabled window, and the
+REPORT's card invariants name one run to see the auto-window engage and the load line announce it.
 
-## MEDIUM findings
+### FF-2 — unit 7, reads beside answers, not started. FIXED (`3c26585105`, step 5)
 
-- **M-1 - the window/commit lacked the `kda_head_dim == 128` guard.**  Fixed in `host_win_ok`
-  (`src/core/glm_host.cu`): a part with recurrent layers and `kda_head_dim != 128` is refused ("the verify
-  window's KDA replay is built for a KDA head_dim of 128"), as the program's `mtpw_commit`
-  (`glm_mtp_rows.cu:813-816`) and the kernels (`glm_fast.cu`'s `kda_rec`/`kda_layers`) already do - so a
-  non-128 model refuses instead of leaving the states and the position mark silently disagreeing.  (Latent
-  for GLM-5.3-Flash, which is 128.)
-- **M-2 - a `keep == 0` record passed the anchor check and read out of span.**  Fixed in `host_draft_run`:
-  `keep < 1` is treated as no record (skip), and `host_window` records the window only **after** its
-  stream-sync succeeds - a failed window records nothing.  The text-length guard now covers every read.
-- **M-3 - `host_window` had no cells / max_ctx bounds check.**  Fixed in `host_win_issue`: every window row
-  is checked with `host_step_fits(pos + width - 1, cells, max_ctx)` (the same refusal `host_begin` makes for
-  a step's one row), so a window past the conversation's cells is refused rather than writing DSA rows
-  outside its regions.
-- **M-4 - the destroy path leaked every drafts-on buffer.**  Fixed: `~Glm5Model` (`glm_model.cu`) calls
-  `host_draft_free()` beside `host_free()`; `host_free()` deletes the per-lane `HostWin` objects;
-  `host_draft_free()` frees `fast_->rep` (the commit's replay scratch) as well as the `hw_*` / `hd_*` buffers
-  and events.
+`Model::reads_beside` / `read_begin` / `read_landed` / `read_finish` (`models/glm/glm_model.cpp`), porting the
+family shapes the review quoted (glimmer `glm_model.cpp:2703` / `:2840`, qfn `qfn_host_engine.cpp:233`):
 
-## LOW / nits (all cheap, all fixed)
+- The read runs through `prefill_begin`'s background on a thread of its own while the steps go on — the View
+  keeps the read's layout apart and the plan lock the pool's staging, as the old program's Reader has always
+  done.
+- `read_finish` joins the read, settles the steps under way (`host_quiet` — the lent tail goes back with nothing
+  in flight), finishes the prompt path (`prefill_finish`), and takes the chunk's last token — whose logits the
+  prompt path leaves — through the step with the row re-bound at the position the read left it at.
+- The entanglement the review named (the row's position mark, when the read ran beside steps so the bound row
+  `state_` may be another conversation's by the read's end) is resolved by the engine's new `host_read_end`
+  (`src/core/glm_host.cu`): the mark goes to the regions the read was bound with, at the position
+  `prefill_finish` left; a failed read's states stand anywhere (`-1`), as `host_unbind` does; another
+  conversation's bookkeeping is left to its own `host_unbind`.
+- A chunk the prompt path takes not (a few tokens) is read here and now, as `prefill()` reads it, and ends no
+  answer. The kv_stream entanglement is gone: unit 5's window replaces kv_stream on this path, and the read sits
+  on the prompt path's View, not on the kv_stream mechanism.
 
-- **L-1 - `host_draft_run` did not bounds-check the caller's output spans.**  Fixed: it validates
-  `out.n.size() >= reqs.size()` and `out.tokens.size() >= reqs.size() * stride` before writing, zeroes every
-  `out.n[i]` on entry (so a mid-batch `break` leaves the later requests at 0, not untouched), and clamps the
-  per-request `want` to `stride` - as nemochonk's `draft_rows` does (`nc_model.cpp:2852-2854`).
-- **L-2 - `host_win_commit` wrote the position mark with `cudaMemcpyAsync` from a stack `HostMark`.**  Fixed:
-  the mark now goes with a synchronous `cudaMemcpy`, the file's convention for a stack mark (`host_unbind`
-  `glm_host.cu:273`, `host_settle` `:484`); the async-mark convention is a pinned buffer (`host_begin`'s
-  `P.now`), which this is not.
-- **L-3 - `host_window`'s failure paths did not mark the conversation's states.**  Fixed: both failure paths
-  (a failed `host_win_issue`, a failed stream-sync) call a `mark_none` that writes the `{magic, -1}` mark to
-  every row's state on every part (as `host_settle` does for a failed step) and sets `host_failed_`, so a
-  mid-window device error cannot leave the states advanced while the mark stays at the old position.
-- **L-4 - dead code.**  Fixed: the unused `const HostConv& lc = convs.back().front();` and its `(void) lc;`
-  are removed from `host_win_issue`.
-- **L-5 - the report pointed the manager at an uncommitted `scratch/` file.**  Fixed: `REPORT-glm-draft-144.md`
-  now names the reproducible configure command (`tools/hip_syntax_check.py ...`) instead of the dead
-  `scratch/hip-syntax/configure/compile_commands.json` pointer, and states which changed files have a HIP
-  part and which do not.
+### M-1 — the engine host-path arithmetic had no test. FIXED (`90443b3e6f`, step 6)
 
-## Card runs left to the manager (none run here - no GPU)
+The arithmetic the change turns on — `row_regions`' bounds, `host_open`'s `-split` offsets, `lat_base`'s base
+choice — now lives in one place, `include/saguaro/core/glm_kv_window.hpp`: `window_why` (the bounds
+`row_regions` and `host_open` check, the reason with the numbers), `window_card_run` / `window_host_run` (the
+per-layer offsets), `window_tier` / `window_cell` (where a position's row lives), `window_base` (`lat_base`'s
+base choice — `glm_fast.cu`'s and `glm_batch.cu`'s `lat_base` both delegate to it, one description for the
+decode's and the prompt path's reads). `row_regions` and `host_open` hold to `window_why` (their checks and
+messages preserved). `glm_kvwindow_test` grew the window-layout section: a windowed view per validation branch
+(negative split, not `Tier::both`, host tier short of the split, no host region, no VRAM window, past the
+indexer, split 0's differing caches, and the two that hold), the `-split` offsets re-derived per layer and per
+position, the base choice at the split's edges — 219 checks, 0 failed, all on the CPU. The kernel reads
+themselves stay card-side (the REPORT's invariants); this is the CPU-testable half of the change's centre. The
+fail-without-change proof for the declaration (step 1's eight checks) still stands; the layout section tests the
+new header, which the old tree does not have.
 
-The feature is reachable only on a card with a pack that carries the NextN block.  The four plan invariants
-(`ref/RULES.md`: switches off until measured) and the `--pick card` / `--draft-fixed` checks:
+### L-1 — the report's mechanism sentence was wrong. FIXED (`8ac86ea263`, step 8)
 
-```
-# drafts OFF (the switch's other half - the reference)
-saguaro-model --family glm --pack <glm5.3-flash pack> --draft 0  --pick card <prompt>  > off.txt
-# drafts ON, greedy
-saguaro-model --family glm --pack <glm5.3-flash pack> --draft 7  --pick card <prompt>  > on.txt
-diff off.txt on.txt                        # same tokens with drafts on/off (greedy)
-# one seed = one text
-saguaro-model ... --draft 7 --pick card --seed 1 <prompt> | sha256sum   # twice, equal
-# two chats at once, and a chat parked mid-answer (park / restore keeps the record in its fixed part)
-```
+The sentence ("With the window on, `refused_switch()` rejects `SAGUARO_GLM_KV_RESIDENT`, so `kv_ == nullptr`")
+described the state before FF-1 and is gone with the "Not done" item it sat in: the REPORT's "Not done" is
+rewritten to what remains (the card-side invariants and the host tier's device-reachability), and the prompt
+path's state is described where it belongs — done, in place of the old deferral. The review's point that the
+rejection is unconditional (window on or off) is now moot for the report: the prompt path crosses the split
+through the View's host-tier pair, not through `kv_`.
 
-`--pick card` checks the picks on the card; `--draft-fixed` fixes the width.  The family's CPU fake-card
-tests (`glm_host_pack_test`, `glm_draft_test`) cover the plan without a card.  The single-threaded assumption
-the engine's window/draft code rests on (the host loop's one thread drives `begin`/`finish`/`keep` and the
-drafter's `propose`) is worth stating when the family's host loop is exercised on a card.
+### L-2 — the family's tests left their /tmp folder behind if they threw. FIXED (`90443b3e6f` + `958cbea789`, steps 6-7)
 
-## Commits (this run)
+All three of the family's tests now take their made-up `/tmp` folder down on every way out — an RAII guard whose
+destructor runs on a throw too (`ref/RULES.md` 12-28: every folder and file a test makes in `/tmp`, also when the
+test fails). `glm_kvwindow_test`'s guard landed with step 6; `glm_host_pack_test`'s and `glm_draft_test`'s with
+step 7. Both still pass (78/0, 38/0) and leave no folder in `TMPDIR`.
 
-- `344296d86d` glm host: the review's engine fixes (M-1..M-4, L-1..L-4) + the `host_drafts()` read-back.
-- `fec9158eb3` glm family: the drafts' half - the plan books the record and the fourth part, the Model serves them.
-- `3c3a234cbf` glm family: the test that fails without the drafts' plan (shown to fail, then pass).
-- `0cd9c39103` docs: GLM-ON-HOST unit 4's state (done, CPU-tested; card).
-- `4616372d18` REPORT-glm-draft-144: the family half done, the reference quotes, the HIP paragraph.
-- (this report) - `FIX-REPORT.md`.
+### P-1 — report files committed while RULES (12-28) says they never are. NOT CHANGED — the manager's.
+
+No action taken, as the note says it carries no verdict weight and the decision is the manager's. What I did,
+and why:
+
+- `REVIEW-RESULT.md` is left **uncommitted** in the worktree, exactly as the review left it.
+- `REPORT-glm-kvwindow-144.md` was already committed on the branch (`ebf6b25c74`, before the 12-28 line's reach
+  could be settled); I updated it (step 8) because the plan requires an honest done/not-done REPORT and L-1
+  asked for the sentence fix. It stays committed; the manager may drop it before pushing.
+- This `FIX-REPORT.md` is committed because the instruction to write it says to commit it — the manager may drop
+  it before pushing, same as the others.
+
+## Verification run here (no GPU, no model start)
+
+- **CUDA** (nvcc 13.1, `CMAKE_CUDA_ARCHITECTURES=90`, `-j 6`, `nice -n 10`): every changed target compiles
+  clean — `maya_kernels`, `maya_engine`, `maya_prefill`, `glm_model`, `glm_kv_stream_parity` (the last calls
+  `gf::mla` / `gb::mla_attn*` at the defaults, so every pre-window caller still compiles) — and `saguaro-model`
+  and the old program's `saguaro-glm` link clean on top. The only warnings are pre-existing ones (`glm_fast.cu`
+  :126/:765-769/:6872-6873, `glm_fast_path.cu`:6284/:11374), none in a changed region.
+- **HIP** (gfx1201): one configure through `tools/hip_syntax_check.py` (rocm-7.1-syntax + llama.cpp-3cf03257),
+  then `-fsyntax-only` through each changed file's own `compile_commands.json` entry (`scratch/hip_check_changed.py`,
+  its changed set updated to this round's files): **8 of 8 clean** — the seven `.cu` (`glm_fast`, `glm_batch`,
+  `glm_host`, `glm_prefill`, `glm_rows`, `glm_window`, `glm_fast_path`) plus `models/glm/glm_model.cpp`. The new
+  header has no HIP part of its own and rides along in the `.cu` entries. The full 737-file sweep is the
+  integration's to run once, as the instruction says.
+- **CPU** (one module at a time, `TMPDIR` inside the worktree): `glm_kvwindow_test` 219 checks / 0 failed,
+  `glm_host_pack_test` 78/0, `glm_spec_test` ok, `glm_draft_test` 38/0, `glm_mem_route_test` ok — no folder left
+  in `TMPDIR`.
+- **Feature OFF**: every new kernel argument is a trailing default `nullptr` / `0`; `window_base` returns `lat`
+  whenever `split == 0` or `lat_host == nullptr`; `row_regions` enforces `lat_cells == cells` at split 0, so
+  `host_open`'s offset reduces to the pre-window run stride. Byte-identical to the base on every path.
+
+## GPU tests left to the manager (none run here — no GPU)
+
+The REPORT's seven card invariants with its exact commands (`REPORT-glm-kvwindow-144.md`, "Exact card test
+commands"), in short:
+
+1. `glm_kv_stream_parity --selftest` passes with the window on.
+2. Greedy KL across the split: window on (say `--kv-window 32768`, a prompt long enough to push positions below
+   the split) vs `saguaro-glm` at the same seed — identical token streams, then the usual greedy-KL discipline.
+3. A slide / grow drops the captured graphs: a chat parked mid-answer across a window slide resumes without a
+   graph replay error.
+4. **The Store's host tier is device-reachable for reads and writes** — `alloc_pinned` is `cudaHostAllocDefault`
+   (unmapped); whether a kernel can read those rows device-side (zero-copy, as mm3 does) **and write them**
+   (`dsa_prep`'s writes below the split) is the one design assumption not yet proven — the first thing to check;
+   if it cannot, the in-place reads and writes of steps 3-4 must become copies into VRAM.
+5. The prompt path within the window (a prompt ≤ window − span cells) with the window on, end to end.
+6. A prompt **past** the window size (FF-1's path): same greedy-KL discipline as 2, prompt longer than the
+   window, so positions below the split are read from the host tier and written there.
+7. A read beside answers (FF-2's path): a chunk read while steps go on lands the same tokens as the same read
+   with no steps beside it, and a cancelled read ends at its end.
+8. One run on a card where the experts need the room, to see the host's auto-window engage for GLM (now eligible
+   through `caps.kv_host_tier`) and the load line announce it.
+
+## Commits (local branch, nothing pushed)
+
+| commit | step | finding |
+|--------|------|---------|
+| `5934d1d59b` | 1 | unit 5's declaration (before the review) |
+| `a06e4d213f` | 2 | unit 5's engine host path (before the review) |
+| `f3b257d290` | 3 | unit 5's decode-side reads (before the review) |
+| `ebf6b25c74` | — | doc state and report (before the review) |
+| `1171a22a52` | 4 | FF-1 — the prompt path |
+| `3c26585105` | 5 | FF-2 — unit 7, reads beside answers |
+| `90443b3e6f` | 6 | M-1 (+ L-2 for `glm_kvwindow_test`) — the window's layout under a CPU test |
+| `958cbea789` | 7 | L-2 — the family's other two tests take their /tmp folder's guard |
+| `8ac86ea263` | 8 | L-1 (+ doc state) — the report and `GLM-ON-HOST.md` up to the fix round |
+| *(this)* | — | FIX-REPORT.md |
