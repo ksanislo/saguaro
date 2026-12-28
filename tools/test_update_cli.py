@@ -36,6 +36,11 @@ import saguaro as SG  # noqa: E402
 import build_stamp as BS  # noqa: E402  the engine build stamp records the fake installs carry
 
 HAVE_GIT = shutil.which("git") is not None
+try:
+    import jinja2  # noqa: F401  (serve.server's import needs it: the one test that starts the real server
+    HAVE_SERVER = True           #  skips in a Python without it, as serve/test_model_host.py's server half does)
+except ImportError:
+    HAVE_SERVER = False
 
 
 def sh(cwd, *args):
@@ -2036,6 +2041,8 @@ class ServerStaleWarning(unittest.TestCase):
         (self.tmp / "build-hip" / "MAYA-BUILD.json").write_text(json.dumps({"src": "gone"}), encoding="utf-8")
         self.assertIsNotNone(self.note(None, backend="hip"))         # (HIP's stamp lives in build-hip/)
 
+    @unittest.skipUnless(HAVE_SERVER, "this Python has no jinja2 (serve.server needs it - run under the "
+                                      "install's venv)")
     def test_the_started_server_prints_it_under_a_supervisor_and_says_it_in_health(self):
         # (was a pin over serve/server.py's text - the four wiring strings; P1 item 7: it runs - the real server
         #  starts (the mock engine, no GPU) over a stale build stamp under a supervisor (SAGUARO_SUPERVISOR):
