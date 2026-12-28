@@ -2,6 +2,7 @@
 // CPU-only build, or cards below sm_70 alone) bind() refuses by name.
 #include "mm3/mm3_runtime.hpp"
 
+#include "mm3_cpu.hpp"         // (CpuLane::auto_workers)
 #include "ds4_os.hpp"          // (replace_file: the learned profile's atomic rename, as src/mm3's program does it)
 #include "mm3/mm3_spec.hpp"
 #include "mm3/mm3_stages.hpp"  // (mm3-stages-144 unit 6: StagesDrive - the host's lanes over the engine's pipe_tick)
@@ -148,6 +149,7 @@ public:
         o.chunk = chunk_tokens(cfg_);
         o.chunk_given = true;   // (the plan booked this chunk's buffers)
         o.staging = staging_slots(cfg_);
+        o.cpu_threads = ::mm3::CpuLane::auto_workers();   // (left at -2 the engine runs no CPU lane: 4.7 -> 3.4 tok/s on two T4)
         // (unit 4: the tower in the pack itself - the engine loads it when the family's describe() serves it
         // (spec_.vision), on the first card the placement names, as the host's picture step books its loan)
         o.vision = spec_.vision.has_value();
