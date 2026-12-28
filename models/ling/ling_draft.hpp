@@ -59,7 +59,7 @@ public:
             const int n = (int) std::min(tokens.size(), (size_t) std::min(max, stride));
             for (int k = 0; k < n; ++k) {
                 out.tokens[(size_t) i * (size_t) stride + (size_t) k] = tokens[(size_t) k];
-                out.q[(size_t) i * (size_t) stride + (size_t) k] = k < q.size() ? q[(size_t) k] : 1.0f;
+                out.q[(size_t) i * (size_t) stride + (size_t) k] = (size_t) k < q.size() ? q[(size_t) k] : 1.0f;
             }
             out.n[(size_t) i] = n;
         }
