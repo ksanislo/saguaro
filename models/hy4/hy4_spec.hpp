@@ -202,6 +202,16 @@ inline bool mtp_block(const ::hy4::Geo& g, std::string& why) {
     return true;
 }
 
+// (unit 6) The gate for the whole family: drafting is asked (the family's drafter on and the host's --draft above 0,
+// 0 by default - off until a card run measures it) and the pack carries the MTP block as an indexed layer
+// (mtp_block).  describe() declares the parts by it, bind() loads the engine and the drafter by it - one gate for the
+// declaration and the load (mm3's draft_switch's shape, mm3_spec.hpp).  `why` says where the gate is not (asked and
+// absent; empty where drafting was not asked).
+inline bool draft_on(const ModelConfig& cfg, const ::hy4::Geo& g, std::string& why) {
+    if (!cfg.drafter || cfg.draft <= 0) return false;
+    return mtp_block(g, why);
+}
+
 // (unit 6) The MTP block's room on the card where drafting is on - the engine's own plan's figures (its
 // mtp_plan_bytes, hy4_model.cu): the block's tensors as layer_bytes counts them (its files' bytes, 256 a tensor -
 // BF16 ones are rounded to Q8_0 at load, hy4_plan.hpp's mtp_block_bytes) plus a prompt chunk of its pass's rows
@@ -465,7 +475,7 @@ inline ModelSpec describe(const Geometry& geo, const ModelConfig& cfg) {
     // here and the load in bind() (mm3's draft_switch's shape, mm3_spec.hpp).
     const bool draft_asked = cfg.drafter && cfg.draft > 0;
     std::string mtp_why;
-    const bool have_mtp = draft_asked && mtp_block(g, mtp_why);
+    const bool have_mtp = draft_on(cfg, g, mtp_why);
     const ::hy4::StateShape shape = state_shape(g, cfg.max_context, have_mtp);
     if (have_mtp) s.caps.drafts = {DraftKind::mtp};
     const int dev = cfg.devices.empty() ? 0 : cfg.devices.front();

@@ -9,6 +9,8 @@
 #include "hy4_model.hpp"
 #endif
 
+#include "hy4/hy4_draft.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,8 +24,15 @@ struct Hy4Family::Impl {
     std::string err;
     ::hy4::StateShape shape;
     const std::atomic<bool>* stop = nullptr;   // (the host's; unit 2: a read's prefill looks at it between chunks)
+    // (unit 6) the drafter's book: the conversation's tokens (the engine's catch-up rows read them where the tail's
+    // 8 do not reach) - the mark rides SeqView::mark, which the Store keeps through parks and saves.  The host calls
+    // every model method from one thread (reads_beside() is false on this family), so the book needs no lock.  And
+    // what decode() ran, for keep() to commit.
+    DraftBook book;
+    WindowLog last_step;
 #if defined(HY4_FAMILY_ENGINE)
     std::unique_ptr<::hy4::Model> engine;   // (null: not bound)
+    std::unique_ptr<Hy4Drafter<::hy4::Model>> drafter;   // (unit 6: null where drafting is off)
 #endif
 };
 
@@ -44,7 +53,12 @@ void register_hy4() { register_family(kFamily, &describe_config, &make_model); }
 Hy4Family::Hy4Family(const ModelConfig& cfg) : p_(std::make_unique<Impl>()) {
     p_->cfg = cfg;
     p_->ok = read_geometry(cfg.pack, p_->geo, p_->err);
-    if (p_->ok) p_->shape = state_shape(p_->geo.pack.g, cfg.max_context);
+    // (unit 6) the declared shape carries the drafter's state under the family's one gate (draft_on: asked and the
+    // pack's block an indexed layer) - the same gate describe() declares the parts by and bind() loads by
+    if (p_->ok) {
+        std::string why;
+        p_->shape = state_shape(p_->geo.pack.g, cfg.max_context, draft_on(cfg, p_->geo.pack.g, why));
+    }
 }
 
 Hy4Family::~Hy4Family() = default;
@@ -65,7 +79,12 @@ Status Hy4Family::bind(const BindInput&) {
                             "(tools/hy4/pack_gguf.py --model <folder>), named with --family hy4");
     if (x.cfg.devices.size() != 1)
         return Status::fail("hy4: one card on this path, " + std::to_string(x.cfg.devices.size()) + " named");
-    if (x.cfg.draft > 0) return Status::fail("hy4: no drafter on this path yet (unit 6): --draft 0");
+    // (unit 6) the drafter's gate - the family's one gate (draft_on), the same describe() declared the parts by:
+    // asked (--draft above 0) and the pack carries the MTP block as an indexed layer.  Where it is not, the start
+    // serves text only - the placement's note says why, by name - and the engine loads no block.
+    std::string mtp_why;
+    const bool have_mtp = draft_on(x.cfg, x.geo.pack.g, mtp_why);
+    (void) have_mtp;   // (the engine-less build refuses below; the gate is the same one describe() ran)
     if (!x.cfg.mmproj.empty()) return Status::fail("hy4: no pictures on this path yet (unit 7): leave --mmproj out");
     if (std::string why; !env_fits(x.geo.pack.g, x.cfg.max_context, x.shape, why)) return Status::fail("hy4: " + why);
 #if !defined(HY4_FAMILY_ENGINE)
@@ -87,6 +106,8 @@ Status Hy4Family::bind(const BindInput&) {
     o.vision = false;
     o.gpu_fetch = "off";
     o.external_state = true;
+    o.mtp = have_mtp;   // (unit 6: the MTP block's rows are a conversation's state - bind_state names them, the
+                        //  drafter proposes over them; the gate passed, the load checks the block came with it)
     o.give_way = give_way_on();   // (unit 4: the expert VRAM gives way to the chats' growth; SAGUARO_HY4_GIVE_WAY=1,
                                   //  off until measured - the load's line says what it kept)
     o.copies_ram_bytes = std::max<int64_t>(x.cfg.expert_ram_bytes, 0);   // (none asked: none booked, none made)
@@ -128,6 +149,12 @@ Status Hy4Family::bind(const BindInput&) {
         s.ix_dim != x.shape.ix_dim || s.kpool != x.shape.kpool)
         return Status::fail("hy4: the engine's rings hold " + std::to_string(s.ring) + " positions, the declared parts " +
                             std::to_string(x.shape.ring));
+    // (unit 6) the drafter's state: the engine's block's geometry against the declared parts - the gate's block is
+    // the engine's block, one geometry, two declarations; and the block the gate passed must have loaded with it
+    if (s.draft != x.shape.draft || s.mtp_swa != x.shape.mtp_swa || s.hring_b != x.shape.hring_b ||
+        s.mtp_kv_b != x.shape.mtp_kv_b || s.mtp_pool_b != x.shape.mtp_pool_b || s.mtp_ring_b != x.shape.mtp_ring_b)
+        return Status::fail("hy4: the engine's drafter's state differs from the declared parts");
+    if (have_mtp && !e->has_mtp()) return Status::fail("hy4: the gate passed but the engine carries no MTP block");
     x.engine = std::move(e);
     if (o.give_way)   // (unit 4, design 6.5) one line says both sizes: what the first cells keep, what the full context would
         std::fprintf(stderr, "hy4: on the model host (SAGUARO_HY4_HOST=1): one card, chats' memory with the host, %.0f%% of "
@@ -144,6 +171,20 @@ Status Hy4Family::bind(const BindInput&) {
     if (rows_on())
         std::fprintf(stderr, "hy4: the decode step's rows run in one window over the conversations' memory each "
                              "(SAGUARO_HY4_ROWS=1)\n");
+    // (unit 6) the drafter: the engine's draft behind the host's seat, when the gate passed (mm3's Mm3Drafter's
+    // shape, mm3_runtime.cpp:41).  The mark rides SeqView::mark - the Store keeps it through parks and saves (QFN's
+    // RoPE level rides the same slot, qfn_host_engine.cpp) - and the book carries the conversation's tokens for the
+    // engine's catch-up rows.  ref/RULES.md: one line at load that says the drafter is on, and what it will offer
+    if (have_mtp) {
+        x.drafter = std::make_unique<Hy4Drafter<::hy4::Model>>(x.engine.get(), x.shape, x.cfg.devices[0],
+                                                               x.engine->draft_default(), x.book);
+        std::fprintf(stderr, "hy4: the MTP block drafts: up to %d drafts a row (--draft %d asked), hring and the block's "
+                             "rows a conversation's parts on card %d\n",
+                     x.engine->draft_default(), x.cfg.draft, x.cfg.devices[0]);
+        if (rows_on())
+            std::fprintf(stderr, "hy4: with the drafter on the step's rows run one after the other (the batched window's "
+                                 "store would write several conversations' states into one hring)\n");
+    }
     for (const std::string& l : x.engine->info_lines()) std::fprintf(stderr, "hy4: %s\n", l.c_str());
     return {};
 #endif
@@ -176,7 +217,21 @@ Status Hy4Family::prefill(const SeqView& row, std::span<const int32_t> chunk, Re
         dev = ctx.logits->where == sample::Where::kDevice;
     }
     // (the stop flag between the read's chunks: this call is one chunk, so the flag is looked at before it runs)
-    return run_row(*p_->engine, p_->shape, row, chunk, out, dev, p_->stop);
+    // (unit 6) the conversation's tokens and the mark ride the view: the book's tokens (complete to row.pos - the
+    // engine's catch-up rows read them where the tail's 8 do not reach) and the mark (the block's rows valid up to
+    // it).  After the chunk: the book takes the chunk's tokens, and the mark follows a chunk the engine's MTP block
+    // ran over - more than its window (head_tail's T > W; SAGUARO_HY4_MTP_EAGER stays off on this path: a window's
+    // rows are the drafts' own until a catch-up re-derives them) - leaving its rows valid to the chunk's end.
+    const int64_t mark = p_->book.mark_of(row);
+    const std::vector<int32_t>* t = p_->book.find(row.conv);
+    const Status ran = run_row(*p_->engine, p_->shape, row, chunk, out, dev, p_->stop,
+                               t ? t->data() : nullptr, t ? (int64_t) t->size() : 0, mark);
+    if (!ran.ok) return ran;
+    std::vector<int32_t>& tb = p_->book.tokens_of(row.conv);
+    tb.insert(tb.end(), chunk.begin(), chunk.end());
+    if ((int64_t) chunk.size() > p_->engine->draft_max() + 1)
+        p_->book.put_mark(row, std::max(mark, row.pos + (int64_t) chunk.size()));
+    return {};
 #else
     (void) row, (void) chunk, (void) ctx;
     return Status::fail("hy4: not bound");
@@ -186,12 +241,36 @@ Status Hy4Family::prefill(const SeqView& row, std::span<const int32_t> chunk, Re
 Status Hy4Family::decode(const Step& step, StepOut& out) {
 #if defined(HY4_FAMILY_ENGINE)
     if (!p_->engine) return Status::fail("hy4: not bound");
-    if (step.shape.width != 1) return Status::fail("hy4: no drafts on this path yet (unit 6): one token a row");
     if (step.rows.empty() || step.tokens.size() < step.rows.size()) return Status::fail("hy4: a step without tokens");
     const Status s = host_window(out.logits, (int) step.rows.size(), p_->geo.pack.g.n_vocab);
     if (!s.ok) return s;
     const bool dev = out.logits.where == sample::Where::kDevice;
     float* const lg = const_cast<float*>(out.logits.rows);
+    const int W = step.shape.width;
+    // (unit 6) what this step ran, for keep() to commit: the rows (their SeqViews - the Store's records' marks
+    // among them), the window's tokens row major and the width.
+    p_->last_step.rows.assign(step.rows.begin(), step.rows.end());
+    p_->last_step.tokens.assign(step.tokens.begin(), step.tokens.end());
+    p_->last_step.width = W;
+    if (p_->drafter) {
+        // (unit 6, mm3's shape, mm3_runtime.cpp:220: with the drafter on every step goes row by row - the engine
+        //  holds one conversation at a time, and the batched window's store would write several conversations'
+        //  states into one hring (the engine's forward_rows refuses it).  The verify window: every cell's logits
+        //  out, nothing of it committed here - the tail and the mark follow the host's choice at keep().)
+        const size_t v = (size_t) p_->geo.pack.g.n_vocab;
+        for (size_t r = 0; r < step.rows.size(); ++r) {
+            const SeqView& row = step.rows[r];
+            const int64_t mark = p_->book.mark_of(row);
+            const std::vector<int32_t>* t = p_->book.find(row.conv);
+            const Status rs = run_window(*p_->engine, p_->shape, row,
+                                         step.tokens.subspan(r * (size_t) W, (size_t) W), lg + r * (size_t) W * v, dev,
+                                         t ? t->data() : nullptr, t ? (int64_t) t->size() : 0, mark);
+            if (!rs.ok) return rs;
+        }
+        return {};
+    }
+    if (W != 1)
+        return Status::fail("hy4: a step of width " + std::to_string(W) + " needs the drafter (none here)");
     if (rows_on()) {
         // (unit 3: the step's rows in one window over the conversations' memory each - the engine's forward_rows.
         //  One chat alone keeps its full speed: one row is the window the single-conversation path runs, the same
@@ -235,9 +314,51 @@ uint64_t Hy4Family::take_back(int dev, uint64_t bytes) {
 #endif
 }
 
-// (unit 4, design 6.4) the loop went idle with no row in flight: the routes of the rows fed are counted (there are
-// no drafts on this path - answered(-1) says every row fed), and HY4_HOT moves the experts in VRAM to what the
-// scores call for (idle) - the only place it moves them, so an answer runs on one placement
+// (unit 6) the host has chosen: each row keeps `cells` of the step's width - the kept cells' tokens into the tail
+// (the Engram's history) and the MTP block's rows to the kept end (keep_window: the conversation bound at its new
+// end, the gap re-derived, the mark - which the Store carries - standing at it).  One lane on this family: the step
+// decode() ran is the step this commits.  Without the drafter the tails were written at decode's rows, as unit 1 had
+// it, and there is nothing to commit.
+Status Hy4Family::keep(int lane, std::span<const int> cells) {
+#if defined(HY4_FAMILY_ENGINE)
+    Impl& x = *p_;
+    if (!x.engine || !x.drafter) return {};
+    (void) lane;
+    std::string err;
+    return keep_window(*x.engine, x.shape, x.last_step, cells, x.book, err);
+#else
+    (void) lane, (void) cells;
+    return {};
+#endif
+}
+
+// (unit 6) the MTP drafter (null where drafting is off: --draft 0, or the pack carries no block the gate accepts -
+// the placement's note says why).  Valid after bind(), owned by the model.
+spec::ModelDrafter* Hy4Family::drafter() {
+#if defined(HY4_FAMILY_ENGINE)
+    return p_->drafter ? p_->drafter.get() : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+// (unit 6) returns once nothing of the conversation's state is still being written: the engine's settle - every GPU's
+// stream - so the host may move, copy or free the conversation's memory (keep_window settles before returning too).
+void Hy4Family::settle(uint64_t conv) {
+#if defined(HY4_FAMILY_ENGINE)
+    (void) conv;
+    if (!p_->engine) return;
+    std::string err;
+    (void) p_->engine->settle(err);
+#else
+    (void) conv;
+#endif
+}
+
+// (unit 4, design 6.4) the loop went idle with no row in flight: the routes of the rows fed are counted
+// (answered(-1): every row fed - the drafts' rejected rows are never fed, so the count is the same with drafting on
+// or off), and HY4_HOT moves the experts in VRAM to what the scores call for (idle) - the only place it moves them,
+// so an answer runs on one placement
 void Hy4Family::quiet() {
 #if defined(HY4_FAMILY_ENGINE)
     Impl& x = *p_;

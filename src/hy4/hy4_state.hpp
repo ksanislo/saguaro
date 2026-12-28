@@ -78,6 +78,18 @@ struct StateView {
     size_t mtp_pool_bytes = 0;
     uint8_t* mtp_ivg = nullptr;      // its value | gate ring rows (0 bytes when mtp_swa)
     size_t mtp_ivg_bytes = 0;
+    // (unit 6) the drafter's mark and the conversation's tokens, as the family's seat helper carries them:
+    // mtp_done - the MTP block's rows in this view are valid up to position mtp_done, contiguous from 0 (the
+    // engine's own mtp_done, per conversation: bind_state names it, clamped to the position it binds; a mark
+    // above it claims rows the conversation never reached).  -1: none known, the engine binds 0 (the next
+    // pass re-derives what the rings still hold, as a fresh conversation's first draft does).  The family
+    // carries it in SeqView::mark - the Store keeps that through parks and saves (QFN's RoPE level rides the
+    // same slot, models/qfn/qfn_host_engine.cpp).  text - the conversation's tokens [0, text_n), host memory:
+    // the engine's catch-up rows (draft(), mtp_catch_up) read the tokens the 8-slot tail does not reach.
+    // Null: the tail's 8, as before.
+    int64_t mtp_done = -1;
+    const int32_t* text = nullptr;
+    int64_t text_n = 0;
     int64_t cells = 0;
     size_t latent_bytes = 0, pool_bytes = 0, rings_bytes = 0;   // what the three hold
 };
