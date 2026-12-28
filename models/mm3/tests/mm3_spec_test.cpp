@@ -404,6 +404,28 @@ static void test_booking(const std::string& pack) {
     CHECK(w64 - wide_work() == 48ull * 16 * 4 * 16 * 130 * 4);
 }
 
+// unit 3 (docs/design/MM3-ON-HOST.md's item 2): the family's own settings - the host's config names them
+// (ModelConfig::settings), else the family's environment, then the default.  A setting the config names wins
+// over the environment; the environment answers where the config is silent, as before.
+static void test_settings(const std::string& pack) {
+    sm::ModelConfig c = config(pack, {0});
+    c.settings["chunk"] = "256";
+    c.settings["staging"] = "20";
+    c.settings["profile"] = "/tmp/mm3_spec_test_profile.bin";
+    const auto has = [](const sm::ModelSpec& s, const char* what) {
+        for (const std::string& n : s.placement->notes)
+            if (n.find(what) != std::string::npos) return true;
+        return false;
+    };
+    const sm::ModelSpec s = fam::describe_family(c);
+    CHECK(has(s, "prompt chunk 256 tokens, 20 staging slots"));   // (the config's setting, not the default's)
+    CHECK(has(s, "expert profile /tmp/mm3_spec_test_profile.bin"));
+    setenv("SAGUARO_MM3_CHUNK", "512", 1);
+    CHECK(has(fam::describe_family(config(pack, {0})), "prompt chunk 512 tokens"));   // (the environment, where the config is silent)
+    CHECK(has(s, "prompt chunk 256 tokens"));   // (the config's setting still wins over the environment's)
+    unsetenv("SAGUARO_MM3_CHUNK");
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -430,6 +452,7 @@ int main() {
     test_take();
     test_host_kv_fault();
     test_booking(pack);
+    test_settings(pack);
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);

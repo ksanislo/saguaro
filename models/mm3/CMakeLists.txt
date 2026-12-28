@@ -5,7 +5,7 @@ target_include_directories(mm3_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJE
                                              ${PROJECT_SOURCE_DIR}/runtime/mem/include
                                              ${PROJECT_SOURCE_DIR}/runtime/exec/include
                                              ${PROJECT_SOURCE_DIR}/runtime/sample/include
-                                      PRIVATE ${PROJECT_SOURCE_DIR}/src/mm3)
+                                      PRIVATE ${PROJECT_SOURCE_DIR}/src/mm3 ${PROJECT_SOURCE_DIR}/src/ds4)
 target_link_libraries(mm3_model PRIVATE maya_warnings)
 if(TARGET mm3_engine)
   target_compile_definitions(mm3_model PRIVATE SAGUARO_MM3_ENGINE=1)

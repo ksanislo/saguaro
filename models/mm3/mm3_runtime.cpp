@@ -29,6 +29,8 @@ std::unique_ptr<Model> make_model(const ModelConfig&) { return std::make_unique<
 
 #else
 
+#include "ds4_os.hpp"   // (replace_file: the learned profile's atomic rename, as src/mm3's program does it)
+
 namespace {
 
 class Mm3Model final : public Model {
@@ -48,13 +50,17 @@ public:
         o.host_kv = true;
         o.max_ctx = (int) ctx_;
         o.seqs = std::max(1, cfg_.parallel);
-        o.chunk = chunk_tokens();
+        o.chunk = chunk_tokens(cfg_);
         o.chunk_given = true;   // (the plan booked this chunk's buffers)
-        o.staging = staging_slots();
+        o.staging = staging_slots(cfg_);
         o.vision = false;
         o.kv_k = o.kv_v = kKvFmt;
         o.kv_rot = true;
-        if (const char* f = ::mm3::env("MM3_PROFILE")) o.profile = f;
+        // (unit 3: the family's own settings - the host's config names them, else the environment, as before)
+        o.profile = profile_path(cfg_);
+        profile_out_ = profile_out_path(cfg_);
+        if (!profile_out_.empty())
+            std::fprintf(stderr, "[mm3] the learned expert profile is saved to %s at quiet points\n", profile_out_.c_str());
         for (const DevicePlace& d : spec_.placement->devices) {
             if (!o.gpus.empty()) o.layer_split.push_back(d.layers.begin);
             o.gpus.push_back(d.dev);
@@ -70,6 +76,7 @@ public:
         for (const std::string& l : e->info_lines()) std::fprintf(stderr, "[mm3] %s\n", l.c_str());
         if (e->vocab() != (int) spec_.info.vocab || e->seqs() != o.seqs) return Status::fail("mm3: the engine loaded another shape than declared");
         engine_ = std::move(e);
+        profile_saved_ = engine_->stats().profiled;   // (the loaded profile's routings count: nothing new since the load)
         return {};
     }
 
@@ -126,6 +133,27 @@ public:
     uint64_t give_way(int dev, uint64_t bytes) override { return engine_ ? engine_->give_way(dev, (size_t) bytes) : 0; }
     uint64_t take_back(int dev, uint64_t bytes) override { return engine_ ? engine_->take_back(dev, (size_t) bytes) : 0; }
 
+    // A quiet point (the host's loop idle, nothing in flight): the learned expert profile saved beside the last
+    // one's, atomically, and only when routings moved since the last save (docs/design/MM3-ON-HOST.md's item 2).
+    // The engine counts the loaded profile's routings in stats().profiled, so a load with no traffic since saves
+    // nothing; a failed save says so once, by name.
+    void quiet() override {
+        if (!engine_ || profile_out_.empty()) return;
+        const long n = engine_->stats().profiled;
+        if (n == profile_saved_) return;
+        std::string err;
+        const std::string tmp = profile_out_ + ".tmp";
+        if (!engine_->save_profile(tmp, err) || !maya::ds4::os::replace_file(tmp, profile_out_)) {
+            std::remove(tmp.c_str());
+            if (!profile_warned_) {
+                profile_warned_ = true;
+                std::fprintf(stderr, "[mm3] the expert profile %s not saved: %s\n", profile_out_.c_str(), err.c_str());
+            }
+            return;
+        }
+        profile_saved_ = n;
+    }
+
 private:
     // the row's state as the engine's sequence s, room for n tokens at its position
     Status seat(int s, const SeqView& row, int64_t n) {
@@ -150,6 +178,9 @@ private:
     std::unique_ptr<::mm3::Model> engine_;
     std::vector<::mm3::HostKv> caches_;
     const std::atomic<bool>* stop_ = nullptr;
+    std::string profile_out_;   // (unit 3: where quiet()'s saves the learned profile; empty: never)
+    long profile_saved_ = -1;   // (the routings count of the last save, or of the load)
+    bool profile_warned_ = false;
 };
 
 }  // namespace
