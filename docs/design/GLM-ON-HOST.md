@@ -74,14 +74,10 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    SAGUARO_GLM_RAM_GB, else the free RAM less the headroom and one whole chat, and the engine then takes that size. The free
    RAM leaves ZFS's cache out, so name the size on such a machine. The planner's own "experts in RAM" line comes on top of
    it and reads too low; it decides nothing.
-2. K/V in host RAM: unit 5's window is joined - a chat's K/V splits between the host's pinned region (`[0, split)`) and
-   the card's window (`[split, split + lat_cells)`); `host_open` offsets each DSA layer's latent run by `-split` (a
-   position `p >= split` lands at `p - split`) and records the host-tier run's base per layer (`dsa_lat_host`, absolute
-   position; src/core/glm_host.cu). But the reads across the split are not written: no kernel reads `dsa_lat_host_` /
-   `host_split_` yet (include/saguaro/core/glm_model.hpp:544-545 are set and never read), so an attention read of a
-   position below split - which the indexer's whole-context pool can select once `ctx > window` - lands before the card's
-   window, wrong. Until the mla / rows / window / token paths read the host tier, a chat whose context passes the window
-   is not served correctly. This is unit 5's open half (REPORT-glm-joined-144.md, item 1).
+2. K/V in host RAM: unit 5 - a chat's K/V window is the Store's `Tier::both` part; the engine reads and writes the host
+   tier's rows in place (below the split, the card's window at or above it), its own streaming (SAGUARO_GLM_KV_RESIDENT)
+   untouched and refused on this path. The one assumption no card has proven: the Store's pinned host tier is
+   device-reachable for those in-place reads and writes (the manager's first check).
 3. The fixed part is about 250 MB a chat (93 MB indexer rings, 153 MB KDA states). Each reply-start checkpoint copies it.
    The engine's own snapshots keep only the open group's ring rows and the KDA states.
 4. Layout search: the host passes cards and memory; glm_search_bounds' cost model still needs a loaded engine.
@@ -118,20 +114,38 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    before either returns, while the store's give-way (`host_give` -> `give_ram` -> `pool_give`) fires at the loop thread's
    quiet points (`Store::host_room` / `settle`), so the pool never moves with a draft or window in flight (glm_host.cu:613,
    :664-666); the encode thread runs the vision tower and never gives way (item 3).
-5. K/V streaming on the host's windowed parts. Joined (glm-kvwindow): the window's shape and its booking are done and
-   CPU-tested (models/glm/tests/glm_kvwindow_test.cpp, 39 checks - the plan books the drafter, the window staging and the
-   tower each once, all on and all off; `host_open` offsets each latent run by `-split` and records `dsa_lat_host` /
-   `host_split`). The open half is the reads across the split: no kernel reads the host-tier runs yet, so an attention read
-   at a position below split - which the indexer's whole-context pool can select once `ctx > window` - is wrong until the
-   mla / rows / window / token paths are written ("What the host lacks" item 2; item 1 of the join report). The card gate
-   is below.
+5. K/V streaming on the host's windowed parts. Written, decode and prompt paths; CPU-tested, CUDA + HIP clean; card.
+   About 700 lines was the estimate. `describe_placed` declares the kv part `Tier::both` with `caps.kv_host_tier`
+   (glm_pack.hpp), as `describe()` and glimmer / mm3 have it; `row_regions` validates the windowed PartView and `host_open`
+   offsets each DSA layer's latent run by `-split` and records the host-tier run's base per layer (glm_host.cu,
+   glm_model.cpp); the two-tier read - a cell's latent row from the host's pinned region below the split, else from the
+   card's window, both by absolute position - threads `lat_host` + `split` through the five mla kernels and MlaToks (per
+   token for the rows), the mla / mla_attend / mla_attend_batch / mla_attend_rows entry points as trailing args defaulted
+   null / 0, and fast_dsa / rows_dsa / fast_dsa_window via RowSeq.dsa_lat_host / lat_split; mla_split_attend refuses the
+   window's v70 one-pass. The prompt path crosses the split the same way: prefill_begin captures the host tier's run and
+   the split into the View, and glm_batch.cu's ten prompt attention kernels read a cell's row from either tier while
+   dsa_prep writes a position below the split to the host's pinned region (win_host / win_split; mla_attn /
+   mla_attn_f16q / mla_attn_wmma2 take the pair defaulted null / 0). The layout's arithmetic - the bounds, the `-split`
+   offsets, the base choice - lives in one place, include/saguaro/core/glm_kv_window.hpp, which row_regions, host_open and
+   both lat_bases hold to and glm_kvwindow_test checks on the CPU (219 checks). Feature-OFF (split 0) is byte-identical
+   and the old program is unchanged (saguaro-glm links at the defaults). The card invariants (greedy KL against
+   saguaro-glm across the split, a slide / grow dropping the graphs, the host tier's device-reachability for the reads
+   and the writes below the split) are the manager's.
 6. Pictures. Done, CPU-tested; card. The external vision-glm program behind vision::Tower (glm_tower.hpp's GlmTower over
    the config's mmproj, glm_pictures.hpp's 2 GiB loan estimate and 4096-token cap); the plan books the loan on the first
     card's line (D-031 - not the expert pool's lent slots, the sketch's first idea) and the 512 MiB picture cache on the
     host; the rows seated at the image tokens' places by prefill; a picture that does not fit ends that request alone.
     serve/families/glm.py translates the config's vision entry and `--vision-mmproj` to `--mmproj` / `--vision-exe`
     (glm-joined-144 item 4); what it must pass, the card commands and the known gaps are in REPORT-glm-pictures-144.md.
-7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. About 500 lines.
+7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. Written; CPU
+   compile-checked, CUDA + HIP clean; card. Model::reads_beside / read_begin / read_landed / read_finish (glm_model.cpp):
+   the read runs through prefill_begin's background on a thread of its own while the steps go on - the View keeps the
+   read's layout apart and the plan lock the pool's staging, as the old program's Reader has always done; read_finish
+   joins it, settles the steps under way (host_quiet - the lent tail goes back with nothing in flight), finishes the
+   prompt path, and writes the row's position mark to the read's own regions (the engine's host_read_end: the bound row
+   may be another conversation's by then), then takes the chunk's last token - whose logits the prompt path leaves -
+   through the step. A chunk the prompt path takes not (a few tokens) is read here and now, as prefill() reads it. The
+   card invariants (a read beside steps lands the same tokens alone, a cancelled read ends at its end) are the manager's.
 8. Smaller: the expert profile and usage file as host settings, a small checkpoint, EXL3 packs,
    the split search from the pack alone.
 9. Card gates against saguaro-glm, then the default, then generate.cpp's loops go.

@@ -228,10 +228,10 @@ int main() {
         f.stages = 3, f.seqs = 2;
         StagesDrive d;
         d.wire(f.ops());
-        Step big = mk_step(2, 1), small = mk_step(1, 1, 200);
+        Step big = mk_step(2, 1), little = mk_step(1, 1, 200);
         std::string err;
         CHECK(d.begin(0, big.as(), err));                      // (sequences 0 and 1)
-        CHECK(!d.begin(1, small.as(), err));                   // (none free)
+        CHECK(!d.begin(1, little.as(), err));                   // (none free)
         CHECK(err.find("no free sequence slot") != std::string::npos);
         std::string why;
         d.finish(0, why);

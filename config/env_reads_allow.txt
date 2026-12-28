@@ -796,7 +796,6 @@ engines/qfn/tools/_paths.py	SAGUARO_GGUF_PY
 engines/qfn/tools/_paths.py	SAGUARO_INSTALL_DIR
 engines/qfn/tools/vision/strata_vision.cpp	SAGUARO_READ_AHEAD
 engines/qfn/tools/vision/strata_vision.cpp	SAGUARO_VISION_ARCH_CHECK
-models/ds4/ds4_pack.hpp	SAGUARO_DS4_HOST_DRAFT
 models/fake/saguaro_fake.py	SAGUARO_FAKE_ADMIT_WHY
 models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_DRAFTS
 models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_MAX

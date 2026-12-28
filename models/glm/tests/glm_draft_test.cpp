@@ -152,6 +152,15 @@ static uint64_t want_work(const gs::Geometry& g, int drafts, bool kda, bool bloc
 
 int main() {
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "glm_draft_test";
+    // (ref/RULES.md 12-28: a test removes every folder and file it makes in /tmp, also when it fails - the guard
+    // takes the folder down on every way out, a throw between here and the end included)
+    struct Guard {
+        std::filesystem::path root;
+        ~Guard() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } guard{root};
     const std::string dir = write_pack(root);
     unsetenv("SAGUARO_GLM_KV_INT8");
 
@@ -270,7 +279,6 @@ int main() {
     }
 
     gs::register_glm();
-    std::filesystem::remove_all(root);
     std::printf("glm_draft_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

@@ -249,6 +249,7 @@ public:
             (void) read_landed();
             return read_finish();
         }
+        const SeatEnd seat_end{*this};
         if (Status s = seat_images(ctx.pictures); !s.ok) return s;
         if (Status s = seat(0, row, (int64_t) ids.size()); !s.ok) return s;
         float* out = nullptr;
@@ -397,7 +398,6 @@ public:
         if (!engine_) return Status::fail("mm3: not bound");
         if (!stages_) return prefill(row, chunk, ctx);
         if (chunk.empty()) return Status::fail("mm3: an empty prompt chunk");
-        if (Status s = seat_images(ctx.pictures); !s.ok) return s;
         rd_row_ = &row;
         rd_ids_ = chunk;
         rd_ctx_ = &ctx;
@@ -427,7 +427,6 @@ public:
         if (!engine_ || !stages_) return {};   // (the switch off: today's default)
         const Status s = rd_st_;
         drive_.read_release();
-        engine_->set_images({});   // (the read's pictures cleared, as a prefill's empty seat_images would)
         rd_clear();
         return s;
     }
@@ -493,6 +492,11 @@ private:
     // tokens' positions (absolute, intersected with each chunk), an empty set clearing the last prompt's.
     // Every prefill call seats them anew, so a read's chunks - and another row's reads between them - carry
     // the right picture's rows, whichever way the loop interleaves.
+    // The seat ends with the read's call (SeatEnd): the engine looks the rows up by position, whichever chat is bound.
+    struct SeatEnd {
+        NoEngine& m;
+        ~SeatEnd() { m.engine_->set_images({}); }
+    };
     Status seat_images(std::span<const PictureRows> pics) {
         std::vector<::mm3::Model::Image> imgs;
         imgs.reserve(pics.size());
@@ -616,6 +620,12 @@ private:
         // (prefill()'s body, the row seated into the drive's read sequence at read_begin: bind it, bind its ring, and
         //  run the chunk through the engine's forward - the pipe empty (read_landed drained it), so the token path is
         //  served.  The status is the seat's (read_finish returns it); a stopped chunk says so, done.)
+        const SeatEnd seat_end{*this};   // (seated here, not at read_begin: steps run between the two)
+        if (Status s = seat_images(rd_ctx_->pictures); !s.ok) {
+            rd_st_ = s;
+            err = s.message;
+            return false;
+        }
         engine_->bind(rd_slot_);
         bind_ring(*rd_row_);
         float* out = nullptr;
