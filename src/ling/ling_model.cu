@@ -985,6 +985,15 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
     }
 }
 
+// One routed expert's bytes for a block of E a row and FE of them per expert, of these three types: the three rows'
+// strides aligned to 256, back to back (the MTP block's and the trunk's layers alike).
+static size_t moe_blob(int etg, int etu, int etd, int E, int FE) {
+    const size_t eg = (size_t) iq::row_bytes(etg, E) * (size_t) FE;
+    const size_t eu = (size_t) iq::row_bytes(etu, E) * (size_t) FE;
+    const size_t ed = (size_t) iq::row_bytes(etd, FE) * (size_t) E;
+    return align256(align256(align256(eg) + eu) + ed);
+}
+
 // ------------------------------ constructor ------------------------------
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
@@ -1118,6 +1127,12 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     if (o_.load_mtp && c.n_nextn >= 1) {
         for (const auto& kv : mtp_want)
             if (kv.second == nullptr) throw std::runtime_error("GGUF: missing MTP tensor " + kv.first);
+        // The drafter's block's own expert, priced before the pool is split: the host's plan books its slots and the
+        // engine keeps that many of them on the card that carries the block (ling-draft-144 step 2).
+        const maya::TensorInfo* tg = mtp_want.at(mtp_prefix + "ffn_gate_exps.weight");
+        const maya::TensorInfo* tu = mtp_want.at(mtp_prefix + "ffn_up_exps.weight");
+        const maya::TensorInfo* td = mtp_want.at(mtp_prefix + "ffn_down_exps.weight");
+        mtp_blob_ = moe_blob((int) tg->type, (int) tu->type, (int) td->type, c.n_embd, c.n_ff_exp);
     }
 
     const int ngpu = (int) o_.gpus.size();
@@ -1770,6 +1785,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const bool host_pool = o_.host_state && (size_t) gi < o_.host_pool_bytes.size();
         const bool host_sized = host_pool && o_.host_pool_bytes[(size_t) gi] >= 0.0;
         if (host_pool) budget = host_sized ? o_.host_pool_bytes[(size_t) gi] : 1e18;
+        // (the host's seat: the drafter's block on this card takes its slots out of the booked pool first, so the
+        //  trunk's split and the block's agree on what the card holds - ling-draft-144 step 2)
+        const bool mtp_pool_here = host_sized && o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty() &&
+                                   gi == ((o_.tp && ngpu > 1) ? 0 : ngpu - 1) && o_.host_mtp_slots >= 0;
+        if (mtp_pool_here) {
+            const size_t want = (size_t) std::min<int>(o_.host_mtp_slots, c.n_expert);
+            const size_t bytes = want * mtp_blob_;
+            mtp_pool_slots_ = bytes <= (size_t) std::max(0.0, budget) ? want : (size_t) std::max(0.0, budget) / mtp_blob_;
+            budget = budget > (double) (mtp_pool_slots_ * mtp_blob_) ? budget - (double) (mtp_pool_slots_ * mtp_blob_) : 0.0;
+        }
         size_t gpu_moe_bytes = 0;
         for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
             const int rem = std::max(0, c.n_expert - tp_placed_so_far[(size_t) il]);
@@ -1919,13 +1944,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         mtp_.layer.tr[0] = 0;
         mtp_.layer.tr[1] = align256(mtp_.layer.eg_stride);
         mtp_.layer.tr[2] = align256(mtp_.layer.tr[1] + mtp_.layer.eu_stride);
-        mtp_.layer.blob = align256(mtp_.layer.tr[2] + mtp_.layer.ed_stride);
+        mtp_.layer.blob = moe_blob(mtp_.layer.etg, mtp_.layer.etu, mtp_.layer.etd, E, FE);
         max_blob_ = std::max(max_blob_, mtp_.layer.blob);
         mtp_.emb_buf = (float*) dev_alloc(glast, (size_t) E * 4);
         mtp_.eh_q = (int8_t*) dev_alloc(glast, (size_t) 2 * E);
         mtp_.eh_d = (float*) dev_alloc(glast, (size_t) (2 * E / 32) * 4);
-        mtp_.hring = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
-        CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
+        if (!o_.host_state) {   // (the host's seat: the ring is the conversation's own state part, bound per call)
+            mtp_.hring = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
+            CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
+        }
         mtp_.h_tmp = (float*) dev_alloc(glast, (size_t) E * sizeof(float));
         size_t fb = 0, tb = 0;
         CK(cudaMemGetInfo(&fb, &tb));
@@ -1933,6 +1960,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const double mtp_headroom = 0.75 * (double) (1ULL << 30);
         const double mtp_budget = std::max(0.0, (double) eff_fb - mtp_headroom);
         int mnr = std::min(c.n_expert, (int) std::floor(mtp_budget / (double) mtp_.layer.blob));
+        // (the host's seat: the plan's slots, taken out of the card's booked pool above - never what is free now)
+        if (o_.host_state) mnr = (int) std::min<size_t>(mtp_pool_slots_, (size_t) c.n_expert);
         mtp_.layer.n_res = std::max(0, mnr);
         if (mtp_.layer.n_res > 0) {
             mtp_.layer.fl.vram = (uint8_t*) dev_alloc(glast, (size_t) mtp_.layer.n_res * mtp_.layer.blob);
@@ -2747,6 +2776,11 @@ void Model::host_bind(const HostState& h, int64_t pos, int64_t end, int level) {
     conv_hi_ = (int) pos;
     conv_mrope_ = false;
     rope_delta_ = 0;
+    if (mtp_loaded_ && h.mtp_lat) {   // (the drafter's block: its K/V and its ring are this conversation's too)
+        mtp_.layer.lat = h.mtp_lat;
+        mtp_.layer.k_pe = h.mtp_k_pe;
+        mtp_.hring = h.mtp_hring;
+    }
     if (host_turns_rows(pos, end, level) && level == 1) {
         const double scale = elastic::yarn_undo_scale(1.0 / yarn_factor_);
         for (Gpu& gp : gpus_) {
@@ -2767,6 +2801,12 @@ void Model::host_bind(const HostState& h, int64_t pos, int64_t end, int level) {
 
 bool Model::host_turns_rows(int64_t pos, int64_t end, int level) const {
     return yarn_elastic_ && pos > 0 && (end > c_.ctx_train) != (level == 1);
+}
+
+void Model::host_mtp_swap(MtpBook& book) {
+    if (!o_.host_state) throw std::runtime_error("ling: host_mtp_swap without the host's state");
+    std::swap(book.done, mtp_done_);
+    book.tokens.swap(mtp_tokens_);
 }
 
 void Model::host_sync() {

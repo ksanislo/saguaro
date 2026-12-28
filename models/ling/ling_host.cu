@@ -1,27 +1,36 @@
 // models/ling/ling_host.cu - Ling behind the model host's interface: ling::Model (src/ling) with the conversations'
-// state in the host's regions.  A step runs its rows one after another, as saguaro-ling --parallel does.
+// state in the host's regions.  A step runs its rows one after another, as saguaro-ling --parallel does; a step of
+// more than one token a row is the engine's step_window(), and what the host kept of it is committed by
+// commit_window() (ling-draft-144 step 2).  The MTP block drafts through the host's drafter interface
+// (ling-draft-144 step 3): the widths, the sampling and the acceptance are the host's.
 #include "ling/ling_host.hpp"
 
 #include "ling/ling_spec.hpp"
+#include "ling/ling_window.hpp"
 #include "ling_model.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <exception>
+#include <span>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace saguaro::model::ling {
 namespace {
 
 class LingModel final : public Model {
 public:
-    explicit LingModel(ModelConfig cfg) : cfg_(std::move(cfg)) {}
+    // (one lane: lanes() is 1 - a step runs its rows one after another)
+    explicit LingModel(ModelConfig cfg) : cfg_(std::move(cfg)), log_(1) {}
 
     Status bind(const BindInput&) override {
         try {
             Facts f = read_facts(cfg_.pack);
             if (const std::string why = make_shape(f, cfg_, &shape_); !why.empty()) return Status::fail(why);
-            state_parts(f.c, shape_.split, shape_.devices, shape_.q8, shape_.ctx, &index_);
+            state_parts(f.c, shape_.split, shape_.devices, shape_.q8, shape_.ctx, &index_, shape_.drafter);
             ::ling::Options o;
             o.host_state = true;
             o.host_rows = std::max(1, cfg_.parallel);
@@ -35,6 +44,12 @@ public:
             for (size_t i = 0; i < shape_.devices.size(); ++i) {
                 const int64_t slots = i < cfg_.cache_slots.size() ? cfg_.cache_slots[i] : -1;
                 o.host_pool_bytes.push_back(slots < 0 ? -1.0 : (double) slots * (double) f.max_blob);
+            }
+            if (shape_.drafter) {
+                // (the block's experts are booked in the head card's cache slots: the engine keeps that many of them
+                //  out of the pool the plan gave that card, and never what is free now)
+                o.load_mtp = true;
+                o.host_mtp_slots = f.c.n_expert;
             }
             engine_ = std::make_unique<::ling::Model>(cfg_.pack, o);
             engine_->host_stop(stop_);
@@ -52,6 +67,12 @@ public:
             std::fprintf(stderr, "[ling] the experts' copies in RAM take %.2f GiB", (double) engine_->host_ram_bytes() / (double) (1ull << 30));
             if (cfg_.expert_ram_bytes >= 0) std::fprintf(stderr, ", the plan booked %.2f GiB", (double) cfg_.expert_ram_bytes / (double) (1ull << 30));
             std::fprintf(stderr, "\n[ling] %s\n", engine_->info().c_str());
+            // (ref/RULES.md: one line at load that says the drafter is on, and what it will offer)
+            if (shape_.drafter && engine_->has_mtp())
+                std::fprintf(stderr, "[ling] the MTP block drafts: up to %d drafts a row, %d tokens at most a step\n",
+                             max_drafts(), kWindow);
+            else if (shape_.drafter)
+                std::fprintf(stderr, "[ling] the pack carries the MTP block but the engine did not load it: no drafts\n");
             vocab_ = engine_->cfg().vocab;
             return {};
         } catch (const std::exception& e) {
@@ -66,21 +87,55 @@ public:
         return run(row, (int64_t) chunk.size(), [&]() -> int64_t {
             const float* lg = engine_->prefill(chunk.data(), (int) chunk.size(), (int) row.pos);
             const int64_t done = engine_->host_read();
-            if (ctx.logits && done == (int64_t) chunk.size()) copy_logits(lg, *ctx.logits, 0);
+            if (ctx.logits && done == (int64_t) chunk.size()) copy_logits(lg, *ctx.logits, 0, 0);
             return done;
         });
     }
 
+    // A step of `width` tokens a row: the engine's step_window() runs them (its KDA states advance by the whole
+    // window), the logits of every cell go into the host's window, and what the host keeps is committed by keep().
     Status decode(const Step& step, StepOut& out) override {
-        if (step.shape.width != 1) return Status::fail("ling: a step of more than one token a row is not on the model host yet");
         if (step.rows.size() > step.tokens.size()) return Status::fail("ling: a step with fewer tokens than rows");
+        const int W = std::max(1, step.shape.width);
+        if (W > kWindow)
+            return Status::fail("ling: a step of more than " + std::to_string(kWindow) + " tokens a row");
+        std::vector<int64_t> pos;
+        views_.assign(step.rows.begin(), step.rows.end());
         for (size_t r = 0; r < step.rows.size(); ++r) {
             const SeqView& row = step.rows[r];
-            const Status s = run(row, 1, [&]() -> int64_t {
-                copy_logits(engine_->step(step.tokens[r], (int) row.pos), out.logits, (int) r);
-                return 1;
+            pos.push_back(row.pos);
+            const Status s = run(row, W, [&]() -> int64_t {
+                const float* lg = engine_->step_window(step.tokens.data() + r * (size_t) W, W, (int) row.pos);
+                for (int c = 0; c < W; ++c) copy_logits(lg + (size_t) c * (size_t) vocab_, out.logits, (int) r, c);
+                return W;
             });
             if (!s.ok) return s;
+        }
+        log_.began(0, W, pos, step.tokens.data());
+        return {};
+    }
+
+    // The host has chosen: each row keeps `cells` of the step's width.  The KDA states roll back to the last kept
+    // token of a partly accepted window and the window's rows are committed (src/ling/ling_model.cu's
+    // commit_window); the drafter's history takes the kept tokens with them.
+    Status keep(int lane, std::span<const int> cells) override {
+        const std::vector<WindowRow> rows = log_.keep(lane, cells.data(), (int) cells.size());
+        if (rows.empty()) return {};
+        const std::vector<int32_t>& tokens = log_.tokens(lane);
+        const int W = rows.front().width;
+        try {
+            for (size_t r = 0; r < rows.size(); ++r) {
+                const WindowRow& w = rows[r];
+                if (r >= views_.size()) return Status::fail("ling: keep() with fewer rows than the step ran");
+                Bound b;
+                if (const Status s = bind_row(views_[r], w.cells, b, false); !s.ok) return s;
+                engine_->commit_window(w.cells, W, (int) w.pos, tokens.data() + r * (size_t) W);
+                engine_->host_sync();
+                if (b.meta) b.meta->len = w.pos + w.cells;
+                unbind(b);
+            }
+        } catch (const std::exception& e) {
+            return Status::fail(std::string("ling: ") + e.what());
         }
         return {};
     }
@@ -114,58 +169,104 @@ public:
     }
 
 private:
-    // One call on one conversation: its state bound, its position checked, `fn` (the tokens it did), then the position
-    // moved on by those: fewer than `n` is a call the host stopped, whose tokens stand.  A call
-    // that failed half way leaves the recurrent state unusable: only a call at 0 is taken after it.
-    template <class Fn>
-    Status run(const SeqView& row, int64_t n, Fn&& fn) {
+    // The most drafts one row offers: a step of at most kWindow tokens (the engine's window).
+    int max_drafts() const { return cfg_.draft > 0 ? std::min(cfg_.draft, kWindow - 1) : kWindow - 1; }
+
+    // One conversation's state bound for a call: its layers' regions and, with a drafter, the block's K/V and its
+    // ring, its position checked and its drafter's book swapped in.  `fresh`: a call that starts at the state's
+    // position (a read, a plain step); false for keep(), where the state stands past what the call commits.
+    struct Bound {
+        bool drafter = false;
+        ::ling::Model::MtpBook* book = nullptr;
+        StateMeta* meta = nullptr;
+        bool turns = false;   // the call turns the stored rows to the other rope level
+        int level = 0;
+    };
+
+    Status bind_row(const SeqView& row, int64_t n, Bound& b, bool fresh = true) {
         if (!engine_) return Status::fail("ling: not bound");
         if (row.pos < 0 || row.pos + n > shape_.ctx)
-            return Status::fail("ling: positions " + std::to_string(row.pos) + ".." + std::to_string(row.pos + n) + " are past the context");
+            return Status::fail("ling: positions " + std::to_string(row.pos) + ".." + std::to_string(row.pos + n) +
+                                " are past the context");
         std::vector<LayerState> ls;
         if (const std::string why = layer_states(engine_->cfg(), shape_.split, index_, row.kv, row.pos + n, &ls); !why.empty())
             return Status::fail(why);
         const PartRegion& mr = row.kv.parts[(size_t) index_.meta].host;
         if (!mr.base || mr.bytes < sizeof(StateMeta)) return Status::fail("ling: no room for the state's position");
         StateMeta& meta = *(StateMeta*) mr.base;
-        if (row.pos != 0 && row.pos != meta.len)
+        if (fresh && row.pos != 0 && row.pos != meta.len)
             return Status::fail("ling: conversation " + std::to_string(row.conv) + " stands at " + std::to_string(meta.len) +
                                 " positions; a call at " + std::to_string(row.pos) + " is neither its next position nor 0");
-        const int64_t end = row.pos + n;
+        // (a call that commits what a window already wrote writes no new rows: the state stands where it stands)
+        const int64_t end = fresh ? row.pos + n : row.pos;
         const RowLevel level = row_level(index_, row.kv, row.pos);
         if (level == kMixed)
             return Status::fail("ling: conversation " + std::to_string(row.conv) +
                                 " failed while its rows moved to another rope level: only a call at 0 is taken");
+        ::ling::Model::HostState h;
+        for (const LayerState& l : ls) {
+            h.lat.push_back(l.lat);
+            h.k_pe.push_back((uint16_t*) l.k_pe);
+            h.state.push_back((float*) l.state);
+            h.conv.push_back((float*) l.conv);
+        }
+        b.meta = &meta;
+        if (shape_.drafter) {
+            DrafterState ds;
+            const std::string why = drafter_states(index_, row.kv, end, lat_row_bytes(engine_->cfg(), shape_.q8),
+                                                   mtp_ring_bytes(engine_->cfg()), &ds);
+            if (!why.empty()) return Status::fail(why);
+            h.mtp_lat = ds.lat;
+            h.mtp_k_pe = ds.k_pe;
+            h.mtp_hring = ds.hring;
+            b.book = &books_[(uint64_t) row.conv];
+            engine_->host_mtp_swap(*b.book);
+            b.drafter = true;
+        }
+        meta.len = -1;
+        const bool turns = engine_->host_turns_rows(row.pos, end, level);
+        if (turns) set_row_level(index_, row.kv, 0, row.pos, kMixed);
+        engine_->host_bind(h, row.pos, end, level);
+        if (fresh && row.pos == 0) engine_->reset();
+        b.turns = turns;
+        b.level = (int) level;
+        return {};
+    }
+
+    // The book back out: the conversation's drafter bookkeeping stands where the call left it.
+    void unbind(Bound& b) {
+        if (b.drafter && b.book) engine_->host_mtp_swap(*b.book);
+    }
+
+    // One call on one conversation: its state bound, its position checked, `fn` (the tokens it did), then the position
+    // moved on by those: fewer than `n` is a call the host stopped, whose tokens stand.  A call
+    // that failed half way leaves the recurrent state unusable: only a call at 0 is taken after it.
+    template <class Fn>
+    Status run(const SeqView& row, int64_t n, Fn&& fn) {
+        Bound b;
+        if (const Status s = bind_row(row, n, b); !s.ok) return s;
         try {
-            ::ling::Model::HostState h;
-            for (const LayerState& l : ls) {
-                h.lat.push_back(l.lat);
-                h.k_pe.push_back((uint16_t*) l.k_pe);
-                h.state.push_back((float*) l.state);
-                h.conv.push_back((float*) l.conv);
-            }
-            meta.len = -1;
-            const bool turns = engine_->host_turns_rows(row.pos, end, level);
-            if (turns) set_row_level(index_, row.kv, 0, row.pos, kMixed);
-            engine_->host_bind(h, row.pos, end, level);
-            if (row.pos == 0) engine_->reset();
             const int64_t done = fn();
             engine_->host_sync();
-            set_row_level(index_, row.kv, turns ? 0 : row.pos, row.pos + done, engine_->rope_level() ? kYarn : kPlain);
-            meta.len = row.pos + done;
+            set_row_level(index_, row.kv, b.turns ? 0 : row.pos, row.pos + done, engine_->rope_level() ? kYarn : kPlain);
+            if (b.meta) b.meta->len = row.pos + done;
+            unbind(b);
             if (done < n) return Status{true, "", true, done};
             return {};
         } catch (const std::exception& e) {
+            unbind(b);
             return Status::fail(std::string("ling: ") + e.what());
         }
     }
 
     // The engine's logits row into the host's window, complete on return.
-    void copy_logits(const float* lg, const sample::LogitsWindow& w, int row) {
-        if (!lg || !w.rows || row >= w.n_rows || w.vocab < vocab_) throw std::runtime_error("no logits row for the step");
+    void copy_logits(const float* lg, const sample::LogitsWindow& w, int row, int cell) {
+        if (!lg || !w.rows || row >= w.n_rows || cell >= w.width || w.vocab < vocab_)
+            throw std::runtime_error("no logits row for the step");
         const cudaStream_t s = engine_->output_stream();
         cudaSetDevice(engine_->output_dev());
-        cudaError_t e = cudaMemcpyAsync((void*) w.cell_at(row, 0), lg, (size_t) vocab_ * sizeof(float), cudaMemcpyDefault, s);
+        cudaError_t e = cudaMemcpyAsync((void*) w.cell_at(row, cell), lg, (size_t) vocab_ * sizeof(float),
+                                        cudaMemcpyDefault, s);
         if (e == cudaSuccess) e = cudaStreamSynchronize(s);
         if (e != cudaSuccess) throw std::runtime_error(std::string("copying the logits: ") + cudaGetErrorString(e));
     }
@@ -176,6 +277,9 @@ private:
     int vocab_ = 0;
     const std::atomic<bool>* stop_ = nullptr;
     std::unique_ptr<::ling::Model> engine_;
+    WindowLog log_;
+    std::vector<SeqView> views_;
+    std::unordered_map<uint64_t, ::ling::Model::MtpBook> books_;
 };
 
 }  // namespace
