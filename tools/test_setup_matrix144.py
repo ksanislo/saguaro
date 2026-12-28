@@ -213,6 +213,7 @@ class Cards(Matrix):
         self.assertIsNone(cfg)
         self.assertEqual(code, 1)
         self.assert_plain_stop(text, "cannot run", "6 GB", "6.0 GB")
+        self.assertIn("a PC with more RAM / VRAM, or another model", text)   # (the way out beside the numbers)
 
     def test_two_unequal_cards_take_the_peer_tier(self):
         """24 GB + 8 GB, both cards given: the engine's expert-cache tier (--peer-device), not a layer split -
