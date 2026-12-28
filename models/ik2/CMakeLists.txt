@@ -10,7 +10,7 @@ endif()
 target_include_directories(ik2_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                             ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
                                             ${PROJECT_SOURCE_DIR}/runtime/sample/include)
-target_link_libraries(ik2_model PUBLIC saguaro_artifact saguaro_experts_tier PRIVATE maya_warnings)
+target_link_libraries(ik2_model PUBLIC saguaro_artifact saguaro_experts_tier PRIVATE maya_warnings maya_spec)
 if(TARGET ik2_engine)
   target_compile_definitions(ik2_model PUBLIC IK2_MODEL_ENGINE=1)
   target_link_libraries(ik2_model PUBLIC ik2_engine)
@@ -31,6 +31,11 @@ if(MAYA_BUILD_TESTS AND NOT WIN32)
   add_executable(ik2_hosted_call_test tests/ik2_hosted_call_test.cpp)
   target_link_libraries(ik2_hosted_call_test PRIVATE Threads::Threads maya_warnings)
   add_test(NAME ik2_hosted_call_test COMMAND ik2_hosted_call_test)
+  # the family's drafter (ik2-draft-144's step 2): the prompt lookup's proposals over synthetic text and the
+  # model's drafter() wiring. No GPU.
+  add_executable(ik2_lookup_test tests/ik2_lookup_test.cpp)
+  target_link_libraries(ik2_lookup_test PRIVATE ik2_model maya_warnings)
+  add_test(NAME ik2_lookup_test COMMAND ik2_lookup_test)
   if(TARGET ik2_engine)   # (a card check, run by hand: REPORT-ik2-host-143.md)
     add_executable(ik2_card_test tests/ik2_card_test.cpp)
     target_link_libraries(ik2_card_test PRIVATE ik2_model ${_maya_gpu_runtime_target} maya_warnings)
