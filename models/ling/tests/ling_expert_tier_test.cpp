@@ -21,6 +21,18 @@ namespace ex = saguaro::experts;
 static int failures = 0, checks = 0;
 #define CHECK(x) (++checks, (x) ? (void) 0 : (++failures, (void) std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x)))
 
+// (the ledger's constructor wants a driver; the tier's OsHostMem has none - nothing is ever asked of it)
+struct NullBackend final : public saguaro::mem::Backend {
+    saguaro::mem::BackendError alloc_device(int, size_t, void**) override { return saguaro::mem::BackendError::unsupported; }
+    saguaro::mem::BackendError free_device(void*) override { return saguaro::mem::BackendError::unsupported; }
+    saguaro::mem::BackendError alloc_host(size_t, bool, void**) override { return saguaro::mem::BackendError::unsupported; }
+    saguaro::mem::BackendError free_host(void*) override { return saguaro::mem::BackendError::unsupported; }
+    saguaro::mem::BackendError register_host(void*, size_t) override { return saguaro::mem::BackendError::unsupported; }
+    saguaro::mem::BackendError unregister_host(void*) override { return saguaro::mem::BackendError::unsupported; }
+    saguaro::mem::BackendError mem_get_info(int, size_t*, size_t*) override { return saguaro::mem::BackendError::unsupported; }
+    const char* name() const override { return "null"; }
+};
+
 static uint8_t byte_of(int ti, uint64_t i) { return (uint8_t) (ti * 131 + i * 17 + 1); }
 
 // ---- a small GGUF whose tensors hold a known pattern ----
@@ -274,6 +286,49 @@ int main() {
         ex::Batch b;
         CHECK(!tier.acquire(0, ids, 3, b, err));
         CHECK(err.find("cache") != std::string::npos);
+    }
+
+    // ---- unit 3 step 2: the host's book - the tiers' bytes noted in its ledger, and its room clamping the grant ----
+    {
+        NullBackend be;
+        saguaro::mem::Ledger books{be};
+        lg::HostExpertTier tier;
+        std::vector<ex::RamStore::Pair> ranked;
+        for (int li = 0; li < L - 1; ++li)
+            for (int e = 0; e < NE; ++e) ranked.push_back({(int32_t) li, (int32_t) e});
+        std::string err;
+        CHECK(tier.open(x, ranked, x.total_bytes() + (uint64_t) ranked.size() * ex::kPage,
+                        lg::expert_file_bytes(x.max_blob()), {}, [] { return ~uint64_t{0}; }, 4, err, &books));
+        CHECK(err.empty());
+        CHECK(tier.ram_count() == (int64_t) ranked.size());
+        // (every byte the tiers take is in the ledger under the experts' owner - the store's copies and the cache's)
+        const uint64_t noted =
+            books.bytes(saguaro::mem::Owner::experts, saguaro::mem::Where::host_pageable, saguaro::mem::kNoDevice);
+        CHECK(noted > 0 && noted >= tier.ram_bytes());
+        // (a give-way's bytes come back out of the ledger)
+        CHECK(tier.give_ram(kSpan) >= kSpan);
+        CHECK(books.bytes(saguaro::mem::Owner::experts, saguaro::mem::Where::host_pageable, saguaro::mem::kNoDevice) <
+              noted);
+    }
+
+    // ---- the host's room: what the conversations leave clamps the grant, the hottest first ----
+    {
+        lg::HostExpertTier tier;
+        std::vector<ex::RamStore::Pair> ranked;   // (in order: (L-2, NE-1) hottest down to (0, 0))
+        for (int li = L - 2; li >= 0; --li)
+            for (int e = NE - 1; e >= 0; --e) ranked.push_back({(int32_t) li, (int32_t) e});
+        std::string err;
+        // (a grant bigger than any machine's room, clamped by the room the host says is left: the tiers' own must
+        //  and the clamp's 256 MiB margin come off it, and two experts' spans are what is left)
+        const uint64_t asked = (256ull << 20) + 100 * kSpan;
+        const uint64_t room = (256ull << 20) + lg::expert_file_bytes(x.max_blob()) + 2 * kSpan;
+        CHECK(tier.open(x, ranked, asked, lg::expert_file_bytes(x.max_blob()), {}, [] { return ~uint64_t{0}; }, 4, err,
+                        nullptr, room));
+        CHECK(tier.ram_count() == 2);
+        CHECK(tier.source().ram().find(L - 2, NE - 1) != nullptr);
+        CHECK(tier.source().ram().find(L - 2, NE - 2) != nullptr);
+        CHECK(tier.source().ram().find(0, 0) == nullptr);
+        CHECK(tier.ram_bytes() <= 2 * kSpan);
     }
 
     std::fprintf(stderr, "ling_expert_tier_test: %d checks, %d failed\n", checks, failures);

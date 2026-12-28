@@ -27,6 +27,10 @@
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
 
+namespace saguaro::mem {
+struct HostBook;   // (the host's RAM book: its ledger and its free RAM - model.hpp's BindInput::ram)
+}
+
 namespace ling {
 
 // The experts' tiers on the shared expert code (ling_expert_tier.hpp); the engine's half is unit 3's.
@@ -95,6 +99,9 @@ struct Options {
     bool host_state = false;
     int host_rows = 1;                       // recorded steps kept, one set a bound state
     std::vector<double> host_pool_bytes;     // the expert pool per GPU, in bytes (< 0: every expert of its layers)
+    // The host's RAM book (model.hpp's BindInput::ram; null: the engine reads the machine's own): the experts'
+    // RAM store's bytes are noted in its ledger and clamped by its free RAM less the conversations' promises.
+    const saguaro::mem::HostBook* host_book = nullptr;
 };
 
 struct TierStats {
@@ -225,15 +232,18 @@ public:
     void host_sync();                               // the state's writes are done on every card (the host may move it)
     size_t host_give_way(int dev, size_t bytes);    // the expert pool gives room back; the bytes freed
     size_t host_take_back(int dev, size_t bytes);   // the pool grows again, at most to its size at the load; the bytes taken
+    // The experts' RAM tier (the shared store, unit 3): gives `bytes` back, coldest first (the host's give-way
+    // rank 5 - chats and other programs take the RAM); at a quiet point what went back is read in again, on its
+    // own thread.  host_ram_bytes / host_cache_bytes: what the tiers hold (the host's expert_ram_held and its
+    // cache's line).
+    size_t host_give_ram(size_t bytes);
+    void host_quiet();
+    uint64_t host_cache_bytes() const;
     // The host's stop flag: a read of several blocks ends at a block's end on every card, host_read() tokens in.
     void host_stop(const std::atomic<bool>* flag) { host_stop_ = flag; }
     int host_read() const { return host_read_; }    // the tokens the last prefill() read
     uint64_t host_pinned_bytes(int gi) const { return gpus_[(size_t) gi].host_total; }   // its pinned buffers beside the experts
-    uint64_t host_ram_bytes() const {               // the experts' copies in RAM
-        uint64_t n = 0;
-        for (const Layer& l : layers_) n += l.host_bytes;
-        return n;
-    }
+    uint64_t host_ram_bytes() const;                // the experts' copies in RAM (host_state: the store's)
     uint64_t host_dev_bytes(int gi) const {         // what the engine allocated on a card, its expert pool with it
         const Gpu& g = gpus_[(size_t) gi];
         return g.dev_total + (elastic_kv_ ? g.vram_pool_bytes : 0);

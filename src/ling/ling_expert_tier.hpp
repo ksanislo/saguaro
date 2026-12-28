@@ -88,10 +88,13 @@ public:
     // while the budget lasts and takes the drive's read cache of `cache_bytes`.  `ram_budget` is what was asked
     // for (the host's grant); what is free now less the tiers' own must clamps it (ram_budget.hpp's rule - the
     // conversations come first).  `free_ram`: the RAM that can still be taken (the host's book when it has one).
-    // False with the reason; the tier is then closed and holds nothing.
+    // `ledger`: the host's ledger, for the bytes' note (null: nothing is noted).  `room`: what the store may
+    // take now - the host's expert_room() when it has one (the conversations' promises less what they hold);
+    // ~0: no limit.  False with the reason; the tier is then closed and holds nothing.
     bool open(const experts::ExpertLayout& layout, const std::vector<experts::RamStore::Pair>& ranked,
               uint64_t ram_budget, uint64_t cache_bytes, const std::vector<int>& layer_node,
-              const std::function<uint64_t()>& free_ram, int lane_threads, std::string& err) {
+              const std::function<uint64_t()>& free_ram, int lane_threads, std::string& err,
+              saguaro::mem::Ledger* ledger = nullptr, uint64_t room = ~uint64_t{0}) {
         close();
         experts::FileOptions f;
         f.cache_bytes = cache_bytes;
@@ -101,10 +104,11 @@ public:
         r.budget = ram_budget;
         r.layer_node = layer_node;
         r.threads = std::max(2, std::min(lane_threads, 4));
-        // The grant is a share of the machine's RAM; what is free at the load may be less (EXPERTS-ON-HOST).
-        const uint64_t avail = free_ram ? free_ram() : ~uint64_t{0};
+        // The grant is a share of the machine's RAM; what is free at the load may be less (EXPERTS-ON-HOST),
+        // and the conversations' promises come off what is free (the host's book's expert_room).
+        const uint64_t avail = std::min(free_ram ? free_ram() : ~uint64_t{0}, room);
         r.budget = experts::expert_ram_budget(r.budget, avail, 0, 0, experts::tier_need(layout, f, r, {}, 0));
-        mem_ = std::make_unique<experts::OsHostMem>(nullptr, nullptr, free_ram);
+        mem_ = std::make_unique<experts::OsHostMem>(nullptr, ledger, free_ram);
         src_ = std::make_unique<experts::TieredSource>(layout, *mem_);
         if (!src_->open(ranked, f, r, err)) {
             close();
