@@ -395,6 +395,8 @@ struct Layer {
     k::KvQ4 kc4{}, vc4{};                          // INT4 Q4_32 KV (SAGUARO_IK2_KV=q4, optional host-stream)
     int kv_cap = 0;
     bool kv_host = false;                          // (KV streaming) kc8 / vc8 (kc / vc) are pinned host RAM
+    void *hk = nullptr, *hv = nullptr;             // (ik2-kvstream-144) the host tier's K / V rows at position 0
+    int split = 0;                                 // (ik2-kvstream-144) the first position on the card (0: none)
     float *h_k, *h_v, *h_attn, *h_mlp;             // conv histories [3][C']
     float *rec_old[4] = {}, *rec_x[4] = {};        // (speculative) the convs' histories and inputs of a verify window
 };
@@ -411,6 +413,8 @@ struct Visit {
     k::KvQ4 kc4{}, vc4{};
     int kv_cap = 0;
     bool kv_host = false;
+    void *hk = nullptr, *hv = nullptr;   // (ik2-kvstream-144) the host tier's K / V rows at position 0
+    int split = 0;                       // (ik2-kvstream-144) the first position on the card (0: none)
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
     float *rec_old[4] = {}, *rec_x[4] = {};
 };
@@ -434,6 +438,7 @@ inline Layer& bind_visit(Model& M, int v) {
     const Visit& Vi = M.V[v];
     Layer& Ly = Vi.mem ? g_tpm[Vi.mem]->L[Vi.l] : M.L[Vi.l];
     Ly.kc = Vi.kc, Ly.vc = Vi.vc, Ly.kc8 = Vi.kc8, Ly.vc8 = Vi.vc8, Ly.kc4 = Vi.kc4, Ly.vc4 = Vi.vc4, Ly.kv_cap = Vi.kv_cap, Ly.kv_host = Vi.kv_host;
+    Ly.hk = Vi.hk, Ly.hv = Vi.hv, Ly.split = Vi.split;   // (ik2-kvstream-144) the K/V window's split
     Ly.h_k = Vi.h_k, Ly.h_v = Vi.h_v, Ly.h_attn = Vi.h_attn, Ly.h_mlp = Vi.h_mlp;
     for (int i = 0; i < 4; ++i) Ly.rec_old[i] = Vi.rec_old[i], Ly.rec_x[i] = Vi.rec_x[i];
     return Ly;
@@ -971,6 +976,15 @@ int g_ring_tgt = 16384;                    // rows a slot aims at (a few blocks 
 cudaStream_t g_kv_cs = nullptr;
 cudaEvent_t g_ring_ready[kKvRing] = {}, g_ring_done[kKvRing] = {};
 bool g_kv_streaming = false;               // any visit streamed (the token and block paths without their graphs)
+// (ik2-kvstream-144, docs/design/IK2-ON-HOST.md unit 5) the family's K/V window on the host path: the family's
+// kv_global is Tier::both (ik2_spec.hpp), the host's Store keeps its newest cells on the card and the older ones in
+// its pinned host tier.  The engine's own --kv-streaming is never used here (the hosted load passes it "off"): the
+// host rows are read through the staging pair (stage_visit below), and the one-token and window graphs are skipped
+// for a conversation that has host rows (the copies follow the position - g_hhost, hosted_bind sets it).
+bool g_host_kv = false;                    // the load took the family's window (Config::kv_window > 0)
+int64_t g_kv_window_req = 0;               // (ik2-kvstream-144) --kv-window: the hosted load's ask (hosted builds only)
+size_t g_host_kv_rows = 0;                 // the staging pair's rows (the context's worth)
+bool g_hhost = false;                      // the bound conversation has host rows (its graphs are skipped)
 int g_depth = 0;            // SAGUARO_IK2_DEPTH=N (CLI tests): the prompt placed at position N, the cache before it zeros
 // the RAM the system has free now (bytes; 0 unknown) - under the cgroup limits of a container or a systemd slice
 // (port-cgroup-free-mem: maya::platform::host_ram.hpp, the one helper)
@@ -2909,6 +2923,57 @@ void kv_swing(Model& M, bool to_host, int pos) {
     g_kv_swing_host = to_host;
 }
 
+// (ik2-kvstream-144, docs/design/IK2-ON-HOST.md unit 5) The engine's streaming reads on the host's windowed parts.
+// A visit whose K / V stand in the host tier (the family's kv_global is Tier::both; ik2_state.cpp's visit_states
+// hands the split over in ik2_host.hpp's VisitState) cannot be read behind one card pointer: the host tier's rows
+// [0, split) are not on the card.  The engine's own --kv-streaming answers the same shape with its staging pair for
+// a prompt chunk ("a prompt chunk's attention over a host visit reads every row many times - its rows so far, this
+// chunk's included, go to the VRAM staging pair first, the kernels then read those", the copies below at
+// run_layer_attn) and with its ring for a token (fast_token_launches: "the streamed visits' rows this token reads,
+// a slot of the ring ... the copies ahead of the kernels").  The window's newest cells are already on the card, so
+// the ring's pipelining has nothing to win here and one staging pair serves every read: the host tier's rows
+// [0, split) copied over the bus, the card's rows [split, n) copied from the window, the kernels reading the pair.
+// stage_visit makes those copies and points the layer at the pair; unstage_visit puts the layer's own pointers
+// back; stage_write_back returns the rows the preps wrote into the pair to the card's window (the block and token
+// paths stage before their preps, so the window holds them for the next call).  A visit without host rows (split 0
+// - the engine's own streaming, a sliding visit, a chat inside its window) is left alone.
+struct StagedRows {
+    uint16_t *kc = nullptr, *vc = nullptr;
+    uint8_t *kc8 = nullptr, *vc8 = nullptr;
+    bool staged = false;
+};
+StagedRows stage_visit(const Model& M, Layer& Ly, int64_t n) {
+    StagedRows old{Ly.kc, Ly.vc, Ly.kc8, Ly.vc8, false};
+    if (!Ly.kv_host || Ly.split <= 0 || Ly.sliding) return old;
+    if (!g_kv_stage_k || !g_kv_stage_v) die("ik2: a K/V window read without its staging pair");
+    const size_t row_b = (size_t) M.c.KV * M.c.D * (g_kv_fp8 ? 1 : 2);
+    const size_t hb = (size_t) Ly.split * row_b, b = (size_t) n * row_b;
+    if (b > g_host_kv_rows * row_b) die("ik2: a K/V window read past the staging pair's rows");
+    void* sk = g_kv_fp8 ? (void*) Ly.kc8 : (void*) Ly.kc;   // the card's rows, placed at position 0
+    void* sv = g_kv_fp8 ? (void*) Ly.vc8 : (void*) Ly.vc;
+    CU(cudaMemcpyAsync(g_kv_stage_k, Ly.hk, hb, cudaMemcpyDefault, g_s));
+    CU(cudaMemcpyAsync(g_kv_stage_v, Ly.hv, hb, cudaMemcpyDefault, g_s));
+    CU(cudaMemcpyAsync(g_kv_stage_k + hb, (uint8_t*) sk + hb, b - hb, cudaMemcpyDefault, g_s));
+    CU(cudaMemcpyAsync(g_kv_stage_v + hb, (uint8_t*) sv + hb, b - hb, cudaMemcpyDefault, g_s));
+    if (g_kv_fp8) Ly.kc8 = g_kv_stage_k, Ly.vc8 = g_kv_stage_v;
+    else Ly.kc = (uint16_t*) g_kv_stage_k, Ly.vc = (uint16_t*) g_kv_stage_v;
+    old.staged = true;
+    return old;
+}
+void unstage_visit(Layer& Ly, const StagedRows& s) {
+    if (!s.staged) return;
+    Ly.kc = s.kc, Ly.vc = s.vc, Ly.kc8 = s.kc8, Ly.vc8 = s.vc8;
+}
+void stage_write_back(const Model& M, Layer& Ly, const StagedRows& s, int64_t pos0, int T) {
+    if (!s.staged) return;
+    const size_t row_b = (size_t) M.c.KV * M.c.D * (g_kv_fp8 ? 1 : 2);
+    const size_t off = (size_t) pos0 * row_b, b = (size_t) T * row_b;
+    uint8_t* dk = g_kv_fp8 ? (uint8_t*) s.kc8 : (uint8_t*) s.kc;   // the card's window, placed at position 0
+    uint8_t* dv = g_kv_fp8 ? (uint8_t*) s.vc8 : (uint8_t*) s.vc;
+    CU(cudaMemcpyAsync(dk + off, g_kv_stage_k + off, b, cudaMemcpyDeviceToDevice, g_s));
+    CU(cudaMemcpyAsync(dv + off, g_kv_stage_v + off, b, cudaMemcpyDeviceToDevice, g_s));
+}
+
 // One layer's attention + post-attention conv + residual into r_out ([T][C]).
 // h_in ([T][C]) is unmodified and acts as the residual input; when l % c.block == 0, it is saved to blk(nb).
 // msg: a looped core's later pass - the layer's messages [4][T][C] (q's, k's, v's, the MoE's), which gate its q, k and
@@ -3113,8 +3178,15 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     //  reads the host rows once, in place)
     uint16_t *kc_h = Ly.kc, *vc_h = Ly.vc;
     uint8_t *kc8_h = Ly.kc8, *vc8_h = Ly.vc8;
-    const bool staged = Ly.kv_host && !Ly.sliding && T > 1 && !(T <= 8 && g_group && g_group_attn);
-    if (staged) {
+    // (ik2-kvstream-144: a host visit's rows stage through the split too - its host tier's rows are not behind the
+    // card's pointer, so the group-attn exclusion ("a short window reads the host rows once, in place") does not
+    // hold for them; stage_visit reads them through the split.  The preps above wrote the chunk's rows to the
+    // window, so the copies include them and no write-back is needed.)
+    const bool hrows = Ly.kv_host && Ly.split > 0 && !Ly.sliding;
+    const bool staged = (Ly.kv_host && !Ly.sliding && T > 1 && !(T <= 8 && g_group && g_group_attn)) || hrows;
+    if (hrows) {
+        stage_visit(M, Ly, pos0 + T);
+    } else if (staged) {
         if (!g_kv_stage_k) die("KV streaming: a prompt chunk without its staging pair");
         const size_t b = (size_t) (pos0 + T) * KD * (g_kv_fp8 ? 1 : 2);
         CU(cudaMemcpyAsync(g_kv_stage_k, g_kv_fp8 ? (void*) Ly.kc8 : (void*) Ly.kc, b, cudaMemcpyDefault, g_s));
@@ -5529,6 +5601,11 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 if (next_copy < parts.size()) issue_copy();
             }
         };
+        // (ik2-kvstream-144) a host visit's token: the rows [0, qpos + 1) into the staging pair before the prep (it
+        // writes the token's K and V into the pair), the row back to the card's window after the attention - the
+        // engine's prompt staging read through the split (stage_visit's comment).  The copies follow the position:
+        // fast_token runs them uncaptured (g_hhost skips the graph for this conversation).
+        const StagedRows tstg = stage_visit(M, Ly, qpos + 1);
         if (g_kv_q4) {
             k::prep_qkv_r_q4_at(q_p, Ly.q_clip, W.kconv, Ly.kc4, W.vconv, Ly.vc4, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
                                 c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, wcap, q16, g_s,
@@ -5580,6 +5657,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         }
         if (!mma) k::gate_mul_f16(W.o, gate_p, (size_t) HD, W.x16, true, g_s);   // (the tensor cores' merge has it)
+        stage_write_back(M, Ly, tstg, qpos, 1);   // (ik2-kvstream-144) the token's row back to the card's window
+        unstage_visit(Ly, tstg);
         // the output projection with its short conv (and the stream added, but where a block starts: there the
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
@@ -7755,7 +7834,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
             if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
         g_fgraph_slot = g_slot_cur;
     }
-    if (!g_graph || g_kv_streaming) {   // (streamed visits: the copies follow the position - launched as they go)
+    if (!g_graph || g_kv_streaming || g_hhost) {   // (streamed visits and the host's window: the copies follow the position - launched as they go, ik2-kvstream-144)
         fast_token_launches(M, W, out_mode);
     } else {
         FastGraph& G = g_fgraph[(int) out_mode];
@@ -8333,6 +8412,12 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             }
         }
         wp_lap(T, 0);
+        // (ik2-kvstream-144) a host visit's window: the rows [0, pos0 + T) into the staging pair before the preps
+        // (they write the window's K and V into the pair - a token's kernel reads no key past its own, so the rows
+        // not yet written are never read), the rows back to the card's window after them, and the attention reading
+        // the pair - the engine's prompt staging read through the split (stage_visit's comment).  The copies follow
+        // the position: fast_block runs them uncaptured (g_hhost skips the graph for this conversation).
+        const StagedRows wstg = stage_visit(M, Ly, (int64_t) g_blk.pos_h[0] + T);
         // the clips, the window's K and V into the cache at its positions, the attention of its queries
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
@@ -8471,6 +8556,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         }
+        stage_write_back(M, Ly, wstg, g_blk.pos_h[0], T);   // (ik2-kvstream-144) the window's rows back to the card
+        unstage_visit(Ly, wstg);
         wp_lap(T, 1);
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
@@ -8666,7 +8753,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         }
         g_blk.ev = &ev;
     };
-    if (!g_graph || g_kv_streaming || g_wprof) {   // (the swing visit's rows move between RAM and VRAM: no recorded
+    if (!g_graph || g_kv_streaming || g_wprof || g_hhost) {   // (the swing visit's rows move between RAM and VRAM, the host's window's copies follow the position (ik2-kvstream-144): no recorded
                                                    //  pointers; SAGUARO_IK2_WIN_PROF waits inside the launches)
         if (g_block_split) mk_ev(g_blk.ev_plain);
         fast_block_launches(M, W, T, out_mode);
@@ -12302,6 +12389,9 @@ int main(int argc, char** argv) {
             else die("--kv-streaming: auto, on or off");
         }
         else if (a == "--kv-resident") g_kv_resident = std::max(0, std::atoi(next().c_str()));
+#ifdef SAGUARO_IK2_HOSTED
+        else if (a == "--kv-window") g_kv_window_req = std::atoll(next().c_str());   // (ik2-kvstream-144: the model host's K/V window - the hosted load passes it; the CLI's window is its --kv-streaming's)
+#endif
         else if (a == "--parallel") g_par = std::clamp(std::atoi(next().c_str()), 1, kParMax);
         else if (a == "--dump") dump = next();
         else if (a == "--drafting") {   // (auto: measured once on this PC; on: the drafter and the prompt lookup; off)
@@ -13445,6 +13535,18 @@ int main(int argc, char** argv) {
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : g_kv_commit;   // (elastic start: g_kv_commit < ctx = the physical layout; VMM-backed it is the committed prefix of the ceiling's range)
 #ifdef SAGUARO_IK2_HOSTED
         if (g_kv_q4) die("SAGUARO_IK2_KV=q4 on the host path");
+        // (ik2-kvstream-144) the family's K/V window (--kv-window from ik2::host::load): one staging pair for every
+        // visit, the context's worth of rows (the window is at most the context; the plan books it, ik2_spec.hpp's
+        // work_bytes).  The window's reads stage through it (stage_visit), so such a conversation's token and window
+        // graphs are skipped (g_hhost).  A start without the window allocates nothing (split is 0 for every visit).
+        if (v == 0 && g_kv_window_req > 0) {
+            g_host_kv = true;
+            g_host_kv_rows = (size_t) ctx;
+            const size_t b = g_host_kv_rows * KD * (g_kv_fp8 ? 1 : 2);
+            g_kv_stage_k = dalloc<uint8_t>(b), g_kv_stage_v = dalloc<uint8_t>(b);
+            maya::platform::protocol_printf("ik2: K/V window: the staging pair %.0f MiB (the context's rows, both tiers)\n",
+                        (double) (2 * b) / (1 << 20));
+        }
         continue;   // (the state is the host's: hosted_bind)
 #endif
         const bool kv_host = v < (int) g_kv_host.size() && g_kv_host[v];
@@ -18368,6 +18470,10 @@ void hosted_bind(Model& M, int s) {
     auto set = [](Visit& V, const ik2::host::VisitState& x) {
         if (g_kv_fp8) V.kc8 = (uint8_t*) x.k, V.vc8 = (uint8_t*) x.v;
         else V.kc = (uint16_t*) x.k, V.vc = (uint16_t*) x.v;
+        // (ik2-kvstream-144) the K/V window: the host tier's rows and the split ride with them; kv_host says the
+        // visit has host rows (the engine's own --kv-streaming never runs here - the load passes it "off")
+        V.hk = x.hk, V.hv = x.hv, V.split = x.split;
+        V.kv_host = x.hk != nullptr;
         V.h_k = x.h_k, V.h_v = x.h_v, V.h_attn = x.h_attn, V.h_mlp = x.h_mlp, V.kv_cap = x.cap;
         // the verify window's conv records (ik2_host.hpp's VisitState): the conversation's own (its draft_rec state
         // part), null where it has none - the one-token path never reads them, the block path's window() does
@@ -18380,6 +18486,10 @@ void hosted_bind(Model& M, int s) {
             set(M.V[(size_t) m * nv + v], x);   // (under --tp the main model lists every member's visits)
             if (m) set(g_tpm[m]->V[v], x);
         }
+    // (ik2-kvstream-144) the bound conversation has host rows: the token and window graphs are skipped for it (the
+    // staging copies follow the position - launched as they go, never recorded)
+    g_hhost = std::any_of(g_hslots[s].st.begin(), g_hslots[s].st.end(),
+                          [](const ik2::host::VisitState& x) { return x.hk != nullptr; });
     g_hcur = s;
 }
 
@@ -18676,6 +18786,11 @@ void hosted_run(Model& M, HostedCall& c) {
     if (!c.drows.empty()) return hosted_draft(M, c);
     bool one = g_fast && g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
     for (const auto& R : c.rows) one = one && R.n == 1 && R.pos > 0;
+    // (ik2-kvstream-144) a row whose K/V stand in the host tier runs alone: par_step's slot caches are the engine's
+    // own and do not read through the split - hosted_row reads the window too (the answers are the same, the shared
+    // step's gain is not)
+    for (const auto& R : c.rows)
+        for (const auto& x : *R.st) one = one && x.hk == nullptr;
     static_assert(kParMax == ik2::host::kMaxRows);
     if (one) return hosted_par(M, c);
     for (size_t r = 0; r < c.rows.size(); ++r)   // (experts in RAM, a pair: the rows one after another)
@@ -18704,6 +18819,12 @@ bool load(const Config& cfg, std::string& err) {
         err = "a Strata pack is not on the host path yet, a GGUF is";
         return false;
     }
+    // (ik2-kvstream-144) the K/V window is one card's: the engine refuses --tp with its own --kv-streaming on
+    // ("--kv-streaming is not implemented with --tp" near the visit loop), so a pair cannot share the window
+    if (cfg.kv_window > 0 && cfg.tp > 1) {
+        err = "the K/V window is one card's, and a pair runs tensor parallel: it cannot be shared there";
+        return false;
+    }
     if (!g_hgate.begin(err)) return false;
     g_hchunk = cfg.chunk;
     g_hosted_keep = cfg.keep;
@@ -18714,6 +18835,9 @@ bool load(const Config& cfg, std::string& err) {
         std::vector<std::string> a = {"saguaro-ik2", "--model", cfg.model, "--serve", "--max-context", std::to_string(cfg.ctx),
                                       "--chunk", std::to_string(cfg.chunk), "--tp", std::to_string(cfg.tp),
                                       "--kv-streaming", "off"};
+        // (ik2-kvstream-144) the family's K/V window: the engine's own --kv-streaming stays off (its ring and swing
+        // are for the CLI's window); the window's reads go through the staging pair the load allocates for it
+        if (cfg.kv_window > 0) a.insert(a.end(), {"--kv-window", std::to_string(cfg.kv_window)});
         // The DSpark drafter (ik2-draft-144's step 3): the engine's own --draft load takes it from here - its fit,
         // its head fold, its taps' rows (g_taps). Where it does not fit the load leaves it out and says so (a NOTE
         // line) and has_drafter() is false; the answers are the same, without drafting's speed.

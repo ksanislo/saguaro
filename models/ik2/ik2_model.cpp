@@ -43,6 +43,7 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     // (ik2-kvstream-144: with the K/V window on, kv_global stands on the card at the window's cells - the older ones
     // are in the host tier - so the engine is left that much less to keep free)
     const int64_t window = window_cells(cfg_, ctx_);
+    c.kv_window = window;   // (the engine reads the window's rows through its staging pair - ik2_main.cu's stage_visit)
     c.keep = (size_t) host_keep(s, 0, ctx_, cfg_.parallel, window);
     // (ik2-give, unit 3 step 1: the state at the load's cells - what the offload path's cache is sized with when
     // SAGUARO_IK2_HOST_GIVE is on, so a load at the full context starts with as many experts on the card as one
