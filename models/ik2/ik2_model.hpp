@@ -54,6 +54,11 @@ public:
     // fell / rose by.  The plan needs no new field.)
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
+    // (ik2-pictures-144: the family's picture encoder - Ik2Tower (ik2_tower.hpp), the external reader
+    // vision-glm behind the vision::Tower seat, where the config names the mmproj (cfg.mmproj); nullptr
+    // without it, as the base class's.  Built at bind(), before the engine's load: a missing file is named
+    // there, not at the first picture.)
+    vision::Tower* tower() override;
     // (ik2-drive: the give-way table's rank 5 - the experts' RAM store gives `bytes` back, coldest first, at a quiet
     // point (the engine's thread, no step under way); what was given back is read in again at the steps' quiet points
     // (RamRefill).  0 without SAGUARO_IK2_HOST_DRIVE, as the base class's.)
@@ -81,6 +86,7 @@ private:
     HostExperts experts_;   // filled only when the card does not hold them all; outlives the engine's thread's use of it
     std::unique_ptr<spec::ModelDrafter> lookup_;   // the prompt lookup (ik2_lookup.hpp), where cfg wants one
     std::unique_ptr<spec::ModelDrafter> spark_;    // the DSpark head's wrapper (ik2_spark.hpp), where a pack was named
+    std::unique_ptr<vision::Tower> tower_;         // (ik2-pictures-144) the picture reader (ik2_tower.hpp), where cfg.mmproj names one
     const std::atomic<bool>* stop_ = nullptr;
 };
 
