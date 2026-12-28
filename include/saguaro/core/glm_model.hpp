@@ -1190,6 +1190,13 @@ public:
     bool host_draft_batch_run(const std::vector<HostDraftReq>& reqs, HostDraftOut& out, int stride, std::string& err);
     bool host_win_issue(HostWin& W, const std::vector<HostRow>& rows, bool on_device, std::string& err);
     bool host_win_commit(HostWin& W, std::span<const int> keeps, std::string& err);
+    /// SAGUARO_GLM_HOST_DRAFT_BATCH (on): the recurrent states back through the window's record - host_window's
+    /// restore point (rec_bak), one copy a layer, host_win_commit's copy-back without the replay.  A window that ran
+    /// and was never committed leaves the states past the position mark's position; every path that binds or opens a
+    /// conversation rolls them back first and clears the mark's window (HostMark::win, glm_draft_batch.hpp's
+    /// win_step; PLAN-glm-draft-batch-144 item 4, docs/design/IK2-ON-HOST.md's hosted_rollback).  Off (the default):
+    /// host_window writes no window under way and nothing is ever rolled back.
+    void host_win_rollback(const HostConv& c, cudaStream_t s);
     bool host_ready(int64_t end, std::string& err) const {
         if (!host_state_ || (state_ != nullptr && end <= host_cells_)) return true;
         err = state_ == nullptr ? "glm host: no conversation is bound" : "glm host: the call passes the conversation's cells";

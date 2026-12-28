@@ -1,8 +1,9 @@
 // models/glm/tests/glm_draft_batch_test.cpp - the GLM host's batched drafts' rule (src/core/glm_draft_batch.hpp,
-// PLAN-glm-draft-batch-144 items 1 and 3): which of a step's conversations draft together, which group and slot of
-// the NextN block's draft buffers each takes, why each one the planner left out sits out, and that the window-cache
-// fill reads no picture rows.  CPU only: the rule is pure host C++ (no GPU, no engine, no pack) - the engine's half
-// (glm_host.cu's host_draft_batch_run) runs the groups this file pins.
+// PLAN-glm-draft-batch-144 items 1, 3 and 4): which of a step's conversations draft together, which group and slot of
+// the NextN block's draft buffers each takes, why each one the planner left out sits out, that the window-cache fill
+// reads no picture rows, and what a call does with a window under way.  CPU only: the rule is pure host C++ (no GPU,
+// no engine, no pack) - the engine's half (glm_host.cu's host_draft_batch_run and the mark's window) runs what this
+// file pins.
 #include "glm_draft_batch.hpp"
 
 #include <cstdio>
@@ -209,6 +210,20 @@ static void test_the_fill_skips_the_image_rows() {
     CHECK(gh::kHostDraftFillSkipsImageRows);
 }
 
+// ---- the window under way (item 4): a width-1 step after a partly refused window rolls the recurrent states back
+
+static void test_win_step() {
+    // off (the default): no window is ever rolled back, however the mark reads
+    CHECK(gh::win_step(false, -1) == gh::WinStep::none);
+    CHECK(gh::win_step(false, 0) == gh::WinStep::none);
+    CHECK(gh::win_step(false, 12) == gh::WinStep::none);
+    // on, no window under way: the states stand where the mark says
+    CHECK(gh::win_step(true, -1) == gh::WinStep::none);
+    // on, a window under way (its first position in the mark): the states go back through the window's record
+    CHECK(gh::win_step(true, 0) == gh::WinStep::rollback);
+    CHECK(gh::win_step(true, 12) == gh::WinStep::rollback);
+}
+
 int main() {
     test_every_rule_sits_a_row_out();
     test_a_row_that_drafts_carries_the_record();
@@ -218,6 +233,7 @@ int main() {
     test_empty_and_all_out();
     test_group_shape();
     test_the_fill_skips_the_image_rows();
+    test_win_step();
     std::printf("glm_draft_batch_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }
