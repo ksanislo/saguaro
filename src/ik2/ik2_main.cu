@@ -18389,6 +18389,9 @@ bool forward(std::span<const Row> rows, float* logits, int dev, const std::atomi
 }
 
 uint64_t give(int dev, uint64_t bytes, std::string& err) {
+    // (REVIEW-RESULT finding 2: with SAGUARO_IK2_HOST_GIVE off the answer is the base class's - 0, silently.  The
+    //  refusal words below matter only where the switch is on: a host give ask then learns why nothing moved.)
+    if (!g_host_give) return 0;
     if (dev != 0) {
         err = "the offload tier gives way on card 0 only";
         return 0;
@@ -18401,6 +18404,7 @@ uint64_t give(int dev, uint64_t bytes, std::string& err) {
 }
 
 uint64_t take(int dev, uint64_t bytes, std::string& err) {
+    if (!g_host_give) return 0;   // (as give: 0 and no line with the switch off)
     if (dev != 0) {
         err = "the offload tier gives way on card 0 only";
         return 0;
