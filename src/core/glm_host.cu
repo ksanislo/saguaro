@@ -7,8 +7,13 @@
 // it - as the elastic layout reaches its caches inside one reservation, pool_x_ null.
 #include "glm_rows_state.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <map>
+#include <span>
+#include <vector>
 
 namespace maya::core {
 
@@ -37,13 +42,31 @@ Glm5Model::HostPart Glm5Model::host_part() const {
     h.l0 = l0_;
     h.l1 = l1_;
     int64_t floats = (int64_t) 2 * g_.hc * g_.n_embd;
+    int n_kda = 0;
     for (int il = l0_; il < l1_; ++il) {
         if (g_.is_recr(il)) {
             floats += (int64_t) g_.d_inner() * g_.kda_head_dim + (int64_t) 3 * g_.d_inner() * (g_.d_conv - 1);
+            ++n_kda;
         } else {
             floats += (int64_t) 2 * g_.idx_key * ik_ring_;
             ++h.runs;
         }
+    }
+    // the verify window's record (host_drafts() on): each recurrent layer's states before the window and its window
+    // rows' KDA inputs; the part holding the NextN block also the block's two indexer rings and the window rows'
+    // trunk hidden states.  All of it stands between the layers and the position mark (host_win_record's layout).
+    const int W = host_draft_width();
+    if (host_drafts_ > 0 && n_kda > 0) {
+        const int64_t DI = g_.d_inner();
+        const int64_t run = DI * g_.kda_head_dim + 3 * DI * (g_.d_conv - 1);
+        const int64_t kin = (int64_t) W * (3 * DI + 2 * g_.kda_head_dim + g_.n_head);
+        h.rec_bytes = (uint64_t) n_kda * (run + kin) * sizeof(float);
+        floats += (int64_t) n_kda * (run + kin);
+    }
+    if (host_drafts_ > 0 && mtp_il_ >= 0) {
+        h.mtp_ring_bytes = (uint64_t) 2 * g_.idx_key * ik_ring_ * sizeof(float);
+        h.hx_bytes = (uint64_t) W * g_.n_embd * sizeof(float);
+        floats += (int64_t) 2 * g_.idx_key * ik_ring_ + (int64_t) W * g_.n_embd;
     }
     h.fixed_bytes = (uint64_t) floats * sizeof(float) + kHostMarkBytes;
     h.lat_row = lat_q8_ ? (uint64_t) maya::kernels::glmf::lat8_rec_bytes(g_.kv_lora) : (uint64_t) g_.kv_lora * 2;
@@ -63,6 +86,13 @@ struct Glm5Model::HostConv {
     int64_t pos = 0, cells = 0;
     std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool;
     std::array<const void*, 3> caches{};   // what a captured graph depends on beside `state`
+    // the verify window's record on this part (host_drafts() on): the recurrent states before the window (rec_bak,
+    // one `run_floats` run per recurrent layer, in kin_of order) and the window rows' KDA inputs (rec_kin, one
+    // `kin_layer` run per recurrent layer); on the part holding the NextN block, its two indexer rings (mtp_ik /
+    // mtp_ig) and the window rows' trunk hidden states (hx, W x n_embd).  null with host_drafts() off.
+    float *rec_bak = nullptr, *rec_kin = nullptr, *mtp_ik = nullptr, *mtp_ig = nullptr, *hx = nullptr;
+    int64_t run_floats = 0, kin_layer = 0;
+    int n_kda = 0;
 };
 
 // A step under way: its rows on every part, each part's pinned buffers and its last event.
@@ -90,6 +120,10 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
               std::to_string(s.cells) + " cells)";
         return false;
     }
+    if (host_drafts_ > 0 && mtp_il_ >= 0 && s.drafter == nullptr) {
+        err = "glm host: CUDA" + std::to_string(dev_) + ": the conversation carries no drafter part, the NextN block's";
+        return false;
+    }
     c.state = (float*) s.fixed;
     c.pos = pos;
     c.cells = h.runs > 0 ? s.cells : max_ctx_;
@@ -108,6 +142,7 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
             at += (int64_t) g_.d_inner() * g_.kda_head_dim;
             c.kda_conv[(size_t) il] = at;
             at += (int64_t) 3 * g_.d_inner() * (g_.d_conv - 1);
+            ++c.n_kda;
         } else {
             c.dsa_ik[(size_t) il] = at;
             at += (int64_t) g_.idx_key * ik_ring_;
@@ -116,6 +151,30 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
             c.dsa_lat[(size_t) il] = floats_from(c.state, (const char*) s.lat + run * s.cells * (int64_t) h.lat_row);
             c.dsa_pool[(size_t) il] = floats_from(c.state, (const char*) s.pool + run * s.cells * (int64_t) h.pool_row);
             ++run;
+        }
+    }
+    // the window's record + the NextN block's own caches (host_drafts() on)
+    if (host_drafts_ > 0) {
+        const int64_t DI = g_.d_inner();
+        c.run_floats = DI * g_.kda_head_dim + 3 * DI * (g_.d_conv - 1);
+        c.kin_layer = (int64_t) host_draft_width() * (3 * DI + 2 * g_.kda_head_dim + g_.n_head);
+        if (c.n_kda > 0) {
+            c.rec_bak = c.state + at;
+            c.rec_kin = c.rec_bak + (int64_t) c.n_kda * c.run_floats;
+            at += (int64_t) c.n_kda * (c.run_floats + c.kin_layer);
+        }
+        if (mtp_il_ >= 0) {
+            c.mtp_ik = c.state + at;
+            c.mtp_ig = c.mtp_ik + (int64_t) g_.idx_key * ik_ring_;
+            at += (int64_t) 2 * g_.idx_key * ik_ring_;
+            c.hx = c.state + at;
+            at += (int64_t) host_draft_width() * g_.n_embd;
+            // the block's DSA caches: its latent rows in the drafter part, its pooled keys in the indexer part's
+            // run past the trunk's, its two rings in the fixed part above
+            c.dsa_lat[(size_t) mtp_il_] = floats_from(c.state, s.drafter);
+            c.dsa_pool[(size_t) mtp_il_] = floats_from(c.state, (const char*) s.pool + run * s.cells * (int64_t) h.pool_row);
+            c.dsa_ik[(size_t) mtp_il_] = floats_from(c.state, c.mtp_ik);
+            c.dsa_ig[(size_t) mtp_il_] = floats_from(c.state, c.mtp_ig);
         }
     }
     return true;
@@ -186,7 +245,7 @@ bool Glm5Model::host_bind(const std::vector<HostState>& parts, int64_t pos, std:
     size_t i = 0;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++i) {
         if (!m->host_state_ || m->fast_ == nullptr || !m->el_.empty() || !m->seq_.empty() || m->kv_ != nullptr ||
-            m->mtp_il_ >= 0 || i >= parts.size()) {
+            (m->mtp_il_ >= 0 && m->host_drafts_ == 0) || i >= parts.size()) {
             err = "glm host: the engine was not loaded for the host's state";
         } else if (m->host_bind_part(parts[i], pos, err)) {
             continue;
@@ -563,6 +622,528 @@ uint64_t Glm5Model::host_take(int dev, uint64_t bytes) {
     }
     cudaSetDevice(dev_);
     return got;
+}
+
+// ---- the host's verify windows and the NextN block's drafts (docs/design/GLM-ON-HOST.md unit 4)
+//
+// host_drafts() on: a decode step is a verify window - every conversation's anchor and its drafts through the batched
+// rows, one conversation's rows consecutive at consecutive positions so its recurrent states run forward in row order
+// (the rows' per-row KDA, rows_layers' dup rule).  The window's record - each recurrent layer's states before it and
+// its rows' KDA inputs - and, on the part holding the NextN block, its two indexer rings and the rows' trunk hidden
+// states, stand in the conversation's fixed part (host_open's rec_bak / rec_kin / mtp_ik / mtp_ig / hx), so a park
+// carries them and the commit's replay (host_win_commit) and the drafts (host_draft_run) read them from there.  The
+// host keeps the width, samples and accepts (runtime/sched's host loop); the engine runs the window, rolls the
+// recurrent states back to the kept rows and drafts.  A window runs to completion within its call (the host loop's one
+// thread drives begin / finish / keep and the drafter's propose), so the record and the working buffers need no
+// cross-call lifetime.  A drafter that erred hands back no drafts - the host verifies without them, which ends no
+// answer.
+
+bool Glm5Model::host_draft_alloc(std::string& err) {
+    if (host_drafts_ <= 0) return true;
+    const Glm5Geometry& g = g_;
+    const int64_t E = g.n_embd, hcE = (int64_t) g.hc * g.n_embd;
+    const size_t R = (size_t) rows_max();
+    cudaSetDevice(dev_);
+    const auto fail = [&](const std::string& what) {
+        err = "glm host: CUDA" + std::to_string(dev_) + ": the verify window's " + what + " did not allocate";
+        return false;
+    };
+    // the window's rows: their residual pairs (device), their token embeddings and the residual on its way to the next
+    // part (pinned), one hop event a row, and the window's end event
+    if (cudaMalloc((void**) &hw_res, R * 2 * (size_t) hcE * sizeof(float)) != cudaSuccess ||
+        cudaHostAlloc((void**) &hw_emb_h, R * (size_t) E * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc((void**) &hw_hop_h, R * (size_t) hcE * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
+        cudaEventCreateWithFlags(&hw_done, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        return fail("working buffers");
+    }
+    hw_ev_hop.assign(R, nullptr);
+    for (size_t i = 0; i < R; ++i)
+        if (cudaEventCreateWithFlags(&hw_ev_hop[i], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            return fail("the rows' hop events");
+        }
+    // the commit's replay scratch (host_win_commit's), as mtpw_setup's
+    int n_kda = 0;
+    for (int il = l0_; il < l1_; ++il)
+        if (g.is_recr(il)) ++n_kda;
+    if (n_kda > 0 && fast_ != nullptr && fast_->rep == nullptr &&
+        cudaMalloc((void**) &fast_->rep, (size_t) gf::kKdaLayers * 5 * g.d_inner() * sizeof(float)) != cudaSuccess) {
+        cudaGetLastError();
+        fast_->rep = nullptr;
+        return fail("the commit's replay scratch");
+    }
+    // the NextN block's draft rows and the chain's hidden state (the part holding the block)
+    if (mtp_il_ >= 0) {
+        hd_slots_ = std::max(1, host_rows_);
+        const size_t S = (size_t) hd_slots_;
+        const size_t q2 = (size_t) (2 * E / 32) * 36;
+        if (cudaMalloc((void**) &hd_demb, S * (size_t) E * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &hd_mh, S * (size_t) E * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &hd_dh, S * (size_t) E * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &hd_catq, S * q2) != cudaSuccess ||
+            cudaHostAlloc((void**) &hd_cemb, (size_t) host_draft_width() * (size_t) E * sizeof(float),
+                          cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &hd_demb_h, (size_t) E * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            return fail("the NextN block's draft buffers");
+        }
+    }
+    std::fprintf(stderr, "glm host: CUDA%d verify windows of %d rows (%d drafts), %d rows a group: the window's and the "
+                         "drafts' working buffers%s\n",
+                 dev_, host_draft_width(), host_drafts_, rows_max(), mtp_il_ >= 0 ? " and the NextN block's draft rows" : "");
+    return true;
+}
+
+void Glm5Model::host_draft_free() {
+    if (hw_res == nullptr && hw_emb_h == nullptr && hd_demb == nullptr) return;
+    cudaSetDevice(dev_);
+    for (void* p : {(void*) hw_res, (void*) hd_demb, (void*) hd_mh, (void*) hd_dh, (void*) hd_catq})
+        if (p != nullptr) cudaFree(p);
+    for (void* p : {(void*) hw_emb_h, (void*) hw_hop_h, (void*) hd_cemb, (void*) hd_demb_h})
+        if (p != nullptr) cudaFreeHost(p);
+    for (cudaEvent_t e : hw_ev_hop)
+        if (e != nullptr) cudaEventDestroy(e);
+    if (hw_done != nullptr) cudaEventDestroy(hw_done);
+    hw_res = hw_emb_h = hw_hop_h = nullptr;
+    hw_ev_hop.clear();
+    hw_done = nullptr;
+    hd_demb = hd_mh = hd_dh = hd_cemb = hd_demb_h = nullptr;
+    hd_catq = nullptr;
+    hd_slots_ = 0;
+    cudaSetDevice(dev_);
+}
+
+bool Glm5Model::host_win_ok(std::string& err) const {
+    if (host_drafts_ <= 0) {
+        err = "glm host: host_drafts() is off - no verify window";
+        return false;
+    }
+    const Glm5Model* last = this;
+    for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+        if (m->fast_ == nullptr || m->rows_ == nullptr || m->hw_res == nullptr) {
+            err = "glm host: the verify window's buffers are not allocated";
+            return false;
+        }
+        last = m;
+    }
+    if (last->mtp_il_ < 0 || last->fast_->mtpc.cap <= 0 || last->fast_->mtp_tok == nullptr) {
+        err = "glm host: the NextN (MTP) block is not loaded";
+        return false;
+    }
+    return true;
+}
+
+bool Glm5Model::host_win_issue(HostWin& W, const std::vector<HostRow>& rows, bool on_device, std::string& err) {
+    const int n = (int) rows.size();
+    const int width = W.width;
+    const int64_t E = g_.n_embd;
+    const int64_t hcE = (int64_t) g_.hc * g_.n_embd;
+    std::vector<Glm5Model*> parts;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) parts.push_back(m);
+    const int n_parts = (int) parts.size();
+    const int per_group = std::max(1, rows_max() / width);   // a group's rows (width each) fit rows_max()
+    std::string e;
+    for (int g0 = 0; g0 < n; g0 += per_group) {
+        const int g1 = std::min(n, g0 + per_group);
+        const int n_conv = g1 - g0;
+        const int n_win = n_conv * width;
+        // every conversation's regions on every part
+        std::vector<std::vector<HostConv>> convs((size_t) n_parts, std::vector<HostConv>((size_t) n_conv));
+        for (int k = 0; k < n_parts; ++k)
+            for (int c = 0; c < n_conv; ++c) {
+                const HostRow& r = rows[(size_t) (g0 + c)];
+                if (!parts[(size_t) k]->host_open(r.parts[(size_t) k], r.pos, convs[(size_t) k][(size_t) c], e)) {
+                    err = e;
+                    return false;
+                }
+            }
+        int32_t tokens[gf::kMaxMvNt];
+        for (int gi = 0; gi < n_win; ++gi) tokens[gi] = rows[(size_t) (g0 + gi / width)].toks[gi % width];
+        const auto bind = [&](Glm5Model& m, RowSeq* rw) {
+            const size_t k = (size_t) m.part_;
+            // the recurrent states as they were before the window (the commit's restore point), one copy a conversation
+            for (int c = 0; c < n_conv; ++c) {
+                const HostConv& cc = convs[k][(size_t) c];
+                if (cc.n_kda == 0) continue;
+                int kin_of = 0;
+                for (int il = m.l0_; il < m.l1_; ++il) {
+                    if (!m.g_.is_recr(il)) continue;
+                    cudaMemcpyAsync(cc.rec_bak + (size_t) kin_of * (size_t) cc.run_floats,
+                                    cc.state + cc.kda_S[(size_t) il], (size_t) cc.run_floats * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, m.fast_->cs);
+                    ++kin_of;
+                }
+            }
+            for (int gi = 0; gi < n_win; ++gi) {
+                const int c = gi / width, t = gi % width;
+                const HostRow& r = rows[(size_t) (g0 + c)];
+                const HostConv& cc = convs[k][(size_t) c];
+                RowSeq q;
+                q.seq = r.conv;
+                q.state = cc.state;
+                q.p = r.pos + t;
+                q.ring = m.ik_ring_;
+                q.kda_S = &cc.kda_S;
+                q.kda_conv = &cc.kda_conv;
+                q.dsa_lat = &cc.dsa_lat;
+                q.dsa_ik = &cc.dsa_ik;
+                q.dsa_ig = &cc.dsa_ig;
+                q.dsa_pool = &cc.dsa_pool;
+                q.pool = cc.state;
+                q.res = m.hw_res + (size_t) gi * 2 * (size_t) hcE;
+                q.Rc = q.res;
+                q.Ro = q.res + hcE;
+                q.kin = width > 1 ? cc.rec_kin : nullptr;
+                q.kin_t = t;
+                q.emb_h = m.hw_emb_h + (size_t) gi * (size_t) E;
+                q.hop_h = m.hw_hop_h + (size_t) gi * (size_t) hcE;
+                q.ev_hop = m.hw_ev_hop[(size_t) gi];
+                rw[gi] = q;
+            }
+            return true;
+        };
+        const auto layers = [&](Glm5Model& m, RowSeq* rw) { return m.rows_layers(rw, n_win, e); };
+        RowSeq rw[gf::kMaxMvNt];
+        Glm5Model* tail = nullptr;
+        if (!rows_pass(bind, layers, tokens, n_win, rw, tail, e)) {
+            err = e;
+            return false;
+        }
+        if (!tail->rows_head(rw, nullptr, n_win, e)) {   // (null: the host samples, the engine picks nothing)
+            err = e;
+            return false;
+        }
+        // the window's logits and the rows' trunk hidden states (the NextN block drafts from them)
+        const HostConv& lc = convs.back().front();   // (the last part's first conversation: its hx stands in its fixed part)
+        cudaSetDevice(tail->dev_);
+        cudaStream_t s = tail->fast_->cs;
+        for (int gi = 0; gi < n_win; ++gi) {
+            const int c = gi / width, t = gi % width;
+            cudaMemcpyAsync(rows[(size_t) (g0 + c)].logits + (size_t) t * (size_t) g_.n_vocab,
+                            glmrows::row_at(tail->rows_->logits, g_.n_vocab, gi),
+                            (size_t) g_.n_vocab * sizeof(float),
+                            on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, s);
+        }
+        for (int c = 0; c < n_conv; ++c) {
+            const HostConv& cc = convs.back()[(size_t) c];
+            if (cc.hx == nullptr) continue;
+            cudaMemcpyAsync(cc.hx, glmrows::row_at(tail->rows_->head_x, E, c * width),
+                            (size_t) width * (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        }
+        (void) lc;
+        if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
+            err = std::string("glm host: a verify window: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Glm5Model::host_window(int lane, const std::vector<HostRow>& rows, bool on_device, std::string& err) {
+    if (!host_win_ok(err)) return false;
+    const int n = (int) rows.size();
+    const int width = host_draft_width();
+    if (lane < 0 || lane >= host_lanes() || n < 1) {
+        err = "glm host: a verify window of " + std::to_string(n) + " rows in lane " + std::to_string(lane) + " of " +
+              std::to_string(host_lanes());
+        return false;
+    }
+    for (const HostRow& r : rows)
+        if (r.width != width || r.toks == nullptr || r.logits == nullptr) {
+            err = "glm host: a window's row does not carry its " + std::to_string(width) + " tokens and logits";
+            return false;
+        }
+    if ((int) host_win_.size() < host_lanes()) host_win_.resize((size_t) host_lanes(), nullptr);
+    if (host_win_[(size_t) lane] == nullptr) host_win_[(size_t) lane] = new HostWin();
+    HostWin& W = *host_win_[(size_t) lane];
+    if (W.busy) {
+        err = "glm host: lane " + std::to_string(lane) + " still has a window under way";
+        return false;
+    }
+    W.width = width;
+    W.rows.clear();
+    for (const HostRow& r : rows) W.rows.push_back(HostWinRow{r.conv, r.pos, r.width, r.parts});
+    W.busy = true;
+    if (!host_win_issue(W, rows, on_device, err)) {
+        W.busy = false;
+        W.rows.clear();
+        return false;
+    }
+    // the window ran to completion within this call: record it for the conversation's next proposal (host_commit fills
+    // in how many rows were kept)
+    for (const HostRow& r : rows)
+        host_draft_[(uint64_t) r.conv] = HostDraftRec{(uint64_t) r.conv, r.pos, 0, width, true};
+    Glm5Model* tail = this;
+    while (tail->split_next_) tail = tail->split_next_.get();
+    cudaSetDevice(tail->dev_);
+    if (const cudaError_t ce = cudaStreamSynchronize(tail->fast_->cs); ce != cudaSuccess) {
+        cudaGetLastError();
+        err = std::string("glm host: a verify window: ") + cudaGetErrorString(ce);
+        W.busy = false;
+        W.rows.clear();
+        return false;
+    }
+    return true;
+}
+
+bool Glm5Model::host_win_commit(HostWin& W, std::span<const int> keeps, std::string& err) {
+    const int width = W.width;
+    std::vector<Glm5Model*> parts;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) parts.push_back(m);
+    for (size_t i = 0; i < W.rows.size(); ++i) {
+        const int keep = (int) (i < keeps.size() ? keeps[i] : 1);
+        if (keep < 1 || keep > width) {
+            err = "glm host: a window's row keeps " + std::to_string(keep) + " of its " + std::to_string(width) + " rows";
+            return false;
+        }
+        for (size_t k = 0; k < parts.size(); ++k) {
+            Glm5Model* m = parts[k];
+            cudaSetDevice(m->dev_);
+            cudaStream_t s = m->fast_->cs;
+            HostConv c;
+            if (!m->host_open(W.rows[i].parts[k], W.rows[i].pos, c, err)) return false;
+            if (keep < width && c.n_kda > 0) {
+                // the kept rows replayed onto the pre-window states through up to kKdaLayers layers at once - each
+                // layer's arithmetic the forward pass's per-row kernels' - then the copy back to the live states
+                // (mtpw_commit_part's batched replay)
+                const size_t DI = (size_t) m->g_.d_inner(), sd = DI * (size_t) m->g_.kda_head_dim;
+                std::vector<int> layers, kin_of;
+                for (int il = m->l0_; il < m->l1_; ++il)
+                    if (m->g_.is_recr(il)) {
+                        layers.push_back(il);
+                        kin_of.push_back((int) kin_of.size());
+                    }
+                FastState* F = m->fast_;
+                for (int t = 0; t < keep; ++t)
+                    for (size_t c0 = 0; c0 < layers.size(); c0 += gf::kKdaLayers) {
+                        gf::KdaPrepArgs pa[gf::kKdaLayers];
+                        gf::KdaRecArgs ra[gf::kKdaLayers];
+                        const int nl = (int) std::min<size_t>(gf::kKdaLayers, layers.size() - c0);
+                        for (int j = 0; j < nl; ++j) {
+                            const int il = layers[(size_t) (c0 + (size_t) j)];
+                            const auto& Ly = F->L[(size_t) il];
+                            float* b = c.rec_bak + (size_t) kin_of[(size_t) (c0 + (size_t) j)] * (size_t) c.run_floats;
+                            float* sc = F->rep + (size_t) j * 5 * DI;
+                            const size_t T = (size_t) width, tt = (size_t) t;
+                            float* base = c.rec_kin + m->mtpw_kin_offset(il);
+                            float* rest = base + 3 * T * DI;
+                            gf::KdaPrepArgs& kk = pa[(size_t) j];
+                            for (int r = 0; r < 3; ++r) {
+                                kk.proj[r] = base + ((size_t) r * T + tt) * DI;
+                                kk.conv_w[r] = Ly.conv[r];
+                                kk.out[r] = sc + (size_t) r * DI;
+                            }
+                            kk.conv_state = b + sd;
+                            kk.fa = rest + tt * (size_t) m->g_.kda_head_dim;
+                            kk.ga = rest + (T + tt) * (size_t) m->g_.kda_head_dim;
+                            kk.f_b = Ly.f_b;
+                            kk.g_b = Ly.g_b;
+                            kk.dt_bias = Ly.dt_bias;
+                            kk.ssm_a = Ly.ssm_a;
+                            kk.lower_bound = m->g_.kda_lb;
+                            kk.g1 = sc + 3 * DI;
+                            kk.g2 = sc + 4 * DI;
+                            kk.n_head = m->g_.n_head;
+                            kk.head_dim = m->g_.kda_head_dim;
+                            kk.d_conv = m->g_.d_conv;
+                            gf::KdaRecArgs& rr = ra[(size_t) j];
+                            rr.q = kk.out[0];
+                            rr.k = kk.out[1];
+                            rr.v = kk.out[2];
+                            rr.g1 = kk.g1;
+                            rr.beta_raw = rest + 2 * T * (size_t) m->g_.kda_head_dim + tt * (size_t) m->g_.n_head;
+                            rr.state = b;
+                            rr.g2 = kk.g2;
+                            rr.norm_w = Ly.ssm_norm;
+                        }
+                        gf::kda_layers(pa, ra, nl, m->g_.norm_eps, s);
+                    }
+                for (size_t j = 0; j < layers.size(); ++j)
+                    cudaMemcpyAsync(c.state + c.kda_S[(size_t) layers[j]],
+                                    c.rec_bak + (size_t) kin_of[j] * (size_t) c.run_floats,
+                                    (size_t) c.run_floats * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            }
+            // the position mark: the recurrent states now stand at pos + keep (a park carries them, a restore is served)
+            const uint64_t fixed = m->host_part().fixed_bytes;
+            HostMark mk;
+            mk.magic = kHostMagic;
+            mk.pos = W.rows[i].pos + keep;
+            cudaMemcpyAsync((char*) c.state + fixed - kHostMarkBytes, &mk, sizeof mk, cudaMemcpyHostToDevice, s);
+        }
+        auto it = host_draft_.find(W.rows[i].conv);
+        if (it != host_draft_.end()) it->second.keep = keep;
+    }
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+        cudaSetDevice(m->dev_);
+        if (const cudaError_t ce = cudaStreamSynchronize(m->fast_->cs); ce != cudaSuccess) {
+            cudaGetLastError();
+            err = std::string("glm host: a window's commit: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Glm5Model::host_commit(int lane, std::span<const int> keeps, std::string& err) {
+    if (lane < 0 || lane >= (int) host_win_.size() || host_win_[(size_t) lane] == nullptr) return true;
+    HostWin& W = *host_win_[(size_t) lane];
+    if (!W.busy) return true;
+    const bool ok = host_win_commit(W, keeps, err);
+    W.busy = false;
+    W.rows.clear();
+    return ok;
+}
+
+void Glm5Model::host_draft_forget(uint64_t conv) { host_draft_.erase(conv); }
+
+bool Glm5Model::host_draft_run(const std::vector<HostDraftReq>& reqs, HostDraftOut& out, std::string& err) {
+    if (!host_win_ok(err)) return false;
+    Glm5Model* L = this;
+    while (L->split_next_) L = L->split_next_.get();   // the part holding the NextN block
+    if (L->mtp_il_ < 0) {
+        err = "glm host: the NextN (MTP) block is not loaded";
+        return false;
+    }
+    const Glm5Geometry& g = L->g_;
+    const int64_t E = g.n_embd;
+    const int il = L->mtp_il_;
+    const int stride = out.stride > 0 ? out.stride : std::max(1, host_drafts_);
+    cudaSetDevice(L->dev_);
+    cudaStream_t s = L->fast_->cs;
+    FastState* F = L->fast_;
+    RowsState* S = L->rows_;
+    const auto& Ly = F->L[(size_t) il];
+    const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) L->pack_emb_type_);
+    if (tt == nullptr || tt->to_float == nullptr || L->pack_emb_src_ == nullptr) {
+        err = "glm host: no embedding dequantizer";
+        return false;
+    }
+    const size_t emb_row = ggml_row_size((ggml_type) L->pack_emb_type_, g.n_embd);
+    const WSlot& ow = L->ws_map_.at("output.weight");
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        err = "glm host: the drafts' event did not create";
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const HostDraftReq& rq = reqs[i];
+        out.n[i] = 0;
+        auto rec = host_draft_.find(rq.conv);
+        const int want = std::clamp(rq.max_drafts, 0, host_drafts_);
+        // no record, or one the request's anchor does not stand on: no drafts (the host verifies without them)
+        if (rec == host_draft_.end() || !rec->second.valid || rec->second.p0 + rec->second.keep != rq.anchor ||
+            want <= 0)
+            continue;
+        const int64_t p0 = rec->second.p0, keep = rec->second.keep;
+        const int width = rec->second.width;
+        HostConv c;
+        if (!L->host_open(rq.state, rq.anchor, c, err)) {
+            ok = false;
+            break;
+        }
+        if (c.hx == nullptr) {
+            ok = false;
+            break;
+        }
+        // the NextN block's DSA caches: entries p0 .. p0 + keep - 2 from the window's trunk hidden states and the
+        // tokens after them (mtpw_cache_rows, bound to this conversation's regions)
+        RowSeq rb;
+        rb.seq = L->cur_seq_;
+        rb.state = c.state;
+        rb.ring = L->ik_ring_;
+        rb.dsa_lat = &c.dsa_lat;
+        rb.dsa_ik = &c.dsa_ik;
+        rb.dsa_ig = &c.dsa_ig;
+        rb.dsa_pool = &c.dsa_pool;
+        rb.pool = c.state;
+        rb.kv = nullptr;
+        if (keep > 1) {
+            const int64_t need = p0 + keep;   // text holds the tokens at 0 .. anchor - 1; the entry at p needs p + 1
+            if (need > (int64_t) rq.text.size()) {
+                continue;   // (the request's text does not reach the anchor: no drafts)
+            }
+            if (!L->mtpw_cache_rows(rb, p0, (int) (keep - 1), c.hx, rq.text.data() + p0 + 1, hd_cemb, err)) {
+                ok = false;
+                break;
+            }
+        }
+        // the chain: its first step at the last kept row's hidden state and the token just written there
+        float* dh = hd_dh;
+        cudaMemcpyAsync(dh, c.hx + (size_t) (keep - 1) * (size_t) E, (size_t) E * sizeof(float),
+                        cudaMemcpyDeviceToDevice, s);
+        int32_t d_tok = rq.text[(size_t) (p0 + keep - 1)];
+        const int64_t d_p = p0 + keep - 1;
+        RowSeq rr;
+        rr.seq = L->cur_seq_;
+        rr.state = c.state;
+        rr.ring = L->ik_ring_;
+        rr.kda_S = &c.kda_S;
+        rr.kda_conv = &c.kda_conv;
+        rr.dsa_lat = &c.dsa_lat;
+        rr.dsa_ik = &c.dsa_ik;
+        rr.dsa_ig = &c.dsa_ig;
+        rr.dsa_pool = &c.dsa_pool;
+        rr.pool = c.state;
+        rr.res = rr.Rc = c.state;
+        rr.Ro = c.state + (int64_t) g.hc * E;
+        rr.kv = nullptr;
+        int n_out = 0;
+        for (int j = 0; j < want && ok; ++j) {
+            rr.p = d_p + j;
+            tt->to_float(L->pack_emb_src_ + (size_t) d_tok * emb_row, hd_demb_h, g.n_embd);
+            cudaMemcpyAsync(hd_demb, hd_demb_h, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s);
+            gf::mtp_in(hd_demb, dh, Ly.enorm, Ly.hnorm, g.norm_eps, g.n_embd, hd_catq, s);
+            gf::MvJob eh = {Ly.eh.q, hd_catq, nullptr, hd_mh, nullptr, 1.0f, Ly.eh.type, (int) (2 * E), (int) E};
+            if (!gf::mv_nt(&eh, 1, 1, s)) {
+                err = "glm host: the drafts' eh_proj";
+                ok = false;
+                break;
+            }
+            gf::rms_q8(hd_mh, nullptr, Ly.attn_norm, g.norm_eps, g.n_embd, glmrows::row_at(S->x, E, 0),
+                       glmrows::rowq_at(S->xq, E, 0), s);
+            if (!L->rows_dsa(il, &rr, 1, err)) {
+                ok = false;
+                break;
+            }
+            gf::rms_q8(hd_mh, glmrows::row_at(S->mixer, E, 0), Ly.ffn_norm, g.norm_eps, g.n_embd,
+                       glmrows::row_at(S->x, E, 0), glmrows::rowq_at(S->xq, E, 0), s);
+            if (!L->rows_moe(il, &rr, 1, err)) {
+                ok = false;
+                break;
+            }
+            gf::rms_q8(hd_mh, glmrows::row_at(S->ffn, E, 0), Ly.shnorm, g.norm_eps, g.n_embd,
+                       glmrows::row_at(S->head_x, E, 0), glmrows::rowq_at(S->head_xq, E, 0), s);
+            cudaMemcpyAsync(dh, glmrows::row_at(S->head_x, E, 0), (size_t) E * sizeof(float),
+                            cudaMemcpyDeviceToDevice, s);
+            gf::MvJob o = {ow.q, S->head_xq, S->head_x, S->logits, nullptr, 1.0f, ow.type, (int) E, g.n_vocab};
+            if (ow.type == 0) o.w = ow.f32;
+            if (!gf::mv_nt(&o, 1, 1, s)) {
+                err = "glm host: the drafts' head";
+                ok = false;
+                break;
+            }
+            gf::argmax(glmrows::row_at(S->logits, g.n_vocab, 0), g.n_vocab, F->mtp_tok, s);
+            cudaMemcpyAsync(F->mtp_tok_h, F->mtp_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+            cudaEventRecord(ev, s);
+            if (!glmfast::wait_event(ev, "glm host drafts", err) || !F->route_ok(err)) {
+                ok = false;
+                break;
+            }
+            // (a draft that is no token id: the token before it in its place - glmfast::draft_id, #860)
+            d_tok = glmfast::draft_id(F->mtp_tok_h[0], d_tok, g.n_vocab, "glm host");
+            out.tokens[i * (size_t) stride + (size_t) j] = d_tok;
+            ++n_out;
+        }
+        out.n[i] = n_out;
+    }
+    cudaEventDestroy(ev);
+    if (ok && gf::launch_errors() > 0)
+        err = "glm host: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
+    cudaSetDevice(dev_);
+    return ok;
 }
 
 }  // namespace maya::core

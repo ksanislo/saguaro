@@ -1552,6 +1552,7 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
             p->host_pool_ = host_pool_;
             p->host_full_ = host_full_;
             p->host_rows_ = host_rows_;
+            p->host_drafts_ = host_drafts_;
             p->host_ram_ = host_ram_;
             p->head_half_ = i == helper;
             th.emplace_back([&, i, l0, l1, p] {
@@ -1603,6 +1604,7 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
         m->host_pool_ = host_pool_;
         m->host_full_ = host_full_;
         m->host_rows_ = host_rows_;
+        m->host_drafts_ = host_drafts_;
         m->host_ram_ = host_ram_;
         m->head_half_ = i == helper;
         if (!m->load_pack(pack_dir, max_ctx, err, devs[(size_t) i], l0, l1)) {
@@ -3801,7 +3803,8 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_);
     if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) &&
         !maya::platform::env_switch("SAGUARO_GLM_NO_MTP") &&
-        (l0_ > 0 || getenv("SAGUARO_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts
+        (l0_ > 0 || getenv("SAGUARO_GLM_MTP") != nullptr || mtp_one ||
+         host_drafts_ > 0)) {   // any split: the speculative decode, 2+ parts; the host's verify windows
         if (!load_mtp(gfs, err)) return false;
         if (mtp_il_ >= 0) lt_ = l1_ + 1;
         // the draft head's vocabulary (the one-GPU MTP decode, decode_spec, decode_spec_pipe, SAGUARO_GLM_MULTI_MTP)
@@ -3990,7 +3993,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                              "SAGUARO_GLM_ELASTIC_POOL=0): %.2f GB of it stay free for the conversations from the start\n",
                      dev_, (double) host_spare_ / 1073741824.0);
     }
-    if (host_state_ && host_rows_ > 1 && !rows_alloc(err)) return false;
+    if (host_state_ && (host_rows_ > 1 || host_drafts_ > 0) && !rows_alloc(err)) return false;
 
     const int64_t ff_max = std::max<long long>({g_.n_ff_dense, (int64_t) g_.n_ff_exp * g_.n_shared});
     int64_t s = 0;
