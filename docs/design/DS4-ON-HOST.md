@@ -100,13 +100,15 @@ ERNIE-5.5 shares the engine but has MLA caches of another shape: refused by name
 
 ## Unit 2: experts give way (plan)
 
-**State.** Steps 1, 2, 3 and 5 are in on the host branch: the pool's `out` / `give_out` / `refill`, the GGUF recent-slot take and
-empty give-back, `host_take_bytes` with the no-granule `el_open` / `el_fill`, and `Model::host_give` / `host_take` wired into
-`Ds4Model`. Each step built alone; CUDA and HIP clean, the CPU tests green, and `ds4_elastic_pool_test` fails when `give_out`'s
-`out[]` accounting is broken. Step 4 is deferred: `keep_b` minus the take with no retry would strand experts, and the retry is a
-restructure of the whole placement that no card here can exercise. Step 6 is a known gap: booking 2 x `host_take_bytes` in
-`host_bytes` is circular with the planner that produces the take, so the booking is stated in the engine's load line and the
-granule page is kept. The card test below has not run - no card - its commands are in `REPORT-ds4-give-144.md`.
+**State.** Steps 1-6 are in on the host branch: the pool's `out` / `give_out` / `refill`, the GGUF recent-slot take and
+empty give-back, `host_take_bytes` with the no-granule `el_open` / `el_fill`, `keep_b` leaving out the take while it stands
+with `place_experts`'s retry that clears it and places again where a card cannot stand it - the four conditions the step
+names, all checked before any tail is allocated, `tail_alloc` / `tail_drop` releasing the tail a second call replaces -
+`Model::host_give` / `host_take` wired into `Ds4Model`, and the post-`CacheFit` pinned-capacity re-check (`cache_take_fits`,
+host_plan.hpp) that cuts the take to the plan's pinned headroom, booking the take's pinned RAM in the plan by construction.
+Each step built alone; CUDA and HIP clean, the CPU tests green, and `ds4_elastic_pool_test` fails when `give_out`'s `out[]`
+accounting is broken or when `tail_alloc`'s second call for one device leaks the tail it replaces. The card test below has
+not run - no card - its commands are in `REPORT-ds4-give-144.md`; the review's fixes are in `FIX-REPORT.md`.
 
 **Gain.** Today the room of the whole context stands empty while the chats are short. For GSQ-RCO at 1M that is 170 experts with 2
 chats (813 instead of 643 on 16 GB, 1,595 instead of 1,425 on 24 GB) and 678 with 8 chats (24 GB). No answer depends on it.

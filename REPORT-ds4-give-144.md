@@ -4,8 +4,9 @@
 
 Unit 2 lets the DS4 engine hand the expert tail's VRAM back to the driver while the conversations are short, and take it
 back when they grow. Switch `DS4_HOST_GIVE_WAY=1` (off by default); everything is inert without it **and** a non-zero
-take, so no existing DS4 run changes and the old program `saguaro-ds4` stays the default, untouched. Four of the six
-numbered steps are in; step 4 is deferred and step 6 is a documented gap, each with its reason below. No card was
+take, so no existing DS4 run changes and the old program `saguaro-ds4` stays the default, untouched. All six numbered
+steps are in: the review (`REVIEW-RESULT.md`, VERDICT: FIX-FIRST) found step 4 deferred and step 6 a gap, and the fix
+pass built both (`FIX-REPORT.md` — finding → what changed). No card was
 available: everything is compiled and run on the CPU / fake driver, and the card test is handed to the manager with its
 exact commands. Nobody was asked anything — each open question is decided here with the reason.
 
@@ -16,9 +17,12 @@ exact commands. Nobody was asked anything — each open question is decided here
 | 1 | `a779ba7935` | `elastic::Pool::give_out` / `refill` + `out[di]` in the books; `ds4_elastic_pool_test` |
 | 2 | `f28c86a8be` | `el_take_solo` / `el_give_back_solo` take a GGUF layer's recent slots; refusal dropped under the take |
 | 3 | `e93642ff18` | `Options::host_take_bytes`, host-mode `el_open` / `el_fill`, `ModelConfig::cache_take_bytes` plumbing |
-| 4 | — | **deferred** — reason below |
+| 4 | `b41fa6435d` | **fix pass** — `keep_b` leaves out the take while it stands; `place_experts` clears it and places again (the review's finding 1) |
 | 5 | `74df90b309` | `Model::host_give` / `host_take`; `Ds4Model::give_way` / `take_back` wired |
-| 6 | — | **documented gap** — reason below |
+| 6 | `d1cca006a5` | **fix pass** — the post-`CacheFit` pinned-capacity re-check (`cache_take_fits`) books the take's pinned RAM (the review's finding 2) |
+
+The fix pass also carries `751586136b` (the `tail_alloc` second-call leak the retry must defuse, with its
+fail-before proof) and the docs/state commit; `FIX-REPORT.md` maps every review finding to what changed.
 
 ## Done
 
@@ -37,29 +41,29 @@ refill (`:393-409`, `fail_create = 7`), and the host's cycle through a tail (`:4
 
 ### Step 2 — a GGUF layer's recent slots take, and return empty (`f28c86a8be`)
 `src/ds4/ds4_model.cu`:
-- `el_take_refusal` drops the recent-slots refusal only while `host_take_on` stands (`:11556`).
-- `el_take_solo`'s `rc_slot` (`:11888`): a recent slot's expert is the cache's copy of a CPU-lane expert, so the take
+- `el_take_refusal` drops the recent-slots refusal only while `host_take_on` stands (`:11668`).
+- `el_take_solo`'s `rc_slot` (`:12000`): a recent slot's expert is the cache's copy of a CPU-lane expert, so the take
   clears `rc_exp` / `rc_fill` / `rc_land` as the EXL3 branch does — no RAM slot (`el_to_ram` skipped, `rs = -1`), no
   file readahead (`os::advise` skipped), and `l.host` left as it was.
-- `el_give_back_solo`'s `rc_out` (`:12126`): the slot returns empty — its table entry stays out, `n_vram` follows the
+- `el_give_back_solo`'s `rc_out` (`:12238`): the slot returns empty — its table entry stays out, `n_vram` follows the
   take's count, `el_slot_given` keeps fills out while it is gone.
 
 ### Step 3 — the pool stands under `host_state` for the host's take (`e93642ff18`)
 `src/ds4/ds4_model.cu`:
 - `el_open` makes the pool when the host asked for take room (`o.host_take_bytes > 0`) under `DS4_HOST_GIVE_WAY`
-  (`:2101`), with **no** conversation buffers — every sequence's `tokens` set to the context (`:2138`), so `seq_backed`
+  (`:2101`), with **no** conversation buffers — every sequence's `tokens` set to the context (`:2137`), so `seq_backed`
   / `el_cover` / `seq_reserve` stay no-ops and the engine grows nothing of its own — and sets `host_take_on`.
 - The load's own scratch K/V keeps its plain allocation: the `srcs` loop's `el_open()` check and the no-card-can-lend
   fallback (which would double-`dalloc` the plain `srcs`) both stand aside under `host_state`.
-- `el_fill` makes no granules and sets `el_rmax` to the take room plus two granules (`:12394-12400`); one load line,
-  said once (`el_take_line`, `:11493` — `el_fill` runs twice at load: `alloc_seqs`'s, then the re-settle's), states the
+- `el_fill` makes no granules and sets `el_rmax` to the take room plus two granules (`:12506-12519`); one load line,
+  said once (`el_take_line`, `:11605` — `el_fill` runs twice at load: `alloc_seqs`'s, then the re-settle's), states the
   bytes that can move and the pinned RAM the take can hold.
 - `Options::host_take_bytes` (`src/ds4/ds4_model.hpp:97`); `ModelConfig::cache_take_bytes`
   (`include/saguaro/model/model.hpp:708`); `app/model_host/host_main.cpp:1041-1045` fills it
   `(cache.slots[i] - cache.full[i]) x cache.slot_bytes[i]`; `models/ds4/ds4_runtime.cpp:125` passes it to the engine.
 
 ### Step 5 — `Model::host_give` / `host_take`, wired into `give_way` / `take_back` (`74df90b309`)
-`src/ds4/ds4_model.cu` (Impl, `:12338-12358`):
+`src/ds4/ds4_model.cu` (Impl, `:12450-12469`):
 - `host_give(di, bytes)`: `el_take_n` takes the tail's granules into the pool (their bytes stashed, the experts fall to
   the CPU lane) and `give_out` hands the granules to the driver — the driver's memory stands for the host's own
   conversation regions; returns the bytes given (whole granules).
@@ -73,45 +77,44 @@ refill (`:393-409`, `fail_create = 7`), and the host's cycle through a tail (`:4
 from the load, no expert moving — then `engine.host_give(0, ...)` for whatever that could not cover; `take_back` goes
 the other way round. Both answer the first card only (`dev != engine_dev()` → 0); unit 5 covers several.
 
-## Not done
+## Steps 4 and 6 — built in the fix pass (the review's findings 1 and 2)
 
-### Step 4 — deferred: `keep_b` / `place_experts` retry
-The plan's step 4 subtracts `host_take_bytes` from `keep_b` while the take stands, and in `place_experts`, before the
-tail is allocated, retries the placement when the card will not lend (a non-empty refusal, `cap < need + take_room`, or
-a failed `tail_alloc`).
+The review (`REVIEW-RESULT.md`) held the branch FIX-FIRST on plan conformance: the plan binds the design's six
+Unit-2 steps, and step 4 was deferred and step 6 a gap. Both are now built — `FIX-REPORT.md` maps every finding to
+what changed; in short:
 
-**Decision: left out.** Two reasons:
-1. **`keep_b` alone strands experts.** Subtracting the take from `keep_b` with no retry moves experts into room that
-   then cannot be given back — the design's own warning (`docs/design/DS4-ON-HOST.md:113`): *"Experts placed into room
-   that then can not be given back would starve the chats."* Shipping the subtraction without the retry is worse than
-   shipping neither.
-2. **The retry is a restructure no card here can exercise.** It wraps the whole placement (`src/ds4/ds4_model.cu`
-   `:9072-9510`, ~440 lines): every condition must be checked before **any** `tail_alloc`, because the pool's
-   `tail_alloc` (`src/ds4/ds4_elastic.hpp:330`) overwrites `tails[di]` without freeing the previous reservation — a
-   second call for one device leaks. The per-attempt resets of the members `chunk` / `chunk_min` (`ds4_model.cu:1286`,
-   mutated by the placement and by `tp_tail_fits`'s shrink) and the locals `room` / `kept` / `n_tail`, plus the borrow
-   and picture checks that run before the retry region, all have to thread through it. The retry path is only hit on a
-   card too small to lend or a VMM failure; the 16 GB target likely never reaches it, so it could not be verified on a
-   card either. It is left for a pass that can be measured on a card.
+### Step 4 — `keep_b` / `place_experts` retry (`b41fa6435d`, after `751586136b`)
+`keep_b` leaves out `host_take_bytes` while the take stands, and `place_experts` clears the take and places again
+where a card cannot stand it — the design's four conditions, all checked before any tail is allocated: a non-empty
+refusal, a card that lends no tail, `cap < need + take_room`, or a failed `tail_alloc` (the single-device loop and
+the TP group loop each). `host_take_clear` says why on one line; `take_redo_undo` drops every tail the attempt set
+up — through the pool's new `tail_drop`, which `tail_alloc`'s second call for one device also rides, after
+`751586136b` fixed the second-call leak the review flagged as the retry's landmine (the design's own
+warning — *"Experts placed into room that then can not be given back would starve the chats"*,
+`docs/design/DS4-ON-HOST.md:123` — is exactly what the retry prevents: the re-placement runs with the take back in
+the keep). The load's call re-places at most twice. The review's middle finding (no test exercises the engine-level
+host-mode paths) is not closable here: the DS4 engine (`src/ds4/ds4_model.cu`, kernels and cuBLAS included) has no
+CPU build path in the tree — the fake driver covers the pool and the header arithmetic, not the engine — so the
+retry is verified by the CUDA + HIP builds and the pool-level books, and an engine-level harness is left to the
+manager (see `FIX-REPORT.md`).
 
-The take still stands without step 4: `host_take_bytes` is booked, the pool is made, `host_give` / `host_take` move the
-tail. What step 4 adds is the plan's guarantee that a card which will **not** lend places its experts without the take.
-Until it lands, a card that cannot lend should run with `DS4_HOST_GIVE_WAY=0`.
+### Step 6 — the take's pinned RAM booked by a post-`CacheFit` re-check (`d1cca006a5`)
+Booking `2 x host_take_bytes` in `host_bytes` is circular as the design words it (`host_take_bytes` derives from
+`cache_fit`, which runs after `card_demand` consumes `host_bytes`), and dropping the granule page where the copy
+tier has the expert would touch the engine's byte-restore and `DS4_CHECK_ELASTIC` paths. The review named a third
+path — a post-`CacheFit` pinned-capacity re-check — and it is what landed: `cache_take_fits`
+(`app/model_host/host_plan.hpp`) cuts the per-card take to the plan's pinned headroom (`host_pinned_capacity` past
+the whole K/V and a pinned expert RAM store), proportionally and in whole slots, and `host_main.cpp` runs the take
+through it before the engine sees it. The take that reaches the engine books the take's pinned RAM in the plan by
+construction (`ref/RULES.md:8`); 0 where the headroom cannot hold any of it — the engine's take does not stand and
+the give-way is the plan's cache alone, the same safe degradation step 4's retry lands on.
 
-### Step 6 — documented gap: the plan-side booking is circular
-The plan's step 6 books `2 x host_take_bytes` in `host_bytes` (a taken expert keeps its bytes twice in pinned RAM — its
-granule's page and a copy-tier slot), or drops the page where the copy tier has the expert.
-
-**Decision: the booking is stated, not booked into the plan; the granule page is kept.** The flow is
-`card_demand` (`app/model_host/host_main.cpp:549`) → `mem::plan` (`:562`) → `cache_fit` (`:563`) →
-`grant_expert_ram` (`:564`). `host_take_bytes` derives from `CacheFit.slots` / `.full` — which the planner does not
-know yet — so booking it in `host_bytes` (which feeds `card_demand`'s `overhead_host_bytes`,
-`app/model_host/host_plan.hpp:122`) is circular: the planner would plan against a number it has not produced.
-`describe_host` (`models/ds4/ds4_pack.hpp:291`) cannot compute it either. The booking **is** stated in the engine's load
-line (step 3's `el_fill`), so the run reports the pinned RAM the take can hold. Dropping the granule page is rejected:
-`el_give_back_solo` restores the given bytes from `el_stash_at`, and `DS4_CHECK_ELASTIC` compares "the bytes as they
-were given" — a dropped page would break both. A proper fix needs re-planning or a post-`CacheFit` pinned-capacity
-re-check; it is left as a known gap.
+### Shared parts — could one do a step? (the review's nit 4, `PLAN:4`'s "use it and say so")
+No — none of the six steps applies. They move the card's VMM granules through the driver (the QFN precedent's own
+expert-cache path, `models/qfn/qfn_expert_host.cpp:219-225`), while `runtime/experts`' Residency / RamStore manage
+the expert RAM tier and no step moves RAM-tier bytes; step 6's copy tier is the engine's own (`ElTake::ram`,
+`src/ds4/ds4_model.cu`), not the host's RamStore. The host's `give_way` / `take_back` contract
+(`include/saguaro/model/model.hpp:657-666`) is the shared part the steps ride, and they use it (step 5).
 
 ## Proof of failure
 
@@ -150,14 +153,27 @@ through that one line.
   `ds4_elastic_pool_test` 167 OK · `ds4_elastic_group_test` ok · `ds4_broker_test` 47 OK · `ds4_pack_test` 1482 / 0
   failed · `ds4_spec_test` ok · `ds4_mem_route_test` ok · `expert_ram_test` 157 / 0 failed · `host_loop_test` ok.
 
+**Fix pass** (the review's findings 1 and 2; `FIX-REPORT.md`), re-run against the fixes:
+
+- **CUDA build**: `maya-ds4` (covers `ds4_model.cu`, `ds4_elastic.hpp`) and `saguaro_host` (covers `host_main.cpp`,
+  `host_plan.hpp`) clean at the nvcc 13.1 configure, 6 jobs.
+- **HIP syntax check**: `-fsyntax-only` on the fix pass's changed translation units — `src/ds4/ds4_model.cu` and
+  `app/model_host/host_main.cpp` — through the one-time configure's `compile_commands.json`, at gfx1201. No HIP part,
+  stated: `tests/ds4_elastic_pool_test.cpp` and `app/model_host/tests/expert_ram_test.cpp` (CPU; not in the HIP
+  configure); the changed headers ride along in the two TUs above.
+- **CPU tests**, each run alone: `ds4_elastic_pool_test` 188 OK (the `tail_alloc` second-call and `tail_drop` books) ·
+  `expert_ram_test` 169 / 0 failed (the step-6 cut checks) · the family's rest green as above. Both new checks fail
+  without their fix, proved by removing it and restoring (`FIX-REPORT.md`).
+
 ## Card memory booked in the plan
 
 The take room is `(cache slots at the load − slots at the full context) x slot bytes`, per card, computed by `cache_fit`
 and carried as `ModelConfig::cache_take_bytes` (`app/model_host/host_main.cpp:1041-1045`), then `Options::
 host_take_bytes` (`models/ds4/ds4_runtime.cpp:125`). `el_open` makes the pool for it with no conversation buffers and
-`el_fill` sets `el_rmax` to `host_take_bytes + 2 granules` (`src/ds4/ds4_model.cu:12394-12400`); the engine's load line
+`el_fill` sets `el_rmax` to `host_take_bytes + 2 granules` (`src/ds4/ds4_model.cu:12506-12519`); the engine's load line
 states the bytes that can move and the pinned RAM the take can hold. The plan-side `2 x host_take_bytes` booking is the
-step 6 gap above.
+post-`CacheFit` re-check above: `cache_take_fits` (`app/model_host/host_plan.hpp`) cuts the take to the plan's pinned
+headroom before the engine sees it, so the plan books the take's pinned RAM by construction.
 
 ## Card test (for the manager — none was run here)
 
@@ -169,13 +185,13 @@ DS4_HOST_GIVE_WAY=1 DS4_CHECK_ELASTIC=1 \
 ```
 
 `--parallel 2` is the two chats (the host's default). `DS4_CHECK_ELASTIC=1` compares the bytes of every granule and RAM
-copy as they are given and taken (`src/ds4/ds4_model.cu:11589`). Procedure (`docs/design/DS4-ON-HOST.md:135-137`): grow
+copy as they are given and taken (`src/ds4/ds4_model.cu:11701`). Procedure (`docs/design/DS4-ON-HOST.md:145-147`): grow
 one chat past the load's state (the experts give way), end it, let the host go idle (the experts come back), repeat
 three times.
 
 Pass:
 - "every byte as given" — no `DS4_CHECK_ELASTIC` mismatch.
-- No "PAST THE PLAN" (`app/model_host/host_plan.hpp:802`).
+- No "PAST THE PLAN" (`app/model_host/host_plan.hpp:834`).
 - Free VRAM back at its first figure after each idle.
 - Answers like the switch-off run's.
 
@@ -183,11 +199,15 @@ Then speed: short chats with the switch on against off.
 
 ## Known gaps
 
-- **Step 4** (deferred): a card that cannot lend would need `DS4_HOST_GIVE_WAY=0` until the `place_experts` retry lands.
-- **Step 6** (gap): the plan does not book `2 x host_take_bytes`; the booking is stated in the engine's load line and
-  the granule page is kept.
-- **`mla_cache_alloc`** (`src/ds4/ds4_model.cu:28048`, called with `whole=false` from `load_layer_ernie:28065` at
-  `:28104`, reached only under `g.ernie`) would make a conversation-0 reservation in host mode, where the pool carries
+- **No test exercises the engine-level host-mode paths** (the review's middle finding): the DS4 engine
+  (`src/ds4/ds4_model.cu`, kernels and cuBLAS included) has no CPU build path in the tree — the fake driver covers
+  the pool and the header arithmetic, not the engine — so steps 2/3/4/5's engine wiring stays dark under the
+  switch-off suite and the retry is verified by the CUDA + HIP builds and the pool-level books. An engine-level
+  host-mode harness (load with `host_state` + `host_take_bytes` + `DS4_HOST_GIVE_WAY=1` over the fake driver, then
+  `host_give` / `host_take` and the books) needs a CPU build of the engine that the tree does not have; left to the
+  manager (`FIX-REPORT.md`).
+- **`mla_cache_alloc`** (`src/ds4/ds4_model.cu:28160`, called with `whole=false` from `load_layer_ernie:28177` at
+  `:28216`, reached only under `g.ernie`) would make a conversation-0 reservation in host mode, where the pool carries
   no conversation buffers. Unreachable today: ERNIE-5.5 is refused by name on the host.
 - **`el_layers_ok()`** (`src/ds4/ds4_model.cu:2071`)'s EXL3 CPU-reader refusal is skipped under `host_state` (it sits
   inside the `if (!o.host_state)` block).
@@ -204,7 +224,7 @@ Then speed: short chats with the switch on against off.
   up to the VMM granularity `G`, returns `given * G`; `take_back` guards `lo >= top`, rounds to `G`, returns `taken * G`.
   `models/qfn/qfn_host_engine.cpp:415,420`: `OnDevice on_main(main_)`, a `still()` guard, `take_back` bounded by
   `above_floor(dev)`. DS4 mirrors the device save / restore (`cudaGetDevice` / `cudaSetDevice`,
-  `src/ds4/ds4_model.cu:12340-12345`) and the whole-granule rounding (`el->gran`, `:12342-12344`).
+  `src/ds4/ds4_model.cu:12452-12457`) and the whole-granule rounding (`el->gran`, `:12454-12456`).
 - **GLM** — `src/core/glm_host.cu:524-543`: `host_give` walks the split models, skips `dev_ != dev`, `pool_give`, then
   `cudaSetDevice(dev_)`. DS4's single-device `host_give` restores the device the same way.
 - **LING** — `src/ling/ling_model.cu:2779-2787`: `host_give_way` / `host_take_back` pick the `Gpu` whose `dev` matches
