@@ -128,6 +128,8 @@ static void declaration(const std::string& pack) {
     for (const lg::LayerFacts& l : f.layers) dense += l.dense;
     CHECK(d.weight_bytes == dense && d.work_bytes > 0 && d.cache_slots == 5 * NE && d.cache_slot_bytes == expert);
     CHECK(s.placement->expert_ram_bytes == 5 * NE * expert && s.placement->expert_ram_whole);
+    // (unit 3 step 4: the drive's read cache booked as the one figure - the bytes the engine's tier opens with)
+    CHECK(s.placement->expert_file_bytes > 0 && s.placement->expert_file_bytes == ::ling::expert_file_bytes(f.max_blob));
     CHECK(d.cache_min_slots == 5 * 4);   // two picks and two more a layer
 
     cfg.devices = {2, 5};
