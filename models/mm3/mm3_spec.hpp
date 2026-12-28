@@ -19,6 +19,7 @@
 #include "mm3_model.hpp"
 #include "mm3_pack.hpp"
 #include "mm3_sizes.hpp"
+#include "mm3_vision.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -275,6 +276,25 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
     pl.notes.push_back("experts past the cards' slots: a pinned pool in RAM and the CPU lane, then the model's files");
     pl.notes.push_back("prompt chunk " + std::to_string(T) + " tokens, " + std::to_string(slots) + " staging slots a card");
     if (!profile_path(cfg).empty()) pl.notes.push_back("expert profile " + profile_path(cfg) + ": the most routed experts stay in VRAM");
+    // (unit 4: the tower in the pack itself - the host's picture fact: the loan of VRAM an encode takes (the
+    // engine's tower's room, mm3_vision.hpp's figures) and the tokens-per-picture rule the picture step counts.
+    // A pack whose tower's geometry is unexpected serves text only, saying why, by name.)
+    if (::mm3::vision_in_pack(sh.pk)) {
+        ::mm3::VisionGeo vg;
+        std::string verr;
+        if (::mm3::vision_geometry(sh.pk, vg, verr)) {
+            s.caps.images = true;
+            VisionSpec v;
+            v.peak_bytes = ::mm3::vision_room_max(vg);
+            v.tokens_per_picture = (int) ((int64_t) vg.max_pixels / ((int64_t) vg.factor() * vg.factor()));
+            v.served = true;   // (the engine's tower encodes: the family's Mm3Tower)
+            v.on_card = true;
+            v.in_pack = true;
+            s.vision = v;
+        } else {
+            pl.notes.push_back("mm3: the pack's vision tower is not served: " + verr);
+        }
+    }
     s.placement = pl;
     return s;
 }

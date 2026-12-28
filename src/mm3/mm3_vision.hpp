@@ -8,10 +8,14 @@
 // A picture attends within itself only.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -30,6 +34,84 @@ struct VisionGeo {
     int factor() const { return patch * merge; }
     int max_patches() const { return max_pixels / (patch * patch); }
 };
+
+// ---- the tower's facts without a GPU (the family's describe() and the host's planner read these; the engine's
+// Vision delegates to the same figures, so the plan's loan and the tower's room cannot drift apart) ------------
+
+// Whether the pack carries a tower (the same keys Vision::in_pack reads).
+inline bool vision_in_pack(const Pack& pk) {
+    return pk.has("vision.hidden_size") && pk.get("vision_tower.vision_model.pre_layrnorm.weight") != nullptr;
+}
+
+// The pack's vision geometry (the same keys and defaults Vision's Impl::load reads, and its check): false + err
+// on a geometry the tower would refuse.
+inline bool vision_geometry(const Pack& pk, VisionGeo& g, std::string& err) {
+    g.dim = (int) pk.num("vision.hidden_size", 1280);
+    g.heads = (int) pk.num("vision.num_attention_heads", 16);
+    g.hd = g.dim / g.heads;
+    g.ff = (int) pk.num("vision.intermediate_size", 5120);
+    g.layers = (int) pk.num("vision.num_hidden_layers", 32);
+    g.patch = (int) pk.num("vision.patch_size", 14);
+    g.tps = (int) pk.num("vision.temporal_patch_size", 2);
+    g.merge = (int) pk.num("vision.spatial_merge_size", 2);
+    g.proj = (int) pk.num("vision.projector_hidden_size", 6144);
+    g.out_dim = (int) pk.num("hidden_size", 6144);
+    g.eps = (float) pk.num("vision.layer_norm_eps", 1e-5);
+    g.theta = (float) pk.num("vision.rope_theta", 10000.0);
+    g.max_pixels = (int) pk.num("vision.max_pixels", 672 * 672);
+    g.min_pixels = (int) pk.num("vision.min_pixels", 4 * 28 * 28);
+    g.image_token = (int) pk.num("vision.image_token", -1);
+    g.image_start = (int) pk.num("vision.image_start", -1);
+    g.image_end = (int) pk.num("vision.image_end", -1);
+    for (const char* k : {"vision.image_mean", "vision.image_std"}) {
+        std::stringstream ss(pk.str(k));
+        float* dst = std::strcmp(k, "vision.image_mean") == 0 ? g.mean : g.stdv;
+        std::string x;
+        for (int i = 0; i < 3 && std::getline(ss, x, ','); ++i) dst[i] = std::strtof(x.c_str(), nullptr);
+    }
+    if (g.dim % g.heads || g.hd < 6 || g.image_token < 0 || g.image_start < 0 || g.image_end < 0 || g.tps != 2 ||
+        g.merge != 2) {
+        err = "vision: an unexpected geometry in mm3.txt";
+        return false;
+    }
+    return true;
+}
+
+// The device memory an encode of a picture of N patches takes (Vision's Impl::layout's carve, the same figures:
+// the fixed part, two stage slots, the picture's scratch and cuBLAS's workspace, each piece 256-byte aligned).
+// The tower answers room_bytes() at run time; the plan books vision_room_max() - the two must agree, and the
+// family's test pins the arithmetic against an independent hand count.
+inline size_t vision_room(const VisionGeo& g, size_t N) {
+    const size_t D = (size_t) g.dim, P = (size_t) 3 * g.tps * g.patch * g.patch;
+    const size_t W = (size_t) std::max(std::max(g.ff, g.proj), g.out_dim);
+    const size_t NB = N / (size_t) (g.merge * g.merge);
+    const size_t F = (size_t) g.ff, Pj = (size_t) g.proj, O = (size_t) g.out_dim;
+    const size_t DD = D * D;
+    auto al = [](size_t n) { return (n + 255) & ~(size_t) 255; };
+    // the fixed part (Impl::load's pre(): each piece at an aligned offset, its bytes after)
+    const size_t nf = (size_t) ((g.hd / 3) / 2);
+    size_t pre = 0;
+    for (const size_t b : {D * P * 4, D * 4, D * 4, nf * 4, Pj * 4, O * 4, Pj * 4, O * 4}) pre = al(pre) + b;
+    // a layer's stage (Impl::load's add(): aligned pieces, wqkv's k and v and bqkv's biases right after)
+    size_t stage = 0;
+    auto adda = [&](size_t b) { stage = al(stage) + b; };
+    auto addc = [&](size_t b) { stage += b; };
+    for (int i = 0; i < 4; ++i) adda(D * 4);   // the four layernorms
+    adda(DD * 2); addc(DD * 2); addc(DD * 2);   // wqkv
+    adda(D * 4); addc(D * 4); addc(D * 4);      // bqkv
+    adda(DD * 2);                               // wo
+    adda(D * 4);                                // bo
+    adda(F * D * 2); adda(F * 4); adda(D * F * 2); adda(D * 4);   // the MLP
+    // the slot: the largest layer's stage, or the projector's first matrix's whole rows, whichever larger
+    const size_t slot = std::max(al(stage), al(Pj * (D * 2)));
+    // the encode's carve (Impl::layout's take(): each piece aligned; the scores' heads in 4s, kHeadChunk)
+    size_t off = 0;
+    for (const size_t b : {pre, slot, slot, N * P * 4, N * D * 4, N * 3 * D * 4, (size_t) 4 * N * N * 4, N * D * 4,
+                           N * W * 4, NB * O * 4, N * W * 2, N * 3 * 4, (size_t) 32 << 20})
+        off += al(b);
+    return off;
+}
+inline size_t vision_room_max(const VisionGeo& g) { return vision_room(g, (size_t) g.max_patches()); }
 
 class Vision {
 public:
