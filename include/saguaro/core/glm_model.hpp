@@ -150,6 +150,7 @@ public:
     /// load_pack / load_pack_split: it sizes the window's records in every conversation's fixed part and the
     /// NextN block's host buffers (glm_host.cu's host_draft_alloc), and reserves the rows' arena a window needs.
     void host_drafts(int d) { host_drafts_ = std::clamp(d, 0, std::max(0, rows_max() - 1)); }
+    int host_drafts() const { return host_drafts_; }   // (the setting, clamped: the drafts a window carries at most)
     int host_draft_width() const { return host_drafts_ > 0 ? 1 + host_drafts_ : 1; }
     static constexpr uint64_t kHostMarkBytes = 64;
     /// One part's state in one conversation: the fixed part, and per DSA layer a run of latent rows and of pooled keys
