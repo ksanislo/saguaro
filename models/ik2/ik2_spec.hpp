@@ -206,7 +206,16 @@ inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp)
 }
 
 // The VRAM one member allocates at load beside the weights: ik2_main.cu's "the work buffers" in its order, at the hosted
-// chunk and with no layer-major pass (T_sup 0). Where a path takes less (the offload path's compact buffers), the larger.
+// chunk and with no layer-major pass (T_sup 0), with the grouped batch prefill's tiles (W.ex16 / W.w16, :14292) booked -
+// the cards the host runs all take the !grp path (g_grp false below sm_80 on NVIDIA and on HIP, ik2_main.cu:12876 /
+// :12502), so those two stand and the FP16 terms' 5 C and 2 F C are exact for them; where the grouped path runs (sm_80
+// and above, grp_all) the engine takes less by ex16 + w16 and this stays their upper bound.  dense16 - a layer's dense
+// products' FP16 decode - is booked in no term: the host keeps the dense weights as the GGUF's blocks on every path
+// (g_dense_q8, ik2_main.cu:13140 / :13213; a --tp member's rows die without them, :1124), so it survives only in the
+// Pascal term's upcasts.  The pair's extra terms are tp_init's (ik2_main.cu:9959): the receive slots and the send
+// slots' two [C]; W.tp_h / W.xq16_sup belong to the older SAGUARO_IK2_TP / _EP modes the host refuses
+// (serve/families/ik2.py's REFUSED_ENV; dual() is those two, ik2_main.cu:502), so they are booked in none.
+// Where a path takes less (the offload path's compact buffers), the larger.
 // `window` > 0 (ik2-kvstream-144): the K/V window is on - the engine's staging pair is booked too (its own --kv-streaming
 // books the same figure as the swing visit's VRAM, ik2_main.cu:12927's vis_b): a prompt chunk's attention over a host
 // visit reads every row many times, so the rows so far go to one VRAM staging pair first and the kernels read those
@@ -225,14 +234,13 @@ inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volt
         const uint64_t core = (uint64_t) (c.core1 - c.core0), rank = (uint64_t) c.rank;
         f += T * C * (10 + core / (uint64_t) c.block) + 4 * core * C + 3 * T * (3 * rank + 2);
     }
-    uint64_t h = T * (std::max(C, HD) + 5 * C) + 2 * F * C + S * F + dense16;           // FP16: inputs, limbs, h16, a layer's decode
-    if (tp > 1) h += T * C + S * F;
+    uint64_t h = T * (std::max(C, HD) + 5 * C) + 2 * F * C + S * F;                     // FP16: inputs, limbs, the !grp tiles, h16
     const uint64_t G = E + S / 8, rg = std::min<uint64_t>(96 * (uint64_t) c.K, T);      // the experts' groups
     uint64_t b = 4 * f + 2 * h + 4 * (5 * S + 2 * T) + 8 * S + 76 * G + 76 * (E + rg / 8) + 16 * rg;
     b += 4 * 8192 + 4 * (2 + 2 * 4096) + 4 * (((uint64_t) c.n_vocab + 8191) / 8192 * 1024);   // the packs, a token's candidates
-    if (kv_value_bytes() == 1) b += 4 * (uint64_t) std::min<int64_t>(ctx, 32768) * KD;  // FP8 rows unpacked for cuBLAS
-    if (tp > 1) b += 2 * (uint64_t) (tp - 1) * T * C * 4;                               // the sums' receive slots
-    if (pre_volta) b += 4 * (std::min<uint64_t>(dense16, 20000000) + T * C);               // its prompt products' F32 upcasts
+    if (kv_value_bytes() == 1) b += 4 * (uint64_t) std::min<int64_t>(ctx, 32768) * KD;  // FP8 rows unpacked for cuBLAS - the path the fused attention does not read them (Volta, SAGUARO_IK2_FLASH=0 / _RELB=0)
+    if (tp > 1) b += 2 * (uint64_t) (tp - 1) * T * C * 4 + 8 * C;                       // tp_init's receive slots, and the send slots' two [C]
+    if (pre_volta) b += 4 * (std::min<uint64_t>(dense16, 20000000) + T * C);            // its prompt products' F32 upcasts
     if (window > 0) b += 2 * (uint64_t) ctx * KD * (uint64_t) std::max(1, kv_value_bytes());   // the staging pair
     return b;
 }
