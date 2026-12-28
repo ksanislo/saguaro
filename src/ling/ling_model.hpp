@@ -29,6 +29,9 @@
 
 namespace ling {
 
+// The experts' tiers on the shared expert code (ling_expert_tier.hpp); the engine's half is unit 3's.
+class HostExpertTier;
+
 // Recoverable request-scoped routing/input error (fails the request, engine stays alive).
 struct RouteError : public std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -275,6 +278,7 @@ private:
 
     struct Layer {
         int dev_idx = 0;
+        int il = -1;          // the model's layer index (the experts' layout's layer is il - n_dense_lead)
         bool kda = false;
         int kvr_slot = -1;      // this layer's place in its GPU's kept K/V tiles (prompt only; -1 = none)
         int kvr_filled = 0;     // kept tiles written so far in this prompt
@@ -557,6 +561,7 @@ private:
     sys::RestoreExpect restore_expect_;
     std::unique_ptr<hy4::Lane> lane_;
     std::vector<std::unique_ptr<sys::DirectGgufReader>> ssd_readers_;   // one a shard
+    std::unique_ptr<HostExpertTier> tier_;   // (host_state: the experts' tiers on the shared expert code)
     std::vector<Gpu> gpus_;
     std::vector<std::vector<bool>> p2p_mat_;
     std::vector<Layer> layers_;

@@ -5,6 +5,7 @@
 #include "ling_capture.hpp"
 #include "ling_dense.hpp"
 #include "ling_elastic.hpp"
+#include "ling_expert_tier.hpp"
 #include "ling_host_seam.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
@@ -1518,6 +1519,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const int n_copies = (o_.tp && ngpu > 1) ? ngpu : 1;
         for (int gi = 0; gi < n_copies; ++gi) {
             Layer& l = layer_at(gi, il);
+            l.il = il;
             l.etg = (int) tg.type;
             l.etu = (int) tu.type;
             l.etd = (int) td.type;
@@ -2093,20 +2095,41 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     if (any_ssd) {
         std::string derr;
-        ssd_readers_.clear();
-        for (const std::string& p : gf.paths()) {
-            ssd_readers_.push_back(std::make_unique<sys::DirectGgufReader>());
-            if (!ssd_readers_.back()->open(p, o_.direct_io, derr)) throw std::runtime_error("saguaro ling: " + derr);
-        }
-        if (!tasks.empty()) {
-            auto& r0 = *ssd_readers_[(size_t) tasks[file_order[0]].file_idx];
-            const size_t cal_cb = r0.calibrate_chunk(tasks[file_order[0]].min_off, std::min<size_t>(max_blob_, 2u << 20));
-            for (auto& r : ssd_readers_) r->set_chunk_bytes(cal_cb);
-            const char* io_tag = direct_io_active() ? "on" : (o_.direct_io ? "fallback-buffered" : "off (buffered)");
-            std::fprintf(stderr, "ling ssd: O_DIRECT=%s chunk=%zu KiB ssd_slots=%zu (%.2f GiB) ram_slots=%zu (%.2f GiB)\n",
-                         io_tag, cal_cb >> 10, ssd_slots_cnt,
-                         (double) planned_ssd_bytes / (double) (1ULL << 30), ram_slots_cnt,
-                         (double) planned_ram_bytes / (double) (1ULL << 30));
+        if (o_.host_state) {
+            // (unit 3 step 1: the drive's reads go through the shared file tier, not the engine's per-shard
+            // reader.  The RAM store stays empty in this step: host_blobs still holds the RAM-tier layers
+            // until step 2 hands them over.)
+            const experts::ExpertLayout layout = expert_layout(gf, c_, c_.n_dense_lead);
+            const int lth = o_.cpu_threads > 0 ? o_.cpu_threads : 8;
+            const int slots = kExpertCacheSlots;
+            std::vector<int> layer_node;
+            for (int il = c_.n_dense_lead; il < c_.n_layers; ++il)
+                layer_node.push_back(gpus_[(size_t) layers_[(size_t) il].dev_idx].numa_node);
+            tier_ = std::make_unique<HostExpertTier>();
+            std::string terr;
+            if (!tier_->open(layout, {}, 0, (uint64_t) slots * experts::file_slot_bytes(layout), layer_node,
+                             [] { return hy4::ram_available(); }, lth, terr))
+                throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
+            std::fprintf(stderr,
+                         "ling experts: the shared tiers - the drive's read cache %d slots (%.2f GiB), O_DIRECT=%s\n",
+                         slots, (double) tier_->cache_bytes() / (double) (1ULL << 30),
+                         tier_->source().files().direct() ? "on" : "off");
+        } else {
+            ssd_readers_.clear();
+            for (const std::string& p : gf.paths()) {
+                ssd_readers_.push_back(std::make_unique<sys::DirectGgufReader>());
+                if (!ssd_readers_.back()->open(p, o_.direct_io, derr)) throw std::runtime_error("saguaro ling: " + derr);
+            }
+            if (!tasks.empty()) {
+                auto& r0 = *ssd_readers_[(size_t) tasks[file_order[0]].file_idx];
+                const size_t cal_cb = r0.calibrate_chunk(tasks[file_order[0]].min_off, std::min<size_t>(max_blob_, 2u << 20));
+                for (auto& r : ssd_readers_) r->set_chunk_bytes(cal_cb);
+                const char* io_tag = direct_io_active() ? "on" : (o_.direct_io ? "fallback-buffered" : "off (buffered)");
+                std::fprintf(stderr, "ling ssd: O_DIRECT=%s chunk=%zu KiB ssd_slots=%zu (%.2f GiB) ram_slots=%zu (%.2f GiB)\n",
+                             io_tag, cal_cb >> 10, ssd_slots_cnt,
+                             (double) planned_ssd_bytes / (double) (1ULL << 30), ram_slots_cnt,
+                             (double) planned_ram_bytes / (double) (1ULL << 30));
+            }
         }
     }
 
@@ -2490,6 +2513,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 Model::~Model() {
     gb_stop();
     wait_warmup();
+    tier_.reset();   // (the tiers' own threads end here, before the cards' are)
     if (!o_.profile_out.empty()) {
         std::string perr;
         (void) save_profile_now(o_.profile_out, perr);
@@ -3154,6 +3178,19 @@ bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
     if (l.host_blobs != nullptr) {
         std::memcpy(dst, l.host_blobs + (size_t) e * l.blob, l.blob);
         ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (o_.host_state && tier_ && l.il >= c_.n_dense_lead && l.il < c_.n_layers) {
+        // (unit 3 step 1: the drive's reads go through the shared file tier - its cache, its readers - not the
+        // engine's per-shard DirectGgufReader.  The RAM store is empty in this step; step 2 fills it.)
+        bool ram = false;
+        std::string err;
+        if (!tier_->read(l.il - c_.n_dense_lead, e, dst, &ram, err)) {
+            std::fprintf(stderr, "ling: an expert's bytes could not be read: %s\n", err.c_str());
+            return false;
+        }
+        if (ram) ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+        else ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     const size_t nr = ssd_readers_.size();
