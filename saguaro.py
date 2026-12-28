@@ -83,6 +83,7 @@ import platform
 import re
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -156,6 +157,19 @@ UPDATE_BLOCKED = ".saguaro-update-blocked.json"    # ... --update's CTX-8 block 
 #                                                  #  stopped the update - the config, the shortfall and the
 #                                                  #  choices, shown by the server under /health until an update
 #                                                  #  completes (D-033: the log and /health name the choice)
+INSTALL_LOCK = ".saguaro-install.lock"             # ... the one lock for --update and setup runs in a folder
+#                                                  #  (update-lock-144 row 3a): two runs in one folder race on
+#                                                  #  the checkout, the build folder and the backups.  The lock
+#                                                  #  is held by the process that took it - the OS lets go of it
+#                                                  #  when the process ends, kill -9 included (the fd closes; no
+#                                                  #  stale lock to clear by hand), on Linux, macOS and Windows -
+#                                                  #  so a second run names the holder and ends without changing
+#                                                  #  anything.  The holder's pid / command / time are written in
+#                                                  #  the file for that line.  INSTALL_LOCK_ENV carries the held
+#                                                  #  fd's number across an --update's re-exec (the fd is
+#                                                  #  inheritable, so os.execv keeps it): the new image reads it
+#                                                  #  and goes on with the lock instead of taking it a second time
+INSTALL_LOCK_ENV = "SAGUARO_INSTALL_LOCK"
 ROOT = S.ROOT
 BUILD = ROOT / "build"
 EXE = BUILD / ("saguaro-glm.exe" if WIN else "saguaro-glm")
@@ -5597,6 +5611,112 @@ def graft_qwen4_models(paths: list) -> None:
         QG.graft_model_file(Path(s), say=say)
 
 
+def install_lock_path() -> Path:
+    """The folder's one lock file (INSTALL_LOCK, beside this file's folder): the file's INODE is the lock - it is
+    never removed, so a concurrent take cannot slip onto a fresh inode while the holder's fd is still open."""
+    return ROOT / INSTALL_LOCK
+
+
+def _lock_holder_text() -> str:
+    """The lock file's holder in plain words - pid, the command, when - for the refusing run's one line
+    ("" when the file cannot be read: the refusal still stands, the lock is on the fd, not the file's text)."""
+    try:
+        note = json.loads(install_lock_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    parts = [f"pid {note.get('pid', '?')}"]
+    if note.get("argv"):
+        parts.append(f"it ran `{note['argv']}`")
+    try:
+        parts.append("at " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(note["time"]))))
+    except (KeyError, TypeError, ValueError):
+        pass
+    return ", ".join(parts)
+
+
+def _try_install_lock() -> int:
+    """The mechanism, no politeness: open the folder's lock file and take it exclusively, without waiting.
+    Returns the fd (inheritable: --update's re-exec through os.execv keeps it, so the lock never dips there;
+    subprocesses' close_fds keeps it out of the builds and the server).  Raises OSError when the lock is held -
+    and a held lock always has a live holder: the kernel lets go of it when the holding process ends, kill -9
+    included, on Linux, macOS and Windows (no stale lock to judge or clear)."""
+    fd = os.open(install_lock_path(), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if WIN:
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)      # (Windows: lock the file's first byte, non-blocking)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise
+    os.set_inheritable(fd, True)
+    return fd
+
+
+def acquire_install_lock():
+    """The one lock for --update and setup runs in one folder (update-lock-144 row 3a): the checkout, the build
+    folder and the backups belong to the run that holds it.  Returns the held fd, or None when this process
+    already holds it (an --update's re-exec reads the marker and the inherited fd).  A run that finds the folder
+    held: one plain line naming the holder, and it ends without changing anything (exit 1)."""
+    env_fd = os.environ.get(INSTALL_LOCK_ENV)
+    if env_fd is not None:
+        try:
+            os.fstat(int(env_fd))
+            return None                                 # (this process holds the fd already: go on with it)
+        except (ValueError, OSError):
+            pass                                        # (a stale marker - a closed fd: take the lock for real)
+    try:
+        fd = _try_install_lock()
+    except OSError:
+        holder = _lock_holder_text()
+        fail("another Saguaro update or setup is already running in this folder"
+             + (f" ({holder})" if holder else ""),
+             f"this run changed nothing: wait for the one that is running to end, then run {ME} again", end="")
+        return None                                     # (fail() ends the process; this line is not reached)
+    os.environ[INSTALL_LOCK_ENV] = str(fd)
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps({"pid": os.getpid(), "argv": " ".join(sys.argv), "time": time.time(),
+                                 "host": socket.gethostname()}).encode("utf-8"))
+    except OSError:
+        pass                                            # (the lock is the fd, not the note: a note that will not
+    return fd                                           #  write - a full disk, a read-only folder - is no loss)
+
+
+def release_install_lock() -> None:
+    """Let the folder's lock go early - before a run hands over to its long-running server (an --update under a
+    running server is the stock flow, so the server must not find the folder locked).  Without this the lock
+    goes at the process's end anyway (the fd closes then too), which is all --update and a --no-start setup
+    need.  The file stays (its inode is the lock; a fresh one would race - see install_lock_path)."""
+    env_fd = os.environ.pop(INSTALL_LOCK_ENV, None)
+    if env_fd is not None:
+        try:
+            os.close(int(env_fd))
+        except (ValueError, OSError):
+            pass
+
+
+def install_lock_wanted(a) -> bool:
+    """Whether this run sets up (update-lock-144 row 3a: the lock covers the --update and setup runs, and a
+    first start that compiles counts too - it is a setup run).  True: --setup, a rebuild / repack, a named
+    model or files or --gguf-dir or --download-model, a calibrate or a speed calibration (they build the
+    engine), --import-model with --model (the setup runs in the same run), and a bare run with nothing
+    installed (the setup runs and compiles).  False: --check, --preview, --report, --bench (its own GPU lock),
+    --import-model alone (model files, no checkout / build / backup), and a plain start of an installed config
+    (the server compiles nothing - and a start must not hold the folder: an --update under a running server is
+    the stock flow).  --update itself takes the lock in do_update, not here."""
+    if a.check or a.preview or a.report or a.bench:
+        return False
+    if a.setup or a.rebuild or a.repack or a.gguf_dir or a.model or a.model_dir or \
+            a.download_model or a.calibrate or a.speed_calibration:
+        return True
+    if a.import_model:
+        return bool(a.model)              # (--import-model --model: the setup runs in this same run)
+    return not configs()                  # (a first start: nothing installed - the setup runs and compiles)
+
+
 def do_update(a) -> int:
     """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
     for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
@@ -5617,6 +5737,10 @@ def do_update(a) -> int:
     release unable to start).  A plan check with no planner (exit 2 / unknown argument) goes on as before;
     one the new engine crashes on, refuses with no verdict, or is missing for restores the engine from before
     and leaves this config un-updated (a crash is never read as "fits")."""
+    acquire_install_lock()   # (update-lock-144 row 3a: the folder's one lock, held by this process for the whole
+    #  update - the checkout, the build folder and the backups are this run's alone.  A second --update or setup
+    #  in the folder is refused there, naming this run.  The re-exec below keeps the held fd (inheritable) and
+    #  reads the marker, so the lock never dips across the version switch.)
     running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     # the ref before this run's checkout moved it - CTX-8's cancel puts it back (D-033: "cancel and stay"): the
     # re-exec'd run reads it from the environment (its own HEAD is already the new ref); None when HEAD has not
@@ -9319,6 +9443,10 @@ def start(cfg_path: Path, a) -> int:
     --idle-unload given with a start are written into the config first (kept, as a setup keeps them).  A card hold
     (./saguaro.sh --hold-cards) refuses the start first: one line on stderr, exit 75, nothing touches a GPU - under
     llama-swap a load that fails at once."""
+    release_install_lock()   # (update-lock-144: the setup / compile phase that led here is done - the folder's
+    #  lock goes before the server runs, so an --update under a running server (the stock flow) is not refused
+    #  by this start.  A plain start never held it (release is a no-op); a --no-start setup's lock goes with the
+    #  process at its end.)
     why = card_hold_refusal(cfg_path)
     if why:
         print(f"Saguaro does not start: {why}", file=sys.stderr, flush=True)
@@ -9386,6 +9514,9 @@ def stop_signals() -> None:
 def serve_on_screen(cfg_path: Path, a) -> int:
     """Saguaro's server on the setup's screen (setup.UI): its exit code; one it did not choose stops there, with the
     last line its engine logged in this start (mostly the reason: "saguaro generate: pack: out of memory")."""
+    release_install_lock()   # (update-lock-144: as start() - the setup's compile phase (set_up, on the TUI's
+    #  set_up_and_serve path this screen serves straight after) is done; the folder's lock goes before the server
+    #  runs.  A start() that led here already let it go; this is a no-op then.)
     why = card_hold_refusal(cfg_path)                 # (the setup's own start: a card hold stops it here too)
     if why:
         fail(f"Saguaro does not start: {why}", f"{ME} starts it once the hold ends ({ME} --hold-status shows it)")
@@ -19072,6 +19203,14 @@ def main() -> int:
         warn(f"--config repeats only with --update (the configs a supervisor names); this run uses the first: "
              f"{a.config_paths[0]}")                        # (L6: without --update the old single --config took the
                                                             #  last; repeating it is said, not silently dropped)
+    if not a.update and install_lock_wanted(a):
+        acquire_install_lock()                            # (update-lock-144 row 3a: a setup run - --setup, a
+                                                          #  rebuild, a first start that compiles, a calibrate -
+                                                          #  takes the folder's one lock here, before the --ref
+                                                          #  checkout below or anything else changes.  A second
+                                                          #  run is refused there, naming this one.  The lock
+                                                          #  goes when a start serves (start / serve_on_screen)
+                                                          #  or when this process ends.)
     if a.update:
         return do_update(a)                               # (the stock update path: move to the ref, rebuild the
                                                           #  engines that changed, start no server)
