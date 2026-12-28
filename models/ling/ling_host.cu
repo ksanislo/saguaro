@@ -104,6 +104,8 @@ public:
     Status decode(const Step& step, StepOut& out) override {
         if (step.rows.size() > step.tokens.size()) return Status::fail("ling: a step with fewer tokens than rows");
         const int W = std::max(1, step.shape.width);
+        if (step.tokens.size() < step.rows.size() * (size_t) W)
+            return Status::fail("ling: a step with fewer tokens than rows x width");
         if (W > kWindow)
             return Status::fail("ling: a step of more than " + std::to_string(kWindow) + " tokens a row");
         std::vector<int64_t> pos;

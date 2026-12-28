@@ -599,6 +599,7 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     const std::string why = make_shape(f, cfg, &sh);
     if (sh.drafter) s.caps.drafts = {DraftKind::mtp};
     if (!why.empty()) {
+        s.caps.drafts.clear();   // (a pack that will not read declares nothing it cannot serve)
         s.state = state_parts(f.c, split_layers(f.c, 1), {}, false, f.c.ctx_train);
         s.placement = Placement{};
         s.placement->layout = "none";
