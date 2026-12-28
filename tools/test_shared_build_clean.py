@@ -233,6 +233,51 @@ class CompileLines(unittest.TestCase):
             (Path(t) / "build").mkdir()
             self.assertEqual(lines(Path(t), "saguaro-qfn", ["60"])[:2], (["saguaro-qfn"], False))
 
+    def test_an_ik2_build_makes_the_model_host_too(self):
+        # (unit 9, serve/families/ik2.py: an Inkling 2 setup builds saguaro-model with the ik2 family in it -
+        #  -DSAGUARO_HOST_IK2=ON - so SAGUARO_IK2_HOST=1 can serve the config over the host; saguaro-ik2 itself is
+        #  built beside it and stays the default.  Windows and cards below 6.1: saguaro-ik2 alone.)
+        def lines(root, target, archs, hip=False):
+            build, got = root / "build", []
+            with contextlib.ExitStack() as st:
+                for name, val in (("BUILD", build), ("STAMP", build / "MAYA-BUILD.json"), ("ROOT", root),
+                                  ("MODEL_HOST_EXE", build / "saguaro-model"), ("EXE", build / "saguaro-glm"),
+                                  ("WIN", False)):
+                    st.enter_context(patch.object(SG, name, val))
+                for name, val in (("pick_cmake", "cmake"), ("cached_generator", None), ("toolkit_root_defs", []),
+                                  ("cuda_lib_dirs", []), ("say", None), ("ok", None), ("venv_tool", "/venv/ninja"),
+                                  ("hip_toolchain", (Path("/opt/rocm"), Path("/opt/rocm/bin/clang++"), Path("/opt/rocm/bin"), {}))):
+                    st.enter_context(patch.object(SG, name, return_value=val))
+                st.enter_context(patch.object(SG.BS, "compute_stamp", side_effect=lambda r, t, o: t.ljust(32, "0")))
+                st.enter_context(patch.object(SG, "cmake_steps", side_effect=lambda *a, **k: got.append((a, k)) or None))
+                if hip:
+                    SG.compile_engine_hip({"archs": archs, "gpus": [{"index": 0}]}, root / "llama", "src", target=target)
+                else:
+                    SG.compile_engine(archs, [0], "/nvcc", None, root / "llama", "src", target=target)
+            conf, line = got[0][0][0], got[0][0][1]
+            made = line[line.index("--target") + 1:line.index("-j")]
+            return made, conf
+
+        for hip in (False, True):
+            with tempfile.TemporaryDirectory(dir=_scratch()) as t:
+                (Path(t) / "build").mkdir()
+                made, conf = lines(Path(t), "saguaro-ik2", ["gfx1201"] if hip else ["75"], hip=hip)
+                self.assertEqual(made, ["saguaro-ik2", "saguaro-model"])
+                self.assertIn("-DSAGUARO_HOST_IK2=ON", conf)
+                self.assertEqual(sorted(p.stem for p in (Path(t) / "build").glob("*.stamp")),
+                                 ["saguaro-ik2", "saguaro-model"])
+        with patch.object(SG, "WIN", True):                                              # (Windows: saguaro-ik2 alone)
+            self.assertEqual(SG.engine_targets("saguaro-ik2", "cuda", ["75"]), ["saguaro-ik2"])
+            self.assertEqual(SG.engine_targets("saguaro-ik2", "hip", ["gfx1201"]), ["saguaro-ik2"])
+        with tempfile.TemporaryDirectory(dir=_scratch()) as t:                           # (a P100: the host needs 6.1)
+            (Path(t) / "build").mkdir()
+            made, _ = lines(Path(t), "saguaro-ik2", ["60"])
+            self.assertEqual(made, ["saguaro-ik2"])
+        with tempfile.TemporaryDirectory(dir=_scratch()) as t:                           # (a Qwen build: no ik2 flag)
+            (Path(t) / "build").mkdir()
+            _, conf = lines(Path(t), "saguaro-qfn", ["75"])
+            self.assertNotIn("-DSAGUARO_HOST_IK2=ON", conf)
+
     def test_metal_clean_rebuild_cleans_only_its_target(self):
         with tempfile.TemporaryDirectory(dir=_scratch()) as t:
             build = Path(t) / "build-metal"
