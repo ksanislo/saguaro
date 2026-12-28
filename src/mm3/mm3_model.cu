@@ -4608,9 +4608,9 @@ struct Model::Impl {
         return true;
     }
 
-    bool chunk(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
+    bool chunk(const int* ids, int T, int pos0, int want, float* logits, bool logits_dev, std::string& err) {
         const double tc = now();
-        const bool ok = chunk_(ids, T, pos0, want, logits, err);
+        const bool ok = chunk_(ids, T, pos0, want, logits, logits_dev, err);
         if (T == 1) st.t_token += now() - tc;
         if (pf.on) {
             if (ok) pcollect(T == 1 ? 0 : T <= kWin && o.fast_decode ? 1 : 2, T, now() - tc);
@@ -4805,7 +4805,7 @@ struct Model::Impl {
         return true;
     }
 
-    bool chunk_(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
+    bool chunk_(const int* ids, int T, int pos0, int want, float* logits, bool logits_dev, std::string& err) {
         ++fwd;
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
@@ -4921,20 +4921,30 @@ struct Model::Impl {
         if (want > 0) {
             Dev& hd = D[(size_t) head_dev];
             CK(cudaSetDevice(hd.id));
+            // (mm3-joined-144 step 4, unit 8: SAGUARO_MM3_DEV_LOGITS - the window is the head card's (the host puts
+            // it there and its picker runs there), so the copy stays card to card and the all-device sync below
+            // orders it before the call returns; host memory as before: the pinned staging buffer, a sync, the
+            // host's memcpy.  The same shape hy4's unit 2 gave its head_tail.)
+            const cudaMemcpyKind kind = logits_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
             if (fast_head) {
                 pmark(hd, kPHead);
-                CK(cudaMemcpyAsync(hd.lg_h, hd.lg, (size_t) want * g.vocab * 4, cudaMemcpyDeviceToHost, hd.s));
-                CK(cudaStreamSynchronize(hd.s));
-                std::memcpy(logits, hd.lg_h, (size_t) want * g.vocab * 4);
+                CK(cudaMemcpyAsync(logits_dev ? logits : (void*) hd.lg_h, hd.lg, (size_t) want * g.vocab * 4, kind, hd.s));
+                if (!logits_dev) {
+                    CK(cudaStreamSynchronize(hd.s));
+                    std::memcpy(logits, hd.lg_h, (size_t) want * g.vocab * 4);
+                }
                 want = 0;
             }
             // the head's output kHeadRows rows at a time
             for (int r0 = 0; r0 < want; r0 += kHeadRows) {
                 const int nr = std::min<int>(kHeadRows, want - r0);
                 x3::gemm_rows(head, hd.xn16 + (size_t) r0 * g.dim, g.dim, nr, hd.lg, g.vocab, 0.0f, hd.s);
-                CK(cudaMemcpyAsync(hd.lg_h, hd.lg, (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, hd.s));
-                CK(cudaStreamSynchronize(hd.s));
-                std::memcpy(logits + (size_t) r0 * g.vocab, hd.lg_h, (size_t) nr * g.vocab * 4);
+                CK(cudaMemcpyAsync(logits_dev ? logits + (size_t) r0 * g.vocab : (void*) hd.lg_h, hd.lg,
+                                   (size_t) nr * g.vocab * 4, kind, hd.s));
+                if (!logits_dev) {
+                    CK(cudaStreamSynchronize(hd.s));
+                    std::memcpy(logits + (size_t) r0 * g.vocab, hd.lg_h, (size_t) nr * g.vocab * 4);
+                }
             }
             if (want > 0) pmark(hd, kPHead);
         }
@@ -5799,8 +5809,14 @@ bool Model::save_profile(const std::string& path, std::string& err) const {
     return true;
 }
 
-bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err) {
-    if (tpe) return tpe->forward(ids, n, pos0, want, logits_out, err);
+bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err, bool logits_dev) {
+    if (tpe) {
+        if (logits_dev) {   // (mm3-joined-144 step 4: the tensor-parallel path's copies go to the host, as they always did)
+            err = "mm3: a logits window on the card needs one GPU (tensor parallel copies to the host)";
+            return false;
+        }
+        return tpe->forward(ids, n, pos0, want, logits_out, err);
+    }
     p->last_done = 0;
     if (!p->ctx_ensure(p->bound, pos0 + n, true, err)) return false;
     want = std::min(want, n);
@@ -5817,7 +5833,7 @@ bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out
         }
         if (T > 16 && !p->kvg_ensure(pos0 + a + T - 1, err)) return false;
         if (!p->chunk(ids + a, T, pos0 + a, w, w > 0 ? logits_out + (size_t) (w0 - first) * p->g.vocab : nullptr,
-                      err))
+                      logits_dev, err))
             return false;
     }
     p->last_done = n;
@@ -5959,7 +5975,8 @@ void Model::set_turbo(int seq, int drop, int skip) {
     cudaSetDevice(dev0);
 }
 
-bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err) {
+bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err,
+                         bool logits_dev) {
     if (R <= 0) return true;
     if (pipe_busy() > 0) {
         err = "forward_rows: groups in the pipeline (pipe_take them first)";
@@ -5975,7 +5992,7 @@ bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, 
     if (tpe || R == 1 || R > kWin || !p->o.fast_decode) {
         for (int r = 0; r < R; ++r) {
             bind(seq[r]);
-            if (!forward(ids + r, 1, pos[r], 1, logits_out + (size_t) r * vocab(), err)) return false;
+            if (!forward(ids + r, 1, pos[r], 1, logits_out + (size_t) r * vocab(), err, logits_dev)) return false;
         }
         return true;
     }
@@ -5984,7 +6001,7 @@ bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, 
     p->rseq.assign(seq, seq + R);
     p->rpos.assign(pos, pos + R);
     p->last_done = 0;
-    const bool ok = p->chunk(ids, R, 0, R, logits_out, err);
+    const bool ok = p->chunk(ids, R, 0, R, logits_out, logits_dev, err);
     p->rseq.clear();
     p->rpos.clear();
     if (ok) p->last_done = R;

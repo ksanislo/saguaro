@@ -754,6 +754,49 @@ static void test_booked_once(const std::string& pack) {
         CHECK(d->expert_ram_bytes > 0 && d->expert_ram_bytes == d_ds.expert_ram_bytes);
 }
 
+// (mm3-joined-144 step 4, unit 8) SAGUARO_MM3_DEV_LOGITS: off - the default, and any value but 1 - the placement
+// says what it always said, logits_dev -1: the window in host memory, the picks on the host, as every unit before
+// had it.  On (=1): the window stays on the head's card (the last stage's, where the head's rows and the draft
+// are) and the note says so, by name.  This is the declaration the host's plan and its picker read
+// (host_main.cpp's head_dev, host_loop.cpp's window); the engine's card-to-card copy and the picker's run are
+// the card's side of the switch (the report's card list).
+static void test_dev_logits(const std::string& pack) {
+    const std::filesystem::path dir = std::filesystem::path(pack).parent_path();
+    const std::string dpack = write_pack(dir / "devlog", false, 16, 0, 1);
+    unsetenv("SAGUARO_MM3_DEV_LOGITS");
+    const auto spec_with = [&](int draft) {
+        sm::ModelConfig c = config(dpack, {0, 1});
+        c.draft = draft;
+        return fam::describe_family(c);
+    };
+    const int head = [&] {
+        const sm::ModelSpec s = spec_with(3);
+        CHECK(s.placement && !s.placement->devices.empty());
+        return s.placement ? (int) s.placement->devices.back().dev : -2;   // (the head card: the last stage's)
+    }();
+    const auto dev_of = [&](int draft) {
+        const sm::ModelSpec s = spec_with(draft);
+        return s.placement ? (int) s.placement->logits_dev : -2;
+    };
+    CHECK(dev_of(3) == -1);   // (the default: host memory)
+    CHECK(dev_of(-1) == -1);
+    setenv("SAGUARO_MM3_DEV_LOGITS", "0", 1);
+    CHECK(dev_of(3) == -1);   // (only 1 turns it on)
+    setenv("SAGUARO_MM3_DEV_LOGITS", "1", 1);
+    CHECK(dev_of(3) == head);
+    CHECK(dev_of(-1) == head);   // (drafting off too: the window is the target's)
+    const sm::ModelSpec on = spec_with(3);
+    bool noted = false;
+    if (on.placement)
+        for (const std::string& n : on.placement->notes)
+            if (n.find("the logits window stays on the card " + std::to_string(head)) != std::string::npos &&
+                n.find("SAGUARO_MM3_DEV_LOGITS=1") != std::string::npos)
+                noted = true;
+    CHECK(noted);
+    unsetenv("SAGUARO_MM3_DEV_LOGITS");
+    CHECK(dev_of(3) == -1);   // (and off again where it was unset)
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -785,6 +828,7 @@ int main() {
     test_dspark(pack);
     test_ring_moves(pack);
     test_booked_once(pack);
+    test_dev_logits(pack);
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);

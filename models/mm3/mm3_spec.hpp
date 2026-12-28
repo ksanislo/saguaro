@@ -198,6 +198,15 @@ inline ModelSpec empty_spec() {
     return s;
 }
 
+// (mm3-joined-144 step 4, unit 8, SAGUARO_MM3_DEV_LOGITS=1) The logits window stays on the head's card: the
+// placement says so, the host puts its window (and its picker) there, and the engine's copy stays card to card
+// (mm3_model.cu's chunk_).  Off until measured on a card: the window in host memory, the picks on the host, as
+// the units before had it - models/hy4's unit 2 (SAGUARO_HY4_DEV_LOGITS), the same shape.
+inline bool dev_logits_on() {
+    const char* e = std::getenv("SAGUARO_MM3_DEV_LOGITS");
+    return e != nullptr && std::atoi(e) == 1;
+}
+
 inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
     const ::mm3::Geo& g = sh.g;
     ModelSpec s = empty_spec();
@@ -215,7 +224,8 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
     const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : sh.trained;
     Placement pl;
     pl.layout = "layer-split";
-    pl.logits_dev = -1;   // (the engine reads the head's rows back; the host picks)
+    pl.logits_dev = -1;   // (the engine reads the head's rows back; the host picks - SAGUARO_MM3_DEV_LOGITS=1 below
+                          //  moves the window to the head's card, mm3-joined-144 step 4)
     std::string why = refusal_of(cfg);
     const std::vector<Stage> st = why.empty() ? stages_of(sh, cfg, ctx, why) : std::vector<Stage>{};
     if (!why.empty()) {
@@ -292,6 +302,14 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         part("v", (uint64_t) g.n_kv * ::mm3::k::kv_code_bytes(kKvFmt));
         part("v_scale", (uint64_t) g.n_kv * ::mm3::k::kv_scale_bytes(kKvFmt));
         part("index", (uint64_t) g.ix_dim * 2, Tier::vram);
+    }
+    // (mm3-joined-144 step 4, unit 8: SAGUARO_MM3_DEV_LOGITS=1 - the logits window stays on the head's card (the
+    // last stage's, where the head's rows and the draft are); the host puts its window and its picker there and
+    // the engine's copy stays card to card.  Off until measured: host memory, the picks on the host, as before.)
+    if (dev_logits_on() && !st.empty()) {
+        pl.logits_dev = st.back().dev;
+        pl.notes.push_back("the logits window stays on the card " + std::to_string(st.back().dev) +
+                           " (SAGUARO_MM3_DEV_LOGITS=1): the picks run there too");
     }
     // (unit 5: the DSpark ring - one fixed state part per conversation on the head card (the last stage), which the
     // draft binds per call and the store moves whole; the planner books fixed_bytes x rows with it.  layers spans the
