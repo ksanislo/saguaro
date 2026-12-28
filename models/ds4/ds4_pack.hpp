@@ -19,6 +19,16 @@
 
 namespace saguaro::model::ds4 {
 
+// (DS4_HOST_DRAFT, unit 4) the drafter's switch: SAGUARO_DS4_HOST_DRAFT=1 offers the DSpark drafter on the
+// model host - the blocks' rings as a conversation's state (the `drafter_rings` part), Model::drafter(), and
+// verify windows the host drives (widths, sampling and acceptance are the host's; nothing of the old draft
+// loop).  Off by default; the old program (saguaro-ds4) never sets Options::host_state, so the engine's
+// host-mode drafter paths stay dark without it.  bind() (ds4_runtime.cpp) says the one load line when on.
+inline bool host_draft_on() {
+    const char* v = std::getenv("SAGUARO_DS4_HOST_DRAFT");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
 struct Pack {
     Geometry g;
     std::string arch, format;
@@ -27,7 +37,7 @@ struct Pack {
     uint64_t dense_bytes = 0;         // the trunk's tensors but the routed experts
     uint64_t expert_bytes = 0;        // every routed expert of the trunk
     uint64_t expert_max = 0;          // the largest one (a cache slot)
-    uint64_t mtp_bytes = 0;           // the drafter's blocks, experts included (not loaded on the host yet)
+    uint64_t mtp_bytes = 0;           // the drafter's blocks, experts included (unit 4 loads them on the host)
     uint64_t host_bytes = 0;          // the token embedding and the Engram tables: never on the card
     int64_t experts = 0;              // the routed experts counted
     maya::ds4::WorkGeo work;          // what the engine's own buffers are sized by (ctx: describe_host's)
@@ -160,6 +170,12 @@ struct StateLayout {
     // the rings part: per layer win, kv, score, each on a 256-byte boundary
     std::vector<uint64_t> win_at, kv_at, score_at;
     uint64_t rings_bytes = 0;
+    // (DS4_HOST_DRAFT, unit 4) the DSpark blocks' rings: one window ring a block a conversation
+    // (window x win_row_bytes(head_dim), as the engine lays each out), 0 when the drafter is off or the pack
+    // carries no blocks.  The `drafter_rings` part is this many bytes, fixed.
+    int drafter_rings = 0;
+    uint64_t drafter_ring_bytes = 0;
+    uint64_t drafter_rings_bytes = 0;
 };
 
 // A cell's share of a source's rows: rows [0, pos / ratio) end within pos cells.
@@ -202,11 +218,20 @@ inline bool state_layout(const Pack& p, StateLayout& s, std::string& err) {
         s.score_at.push_back(comp ? put(comp) : 0);
     }
     s.rings_bytes = at;
+    // (DS4_HOST_DRAFT, unit 4) the DSpark blocks' rings: the engine lays one window ring a block a
+    // conversation out (g.win rows of win_rb() = kv_row_bytes(kKvFp8, head_dim)); sized here the same way.
+    // Gated on the switch so the layout matches what bind() loads (the engine carries no blocks without it).
+    if (host_draft_on() && g.has_drafter && p.mtp_blocks > 0) {
+        s.drafter_rings = p.mtp_blocks;
+        s.drafter_ring_bytes = (uint64_t) p.window * win_row_bytes(g.head_dim);
+        s.drafter_rings_bytes = (uint64_t) p.mtp_blocks * s.drafter_ring_bytes;
+    }
     return true;
 }
 
 // The state parts, in the order Ds4Model reads them: rings, a kv part a source, an index part a source that keeps
-// keys, the Engram's tail (host; absent without an Engram).
+// keys, the Engram's tail (host; absent without an Engram), and - with the drafter on (DS4_HOST_DRAFT, unit 4) -
+// the DSpark blocks' rings (the drafter_rings part, last; card memory the engine points the blocks' rows at).
 inline std::vector<StatePart> host_state(const Pack& p, const StateLayout& s, int dev) {
     std::vector<StatePart> v;
     auto part = [&](std::string name, uint64_t cell, uint64_t fixed, int il) {
@@ -227,6 +252,7 @@ inline std::vector<StatePart> host_state(const Pack& p, const StateLayout& s, in
         v.back().tiers = Tier::host;
         v.back().dev = kAnyDevice;
     }
+    if (s.drafter_rings > 0) part("drafter_rings", 0, s.drafter_rings_bytes, -1);   // (unit 4: card, like the rings)
     return v;
 }
 
@@ -295,10 +321,15 @@ inline ModelSpec describe_host(const ModelConfig& cfg) {
     const bool ok = read_pack(cfg.pack, p, why) && (p.arch != "ernie55" || (why = "ERNIE-5.5's MLA caches are not on the model host yet", false)) &&
                     state_layout(p, lay, why);
     Geometry g = p.g;
-    g.has_drafter = false, g.vision = false;   // (units 4 and 6: not offered before they run)
+    // (DS4_HOST_DRAFT, unit 4) the drafter is offered only with the switch on and the pack's DSpark blocks;
+    // state_layout() has already sized the blocks' rings into lay (the same gate), so host_state() emits the
+    // drafter_rings part with it.  Unit 6's pictures stay unoffered until they run.
+    const bool draft = ok && host_draft_on() && g.has_drafter;
+    g.has_drafter = draft, g.vision = false;
     ModelSpec s = describe(g);
     s.caps = Caps{};
     s.caps.keep_read = true;
+    if (draft) s.caps.drafts = {DraftKind::dspark};
     s.state.clear();
     Placement pl;
     pl.layout = "single";
@@ -318,7 +349,11 @@ inline ModelSpec describe_host(const ModelConfig& cfg) {
     d.dev = dev;
     d.role = "every layer";
     d.layers = LayerRange{0, p.g.layers};
-    d.weight_bytes = p.dense_bytes;
+    // (DS4_HOST_DRAFT, unit 4) the DSpark blocks stay on the card with the drafter on: their bytes (dense and
+    // expert tensors alike) are booked as weights that must stay, so the plan's card room accounts for them
+    // (host_plan.hpp's card_demand reads weight_bytes).  The blocks' rings book apart, as the drafter_rings
+    // part's fixed bytes.
+    d.weight_bytes = p.dense_bytes + (draft ? p.mtp_bytes : 0);
     const Work w = work_of(p, lay, cfg.max_context > 0 ? cfg.max_context : p.g.trained_context, vram_of(cfg),
                            cfg.parallel);
     d.work_bytes = w.card();

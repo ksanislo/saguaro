@@ -142,6 +142,41 @@ int main(int argc, char** argv) {
     CHECK(s.placement->devices[0].cache_slots == 24 && s.placement->devices[0].cache_slot_bytes == p.expert_max);
     CHECK(s.placement->devices[0].weight_bytes == p.dense_bytes);
 
+    // ---- (DS4_HOST_DRAFT, unit 4) the drafter's switch: with SAGUARO_DS4_HOST_DRAFT=1 and the pack's DSpark
+    // blocks, the declaration offers the drafter - the blocks' rings as a state part (drafter_rings, fixed,
+    // card), caps.drafts names dspark, and the blocks' bytes are booked as weights that stay.  Without the
+    // switch (the block above) none of it: the drafter is unit 4's, off until measured.  The ring's bytes are
+    // the engine's own layout re-derived: one window ring a block (sliding_window x win_row_bytes(head_dim)).
+    {
+        const uint64_t ring = 128ull * ds4::win_row_bytes(512);   // (128 x 528 = 67584, as the trunk ring's row)
+        CHECK(ring == 67584);
+        // off: no drafter part, no drafts cap (the declaration above said state.size() == 5, caps.drafts empty)
+        CHECK(part(s, "drafter_rings") == nullptr);
+        setenv("SAGUARO_DS4_HOST_DRAFT", "1", 1);
+        ds4::StateLayout l2;
+        CHECK(ds4::state_layout(p, l2, err));
+        CHECK(l2.drafter_rings == p.mtp_blocks && p.mtp_blocks == 1);   // (the fixture carries mtp.0.*)
+        CHECK(l2.drafter_ring_bytes == ring && l2.drafter_rings_bytes == ring);
+        CHECK(l2.rings_bytes == l.rings_bytes && l2.sources.size() == l.sources.size());   // (the trunk layout unchanged)
+        const sm::ModelSpec s2 = ds4::describe_host(cfg);
+        CHECK(s2.state.size() == 6);
+        const sm::StatePart* dr = part(s2, "drafter_rings");
+        CHECK(dr != nullptr);
+        if (dr) {
+            CHECK(dr->tiers == sm::Tier::vram && dr->bytes_per_cell == 0);   // (fixed, card - like the rings)
+            CHECK(dr->fixed_bytes == ring);
+        }
+        CHECK(s2.caps.drafts.size() == 1 && s2.caps.drafts[0] == sm::DraftKind::dspark);
+        CHECK(s2.placement->devices[0].weight_bytes == p.dense_bytes + p.mtp_bytes);
+        // the part's bytes are the plan's: a conversation's fixed state books drafter_rings (host_plan.hpp:172)
+        CHECK(s2.caps.keep_read);
+        unsetenv("SAGUARO_DS4_HOST_DRAFT");
+        // off again: the declaration is the block above's (no drafter part), the switch reads clean
+        const sm::ModelSpec s3 = ds4::describe_host(cfg);
+        CHECK(s3.state.size() == 5 && part(s3, "drafter_rings") == nullptr && s3.caps.drafts.empty());
+        CHECK(s3.placement->devices[0].weight_bytes == p.dense_bytes);
+    }
+
     // ---- the engine's own buffers: V4.1-Flash's numbers, each sum's known terms and what they grow with
     {
         maya::ds4::WorkGeo g;
