@@ -119,6 +119,150 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
     expect(!fam::HostExperts::fits(x, err, nullptr, nothing) && has(err, "4.0 GiB are assumed") && has(err, "unknown"), "unknown RAM is not unlimited, and is said");
 }
 
+// expert (l, e)'s bytes as the file holds them: its gate_up slice then its down slice, in the slot's order
+// (the same reading check_experts does against the store)
+static std::vector<uint8_t> file_expert(const std::string& path, const fam::Geometry& g, int l, int e, std::string& err) {
+    std::vector<uint8_t> out;
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<char> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto src = saguaro::artifact::GgufSource::create(path, err);
+    if (!src) return out;
+    for (const char* role : {"gate_up", "down"})
+        for (const auto& t : src->tensors()) {
+            if (t.name != "blk." + std::to_string(l) + ".ffn_" + role + "_exps.weight") continue;
+            const size_t one = (size_t) fam::tensor_bytes(t) / g.c.E;
+            const uint8_t* p = (const uint8_t*) file.data() + t.offset + (size_t) e * one;
+            out.insert(out.end(), p, p + one);
+        }
+    return out;
+}
+
+// (ik2-drive) SAGUARO_IK2_HOST_DRIVE: a load whose experts do not fit the RAM starts with the rest from the drive.
+// The store takes what the RAM and the grant hold; table() says where every standing copy is, null where gone; miss()
+// reads a gone one from the pack file; a give-way returns the store's RAM (never an expert a reader holds); a take-back
+// reads what went back in again; a read that fails ends the answer with the error, never with wrong numbers.
+static void check_drive(const std::string& path, const fam::Geometry& g) {
+    std::string err;
+    const std::string drv = path + ".drive";
+    std::filesystem::copy_file(path, drv, std::filesystem::copy_options::overwrite_existing);
+
+    // (ik2-drive step 3) the plan books what is really held: with the switch on a smaller grant is a plan and the
+    // staging is booked beside the store; with it off, as before this unit
+    ModelConfig bcfg;
+    bcfg.pack = path, bcfg.max_context = 4096, bcfg.devices = {0};
+    ::setenv("SAGUARO_IK2_HOST_DRIVE", "1", 1);
+    const ModelSpec bs = fam::describe(g, bcfg);
+    expect(bs.placement && !bs.placement->expert_ram_must, "the switch on: a grant under everything is still a plan");
+    expect(bs.placement && bs.placement->expert_file_bytes == fam::drive_cache_bytes(g.expert_max),
+           "the switch on: the drive's staging is booked beside the store");
+    ::unsetenv("SAGUARO_IK2_HOST_DRIVE");
+    const ModelSpec bs0 = fam::describe(g, bcfg);
+    expect(bs0.placement && bs0.placement->expert_ram_must && bs0.placement->expert_file_bytes == 0,
+           "the switch off: the whole store is required and nothing is booked for the drive");
+
+    // a store with a grant past everything: every expert stands, table() full
+    {
+        fam::HostExperts h;
+        expect(h.open(drv, g, err, plenty, nullptr, true, g.expert_bytes * 2), err.c_str());
+        const size_t n = (size_t) g.c.n_layer * g.c.E;
+        expect(h.table().size() == n, "the table covers every expert");
+        bool all = true;
+        for (const uint8_t* p : h.table()) all = all && p != nullptr;
+        expect(all && h.note().empty(), "a grant past everything: every expert stands, nothing stayed on the drive");
+
+        // give RAM away, then use a given expert: the bytes that arrive are the file's, and the page that went back
+        // reads zero - so the answer came from the drive's re-read, not from a page that still held the bytes
+        const int l = 0, e = 0;
+        const uint8_t* old = h.table()[(size_t) (l * g.c.E + e)];
+        const std::vector<uint8_t> want = file_expert(drv, g, l, e, err);
+        expect(!want.empty() && !std::memcmp(old, want.data(), want.size()), "a standing copy is the file's");
+        const uint64_t total = (uint64_t) h.ram_held();
+        const uint64_t got = h.give_ram(uint64_t(1) << 40);
+        expect(got > 0 && got <= total, "the give-way returned the store's RAM");
+        expect(h.table()[(size_t) (l * g.c.E + e)] == nullptr, "a given expert's place is gone from the table");
+        bool zero = true;
+        for (size_t i = 0; i < want.size(); ++i) zero = zero && old[i] == 0;
+        expect(zero, "the page that went back reads zero (the re-read below is what answers, not it)");
+        const uint8_t* out = nullptr;
+        expect(h.miss(l, e, &out, err) && out && !std::memcmp(out, want.data(), want.size()),
+               "a given expert read again is the file's");
+
+        // a take-back reads what went back in again, hottest first
+        const uint64_t tb = h.take_back_ram(g.expert_bytes, err);
+        expect(tb > 0 && err.empty(), "the take-back took bytes");
+        expect(h.ram_held() > 0, "what the take-back took is held again");
+        bool some = false;
+        for (const uint8_t* p : h.table()) some = some || p != nullptr;
+        expect(some, "a taken-back expert stands again in the table");
+        const uint8_t* out2 = nullptr;
+        expect(h.miss(l, e, &out2, err) && out2 && !std::memcmp(out2, want.data(), want.size()),
+               "a taken-back expert answers from RAM, the file's bytes");
+    }
+
+    // a give while a copy runs: an expert a reader holds is never given - the copy still reads it, and only once the
+    // reader is gone does the next give-way return it
+    {
+        fam::HostExperts h;
+        expect(h.open(drv, g, err, plenty, nullptr, true, g.expert_bytes * 2), err.c_str());
+        const int l = 0, e = 0;
+        const uint8_t* old = h.table()[(size_t) (l * g.c.E + e)];
+        const std::vector<uint8_t> want = file_expert(drv, g, l, e, err);
+        const uint8_t* run = nullptr;
+        expect(h.miss(l, e, &run, err), "a copy under way reads a standing expert");   // (the hold: as a copy in flight)
+        const uint64_t total = (uint64_t) h.ram_held();
+        const uint64_t got = h.give_ram(uint64_t(1) << 40);
+        expect(got < total, "the expert a reader holds is not given: less came back than the store held");
+        expect(run && !std::memcmp(run, want.data(), want.size()), "the running copy still reads the file's bytes");
+        expect(h.table()[(size_t) (l * g.c.E + e)] == nullptr, "a held expert is gone from the table for new readers");
+        // (the reader's hold ends with the next miss; the place then goes with the next give-way)
+        const uint8_t* next = nullptr;
+        expect(h.miss(0, 1, &next, err), "the next expert reads (the held one's hold ends here)");
+        const uint64_t got2 = h.give_ram(uint64_t(1) << 40);
+        expect(got2 > 0, "once the reader is gone the held expert is given");
+        bool zero = true;
+        for (size_t i = 0; i < want.size(); ++i) zero = zero && old[i] == 0;
+        expect(zero, "the held expert's page goes back once nothing reads it");
+    }
+
+    // a load whose experts do not fit the RAM: the store takes what the grant holds, the rest stays on the drive
+    {
+        fam::HostExperts h;
+        expect(h.open(drv, g, err, plenty, nullptr, true, g.expert_bytes / 4), err.c_str());
+        size_t standing = 0, gone = 0;
+        for (const uint8_t* p : h.table()) p ? ++standing : ++gone;
+        expect(standing > 0 && gone > 0, "a grant under everything: some stand, some stay on the drive");
+        expect(!h.note().empty(), "the store says what stayed on the drive");
+        // a gone expert reads from the pack file, its bytes the file's
+        int gl = -1, ge = -1;
+        for (size_t i = 0; i < h.table().size(); ++i)
+            if (!h.table()[i]) { gl = (int) (i / g.c.E), ge = (int) (i % g.c.E); break; }
+        const std::vector<uint8_t> want = file_expert(drv, g, gl, ge, err);
+        const uint8_t* out = nullptr;
+        expect(h.miss(gl, ge, &out, err) && out && !std::memcmp(out, want.data(), want.size()),
+               "a gone expert read from the drive is the file's");
+        expect(h.cache_held() > 0, "the drive's reads land in staging the plan books");
+    }
+
+    // a read that fails: the pack file ends under the store, and a gone expert's read ends with the error
+    {
+        const std::string brk = path + ".drivebreak";
+        std::filesystem::copy_file(path, brk, std::filesystem::copy_options::overwrite_existing);
+        fam::HostExperts h;
+        expect(h.open(brk, g, err, plenty, nullptr, true, g.expert_bytes / 4), err.c_str());
+        int gl = -1, ge = -1;
+        for (size_t i = 0; i < h.table().size(); ++i)
+            if (!h.table()[i]) { gl = (int) (i / g.c.E), ge = (int) (i % g.c.E); break; }
+        expect(gl >= 0, "a gone expert to read");
+        std::filesystem::resize_file(brk, 0);   // (the file ends: the read below cannot bring the bytes)
+        const uint8_t* out = nullptr;
+        err.clear();
+        expect(!h.miss(gl, ge, &out, err) && !err.empty(), "a failing drive read ends with the error, not with bytes");
+        std::filesystem::remove(brk);
+    }
+
+    std::filesystem::remove(drv);
+}
+
 // a failed open keeps nothing of itself or of an earlier one; the RAM is asked before the card is touched
 static void check_failed_open(const std::string& path, const fam::Geometry& g) {
     std::string err;
@@ -246,6 +390,7 @@ int main() {
     cfg.layout.clear(), cfg.devices = {1};
     expect(has(f->describe(cfg).placement->notes.at(0), "VISIBLE"), "a card past the first: by the visible-devices setting");
     check_experts(path, g);
+    check_drive(path, g);
     check_failed_open(path, g);
     check_buffers(path, g);
     cfg.devices = {0};

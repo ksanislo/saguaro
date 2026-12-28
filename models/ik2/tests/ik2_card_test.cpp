@@ -7,6 +7,9 @@
 // --give N --take M (ik2-give, unit 3's card test): with SAGUARO_IK2_HOST_GIVE=1 and a pack whose experts do not all
 // fit, the tier gives N MiB of VRAM back once a token is in hand and takes M MiB (default N) back at a quiet point;
 // the answers must be the switch-off run's and the free VRAM at the take must stand at its first figure.
+// --ram-grant N (ik2-drive's card test): with SAGUARO_IK2_HOST_DRIVE=1, the experts' RAM store is granted N MiB -
+// under the experts' total, so the rest stays on the drive and is read through the host on a miss; the answers must be
+// the switch-off run's, and the load says how many experts stayed on the drive.
 #include "ik2/ik2_model.hpp"
 
 #include <cuda_runtime.h>
@@ -33,6 +36,7 @@ int main(int argc, char** argv) {
     int gen = 64, n_dev = 1, chats = 0;
     bool move = false;
     int64_t give_mib = 0, take_mib = -1;   // (ik2-give, unit 3's card test: the tier gives / takes this much back)
+    int64_t ram_mib = -1;   // (ik2-drive's card test: the experts' RAM store's grant, MiB - under the experts' total some stay on the drive)
     cfg.max_context = 8192;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -51,8 +55,10 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") cfg.max_context = std::atoll(v.c_str());
         else if (a == "--give") give_mib = std::atoll(v.c_str());
         else if (a == "--take") take_mib = std::atoll(v.c_str());
+        else if (a == "--ram-grant") ram_mib = std::atoll(v.c_str());
         else return std::fprintf(stderr, "ik2_card_test: unknown %s\n", a.c_str()), 2;
     }
+    if (ram_mib >= 0) cfg.expert_ram_bytes = ram_mib << 20;   // (ik2-drive: the store's grant - under the experts' total the rest stays on the drive)
     if (!toks.empty() && toks[0] == '@') {
         std::ifstream in(toks.substr(1));
         toks.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
