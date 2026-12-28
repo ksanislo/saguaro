@@ -44,4 +44,9 @@ if(MAYA_BUILD_TESTS)
   add_executable(ling_draft_test tests/ling_draft_test.cpp)
   target_include_directories(ling_draft_test PRIVATE ${_ling_inc})
   add_test(NAME ling_draft_test COMMAND ling_draft_test)
+  # the shared step's rules with no card (ling-batch-144 step 1): when a step's rows run in one forward, and the
+  # sentinels their state positions carry while the call runs
+  add_executable(ling_rows_test tests/ling_rows_test.cpp)
+  target_include_directories(ling_rows_test PRIVATE ${_ling_inc})
+  add_test(NAME ling_rows_test COMMAND ling_rows_test)
 endif()
