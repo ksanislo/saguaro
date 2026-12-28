@@ -174,6 +174,12 @@ cudaEvent_t g_drive_ev = nullptr;    // (the last gone expert's copy: its stagin
 //  is on.  Declared beyond the HOSTED guard because the pool planning reads it on every build; only the hosted
 //  load ever sets it.)
 bool g_host_give = false;
+// (ik2-chats, item 4: SAGUARO_IK2_HOST_JOIN=1, hosted only - several chats' rows in one pass with the experts in
+//  RAM: the window's expert plan over all the rows' picks at once, the missing ones fetched once (the union),
+//  then the batched products par_step has.  OFF until measured on a card (ref/RULES.md); one line at the load
+//  says it is on.  Declared beyond the HOSTED guard because par_launches' offload branch reads it on every
+//  build; only the hosted load ever sets it.)
+bool g_host_join = false;
 // (ik2-give, REVIEW-RESULT finding 4: the load's fits decision - every expert beside the full context - kept
 //  beyond the block that makes it: the offload cache's sizing checks it there, where a give-way is not wired)
 bool g_experts_all_fit = false;
@@ -9195,24 +9201,74 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         }
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
-        int* rtop = W.route_d;
-        float* rw = (float*) (W.route_d + c.K);
-        for (int t = 0; t < T; ++t) {
-            float* xt = W.xq + (size_t) t * C;
-            k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
-                           Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, xt, C,
-                           exp_tc ? (uint16_t*) W.gu32 : nullptr);
-            if (exp_tc) {
-                k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
-                                              c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
-            } else {
-                k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
-                                          c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+        if (g_off_dynamic) {   // (ik2-chats, item 4: the experts in RAM - the joined step.  fast_block's window
+            //  plan over the rows of several chats: every row's route_token fills its own K picks' slices, one
+            //  off_cache_plan per round resolves the round's picks at once (the hits to the tier's slots, the
+            //  misses to admission slots listed once - the union; a round's picks never past the fetch list's
+            //  kOffMaxK, par_join_rows_per_round's whole rows), one off_fetch_copy fetches the union, and each
+            //  row's experts run as the one-token path's on the resolved blobs - the same kernels on the same
+            //  bytes, the same answers as the rows alone.  QFN's joined window plans the same way
+            //  (resident_plan_body, verify_kernels.cu:1301: one launch over every row's picks); where it has no
+            //  answer - the fetch list's cap - the rounds are ik2_plan.hpp's, tested on the CPU.)
+            if (!g_host_join) die("par_step with the experts in RAM needs SAGUARO_IK2_HOST_JOIN");
+            const int S = T * c.K;
+            int* rtop = W.route_d;                    // the rows' picks, [T][K] contiguous
+            float* rw = (float*) (W.route_d + S);     // their weights
+            for (int t = 0; t < T; ++t)
+                k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob,
+                               Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], rtop + (size_t) t * c.K,
+                               rw + (size_t) t * c.K, W.blob + (size_t) t * c.K, W.tok + (size_t) t * c.K,
+                               W.inv + (size_t) t * c.K, W.sg + (size_t) t * c.K, W.su + (size_t) t * c.K,
+                               W.wt + (size_t) t * c.K, g_s, W.xq + (size_t) t * C, C,
+                               exp_tc ? (uint16_t*) W.gu32 + (size_t) t * 2 * C : nullptr);
+            const int rows_per = ik2plan::par_join_rows_per_round(T, c.K, k::kOffMaxK);
+            if (rows_per <= 0) die("par_step: the experts' plan cannot take this geometry");   // (hosted_run refuses it)
+            const auto& dc = g_offs.dcache[g_dev[0].EC.layer_pool[l]];
+            auto join_row = [&](int t) {   // (one row's experts on the resolved blobs + its combine, as the token path's)
+                const size_t o = (size_t) t * c.K;
+                const uint8_t** blob = W.blob + o;
+                float* xt = W.xq + (size_t) t * C;
+                if (exp_tc) {
+                    const uint16_t* limbs = (const uint16_t*) W.gu32 + (size_t) t * 2 * C;
+                    k::experts_gate_up_swiglu_mma(blob, c.K, Ly.eb[0], limbs, C, c.F, W.sg + o, W.su + o, c.gate_cap,
+                                                  c.up_cap, W.h16, g_s);
+                    k::experts_down_mma(blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                } else {
+                    k::experts_gate_up_swiglu(blob, W.tok + o, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F,
+                                              W.sg + o, W.su + o, c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                }
+                k::moe_combine_conv(W.y32, W.inv + o, W.wt + o, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
+                                    W.r + (size_t) t * C, W.h + (size_t) t * C, g_s);
+            };
+            for (int r0 = 0; r0 < T; r0 += rows_per) {
+                const int r1 = std::min(T, r0 + rows_per);
+                const int a = r0 * c.K, b = r1 * c.K;
+                k::off_cache_plan(W.blob + a, rtop + a, b - a, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl,
+                                  g_offs.cnt, g_offs.heat, nullptr, g_s);
+                k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+                for (int t = r0; t < r1; ++t) join_row(t);
             }
-            k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp, W.r + (size_t) t * C,
-                                W.h + (size_t) t * C, g_s);
+        } else {
+            int* rtop = W.route_d;
+            float* rw = (float*) (W.route_d + c.K);
+            for (int t = 0; t < T; ++t) {
+                float* xt = W.xq + (size_t) t * C;
+                k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
+                               Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, xt, C,
+                               exp_tc ? (uint16_t*) W.gu32 : nullptr);
+                if (exp_tc) {
+                    k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
+                                                  c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                } else {
+                    k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
+                                              c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                }
+                k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp, W.r + (size_t) t * C,
+                                    W.h + (size_t) t * C, g_s);
+            }
         }
     }
     {   // the head: every row's argmax (on the raw logits, as the token path's), and with cand its candidates
@@ -9247,6 +9303,10 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
     const Config& c = M.c;
     if (T < 1 || T > kParMax) die("par_step: 1 .. 8 rows");
     if (!g_parb.ready) par_init(M);
+    // (ik2-chats: the joined step with the experts in RAM reads the cache's books in its plans - the host's paths
+    //  (a give-way's cache_to_host) may hold them, so the card takes them whole before the step, as fast_token and
+    //  fast_block do.  A no-op where the host does not hold them; the resident path never reaches it.)
+    if (g_off_dynamic) cache_to_card();
     Work& W = dev_work(0);
     const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
     int key = cand ? 1 : 0;
@@ -13208,6 +13268,21 @@ int main(int argc, char** argv) {
             else
                 maya::platform::protocol_printf("SAGUARO_IK2_HOST_GIVE is on: the offload tier's pools stand on reclaimable ranges; the "
                             "cache is sized with the state at the load's cells and gives way as the chats grow\n");
+        }
+        // (ik2-chats, item 4: SAGUARO_IK2_HOST_JOIN=1, hosted only - several chats' rows in one pass with the
+        //  experts in RAM: the window's expert plan over all the rows' picks at once (par_launches' offload
+        //  branch), the missing ones fetched once (the union), then the batched products par_step has.  OFF
+        //  until measured on a card (ref/RULES.md); this is the one line at the load that says it is on.  The
+        //  conditions are checked again where the step runs - a start that does not run the offload path's
+        //  dynamic cache keeps the rows one after another.)
+        if (const char* v = getenv("SAGUARO_IK2_HOST_JOIN"); v && std::atoi(v) != 0) {
+            g_host_join = true;
+            if (!g_off_dynamic)
+                maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_JOIN is on, but this start does not run the offload "
+                            "path's dynamic cache - the rows run as they did\n");
+            else
+                maya::platform::protocol_printf("SAGUARO_IK2_HOST_JOIN is on: several chats' rows share one pass with the experts in RAM - "
+                            "the experts of all the rows are planned once a layer and the missing ones fetched once\n");
         }
 #endif
         if (g_off_want) g_dense_q8 = true;
@@ -18668,7 +18743,7 @@ bool hosted_row(Model& M, HostedCall& c, size_t r) {
     return false;
 }
 
-// several rows of one token each in one pass (par_step): one GPU that holds every expert
+// several rows of one token each in one pass (par_step): one GPU, the experts all on it - or in RAM (SAGUARO_IK2_HOST_JOIN)
 void hosted_par(Model& M, HostedCall& c) {
     g_img.clear();   // (ik2-pictures-144) a decode's rows carry no pictures: the last read's rows are its no more
     const int T = (int) c.rows.size();
@@ -18841,13 +18916,21 @@ void hosted_run(Model& M, HostedCall& c) {
         }
     if (c.window) return hosted_window(M, c);
     if (!c.drows.empty()) return hosted_draft(M, c);
-    bool one = g_fast && g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
+    bool one = g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
     for (const auto& R : c.rows) one = one && R.n == 1 && R.pos > 0;
     // (ik2-kvstream-144) a row whose K/V stand in the host tier runs alone: par_step's slot caches are the engine's
     // own and do not read through the split - hosted_row reads the window too (the answers are the same, the shared
     // step's gain is not)
     for (const auto& R : c.rows)
         for (const auto& x : *R.st) one = one && x.hk == nullptr;
+    // (ik2-chats, item 4: with the experts in RAM the rows share one pass too where SAGUARO_IK2_HOST_JOIN is on -
+    //  hosted_par's par_step runs its offload branch (the window's plan over the rows' union); the geometry's
+    //  bound is the plan's own: par_join_rows_per_round > 0, a round's picks never past the fetch list's
+    //  kOffMaxK.  One row alone keeps its path and speed (rows.size() > 1 above); the switch off, the rows run
+    //  one after another as before.)
+    if (one && !g_fast)
+        one = g_host_join && g_off_dynamic && !g_lane &&
+              ik2plan::par_join_rows_per_round((int) c.rows.size(), M.c.K, k::kOffMaxK) > 0;
     static_assert(kParMax == ik2::host::kMaxRows);
     if (one) return hosted_par(M, c);
     for (size_t r = 0; r < c.rows.size(); ++r)   // (experts in RAM, a pair: the rows one after another)
