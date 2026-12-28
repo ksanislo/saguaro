@@ -74,6 +74,11 @@ struct DsaPrepArgs {
     // KV streaming (glm_kv_stream.hpp): the rows also go to the host copy, and to their block's VRAM slot when lat_table
     // names one (lat: the identity-layout cache - the prompt path's staging copy for a streamed layer - or null)
     uint16_t* lat_host = nullptr; uint16_t* lat_slots = nullptr; const int* lat_table = nullptr; int lat_page = 4;
+    // The K/V window (unit 5, the prompt path): lat is the card's window (its base moved up by split rows, an absolute
+    // position indexing it as it does the host's), win_host the host tier's run for the layer.  A position below
+    // win_split is written to win_host, at or above it to lat.  Null / 0: no window - every position goes to lat,
+    // the write before the window (and the two are never both on: the host path refuses the streamed KV)
+    const uint16_t* win_host = nullptr; int64_t win_split = 0;
     const float* ik_raw = nullptr; const float* k_norm_w = nullptr; const float* k_norm_b = nullptr;
     float* ik_cache = nullptr;
     const float* ig_raw = nullptr; float* ig_cache = nullptr;
@@ -101,13 +106,17 @@ bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_
 #if defined(MAYA_USE_HIP)
 /// The same attention with Q in FP16 ([T][n_head][512]) on the WMMA units (rocWMMA, RDNA3/RDNA4): FP16 operands, F32
 /// accumulation and softmax.  n_head % 16 == 0, kv_lora 512.
+// lat_host + split: the K/V window (unit 5) - a cell below split is read from the host's pinned region, at or above
+// it from lat (the card's window, offset by -split); null / 0: no window, the read before it (as mla in glm_fast.hpp)
 void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
-                   int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false);
+                   int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false,
+                   const uint16_t* lat_host = nullptr, int64_t split = 0);
 /// The same attention with Q in F32 on wave32 WMMA intrinsics (gfx11/gfx12): the FP32 query and softmax probability
 /// are each split into FP16 high + residual, both products through WMMA with F32 accumulation and online softmax.
 /// n_head % 16 == 0, kv_lora 512. lat_q8 expands INT8 codes with one FP16 scale per 32 values as they are loaded.
 void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
-                    int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false);
+                    int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false,
+                    const uint16_t* lat_host = nullptr, int64_t split = 0);
 /// True on the current device where mla_attn_wmma2 runs (gfx11/gfx12); mla_wmma2_default() is true on gfx12 (RDNA4) and gfx1151 (Strix Halo),
 /// where the prompt path prefers it over mla_attn_f16q.
 bool mla_wmma2_supported();
@@ -124,7 +133,8 @@ bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, i
 /// Absorbed MLA attention per token and head over the token's cells: ctx[t][h] = softmax(q_abs[t][h] . lat_c *
 /// scale) . lat_c.  kv_lora 512, n_head % 16 == 0.
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
-              int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false);
+              int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false,
+              const uint16_t* lat_host = nullptr, int64_t split = 0);
 
 /// h[t] = rms(mean of the 4 streams of R[t]) * w - the final hidden state per row (the NextN block's input).
 void head_rows(const float* R, const float* w, float eps, int T, int n_embd, float* h, cudaStream_t s);
