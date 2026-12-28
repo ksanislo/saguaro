@@ -238,6 +238,7 @@ class MainImportTests(unittest.TestCase):
         with patch.object(sys, "argv", ["saguaro.py", *argv]), \
                 patch.dict(os.environ, {"SAGUARO_SH": "1"}), \
                 patch.object(maya, "import_catalog", return_value=self.cat), \
+                patch.object(maya, "acquire_install_lock"), \
                 patch.object(maya, "configs", return_value=[]), \
                 patch.object(maya, "migrate_config_names", return_value=[]), \
                 patch.object(maya, "set_up", side_effect=fake_set_up), \

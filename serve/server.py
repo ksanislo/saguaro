@@ -11747,10 +11747,7 @@ def start_heap_trim() -> threading.Thread | None:
         _heap_trimmer = t
     th = threading.Thread(target=t.run, name="heap-trim", daemon=True)
     th.start()
-    print(f"[saguaro] heap trim is on: malloc_trim(0) every {HEAP_TRIM_EVERY_S:g} s on its own thread "
-          f"(QFN's heap_trim_beside, engines/qfn/include/saguaro_qfn/core/idle_host_ram.hpp:125, as the host "
-          f"ports it at app/model_host/host_ram.hpp:49; QFN's 256 MiB gate dropped - measured flat while RSS "
-          f"grew: the growth is arena tops, which fordblks does not count)", flush=True)
+    print(f"[saguaro] heap trim is on: the server gives freed memory back every {HEAP_TRIM_EVERY_S:g} s", flush=True)
     return th
 
 
