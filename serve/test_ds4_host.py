@@ -111,8 +111,7 @@ class Ds4HostTranslation(WithFolder):
 
     def test_what_the_host_does_not_do_is_refused_by_name(self):
         for extra, flag in ((["--ssd-cache", "auto"], "--ssd-cache"), (["--ssd-policy", "lru"], "--ssd-policy"),
-                            (["--mmap-experts", "on"], "--mmap-experts"), (["--dspark", "on"], "--dspark"),
-                            (["--dspark-conf", "0.5"], "--dspark-conf"), (["--vision", "on"], "--vision"),
+                            (["--mmap-experts", "on"], "--mmap-experts"), (["--vision", "on"], "--vision"),
                             (["--cpu-threads", "8"], "--cpu-threads"), (["--ids", "/m/ids"], "--ids"),
                             (["--weird"], "--weird")):
             with self.subTest(flag=flag):
@@ -120,11 +119,32 @@ class Ds4HostTranslation(WithFolder):
                     self.convert(config(self), ARGS + extra)
                 self.assertIn(flag, str(cm.exception))
 
+    def test_dspark_is_translated_not_refused(self):
+        """(ds4-joined-144 item 4: the host does drafting, so --dspark is translated, not refused: on -> the pack's
+        drafter env and the window's width (model_host carries it as --draft); off -> the drafter loaded, nothing
+        offered; none -> no drafter planned; --dspark-conf is the host's own way, named beside it.)"""
+        out = self.convert(config(self), ARGS[:9] + ["--dspark", "on"] + ARGS[11:])
+        self.assertEqual(out["env"]["SAGUARO_DS4_HOST_DRAFT"], "1")
+        self.assertEqual(out["draft"], ds4.DRAFT_WIDTH)
+        line = model_host.host_args(out)
+        self.assertEqual(line[line.index("--draft") + 1], str(ds4.DRAFT_WIDTH))
+        self.assertIn("--dspark on:", " ".join(out["host_notes"]))
+        out = self.convert(config(self), ARGS[:9] + ["--dspark", "off"] + ARGS[11:])
+        self.assertEqual(out["env"]["SAGUARO_DS4_HOST_DRAFT"], "1")
+        self.assertNotIn("draft", out)
+        self.assertIn("--dspark off:", " ".join(out["host_notes"]))
+        out = self.convert(config(self))                       # (the production shape: --dspark none)
+        self.assertNotIn("SAGUARO_DS4_HOST_DRAFT", out["env"])
+        self.assertNotIn("draft", out)
+        out = self.convert(config(self), list(ARGS) + ["--dspark-conf", "0.5"])
+        self.assertIn("--dspark-conf:", " ".join(out["host_notes"]))
+
     def test_the_engine_environment_goes_along_and_the_old_loops_is_named(self):
         out = self.convert(config(self, env={"SAGUARO_DS4_LAND": "32", "SAGUARO_DS4_SLOT_DIR": "/v/chats",
-                                             "SAGUARO_DS4_SLOT_KEEP": "1"}))
+                                             "SAGUARO_DS4_SLOT_KEEP": "1", "SAGUARO_DS4_DRAFT_COST": "1"}))
         self.assertEqual(out["env"]["SAGUARO_DS4_LAND"], "32")     # (the engine reads it wherever it runs)
-        self.assertEqual(out["host_ignored"], ["SAGUARO_DS4_SLOT_DIR", "SAGUARO_DS4_SLOT_KEEP"])
+        self.assertEqual(out["host_ignored"], ["SAGUARO_DS4_DRAFT_COST", "SAGUARO_DS4_SLOT_DIR",
+                                               "SAGUARO_DS4_SLOT_KEEP"])
 
     def test_expert_parallel_is_named(self):
         with self.assertRaises(ValueError) as cm:
