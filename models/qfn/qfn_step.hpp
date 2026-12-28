@@ -23,12 +23,12 @@
 
 namespace saguaro::model::qfn {
 
-// Metal's window holds one batch until its verdict (Verifier::commit_deferred knows no hbase there): a drafted step is one
-// window, and none starts before its keep().
+// Metal's window works on copies of a chat's conv history and indexer tail (engines/qfn/metal/src/engine/host_slot.hpp): the
+// chat's own memory holds them after settle() only.  And it reads the drafter's rows on the host, past any stream.
 #if defined(SAGUARO_GPU_METAL)
-inline constexpr bool kOneOpenWindow = true;
+inline constexpr bool kWorksOnCopies = true;
 #else
-inline constexpr bool kOneOpenWindow = false;
+inline constexpr bool kWorksOnCopies = false;
 #endif
 
 // SAGUARO_QFN_STEP_TRACE=<file>: what the host's thread did when, a line an event, written at the end (nothing without it).

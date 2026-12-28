@@ -23,6 +23,7 @@
 #include "ctx_check.h"   // metal-ctx-check-1311: the load-time context check's pure arithmetic
 #include "stream.h"
 #include "host_slot.hpp"
+#include "open_windows.hpp"
 #include "qsa_tail.hpp"
 #include "kv_grow.hpp"   // PERF-9 on the Mac: the K/V growth on the mem thread, its pure half
 #include "saguaro/mem/mem_worker.hpp"   // (the mem thread: MemWorker)
@@ -170,8 +171,9 @@ public:
     bool commit(int n_keep, std::string& err);
     // --batch: a window of rows from several slots (`slot[t]`: row t's batch slot, a slot's rows consecutive, one row
     // a slot: each keeps its row), and the commit of their rows (the PLE history, the n-gram's last tokens)
-    bool run_rows(const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
-    bool commit_rows(const int* keep, std::string& err);
+    // `key`: the window's name for its commit_rows; several may wait for theirs
+    bool run_rows(int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
+    bool commit_rows(int key, const int* keep, std::string& err);
     bool finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0);
     bool copy_logits(int t, float* host) const;
     // row t of the last window's head logits (a batch window's rows too), in place - the host sampler reads them
@@ -408,6 +410,7 @@ private:
         int pend_fold = 0;       // commit(n)'s GDN fold, run at the start of the slot's next window
         int pend_fold_hp = -1;   // the history parity pend_fold reads (-1: commit()'s, 1 - hp; run_rows' own, hp)
         int64_t fold_row0 = 0;   // where pend_fold's rows start in qkvL_ / alL_ / beL_ / zL_ (a batch group's row0)
+        int fold_area = kLiveRows;   // ... or in these of aside_, when another window ran before the verdict
         int64_t mtp_row0 = 0;    // where this slot's rows start in R_ (its last batch window's group; 0 alone)
         int64_t cap = 0, used = 0, shrink_to = -1;
         bool taken = false;   // shrink_to is kv_take's (another conversation takes the slot), not kv_room's
@@ -492,7 +495,7 @@ private:
     // SAGUARO_METAL_KPROF=T (test tooling): once, after the 20th cached window of T tokens with the head, the GPU time
     // of each kernel class alone (the window's own dispatches of that pipeline + weight role, run by themselves)
     void kprof(const std::vector<mtl::Dispatch>& ds, int Tn);
-    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0 = 0);
+    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0 = 0, int area = kLiveRows);
     // the encoded window per (slot, T, head, hp): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
         std::vector<mtl::Dispatch> ds;
@@ -503,7 +506,10 @@ private:
     std::map<int, Cached> wcache_;
     std::map<std::string, Cached> bcache_;      // batch windows by their groups' (slot, rows, hp, selection)
     std::vector<Slot*> bslot_;                  // --batch slot b's state (add_slots)
-    std::vector<Grp> last_groups_;              // the last batch window's groups (commit_rows)
+    OpenWindows<Grp> open_;                     // the batch windows without a verdict yet (commit_rows)
+    struct Aside { mtl::Buffer qkv, al, be, z, norm; };
+    std::vector<Aside> aside_;                  // the rows of those that another window ran after
+    void put_aside();                           // after settle_folds(), before a window writes qkvL_ / alL_ / beL_ / zL_ / normW_
     void flush_fold(Slot* x);                   // a slot's pending GDN fold run now (before a batch window or a save)
     // Every slot's pending fold run now: its rows sit in qkvL_ / alL_ / beL_ / zL_, which the slots share and the next
     // window overwrites, whoever's it is.  own_too false: a solo window folds its own slot's last commit() itself.
@@ -1553,6 +1559,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     if (!hosted_fits(pos0 + Tn + 1, err)) return false;
     kv_fit(pos0, pos0 + Tn + 1);
     settle_folds(false);
+    put_aside();
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const ModelTensor& te = T("token_embd.weight");
@@ -1913,7 +1920,22 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
     return true;
 }
 
-void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0) {
+void Window::put_aside() {
+    open_.put_aside([&](int a, int rows) {
+        if ((size_t) a >= aside_.size()) aside_.push_back({cx_->alloc(qkvL_.bytes), cx_->alloc(alL_.bytes), cx_->alloc(beL_.bytes), cx_->alloc(zL_.bytes), cx_->alloc(normW_.bytes)});
+        const Aside& to = aside_[(size_t) a];
+        const size_t L = (size_t) NGDN, R = (size_t) rows;
+        copy_layer_rows(to.qkv.ptr, qkvL_.ptr, L, MAXT, R, 4 * (size_t) CCH);
+        copy_layer_rows(to.al.ptr, alL_.ptr, L, MAXT, R, 4 * (size_t) HV);
+        copy_layer_rows(to.be.ptr, beL_.ptr, L, MAXT, R, 4 * (size_t) HV);
+        copy_layer_rows(to.z.ptr, zL_.ptr, L, MAXT, R, 4 * (size_t) ZV);
+        if (ple_on_) copy_layer_rows(to.norm.ptr, normW_.ptr, 1, MAXT, R, 4 * (size_t) HCD);
+    });
+}
+
+void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0, int area) {
+    const Aside* const from = area == kLiveRows ? nullptr : &aside_[(size_t) area];
+    const mtl::Buffer &qkv = from ? from->qkv : qkvL_, &al = from ? from->al : alL_, &be = from ? from->be : beL_, &z = from ? from->z : zL_;
     const size_t off = (size_t) row0;   // the first row to fold: a batch window's group starts at its own row0
     for (int l = 0; l < NL; ++l) {
         if (l % 4 == 3) continue;
@@ -1924,8 +1946,8 @@ void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t ro
         GdnArgs a{geo::kHK, HV, CCH, 1u, eps_, 0};
         mtl::Dispatch d;
         d.p = P(lgdn_, "gdn_step", mtl::Constants().i(2, n_keep), "gdn_step#" + std::to_string(n_keep));
-        d.args = {mtl::Arg::B(s_->gst[(size_t) gi]), mtl::Arg::B(s_->ghist[hp][(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv),
-                  mtl::Arg::B(alL_, o_ab), mtl::Arg::B(beL_, o_ab), mtl::Arg::B(zL_, o_z),
+        d.args = {mtl::Arg::B(s_->gst[(size_t) gi]), mtl::Arg::B(s_->ghist[hp][(size_t) gi]), mtl::Arg::B(qkv, o_qkv),
+                  mtl::Arg::B(al, o_ab), mtl::Arg::B(be, o_ab), mtl::Arg::B(z, o_z),
                   mtl::Arg::B(W_, T(b + "ssm_conv1d.weight").offset), mtl::Arg::B(W_, T(b + "ssm_dt.bias").offset),
                   mtl::Arg::B(W_, T(b + "ssm_a").offset), mtl::Arg::B(W_, T(b + "ssm_norm.weight").offset),
                   mtl::Arg::B(ydump_), mtl::Arg::V(a), mtl::Arg::B(s_->ghist[1 - hp][(size_t) gi])};
@@ -2071,7 +2093,7 @@ void Window::flush_fold(Slot* x) {
     // it and writes ghist[1 - hp] - hp turns after, as commit()'s does.  commit()'s own fold (pend_fold_hp < 0)
     // already turned hp, so it reads 1 - hp and turns nothing here
     const int hp = x->pend_fold_hp >= 0 ? x->pend_fold_hp : 1 - x->hp;
-    fold(ds, x->pend_fold, hp, x->fold_row0);
+    fold(ds, x->pend_fold, hp, x->fold_row0, x->fold_area);
     cx_->run_graph(ds);
     if (x->pend_fold_hp >= 0) x->hp = 1 - x->hp;
     x->pend_fold = 0;
@@ -2079,10 +2101,11 @@ void Window::flush_fold(Slot* x) {
     s_ = was;
 }
 
-bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
+bool Window::run_rows(int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
     mtp_src_ = nullptr;
     if (S < 1 || S > MAXT) { err = "metal window: batch window size out of range"; return false; }
     settle_folds(true);   // (the slots outside this window too: it overwrites their rows)
+    put_aside();
     std::vector<Grp> gs;
     for (int t = 0; t < S;) {
         const int b = slot[t];
@@ -2138,7 +2161,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
     tp_pre_ = now_ms();
     // the selection: a group within the budget reads the identity cell list in its rows, one past it writes its own
     bool any_sel = false, any_id = false;
-    std::string key = "S" + std::to_string(S);
+    std::string shape = "S" + std::to_string(S);
     for (const Grp& g : gs) {
         const bool sel = !(fuse_ && g.pos0 + g.n <= 2051);
         any_sel = any_sel || sel;
@@ -2146,7 +2169,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         int ix = 0;
         for (size_t i = 0; i < slots_.size(); ++i)
             if (slots_[i].get() == g.s) ix = (int) i;
-        key += "|" + std::to_string(ix) + ":" + std::to_string(g.n) + ":" + std::to_string(g.s->hp) + ":" + (sel ? "s" : "i");
+        shape += "|" + std::to_string(ix) + ":" + std::to_string(g.n) + ":" + std::to_string(g.s->hp) + ":" + (sel ? "s" : "i");
     }
     if (any_id && qdirty_) {
         for (int t = 0; t < MAXT; ++t)
@@ -2155,7 +2178,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
     }
     if (any_sel) qdirty_ = true;
     win_head_ = true;
-    auto hit = bcache_.find(key);
+    auto hit = bcache_.find(shape);
     Cached* cw = nullptr;
     if (hit != bcache_.end()) {
         cw = &hit->second;
@@ -2173,7 +2196,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         }
     } else {
         if (stream_ && !st_->ready() && !stream_arena(err)) return false;
-        cw = &bcache_[key];
+        cw = &bcache_[shape];
         rec_ = &cw->qsa;
         recg_ = &cw->qsa_grp;
         cuts_ = stream_ ? &cw->cuts : nullptr;
@@ -2200,20 +2223,19 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         g.s->fold_row0 = g.row0;
         g.s->pend_fold_hp = g.s->hp;
     }
-    for (int t = 0; t < S; ++t) {
-        out[t] = tokout_.as<int32_t>()[t];
-        last_tokens_[t] = tokens[t];
-    }
+    for (int t = 0; t < S; ++t) out[t] = tokout_.as<int32_t>()[t];
     last_T_ = 0;   // (no solo commit follows a batch window)
     head_rows_ = S;   // (its head's rows stay readable: the host sampler's)
-    last_groups_ = gs;
+    open_.ran(key, std::move(gs), tokens, S);
     return true;
 }
 
-bool Window::commit_rows(const int* keep, std::string& err) {
-    if (last_groups_.empty()) { err = "metal window: commit_rows without a batch window"; return false; }
+bool Window::commit_rows(int key, const int* keep, std::string& err) {
+    auto* const w = open_.waiting(key);
+    if (w == nullptr) return true;   // (committed already, or its chats are gone)
+    const float* const norms = (w->area == kLiveRows ? normW_ : aside_[(size_t) w->area].norm).as<float>();
     using namespace strata::kernels;
-    for (const Grp& g : last_groups_) {
+    for (const Grp& g : w->groups) {
         // the accepted prefix: every row with no verdict (keep == nullptr, a window that drafts nothing), the slot's
         // own count with one.  The rejected draft rows enter neither the PLE history nor the GDN fold
         int n = g.n;
@@ -2230,7 +2252,7 @@ bool Window::commit_rows(const int* keep, std::string& err) {
         strata::core::SessionState& ss = *g.s->ss;
         for (int t = g.row0; t < g.row0 + n; ++t) {
             if (ple_on_) {
-                const float* norm = normW_.as<float>() + (size_t) t * NG_HC_DIM;
+                const float* norm = norms + (size_t) t * NG_HC_DIM;
                 for (int c = 0; c < NG_HC_DIM; ++c) {
                     float* col = g.s->pleHist.as<float>() + (size_t) c * NG_HIST;
                     for (int r = 0; r + 1 < NG_HIST; ++r) col[r] = col[r + 1];
@@ -2238,7 +2260,7 @@ bool Window::commit_rows(const int* keep, std::string& err) {
                 }
             }
             ss.ple_prev[0] = ss.ple_prev[1];
-            ss.ple_prev[1] = last_tokens_[t];
+            ss.ple_prev[1] = w->tokens[(size_t) t];
         }
         // the GDN fold of the accepted prefix, run at the start of the slot's next window (flush_fold): the step
         // committed nothing for a group of more than one row (gdn_step's commit = 0, a verify window), so ghist[hp]
@@ -2246,11 +2268,12 @@ bool Window::commit_rows(const int* keep, std::string& err) {
         if (g.n > 1) {
             g.s->pend_fold = n;
             g.s->fold_row0 = g.row0;
+            g.s->fold_area = w->area;
             g.s->pend_fold_hp = g.s->hp;
             for (mtl::Buffer& b : g.s->tail) tail_commit(b.as<float>(), g.pos0, n);
         }
     }
-    last_groups_.clear();
+    w->groups.clear();
     return true;
 }
 
@@ -2276,6 +2299,7 @@ bool Window::commit(int n_keep, std::string& err) {
             if (lazy) {
                 s_->pend_fold = nf;   // folded at the start of the next window (from the history parity before the turn)
                 s_->pend_fold_hp = -1;   // (commit()'s own: flush_fold reads 1 - hp, hp already turned here)
+                s_->fold_area = kLiveRows;
                 s_->fold_row0 = partial_ ? 1 : 0;   // (row 0 is in when the window committed it in the step)
             } else {
                 std::vector<mtl::Dispatch> ds;
@@ -3863,8 +3887,7 @@ bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fres
     if (fresh || clear) {
         // Nothing goes back to the memory the slot leaves: it may be another conversation's by now (StateBinding::bind
         // refuses one that left unsettled).  Nor does a verdict of its last window count any more.
-        for (const Grp& g : last_groups_)
-            if (g.s == x) { last_groups_.clear(); break; }
+        open_.drop(x);
         x->cap = 0, x->gdn = nullptr, x->ahead = false;   // (an error on the way leaves the slot without memory)
         x->pend_fold = 0, x->pend_fold_hp = -1, x->fold_row0 = 0, x->hp = 0;
         last_T_ = 0;
@@ -3903,8 +3926,7 @@ bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fres
 
 bool Window::slot_settle(Slot* x) {
     if (!x->hosted || !x->ahead || x->gdn == nullptr) return true;
-    for (const Grp& g : last_groups_)
-        if (g.s == x) return false;   // (its last window has no verdict yet: which rows stand is not known)
+    if (open_.holds(x)) return false;   // (its last window has no verdict yet: which rows stand is not known)
     flush_fold(x);
     const HostSlotSizes z{4 * 128 * (size_t) HV * 128, 4 * (size_t) CCH * 3};
     for (size_t i = 0; i < x->gst.size(); ++i) host_slot_store_hist(z, x->gdn, i, x->ghist[x->hp][i].ptr);
@@ -4685,13 +4707,13 @@ const float* window_logits_row(void* w, int t) { return ((Window*) w)->logits_ro
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& ss, std::string& err) {
     return ((Window*) w)->add_slots(ss, err);
 }
-bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
+bool window_run_rows(void* w, int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                      std::string& err) {
-    return ((Window*) w)->run_rows(slot, S, tokens, pos, out, err);
+    return ((Window*) w)->run_rows(key, slot, S, tokens, pos, out, err);
 }
 // `keep`: the accepted rows per batch slot (the host's verdict), nullptr when the window drafts nothing and every
 // row is kept
-bool window_commit_rows(void* w, const int* keep, std::string& err) { return ((Window*) w)->commit_rows(keep, err); }
+bool window_commit_rows(void* w, int key, const int* keep, std::string& err) { return ((Window*) w)->commit_rows(key, keep, err); }
 bool window_slot_adopt(void* w, strata::core::SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err) {
     return ((Window*) w)->slot_adopt(ss, cells, fresh, clear, err);
 }

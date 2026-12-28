@@ -66,11 +66,6 @@ bool StepPipe::reserve(const StepShape& largest, std::string& err) {
     }
     const int per = per_window(largest.width);
     lane_windows_ = (largest.rows + per - 1) / per;
-    if (kOneOpenWindow && largest.width > 1 && lane_windows_ > 1) {
-        err = "a drafted step is one window of " + std::to_string(kRows) + " tokens on Metal, " + std::to_string(largest.rows) +
-              " chats of " + std::to_string(largest.width) + " do not fit";
-        return false;
-    }
     if (lanes() > 1 && (lanes() * lane_windows_ + lanes()) * kRows > s_.handoff_rows) {   // (a window a stage more: the prompts')
         err = "the hand-off holds " + std::to_string(s_.handoff_rows) + " rows, the steps need " +
               std::to_string((lanes() * lane_windows_ + lanes()) * kRows);
@@ -197,8 +192,6 @@ void StepPipe::graphs_of(const RowState& row, uint64_t conv) {
 
 bool StepPipe::rows_begin(std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& err) {
     if (!runs_.empty()) return err = "prompt rows are under way", false;
-    if (kOneOpenWindow && std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.open && l.width > 1; }))
-        return err = "prompt rows before the step's verdict (Metal holds one window)", false;
     for (RowRun& r : runs) {
         if (!settle(r.conv, err)) return false;
         graphs_of(r.row, 0);
