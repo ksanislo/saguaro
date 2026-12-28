@@ -118,6 +118,11 @@ Status Ds4Model::bind(const BindInput& in) {
     o.host_chunk = (int) w.rows;
     if (!p.cfg.cache_slots.empty() && p.cfg.cache_slots[0] >= 0)
         o.host_cache_bytes = p.cfg.cache_slots[0] * (int64_t) p.pack.expert_max;
+    // (DS4_HOST_GIVE_WAY, unit 2: the take room - the plan's cache gives way between the load and the full
+    // context (ModelConfig::cache_take_bytes, the host's plan sizes it); the engine's tail band is sized to it.
+    // The switch is the engine's (DS4_HOST_GIVE_WAY), off until measured; 0: the take does not stand.)
+    if (!p.cfg.cache_take_bytes.empty() && p.cfg.cache_take_bytes[0] > 0)
+        o.host_take_bytes = p.cfg.cache_take_bytes[0];
     std::string err;
     if (!p.engine.load(o, err)) return Status::fail("ds4: " + err);
     // the state the host was told about is the state the engine reads
@@ -218,9 +223,27 @@ Status Ds4Model::decode(const Step& step, StepOut& out) {
 
 int Ds4Model::read_chunk() const { return p_->bound ? p_->engine.prompt_chunk() : 0; }
 
-uint64_t Ds4Model::give_way(int dev, uint64_t bytes) { return dev == p_->engine_dev() ? p_->room.give(bytes) : 0; }
+uint64_t Ds4Model::give_way(int dev, uint64_t bytes) {
+    if (dev != p_->engine_dev()) return 0;
+    // (DS4_HOST_GIVE_WAY unit 2 step 5) CacheRoom first - the room the plan left the conversations free from the
+    // load, no expert moving - then the engine's experts: host_give takes the tail's granules and hands them to the
+    // driver for whatever CacheRoom could not cover.  The give-way answers the first card only (unit 5 covers
+    // several), and that is the engine's device 0 (it loads cfg.devices in order).  Off without the engine's take
+    // (DS4_HOST_GIVE_WAY, Options::host_take_bytes): host_give answers 0 and this is the CacheRoom alone, as before.
+    uint64_t moved = p_->room.give(bytes);
+    if (moved < bytes) moved += p_->engine.host_give(0, bytes - moved);
+    return moved;
+}
 
-uint64_t Ds4Model::take_back(int dev, uint64_t bytes) { return dev == p_->engine_dev() ? p_->room.take(bytes) : 0; }
+uint64_t Ds4Model::take_back(int dev, uint64_t bytes) {
+    if (dev != p_->engine_dev()) return 0;
+    // (DS4_HOST_GIVE_WAY unit 2 step 5) The other way round: the engine's experts first (host_take makes the given
+    // granules again and gives them back to the tail, the experts to VRAM), then CacheRoom (the room the
+    // conversations hand back regrown to at most the load's).
+    uint64_t taken = p_->engine.host_take(0, bytes);
+    if (taken < bytes) taken += p_->room.take(bytes - taken);
+    return taken;
+}
 
 int64_t Ds4Model::expert_ram_held() const { return p_->bound ? (int64_t) p_->engine.host_use().ram_experts : -1; }
 void Ds4Model::set_stop_flag(const std::atomic<bool>* flag) { p_->stop = flag; }
