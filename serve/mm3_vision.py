@@ -124,6 +124,26 @@ def prepare(data: bytes, g: Geometry) -> Picture:
     return Picture(a.tobytes(), w, h, (h // g.factor) * (w // g.factor))
 
 
+def expand_ids(ids: list[int], pictures: list[Picture], g: Geometry) -> tuple[list[int], list[int]]:
+    """Each image token of the rendered prompt (the template's ]<]image[>[, in order) -> its picture's span;
+    -> (ids, the positions of the spans' first image tokens)."""
+    out, starts, k = [], [], 0
+    for t in ids:
+        if t == g.image_token:
+            if k >= len(pictures):
+                raise ValueError("the prompt and its images do not match")
+            out.append(g.image_start)
+            starts.append(len(out))
+            out += [g.image_token] * pictures[k].n
+            out.append(g.image_end)
+            k += 1
+        else:
+            out.append(t)
+    if k != len(pictures):
+        raise ValueError("the prompt and its images do not match")
+    return out, starts
+
+
 class Vision:
     """The server's side of maya-mm3's pictures: the resize (cached by the picture's bytes: a conversation sends its
     pictures with every turn) and the GENI file.  Shaped like serve.ds4_vision.Vision where the Service uses it."""
@@ -155,24 +175,7 @@ class Vision:
             return pic
 
     def expand(self, ids: list[int], pictures: list[Picture]) -> tuple[list[int], list[int]]:
-        """Each image token of the rendered prompt (the template's ]<]image[>[, in order) -> its picture's span;
-        -> (ids, the positions of the spans' first image tokens)."""
-        g = self.g
-        out, starts, k = [], [], 0
-        for t in ids:
-            if t == g.image_token:
-                if k >= len(pictures):
-                    raise ValueError("the prompt and its images do not match")
-                out.append(g.image_start)
-                starts.append(len(out))
-                out += [g.image_token] * pictures[k].n
-                out.append(g.image_end)
-                k += 1
-            else:
-                out.append(t)
-        if k != len(pictures):
-            raise ValueError("the prompt and its images do not match")
-        return out, starts
+        return expand_ids(ids, pictures, self.g)
 
     def write(self, path: Path, pictures: list[Picture], starts: list[int]) -> Path:
         with open(path, "wb") as f:
