@@ -11,6 +11,11 @@
 //                          (RowLevel).  Per cell and not in meta, as a rollback takes meta back but not the rows; named
 //                          for the context, as the YaRN factor is context / trained context
 //   meta        fixed      host: the positions the recurrent state stands at (StateMeta)
+//
+// With a drafter (the pack carries the MTP block, the config wants one and the head card has room for it) two more
+// parts, on the block's card - the last of the split, where the engine loads it (ling-draft-144 step 1):
+//   mtp_kv      per cell   the MTP block's own K/V: its lat rows then its k_pe rows, one run a cell
+//   mtp_h       fixed      the ring of hidden rows its step reads (kMtpRing rows of n_embd floats), a chat's own
 #pragma once
 
 #include "ling_gguf.hpp"
@@ -33,6 +38,7 @@ inline constexpr const char* kArchitecture = "bailingmoe3";
 inline constexpr int kWindow = 4;          // ling::Model::kMaxWin: its buffers hold a window of four
 inline constexpr int kPrefillBatch = 32;   // ling::Model::kPfBatch: experts a prompt stage buffer holds
 inline constexpr int kPmapRing = 8;        // ling::Model::kPfPmapRing
+inline constexpr int kMtpRing = 256;       // ling::Model::MtpWeights::kRing: the hidden ring's rows
 
 enum RowLevel : uint8_t { kPlain = 0, kYarn = 1, kMixed = 2 };   // kMixed: a call failed while it turned the rows
 
@@ -48,6 +54,14 @@ struct LayerFacts {
     std::string quant;    // its gate/up/down types
 };
 
+// The MTP (drafter) block: the block next after the trunk's (blk.<n_layers>), when the pack carries one.  Priced
+// as the trunk's layers are (ling-draft-144 step 1).
+struct MtpFacts {
+    bool present = false;      // nextn_predict_layers >= 1 and the block's tensors are in the file
+    uint64_t dense = 0, slack = 0, blob = 0;
+    std::string quant;
+};
+
 struct Facts {
     ::ling::Config c;
     std::string name;
@@ -55,6 +69,7 @@ struct Facts {
     uint64_t emb = 0, head = 0;    // token_embd; output_norm + output
     uint64_t max_blob = 0;
     std::vector<LayerFacts> layers;
+    MtpFacts mtp;
 };
 
 // One allocation's rounding (host_plan.hpp's alloc_slack: whole 2 MiB pages from 1 MiB on).
@@ -87,6 +102,9 @@ inline Facts read_facts(const std::string& path) {
     f.layers.resize((size_t) f.c.n_layers);
     std::vector<uint64_t> role((size_t) f.c.n_layers * 3, 0);
     std::vector<std::string> types((size_t) f.c.n_layers * 3);
+    std::vector<uint64_t> mtp_role(3, 0);
+    std::vector<std::string> mtp_types(3);
+    bool mtp_seen = false;
     for (const maya::TensorInfo& t : g.tensors()) {
         if (t.name == "token_embd.weight") {
             if (t.shape.size() != 2) throw std::runtime_error("GGUF: unexpected token_embd shape");
@@ -100,20 +118,29 @@ inline Facts read_facts(const std::string& path) {
         }
         if (t.name.rfind("blk.", 0) != 0) continue;
         const int il = std::stoi(t.name.substr(4));
-        if (il < 0 || il >= f.c.n_layers) continue;   // the drafter's block: not loaded here
-        LayerFacts& l = f.layers[(size_t) il];
+        if (il < 0 || il > f.c.n_layers) continue;
+        const bool mtp = il == f.c.n_layers;   // the drafter's block, next after the trunk's
+        if (mtp && f.c.n_nextn < 1) continue;
+        LayerFacts* l = mtp ? nullptr : &f.layers[(size_t) il];
         const char* names[3] = {"ffn_gate_exps.", "ffn_up_exps.", "ffn_down_exps."};
         int r = -1;
         for (int k = 0; k < 3; ++k)
             if (t.name.find(names[k]) != std::string::npos) r = k;
         if (r >= 0) {
-            role[(size_t) il * 3 + (size_t) r] = ::ling::tensor_bytes(t) / (uint64_t) std::max(1, f.c.n_expert);
-            types[(size_t) il * 3 + (size_t) r] = t.type_name();
+            uint64_t& slot = mtp ? mtp_role[(size_t) r] : role[(size_t) il * 3 + (size_t) r];
+            slot = ::ling::tensor_bytes(t) / (uint64_t) std::max(1, f.c.n_expert);
+            (mtp ? mtp_types[(size_t) r] : types[(size_t) il * 3 + (size_t) r]) = t.type_name();
             continue;
         }
         const uint64_t b = dense_bytes(t);
-        l.dense += b;
-        l.slack += round_up(b);
+        if (mtp) {
+            mtp_seen = true;
+            f.mtp.dense += b;
+            f.mtp.slack += round_up(b);
+        } else {
+            l->dense += b;
+            l->slack += round_up(b);
+        }
     }
     if (f.vocab <= 0 || f.head == 0) throw std::runtime_error("GGUF: no token_embd / output tensor in " + path);
     for (int il = 0; il < f.c.n_layers; ++il) {
@@ -126,6 +153,14 @@ inline Facts read_facts(const std::string& path) {
         const std::string* q = &types[(size_t) il * 3];
         l.quant = q[0] == q[1] && q[1] == q[2] ? q[0] : q[0] + "/" + q[1] + "/" + q[2];
         f.max_blob = std::max(f.max_blob, l.blob);
+    }
+    if (mtp_seen && mtp_role[0] && mtp_role[1] && mtp_role[2]) {
+        f.mtp.present = true;
+        f.mtp.blob = align256(align256(align256(mtp_role[0]) + mtp_role[1]) + mtp_role[2]);
+        f.mtp.quant = mtp_types[0] == mtp_types[1] && mtp_types[1] == mtp_types[2] ? mtp_types[0]
+                                                                                    : mtp_types[0] + "/" + mtp_types[1] +
+                                                                                          "/" + mtp_types[2];
+        f.max_blob = std::max(f.max_blob, f.mtp.blob);
     }
     return f;
 }
@@ -166,6 +201,17 @@ inline uint64_t lat_row_bytes(const ::ling::Config& c, bool q8) {
     return q8 ? (uint64_t) c.kv_lora + (uint64_t) (c.kv_lora / 32) * 2 : (uint64_t) c.kv_lora * 2;
 }
 
+// The drafter's own buffers on the block's card (ling::Model's MtpWeights): the embedding row it builds, the two
+// quantised halves of it, the ring of hidden rows and the row it hands the output head, and the small ones.
+inline uint64_t mtp_work_bytes(const ::ling::Config& c) {
+    const uint64_t E = c.n_embd;
+    return E * 4 + 2 * E + (2 * E / 32) * 4 + (uint64_t) kMtpRing * E * 4 + E * 4 + (256 << 10);
+}
+
+// The MTP block's K/V: its lat rows then its k_pe rows, one part of two runs (StatePart::blocks 2).
+inline uint64_t mtp_row_bytes(const ::ling::Config& c, bool q8) { return lat_row_bytes(c, q8) + (uint64_t) c.n_rot * 2; }
+inline uint64_t mtp_ring_bytes(const ::ling::Config& c) { return (uint64_t) kMtpRing * c.n_embd * 4; }
+
 // Where the parts stand in ModelSpec::state (-1: none); `meta` is the last part.
 struct PartIndex {
     struct Card {
@@ -174,10 +220,12 @@ struct PartIndex {
     std::vector<Card> cards;
     std::vector<int> lat;   // per layer
     int rope = -1, meta = -1;
+    int mtp_kv = -1, mtp_h = -1;   // the drafter's two parts (-1: no drafter)
 };
 
 inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::vector<LayerRange>& split,
-                                          const std::vector<int>& devices, bool q8, int64_t ctx, PartIndex* index = nullptr) {
+                                          const std::vector<int>& devices, bool q8, int64_t ctx, PartIndex* index = nullptr,
+                                          bool drafter = false) {
     std::vector<StatePart> out;
     PartIndex ix;
     ix.lat.assign((size_t) c.n_layers, -1);
@@ -212,6 +260,26 @@ inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::ve
             at.kda = (int) out.size(), out.push_back(kda);
         }
         ix.cards.push_back(at);
+    }
+    if (drafter) {
+        // The drafter's two parts, on the block's card: the last of the split, where the engine loads the block.
+        // Its K/V is one run a cell - the lat rows then the k_pe rows (the store moves a region run by run, and the
+        // two rows are not of one size, so they are not two runs).
+        const int dev = devices.empty() ? kAnyDevice : devices.back();
+        StatePart kv;
+        kv.name = "mtp_kv";
+        kv.tiers = Tier::vram;
+        kv.layers = {c.n_layers, c.n_layers + 1};
+        kv.dev = dev;
+        kv.bytes_per_cell = mtp_row_bytes(c, q8);
+        ix.mtp_kv = (int) out.size(), out.push_back(kv);
+        StatePart h;
+        h.name = "mtp_h";
+        h.tiers = Tier::vram;
+        h.layers = {c.n_layers, c.n_layers + 1};
+        h.dev = dev;
+        h.fixed_bytes = mtp_ring_bytes(c);
+        ix.mtp_h = (int) out.size(), out.push_back(h);
     }
     if (ctx > c.ctx_train) {
         StatePart r;
@@ -260,6 +328,32 @@ inline std::string layer_states(const ::ling::Config& c, const std::vector<Layer
         const PartRegion& r = kv.parts[(size_t) ix.rope].host;
         if (!r.base || r.cells < end) return "ling: the rope levels' region is short";
     }
+    return {};
+}
+
+// The drafter's two regions of one conversation: the MTP block's K/V (its lat rows then its k_pe rows, one run a
+// cell) and its ring of hidden rows.  `end`: the positions the call writes; `lat_row` / `ring`: the sizes the
+// family declared.  Empty: the family declared no drafter, or a region is short.
+struct DrafterState {
+    uint8_t* lat = nullptr;
+    uint16_t* k_pe = nullptr;
+    float* hring = nullptr;
+};
+
+inline std::string drafter_states(const PartIndex& ix, const KvView& kv, int64_t end, uint64_t lat_row, uint64_t ring,
+                                  DrafterState* out) {
+    *out = {};
+    if (ix.mtp_kv < 0 || ix.mtp_h < 0) return "ling: this conversation has no drafter's parts";
+    if ((int) kv.parts.size() != ix.meta + 1) return "ling: the conversation's parts are not this family's";
+    const PartView& a = kv.parts[(size_t) ix.mtp_kv];
+    const PartRegion& r = kv.parts[(size_t) ix.mtp_h].vram;
+    if (!a.vram.base || a.vram.cells < end)
+        return "ling: the drafter's K/V region holds " + std::to_string(a.vram.cells) + " cells, the call needs " +
+               std::to_string(end);
+    if (!r.base || r.bytes < ring) return "ling: the drafter's ring of hidden rows is short";
+    out->lat = (uint8_t*) a.vram.base;
+    out->k_pe = (uint16_t*) ((uint8_t*) a.vram.base + lat_row);
+    out->hring = (float*) r.base;
     return {};
 }
 
@@ -357,8 +451,19 @@ struct Shape {
     int64_t ctx = 0;
     int chunk = 0;
     bool q8 = false;   // the K/V rows' format
+    bool drafter = false;   // the MTP block loads and drafts (make_shape's rule)
+    uint64_t head_room = 0;   // the head card's VRAM less its dense weights (0: the topology does not describe it)
 };
 inline constexpr int64_t kMaxContext = 1 << 20;   // the longest saguaro-ling is offered with (families/ling.py CONTEXTS)
+
+// The drafter on: the pack carries the MTP block, the config wants one (the host's usual switch, ModelConfig::drafter)
+// and the head card has room for the block beside the trunk's.  A card the topology does not describe is taken at its
+// word - the planner refuses a plan whose bytes do not fit (ling-draft-144 step 4).
+inline bool drafter_on(const Facts& f, const ModelConfig& cfg, uint64_t head_room) {
+    if (!f.mtp.present || !cfg.drafter) return false;
+    const uint64_t need = f.mtp.dense + f.mtp.slack + mtp_work_bytes(f.c);
+    return head_room == 0 || head_room >= need;
+}
 
 inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out) {
     Shape s;
@@ -377,7 +482,7 @@ inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out
     const int moe = std::max(0, f.c.n_layers - f.c.n_dense_lead);
     if ((int) s.devices.size() > std::max(1, moe)) return "ling: more cards than MoE layers";
     s.split = split_layers(f.c, (int) s.devices.size());
-    uint64_t room = 0;
+    uint64_t room = 0, head_left = 0;
     for (size_t i = 0; i < s.devices.size(); ++i) {
         uint64_t dense = (i == 0 ? f.emb : 0) + (i + 1 == s.devices.size() ? f.head : 0), vram = 0;
         for (int il = s.split[i].begin; il < s.split[i].end; ++il) dense += f.layers[(size_t) il].dense;
@@ -385,9 +490,12 @@ inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out
             if (d.id == s.devices[i]) vram = d.vram_bytes;
         if (vram == 0) continue;
         const uint64_t left = vram > dense ? vram - dense : 1;
+        if (i + 1 == s.devices.size()) head_left = left;
         room = room == 0 ? left : std::min(room, left);
     }
     s.chunk = prefill_chunk(room, s.ctx);
+    s.head_room = head_left;
+    s.drafter = drafter_on(f, cfg, head_left);
     *out = std::move(s);
     return {};
 }
@@ -396,7 +504,7 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
     Placement p;
     const int n = (int) s.devices.size();
     p.layout = n == 1 ? "single" : "layer-split";
-    for (int i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         const LayerRange r = s.split[(size_t) i];
         const StageShape sh = stage_shape(f.c, r);
         const bool last = i + 1 == n;
@@ -413,8 +521,13 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
             d.weight_bytes += f.layers[(size_t) il].dense;
             d.slack_bytes += f.layers[(size_t) il].slack;
         }
+        if (last && s.drafter) {   // (the MTP block loads on the last card, as the engine does it)
+            d.weight_bytes += f.mtp.dense;
+            d.work_bytes += mtp_work_bytes(f.c);
+            d.slack_bytes += f.mtp.slack;
+        }
         const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx);
-        d.work_bytes = w.sum;
+        d.work_bytes += w.sum;
         d.slack_bytes += w.slack + (uint64_t) sh.moe * (2ull << 20);   // (the expert pool: each layer's run on whole granules)
 #if defined(MAYA_USE_HIP)
         d.scratch_bytes = late_bytes(cfg.parallel, true);
@@ -425,11 +538,17 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
         d.cache_slot_bytes = f.max_blob;
         d.cache_slots = (int64_t) sh.moe * f.c.n_expert;
         d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c);
+        if (last && s.drafter) {   // (after the block's share: the cache's own counts)
+            d.cache_slot_bytes = std::max(d.cache_slot_bytes, f.mtp.blob);
+            d.cache_slots += f.c.n_expert;
+            d.cache_min_slots += pool_floor(f.c);
+        }
         p.devices.push_back(d);
     }
     p.logits_dev = s.devices.back();
     p.notes.push_back("ling: prompt chunks of " + std::to_string(s.chunk) + ", " + (s.q8 ? "INT8" : "FP16") + " K/V" +
-                      (s.ctx > f.c.ctx_train ? ", YaRN once a chat passes " + std::to_string(f.c.ctx_train) : "") + ", no drafter");
+                      (s.ctx > f.c.ctx_train ? ", YaRN once a chat passes " + std::to_string(f.c.ctx_train) : "") +
+                      (s.drafter ? ", the MTP block drafts" : ", no drafter"));
     // the copies of the experts outside VRAM, whole layers; what the plan does not grant is read from the drive
     for (const LayerFacts& l : f.layers) p.expert_ram_bytes += l.blob * (uint64_t) f.c.n_expert;
     p.expert_ram_whole = true;
@@ -468,6 +587,7 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     s.must.push_back({"head", f.head, "", {0, 0}});
     Shape sh;
     const std::string why = make_shape(f, cfg, &sh);
+    if (sh.drafter) s.caps.drafts = {DraftKind::mtp};
     if (!why.empty()) {
         s.state = state_parts(f.c, split_layers(f.c, 1), {}, false, f.c.ctx_train);
         s.placement = Placement{};
@@ -475,7 +595,7 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
         s.placement->notes.push_back(why);
         return s;
     }
-    s.state = state_parts(f.c, sh.split, sh.devices, sh.q8, sh.ctx);
+    s.state = state_parts(f.c, sh.split, sh.devices, sh.q8, sh.ctx, nullptr, sh.drafter);
     s.placement = placement_of(f, sh, cfg);
     return s;
 }
