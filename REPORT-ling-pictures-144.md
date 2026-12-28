@@ -11,12 +11,12 @@ the merged state). `ref/RULES.md` binds.
 - **b0181e1db1** - the C++ half: `src/ling/ling_vision.cu`'s tower behind `vision::Tower`. New
   `models/ling/ling_vision_host.hpp`: `vision_geometry` / `vision_facts` (the `clip.vision.*` keys read
   without a GPU build) and `LingTower` - the engine's own `ling::VisionTower` as a `vision::Tower`, the
-  in-host shape `models/nemochonk/model/nc_vision.hpp`'s `NcTower` follows. `models/ling/ling_host.cu`:
+  in-host shape `models/nemochonk/model/nc_vision.hpp:28`'s `NcTower` follows. `models/ling/ling_host.cu`:
   `encode` (the IMG1 blob, one SVE1 record per picture), `place()` (R1's order,
-  `models/qfn/qfn_tower.cpp:99-112`), `set_pictures` (the read's `PictureRows` become the engine's
-  `Images`), and `run()` applying `host_mrope(meta.reserved[0])` after every `host_bind` (the
-  conversation's M-RoPE delta rides the state). `models/ling/ling_spec.hpp`: `describe()`'s vision fact.
-  Nothing of the old program's serve loop is called or wrapped.
+  `models/qfn/qfn_tower.cpp:99-112`, `models/glimmer/vision/glm_tower.cpp:53-69`), `set_pictures` (the
+  read's `PictureRows` become the engine's `Images`), and `run()` applying `host_mrope(meta.reserved[0])`
+  after every `host_bind` (the conversation's M-RoPE delta rides the state). `models/ling/ling_spec.hpp`:
+  `describe()`'s vision fact.  Nothing of the old program's serve loop is called or wrapped.
 - **4dfe0c175b** - the C++ test: `ling_spec_test`'s `mmproj()` writer, `vision()` and `describe()`'s
   vision fact, and `store_round`'s `reserved[0]` ride. The check that fails without the change, shown
   and recorded there: the vision fact's condition taken out of `describe()` -> the images/peak lines
