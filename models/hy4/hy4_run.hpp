@@ -102,4 +102,29 @@ Status run_rows(Engine& engine, const ::hy4::StateShape& shape, std::span<const 
     return {};
 }
 
+// (unit 4, design 6.4) the give-way's family half over the engine: a card's ask goes to the engine's expert blocks
+// (give_way_to) - only for this family's one card, and only with the switch on (SAGUARO_HY4_GIVE_WAY; off: 0, the
+// defaults as before).  take_back_to is the quiet point's regrown slots (the engine takes whole blocks back, at most
+// the load's count).  quiet_to is the loop's idle point: answered counts the routes of the rows fed (no drafts on
+// this path, so every row fed is kept) and idle moves the experts in VRAM to what the scores call for - the only
+// place it moves them, so an answer runs on one placement.  Templates over the engine: the CPU test runs them with
+// a made-up one (FakeEngine).
+template <class Engine>
+uint64_t give_way_to(Engine& engine, int card, int dev, uint64_t bytes, bool on) {
+    if (!on || dev != card) return 0;
+    return engine.give_vram(dev, bytes);
+}
+
+template <class Engine>
+uint64_t take_back_to(Engine& engine, int card, int dev, uint64_t bytes, bool on) {
+    if (!on || dev != card) return 0;
+    return engine.take_vram(dev, bytes);
+}
+
+template <class Engine>
+void quiet_to(Engine& engine) {
+    engine.answered(-1);
+    engine.idle();
+}
+
 }  // namespace saguaro::model::hy4fam
