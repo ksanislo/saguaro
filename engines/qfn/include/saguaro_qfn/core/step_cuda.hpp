@@ -86,9 +86,9 @@ public:
     bool window_commit(void* w, int n_keep, std::string& err) override;
     bool window_copy_logits(void* w, int t, float* host) override;
     const float* window_logits_row(void* w, int t) override;
-    bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
+    bool window_run_rows(void* w, int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                          std::string& err) override;
-    bool window_commit_rows(void* w, const int* keep, std::string& err) override;
+    bool window_commit_rows(void* w, int key, const int* keep, std::string& err) override;
 
     // -- the prompt read (the host's Prefill) --
     bool window_ensure(const ModelGeometry& g, SessionState& ss, int64_t max_cells, std::string& err) override;

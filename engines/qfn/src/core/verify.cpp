@@ -107,9 +107,6 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
 bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& ss, std::string& err);
-bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
-                     std::string& err);
-bool window_commit_rows(void* w, const int* keep, std::string& err);
 const float* window_logits_row(void* w, int t);
 }  // namespace strata::metal_engine
 #include "saguaro_qfn/gpu/runtime.hpp"            // host_view: the penalty rows' CPU address (unified memory)
@@ -5543,10 +5540,9 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
         last_pos_b_[t] = pos[t];
         last_tokens_[t] = tokens[t];
     }
-    (void) hbase;
-    if (!strata::core::model_step().window_run_rows(metal_, rows, S, tokens, pos, b_out_, err)) return false;
+    if (!strata::core::model_step().window_run_rows(metal_, hbase, rows, S, tokens, pos, b_out_, err)) return false;
     if (!metal_sample_rows(S, rows, tokens, pos, err)) return false;   // (before the commit: the rows' picks are final)
-    if (!defer && !strata::core::model_step().window_commit_rows(metal_, nullptr, err)) return false;
+    if (!defer && !strata::core::model_step().window_commit_rows(metal_, hbase, nullptr, err)) return false;
     b_ar_.store(ar_on(), std::memory_order_relaxed);   // #9342: the verdict this window ran with (batch_serve's reads keep the shape)
     b_running_ = true;
     return true;
@@ -5866,13 +5862,8 @@ bool Verifier::slot_settle(int slot, std::string& err) {
 bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
 #if defined(SAGUARO_GPU_METAL)
     // the window ran (batch_launch_rows above, defer: its commit waited for this verdict): the accepted prefix per
-    // slot, each slot's GDN fold run at the start of its next window.  hbase names no Metal window - the engine
-    // holds the last one's groups - and last_batch_ says whether one is still uncommitted
-    (void) hbase;
-    if (!last_batch_) return true;
-    if (!strata::core::model_step().window_commit_rows(metal_, keep, err)) return false;
-    last_batch_ = false;
-    return true;
+    // slot, each slot's GDN fold run at the start of its next window
+    return strata::core::model_step().window_commit_rows(metal_, hbase, keep, err);
 #endif
     auto it = dwin_.find(hbase);
     if (it == dwin_.end()) return true;

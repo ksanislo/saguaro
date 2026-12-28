@@ -118,9 +118,10 @@ public:
     virtual bool window_commit(void* w, int n_keep, std::string& err) = 0;
     virtual bool window_copy_logits(void* w, int t, float* host) = 0;
     virtual const float* window_logits_row(void* w, int t) = 0;
-    virtual bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos,
+    // `key`: the window's name for its commit; several windows may wait for theirs
+    virtual bool window_run_rows(void* w, int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos,
                                  int32_t* out, std::string& err) = 0;
-    virtual bool window_commit_rows(void* w, const int* keep, std::string& err) = 0;
+    virtual bool window_commit_rows(void* w, int key, const int* keep, std::string& err) = 0;
     // The model host: `ss`'s slot works on the memory `ss` points at, `cells` cells of it.  `fresh`: another state stands
     // there than the slot last saw; `clear`: a new sequence, the state is zeroed.  settle: the memory holds the whole state.
     virtual bool window_slot_adopt(void* /*w*/, SessionState& /*ss*/, int64_t /*cells*/, bool /*fresh*/, bool /*clear*/, std::string& /*err*/) { return true; }

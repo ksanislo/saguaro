@@ -146,7 +146,7 @@ public:
                               &st.stages[i]->ss});
         room_note("before the chats' seats");
         if (!seats_.init(*st.g, stages, parts, seats, st.options->max_context, err)) return false;
-        seats_.works_beside = kOneOpenWindow;
+        seats_.works_beside = kWorksOnCopies;
 #if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
         seats_.grows = [this] { (void) pipe_.drain(); };   // (a map and its zero fill go behind the steps' commands on AMD)
 #endif

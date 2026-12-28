@@ -82,14 +82,14 @@ const float* CudaStep::window_logits_row(void* /*w*/, int /*t*/) {
     // shared code the copy, as verify.cpp's CUDA arms do.
     return nullptr;
 }
-bool CudaStep::window_run_rows(void* /*w*/, const int* /*slot*/, int /*S*/, const int32_t* /*tokens*/,
+bool CudaStep::window_run_rows(void* /*w*/, int /*key*/, const int* /*slot*/, int /*S*/, const int32_t* /*tokens*/,
                                const int64_t* /*pos*/, int32_t* /*out*/, std::string& err) {
     // SEAT: the batch windows (one row per slot) are the host's own graph set (verify.cpp's batch paths), not a
     // Verifier method - the seam's signature carries the slots and positions the host's batch binding owns.
     err = kSeat;
     return false;
 }
-bool CudaStep::window_commit_rows(void* /*w*/, const int* /*keep*/, std::string& err) {
+bool CudaStep::window_commit_rows(void* /*w*/, int /*key*/, const int* /*keep*/, std::string& err) {
     err = kSeat;   // as window_commit: the batch windows' commit is the host's own
     return false;
 }

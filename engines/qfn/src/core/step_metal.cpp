@@ -39,9 +39,9 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
 bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& ss, std::string& err);
-bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
+bool window_run_rows(void* w, int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                      std::string& err);
-bool window_commit_rows(void* w, const int* keep, std::string& err);
+bool window_commit_rows(void* w, int key, const int* keep, std::string& err);
 bool window_slot_adopt(void* w, strata::core::SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err);
 bool window_slot_settle(void* w, const strata::core::SessionState& ss, std::string& err);
 const float* window_logits_row(void* w, int t);
@@ -112,12 +112,12 @@ bool MetalStep::window_copy_logits(void* w, int t, float* host) {
     return strata::metal_engine::window_copy_logits(w, t, host);
 }
 const float* MetalStep::window_logits_row(void* w, int t) { return strata::metal_engine::window_logits_row(w, t); }
-bool MetalStep::window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos,
+bool MetalStep::window_run_rows(void* w, int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos,
                                 int32_t* out, std::string& err) {
-    return strata::metal_engine::window_run_rows(w, slot, S, tokens, pos, out, err);
+    return strata::metal_engine::window_run_rows(w, key, slot, S, tokens, pos, out, err);
 }
-bool MetalStep::window_commit_rows(void* w, const int* keep, std::string& err) {
-    return strata::metal_engine::window_commit_rows(w, keep, err);
+bool MetalStep::window_commit_rows(void* w, int key, const int* keep, std::string& err) {
+    return strata::metal_engine::window_commit_rows(w, key, keep, err);
 }
 bool MetalStep::window_slot_adopt(void* w, SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err) {
     return strata::metal_engine::window_slot_adopt(w, ss, cells, fresh, clear, err);

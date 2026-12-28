@@ -38,9 +38,9 @@ public:
     bool window_commit(void* w, int n_keep, std::string& err) override;
     bool window_copy_logits(void* w, int t, float* host) override;
     const float* window_logits_row(void* w, int t) override;
-    bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
+    bool window_run_rows(void* w, int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                          std::string& err) override;
-    bool window_commit_rows(void* w, const int* keep, std::string& err) override;
+    bool window_commit_rows(void* w, int key, const int* keep, std::string& err) override;
     bool window_slot_adopt(void* w, SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err) override;
     bool window_slot_settle(void* w, const SessionState& ss, std::string& err) override;
 
