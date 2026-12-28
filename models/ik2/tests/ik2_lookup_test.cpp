@@ -31,7 +31,8 @@ static Status one_round(fam::LookupDrafter& d, uint64_t conv, std::span<const in
     q.row.conv = conv;
     q.anchor = anchor;
     q.max_drafts = max_drafts;
-    q.text = text;
+    q.text = text.first(text.size() - 1);   // (as the host gives it: the tokens before the anchor)
+    expect(text.back() == anchor, "the text here ends with the anchor");
     q.request = conv;
     spec::DraftOut out{tok, {}, n, stride, nullptr};
     return d.propose(std::span<const spec::DraftReq>(&q, 1), out);
@@ -71,8 +72,8 @@ static void check_lookup() {
         std::vector<int> nn(2, -1);
         const std::vector<int32_t> a = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3}, b = {11, 12, 13, 14, 15, 16, 17, 18, 11, 12, 13};
         spec::DraftReq q[2];
-        q[0].row.conv = 10, q[0].anchor = 3, q[0].max_drafts = 7, q[0].text = a;
-        q[1].row.conv = 11, q[1].anchor = 13, q[1].max_drafts = 7, q[1].text = b;
+        q[0].row.conv = 10, q[0].anchor = 3, q[0].max_drafts = 7, q[0].text = std::span<const int32_t>(a).first(a.size() - 1);
+        q[1].row.conv = 11, q[1].anchor = 13, q[1].max_drafts = 7, q[1].text = std::span<const int32_t>(b).first(b.size() - 1);
         spec::DraftOut out{t, {}, nn, 8, nullptr};
         expect(d.propose(std::span<const spec::DraftReq>(q, 2), out).ok, "two conversations in one call");
         expect(nn[0] == 7 && t[0] == 4 && nn[1] == 7 && t[8] == 14, "each conversation's own continuation");
@@ -137,7 +138,7 @@ static void check_wiring(const std::string& path) {
         std::vector<int32_t> t2(8, -1);
         std::vector<int> n2(1, -1);
         spec::DraftReq q;
-        q.row.conv = 1, q.anchor = 3, q.max_drafts = 7, q.text = hist;
+        q.row.conv = 1, q.anchor = 3, q.max_drafts = 7, q.text = std::span<const int32_t>(hist).first(hist.size() - 1);
         spec::DraftOut out{t2, {}, n2, 8, nullptr};
         expect(m->drafter()->propose(std::span<const spec::DraftReq>(&q, 1), out).ok && n2[0] == n[0] &&
                    std::equal(tok.begin(), tok.begin() + n[0], t2.begin()),
