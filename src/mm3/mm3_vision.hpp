@@ -113,6 +113,12 @@ inline size_t vision_room(const VisionGeo& g, size_t N) {
 }
 inline size_t vision_room_max(const VisionGeo& g) { return vision_room(g, (size_t) g.max_patches()); }
 
+// The rows the largest picture the tower reads carries (Vision::tokens' rule: sides multiples of the factor,
+// at most max_pixels pixels): max_pixels / factor^2 - the plan's tokens_per_picture and the tower's own answer.
+inline int64_t vision_tokens_per_picture(const VisionGeo& g) {
+    return (int64_t) g.max_pixels / ((int64_t) g.factor() * g.factor());
+}
+
 class Vision {
 public:
     Vision();

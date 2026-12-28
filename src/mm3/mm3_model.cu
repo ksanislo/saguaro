@@ -5659,6 +5659,11 @@ const VisionGeo* Model::vision() const {
     return p->vis ? &p->vis->geo() : nullptr;
 }
 
+Vision* Model::vision_tower() {
+    if (tpe) return nullptr;   // (the tp path's tower: the host's seat does not use it - mm3-pictures-144 unit 4)
+    return p->vis.get();
+}
+
 bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err) {
     if (tpe) return tpe->encode_image(rgb, width, height, rows, err);
     if (!p->vis) {
