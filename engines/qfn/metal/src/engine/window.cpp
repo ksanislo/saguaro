@@ -3922,6 +3922,13 @@ bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fres
         }
         for (size_t i = 0; i < x->gst.size(); ++i) host_slot_load_hist(z, x->gdn, i, x->ghist[0][i].ptr);
         for (size_t j = 0; j < x->tail.size(); ++j) host_slot_load_tail(x->ptail[j], x->pdead[j], x->tail[j].as<float>(), x->dead[j].as<float>());
+    } else {   // the same memory, longer or shorter in place: the views' lengths follow
+        const size_t C = (size_t) cells;
+        for (size_t j = 0; j < x->kq.size(); ++j) {
+            x->kq[j].bytes = x->vq[j].bytes = C * 512;
+            x->ksc[j].bytes = x->vsc[j].bytes = C * 16;
+            x->pooled[j].bytes = C / 4 * 512;
+        }
     }
     x->cap = x->used = cells;
     tables_fit();
