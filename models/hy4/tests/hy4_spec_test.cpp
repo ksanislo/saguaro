@@ -489,6 +489,156 @@ int main() {
         CHECK(en3.catch_calls == 1);
     }
 
+    // ---- unit 6's step 4: drafting beside several chats, after park and restore, after a give-way.  The drafter's
+    //  mark is each row's SeqView::mark (the Store carries it) and the book's tokens are keyed by conversation, so
+    //  one chat's turns never move another's; a restored conversation's mark stands at its fed's end, so the block's
+    //  gap is empty and the proposal needs no catch-up; and a give-way moves the engine's experts, not the chats'
+    //  state.  Each of these fails without step 2's change (the mark and the text riding the view, the book keyed by
+    //  conversation): a drafter that kept one mark or one token vector for all chats would mix them up here.
+    {
+        hf::Geometry geo;
+        std::string ge;
+        CHECK(hf::read_geometry((dir / "mtp").string(), geo, ge));
+        const ::hy4::StateShape sh = hf::state_shape(geo.pack.g, cfg.max_context, true);
+        const int64_t cells = 64;
+        // (one conversation's state: its own parts, tail and mark - filled in place so the row's mark pointer stays)
+        struct Conv {
+            std::vector<uint8_t> lat, pool, rings, hring, ml, mp, mr;
+            std::vector<int32_t> tail;
+            std::vector<sm::PartView> parts;
+            int32_t mark = 0;
+            sm::SeqView row;
+        };
+        auto fill = [&](Conv& c, uint64_t conv) {
+            c.lat.assign((size_t) 2 * cells * sh.latent_cell(), 0);
+            c.pool.assign((size_t) 2 * cells * sh.pool_cell(), 0);
+            c.rings.assign(sh.rings_bytes(), 0);
+            c.hring.assign(sh.hring_b, 0);
+            c.ml.assign((size_t) cells * sh.mtp_kv_b, 0);
+            c.mp.assign((size_t) cells * sh.mtp_pool_b, 0);
+            c.mr.assign(sh.mtp_ring_b, 0);
+            c.tail.assign(8, -1);
+            c.parts.assign((size_t) hf::parts_of(true), sm::PartView{});
+            c.parts[hf::kLatent].vram = {c.lat.data(), c.lat.size(), cells, 0};
+            c.parts[hf::kPool].vram = {c.pool.data(), c.pool.size(), cells, 0};
+            c.parts[hf::kRings].vram = {c.rings.data(), c.rings.size(), 0, 0};
+            c.parts[hf::kTail].host = {c.tail.data(), 32, 0};
+            c.parts[(size_t) hf::kParts + hf::kHring].vram = {c.hring.data(), c.hring.size(), 0, 0};
+            c.parts[(size_t) hf::kParts + hf::kMtpLatent].vram = {c.ml.data(), c.ml.size(), cells, 0};
+            c.parts[(size_t) hf::kParts + hf::kMtpPool].vram = {c.mp.data(), c.mp.size(), cells, 0};
+            c.parts[(size_t) hf::kParts + hf::kMtpRing].vram = {c.mr.data(), c.mr.size(), 0, 0};
+            c.mark = 0;
+            c.row.conv = conv;
+            c.row.kv.parts = c.parts;
+            c.row.mark = &c.mark;
+        };
+        Conv A, B;
+        fill(A, 7);
+        fill(B, 9);
+        FakeEngine en;
+        hf::DraftBook book;
+        hf::Hy4Drafter<FakeEngine> dr(&en, sh, 0, 3, book);
+        std::vector<int32_t> dtok(3, 0);
+        std::vector<float> dq(3, 1.0f);
+        std::vector<int> dn(1, 9);
+        sm::spec::DraftOut out{dtok, dq, dn, 3, nullptr};
+        // (beside several chats: A proposes at 5 over its tokens, then B proposes at 6 over its own - A's mark and
+        //  book stand, the book keyed by conversation)
+        const std::vector<int32_t> tA = {100, 101, 102, 103, 104};
+        const std::vector<int32_t> tB = {200, 201, 202, 203, 204, 205};
+        sm::spec::DraftReq qA;
+        qA.row = A.row;
+        qA.row.pos = 5;
+        qA.anchor = 105;
+        qA.max_drafts = 2;
+        qA.text = tA;
+        std::vector<sm::spec::DraftReq> rqA{qA};
+        CHECK(dr.propose(rqA, out).ok && out.n[0] == 2);
+        CHECK(A.mark == 6 && book.find(7) && book.find(7)->size() == 5);
+        sm::spec::DraftReq qB;
+        qB.row = B.row;
+        qB.row.pos = 6;
+        qB.anchor = 206;
+        qB.max_drafts = 2;
+        qB.text = tB;
+        std::vector<sm::spec::DraftReq> rqB{qB};
+        CHECK(dr.propose(rqB, out).ok && out.n[0] == 2);
+        CHECK(B.mark == 7 && book.find(9) && book.find(9)->size() == 6);
+        CHECK(A.mark == 6 && book.find(7) && book.find(7)->size() == 5);   // (A's turns stand through B's)
+        CHECK(en.mark_seen == 0 && en.text_seen == tB.data());             // (B's own - new, its tokens - rode the bind)
+        // (A's window, kept two of three: A's tail, book and mark follow to the kept end; B stands)
+        A.row.pos = 7;
+        const std::vector<int32_t> winA = {105, 1105, 1106};
+        std::vector<float> lgA((size_t) 3 * 1000, 0.0f);
+        CHECK(hf::run_window(en, sh, A.row, winA, lgA.data(), false, tA.data(), (int64_t) tA.size(), A.mark).ok);
+        hf::WindowLog logA;
+        logA.rows = {A.row};
+        logA.tokens = winA;
+        logA.width = 3;
+        const std::vector<int> keptA{2};
+        std::string ke;
+        CHECK(hf::keep_window(en, sh, logA, keptA, book, ke).ok);
+        CHECK(A.mark == 9 && book.find(7) && book.find(7)->size() == 7);   // (5 + the 2 kept cells)
+        CHECK(B.mark == 7 && book.find(9) && book.find(9)->size() == 6);   // (B untouched by A's keep)
+        CHECK(A.tail[7 % 8] == 105 && A.tail[8 % 8] == 1105);
+        // (A proposes again: its own mark (9) and tokens ride, not B's)
+        const std::vector<int32_t> tA2 = {100, 101, 102, 103, 104, 105, 1105, 1106, 2106};
+        qA.row = A.row;
+        qA.row.pos = 9;
+        qA.anchor = 2107;
+        qA.text = tA2;
+        rqA[0] = qA;
+        CHECK(dr.propose(rqA, out).ok && out.n[0] == 2);
+        CHECK(en.mark_seen == 9 && en.text_seen == tA2.data());   // (A's own, after B's turns)
+        CHECK(A.mark == 10 && B.mark == 7);
+        // (park and restore: a host restart with a fresh engine - the Store carried the mark to the fed's end, so the
+        //  block's gap is empty and the proposal needs no catch-up tokens)
+        FakeEngine en_r;
+        hf::DraftBook book_r;
+        hf::Hy4Drafter<FakeEngine> dr_r(&en_r, sh, 0, 3, book_r);
+        book_r.tokens_of(7) = tA2;
+        A.row.pos = 9;
+        A.mark = 9;   // (the Store's mark: at the fed's end)
+        qA.row = A.row;
+        qA.anchor = 2107;
+        qA.text = tA2;
+        std::vector<sm::spec::DraftReq> rqR{qA};
+        CHECK(dr_r.propose(rqR, out).ok && out.n[0] == 2);
+        CHECK(en_r.mark_seen == 9 && en_r.text_n_seen == 9 && en_r.draft_pos == 9);   // (the restored mark, the fed)
+        // (the restart that zeroes the mark: the gap is the whole context - the engine re-derives it from the trunk's
+        //  states and the fed's tokens; the drafter still proposes, carrying all of them)
+        FakeEngine en_z;
+        hf::DraftBook book_z;
+        hf::Hy4Drafter<FakeEngine> dr_z(&en_z, sh, 0, 3, book_z);
+        A.mark = 0;
+        qA.text = tA2;
+        std::vector<sm::spec::DraftReq> rqZ{qA};
+        CHECK(dr_z.propose(rqZ, out).ok && out.n[0] == 2);
+        CHECK(en_z.mark_seen == 0 && en_z.text_n_seen == 9);   // (the zeroed mark, the full fed)
+        // (a give-way: the experts give way to the chats' growth and take back at the quiet point - the chat's mark
+        //  and the book stand, and the next proposal is the conversation's own)
+        FakeEngine en_g;
+        hf::DraftBook book_g;
+        hf::Hy4Drafter<FakeEngine> dr_g(&en_g, sh, 0, 3, book_g);
+        A.mark = 0;
+        qA.row = A.row;
+        qA.row.pos = 5;
+        qA.anchor = 105;
+        qA.text = tA;
+        std::vector<sm::spec::DraftReq> rqG{qA};
+        CHECK(dr_g.propose(rqG, out).ok && out.n[0] == 2);
+        const int32_t mark_g = A.mark;   // (6: the drafter's mark before the give-way)
+        CHECK(hf::give_way_to(en_g, 0, 0, 1u << 20, true) == (1u << 20) && en_g.give_calls == 1);
+        CHECK(hf::take_back_to(en_g, 0, 0, 1u << 19, true) == (1u << 19) && en_g.take_calls == 1);
+        CHECK(A.mark == mark_g && book_g.find(7) && book_g.find(7)->size() == 5);   // (the give-way moved the experts)
+        qA.row = A.row;
+        qA.anchor = 1106;
+        qA.text = tA2;
+        rqG[0] = qA;
+        CHECK(dr_g.propose(rqG, out).ok && out.n[0] == 2);
+        CHECK(en_g.mark_seen == mark_g);   // (the conversation's own mark survived the give-way)
+    }
+
     // ---- the plan's figures
     {   // the card's buffers: the engine's sum (a number of its old in-class one), the first request's, 128 staging slots
         hf::Geometry geo;
