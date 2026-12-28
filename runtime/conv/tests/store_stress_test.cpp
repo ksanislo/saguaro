@@ -970,7 +970,10 @@ int main(int argc, char** argv) {
     if (off_suite) {
         for (uint64_t k = 0; k < n_seeds; ++k) seeds.push_back(start + k);
     } else {
-        seeds = {8, 9, 10, 11, 12, 13, 14, 15, 17, 41};   // the fixed set: one per toy variant, and two that grow a file after an edit
+        // (caught-up-tests-144) the seeds that showed hunt-store-143's file-name collision (31, 74, 160, 215) are
+        // first: the budget meets after ~6 seeds, and with the old set ({8..17, 41}) none of them ran - the suite
+        // passed with the collision back in.  The variant seeds follow.
+        seeds = {31, 74, 160, 215, 8, 9, 10, 11, 12, 13, 14, 15, 17, 41};   // one per toy variant, and two that grow a file after an edit
     }
     const auto t0 = Clock::now();
     int run = 0, failed_seeds = 0;
