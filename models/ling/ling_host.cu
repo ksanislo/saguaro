@@ -59,9 +59,13 @@ bool LingTower::ensure(std::string& err) {
     return true;
 }
 
-vision::PlacePlan LingTower::place(const vision::PlaceFacts& f) const {   // (QfnTower::place, models/qfn/qfn_tower.cpp)
+// R1's order, a pure function of the facts (QfnTower::place, models/qfn/qfn_tower.cpp:99-112, guards on the
+// immutable cfg_.gpu): the facts carry the decision, so a request the facts place off the card ends that
+// request only - the encode refuses it by name - and the next request is placed from the facts of its own
+// moment (REVIEW-RESULT F1: the old guard on want_gpu_, per-request state, latched every later picture
+// request off after one refusal, until the host restarted).
+vision::PlacePlan LingTower::place(const vision::PlaceFacts& f) const {
     vision::PlacePlan plan;
-    if (!want_gpu_) return plan;
     if (f.free_vram >= f.loan) {
         plan.gpu = true;
         return plan;
@@ -94,7 +98,7 @@ struct TowerFile {
 bool LingTower::encode(const std::string& blob, const std::string& out, std::string& err,
                        const std::atomic<bool>* abandon) {
     std::lock_guard lk(mu_);
-    if (!want_gpu_) {
+    if (!want_gpu_.load()) {
         err = "ling: the picture tower computes only on a card (Ling has no CPU reader)";
         return false;
     }

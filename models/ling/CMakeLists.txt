@@ -45,4 +45,14 @@ if(MAYA_BUILD_TESTS)
   add_executable(ling_draft_test tests/ling_draft_test.cpp)
   target_include_directories(ling_draft_test PRIVATE ${_ling_inc})
   add_test(NAME ling_draft_test COMMAND ling_draft_test)
+  # LingTower's place() (REVIEW-RESULT F1, unit 5): R1's order as a pure function of the facts - a request the
+  # facts place off the card ends that request only, so the next request with the room it needs now is placed on
+  # the card again.  place() reads the facts and the backend flag alone: no card, no encode, the tower never
+  # loads.  The seat adapter lives in ling_host.cu, so the test runs over the engine build - on the host.
+  if(TARGET ling_engine)
+    add_executable(ling_tower_test tests/ling_tower_test.cpp)
+    target_include_directories(ling_tower_test PRIVATE ${_ling_inc})
+    target_link_libraries(ling_tower_test PRIVATE ling_model)
+    add_test(NAME ling_tower_test COMMAND ling_tower_test)
+  endif()
 endif()
