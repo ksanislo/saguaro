@@ -5,10 +5,7 @@
 #include "saguaro_qfn/core/session_dir.hpp"
 #include "saguaro_qfn/program/slot_grid.hpp"
 
-#include <cctype>
-#include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,7 +15,16 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include <unistd.h>
+#if defined(_WIN32)
+#include <process.h>   // _getpid: the unique temp-folder names (the CRT's own)
+#define TEST_GETPID() _getpid()
+#else
+#include <cctype>
+#include <cerrno>
+#include <csignal>
+#include <unistd.h>   // the temp names' getpid; the sweep below is POSIX-only
+#define TEST_GETPID() ::getpid()
+#endif
 
 using namespace strata::core;
 namespace fs = std::filesystem;
@@ -138,6 +144,7 @@ fs::path make_temp_dir(const std::string& name) {
     g_temp_dirs.push_back(d);
     return d;
 }
+#ifndef _WIN32
 // A run killed before its guard ran (kill -9, a power cut): the next run removes this test's own old folders -
 // the same prefix, the pid in the name gone (kill(pid, 0)'s answer, as engines/qfn/metal's window.cpp asks) -
 // and never another's (a running twin's pid is alive, and a pid a living process has taken over is left be).
@@ -156,13 +163,16 @@ void sweep_stale_temp_dirs(const std::string& prefix) {
         fs::remove_all(e.path(), ec);
     }
 }
+#else
+inline void sweep_stale_temp_dirs(const std::string&) {}   // (no cheap pid answer here: a killed run's folder stays)
+#endif
 
 }  // namespace
 
 int main() {
     sweep_stale_temp_dirs("saguaro-idle-ram-test-");
     if (anon_resident_bytes() == 0) { std::printf("idle_host_ram_test: no RssAnon here - skipped\n"); return 0; }
-    const fs::path dir = make_temp_dir("saguaro-idle-ram-test-" + std::to_string((long) ::getpid()) + "-" +
+    const fs::path dir = make_temp_dir("saguaro-idle-ram-test-" + std::to_string((long) TEST_GETPID()) + "-" +
                                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     constexpr int kSlots = 8, kAnswers = 16;
     const size_t one = capture(0)->bytes();
