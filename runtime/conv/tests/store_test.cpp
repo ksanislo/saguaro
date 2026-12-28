@@ -47,9 +47,11 @@ static int fails = 0;
 namespace {
 
 struct FakeMemory : mem::PartMemory {
+    std::atomic<bool> fail_copy{false};   // (conv-crash-144: a seat whose copies fail on demand)
     void* alloc(int /*dev*/, size_t bytes) override { return std::calloc(bytes ? bytes : 1, 1); }
     void release(void* p, int /*dev*/) override { std::free(p); }
     bool copy(void* dst, int /*dst_dev*/, const void* src, int /*src_dev*/, size_t bytes) override {
+        if (fail_copy.load()) return false;
         std::memcpy(dst, src, bytes);
         return true;
     }
@@ -735,6 +737,88 @@ void exit_save_cases(const fs::path& root, const model::ModelSpec& s, mem::PartM
         const std::string out = capture_stderr(d, [&] { st.save_all(); });
         CHECK(std::chrono::duration<double>(Clock::now() - t0).count() < 0.5, "current already: no wait");
         CHECK(has(out, "2 current already") && has(out, "0 left"), "current already line: %s", out.c_str());
+    }
+}
+
+// conv-crash-144: restart() and mount_root() clear or replace a chat's tokens without marking the record dirty,
+// so the next save saw "its file is current" and skipped - as restore_checkpoint did before a06fd9b3fc.  A seat
+// whose copies fail on demand shows it: a chat of its own saved, restarted (a request that matches nothing),
+// its mount of a shared opening failing on the copy - the record restarts again - a new way on read, then the
+// exit save before any turn completes.  A new store on the same folder must bring the chat back as it was, not
+// as its older file holds it.  The mount's copy failing is the second run; without it the mount goes on and the
+// chat reads from the opening (the same lie either way: the file is not what the chat is).
+void restart_file_current(const fs::path& root, const model::ModelSpec& s, FakeMemory& mem) {
+    // a read's tokens: the host pushes them as it reads; nothing marks the record dirty until a turn ends
+    const auto read_on = [&](conv::Store& st, conv::Record& r, int n, int32_t salt) {
+        std::string err;
+        const int64_t from = (int64_t) r.fed.size();
+        CHECK(st.ensure_cells(r, from + n, err), "the read goes on: %s", err.c_str());
+        for (int i = 0; i < n; ++i) r.fed.push_back((int32_t) ((from + (size_t) i) * 7 + salt));
+        CHECK(state_of(s, r, from, true), "the read's bytes");
+    };
+    for (const bool fail_mount : {false, true}) {
+        const std::string what = fail_mount ? "failed mount" : "mounted opening";
+        const fs::path d = root / (fail_mount ? "restart_failed_mount" : "restart_mounted");
+        fs::create_directories(d);
+        conv::StoreConfig c = cfg(d, 4, 8);
+        c.append = false;   // (whole files: the growing file's machinery is growing_files')
+        c.dir_keep_free = 0;
+        c.disk_free = [] { return 1ull << 40; };
+        conv::Store st(s, mem, c);
+        std::string err;
+        // the shared opening: a chat's state kept as a root, parked in RAM (mount_root reads no file)
+        conv::Record* donor = st.create(1, err);
+        CHECK(donor != nullptr, "%s: create: %s", what.c_str(), err.c_str());
+        if (!donor) continue;
+        feed(s, st, *donor, 8, 1);
+        CHECK(st.save_root(*donor, err), "%s: %s", what.c_str(), err.c_str());
+        std::vector<int32_t> prompt = donor->fed;
+        prompt.push_back(12345);
+        conv::Record* opening = st.find_root(prompt);
+        CHECK(opening != nullptr, "%s: a prompt that starts with the opening finds it", what.c_str());
+        if (!opening) continue;
+        // the chat of its own: 20 tokens saved, then it starts over
+        conv::Record* b = st.create(7, err);
+        CHECK(b != nullptr, "%s: create: %s", what.c_str(), err.c_str());
+        if (!b) continue;
+        feed(s, st, *b, 20, 2);
+        CHECK(st.save(*b, err), "%s: save: %s", what.c_str(), err.c_str());
+        const std::string file = b->file;
+        CHECK(!b->dirty, "%s: a saved chat is clean", what.c_str());
+        st.restart(*b);
+        CHECK(b->fed.empty(), "%s: the chat starts over", what.c_str());
+        // the opening is mounted; with the seat's copies failing the mount's copy fails and the record restarts
+        // again (mount_root's own way back), and without them it goes on from the opening
+        mem.fail_copy = fail_mount;
+        const bool mounted = st.mount_root(*b, *opening, err);
+        mem.fail_copy = false;
+        CHECK(mounted == !fail_mount, "%s: the mount %s (%s)", what.c_str(), fail_mount ? "fails" : "goes", err.c_str());
+        if (fail_mount) {
+            CHECK(b->fed.empty(), "%s: the failed mount leaves the chat at position 0", what.c_str());
+        } else {
+            CHECK(b->fed == donor->fed, "%s: the chat starts at the shared opening", what.c_str());
+            CHECK(state_of(s, *b, 0, false), "%s: the mounted state is a fresh read of the opening", what.c_str());
+        }
+        // the read goes on from wherever the chat stands; the engine ends before a turn completes (no turn's
+        // end has marked the record dirty): the exit save
+        read_on(st, *b, 12, 3);
+        const std::vector<int32_t> expected = b->fed;
+        st.save_all(false);
+        st.wait_io();
+        // the file a save replaced goes only once the new one is on the disk itself: waited for, then read
+        for (int i = 0; i < 1000 && fs::exists(file); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        conv::Store fresh(s, mem, c);
+        CHECK(fresh.load_dir() >= 1, "%s: the folder is indexed", what.c_str());
+        conv::Record* x = nullptr;
+        for (conv::Record* r : fresh.records())
+            if (!r->root && r->hint == 7) x = r;
+        CHECK(x != nullptr, "%s: the chat is in the folder", what.c_str());
+        if (!x) continue;
+        CHECK(fresh.make_resident(*x, err), "%s: the chat comes back: %s", what.c_str(), err.c_str());
+        CHECK(x->fed == expected, "%s: the new start brings the chat back as it was (%zu tokens), not as its file "
+                                 "held it (%zu)",
+              what.c_str(), expected.size(), x->fed.size());
+        CHECK(state_of(s, *x, 0, false), "%s: the chat that comes back is a fresh read of its tokens", what.c_str());
     }
 }
 
@@ -1519,6 +1603,7 @@ int main() {
     growing_files(root);
 #endif
     points_by_card(root);
+    restart_file_current(root, s, mem);
 
     fs::remove_all(root);
     std::printf("store_test: %s\n", fails ? "FAIL" : "ok");
