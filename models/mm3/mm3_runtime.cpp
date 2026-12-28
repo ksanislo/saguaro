@@ -494,7 +494,7 @@ private:
     // the right picture's rows, whichever way the loop interleaves.
     // The seat ends with the read's call (SeatEnd): the engine looks the rows up by position, whichever chat is bound.
     struct SeatEnd {
-        NoEngine& m;
+        Mm3Model& m;
         ~SeatEnd() { m.engine_->set_images({}); }
     };
     Status seat_images(std::span<const PictureRows> pics) {
