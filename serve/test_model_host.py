@@ -81,6 +81,23 @@ class HostArgsTest(unittest.TestCase):
         self.assertIn("--root-doc", model_host.host_args({**base, "root_doc": True}))
 
 
+class SamplingKvTest(unittest.TestCase):
+    """driver-hunt-144: the request's sampling as the bgen's kv, the penalty window as llama.cpp's and the docs
+    promise it (docs/SETTINGS.md: no window the last 64, -1 the whole context, the engine counts at most 4096)."""
+
+    def test_penalty_last_n_window(self):
+        pen = {"frequency_penalty": 0.5}
+        # -1 ("the whole context") goes out as the engine's window, not the 64 default it fell to before
+        kv = model_host._sampling_kv({**pen, "penalty_last_n": -1}, ())
+        self.assertEqual(kv["penalty_last_n"], model_host.PENALTY_WINDOW_MAX)
+        self.assertEqual(kv["penalty_freq"], 0.5)
+        # a window the request names goes out as itself; a request that names none gets the engine's default
+        self.assertEqual(model_host._sampling_kv({**pen, "penalty_last_n": 5}, ())["penalty_last_n"], 5)
+        self.assertEqual(model_host._sampling_kv(pen, ())["penalty_last_n"], 64)
+        # and a request with no penalty sends no window at all
+        self.assertNotIn("penalty_last_n", model_host._sampling_kv({"penalty_last_n": -1}, ()))
+
+
 @unittest.skipIf(sys.platform == "win32", "a shell script as the host")
 class OlderHostTest(unittest.TestCase):
     """--update kept 1.4.0's engine: the server starts it without the flags it does not know."""
