@@ -198,4 +198,4 @@ tests (`glm_host_pack_test` and `glm_draft_test`) cover the plan without a card.
 - `fec9158eb3` glm family: the drafts' half - the plan books the record and the fourth part, the Model serves them.
 - `3c3a234cbf` glm family: the test that fails without the drafts' plan (shown to fail, then pass).
 - `0cd9c39103` docs: GLM-ON-HOST unit 4's state (done, CPU-tested; card).
-- (this report + FIX-REPORT-glm-draft-144.md) - this run.
+- (this report + FIX-REPORT.md) - this run.
