@@ -14,7 +14,7 @@ the protocol. This file says who does what, what the host lacks for this model, 
 | `ds4_model.cu`: sample, log-probabilities, penalties | host picker over the logits window |
 | `ds4_main.cpp`: arch defaults, NUMA policy, shipped expert profile, module warm-up | `ds4_startup.cpp` + `ds4_module_warm.cpp`, called by both programs (unit 1b, done) |
 | `ds4_model.cu`: load, dense layers, experts in VRAM / RAM / SSD store, CPU lane, prompt chunks, decode | stays: called, not copied |
-| `ds4_model.cu`: DSpark drafter, verify windows, draft cost | `Model::drafter()` + host draft widths (unit 4) |
+| `ds4_model.cu`: DSpark drafter, verify windows, draft cost | `Model::drafter()` + host draft widths (unit 4, done) |
 | `ds4_vision.cu` | `Model::tower()` (unit 6) |
 | `ds4_model.cu`: layer split, TP, EP pairs, read helper, piped decode | stays in the engine; the placement reports it (unit 5) |
 
@@ -31,10 +31,15 @@ conversation can use any engine slot. The parts, in order (`models/ds4/ds4_pack.
 | `kv.<layer>` | per cell, card | one a KV source: ceil(288 / ratio); rows are packed, a row a completed group |
 | `index_keys.<layer>` | per cell, card | one a KV source an indexer layer reads: ceil(80 / ratio) |
 | `engram_tail` | fixed, host | the last (n-gram - 1) Engram tokens: the look-back at a read's start |
+| `drafter_rings` | fixed, card | with `SAGUARO_DS4_HOST_DRAFT=1` and the pack's DSpark blocks (unit 4): one window ring a block (128 x 528), the rows `draft()` chains from and `spec_commit` seeds with what the host kept |
 
 A V4.1-Flash conversation is 920 bytes a token (0.90 GiB at 1M) plus about 2.6 MiB of rings. K/V formats are unchanged. `bind()` compares
 this layout with the engine's own (`host_layout()`) and refuses a difference. The older `describe()` counted index
 keys for every indexer layer; the engine only keeps them for KV sources, so the host uses the layout above.
+The last part is unit 4's and last on purpose: `regions()` reads the parts in order, and a layout that grew a part in
+the middle would silently mis-assign every part after it. With the switch on the engine carries the blocks too
+(`Options::dspark`), `host_layout()` reports their rings, and the check above carries `drafter_rings` /
+`drafter_ring_bytes` - so the two agree or `bind()` refuses.
 
 `Options::host_state_bytes` keeps the card room the host allocates after the load (rings x rows, K/V at the context, the
 largest part's copy while it grows, logits window, 128 MiB) free of experts.
@@ -66,6 +71,13 @@ None of these stops one chat on one card; none was built here.
 path's fixed part, its ring at the most it can be (400 MB; the real size follows the measured link), a multi step's rows, the
 load's small conversation. The slots of the pulls count only on a card that does not hold every expert.
 
+With unit 4's drafter on the engine's `spec_bufs()` stands and the load allocates more (unit 4): a trunk layer's verify
+backups (`kWin` rows of ring backups at every layer, and on a KV source of ratio > 1 its compressor's snapshot - a ratio
+group a conversation - and its rows), and the DSpark blocks' own window rings, which `seq_attach` points at the host's
+`drafter_rings` part instead. `ds4_pack.hpp`'s `work_of` books them (`Work::spec`, in `card()`, so in `DevicePlace::work_bytes`
+- the figure `bind()` prints planned against loaded); the head device's own few (`d.tap`, `d_confv`, `d_ints`, `d_specq`)
+are left out, under a MiB between them. The blocks' weights are booked apart, as `weight_bytes`.
+
 **The rows of a prompt chunk** (1.8 GiB for 8K tokens, 3.5 for 16K, 7.1 for 32K). A GGUF pack's lie in expert slots when the
 card's room for experts holds them twice; else the engine takes its own. `chunk_pick()` applies that rule to the room left with
 every chat at the whole context, less 1.25 GiB for the engine's reserve: rows that do not fit twice are booked. The engine
@@ -87,8 +99,9 @@ Each is at most about 2,000 moved lines and builds alone. Every new behaviour be
    **1b. Setup parity: done**, not run on a card. bind() still never writes `<pack>/expert-profile.bin`.
 2. **Experts give way**, planned below.
 3. **Read beside decode.** `reads_beside()` over the engine's reader; needs lacking item 5.
-4. **DSpark drafter.** `drafter_rings` / drafter parts in the state, `Model::drafter()`, verify windows (width > 1) with
-   the engine's `verify`, draft widths by the host. Then lookup windows.
+4. **DSpark drafter: done** on the host branch, behind `SAGUARO_DS4_HOST_DRAFT` (off), not run on a card - the state below.
+   **Lookup windows are still left** (`Options::lookup`'s prompt lookup: the same `drafter_rings` part is not needed, but
+   `spec_bufs()` already stands with the drafter, so the backups are booked either way).
 5. **Several cards.** Layer split first (one part a source per card that reads it), then TP, then EP pairs 0-1 / 2-3;
    `Placement` from the engine's split.
 6. **Pictures.** The tower as `Model::tower()`; picture rows as `PictureRows`.
@@ -145,3 +158,44 @@ chats (813 instead of 643 on 16 GB, 1,595 instead of 1,425 on 24 GB) and 678 wit
 **Card test.** 16 GB, 2 chats, `DS4_CHECK_ELASTIC=1` (compares the bytes of every granule and RAM copy): grow one chat past
 the load's state, end it, let the host go idle, repeat three times. Pass: "every byte as given", no "PAST THE PLAN", free VRAM
 back at its first figure, answers like the switch-off run's. Then speed: short chats with the switch on against off.
+
+## Unit 4: DSpark drafts (state)
+
+**State.** Steps 1-5 are in on the host branch behind `SAGUARO_DS4_HOST_DRAFT` (off by default; the old program never sets
+`Options::host_state`, so every new engine path stays dark without it): the blocks' rings as the state's last part
+(`drafter_rings`, fixed, card) and their bytes booked as weights; the engine's host state covering them (`HostState::dwin`,
+`host_layout()`, `seq_attach()` over `nl + nmtp`, and `Model::spec_commit` - `verify_multi`'s rollback and drafter seeding
+without its verdict); `Ds4Drafter` over the engine's `draft()`; `decode()` running verify windows of `W` cells a row through
+one `step_multi_spec`; `keep()` committing the host's own verdict; and `draft_width()` - the host's draft width, an even share
+of the engine's verify window per conversation, the way `saguaro-ds4`'s own round takes it. Each step built alone; CUDA and
+HIP clean, the family's CPU tests green, and `ds4_pack_test` fails when `draft_width`'s even share (108 FAILs) or
+`work_of`'s booking of the verify backups (3 FAILs) is taken out. The card test below has not run - no card - its commands
+are in `REPORT-ds4-draft-144.md`.
+
+**What moved, and what did not.** `drafter_rings` / `drafter_ring_bytes` in `StateLayout` and `HostLayout`, `dwin` in
+`HostState`, `spec_commit` in the engine; `Ds4Drafter`, the window branch of `decode()`, `keep()`, `drafter()` in
+`models/ds4/ds4_runtime.cpp`; `draft_width()` and `Work::spec` in `models/ds4/ds4_pack.hpp`. Nothing of `src/ds4/ds4_main.cpp`'s
+draft loop is called or wrapped.
+
+**Why not the engine's `verify`.** The design named it; the plan does not allow it - "widths, sampling and acceptance are the
+HOST's, nothing of the old draft loop" - and `verify_multi` runs its own draft, sample and accept. So the window forward
+(`step_multi_spec`) and the commit (`spec_commit`) are two calls with the host's verdict between them: `decode()` runs the
+window and reads back every cell's logits, the host samples, accepts and decides the widths, and `keep()` hands it over.
+`spec_commit` is then exactly what `verify_multi` does after its verdict - `rollback_run`, `seed_drafter` with the kept rows,
+the step's draft stats - parked and pointed as it is.
+
+**The repeats.** The host repeats a row's last cell past its drafts (`host_loop.cpp`) and this family cannot tell a repeat
+from a draft, so a row's whole width goes to the engine. That is sound because attention is causal - row `t` attends rows
+`0 .. t` of its own conversation - so the logits the host reads (`0 ..` its accepted drafts) are what a window of exactly the
+row's cells would have given, and `keep()` undoes the rest. A shape past the engine's verify window is refused by name rather
+than run, and `max_drafts()` keeps the host's widths inside it.
+
+**A drafter error never ends an answer.** `propose()` returns a `Status` the host logs and carries on from
+(`runtime/sched/src/host_loop.cpp`); only a `decode()` failure ends a chat, as before.
+
+**Card test.** 16 GB, the DS4 pack, two chats. Four arms, the same prompts and the same temperature 0:
+`SAGUARO_DS4_HOST_DRAFT` unset (no drafter), set with `--draft 0` (the drafter loaded, no drafts offered), set with the
+drafter's own width, and set with `--draft-fixed`. Pass, as the plan names: the same tokens with drafts on and off (greedy),
+one seed one text over two runs of one arm, two chats answering at once, and a chat parked in mid-answer resuming to the
+text it would have reached. Then `tools/card_tests/draft_measure.py` for the acceptance and the verify cost per depth, and
+short chats with the switch on against off for the speed.
