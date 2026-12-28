@@ -20,6 +20,7 @@
 
 namespace sm = saguaro::model;
 namespace fam = saguaro::model::mm3;
+namespace mem = saguaro::mem;   // (mm3-joined-144 step 3: the planner's figures - card_demand's demand and plan())
 
 static int g_checks = 0, g_failures = 0;
 #define CHECK(c)                                                             \
@@ -658,6 +659,101 @@ static void test_ring_moves(const std::string& pack) {
     CHECK(store.stats().parks == 1 && store.stats().restores == 1);
 }
 
+// (mm3-joined-144 step 3) the plan books the ring, the DSpark pack, the tower's room and the expert pool each
+// ONCE - drafting on and off, pictures on and off.  card_demand's figures against a hand count: the ring's
+// fixed bytes once per conversation at R conversations with its allocation's rounding (the delta of drafting
+// on against off, less the draft's own device bytes counted from the pack's keys - test_dspark's count), the
+// draft's booking on the head card the same with the tower present and without, the loan once in the demand
+// and once in the planner's first card (kept against dropped, the same spec), the expert RAM once (the
+// demand's figure is the family's, never rows- or draft- or tower-multiplied).
+static void test_booked_once(const std::string& pack) {
+    const std::filesystem::path dir = std::filesystem::path(pack).parent_path();
+    const std::string dpack = write_pack(dir / "booked_ds", false, 16, 0, 1);   // (the draft, no tower)
+    const std::string vpack = write_pack(dir / "booked_v", false, 16, 1, 1);    // (the tower and the draft)
+    ::mm3::DraftRing r;
+    CHECK(::mm3::draft_ring_fill(1, 4, 128, 128, r));
+    const uint64_t ring = r.bytes;   // (the hand count: 2 x (window + block) rows x 4 KV heads x 128 x BF16)
+
+    // (the draft's own device bytes, counted from the pack's keys the way test_dspark counts them)
+    std::string err;
+    const auto shape = fam::read_shape(dpack, err);
+    CHECK(shape != nullptr);
+    uint64_t draft_work = 0;
+    if (shape) {
+        sm::ModelConfig tc = config(dpack, {0, 1});
+        tc.draft = 3;
+        const int T = fam::chunk_tokens(tc);
+        draft_work = ::mm3::draft_plan_bytes(shape->pk, T, true) + ::mm3::draft_taps_bytes(shape->pk, T);
+    }
+    CHECK(draft_work > 0);
+
+    const auto demand = [&](const std::string& p, int draft, mem::ModelDemand& out) {
+        sm::ModelConfig c = config(p, {0, 1});
+        c.draft = draft;
+        c.max_context = 2048;
+        sm::ModelSpec s = fam::describe_family(c);
+        saguaro::app::picture_facts(s, false);
+        CHECK(saguaro::app::card_demand(s, {0, 1}, 2, 1, &out, 2048, 0).empty());
+        return s;
+    };
+    mem::ModelDemand d_ds, d_nod, d_v, d_nv;
+    const sm::ModelSpec s_ds = demand(dpack, 3, d_ds);    // (draft on, no tower)
+    const sm::ModelSpec s_nod = demand(dpack, -1, d_nod);   // (draft off, no tower)
+    const sm::ModelSpec s_v = demand(vpack, 3, d_v);      // (draft on, tower)
+    const sm::ModelSpec s_nv = demand(vpack, -1, d_nv);   // (draft off, tower)
+
+    // (the ring: one fixed state part on the head card; drafting off, none - and none booked)
+    int rings = 0;
+    const sm::StatePart* rp = nullptr;
+    for (const sm::StatePart& p : s_v.state)
+        if (p.name == "dspark_ring") ++rings, rp = &p;
+    CHECK(rings == 1 && rp != nullptr && rp->fixed_bytes == ring && rp->dev == 1);
+    for (const sm::StatePart& p : s_nod.state)
+        CHECK(p.name != "dspark_ring");
+
+    // (the head card's (card 1's) must: the delta of drafting on against off is the ring at 2 conversations
+    // with its rounding, plus the draft's own device bytes - nothing else; the same delta with the tower
+    // present, so the draft's booking does not depend on it)
+    const uint64_t slack = saguaro::app::alloc_slack(ring);
+    CHECK(d_ds.device_must_bytes[1] - d_nod.device_must_bytes[1] == ring * 2 + slack * 2 + draft_work);
+    CHECK(d_v.device_must_bytes[1] - d_nv.device_must_bytes[1] == d_ds.device_must_bytes[1] - d_nod.device_must_bytes[1]);
+
+    // (the tower's room: once in the demand - the tower's peak - and the planner counts it into the first
+    // card's must exactly once: kept against dropped, the same spec's demand otherwise identical)
+    CHECK(s_v.vision.has_value() && s_nv.vision.has_value());
+    CHECK(d_v.vision_loan_bytes > 0 && d_v.vision_loan_bytes == s_v.vision->peak_bytes);
+    CHECK(d_nv.vision_loan_bytes > 0 && d_nv.vision_loan_bytes == s_nv.vision->peak_bytes);   // (the tower's room, drafting off too)
+    CHECK(d_ds.vision_loan_bytes == 0 && d_nod.vision_loan_bytes == 0);   // (no tower in the pack: no loan)
+    sm::ModelSpec dropped = s_v;
+    dropped.vision->in_pack = false;
+    saguaro::app::picture_facts(dropped, false);
+    CHECK(!dropped.vision);
+    mem::ModelDemand dd;
+    CHECK(saguaro::app::card_demand(dropped, {0, 1}, 2, 1, &dd, 2048, 0).empty());
+    mem::MachineFacts facts;
+    for (int i = 0; i < 2; ++i) {
+        mem::DeviceFact df;
+        df.vram_bytes = 16ull << 30;
+        facts.devices.push_back(df);
+    }
+    facts.ram_bytes = 64ull << 30;
+    mem::PlanConfig pc;
+    pc.parallel = 2;
+    pc.max_context = 2048;
+    const mem::PlanResult pv = mem::plan(facts, d_v, pc);
+    const mem::PlanResult pd = mem::plan(facts, dd, pc);
+    CHECK(pv.devices.size() == 2 && pd.devices.size() == 2);
+    if (pv.devices.size() == 2 && pd.devices.size() == 2) {
+        CHECK(pv.devices[0].must - pd.devices[0].must == d_v.vision_loan_bytes);   // (card 0: the loan once)
+        CHECK(pv.devices[1].must == pd.devices[1].must);   // (the head card: no loan there - the draft is not the loan)
+    }
+
+    // (the expert pool: once - the demand's figure is the family's placement's, the same with every switch
+    // and in both packs)
+    for (const mem::ModelDemand* d : {&d_ds, &d_nod, &d_v, &d_nv, &dd})
+        CHECK(d->expert_ram_bytes > 0 && d->expert_ram_bytes == d_ds.expert_ram_bytes);
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -688,6 +784,7 @@ int main() {
     test_vision(pack);
     test_dspark(pack);
     test_ring_moves(pack);
+    test_booked_once(pack);
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);
