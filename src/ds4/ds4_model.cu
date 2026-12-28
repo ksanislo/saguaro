@@ -12327,6 +12327,35 @@ struct Model::Impl {
         const size_t got = el_take((size_t) di, bytes / el->gran, why);
         return got * el->gran;
     }
+    // (DS4_HOST_GIVE_WAY unit 2 step 5) the model host's give-way over the expert tail, for Ds4Model::give_way /
+    // take_back.  host_give(di, bytes): el_take_n takes the tail's granules on di into the pool (their bytes stashed,
+    // the experts fall to the CPU lane) and give_out hands the granules to the driver - the driver's memory stands for
+    // the host's own conversation regions.  The bytes given (whole granules).  host_take(di, bytes) is the reverse:
+    // refill makes the given granules again, el_give_back_n gives `bytes` of them back to the expert tail (their bytes
+    // restored from the stash, the experts back in VRAM), and what was not used goes back to the driver (give_out).
+    // The bytes taken.  Both restore the current device, and answer 0 where the take does not stand (no pool, or the
+    // DS4_HOST_GIVE_WAY switch off: el_take_n / el_give_back_n refuse there, as they do for the Broker's reads).
+    uint64_t host_give(int di, uint64_t bytes) {
+        if (el == nullptr || bytes == 0 || di < 0 || (size_t) di >= devs.size() || !host_take_on) return 0;
+        int prev = 0;
+        cudaGetDevice(&prev);
+        const size_t G = el->gran;
+        const size_t taken = el_take_n((size_t) di, bytes, "the host's give-way");
+        const size_t given = el->give_out((size_t) di, taken / G) * G;
+        cudaSetDevice(prev);
+        return given;
+    }
+    uint64_t host_take(int di, uint64_t bytes) {
+        if (el == nullptr || bytes == 0 || di < 0 || (size_t) di >= devs.size() || !host_take_on) return 0;
+        int prev = 0;
+        cudaGetDevice(&prev);
+        const size_t G = el->gran;
+        const size_t made = el->refill((size_t) di, bytes / G);
+        const size_t back = el_give_back_n((size_t) di, bytes, "the host's take-back");
+        if (made > back / G) el->give_out((size_t) di, made - back / G);   // (what was not used goes back to the driver)
+        cudaSetDevice(prev);
+        return back;
+    }
     // the expert tail's takeable bytes on card di (above its floor - el_take's reach; [lo, top) is given)
     size_t el_take_releasable(int di) const {
         if (el == nullptr || di < 0 || (size_t) di >= elt.size() || !elt[(size_t) di].on) return 0;
@@ -30089,6 +30118,8 @@ size_t Model::el_grow_lack(int s, int di, int64_t tokens) const { return p_->el_
 size_t Model::el_surplus(int di, size_t band_bytes) const { return p_->el_surplus(di, band_bytes); }
 size_t Model::el_give_back_n(int di, size_t bytes, const char* why) { return p_->el_give_back_n(di, bytes, why); }
 size_t Model::el_take_n(int di, size_t bytes, const char* why) { return p_->el_take_n(di, bytes, why); }
+uint64_t Model::host_give(int dev, uint64_t bytes) { return p_->host_give(dev, bytes); }
+uint64_t Model::host_take(int dev, uint64_t bytes) { return p_->host_take(dev, bytes); }
 size_t Model::el_take_releasable(int di) const { return p_->el_take_releasable(di); }
 void Model::el_claim_geometry(int64_t& pool_cells, int64_t& bytes_per_cell) const {
     p_->el_claim_geometry(pool_cells, bytes_per_cell);
