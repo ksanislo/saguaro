@@ -47,7 +47,7 @@ IGNORED_ENV = frozenset("SAGUARO_IK2_" + k for k in """SLOT_DAYS SLOT_GB SLOT_MI
  DRAFT_FILE DRAFT_FOLD DRAFT_FORCE DRAFT_GATE DRAFT_GPU DRAFT_GRAPH DRAFT_HEAD_TILES DRAFT_IDS DRAFT_KV DRAFT_LEARN
  DRAFT_MEASURE DRAFT_POLICY DRAFT_POS_DECAY DRAFT_PROBE DRAFT_PROBE_W DRAFT_Q8COLS DRAFT_REST DRAFT_SHORTLIST
  DRAFT_SNAP DRAFT_SNAP_RINGS DRAFT_START DRAFT_TIE DRAFT_TOKENS DRAFT_TRUST DRAFT_WIDTH
- KV_START SNAP_MSG SNAP SNAPSHOT_COPY_THREADS""".split())
+ KV_START LOOKUP LOOKUP_MATCH LOOKUP_WIDTH SNAP_MSG SNAP SNAPSHOT_COPY_THREADS""".split())
 
 # answers or the layout would come out different without them: refused, never dropped (the older two-GPU modes and
 # the CPU lane are outside what the host runs - docs/design/IK2-ON-HOST.md's "What is refused, by name")
@@ -56,6 +56,10 @@ REFUSED_ENV = ("SAGUARO_IK2_EP", "SAGUARO_IK2_TP", "SAGUARO_IK2_CPU",
                "SAGUARO_IK2_LANE_TUNE")
 
 KV_OK = ("", "f16", "fp16", "fp8", "e4m3")     # models/ik2/ik2_spec.hpp's kv_value_bytes: q4 is not on the host
+
+DRAFT_WIDTH = 7              # (the host's drafting width: the verify window holds kWindowMax = 8 tokens with the
+                             #  bonus, so 7 drafts - src/ik2/ik2_host.hpp's kWindowMax, models/ik2/ik2_model.cpp's
+                             #  run_window bound, and both of the family's drafters' max_drafts)
 
 
 def is_ik2(cfg: dict) -> bool:
@@ -170,11 +174,6 @@ def to_host(cfg: dict, args: list) -> dict:
         raise ValueError("the config's args have no --model: the model host reads the GGUF")
     if _is_strata(model):
         raise ValueError(f"{model} is a Strata pack: the host path reads Inkling 2 from a GGUF so far")
-    if "--draft" in opts:
-        raise ValueError("--draft (the drafter) is not on the host path yet: start with " + SWITCH + "=0")
-    drafting = opts.pop("--drafting", None)
-    if isinstance(drafting, str) and drafting != "off":
-        raise ValueError(f"the model host does not draft yet (--drafting {drafting}): start with {SWITCH}=0")
     for k in ("--dump", "--tokens", "--gen", "--check-sampling", "--kv-resident"):
         if k in opts:
             raise ValueError(f"{k} is not served by the model host yet: start with {SWITCH}=0")
@@ -195,6 +194,40 @@ def to_host(cfg: dict, args: list) -> dict:
     if gpus == 2 or tp == 2:
         out["layout"] = "tp2"
         notes.append("--gpus 2 / --tp 2: the host runs a pair as tensor parallel (tp2), not the old engine's split")
+    # (ik2-joined item 4: drafting - the host does it, so it is translated, not refused.  The engine's --drafting
+    # on/auto turns on the drafter and the prompt lookup; --draft alone names a drafter's GGUF and means drafting
+    # on, and --drafting off clears the path (ik2_main.cu's load: drafting = draft_path.empty() ? off : on, then
+    # off clears the path).  The host asks its drafters only with the config's "draft" above 0 (host_loop.cpp:174
+    # -176) - off by default, which is this model's old-program default (its configs carry --drafting off) and
+    # stays so: no key, no drafting.  The width is the verify window's: kWindowMax tokens with the bonus, so
+    # kWindowMax - 1 = 7 drafts.  The engine's "auto" measures the drafter's width once on this PC; the host does
+    # not measure - on is on at the window's width.)
+    draft_path = opts.pop("--draft", None)
+    drafting = opts.pop("--drafting", None)
+    if draft_path is not None and not isinstance(draft_path, str):
+        raise ValueError("--draft needs the drafter's GGUF path")
+    if drafting is not None and (not isinstance(drafting, str) or drafting not in ("auto", "on", "off")):
+        raise ValueError(f"--drafting {drafting}: auto, on or off (the old program dies on any other value too)")
+    if drafting == "off":
+        if draft_path is not None:
+            notes.append("--draft dropped: --drafting off clears the drafter's path, as the old program does")
+            draft_path = None
+    else:
+        out["draft"] = DRAFT_WIDTH
+        if drafting == "auto":
+            notes.append("--drafting auto: the host does not measure the drafter; drafting is on at the window's width")
+        elif drafting == "on":
+            notes.append(f"--drafting on: the host drafts at the verify window's width ({DRAFT_WIDTH} of the 8 tokens)")
+        if draft_path is not None:
+            if out.get("layout") == "tp2":
+                notes.append(f"--draft {draft_path}: the pair serves the prompt lookup only - the drafter is one "
+                             "card's, so the family names none on a pair")
+            else:
+                out["mtp_pack"] = draft_path
+                notes.append(f"--draft {draft_path}: the host names it as the pack's mtp_pack")
+    if "--spec" in opts:   # (QFN's drafting flag: no Inkling 2 program - old or host - knows it)
+        raise ValueError("--spec is QFN's drafting flag: the Inkling 2 engine does not know it (the old program "
+                         "dies on it too)")
     ctx = _whole(opts, "--max-context") or _whole(opts, "--ctx")
     par = _whole(opts, "--parallel")
     left = [k for k in opts if k not in HOST_WAY and k not in ("--gpus", "--tp", "--max-context", "--ctx", "--parallel")]
@@ -204,6 +237,11 @@ def to_host(cfg: dict, args: list) -> dict:
     if ctx:
         out["max_context"] = ctx
     out["parallel"] = int(par or cfg.get("parallel") or 1)
+    if out["parallel"] > 1 and "draft" in out:
+        # (the old program turns drafting off with --parallel - a drafter's state is one conversation's; the host
+        #  drafts across its rows instead, so the note says which of the two answers this config gets)
+        notes.append(f"--parallel {out['parallel']}: the host drafts across its rows (the old program turned "
+                     "drafting off there)")
     slot_dir = env.get("SAGUARO_IK2_SLOT_DIR") or os.environ.get("SAGUARO_IK2_SLOT_DIR")
     if slot_dir:
         out["session_dir"] = str(Path(str(slot_dir)) / "host")   # (the host's own files: the old engine's stay, unread)
