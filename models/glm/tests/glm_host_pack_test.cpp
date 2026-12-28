@@ -132,7 +132,7 @@ int main() {
         const ModelSpec s = gs::describe_config(cfg);
         CHECK(s.placement && s.placement->devices.size() == 1 && s.placement->layout == "single");
         CHECK(s.state.size() == 3 && s.state[0].name == "kv" && s.state[1].name == "indexer" && s.state[2].name == "rings");
-        CHECK(s.state[0].bytes_per_cell == 3 * 64 && s.state[0].blocks == 3 && s.state[0].tiers == Tier::vram);
+        CHECK(s.state[0].bytes_per_cell == 3 * 64 && s.state[0].blocks == 3 && s.state[0].tiers == Tier::both);
         CHECK(s.state[1].bytes_per_cell == 3 * 16 && s.state[1].blocks == 3);
         // the residual pair, 3 KDA layers (32 x 8 + 3 x 32 x 3), 3 DSA layers (2 rings of 16 x 8256), the mark
         CHECK(s.state[2].fixed_bytes == (2 * 4 * 64 + 3 * (256 + 288) + 3 * 2 * 16 * 8256) * 4ull + 64);
@@ -140,8 +140,8 @@ int main() {
         CHECK(d.cache_slot_bytes == 2176 && d.cache_slots == 5 * 16 && d.cache_min_slots == 5 * (2 + 5));
         CHECK(d.weight_bytes == 2304u + 4352u + 6656u + 8704u + 11008u + 13056u + 21760u + 256u);
         CHECK(s.placement->logits_dev == 0);
-        // only what the Model does here
-        CHECK(!s.caps.read_beside && !s.caps.images && !s.caps.kv_host_tier && s.caps.drafts.empty() && !s.vision);
+        // only what the Model does here (the K/V host tier is declared since unit 5: the kv part is the windowed one)
+        CHECK(!s.caps.read_beside && !s.caps.images && s.caps.kv_host_tier && s.caps.drafts.empty() && !s.vision);
     }
     {   // unit 6 (glm-pictures-144): the picture fact is the config's - the mmproj it names serves the fact
         // (describe_placed clears it; the config naming the mmproj is what re-serves it), on the tower's own
