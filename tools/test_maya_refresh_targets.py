@@ -26,20 +26,32 @@ class RefreshTargetsTests(unittest.TestCase):
             stamp.write_text(json.dumps({"src": "old", "archs": ["70"], "nvcc": str(nvcc), "gpu_ids": [0],
                                          "llama": str(root / "llama"), "targets": ["maya", "maya-ds4"]}))
             built = []
+            confs = []                                 # (conf, targets) per cmake_steps call, for the flag check)
 
-            program = {"maya": "saguaro-glm", "maya-ds4": "saguaro-ds4", "saguaro-ling": "saguaro-ling"}
+            program = {"maya": "saguaro-glm", "maya-ds4": "saguaro-ds4", "saguaro-ling": "saguaro-ling",
+                       "saguaro-model": "saguaro-model"}
 
             def fake_steps(conf, build_cmd, env, bat, nvcc=None):
-                target = build_cmd[build_cmd.index("--target") + 1]
-                built.append(target)
-                (build / program[target]).write_text("engine")     # the per-target verdict needs the binary present
+                # one cmake --build call names every target compile_engine's engine_targets chose; the real build
+                # makes each one's binary, so the per-target stamp verdict sees it (Ling's build pairs in the host)
+                i = build_cmd.index("--target")
+                targets = []
+                for x in build_cmd[i + 1:]:
+                    if x.startswith("-"):
+                        break
+                    targets.append(x)
+                for target in targets:
+                    built.append(target)
+                    (build / program[target]).write_text("engine")
+                confs.append((conf, targets))
                 return None
 
             glm = {"exe": str(build / "saguaro-glm"), "gpu": [0]}
             ds4 = {"exe": str(build / "saguaro-ds4"), "gpu": [0]}
             source = ["new"]
             with patch.object(maya, "EXE", build / "saguaro-glm"), patch.object(maya, "DS4_EXE", build / "saguaro-ds4"), \
-                    patch.object(maya, "MM3_EXE", build / "maya-mm3"), patch.object(maya, "BUILD", build), \
+                    patch.object(maya, "MM3_EXE", build / "maya-mm3"), patch.object(maya, "MODEL_HOST_EXE", build / "saguaro-model"), \
+                    patch.object(maya, "BUILD", build), \
                     patch.object(maya, "STAMP", stamp), patch.object(maya, "say"), patch.object(maya, "ok"), \
                     patch.object(maya.S, "source_hash", side_effect=lambda *_: source[0]), \
                     patch.object(maya, "pick_cmake", return_value="cmake"), \
@@ -61,11 +73,15 @@ class RefreshTargetsTests(unittest.TestCase):
                 self.assertEqual(built, ["maya", "maya-ds4"])
                 ling = {"exe": str(build / "saguaro-ling"), "gpu": [0]}
                 with patch.object(maya, "LING_EXE", build / "saguaro-ling"):
-                    maya.refresh_engine(ling)         # Ling's engine too: a third one after the same pull
-                    self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling"])
+                    maya.refresh_engine(ling)         # Ling's engine too: the model host that carries the family
+                    self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling", "saguaro-model"])
                     self.assertIn("saguaro-ling", json.loads(stamp.read_text())["targets"])
+                    self.assertIn("saguaro-model", json.loads(stamp.read_text())["targets"])
+                    ling_conf = [c for c, ts in confs if "saguaro-ling" in ts]
+                    self.assertEqual(len(ling_conf), 1)            # (one Ling build, and it is the one with the flag)
+                    self.assertIn("-DSAGUARO_HOST_LING=ON", ling_conf[0])
                     maya.refresh_engine(ling)         # starting it again: nothing more to build
-                    self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling"])
+                    self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling", "saguaro-model"])
 
 
 class FailedUpdateBuildTests(unittest.TestCase):
