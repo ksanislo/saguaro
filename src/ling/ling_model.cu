@@ -1038,10 +1038,13 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
             CK(cudaMemsetAsync(l.state, 0, st, g.s));
         }
         // Always allocate window KDA scratch so prompt lookup works without --mtp and trunk VRAM plan is MTP-invariant
-        l.conv_bak = (float*) dev_alloc(g, cs);
+        // (ling-batch-144 step 1): with the multi-row seat (host_step_rows > 1) the conv tail's backup and the
+        // window's q/k/v stand a row each until keep() - one region a row, the single-row path's the first.
+        const int kda_rows = o_.host_step_rows > 1 ? o_.host_step_rows : 1;
+        l.conv_bak = (float*) dev_alloc(g, (size_t) kda_rows * cs);
         l.state_tmp = (float*) dev_alloc(g, st);
         const size_t wb = ((size_t) 6 * kMaxWin * dic + (size_t) kMaxWin * hc) * sizeof(float);
-        l.w_kda_buf = (float*) dev_alloc(g, wb);
+        l.w_kda_buf = (float*) dev_alloc(g, (size_t) kda_rows * wb);
     } else {
         {
             const auto& t = at(b + "attn_q.weight");
@@ -1726,12 +1729,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         else if (min_free_b < (size_t) 10ULL << 30) P = std::min(P, 512);
         else if (min_free_b < (size_t) 14ULL << 30) P = std::min(P, 1024);
     }
-    const size_t mla_part_b = std::max(glmd::mla_dec_part_bytes(H), k::mla_dec_wmma_part_bytes(H, kMaxWin));
+    // Always allocate Wcap = kMaxWin (~18 MiB) so prompt lookup works without MTP and trunk VRAM plan is MTP-invariant!
+    // (ling-batch-144 step 1) With the host's multi-row seat (host_step_rows > 1) the window buffers hold that
+    // many rows x kMaxWin tokens - one forward for a step of several rows (step_rows); the plan books the same
+    // (ling_spec.hpp's work_bytes takes the width).
+    const int Wcap = o_.host_step_rows > 1 ? o_.host_step_rows * kMaxWin : kMaxWin;
+    win_cap_ = Wcap;
+    const size_t mla_part_b = std::max(glmd::mla_dec_part_bytes(H), k::mla_dec_wmma_part_bytes(H, Wcap));
     const size_t max_w16_elems = std::max<size_t>(
         {(size_t) H * c.qk_head * (size_t) E, (size_t) c.n_ff * (size_t) E, (size_t) H * (size_t) KL * c.qk_nope,
          (size_t) H * (size_t) c.v_head * (size_t) KL, (size_t) DI * (size_t) E});
-    // Always allocate Wcap = kMaxWin (~18 MiB) so prompt lookup works without MTP and trunk VRAM plan is MTP-invariant!
-    const int Wcap = kMaxWin;
     for (int gi = 0; gi < ngpu; ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
         set_dev(gp.dev);
@@ -1796,8 +1803,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.h_pos_win = (int*) host_alloc(gp, (size_t) Wcap * sizeof(int));
         gp.d_tok_win = (int*) dev_alloc(gp, (size_t) Wcap * sizeof(int));
         gp.h_tok_win = (int*) host_alloc(gp, (size_t) Wcap * sizeof(int));
-        gp.d_route_win = (k::RoutePackWin*) dev_alloc(gp, sizeof(k::RoutePackWin));
-        gp.h_route_win = (k::RoutePackWin*) host_alloc(gp, sizeof(k::RoutePackWin));
+        // (ling-batch-144 step 1) With the multi-row seat the CPU lane's route pack goes per row (one
+        // RoutePackWin a row, its W x n_used entries): as many as the seat holds rows.
+        const int route_packs = o_.host_step_rows > 1 ? o_.host_step_rows : 1;
+        gp.d_route_win = (k::RoutePackWin*) dev_alloc(gp, (size_t) route_packs * sizeof(k::RoutePackWin));
+        gp.h_route_win = (k::RoutePackWin*) host_alloc(gp, (size_t) route_packs * sizeof(k::RoutePackWin));
         if (gi == ((o_.tp && ngpu > 1) ? 0 : (ngpu - 1))) {
             gp.logits = (float*) dev_alloc(gp, (size_t) Wcap * c_.vocab * 4);
             gp.d_top = (float*) dev_alloc(gp, 2 * sizeof(float));
@@ -1810,7 +1820,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.d_top_pair = (float*) dev_alloc(gp, 2 * sizeof(float));
             gp.h_top_pair = (float*) host_alloc(gp, 2 * sizeof(float));
         }
-        gp.d_step = (int*) dev_alloc(gp, k::kStepInts * sizeof(int));
+        // (ling-batch-144 step 1) With the multi-row seat one kStepInts block a row (set_step_win per row writes
+        // it); block 0 is the single-row path's, exactly as before.
+        const int step_rows = o_.host_step_rows > 1 ? o_.host_step_rows : 1;
+        gp.d_step = (int*) dev_alloc(gp, (size_t) k::kStepInts * (size_t) step_rows * sizeof(int));
         gp.d_iota = (int*) dev_alloc(gp, (size_t) o_.ctx * sizeof(int));
         k::fill_iota(gp.d_iota, o_.ctx, gp.s);
         k::mla_dec_wmma_init();
@@ -3065,6 +3078,71 @@ void Model::host_bind(const HostState& h, int64_t pos, int64_t end, int level) {
 
 bool Model::host_turns_rows(int64_t pos, int64_t end, int level) const {
     return yarn_elastic_ && pos > 0 && (end > c_.ctx_train) != (level == 1);
+}
+
+// (ling-batch-144 step 1) The multi-row binding: every row's own state for one call (step_rows).  One row binds
+// as host_bind does - its recorded step set with it - so a step of one row keeps the graphs and the full speed.
+void Model::host_bind_rows(std::span<const HostState> rows, std::span<const int64_t> pos,
+                           std::span<const int64_t> end, int level) {
+    const size_t n = layers_.size();
+    if (!o_.host_state) throw std::runtime_error("ling: host_bind_rows: not the host's state");
+    const int R = (int) rows.size();
+    if (R < 1 || (int) pos.size() != R || (int) end.size() != R)
+        throw std::runtime_error("ling: host_bind_rows: rows, positions and ends disagree");
+    if (o_.host_step_rows <= 1)
+        throw std::runtime_error("ling: host_bind_rows: this build keeps no multi-row step");
+    if (R > o_.host_step_rows)
+        throw std::runtime_error("ling: host_bind_rows: a step of " + std::to_string(R) + " rows, the seat holds " +
+                                 std::to_string(o_.host_step_rows));
+    for (const HostState& h : rows)
+        if (h.lat.size() != n || h.k_pe.size() != n || h.state.size() != n || h.conv.size() != n)
+            throw std::runtime_error("ling: host_bind_rows: not the host's state");
+    int64_t hi = 0;
+    for (int r = 0; r < R; ++r) {
+        if (pos[r] < 0 || end[r] < pos[r] || end[r] > o_.ctx)
+            throw std::runtime_error("ling: host_bind_rows: positions " + std::to_string(pos[r]) + ".." +
+                                     std::to_string(end[r]) + " are past the context");
+        // (the engine's rope level is one a call: a row that would turn its stored rows, or a row at another
+        // level, is the family's to run a row at a time - host_turns_rows says which)
+        if (host_turns_rows(pos[r], end[r], level))
+            throw std::runtime_error("ling: host_bind_rows: a row of the step turns its stored rows to another "
+                                     "rope level - run that step a row at a time");
+        hi = std::max(hi, end[r]);
+    }
+    rows_states_.assign(rows.begin(), rows.end());
+    rows_pos_.assign(pos.begin(), pos.end());
+    rows_end_.assign(end.begin(), end.end());
+    rows_R_ = R;
+    rows_W_ = 0;
+    rows_level_ = level;
+    if (R == 1) {
+        host_bind(rows[0], pos[0], end[0], level);
+        return;
+    }
+    // (no recorded step is used for several rows - a row's state pointers change from launch to launch; the
+    // sets' graphs stay as they are and the next single-row host_bind drops and re-records what it needs)
+    for (size_t il = 0; il < n; ++il) {
+        Layer& l = layers_[il];
+        l.lat = rows[0].lat[il];
+        l.k_pe = rows[0].k_pe[il];
+        l.state = rows[0].state[il];
+        l.conv_state = rows[0].conv[il];
+    }
+    conv_hi_ = (int) hi;
+    conv_mrope_ = false;
+    rope_delta_ = 0;
+    if (mtp_loaded_ && rows[0].mtp_lat) {
+        mtp_.layer.lat = rows[0].mtp_lat;
+        mtp_.layer.k_pe = rows[0].mtp_k_pe;
+        mtp_.hring = rows[0].mtp_hring;
+    }
+    if (rope_level_ == level) return;
+    rope_level_ = level;
+    for (Gpu& gp : gpus_) {
+        set_dev(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+        rope_apply_level(gp, gp.s);
+    }
 }
 
 void Model::host_mtp_swap(MtpBook& book) {
@@ -6186,82 +6264,117 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
 
 // ------------------------------ windowed decode & MTP speculative loop ------------------------------
 
-void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
+// (ling-batch-144 step 1) `row`: one row of a multi-row step - its cells' offset in the token-major buffers, its
+// own KDA scratch (standing until keep()) and its conv tail's backup.  Null: the single window's, exactly as before.
+void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x, const WinRow* row) {
     (void) il;
     const Config& c = c_;
     const int DI = gp.tp_di, H = gp.tp_h;
     cudaStream_t s = gp.s;
-    float* q_buf = l.w_kda_buf;
+    const int off = row != nullptr ? row->off : 0;
+    const int8_t* xq = gp.xq + (size_t) off * c.n_embd;
+    const float* xd = gp.xd + (size_t) off * (c.n_embd / 32);
+    float* q_buf = row != nullptr ? static_cast<float*>(row->kda_buf) : l.w_kda_buf;
     float* k_buf = q_buf + (size_t) kMaxWin * DI;
     float* v_buf = k_buf + (size_t) kMaxWin * DI;
     float* kc_buf = v_buf + (size_t) kMaxWin * DI;
     float* vc_buf = kc_buf + (size_t) kMaxWin * DI;
     float* g1_buf = vc_buf + (size_t) kMaxWin * DI;
     float* beta_buf = g1_buf + (size_t) kMaxWin * DI;
+    float* f_buf = gp.f + (size_t) off * DI;
+    float* g2_buf = gp.g2 + (size_t) off * DI;
+    float* qc = gp.qc + (size_t) off * DI;
+    const size_t M2 = (size_t) std::max(DI, H * c.v_head);
+    int8_t* xq2 = gp.xq2 + (size_t) off * M2;
+    float* xd2 = gp.xd2 + (size_t) off * (M2 / 32);
 
     iq::MvJob j[6];
     auto mk = [&](const Mat& m, float* y, const float* bias = nullptr) {
-        return iq::MvJob{m.p, m.ld, m.type, m.k, m.n, W, gp.xq, gp.xd, y, (size_t) m.n, bias, 1.0f};
+        return iq::MvJob{m.p, m.ld, m.type, m.k, m.n, W, xq, xd, y, (size_t) m.n, bias, 1.0f};
     };
     j[0] = mk(l.wq, q_buf);
     j[1] = mk(l.wk, k_buf);
     j[2] = mk(l.wv, v_buf);
-    j[3] = mk(l.wf, gp.f, l.dt_bias);
+    j[3] = mk(l.wf, f_buf, l.dt_bias);
     j[4] = mk(l.wbeta, beta_buf);
-    j[5] = mk(l.wg, gp.g2);
+    j[5] = mk(l.wg, g2_buf);
     if (!iq::mv(j, 6, s)) throw std::runtime_error("kda_win: type not supported");
 
-    k::kda_prep_window(q_buf, k_buf, v_buf, gp.f, l.conv_q, l.conv_k, l.conv_v, l.conv_state, l.conv_bak, l.ssm_a,
-                       c.kda_lb, c.eps, W, H, c.kda_head, c.d_conv, gp.qc, kc_buf, vc_buf, g1_buf, s);
-    k::kda_rec_window_q8(gp.qc, kc_buf, vc_buf, g1_buf, beta_buf, l.state, l.state_tmp, gp.g2, l.ssm_norm, c.eps, W, H,
-                         c.kda_head, gp.xq2, gp.xd2, s);
+    k::kda_prep_window(q_buf, k_buf, v_buf, f_buf, l.conv_q, l.conv_k, l.conv_v, l.conv_state,
+                       row != nullptr ? static_cast<float*>(row->conv_bak) : l.conv_bak, l.ssm_a,
+                       c.kda_lb, c.eps, W, H, c.kda_head, c.d_conv, qc, kc_buf, vc_buf, g1_buf, s);
+    k::kda_rec_window_q8(qc, kc_buf, vc_buf, g1_buf, beta_buf, l.state, l.state_tmp, g2_buf, l.ssm_norm, c.eps, W, H,
+                         c.kda_head, xq2, xd2, s);
 
-    iq::MvJob o{l.wo.p, l.wo.ld, l.wo.type, l.wo.k, l.wo.n, W, gp.xq2, gp.xd2, gp.out, (size_t) l.wo.n, nullptr, 1.0f};
+    iq::MvJob o{l.wo.p, l.wo.ld, l.wo.type, l.wo.k, l.wo.n, W, xq2, xd2, gp.out + (size_t) off * c.n_embd,
+                (size_t) l.wo.n, nullptr, 1.0f};
     if (!iq::mv(&o, 1, s)) throw std::runtime_error("kda_win: output type not supported");
-    if (add_to_x) hy::add(gp.x, gp.out, (size_t) W * c.n_embd, s);
+    if (add_to_x) hy::add(gp.x + (size_t) off * c.n_embd, gp.out + (size_t) off * c.n_embd, (size_t) W * c.n_embd, s);
 }
 
-void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
+// (ling-batch-144 step 1) `row`: one row of a multi-row step - its cells' offset in the token-major buffers, its
+// own d_step block and its MLA split-attention part region.  Null: the single window's, exactly as before.
+void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x, const WinRow* row) {
     (void) il;
     const Config& c = c_;
     const int H = gp.tp_h, KL = c.kv_lora, R = c.n_rot;
     cudaStream_t s = gp.s;
+    const int off = row != nullptr ? row->off : 0;
+    const int8_t* xq = gp.xq + (size_t) off * c.n_embd;
+    const float* xd = gp.xd + (size_t) off * (c.n_embd / 32);
+    float* qm = gp.qm + (size_t) off * H * c.qk_head;
+    float* kvall = gp.kvall + (size_t) off * (KL + R);
+    float* gate = gp.gate + (size_t) off * H;
+    int8_t* q8n = gp.q8n + (size_t) off * H * c.qk_nope;
+    float* d8n = gp.d8n + (size_t) off * H * (c.qk_nope / 32);
+    float* q_abs = gp.q_abs + (size_t) off * H * KL;
+    float* ctxo = gp.ctxo + (size_t) off * H * KL;
+    int8_t* q8c = gp.q8c + (size_t) off * H * KL;
+    float* d8c = gp.d8c + (size_t) off * H * (KL / 32);
+    float* o128 = gp.o128 + (size_t) off * H * c.v_head;
+    float* part = row != nullptr ? static_cast<float*>(row->part) : gp.mla_part;
+    const int* d_step = row != nullptr ? static_cast<const int*>(row->d_step) : gp.d_step;
+    const int* pos_dev = gp.d_pos_win + off;
+    const size_t M2 = (size_t) std::max(gp.tp_di, H * c.v_head);
+    int8_t* xq2 = gp.xq2 + (size_t) off * M2;
+    float* xd2 = gp.xd2 + (size_t) off * (M2 / 32);
+    float* out = gp.out + (size_t) off * c.n_embd;
 
     iq::MvJob j[3] = {
-        {l.wqm.p, l.wqm.ld, l.wqm.type, l.wqm.k, l.wqm.n, W, gp.xq, gp.xd, gp.qm, (size_t) l.wqm.n, nullptr, 1.0f},
-        {l.wkva.p, l.wkva.ld, l.wkva.type, l.wkva.k, l.wkva.n, W, gp.xq, gp.xd, gp.kvall, (size_t) l.wkva.n, nullptr, 1.0f},
-        {l.wgate.p, l.wgate.ld, l.wgate.type, l.wgate.k, l.wgate.n, W, gp.xq, gp.xd, gp.gate, (size_t) l.wgate.n, nullptr, 1.0f},
+        {l.wqm.p, l.wqm.ld, l.wqm.type, l.wqm.k, l.wqm.n, W, xq, xd, qm, (size_t) l.wqm.n, nullptr, 1.0f},
+        {l.wkva.p, l.wkva.ld, l.wkva.type, l.wkva.k, l.wkva.n, W, xq, xd, kvall, (size_t) l.wkva.n, nullptr, 1.0f},
+        {l.wgate.p, l.wgate.ld, l.wgate.type, l.wgate.k, l.wgate.n, W, xq, xd, gate, (size_t) l.wgate.n, nullptr, 1.0f},
     };
     if (!iq::mv(j, 3, s)) throw std::runtime_error("mla_win: type not supported");
 
-    k::mla_q_prep(gp.qm, W, H, c.qk_head, c.qk_nope, R, gp.d_pos_win, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s,
-                    gp.d_step + 3, nullptr, 24, 0, gp.d_rope);
-    iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, W, gp.q8n, gp.d8n, gp.q_abs, (size_t) H * KL, nullptr, 1.0f};
+    k::mla_q_prep(qm, W, H, c.qk_head, c.qk_nope, R, pos_dev, 0, c.rope_base, q8n, d8n, nullptr, s,
+                    d_step + 3, nullptr, 24, 0, gp.d_rope);
+    iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, W, q8n, d8n, q_abs, (size_t) H * KL, nullptr, 1.0f};
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) W * c.qk_nope, (size_t) W * (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla_win: k_b type not supported");
 
-    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
-                      s, gp.d_step + 3, nullptr, 24, 0, gp.d_rope);
+    k::kv_store_split(kvall, W, KL, R, l.kv_a_norm, c.eps, pos_dev, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
+                      s, d_step + 3, nullptr, 24, 0, gp.d_rope);
 
-    if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
-                         gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
+    if (!k::mla_dec_wmma(q_abs, qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
+                         d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), part, ctxo, s)) {
         for (int t = 0; t < W; ++t)
-            if (!glmd::mla_dec(gp.q_abs + (size_t) t * H * KL, gp.qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
-                               l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx, gp.d_step + k::kStepWinCounts + t, H,
-                               KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo + (size_t) t * H * KL, s,
+            if (!glmd::mla_dec(q_abs + (size_t) t * H * KL, qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
+                               l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx, d_step + k::kStepWinCounts + t, H,
+                               KL, R, 1.0f / sqrtf((float) c.qk_head), part, ctxo + (size_t) t * H * KL, s,
                                true))
                 throw std::runtime_error("mla_win: mla_dec refused shape");
     }
 
-    hy::q8_heads(gp.ctxo, (size_t) H * KL, (size_t) KL, W, H, KL, gp.q8c, gp.d8c, s);
-    iq::MvJob vb{l.wvb.p, l.wvb.ld, l.wvb.type, KL, c.v_head, W, gp.q8c, gp.d8c, gp.o128, (size_t) H * c.v_head, nullptr, 1.0f};
+    hy::q8_heads(ctxo, (size_t) H * KL, (size_t) KL, W, H, KL, q8c, d8c, s);
+    iq::MvJob vb{l.wvb.p, l.wvb.ld, l.wvb.type, KL, c.v_head, W, q8c, d8c, o128, (size_t) H * c.v_head, nullptr, 1.0f};
     if (!iq::mv_heads(vb, H, (size_t) c.v_head * l.wvb.ld, (size_t) W * KL, (size_t) W * (KL / 32), (size_t) c.v_head, s))
         throw std::runtime_error("mla_win: v_b type not supported");
 
-    k::head_gate_out(gp.o128, gp.gate, W, H, c.v_head, gp.xq2, gp.xd2, nullptr, s);
-    iq::MvJob o{l.wom.p, l.wom.ld, l.wom.type, l.wom.k, l.wom.n, W, gp.xq2, gp.xd2, gp.out, (size_t) l.wom.n, nullptr, 1.0f};
+    k::head_gate_out(o128, gate, W, H, c.v_head, xq2, xd2, nullptr, s);
+    iq::MvJob o{l.wom.p, l.wom.ld, l.wom.type, l.wom.k, l.wom.n, W, xq2, xd2, out, (size_t) l.wom.n, nullptr, 1.0f};
     if (!iq::mv(&o, 1, s)) throw std::runtime_error("mla_win: output type not supported");
-    if (add_to_x) hy::add(gp.x, gp.out, (size_t) W * c.n_embd, s);
+    if (add_to_x) hy::add(gp.x + (size_t) off * c.n_embd, out, (size_t) W * c.n_embd, s);
 }
 
 void Model::ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial) {
@@ -6280,10 +6393,15 @@ void Model::ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* 
     else hy::add(gp.x, gp.out, (size_t) W * c.n_embd, s);
 }
 
-void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial) {
+// (ling-batch-144 step 1) `rows` > 1: the W tokens are that many rows' windows (W = rows x width) and the CPU
+// lane's route pack goes per row - one RoutePackWin a row, its width x n_used entries (a pack holds 32).  0: one
+// window, exactly as before.
+void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial, int rows) {
     const Config& c = c_;
     const int E = c.n_embd, FE = c.n_ff_exp, FS = gp.tp_sh, NU = c.n_used;
     cudaStream_t s = gp.s;
+    const int nrow = rows > 1 ? rows : 1;
+    const int wrow = W / nrow;   // (W = nrow x wrow: the rows' cells a time)
     const bool tp_slave = o_.tp && gpus_.size() > 1 && l.dev_idx > 0;
     const bool use_lane = !tp_slave && (l.n_res < c.n_expert) && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
                           (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix || !l.host_pinned);
@@ -6406,11 +6524,18 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
     k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, stage_for(gp, l), k_gpu, adapt, 0.98f, s);
-    k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, gp.d_route_win, s);
+    // (ling-batch-144 step 1) One pack a row when the step is several rows' (a pack holds 32 entries: a row's
+    // width x n_used); the single window's one pack, as before.
+    for (int rr = 0; rr < nrow; ++rr) {
+        const size_t off = (size_t) rr * wrow;
+        k::pack_route_win_cpu(gp.d_ids + off * NU, gp.d_w + off * NU, gp.fxs.who + off * NU, wrow * NU,
+                              gp.d_route_win + rr, s);
+    }
     CK(cudaEventRecord(gp.ev_route, s));
 
     CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
-    CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost, gp.s_d2h));
+    CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, (size_t) nrow * sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost,
+                       gp.s_d2h));
     CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
 
     if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
@@ -6428,20 +6553,26 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     run_shared(s);
 
     CK(cudaEventSynchronize(gp.ev_d2h));
-    const k::RoutePackWin& rp = *gp.h_route_win;
     std::vector<hy4::CpuEntry> entries;
     std::vector<int> entry_slots;
     entries.reserve((size_t) (W * NU));
     entry_slots.reserve((size_t) (W * NU));
-    for (int t = 0; t < W; ++t) {
-        for (int j2 = 0; j2 < NU; ++j2) {
-            const int idx = t * NU + j2;
-            const int eid = rp.ids[idx];
-            if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
-            if (res_ && eid >= 0 && eid < c.n_expert) res_->note_routing(il - c_.n_dense_lead, &eid, 1);   // (unit 3 step 3: the policy's live counts)
-            if (rp.who[idx] == 1 && (!o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
-                entries.push_back({o_.lane_parity ? (int) entry_slots.size() : t, eid, o_.lane_parity ? 1.0f : rp.w[idx]});
-                entry_slots.push_back(idx);
+    // (ling-batch-144 step 1) The rows' packs in turn: a row's cell t is the step's token off + t, and its
+    // entries' slots are the step's (token, pick) pairs - the lane reads h_cur at the token and part at the slot.
+    for (int rr = 0; rr < nrow; ++rr) {
+        const k::RoutePackWin& rp = gp.h_route_win[rr];
+        const int off = rr * wrow;
+        for (int t = 0; t < wrow; ++t) {
+            for (int j2 = 0; j2 < NU; ++j2) {
+                const int idx = t * NU + j2;
+                const int eid = rp.ids[idx];
+                if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
+                if (res_ && eid >= 0 && eid < c.n_expert) res_->note_routing(il - c_.n_dense_lead, &eid, 1);   // (unit 3 step 3: the policy's live counts)
+                if (rp.who[idx] == 1 && (!o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
+                    entries.push_back({o_.lane_parity ? (int) entry_slots.size() : off + t, eid,
+                                       o_.lane_parity ? 1.0f : rp.w[idx]});
+                    entry_slots.push_back((off + t) * NU + j2);
+                }
             }
         }
     }
@@ -6484,10 +6615,14 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         const float dec_w = powf(0.98f, (float) W);
         for (int e = 0; e < c.n_expert; ++e) l.h_score[(size_t) e] *= dec_w;
         uint8_t active_mask[512] = {};
-        for (int i = 0; i < W * NU; ++i) {
-            const int e = rp.ids[i];
-            l.h_score[(size_t) e] += 1.0f;
-            if (e >= 0 && e < 512) active_mask[e] = 1;
+        // (ling-batch-144 step 1) The rows' packs in turn (the single window's one, as before).
+        for (int rr = 0; rr < nrow; ++rr) {
+            const k::RoutePackWin& rp = gp.h_route_win[rr];
+            for (int i = 0; i < wrow * NU; ++i) {
+                const int e = rp.ids[i];
+                l.h_score[(size_t) e] += 1.0f;
+                if (e >= 0 && e < 512) active_mask[e] = 1;
+            }
         }
         if (!entries.empty() && l.promo_pending_e < 0 && tok_promo_budget_ > 0) {
             int best_m = -1;
@@ -6563,6 +6698,67 @@ void Model::decode_segment_win(int gi, int W, bool capture_safe) {
         iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, W, gp.xq, gp.xd, gp.logits, (size_t) out_w_.n,
                     nullptr, 1.0f};
         if (!iq::mv(&j, 1, s)) throw std::runtime_error("output_win: type not supported");
+    }
+}
+
+// (ling-batch-144 step 1) The multi-row forward's one card: R rows x W cells in one pass.  Every row's attention
+// runs on its own state (the window kernels, a row at a time within the pass, the row's state pointed at per row
+// and its cells at their offset); every layer's expert work is the window path's own, grouped over all the rows'
+// tokens (W = R x W cells here).  No row sees another's state; the rows are independent, as the host's Step is.
+void Model::decode_segment_rows(int gi, int R, int W) {
+    Gpu& gp = gpus_[(size_t) gi];
+    const Config& c = c_;
+    const int E = c.n_embd;
+    cudaStream_t s = gp.s;
+    const int T = R * W;
+    if (gi == 0) {
+        if (!k::emb_rows(emb_.p, emb_.type, emb_.k, gp.d_tok_win, T, gp.x, s))
+            throw std::runtime_error("emb_rows: type not supported");
+    }
+    // (the rows' scratch: a row's KDA window and conv backup stand in their own region until keep(); its MLA
+    // part in its own region of the card's; both a row x kMaxWin wide at most)
+    const size_t part_row = k::mla_dec_wmma_part_bytes(gp.tp_h, kMaxWin);
+    bool normed = false;
+    for (int il = gp.l0; il < gp.l1; ++il) {
+        Layer& l = layers_[(size_t) il];
+        if (!normed) hy::rmsnorm(gp.x, (size_t) E, T, E, l.attn_norm, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
+        else k::add_rmsnorm_q8(gp.x, gp.out, l.attn_norm, T, E, c.eps, gp.cur, gp.xq, gp.xd, s);
+        for (int r = 0; r < R; ++r) {
+            const HostState& hs = rows_states_[(size_t) r];
+            l.lat = hs.lat[il];
+            l.k_pe = hs.k_pe[il];
+            l.state = hs.state[il];
+            l.conv_state = hs.conv[il];
+            WinRow row;
+            row.off = r * W;
+            row.d_step = gp.d_step + (size_t) r * k::kStepInts;
+            if (l.kda) {
+                const size_t dic = (size_t) gp.tp_di, hc = (size_t) gp.tp_h;
+                const size_t wb = (6 * kMaxWin * dic + kMaxWin * hc) * sizeof(float);
+                const size_t cs = 3 * (size_t) (c.d_conv - 1) * dic * sizeof(float);
+                row.kda_buf = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(l.w_kda_buf) + (size_t) r * wb);
+                row.conv_bak = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(l.conv_bak) + (size_t) r * cs);
+                kda_decode_win(gp, l, il, W, false, &row);
+            } else {
+                row.part = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(gp.mla_part) + (size_t) r * part_row);
+                mla_decode_win(gp, l, il, W, false, &row);
+            }
+        }
+        k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, T, E, c.eps, gp.cur, gp.xq, gp.xd, s);
+        const float* next_norm = nullptr;
+        if (!o_.repeatable && !o_.lane_parity) {
+            if (il + 1 < gp.l1) next_norm = layers_[(size_t) (il + 1)].attn_norm;
+            else if (gi == (int) gpus_.size() - 1) next_norm = out_norm_;
+        }
+        if (il < c.n_dense_lead) ffn_dense_decode_win(gp, l, il, T, next_norm);
+        else ffn_moe_decode_win(gp, l, il, T, next_norm, false, R);
+        normed = (next_norm != nullptr);
+    }
+    if (gi == (int) gpus_.size() - 1) {
+        if (!normed) hy::rmsnorm(gp.x, (size_t) E, T, E, out_norm_, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
+        iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, T, gp.xq, gp.xd, gp.logits, (size_t) out_w_.n,
+                    nullptr, 1.0f};
+        if (!iq::mv(&j, 1, s)) throw std::runtime_error("output: type not supported");
     }
 }
 
@@ -6767,7 +6963,65 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     return gl.logits;
 }
 
-void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
+// (ling-batch-144 step 1) One forward for a step of R rows x W cells (host_bind_rows bound them).  One row: the
+// single-row path - step / step_window, the recorded steps with it - so a chat alone keeps its full speed.
+// Several rows: the multi-row forward (decode_segment_rows a card): every row's attention on its own state, every
+// layer's expert work grouped over all the rows' tokens.  No recorded step is used for several rows (a row's
+// state pointers change from launch to launch); the cards take turns on the rows' tokens as they do on one
+// window's (transfer_x, T = R x W).
+const float* Model::step_rows(const int* tokens, int R, int W) {
+    if (R != rows_R_ || R < 1 || W < 1 || W > kMaxWin || (size_t) R * W > (size_t) win_cap_)
+        throw std::runtime_error("ling: step_rows: no matching multi-row binding (the seat holds " +
+                                 std::to_string(rows_R_) + " rows, the window " + std::to_string(win_cap_) + " tokens)");
+    if (R == 1) {
+        if (W <= 1) return step(tokens[0], (int) rows_pos_[0]);
+        return step_window(tokens, W, (int) rows_pos_[0]);
+    }
+    if (!o_.host_state || o_.host_step_rows <= 1 || o_.tp)
+        throw std::runtime_error("ling: step_rows: this build keeps no multi-row step");
+    wait_warmup();
+    gb_tick();
+    for (int r = 0; r < R; ++r)
+        for (int cc = 0; cc < W; ++cc) check_token_id(tokens[(size_t) r * W + cc], "step_rows");
+    tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
+    promo_rr_ = c_.n_dense_lead + (((int) rows_pos_[0] * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
+    rows_W_ = W;
+    const int ngpu = (int) gpus_.size();
+    const int T = R * W;
+    for (int gi = 0; gi < ngpu; ++gi) {
+        Gpu& gp = gpus_[(size_t) gi];
+        set_dev(gp.dev);
+        for (int r = 0; r < R; ++r) {
+            const int off = r * W;
+            const int* tk = tokens + (size_t) off;
+            k::set_step_win(gp.d_step + (size_t) r * k::kStepInts, gp.d_tok_win + (size_t) off,
+                            gp.d_pos_win + (size_t) off, tk[0], W > 1 ? tk[1] : 0, W > 2 ? tk[2] : 0,
+                            W > 3 ? tk[3] : 0, W, (int) rows_pos_[(size_t) r], rope_delta_, gp.s);
+        }
+        if (gi > 0) transfer_x(gi - 1, gi, T, false);
+        decode_segment_rows(gi, R, W);
+    }
+    Gpu& gl = gpus_.back();
+    set_dev(gl.dev);
+    // (the drafter's ring takes every row's hidden rows at the row's own positions - the block's catch-up and
+    // drafts read them per row, as mtp_draft does for one)
+    if (mtp_loaded_) {
+        for (int r = 0; r < R; ++r) {
+            const float* hring = static_cast<const float*>(rows_states_[(size_t) r].mtp_hring);
+            if (hring != nullptr)
+                k::store_hring(gl.cur + (size_t) r * W * c_.n_embd, W, c_.n_embd, const_cast<float*>(hring),
+                               MtpWeights::kRing, (int) rows_pos_[(size_t) r], gl.s);
+        }
+    }
+    check_route_and_fault("step_rows");
+    return gl.logits;
+}
+
+// (ling-batch-144 step 1) `slot` >= 0: the row's scratch of the last multi-row step - its KDA window's q/k/v and
+// the rec's inputs stand in the row's region until keep(), and the rec is ran again for the row's post-window
+// state before a full commit copies it (the shared state_tmp stands the last row's, not this one's).  -1: the
+// single-row path's, exactly as before.
+void Model::commit_window(int n_accept, int W, int pos0, const int* tokens, int slot) {
     if (W <= 1) return;
     const Config& c = c_;
     const int ngpu = (int) gpus_.size();
@@ -6779,15 +7033,28 @@ void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
             Gpu& gp = gpus_[(size_t) l.dev_idx];
             const int DI = gp.tp_di, H = gp.tp_h;
             set_dev(gp.dev);
-            float* q_buf = l.w_kda_buf;
+            const size_t wb = ((size_t) 6 * kMaxWin * DI + (size_t) kMaxWin * H) * sizeof(float);
+            const size_t cs = (size_t) 3 * (size_t) (c.d_conv - 1) * DI * sizeof(float);
+            float* q_buf = slot >= 0 ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(l.w_kda_buf) + (size_t) slot * wb)
+                                     : l.w_kda_buf;
             float* k_buf = q_buf + (size_t) kMaxWin * DI;
             float* v_buf = k_buf + (size_t) kMaxWin * DI;
             float* kc_buf = v_buf + (size_t) kMaxWin * DI;
             float* vc_buf = kc_buf + (size_t) kMaxWin * DI;
             float* g1_buf = vc_buf + (size_t) kMaxWin * DI;
             float* beta_buf = g1_buf + (size_t) kMaxWin * DI;
+            float* conv_bak = slot >= 0
+                                  ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(l.conv_bak) + (size_t) slot * cs)
+                                  : l.conv_bak;
             if (n_accept < W) {
-                k::kda_conv_rollback(l.conv_bak, q_buf, k_buf, v_buf, n_accept, H, c.kda_head, c.d_conv, l.conv_state, gp.s);
+                k::kda_conv_rollback(conv_bak, q_buf, k_buf, v_buf, n_accept, H, c.kda_head, c.d_conv, l.conv_state,
+                                     gp.s);
+            } else if (slot >= 0) {
+                // (the row's rec again over its own scratch: the same kernel over the same inputs, so the same
+                // state_tmp the step's rec left - the commit's copy is then the step's own bits)
+                k::kda_rec_window_q8(gp.qc + (size_t) slot * W * DI, kc_buf, vc_buf, g1_buf, beta_buf, l.state,
+                                     l.state_tmp, gp.g2 + (size_t) slot * W * DI, l.ssm_norm, c.eps, W, H, c.kda_head,
+                                     gp.xq2, gp.xd2, gp.s);
             }
             k::kda_commit_window(kc_buf, vc_buf, g1_buf, beta_buf, l.state, l.state_tmp, n_accept, W, H, c.kda_head, gp.s);
         }
@@ -6912,6 +7179,77 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         cur_tok = id;
     }
     mtp_done_ = base_pos;
+}
+
+// (ling-batch-144 step 2) The MTP block's drafts for several rows in one call - the shared step's draft phase
+// through the same path: a row's own MTP state and book bound for its turn (pointer swaps and the book swap, as
+// host_bind / host_mtp_swap do for one), the catch-up over the ring and the draft loop mtp_draft()'s own.  A row
+// that cannot draft (no state, no book, no room, a past position) gets nothing and the others go on.
+void Model::mtp_draft_rows(std::span<const DraftRowReq> reqs, std::vector<std::vector<int>>& drafts,
+                           std::vector<std::vector<float>>& confs) {
+    drafts.assign(reqs.size(), {});
+    confs.assign(reqs.size(), {});
+    if (!mtp_loaded_ || reqs.empty()) return;
+    wait_warmup();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
+    const int E = c_.n_embd;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const DraftRowReq& r = reqs[i];
+        if (r.mtp_lat == nullptr || r.mtp_k_pe == nullptr || r.mtp_hring == nullptr || r.book == nullptr) continue;
+        if (r.max_k <= 0 || r.base_pos <= 0) continue;
+        // (the drafts' rows must stand in the row's K/V regions, as draft_row's room check has them)
+        if (r.kv_cells > 0 && r.base_pos + r.max_k + 1 > r.kv_cells) continue;
+        // (the row's own state and book bound for its turn)
+        mtp_.layer.lat = r.mtp_lat;
+        mtp_.layer.k_pe = r.mtp_k_pe;
+        mtp_.hring = r.mtp_hring;
+        host_mtp_swap(*r.book);
+        // (the block's rope runs at the row's level - the rows it drafts stand at, as the trunk's do)
+        if (rope_level_ != r.level) {
+            rope_level_ = r.level;
+            for (Gpu& gp : gpus_) {
+                set_dev(gp.dev);
+                rope_apply_level(gp, gp.s);
+            }
+        }
+        check_token_id(r.base_tok, "mtp_draft_rows");
+        std::vector<int>& d = drafts[i];
+        std::vector<float>& q = confs[i];
+        const int base_tok = r.base_tok, base_pos = r.base_pos, max_k = r.max_k;
+        const int lo = std::max(mtp_done_, std::max(0, base_pos - MtpWeights::kRing + 1));
+        for (int p = lo; p < base_pos - 1; ++p) {
+            if (p + 1 >= (int) mtp_tokens_.size()) break;
+            const float* h_p = mtp_.hring + (size_t) (p % MtpWeights::kRing) * E;
+            const int next_t = mtp_tokens_[(size_t) (p + 1)];
+            (void) mtp_step(h_p, next_t, p + 1);
+        }
+        int cur_tok = base_tok;
+        const float* cur_h = mtp_.hring + (size_t) ((base_pos - 1) % MtpWeights::kRing) * E;
+        float cum_p = 1.0f;
+        for (int k = 0; k < max_k; ++k) {
+            const int p_mtp = base_pos + k;
+            if (p_mtp >= o_.ctx - 1) break;
+            const float* lg = mtp_step(cur_h, cur_tok, p_mtp);
+            set_dev(gl.dev);
+            k::top1_prob_f32(lg, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_top_pair, gl.s);
+            CK(cudaMemcpyAsync(gl.h_top_pair, gl.d_top_pair, 2 * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
+            CK(cudaStreamSynchronize(gl.s));
+            int id = 0;
+            std::memcpy(&id, &gl.h_top_pair[0], sizeof(int));
+            const float prob = gl.h_top_pair[1];
+            if (id < 0 || id >= c_.vocab || !std::isfinite(prob)) break;
+            cum_p *= prob;
+            d.push_back(id);
+            q.push_back(prob);
+            if (prob < 0.0f || k + 1 == max_k) break;
+            CK(cudaMemcpyAsync(mtp_.h_tmp, gl.hn, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, gl.s));
+            cur_h = mtp_.h_tmp;
+            cur_tok = id;
+        }
+        mtp_done_ = base_pos;
+        host_mtp_swap(*r.book);
+    }
+    host_sync();
 }
 
 // ------------------------------ MTP block ------------------------------
