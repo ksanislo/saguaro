@@ -1206,6 +1206,8 @@ struct Model::Impl {
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
     double draft_plan = 0.0;         // plan_memory's room for it (bytes: the draft, its taps, a margin)
+    bool draft_failed_ = false;      // (Options::host_kv) the draft's context feed failed on this conversation: log once,
+                                     // decode without drafts from here on (a drafter error never ends an answer)
     int last_done = 0;               // the last forward's tokens in the cache
     int chunk_run = 0;               // (the prefill calibration: a forward's chunk, at most o.chunk - 0: o.chunk)
     int run_chunk() const { return chunk_run > 0 ? std::min(chunk_run, o.chunk) : o.chunk; }
@@ -2139,7 +2141,7 @@ struct Model::Impl {
         // 0.13 GB at --chunk 1024, 0.5 GB at 4096); a draft geometry the pack does not give: 3 GB
         draft_plan = 0.0;
         if (o.dspark) {
-            const size_t db = Draft::plan_bytes(pk, o.chunk);
+            const size_t db = Draft::plan_bytes(pk, o.chunk, o.host_kv);   // (host_kv returns above: the ring is on the device here)
             const size_t taps = pk.ints("dspark.dspark_target_layer_ids").size() * (size_t) o.chunk * (size_t) g.dim * 4;
             draft_plan = db > 0 ? (double) (db + taps) + 0.1 * GB : 3.0 * GB;
         }
@@ -2247,7 +2249,10 @@ struct Model::Impl {
         turbo_on.assign((size_t) o.seqs, 0);   // PLAN-turbo-live: every conversation starts exact (set_turbo moves it)
         if (o.seqs > 1) {   // (--parallel: one conversation's machinery left out, each with a NOTE)
             const std::string par = "--parallel " + std::to_string(o.seqs) + ": ";
-            if (o.dspark) {
+            // (the model host, Options::host_kv: each conversation carries its own ring as a state part and the
+            // draft binds it per call, so several conversations draft together - the old program's single shared
+            // ring is what this refusal was for)
+            if (o.dspark && !o.host_kv) {
                 o.dspark = false;
                 info.push_back("NOTE: " + par + "no DSpark draft - the conversations decode together without it");
             }
@@ -2274,8 +2279,10 @@ struct Model::Impl {
         }
         gguf = is_gguf(pk);
         if (o.host_kv) {
-            if (o.dspark || o.kv_resident > 0 || ic_rows() < o.max_ctx) {
-                err = "the model host's conversations: no DSpark draft, KV streaming or SAGUARO_MM3_IC_STREAM";
+            // (the DSpark draft rides here now: each conversation's ring is a state part the draft binds per call,
+            // so it is not the KV-streaming / IC_STREAM exclusion it was)
+            if (o.kv_resident > 0 || ic_rows() < o.max_ctx) {
+                err = "the model host's conversations: no KV streaming or SAGUARO_MM3_IC_STREAM";
                 return false;
             }
             info.push_back("conversations in the model host's memory");
@@ -2728,7 +2735,7 @@ struct Model::Impl {
                         dst[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // (round to nearest even)
                     }
                 });
-            if (!draftm->load(pk, hd.id, hd.s, hd.blas, &head, (const uint16_t*) pk.data(*et), o.chunk, err))
+            if (!draftm->load(pk, hd.id, hd.s, hd.blas, &head, (const uint16_t*) pk.data(*et), o.chunk, o.host_kv, err))
                 return false;
             const auto& tl = draftm->geo().taps;
             for (size_t j = 0; j < tl.size(); ++j) {
@@ -2745,8 +2752,13 @@ struct Model::Impl {
             info.push_back("DSpark draft: " + std::to_string(draftm->bytes() >> 20) + " MB on CUDA" +
                            std::to_string(hd.id) + ", block " + std::to_string(draftm->geo().block) + ", taps " +
                            std::to_string(tl.size()));
+            if (o.host_kv)
+                info.push_back("DSpark ring: in each conversation's state part, bound per call (not on CUDA" +
+                               std::to_string(hd.id) + ")");
             const double held = (double) draftm->bytes() + (double) (tl.size() * (size_t) o.chunk * g.dim * 4);
-            if (held > draft_plan)   // (Draft::plan_bytes no longer what load() holds: the placement left too little)
+            // (the model host: plan_memory returned above - the family's placement books the draft's bytes on the head
+            // card, so this engine-side "over the placement planned" comparison does not apply here)
+            if (!o.host_kv && held > draft_plan)
                 info.push_back("DSpark draft: " + std::to_string((long long) held >> 20) + " MB with its taps, over the " +
                                std::to_string((long long) draft_plan >> 20) + " MB the placement planned");
         }
@@ -4921,7 +4933,19 @@ struct Model::Impl {
             }
         if (draftm && !rows) {
             CK(cudaSetDevice(D[(size_t) head_dev].id));
-            if (!draftm->context(taps, T, pos0, err)) return false;
+            if (!draftm->context(taps, T, pos0, err)) {
+                // (the model host, Options::host_kv: a drafter error never ends an answer - the target's own forward
+                // is done and valid, so log once and decode without drafts from here on; the next load turns it on)
+                if (o.host_kv) {
+                    if (!draft_failed_) {
+                        std::fprintf(stderr, "mm3: the DSpark draft's context feed failed (%s); decoding without drafts\n",
+                                     err.c_str());
+                        draft_failed_ = true;
+                    }
+                    return true;
+                }
+                return false;
+            }
             pmark(D[(size_t) head_dev], kPDraft);
         }
         return true;
@@ -5703,6 +5727,26 @@ bool Model::draft_sampled(int anchor, int pos, int n, const DraftSampling& ds, c
     sa.top_k = ds.top_k;
     cudaSetDevice(p->D[(size_t) p->head_dev].id);
     return p->draftm->propose_sampled(anchor, pos, n, sa, u, drafts, conf, q, err);
+}
+
+bool Model::bind_draft_ring(void* base, size_t bytes, std::string& err) {
+    if (tpe) return false;   // (no elastic context on the tp path)
+    if (!p->draftm) {
+        err = "no DSpark draft loaded";
+        return false;
+    }
+    cudaSetDevice(p->D[(size_t) p->head_dev].id);
+    return p->draftm->bind_ring(base, bytes, err);
+}
+
+bool Model::draft_failed() const {
+    return tpe ? false : p->draft_failed_;
+}
+
+void Model::settle_draft() {
+    if (tpe || !p->draftm) return;
+    cudaSetDevice(p->D[(size_t) p->head_dev].id);
+    cudaStreamSynchronize(p->D[(size_t) p->head_dev].s);   // (the context feed is enqueued after the all-device sync)
 }
 
 bool Model::save_profile(const std::string& path, std::string& err) const {

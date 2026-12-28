@@ -1000,6 +1000,10 @@ if(MAYA_BUILD_TESTS)
    # records a prompt carve keeps (src/hy4/hy4_lend.hpp; no GPU)
    add_executable(hy4_lend_test tests/hy4_lend_test.cpp)
    add_test(NAME hy4_lend_test COMMAND hy4_lend_test)
+   # saguaro-hy4's give-way (unit 4): the expert slots' blocks - the give's and the take's decisions, the maps a
+   # permutation (src/hy4/hy4_give.hpp; no GPU)
+   add_executable(hy4_give_test tests/hy4_give_test.cpp)
+   add_test(NAME hy4_give_test COMMAND hy4_give_test)
    # saguaro-mm3's saved conversations: which loaded engine may save (neither layout is asked - streamed and
    # resident both), what a refusal says, and the .bin's / a park image's one byte rule (mm3_state_gate.hpp; no GPU)
    add_executable(mm3_state_gate_test tests/mm3_state_gate_test.cpp)

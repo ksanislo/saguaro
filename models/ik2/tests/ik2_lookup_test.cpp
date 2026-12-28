@@ -80,11 +80,11 @@ static void check_lookup() {
 
     // the output's buffers: smaller than the requests, refused by name
     {
-        std::vector<int32_t> small(4, 0);
+        std::vector<int32_t> few(4, 0);
         std::vector<int> nn(1, 0);
         spec::DraftReq q;
         q.row.conv = 1, q.max_drafts = 7, q.text = hist;
-        spec::DraftOut out{small, {}, nn, 8, nullptr};
+        spec::DraftOut out{few, {}, nn, 8, nullptr};
         expect(!d.propose(std::span<const spec::DraftReq>(&q, 1), out).ok, "a small token buffer is refused");
         std::vector<int32_t> t(8, 0);
         spec::DraftOut out2{t, {}, {}, 8, nullptr};
@@ -113,8 +113,8 @@ static void check_spark() {
 #else
     expect(!st.ok && st.message.find("no Inkling 2 kernels") != std::string::npos, "a CPU build's propose refuses by name");
 #endif
-    std::vector<int32_t> small(4, 0);
-    spec::DraftOut out2{small, {}, n, 8, nullptr};
+    std::vector<int32_t> few(4, 0);
+    spec::DraftOut out2{few, {}, n, 8, nullptr};
     expect(!d.propose(std::span<const spec::DraftReq>(&q, 1), out2).ok, "a small token buffer is refused");
 }
 

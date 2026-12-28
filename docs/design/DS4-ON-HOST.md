@@ -4,6 +4,14 @@ Today `saguaro-ds4` (target `maya-ds4`, `src/ds4/`) is a whole program: engine, 
 On the host the engine keeps the model and its experts; the host keeps the conversations, the queue, the sampler and
 the protocol. This file says who does what, what the host lacks for this model, and the units left.
 
+State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-ds4` config runs on the model host with
+`SAGUARO_DS4_HOST=1` (`serve/families/ds4.py`; the shared machinery is `serve/families/host_port.py`): every old setting
+is translated to the host's own way or refused BY NAME (this file's open units are refused by name - tensor parallel,
+several cards, drafters, pictures, the RAM/SSD expert store, ERNIE); a layout the host does not run yet falls back to
+`saguaro-ds4` with one log line. `saguaro-ds4` stays the default (`DEFAULT_HOST` in `serve/families/ds4.py`, flipped
+after the card tests). Setup pairs the DS4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS`
+in `saguaro.py`). No card has run any of this.
+
 ## Who does what
 
 | today in `src/ds4/` | on the host |
@@ -99,6 +107,16 @@ Each is at most about 2,000 moved lines and builds alone. Every new behaviour be
 ERNIE-5.5 shares the engine but has MLA caches of another shape: refused by name until it has its own parts.
 
 ## Unit 2: experts give way (plan)
+
+**State.** Steps 1-6 are in on the host branch: the pool's `out` / `give_out` / `refill`, the GGUF recent-slot take and
+empty give-back, `host_take_bytes` with the no-granule `el_open` / `el_fill`, `keep_b` leaving out the take while it stands
+with `place_experts`'s retry that clears it and places again where a card cannot stand it - the four conditions the step
+names, all checked before any tail is allocated, `tail_alloc` / `tail_drop` releasing the tail a second call replaces -
+`Model::host_give` / `host_take` wired into `Ds4Model`, and the post-`CacheFit` pinned-capacity re-check (`cache_take_fits`,
+host_plan.hpp) that cuts the take to the plan's pinned headroom, booking the take's pinned RAM in the plan by construction.
+Each step built alone; CUDA and HIP clean, the CPU tests green, and `ds4_elastic_pool_test` fails when `give_out`'s `out[]`
+accounting is broken or when `tail_alloc`'s second call for one device leaks the tail it replaces. The card test below has
+not run - no card - its commands are in `REPORT-ds4-give-144.md`; the review's fixes are in `FIX-REPORT.md`.
 
 **Gain.** Today the room of the whole context stands empty while the chats are short. For GSQ-RCO at 1M that is 170 experts with 2
 chats (813 instead of 643 on 16 GB, 1,595 instead of 1,425 on 24 GB) and 678 with 8 chats (24 GB). No answer depends on it.

@@ -36,8 +36,10 @@ constexpr int64_t kTrained = 65536;
 
 // the pack: mm3.txt, tensors.txt, one file of zeros that holds every tensor.  vision: 0 none, 1 the pack's own
 // tower (a small one: 64 wide, 8 heads, patch 14, merge 2, 3136 pixels at most), 2 its keys without the image
-// tokens' (a geometry the tower refuses), 3 its keys without its tensor (no tower in the pack).
-static std::string write_pack(const std::filesystem::path& dir, bool short_file = false, int topk = 16, int vision = 0) {
+// tokens' (a geometry the tower refuses), 3 its keys without its tensor (no tower in the pack).  draft: 0 the pack
+// carries no DSpark draft, >0 that many draft layers (unit 5: the ring's state part and the draft's booked bytes).
+static std::string write_pack(const std::filesystem::path& dir, bool short_file = false, int topk = 16, int vision = 0,
+                              int draft = 0) {
     std::filesystem::create_directories(dir);
     std::ofstream m(dir / "mm3.txt"), t(dir / "tensors.txt");
     std::string moe, sparse;
@@ -55,6 +57,13 @@ static std::string write_pack(const std::filesystem::path& dir, bool short_file 
       << "sparse_attention_config.sparse_topk_blocks " << topk << "\nsparse_attention_config.sparse_block_size 128\n"
       << "sparse_attention_config.sparse_local_block 1\nbos_token_id 1\neos_token_id 2\nformat gguf\nquant_name tiny-mm3\n"
       << "model_dir " << dir.string() << "\n";
+    if (draft) {   // (unit 5: the DSpark draft - draft_ring_geometry reads num_hidden_layers, the window here and the
+                   // KV heads and head dim above; the plan's booking reads the block and the target layers the draft
+                   // taps.  A small window keeps the ring's bytes small; the target layers are this pack's MoE layers.)
+        m << "dspark.num_hidden_layers " << draft << "\ndspark.dflash.sliding_window 128\n"
+          << "dspark.dspark_block_size 7\ndspark.dspark_target_layer_ids 1,4\n"
+          << "dspark.dspark_ffn_hidden_size 256\ndspark.dspark_markov_rank 16\n";
+    }
     uint64_t off = 0;
     t << "file 0 weights.bin\n";
     auto add = [&](const std::string& n, const char* ty, uint64_t bytes, int a, int b) {
@@ -178,12 +187,13 @@ static void test_refusals(const std::string& pack, const std::string& broken) {
     CHECK(why(c).find("at most 8 conversations") != std::string::npos);
     c = config(pack, {0});
     c.draft = 3;
-    CHECK(why(c).find("drafts are not on the model host yet (--draft 3)") != std::string::npos);
+    CHECK(why(c).empty());   // (unit 5: the DSpark draft is on the model host - --draft 3 is no refusal; this keyless
+                             // pack earns the "serving text only" note (test_dspark), which is no refusal either)
     c.draft = 0;
     c.lookup = true;
     CHECK(why(c).find("prompt lookup") != std::string::npos);
     c.lookup = false;
-    c.draft = -1;   // (the drafter's own most: this family has none)
+    c.draft = -1;   // (off: the switch wants --draft above 0)
     CHECK(why(c).empty());
     c = config(pack, {0});
     c.tp = 2;
@@ -502,6 +512,89 @@ static void test_vision(const std::string& pack) {
     CHECK(!none.vision.has_value() && !none.caps.images);
 }
 
+// unit 5 (mm3-dspark-144): the DSpark draft on the model host.  With --draft and a pack that carries the draft,
+// describe() declares the ring as one fixed state part on the head card (the last stage), caps the family a dspark
+// drafter, books the draft's own device bytes (its matrices and its taps) on the head card's work, and layer_caches
+// leaves the ring out of the per-layer caches - the draft binds it apart.  A pack without the draft serves text only,
+// the note saying so.  No GPU, no engine.
+static void test_dspark(const std::string& pack) {
+    const std::filesystem::path dir = std::filesystem::path(pack).parent_path();
+    const std::string dpack = write_pack(dir / "dspark", false, 16, 0, 1);   // (one draft layer)
+    // (the ring the pack's keys declare - n_layers 1, the 4 KV heads and 128 head dim above, the 128 window - and a
+    //  hand count of its bytes: one layer's K run then V run, ring rows of kv x BF16)
+    ::mm3::DraftRing r;
+    CHECK(::mm3::draft_ring_fill(1, 4, 128, 128, r));
+    CHECK(r.window == 128 && r.n_layers == 1 && r.kv == 512 && r.ring == 192 && r.row_bytes == 1024);
+    CHECK(r.bytes == 2 * (128 + 64) * (4 * 128 * 2));
+
+    sm::ModelConfig c = config(dpack, {0, 1});
+    c.draft = 3;
+    const sm::ModelSpec s = fam::describe_family(c);
+    // (no refusal: the draft is on the host now - without unit 5 --draft 3 was refused here, so this and the part
+    // checks below are the ones that fail on a revert)
+    CHECK(s.placement && !s.placement->devices.empty());
+    if (!s.placement || s.placement->devices.empty()) return;
+    const sm::StatePart* rp = nullptr;
+    for (const sm::StatePart& p : s.state)
+        if (p.name == "dspark_ring") rp = &p;
+    CHECK(rp != nullptr);
+    CHECK(!s.state.empty() && s.state.back().name == "dspark_ring");   // (the ring is the last state part)
+    if (!rp) return;
+    CHECK(rp->bytes_per_cell == 0 && rp->fixed_bytes == r.bytes && rp->fixed_bytes > 0);
+    CHECK(rp->tiers == sm::Tier::vram && rp->blocks == 1);
+    CHECK(rp->layers.begin == 0 && rp->layers.end == kLayers);   // (a fixed part's layers are not read per cell)
+    CHECK(rp->dev == s.placement->devices.back().dev);           // (the head card: the draft lives there)
+    CHECK(s.caps.drafts.size() == 1 && s.caps.drafts[0] == sm::DraftKind::dspark);
+    // (the draft's own device bytes are booked on the head card's work - the ring itself is the state part above,
+    // which the planner books per conversation - over exactly what the same pack books with the draft off)
+    std::string err;
+    const auto shape = fam::read_shape(dpack, err);
+    CHECK(shape != nullptr);
+    if (shape) {
+        sm::ModelConfig off = config(dpack, {0, 1});   // (draft stays -1: no ring, no draft bytes booked)
+        const sm::ModelSpec s0 = fam::describe_family(off);
+        if (s0.placement && s0.placement->devices.size() == 2) {
+            const int T = fam::chunk_tokens(c);
+            const uint64_t booked = ::mm3::draft_plan_bytes(shape->pk, T, true) + ::mm3::draft_taps_bytes(shape->pk, T);
+            CHECK(booked > 0);
+            CHECK(s.placement->devices.back().work_bytes - s0.placement->devices.back().work_bytes == booked);
+        }
+    }
+    // (layer_caches leaves the ring out: with it among the parts, the per-layer caches still come out whole - without
+    // unit 5's skip, the ring's zero-row part fails here with "does not hold positions")
+    {
+        constexpr int64_t kCells = 512;
+        std::vector<std::vector<uint8_t>> mem;
+        std::vector<sm::PartView> parts;
+        for (const sm::StatePart& p : s.state) {
+            sm::PartView v;
+            if (p.bytes_per_cell == 0) {
+                mem.emplace_back((size_t) p.fixed_bytes);
+                v.vram = {mem.back().data(), p.fixed_bytes, 0, p.dev};   // (a fixed part: one region, no cells)
+            } else {
+                mem.emplace_back((size_t) (p.bytes_per_cell * kCells));
+                v.vram = {mem.back().data(), mem.back().size(), kCells, p.dev};
+            }
+            parts.push_back(v);
+        }
+        std::vector<::mm3::HostKv> kv;
+        CHECK(fam::layer_caches(s, sm::KvView{parts}, 0, kCells, kv, err) && kv.size() == (size_t) kLayers);
+    }
+    // (a pack without the draft: --draft 3 serves text only, the note saying so, and nothing is capped or declared)
+    sm::ModelConfig kc = config(pack, {0, 1});
+    kc.draft = 3;
+    const sm::ModelSpec keyless = fam::describe_family(kc);
+    CHECK(keyless.placement && !keyless.placement->devices.empty());
+    CHECK(keyless.caps.drafts.empty());
+    bool noted = false;
+    if (keyless.placement)
+        for (const std::string& n : keyless.placement->notes)
+            if (n.find("serving text only") != std::string::npos) noted = true;
+    CHECK(noted);
+    for (const sm::StatePart& p : keyless.state)
+        CHECK(p.name != "dspark_ring");
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -530,6 +623,7 @@ int main() {
     test_booking(pack);
     test_settings(pack);
     test_vision(pack);
+    test_dspark(pack);
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);

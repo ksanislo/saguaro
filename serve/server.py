@@ -221,6 +221,10 @@ from serve import host_copies  # noqa: E402  (several engines of one model behin
 from serve import qfn_host  # noqa: E402  (a saguaro-qfn config over the model host)
 from serve.families import ik2 as ik2_host  # noqa: E402  (a saguaro-ik2 config over the model host, unit 9)
 from serve.families import ling as ling_host  # noqa: E402  (a saguaro-ling config over the model host)
+from serve.families import glm as glm_host  # noqa: E402  (a saguaro-glm config over the model host, PLAN-ports-server-144)
+from serve.families import ds4 as ds4_host  # noqa: E402  (a saguaro-ds4 config over the model host)
+from serve.families import hy4 as hy4_host  # noqa: E402  (a saguaro-hy4 config over the model host)
+from serve.families import mm3 as mm3_host  # noqa: E402  (a saguaro-mm3 config over the model host)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -12366,8 +12370,10 @@ def chat_template_path(tpath) -> Path:
 
 
 # A model-host config's "family" -> its MODEL_DEFAULTS row (review F5): one explicit map, no other family's
-# row by fallback.  NemoChonk's row is "mistral5"; a family absent here, or a row absent there, has none.
-HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5", "ik2": "ik2", "ling": "ling"}
+# row by fallback.  NemoChonk's row is "mistral5"; DeepSeek's and MiniMax's rows carry the engines' old names
+# ("deepseek", "minimax"); a family absent here, or a row absent there, has none.
+HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5", "ik2": "ik2", "ling": "ling",
+                     "glm": "glm", "ds4": "deepseek", "hy4": "hy4", "mm3": "minimax"}
 
 
 def host_sampling_defaults(cfg: dict) -> dict:
@@ -13385,38 +13391,28 @@ def main() -> int:
             if unused := cfg.pop("host_ignored"):
                 print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
             atexit.register(Path(cfg["env"][qfn_host.FILE]).unlink, True)
-    if kind == "line" and ik2_host.wanted(cfg):         # (an Inkling 2 config over the shared model host: unit 9,
-        if a.gpu is not None:                           #  docs/design/IK2-ON-HOST.md - saguaro-ik2 stays the default
-            cfg["gpu"] = a.gpu                          #  until the card tests pass; HOST_DEFAULT flips it)
-        try:
-            cfg, why = ik2_host.served(cfg, lambda: engine_args(cfg))
-        except ValueError as e:
-            ap.error(f"{e}.  {ik2_host.WAY_BACK}")
-        kind = engine_kind(cfg)
-        if why:
-            print(f"[saguaro] saguaro-ik2 serves this config: {why}", flush=True)
-        else:
-            way_back = ik2_host.WAY_BACK
-            print("[saguaro] the model host (saguaro-model) serves this Inkling 2 config; its own way: "
-                  + "; ".join(cfg.pop("host_notes")), flush=True)
-            if unused := cfg.pop("host_ignored"):
-                print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
-    if kind == "line" and ling_host.wanted(cfg):        # a Ling-3.2-air config over the shared model host (serve/families/ling.py)
-        if a.gpu is not None:                           # (the cards of the host's layout, before it is made)
-            cfg["gpu"] = a.gpu
-        try:
-            cfg, why = ling_host.served(cfg, lambda: engine_args(cfg))
-        except ValueError as e:
-            ap.error(f"{e}.  {ling_host.WAY_BACK}")
-        kind = engine_kind(cfg)
-        if why:
-            print(f"[saguaro] saguaro-ling serves this config: {why}", flush=True)
-        else:
-            way_back = ling_host.WAY_BACK
-            print("[saguaro] the model host (saguaro-model) serves this Ling-3.2-air config; its own way: "
-                  + "; ".join(cfg.pop("host_notes")), flush=True)
-            if unused := cfg.pop("host_ignored"):
-                print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
+    # (an old line engine's config over the shared model host: serve/families/host_port.py's Port - the blocks
+    #  were the same but for names, so one loop reads the families' modules (PLAN-ports-server-144).  Each stays
+    #  the default until its card tests pass (the family's DEFAULT_HOST flips it); a layout the host does not run
+    #  yet falls back to the old engine with one log line, unless the family's switch asks for the host.)
+    for host_fam in (ik2_host, ling_host, glm_host, ds4_host, hy4_host, mm3_host):
+        if kind == "line" and host_fam.wanted(cfg):
+            if a.gpu is not None:                           # (the cards of the host's layout, before it is made)
+                cfg["gpu"] = a.gpu
+            try:
+                cfg, why = host_fam.served(cfg, lambda: engine_args(cfg))
+            except ValueError as e:
+                ap.error(f"{e}.  {host_fam.WAY_BACK}")
+            kind = engine_kind(cfg)
+            if why:
+                print(f"[saguaro] {host_fam.PROGRAM} serves this config: {why}", flush=True)
+            else:
+                way_back = host_fam.WAY_BACK
+                print("[saguaro] the model host (saguaro-model) serves this "
+                      f"{host_fam.SHOWN} config; its own way: "
+                      + "; ".join(cfg.pop("host_notes")), flush=True)
+                if unused := cfg.pop("host_ignored"):
+                    print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")

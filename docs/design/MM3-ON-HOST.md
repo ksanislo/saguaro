@@ -1,20 +1,28 @@
 # MiniMax-M3.1-Flash (mm3) on the shared model host
 
-State 2026-12-27: units 1 to 4 are written, not run on a card (see REPORT-mm3-host-143.md and REPORT-mm3-pictures-144.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
+State 2026-12-28: units 1 to 5 are written, not run on a card (see REPORT-mm3-host-143.md, REPORT-mm3-pictures-144.md and REPORT-mm3-dspark-144.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
 `mm3` (`saguaro-model --family mm3 --pack <the pack folder>`: a pack is `mm3.txt` + `tensors.txt` beside the model's files, so
 the family is named, not read from a GGUF header).
+
+State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-mm3` config runs on the model host with
+`SAGUARO_MM3_HOST=1` (`serve/families/mm3.py`; the shared machinery is `serve/families/host_port.py`): every old setting
+is translated to the host's own way or refused BY NAME (this file's open units are refused by name - tensor parallel,
+drafters, BF16 K/V, the bench flags); a layout the host does not run yet falls back to `saguaro-mm3` with one log line.
+`saguaro-mm3` stays the default (`DEFAULT_HOST` in `serve/families/mm3.py`, flipped after the card tests). Setup pairs
+the MM3 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in `saguaro.py`). No card has run
+any of this.
 
 ## What today's files do, and who does it on the host
 
 | Today | Lines | On the host |
 |---|---|---|
-| `mm3_main.cpp`: stdin protocol, queue, `--parallel` slots, stop / pause / wrap, sampling, DSpark verify, saved chats (`SlotStore`), parks, `INFO` / `VRAM` lines, profile file, `--calibrate-prefill`, `--ppl` | 3,157 | host (`runtime/sched`, `conv`, `serve`, `sample`), except: DSpark verify (unit 5), the two measuring modes (stay in `saguaro-mm3`); the profile file is the family's (unit 3: loaded from and saved at `quiet()` to the settings' `profile` / `profile_out`) |
+| `mm3_main.cpp`: stdin protocol, queue, `--parallel` slots, stop / pause / wrap, sampling, DSpark verify, saved chats (`SlotStore`), parks, `INFO` / `VRAM` lines, profile file, `--calibrate-prefill`, `--ppl` | 3,157 | host (`runtime/sched`, `conv`, `serve`, `sample`), except: the two measuring modes (stay in `saguaro-mm3`); DSpark verify is the host's now (unit 5, below); the profile file is the family's (unit 3: loaded from and saved at `quiet()` to the settings' `profile` / `profile_out`) |
 | `mm3_park.hpp`, `mm3_state_gate.hpp`, `mm3_slots.hpp`, `mm3_serve_wire.hpp`, `mm3_sample.hpp`, `mm3_cands.hpp`, `mm3_kv_host_growth.hpp`, `mm3_kv_relief.hpp` | 1,040 | host; they go when `saguaro-mm3` goes |
 | `mm3_model.cu`: load, layer split, residency, pinned pool, promotions, CPU lane calls, the token / window / prompt paths, graphs, card pipeline; and K/V ring, elastic index keys, `state_save`, park jobs | 5,910 | family, through `Options::host_kv`; the second half of the list is the host's and is skipped in that mode |
 | `mm3_kernels.cu`, `mm3_exl3.cu`, `mm3_gguf.cu`, `mm3_gv.cu`, `src/ds4/ds4_iq*` | 7,270 + ds4 | family, called as they are |
 | `mm3_cpu*.cpp`, `mm3_lane_plan.hpp` | 790 | family (CPU lane) |
 | `mm3_tp.cu` (tensor parallel, EXL3 packs, one chat) | 3,530 | unit 7 |
-| `mm3_dspark.cu` | 731 | unit 5 |
+| `mm3_dspark.cu` | 761 | unit 5, written: the draft behind `ModelDrafter::propose`, its ring a state part bound per conversation (`models/mm3/mm3_runtime.cpp`); the layout and the draft's device bytes in `src/mm3/mm3_draft_ring.hpp`, read by both sides |
 | `mm3_vision.cu` | 730 | unit 4, written: the tower behind the vision seat (`models/mm3/mm3_tower.cpp`), its facts without a GPU in `mm3_vision.hpp` |
 
 ## How it fits together
@@ -22,7 +30,8 @@ the family is named, not read from a GGUF header).
 - `models/mm3/mm3_spec.hpp` reads the pack with the engine's own reader. The functions both sides count with are in headers
   without a GPU include: `mm3_sizes.hpp`, `mm3_kv_fmt.hpp`, `mm3_gguf_host.hpp`.
 - State: five parts a card (`k`, `k_scale`, `v`, `v_scale`, `index`), one run a layer, INT8 K/V with rotated rows and BF16 index
-  keys as today: 1,312 bytes a position a layer, 78,720 for the 60 layers. No fixed parts, so any position can be rewound to.
+  keys as today: 1,312 bytes a position a layer, 78,720 for the 60 layers. No fixed parts among these, so any K/V position can be
+  rewound to (the DSpark ring, unit 5, is a fixed part of its own: recurrent, `rewind` 0).
 - Placement: the engine's split rule (`split_layers`) over the cards' memory; the engine then loads exactly that split.
 - Experts: a card's slots are the host's cache (`cache_slots`, a slot is the card's largest expert). Past them: pinned pool,
   CPU lane, then the files, as today. `give_way` / `take_back` move the coldest experts (needs CUDA's virtual memory; on AMD
@@ -67,6 +76,33 @@ never), as before.  The serve/ switch-over (unit 9) fills the config; until then
   other rows decode - a forward starting during a lend can read slot memory being written (the old program was single-threaded).
   `SAGUARO_MM3_VISION_LEND=1` (the lender's room even when there is free memory) is the test switch for the card run.
 
+## DSpark (unit 5)
+
+- The switch (`draft_switch`, `mm3_spec.hpp`): `--draft` above 0 and the pack carries a DSpark draft this covers.  Off until a
+  card measures it (ref/RULES.md).  One gate for the declaration and the load, so the plan and the engine agree.
+- The ring is one fixed state part per conversation (`dspark_ring`: `bytes_per_cell` 0, `fixed_bytes` the ring, on the head card -
+  the last stage), which `describe()` declares and the planner books `fixed_bytes` x rows with; the draft's own device bytes (its
+  MXFP8 matrices and its taps buffer) are booked on the head card's work.  A pack without the draft serves text only, the note
+  saying so.  The layout and the draft's bytes are in one CPU-safe header both sides read (`src/mm3/mm3_draft_ring.hpp`, as
+  `hy4_state.hpp` does for Hy4's rings); the engine's `Draft` grows `external_ring`: it allocates no rows, and `bind_ring()`
+  repoints every draft layer's K and V runs into one conversation's part.
+- `models/mm3/mm3_runtime.cpp`'s `Mm3Drafter` is the seat: `propose()` runs each conversation's request on its own (the engine's
+  `draft()` takes one at a time), binding that conversation's ring first and checking the part is the size and on the card the
+  draft lives on.  A drafter error never ends an answer - one is said once to stderr, every request's count is zeroed, the step is
+  made without drafts, and the drafter stays off until the next load (the engine's own context-feed failure, `draft_failed()`,
+  turns it off the same way).
+- Steps of width > 1 go row by row through `forward()` - its context feed is what keeps the ring fed, and `forward_rows`' batched
+  path skips it - each row's W tokens at its position, its W logits at its window cell, the draft-then-verify-per-step flow the old
+  program's DSpark loop runs (`mm3_main.cpp`'s rounds).  Without the drafter the step is width 1 and the batched path serves it as
+  before.  `settle()` returns once the ring write behind a step is done, so the host may move, copy or free the ring without racing
+  the card.
+- Known card-run checks: the ring is recurrent (`rewind` 0), so a checkpoint or a saved chat rolled back past the reply start
+  rebuilds the draft state rather than reading it - the ring's 64-token slack could serve a few positions back, left for a measured
+  card.  And the draft's taps are written on the head card's stream: a tap layer off the head copies its output rows there
+  (`copy_peer`), and the context feed is enqueued after an all-device sync, so `settle()` is the host's sync point before the ring
+  moves - a card run with concurrent rows must check a step's bind / feed does not interleave with a neighbour's decode on the
+  head's stream (the old program was single-threaded).
+
 ## What the host lacks for this model
 
 1. (closed) **RAM for experts and for parked chats was promised twice**: `keep_bytes` was the whole `host_capacity` whatever the
@@ -89,7 +125,8 @@ never), as before.  The serve/ switch-over (unit 9) fills the config; until then
    atomically, when routings moved), items 1 and 2 above in the host (item 2 closed by `ModelConfig::settings`).
 4. **Pictures**: written (unit 4), see above: `Vision` behind `vision::Tower`, its room from the engine's lender; `set_images`
    from `ReadCtx::pictures`.  Not run on a card.
-5. **DSpark**: its ring as a state part, `propose()` over `draft()`, steps of width > 1 through the window path. ~1,000 lines.
+5. **DSpark**: written (unit 5), see above: its ring as a state part, `propose()` over `draft()`, steps of width > 1 row by row
+   through `forward()`.  Not run on a card.
 6. **Several stages at once**: `lanes()` / `begin()` / `finish()` over `pipe_tick`, and a read beside steps. ~800 lines.
 7. **Tensor parallel** (`mm3_tp.cu`): needs its K/V shards as parts. ~2,000 lines.
 8. **Logits on the head's card** with the device picker. ~150 lines.

@@ -1,0 +1,276 @@
+"""serve/test_glm_host.py - a saguaro-glm config over the model host (serve/families/glm.py).  CPU only.
+
+The translation's whole story is checked here: every setting the setup writes (and the ones a hand-written config
+may carry) is translated, the host's own way, or refused by name - never dropped in silence.  The switch's default
+(PLAN-ports-server-144: saguaro-glm until the card tests pass; one constant flips it), the carries marker
+(app/model_host/main.cpp's line, read from the file), and the server-side parity point the host path needs (the
+family's sampling defaults) follow.  The last class moves the whole server onto the host with SAGUARO_GLM_HOST=1
+and the toy host standing in for saguaro-model: it refuses the GLM family by name, and that refusal is the proof
+the host - not saguaro-glm - was asked to serve (it skips without MODEL_HOST_TEST_TOY, as serve/test_model_host.py's
+do).  It FAILS without serve/server.py's loop over the families' modules and without app/model_host/main.cpp's
+marker line - the proof the plan asks for.
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from serve import model_host, server  # noqa: E402
+from serve.families import glm  # noqa: E402
+
+TOY = os.environ.get("MODEL_HOST_TEST_TOY")
+
+# what the setup writes for a GLM install (write_config): the pack, the context, the auto expert cache and prompt
+# chunk, the KV streaming the host keeps in its own state parts, and the VRAM reserve the plan prices
+ARGS = ["--serve", "--glm-pack", "/m/pack", "--max-context", "131072", "--expert-cache", "auto",
+        "--prefill", "auto", "--kv-streaming", "on", "--vram-reserve-mib", "512"]
+
+
+class WithFolder(unittest.TestCase):
+    """A folder of its own for the test, removed however the test ends (the 12-28 rule)."""
+
+    def folder(self) -> Path:
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        return d
+
+
+def config(case: WithFolder, **more):
+    """A GLM config in a folder of its own with a saguaro-model beside the engine (host_exe finds it there)."""
+    d = case.folder()
+    (d / "saguaro-glm").write_bytes(b"x")
+    (d / "saguaro-model").write_bytes(b"x " + glm.CARRIES)
+    cfg = {"exe": str(d / "saguaro-glm"), "backend": "cuda", "gpu": [0], "args": list(ARGS),
+           "tokenizer": "/m/pack/tokenizer", "model_name": "GLM-5.3-Flash",
+           "sampling": {"temperature": 1.0, "top_p": 0.95}, "installer": {}, **more}
+    return cfg
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class GlmHostTranslation(WithFolder):
+    def convert(self, cfg, args=None):
+        return glm.to_host(cfg, ARGS if args is None else args)
+
+    def test_the_production_shape(self):
+        out = self.convert(config(self))
+        line = model_host.host_args(out)
+        for flag, value in (("--family", "glm"), ("--pack", "/m/pack"), ("--devices", "0"),
+                            ("--parallel", "1"), ("--max-context", "131072"),
+                            ("--session-dir", "/m/saguaro-glm/host")):
+            self.assertEqual(line[line.index(flag) + 1], value, flag)
+        self.assertTrue(model_host.is_model_host(out))
+        self.assertNotIn("args", out)                       # (the host's flags are the config's keys)
+        self.assertEqual(out["env"][glm.SWITCH], "1")
+        self.assertEqual(out["gpu"], [0])                   # (the physical cards stay for the server's child_env)
+
+    def test_the_auto_settings_are_the_hosts_own_way(self):
+        out = self.convert(config(self))
+        notes = dict(n.split(": ", 1) for n in out["host_notes"] if ": " in n)
+        for flag in ("--serve", "--expert-cache auto", "--prefill auto", "--kv-streaming", "--vram-reserve-mib"):
+            self.assertIn(flag, notes, flag)
+
+    def test_the_int8_kv_goes_to_the_environment_the_family_reads(self):
+        out = self.convert(config(self), ARGS + ["--kv", "int8"])
+        self.assertEqual(out["env"]["SAGUARO_GLM_KV_INT8"], "1")
+        self.assertNotIn("kv", self.convert(config(self)))  # (absent: the host's f16 default)
+        with self.assertRaises(ValueError):
+            self.convert(config(self), ARGS + ["--kv", "bf16"])
+
+    def test_a_hand_layer_split_is_the_hosts_layout(self):
+        out = self.convert(config(self, gpu=[0, 1]), ARGS + ["--layer-split", "18,32"])
+        self.assertEqual(out["devices"], [0, 1])
+        self.assertEqual(out["layout"], "18,32")
+        out = self.convert(config(self, gpu=[0, 1]), ARGS + ["--layer-split", "auto"])
+        self.assertTrue(any("--layer-split auto" in n for n in out["host_notes"]))
+
+    def test_what_the_host_does_not_do_is_refused_by_name(self):
+        for extra, flag in ((["--dflash", "/m/d"], "--dflash"), (["--expert-profile", "/p"], "--expert-profile"),
+                            (["--expert-profile-save", "/p"], "--expert-profile-save"),
+                            (["--kv-resident", "8"], "--kv-resident"),
+                            (["--expert-cache", "200"], "--expert-cache"), (["--prefill", "32768"], "--prefill"),
+                            (["--weird"], "--weird")):
+            with self.subTest(flag=flag):
+                with self.assertRaises(ValueError) as cm:
+                    self.convert(config(self), ARGS + extra)
+                self.assertIn(flag, str(cm.exception))
+        # the pictures' reader: the config's "vision" entry is refused by name too
+        with self.assertRaises(ValueError) as cm:
+            self.convert(config(self, vision={"exe": "/v/vision", "mmproj": "/m/mm.gguf"}))
+        self.assertIn("pictures", str(cm.exception))
+
+    def test_the_engine_environment_goes_along_and_the_old_loops_is_named(self):
+        out = self.convert(config(self, env={"SAGUARO_GLM_RAM_GB": "24", "SAGUARO_GLM_SLOT_DIR": "/v/chats",
+                                             "SAGUARO_GLM_SLOT_KEEP": "1"}))
+        self.assertEqual(out["env"]["SAGUARO_GLM_RAM_GB"], "24")   # (the engine reads it wherever it runs)
+        self.assertEqual(out["host_ignored"], ["SAGUARO_GLM_SLOT_DIR", "SAGUARO_GLM_SLOT_KEEP"])
+
+    def test_the_switches_the_family_refuses_at_its_bind_are_named_here(self):
+        for k in ("SAGUARO_GLM_SLOW", "SAGUARO_GLM_DFLASH", "SAGUARO_GLM_EXPERT_HELPER",
+                  "SAGUARO_GLM_KV_RESIDENT", "SAGUARO_GLM_SEQS"):
+            with self.subTest(env=k):
+                with self.assertRaises(ValueError) as cm:
+                    self.convert(config(self, env={k: "1"}))
+                self.assertIn(k, str(cm.exception))
+
+
+class GlmHostSwitch(WithFolder):
+    def setUp(self):
+        self.shell = os.environ.pop(glm.SWITCH, None)
+
+    def tearDown(self):
+        os.environ.pop(glm.SWITCH, None)
+        if self.shell is not None:
+            os.environ[glm.SWITCH] = self.shell
+
+    def test_the_default_stays_saguaro_glm(self):
+        """(PLAN-ports-server-144: the default stays the old program until the card tests pass.)"""
+        self.assertFalse(glm.DEFAULT_HOST)
+        cfg = config(self)
+        self.assertFalse(glm.wanted(cfg))
+        out, why = glm.served(cfg, cfg["args"])
+        self.assertIs(out, cfg)
+        self.assertEqual(why, "")
+
+    def test_the_switch_in_the_config_or_the_shell(self):
+        self.assertTrue(glm.wanted(config(self, env={glm.SWITCH: "1"})))
+        self.assertEqual(glm.switch(config(self, env={glm.SWITCH: "0"})), "0")
+        self.assertEqual(glm.switch(config(self, env={glm.SWITCH: "yes"})), "0")   # (anything not 1 is 0)
+        os.environ[glm.SWITCH] = "1"
+        self.assertTrue(glm.wanted(config(self)))
+
+    def test_not_a_glm_config_is_never_moved(self):
+        for exe in ("/i/build/saguaro-ds4", "/i/build/saguaro-hy4", "/i/build/saguaro-mm3",
+                    "/i/build/saguaro-ik2", "/i/build/qfn/saguaro-qfn"):
+            self.assertFalse(glm.wanted({"exe": exe, "args": [], "backend": "cuda"}), exe)
+        self.assertFalse(glm.wanted(config(self, backend="metal")))
+        self.assertTrue(glm.is_glm({"exe": "/i/build/maya"}))            # (the pre-rename engine's name)
+
+    def test_the_one_constant_flips_it_where_the_host_carries_the_family(self):
+        d = self.folder()
+        (d / "saguaro-glm").write_bytes(b"x")
+        host = d / "saguaro-model"
+        cfg = {"exe": str(d / "saguaro-glm"), "backend": "cuda", "gpu": [0], "args": list(ARGS)}
+        host.write_bytes(b"no marker here")
+        with mock.patch.object(glm, "DEFAULT_HOST", True), mock.patch.object(sys, "platform", "linux"):
+            self.assertFalse(glm.wanted(cfg))
+            host.write_bytes(b"x " + glm.CARRIES)
+            self.assertTrue(glm.wanted(cfg))
+
+    def test_carries_glm_reads_the_file(self):
+        d = self.folder()
+        bare = d / "saguaro-model"
+        bare.write_bytes(b"ELF not carrying anything")
+        self.assertFalse(glm.carries_glm(bare))
+        full = d / "saguaro-model-full"
+        full.write_bytes(b"ELF " + glm.CARRIES + b" rest")
+        self.assertTrue(glm.carries_glm(full))
+        self.assertFalse(glm.carries_glm(d / "nowhere"))
+
+    def test_the_marker_is_in_the_hosts_source(self):
+        """(serve/families/glm.py's CARRIES and app/model_host/main.cpp's line are one contract.)"""
+        src = (ROOT / "app" / "model_host" / "main.cpp").read_text(encoding="utf-8")
+        self.assertIn(glm.CARRIES.decode(), src)
+        self.assertIn("SAGUARO_HOST_GLM", src)
+
+    def test_served_refuses_to_start_rather_than_fall_back_when_asked(self):
+        cfg = config(self, env={glm.SWITCH: "1"}, args=list(ARGS) + ["--dflash", "/m/d"])
+        with self.assertRaises(ValueError):
+            glm.served(cfg, cfg["args"])
+
+    def test_served_says_why_when_the_host_cannot(self):
+        cfg = config(self, args=list(ARGS) + ["--dflash", "/m/d"])   # (DEFAULT_HOST below: wanted where carried)
+        with mock.patch.object(glm, "DEFAULT_HOST", True), mock.patch.object(sys, "platform", "linux"):
+            out, why = glm.served(cfg, cfg["args"])
+        self.assertIs(out, cfg)
+        self.assertIn("--dflash", why)
+
+    def test_host_exe_finds_the_hosts_own(self):
+        cfg = config(self)
+        self.assertEqual(glm.host_exe(cfg), str(Path(cfg["exe"]).parent / "saguaro-model"))
+        self.assertEqual(glm.host_exe(config(self, host_exe="/elsewhere/saguaro-model")), "/elsewhere/saguaro-model")
+        d = self.folder()
+        (d / "saguaro-glm").write_bytes(b"x")
+        with self.assertRaises(ValueError) as cm:
+            glm.host_exe({"exe": str(d / "saguaro-glm")})
+        self.assertIn(glm.SWITCH, str(cm.exception))
+
+
+class GlmHostParity(unittest.TestCase):
+    def test_the_familys_sampling_defaults_reach_the_host_path(self):
+        """(the host branch reads HOST_DEFAULTS_KEY where the line branch reads the config's sampling block: GLM's
+        row must be the model's own numbers, temperature 1.0 / top_p 0.95 - tools/maya_quants.py's MODEL_DEFAULTS.)"""
+        cfg = {"engine": "model-host", "exe": "/i/build/saguaro-model", "family": "glm"}
+        self.assertEqual(server.host_sampling_defaults(cfg), {"temperature": 1.0, "top_p": 0.95})
+
+    def test_the_server_loops_over_the_family_modules(self):
+        """(PLAN-ports-server-144: the start's branch is ONE loop over the families' modules - GLM's among them.)"""
+        for name in ("glm_host", "ds4_host", "hy4_host", "mm3_host", "ik2_host", "ling_host"):
+            self.assertIn(name, server.main.__code__.co_names)
+        self.assertEqual(server.HOST_DEFAULTS_KEY.get("glm"), "glm")
+
+
+@unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
+class GlmHostWiring(unittest.TestCase):
+    def test_the_server_moves_a_glm_config_onto_the_host(self):
+        """SAGUARO_GLM_HOST=1: the server translates the saguaro-glm config and starts the model host with it.
+        The toy host stands in for saguaro-model: it refuses the GLM family by name - and that refusal, in the
+        load's own words, is the proof the host (not saguaro-glm) was asked to serve.  Without serve/server.py's
+        loop this start would reach for the config's saguaro-glm instead and never say the host's line."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        cfg = {"exe": str(d / "saguaro-glm"), "backend": "cuda", "gpu": [0],
+               "args": ["--serve", "--glm-pack", str(d / "pack"), "--max-context", "4096"],
+               "tokenizer": "bytes", "model_name": "glm-tiny",
+               "log": str(d / "engine.log"), "host_exe": TOY}
+        (d / "cfg.json").write_text(json.dumps(cfg))
+        port = free_port()
+        with open(d / "server.log", "wb") as lf:
+            proc = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--config", str(d / "cfg.json"),
+                                     "--port", str(port)], stdout=lf, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, SAGUARO_SERVER_LOG="0", SAGUARO_GLM_HOST="1"), cwd=str(ROOT))
+            try:
+                health = {}
+                end = time.time() + 90
+                while time.time() < end and health.get("status") not in ("ok", "failed"):
+                    try:
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                        c.request("GET", "/health")
+                        health = json.loads(c.getresponse().read() or b"{}")
+                    except (OSError, ValueError):
+                        pass
+                    time.sleep(0.3)
+                log = (d / "server.log").read_text()
+                self.assertIn("the model host (saguaro-model) serves this GLM-5.3-Flash config", log)
+                self.assertIn("no family 'glm' is registered", log + json.dumps(health))
+                self.assertEqual(health.get("status"), "failed")   # (the toy serves no GLM: the start ends, said)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(30)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+
+if __name__ == "__main__":
+    unittest.main()
