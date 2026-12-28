@@ -1544,8 +1544,11 @@ static void test_host_seam() {
         for (int g = 0; g < 3; ++g) EXPECT(stands[g].load() == want, "stop at %d: card %d stands at %d", stop_at, g, stands[g].load());
     }
     EXPECT(seam::refusal(1, false, false).empty(), "the family's own options start");
-    EXPECT(!seam::refusal(2, false, false).empty() && !seam::refusal(1, true, false).empty() && !seam::refusal(1, false, true).empty(),
-           "parallel, tensor parallel and the drafter are refused");
+    EXPECT(!seam::refusal(2, false, false).empty() && !seam::refusal(1, true, false).empty(),
+           "parallel and tensor parallel are refused");
+    // (ling-draft-144: the drafter is not refused any more - its K/V and its hidden ring are state parts of the
+    //  conversation like the trunk's, and the family binds them per call)
+    EXPECT(seam::refusal(1, false, true).empty(), "the drafter is on the host's state");
     std::printf("PASS test_host_seam\n");
 }
 
