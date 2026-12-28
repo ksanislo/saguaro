@@ -6070,7 +6070,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         std::exception_ptr err_ptr;
         std::mutex err_mu;
         std::atomic<bool> pipe_abort{false};
-        seam::ReadFeed feed(n_blocks, host_stop_);
+        seam::ReadFeed feed(n_blocks, host_stop_, host_yield_);
         auto wake_all = [&] {
             pipe_abort.store(true, std::memory_order_release);
             for (auto& lnk : links) {
@@ -6198,7 +6198,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
 
         bool nonpipe_abort = false;
         for (int off = 0; off < n && !nonpipe_abort; off += B_max) {
-            if (off > 0 && host_stop_ != nullptr && host_stop_->load(std::memory_order_relaxed)) {
+            if (off > 0 && ((host_stop_ != nullptr && host_stop_->load(std::memory_order_relaxed)) ||
+                            (host_yield_ != nullptr && host_yield_->load(std::memory_order_relaxed)))) {
                 host_read_ = off;
                 break;
             }

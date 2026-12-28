@@ -456,6 +456,8 @@ struct Bytes {
     void add(uint64_t b) { sum += b, slack += round_up(b); }
 };
 
+inline constexpr int64_t kPointEvery = 16384;   // a read's restore points, and a lone read's longest call
+
 // Positions a prompt chunk takes: the engine's thresholds, on what a card has left beside its dense weights.
 inline int prefill_chunk(uint64_t room_bytes, int64_t ctx) {
     const uint64_t g = room_bytes >> 30;
@@ -551,7 +553,8 @@ inline constexpr int64_t kMaxContext = 1 << 20;   // the longest saguaro-ling is
 // and the head card has room for the block beside the trunk's.  A card the topology does not describe is taken at its
 // word - the planner refuses a plan whose bytes do not fit (ling-draft-144 step 4).
 inline bool drafter_on(const Facts& f, const ModelConfig& cfg, uint64_t head_room) {
-    if (!f.mtp.present || !cfg.drafter) return false;
+    if (!f.mtp.present || !cfg.drafter || cfg.draft == 0) return false;   // (--draft 0: its 512 experts and buffers
+                                                                          //  leave the pool room, 20 % of a T4's)
     const uint64_t need = f.mtp.dense + f.mtp.slack + mtp_work_bytes(f.c);
     return head_room == 0 || head_room >= need;
 }
@@ -692,7 +695,7 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
         }
     }
     s.det = DeterminismClass::E1;
-    s.point_every = 16384;   // (Qwen's grid, qfn_spec.hpp: also what a closed thinking or an edited turn goes back to)
+    s.point_every = kPointEvery;   // (Qwen's grid, qfn_spec.hpp: also what a closed thinking or an edited turn goes back to)
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
         if (std::string_view(row.family) == kFamily) s.answer_reserve = row.cells;
     uint64_t dense = 0;

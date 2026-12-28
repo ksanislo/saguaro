@@ -281,6 +281,7 @@ public:
     uint64_t host_cache_bytes() const;
     // The host's stop flag: a read of several blocks ends at a block's end on every card, host_read() tokens in.
     void host_stop(const std::atomic<bool>* flag) { host_stop_ = flag; }
+    void host_yield(const std::atomic<bool>* flag) { host_yield_ = flag; }   // (this call's: ReadCtx::yield)
     int host_read() const { return host_read_; }    // the tokens the last prefill() read
     uint64_t host_pinned_bytes(int gi) const { return gpus_[(size_t) gi].host_total; }   // its pinned buffers beside the experts
     uint64_t host_ram_bytes() const;                // the experts' copies in RAM (host_state: the store's)
@@ -754,6 +755,7 @@ private:
     int rows_level_ = 0;
     int win_cap_ = kMaxWin;   // the window buffers' tokens (host_step_rows x kMaxWin with the multi-row seat)
     const std::atomic<bool>* host_stop_ = nullptr;
+    const std::atomic<bool>* host_yield_ = nullptr;
     int host_read_ = 0;
     void conv_init();   // load: the extra conversations' KDA buffers / drafter rings (the reservation itself
                         //  was laid out for them by kv_reserve_gpu)
