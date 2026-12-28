@@ -29,6 +29,8 @@ DEFAULT_HOST = False        # (PLAN-ling-server-144 step 1, the one constant: Tr
 DRAFT_MAX = 3               # (kWindow - 1: models/ling/ling_spec.hpp:44's window holds kWindow = 4 tokens a step, so
                             #  a row drafts at most 3; the host's scheduler caps cfg_.max_draft at the drafter's own
                             #  most - LingDrafter's is kWindow - 1 - and the plan books 1 + draft cells a row)
+PROGRAM = "saguaro-ling"    # (the old engine: serve/server.py's one loop names it when the host does not serve)
+SHOWN = "Ling-3.2-air"      # (the load's line: "the model host ... serves this Ling-3.2-air config")
 
 # read by saguaro-ling's own serve loop and driver alone (src/ling/ling_main.cu:1206, :1458): the model host does not
 # run that loop, so the start names the ones that are set instead of dropping them.  The engine's own environment

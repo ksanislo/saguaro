@@ -3341,7 +3341,20 @@ def engine_stamp_options(backend: str, archs, nvcc=None, rocm=None, host_compile
 
 
 # The engines whose family the model host carries too: the target -> its CMake option SAGUARO_HOST_<name>
-HOST_FAMILY_TARGETS = {IK2_TARGET: "IK2", LING_TARGET: "LING"}
+HOST_FAMILY_TARGETS = {IK2_TARGET: "IK2", LING_TARGET: "LING",
+                       "maya": "GLM", "maya-ds4": "DS4", HY4_TARGET: "HY4", "maya-mm3": "MM3"}
+
+
+def host_family_flags(targets: list) -> list:
+    """The -DSAGUARO_HOST_<family>=ON flags for the targets being built AND the engines this build folder already
+    holds: a machine with two of these engines installed must get a saguaro-model that carries BOTH families - the
+    second engine's build must not drop the first one's option (PLAN-ports-server-144).  An installed engine is one
+    the shared build record names whose binary is still in the folder."""
+    fam = {t for t in targets if t in HOST_FAMILY_TARGETS}
+    for t in read_json(STAMP).get("targets") or []:
+        if t in HOST_FAMILY_TARGETS and t not in fam and exe_for_target(t).exists():
+            fam.add(t)
+    return [f"-DSAGUARO_HOST_{HOST_FAMILY_TARGETS[t]}=ON" for t in sorted(fam)]
 
 
 def engine_targets(target: str, backend: str, archs) -> list:
@@ -3419,8 +3432,8 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
             conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
-    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/)
-        conf += [f"-DSAGUARO_HOST_{HOST_FAMILY_TARGETS[t]}=ON" for t in targets if t in HOST_FAMILY_TARGETS]
+    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/ - the
+        conf += host_family_flags(targets)           #  installed engines' families ride along: PLAN-ports-server-144)
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
@@ -3784,8 +3797,8 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     if QFN_TARGET in targets:                      # (engines/qfn by the top project for these archs: <build>/qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
                  f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
-    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/)
-        conf += [f"-DSAGUARO_HOST_{HOST_FAMILY_TARGETS[t]}=ON" for t in targets if t in HOST_FAMILY_TARGETS]
+    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/ - the
+        conf += host_family_flags(targets)           #  installed engines' families ride along: PLAN-ports-server-144)
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     # The engine build stamp (PLAN-build-stamp-1310 item 1), as compile_engine's for CUDA: this tree + these options
