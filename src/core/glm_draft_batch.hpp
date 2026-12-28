@@ -140,5 +140,15 @@ inline int group_steps(const DraftPlan& plan, int g) {
 // Whether a row runs the group's chain step j (its drafts reach that far).
 inline bool drafts_step(const DraftRowPlan& r, int j) { return !r.sits_out && j >= 0 && j < r.want; }
 
+// What a call does with a conversation whose position mark says a verify window ran over its recurrent states and
+// was never committed (HostMark::win, glm_host.cu): roll the states back through the window's record before they
+// are trusted, or leave them.  The rollback belongs to the batch switch - off, host_window writes no window under
+// way and no call rolls anything back (PLAN-glm-draft-batch-144 item 4; docs/design/IK2-ON-HOST.md's hosted_
+// rollback, the shape this ports).
+enum class WinStep { none, rollback };
+inline WinStep win_step(bool batch_on, int64_t mark_win) {
+    return (batch_on && mark_win >= 0) ? WinStep::rollback : WinStep::none;
+}
+
 }  // namespace glmhost
 }  // namespace maya::core

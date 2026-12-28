@@ -24,6 +24,9 @@ namespace {
 struct HostMark {
     uint64_t magic = 0;
     int64_t pos = -1;
+    int64_t win = -1;   // (a verify window ran over the states and was never committed: its first position.  The
+                        // states stand past pos until rolled back through the window's record - host_win_rollback.
+                        // -1: no window under way.  Read with glm_draft_batch.hpp's win_step.)
 };
 constexpr uint64_t kHostMagic = 0x31484d4c47ull;   // "GLMH1"
 
@@ -248,6 +251,23 @@ void Glm5Model::host_route_clear() {
     if (cudaStreamSynchronize(fast_->cs) == cudaSuccess && fast_->route_error_h) *fast_->route_error_h = 0;
 }
 
+// The recurrent states back through the window's record: the states as they were before the window under way
+// (rec_bak, host_win_issue's restore point), one copy a layer - host_win_commit's copy-back without the replay.
+// A window that ran and was never committed leaves the states past the position mark's position; every path that
+// binds or opens a conversation rolls them back first and clears the mark's window (SAGUARO_GLM_HOST_DRAFT_BATCH;
+// PLAN-glm-draft-batch-144 item 4, docs/design/IK2-ON-HOST.md's hosted_rollback).  Nothing to roll back with no
+// KDA layers or no record.
+void Glm5Model::host_win_rollback(const HostConv& c, cudaStream_t s) {
+    if (c.n_kda <= 0 || c.rec_bak == nullptr) return;
+    int64_t kin_of = 0;
+    for (int il = l0_; il < l1_; ++il) {
+        if (!g_.is_recr(il)) continue;
+        cudaMemcpyAsync(c.state + c.kda_S[(size_t) il], c.rec_bak + kin_of * c.run_floats,
+                        (size_t) c.run_floats * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        ++kin_of;
+    }
+}
+
 bool Glm5Model::host_bind_part(const HostState& s, int64_t pos, std::string& err) {
     const std::string who = "glm host: CUDA" + std::to_string(dev_) + ": ";
     HostConv c;
@@ -264,6 +284,13 @@ bool Glm5Model::host_bind_part(const HostState& s, int64_t pos, std::string& err
         if (!stands_at(m, pos, err)) {
             err = who + err;
             return false;
+        }
+        if (glmhost::win_step(host_draft_batch_on(), m.win) == glmhost::WinStep::rollback) {
+            // (item 4: a verify window ran over this conversation and was never committed - the recurrent states
+            // stand past pos until rolled back through the window's record, and the mark's window is cleared)
+            host_win_rollback(c, fast_->cs);
+            const HostMark cleared{kHostMagic, pos, -1};
+            cudaMemcpy((char*) s.fixed + fixed - kHostMarkBytes, &cleared, sizeof cleared, cudaMemcpyHostToDevice);
         }
     }
     host_use(c);
@@ -306,6 +333,7 @@ bool Glm5Model::host_unbind(bool ok, std::string& err) {
         HostMark k;
         k.magic = kHostMagic;
         k.pos = ok ? pos : -1;   // (a call that failed left the recurrent states anywhere)
+        k.win = -1;              // (the conversation leaves the bound state: no window under way)
         if (e == cudaSuccess)
             e = cudaMemcpy((char*) m->state_ + m->state_bytes_ - kHostMarkBytes, &k, sizeof k, cudaMemcpyHostToDevice);
         if (e != cudaSuccess) {
@@ -440,6 +468,7 @@ bool Glm5Model::host_begin(int lane, const std::vector<HostRow>& rows, bool on_d
     }
     // from here on the rows' states are written: a failure marks them (host_settle)
     const uint64_t mark_at = kHostMarkBytes;
+    const bool roll = host_draft_batch_on();
     k = 0;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++k) {
         HostLane::Part& P = L.part[k];
@@ -450,8 +479,23 @@ bool Glm5Model::host_begin(int lane, const std::vector<HostRow>& rows, bool on_d
             char* const S = (char*) P.row[(size_t) i].state;
             P.now[i].magic = kHostMagic;
             P.now[i].pos = rows[(size_t) i].pos + 1;
+            P.now[i].win = -1;
             if (rows[(size_t) i].pos > 0) {
-                cudaMemcpyAsync(P.was + i, S + fixed - mark_at, sizeof(HostMark), cudaMemcpyDeviceToHost, m->fast_->cs);
+                if (roll) {
+                    // (item 4: read synchronously - a window under way is undone before this step's layers are
+                    // queued below, which an async read could not decide in time.  A failed read poisons the mark
+                    // (magic 0) so host_settle's stands_at refuses the step, as a garbage async read would.)
+                    if (cudaMemcpy(P.was + i, S + fixed - mark_at, sizeof(HostMark), cudaMemcpyDeviceToHost) !=
+                        cudaSuccess) {
+                        cudaGetLastError();
+                        P.was[i] = HostMark{};
+                    } else if (glmhost::win_step(roll, P.was[i].win) == glmhost::WinStep::rollback) {
+                        m->host_win_rollback(P.row[(size_t) i], m->fast_->cs);
+                    }
+                } else {
+                    cudaMemcpyAsync(P.was + i, S + fixed - mark_at, sizeof(HostMark), cudaMemcpyDeviceToHost,
+                                    m->fast_->cs);
+                }
             } else {
                 P.was[i] = HostMark{kHostMagic, 0};
                 cudaMemsetAsync(S, 0, (size_t) fixed, m->fast_->cs);
@@ -832,6 +876,22 @@ bool Glm5Model::host_win_issue(HostWin& W, const std::vector<HostRow>& rows, boo
                           " rows passes the conversation's cells";
                     return false;
                 }
+                if (host_draft_batch_on()) {
+                    // (item 4: a window under way from an earlier call is undone before this window's record is
+                    // taken - the bind lambda below copies the states as they stand into rec_bak.  Only the window
+                    // at this very anchor is undone; one at another position leaves the states anywhere and the
+                    // mark says so (host_window's, or host_settle's {magic, -1}))
+                    Glm5Model* mp = parts[(size_t) k];
+                    cudaSetDevice(mp->dev_);
+                    const uint64_t fx = mp->host_part().fixed_bytes;
+                    HostMark mk;
+                    if (cudaMemcpy(&mk, (char*) convs[(size_t) k][(size_t) c].state + fx - kHostMarkBytes, sizeof mk,
+                                   cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        mk.magic == kHostMagic && mk.win == r.pos &&
+                        glmhost::win_step(true, mk.win) == glmhost::WinStep::rollback)
+                        mp->host_win_rollback(convs[(size_t) k][(size_t) c], mp->fast_->cs);
+                    cudaGetLastError();
+                }
             }
         int32_t tokens[gf::kMaxMvNt];
         for (int gi = 0; gi < n_win; ++gi) tokens[gi] = rows[(size_t) (g0 + gi / width)].toks[gi % width];
@@ -979,6 +1039,25 @@ bool Glm5Model::host_window(int lane, const std::vector<HostRow>& rows, bool on_
     // kept rows (keep == 0) must never stand on an anchor (host_draft_run takes it for none).
     for (const HostRow& r : rows)
         host_draft_[(uint64_t) r.conv] = HostDraftRec{(uint64_t) r.conv, r.pos, 0, width, true};
+    // (item 4, SAGUARO_GLM_HOST_DRAFT_BATCH: the mark records the window under way - the recurrent states stand
+    // past r.pos (the window ran) until host_commit's replay or a rollback (host_win_rollback) puts them back at
+    // it, and every path that binds or opens the conversation rolls them back first.  Off (the default) the mark
+    // is left as it is and nothing reads the window.)
+    if (host_draft_batch_on()) {
+        for (const HostRow& r : rows) {
+            for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+                if ((size_t) m->part_ >= r.parts.size()) continue;
+                cudaSetDevice(m->dev_);
+                HostConv c;
+                std::string e;
+                if (!m->host_open(r.parts[(size_t) m->part_], r.pos, c, e)) continue;
+                const HostMark wm{kHostMagic, r.pos, r.pos};
+                cudaMemcpy((char*) c.state + m->host_part().fixed_bytes - kHostMarkBytes, &wm, sizeof wm,
+                           cudaMemcpyHostToDevice);
+            }
+        }
+        cudaGetLastError();
+    }
     return true;
 }
 
@@ -1066,6 +1145,7 @@ bool Glm5Model::host_win_commit(HostWin& W, std::span<const int> keeps, std::str
             HostMark mk;
             mk.magic = kHostMagic;
             mk.pos = W.rows[i].pos + keep;
+            mk.win = -1;   // (the window's rows are committed: no window under way, host_window's mark cleared)
             cudaMemcpy((char*) c.state + fixed - kHostMarkBytes, &mk, sizeof mk, cudaMemcpyHostToDevice);
         }
         auto it = host_draft_.find(W.rows[i].conv);
