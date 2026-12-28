@@ -53,12 +53,14 @@ struct Gguf {
 constexpr int L = 6, E = 256, H = 4, DH = 64, KL = 64, R = 32, QN = 32, VH = 64, NE = 8, FF = 512, FE = 128, V = 512, DC = 4;
 constexpr bool kKda[L] = {true, true, false, true, true, false};
 
-static Gguf model(const std::string& arch = "bailingmoe3", bool experts = true) {
+static Gguf model(const std::string& arch = "bailingmoe3", bool experts = true, bool mtp = false) {
     Gguf g;
     const std::string a = "bailingmoe3.";
     g.s("general.architecture", arch);
-    g.u32(a + "block_count", L), g.u32(a + "embedding_length", E), g.u32(a + "attention.head_count", H);
-    g.arr(a + "attention.head_count_kv", {0, 0, H, 0, 0, H});
+    g.u32(a + "block_count", L + (mtp ? 1 : 0)), g.u32(a + "embedding_length", E), g.u32(a + "attention.head_count", H);
+    if (mtp) g.u32(a + "nextn_predict_layers", 1);
+    g.arr(a + "attention.head_count_kv", mtp ? std::vector<uint32_t>{0, 0, H, 0, 0, H, H}
+                                             : std::vector<uint32_t>{0, 0, H, 0, 0, H});
     g.f32(a + "attention.layer_norm_rms_epsilon", 1e-6f), g.u32(a + "attention.kv_lora_rank", KL);
     g.u32(a + "attention.key_length_mla", QN + R), g.u32(a + "attention.value_length_mla", VH);
     g.u32(a + "rope.dimension_count", R), g.f32(a + "rope.freq_base", 10000.0f), g.u32(a + "attention.key_length", KL + R);
@@ -94,10 +96,94 @@ static Gguf model(const std::string& arch = "bailingmoe3", bool experts = true) 
         g.tensor(b + "ffn_gate_shexp.weight", {E, FE}, 8), g.tensor(b + "ffn_up_shexp.weight", {E, FE}, 8);
         g.tensor(b + "ffn_down_shexp.weight", {FE, E}, 8);
     }
+    if (mtp) {   // the drafter's block, next after the trunk's: an MLA block of its own with routed experts
+        const std::string b = "blk." + std::to_string(L) + ".";
+        g.tensor(b + "attn_norm.weight", {E}, 0), g.tensor(b + "ffn_norm.weight", {E}, 0);
+        g.tensor(b + "attn_q.weight", {E, H * (QN + R)}, 8), g.tensor(b + "attn_kv_a_mqa.weight", {E, KL + R}, 8);
+        g.tensor(b + "attn_kv_a_norm.weight", {KL}, 0), g.tensor(b + "attn_k_b.weight", {QN, KL, H}, 8);
+        g.tensor(b + "attn_v_b.weight", {KL, VH, H}, 8), g.tensor(b + "attn_gate.weight", {E, H}, 1);
+        g.tensor(b + "attn_output.weight", {H * VH, E}, 8);
+        g.tensor(b + "ffn_gate_inp.weight", {E, NE}, 1), g.tensor(b + "exp_probs_b.bias", {NE}, 0);
+        g.tensor(b + "ffn_gate_exps.weight", {E, FE, NE}, 8), g.tensor(b + "ffn_up_exps.weight", {E, FE, NE}, 8);
+        g.tensor(b + "ffn_down_exps.weight", {FE, E, NE}, 8);
+        g.tensor(b + "ffn_gate_shexp.weight", {E, FE}, 8), g.tensor(b + "ffn_up_shexp.weight", {E, FE}, 8);
+        g.tensor(b + "ffn_down_shexp.weight", {FE, E}, 8);
+        g.tensor(b + "nextn.enorm.weight", {E}, 0), g.tensor(b + "nextn.hnorm.weight", {E}, 0);
+        g.tensor(b + "nextn.eh_proj.weight", {2 * E, E}, 1), g.tensor(b + "layer_output_norm.weight", {E}, 0);
+    }
     return g;
 }
 
 static bool has(const std::string& s, const char* w) { return s.find(w) != std::string::npos; }
+
+static const sm::StatePart* find_part(const sm::ModelSpec& s, const char* name) {
+    for (const sm::StatePart& p : s.state)
+        if (p.name == name) return &p;
+    return nullptr;
+}
+
+// The same file with the MTP block: the drafter's two parts and the block's bytes on the head card, the switch off,
+// and the room rule (ling-draft-144 step 1).
+static void declaration_mtp(const std::string& pack) {
+    const lg::Facts f = lg::read_facts(pack);
+    const uint64_t expert = lg::align256(lg::align256(lg::align256(E * FE / 32 * 34) + E * FE / 32 * 34) + E * FE / 32 * 34);
+    CHECK(f.c.n_layers == L && f.c.n_nextn == 1);
+    CHECK(f.mtp.present && f.mtp.blob == expert && f.mtp.quant == "Q8_0" && f.mtp.dense > 0 && f.mtp.slack > 0);
+    CHECK(f.max_blob == expert);
+
+    sm::ModelConfig cfg;
+    cfg.pack = pack, cfg.devices = {0};
+    sm::ModelSpec s = lg::describe_config(cfg);
+    CHECK(s.caps.drafts.size() == 1 && s.caps.drafts[0] == sm::DraftKind::mtp);
+    CHECK(s.state.size() == 7);   // the trunk's five and the drafter's two
+    const sm::StatePart* kv = find_part(s, "mtp_kv"), *h = find_part(s, "mtp_h");
+    CHECK(kv != nullptr && h != nullptr);
+    if (kv && h) {
+        CHECK(kv->bytes_per_cell == KL * 2 + R * 2 && kv->blocks == 1 && kv->fixed_bytes == 0);
+        CHECK(kv->tiers == sm::Tier::vram && kv->dev == 0 && kv->layers.begin == L && kv->layers.end == L + 1);
+        CHECK(h->fixed_bytes == (uint64_t) lg::kMtpRing * E * 4 && h->bytes_per_cell == 0);
+        CHECK(h->tiers == sm::Tier::vram && h->dev == 0 && h->layers.begin == L && h->layers.end == L + 1);
+    }
+    CHECK(s.state.back().name == "meta");   // (the store reads meta as the last part)
+    CHECK(has(s.placement->notes[0], "the MTP block drafts") && !has(s.placement->notes[0], "no drafter"));
+
+    // the block's bytes on the head card: its weights, its buffers and its experts' slots
+    sm::ModelConfig off = cfg;
+    off.drafter = false;
+    const sm::ModelSpec no = lg::describe_config(off);
+    CHECK(no.caps.drafts.empty() && no.state.size() == 5 && find_part(no, "mtp_kv") == nullptr && find_part(no, "mtp_h") == nullptr);
+    CHECK(has(no.placement->notes[0], "no drafter"));
+    const uint64_t dw = s.placement->devices[0].weight_bytes - no.placement->devices[0].weight_bytes;
+    const uint64_t db = s.placement->devices[0].work_bytes - no.placement->devices[0].work_bytes;
+    CHECK(dw == f.mtp.dense && db == lg::mtp_work_bytes(f.c));
+    CHECK(s.placement->devices[0].cache_slots == no.placement->devices[0].cache_slots + NE);
+    CHECK(s.placement->devices[0].cache_min_slots == no.placement->devices[0].cache_min_slots + 4);
+
+    // the head card, as the split's last: two cards put the block's parts on the second
+    cfg.devices = {2, 5};
+    s = lg::describe_config(cfg);
+    CHECK(s.caps.drafts.size() == 1 && s.state.size() == 9);
+    CHECK(find_part(s, "mtp_kv")->dev == 5 && find_part(s, "mtp_h")->dev == 5);
+    CHECK(s.placement->devices[1].weight_bytes > s.placement->devices[0].weight_bytes);
+
+    // no room on the head card: the drafter is off, and the note says the block is not loaded
+    cfg.devices = {0};
+    sm::ModelConfig small = cfg;
+    small.topology.devices.push_back({});
+    small.topology.devices[0].id = 0;
+    const uint64_t need = f.mtp.dense + f.mtp.slack + lg::mtp_work_bytes(f.c);
+    uint64_t dense = f.emb + f.head;
+    for (const lg::LayerFacts& l : f.layers) dense += l.dense;
+    small.topology.devices[0].vram_bytes = dense + need - 1;
+    const sm::ModelSpec cramped = lg::describe_config(small);
+    CHECK(cramped.caps.drafts.empty() && cramped.state.size() == 5);
+    small.topology.devices[0].vram_bytes = dense + need;
+    CHECK(lg::describe_config(small).caps.drafts.size() == 1);
+
+    // a pack with no MTP block never drafts, whatever the config asks
+    lg::register_ling();
+    CHECK(sm::find_family("ling") != nullptr);
+}
 
 // position p's byte pattern in block il's rows
 static uint8_t mark(int il, int64_t p, int k) { return (uint8_t) (il * 37 + p * 11 + k * 3 + 1); }
@@ -197,7 +283,7 @@ static void declaration(const std::string& pack) {
 }
 
 // The rows the engine would write, through the store: growth moves every run, a file brings them back.
-static void store_round(const std::string& pack, const fs::path& dir, bool q8, int64_t ctx) {
+static void store_round(const std::string& pack, const fs::path& dir, bool q8, int64_t ctx, bool drafter = false) {
     sm::ModelConfig cfg;
     cfg.pack = pack, cfg.devices = {0, 1}, cfg.max_context = ctx, cfg.kv = q8 ? "q8" : "";
     const int row = q8 ? KL + KL / 32 * 2 : KL * 2;
@@ -206,7 +292,8 @@ static void store_round(const std::string& pack, const fs::path& dir, bool q8, i
     lg::Shape sh;
     lg::PartIndex ix;
     CHECK(lg::make_shape(f, cfg, &sh).empty());
-    lg::state_parts(f.c, sh.split, sh.devices, sh.q8, sh.ctx, &ix);
+    CHECK(sh.drafter == drafter);
+    lg::state_parts(f.c, sh.split, sh.devices, sh.q8, sh.ctx, &ix, drafter);
     const auto mem = saguaro::mem::make_host_part_memory();
     saguaro::conv::StoreConfig sc;
     sc.initial_cells = 16, sc.max_cells = ctx, sc.dir = dir.string();
@@ -232,6 +319,20 @@ static void store_round(const std::string& pack, const fs::path& dir, bool q8, i
         }
         auto& m = *(lg::StateMeta*) r.views[(size_t) ix.meta].host.base;
         write ? (void) (m.len = to) : (void) (same &= m.len == to);
+        if (drafter) {   // (the drafter's two parts: its K/V's rows and its ring of hidden rows)
+            lg::DrafterState ds;
+            const std::string dwhy = lg::drafter_states(ix, sm::KvView{r.views}, to, lg::mtp_row_bytes(f.c, q8),
+                                                         lg::mtp_ring_bytes(f.c), &ds);
+            CHECK(dwhy.empty());
+            if (dwhy.empty()) {
+                const uint64_t lr = lg::lat_row_bytes(f.c, q8), cell = lr + R * 2;
+                for (int64_t p = from; p < to; ++p) {
+                    for (int k = 0; k < (int) lr; ++k) at(ds.lat + p * cell + k, mark(L, p, k));
+                    for (int k = 0; k < R * 2; ++k) at(ds.lat + p * cell + lr + k, mark(L, p, k + 3));
+                }
+                for (size_t k = 0; k < lg::mtp_ring_bytes(f.c); ++k) at((uint8_t*) ds.hring + k, mark(L, 9, (int) k));
+            }
+        }
         return same;
     };
     std::string err;
@@ -280,6 +381,14 @@ int main() {
     store_round(pack, dir / "saves", false, 4096);
     fs::create_directories(dir / "saves-1");
     store_round(pack, dir / "saves-1", true, 16384);
+    // the same file with the MTP block: the drafter's parts declared, booked and carried through the store
+    const std::string mpack = (dir / "tiny-ling-mtp.gguf").string();
+    model("bailingmoe3", true, true).write(mpack);
+    declaration_mtp(mpack);
+    fs::create_directories(dir / "saves-mtp");
+    store_round(mpack, dir / "saves-mtp", false, 4096, true);
+    fs::create_directories(dir / "saves-mtp1");
+    store_round(mpack, dir / "saves-mtp1", true, 16384, true);
     const auto throws = [&](const Gguf& g, const char* why) {
         g.write(dir / "bad.gguf");
         try {
