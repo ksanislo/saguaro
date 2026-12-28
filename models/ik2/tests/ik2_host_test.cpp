@@ -353,11 +353,14 @@ static void check_buffers(const std::string& path, const fam::Geometry& g) {
     expect(fam::offload_bytes(g) == rest + mib2 + 64 * (13056 + 8), "a wider stage by hand");
     ::unsetenv("SAGUARO_IK2_STAGE");
     expect(d.host_bytes >= 56ull * 2048 * K + 2048 * 4 * 64, "the pinned staging of a chunk");
-    // the dense products' FP16 decode and, on Pascal, its F32 upcast
+    // (ik2-booking-144) the relative states' stream (W.rr) is all a wider d_rel adds: the dead FP16 decode term
+    // (dense16, a layer's products' FP16 copy) is out of the booking - the host keeps the dense weights as the
+    // GGUF's blocks on every path (ik2_main.cu:13140 / :13213) - and the gu32 here is the lg floor's, so the
+    // delta is the rr term exactly
     fam::Geometry wide = g;
     wide.c.d_rel += 64;
     const uint64_t T = 2048, H = (uint64_t) g.c.H, C = (uint64_t) g.c.C;
-    expect(fam::work_bytes(wide, 4096, 1) >= fam::work_bytes(g, 4096, 1) + 4 * T * H * 64 + 2 * H * 64 * C, "a layer's decode buffer counts");
+    expect(fam::work_bytes(wide, 4096, 1) == fam::work_bytes(g, 4096, 1) + 4 * T * H * 64, "the relative states' stream counts, and no dead FP16 decode term");
     expect(fam::work_bytes(g, 4096, 1, true) > fam::work_bytes(g, 4096, 1) + 4 * T * C, "Pascal's upcasts count");
     // ... in the plan too, on every card not known to be newer (at a context where the list is over the engine's reserve)
     cfg.max_context = 1 << 20;
@@ -369,6 +372,64 @@ static void check_buffers(const std::string& path, const fam::Geometry& g) {
     cfg.topology.devices[0].cc_major = 7;
     const uint64_t t4 = fam::describe(tall, cfg).placement->devices[0].work_bytes;
     expect(t4 == fam::work_bytes(tall, 1 << 20, 1) && unknown == fam::work_bytes(tall, 1 << 20, 1, true), "an unknown card is planned as Pascal");
+}
+
+// (ik2-booking-144) the work buffers booked are the work buffers the engine allocates, term for term: this
+// transcribes ik2_main.cu's loop (:14246-14380) and tp_init's slots (:9959-9976) for the path the host runs -
+// hosted (no layer-major pass, T_sup 0), the grouped batch prefill's path off (the cards the host runs take it:
+// g_grp false below sm_80 on NVIDIA and on HIP, :12876 / :12502, so W.ex16 / W.w16 stand), f16 K/V, no window -
+// and the plan must EQUAL it: no term books memory nobody allocates there (the dead dense16 and the older
+// SAGUARO_IK2_TP / _EP modes' W.tp_h / W.xq16_sup are out; the pair's tp_init slots are in).
+static uint64_t engine_work(const fam::Geometry& g, int64_t ctx, int tp) {
+    const auto& c = g.c;
+    const uint64_t T = (uint64_t) g.chunk, C = c.C, E = c.E;
+    const uint64_t H = c.H / tp, KV = c.KV / tp, F = c.F / tp, HD = H * c.D, KD = KV * c.D, R = H * (uint64_t) c.d_rel;
+    const uint64_t S = T * c.K;
+    const uint64_t lg = std::max((uint64_t) (8 * H * (uint64_t) ctx + 8 * H * 128 * 130), (uint64_t) (64 << 20));
+    const uint64_t gu32 = 4 * std::max({2 * S * F, T * (2 * HD + 2 * KD + R + H + 8 * KV), T * 2 * F, (lg + 1) / 2});
+    const uint64_t G = E + S / 8, rg = std::min((uint64_t) (96 * c.K), T);
+    uint64_t b = 4 * (7 * T * C + 3 * T * HD + 4 * T * KD + T * R + T * H + 8 * T * KV)   // h r tmp xq xk xv xf32; q gate o; kk vv kconv vconv; rr; sink; dyn
+                 + 4 * lg + 4 * ((c.n_layer / c.block + 1) * T * C)                       // lg; the blocks' residuals
+                 + 4 * (512 * H * (uint64_t) std::max(c.extent, c.extent_swa))            // the relative bias (kRelbRows)
+                 + gu32                                                                   // gu32 (qkv, lg16 alias it)
+                 + 4 * (S * C + 4 * S + T * E + 16ull * c.n_rows)                         // y32; wtr sg su wt; rlog; the head's logits
+                 + 2 * (T * (std::max(C, HD) + 5 * C) + 2 * F * C + S * F)                // x16 xk16 xv16 limbs ex16; w16; h16
+                 + 4 * (5 * S + 2 * T) + 8 * S                                            // gidx inv route_d blob tok; pos; argmax_d
+                 + 76 * G + 76 * (E + rg / 8) + 16 * rg                                   // the groups' tables; rg_d
+                 + 4 * 8192 + 4 * (2 + 2 * 4096) + 4 * (((uint64_t) c.n_vocab + 8191) / 8192 * 1024);   // pack_d; cand_d; cand_part
+    if (c.n_pass > 1) {
+        const uint64_t core = (uint64_t) (c.core1 - c.core0), rank = (uint64_t) c.rank;
+        b += 4 * (T * C * (10 + core / (uint64_t) c.block) + 4 * core * C + 3 * T * (3 * rank + 2));   // the loop's banks, messages and gates
+    }
+    if (tp > 1) b += 2 * (uint64_t) (tp - 1) * T * C * 4 + 8 * C;                         // tp_init: the receive slots, the send slots' two [C]
+    return b;
+}
+
+static void check_work_buffers(const fam::Geometry& g) {
+    ::unsetenv("SAGUARO_IK2_KV");   // the engine's loop books no FP8 rows on the fused path the host runs
+    for (int64_t ctx : {4096, 81920}) {
+        const uint64_t wb1 = fam::work_bytes(g, ctx, 1), e1 = engine_work(g, ctx, 1);
+        expect(wb1 == e1, "one card: the plan books exactly what the engine allocates");
+        if (wb1 != e1) std::printf("  ctx %lld: plan %llu, engine %llu\n", (long long) ctx, (unsigned long long) wb1, (unsigned long long) e1);
+    }
+    fam::Geometry g2 = g;
+    g2.c.H = 16;   // (the pair's heads split in whole 128-value rows, as main() checks)
+    for (int64_t ctx : {4096, 81920}) {
+        const uint64_t wb2 = fam::work_bytes(g2, ctx, 2), e2 = engine_work(g2, ctx, 2);
+        expect(wb2 == e2, "a pair: the plan books exactly what the engine allocates (tp_init's slots included)");
+        if (wb2 != e2) std::printf("  ctx %lld: plan %llu, engine %llu\n", (long long) ctx, (unsigned long long) wb2, (unsigned long long) e2);
+    }
+    // (ik2-booking-144) the FP8 term is the non-fused path's: SAGUARO_IK2_KV=fp8 unpacks the KV rows for cuBLAS
+    // (kv_k16 / kv_v16, ik2_main.cu:14364), 4 bytes a value over the 32768 rows the engine unpacks; the fused
+    // attention the host runs does not read them, so the plan books nothing for f16 (the default) and exactly the
+    // unpacked rows for fp8 - the tiles the grouped path does not allocate (W.ex16 [T][C], W.w16 [2F][C], FP16)
+    // are booked here as the !grp path's are, the cards the host runs all taking it
+    const uint64_t f16w = fam::work_bytes(g, 4096, 1);
+    ::setenv("SAGUARO_IK2_KV", "fp8", 1);
+    const uint64_t fp8w = fam::work_bytes(g, 4096, 1);
+    ::unsetenv("SAGUARO_IK2_KV");
+    expect(fp8w == f16w + 4 * (uint64_t) std::min<int64_t>(4096, 32768) * (uint64_t) g.c.KV * g.c.D,
+           "the FP8 unpack term counts on the non-fused path, and only there");
 }
 
 static void check_strata(const std::string& path) {
@@ -545,6 +606,7 @@ int main() {
     check_drive(path, g);
     check_failed_open(path, g);
     check_buffers(path, g);
+    check_work_buffers(g);
     cfg.devices = {0};
     expect(fam::host_keep(s, 0, 4096, 2) > fam::host_keep(s, 0, 4096, 1) + s.state[0].bytes_per_cell * 4096, "a second chat's state is kept free too");
     // (ik2-give, unit 3: the give-way's premises - the plan books a floor of a layer's experts for the cache, and
