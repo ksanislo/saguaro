@@ -2,8 +2,11 @@
 // function of the facts (QfnTower::place, models/qfn/qfn_tower.cpp:99-112).  A request the facts place off the
 // card ends that request only - the encode refuses it by name - so the tower keeps no state of it, and the next
 // request, with the room it needs now, is placed on the card again (REVIEW-RESULT F1: the old guard on
-// want_gpu_ latched every later picture request off after one refusal, until the host restarted).
-// No card, no encode: place() reads the facts and the backend flag alone; the tower is never loaded.
+// want_gpu_ latched every later picture request off after one refusal, until the host restarted).  And
+// on_gpu() (REVIEW-RESULT F3): where the LAST encode ran, reset at every encode's start - a refusal leaves it
+// false.
+// No card, no encode that loads the tower: place() reads the facts and the backend flag alone, and the two
+// encodes below refuse before the tower loads.
 #include "ling/ling_vision_host.hpp"
 
 #include "saguaro/model/model.hpp"
@@ -20,6 +23,8 @@ namespace vis = saguaro::model::vision;
 
 static int failures = 0, checks = 0;
 #define CHECK(x) (++checks, (x) ? (void) 0 : (++failures, (void) std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x)))
+
+static bool has(const std::string& s, const char* w) { return s.find(w) != std::string::npos; }
 
 // A made-up mmproj in tools/ling/convert_mmproj.py's shape (the clip.vision.* keys, Ling-3.2-air's numbers -
 // the same file ling_spec_test's mmproj() writes): the tower's constructor reads the geometry and nothing else.
@@ -105,6 +110,24 @@ int main() {
         tower.set_gpu(true);
         f.free_vram = 0, f.parkable = 0, f.host_ram = 0;
         CHECK(!tower.place(f).gpu);
+    }
+
+    // REVIEW-RESULT F3: on_gpu() answers where the LAST encode ran - reset at every encode's start, set true
+    // only by a completed one.  A refusal (the facts placed the job off the card) and a blob that is not there
+    // both leave it false; the old never-reset member still answered true after a first success plus any later
+    // refusal.  A completed encode is the card test's ground (no card here); these two touch no card and no file.
+    {
+        CHECK(!tower.on_gpu());
+        tower.set_gpu(false);
+        std::string err;
+        CHECK(!tower.encode((dir / "nowhere.img1").string(), (dir / "nowhere.sve").string(), err));
+        CHECK(has(err, "only on a card"));
+        CHECK(!tower.on_gpu());
+        tower.set_gpu(true);
+        err.clear();
+        CHECK(!tower.encode((dir / "nowhere.img1").string(), (dir / "nowhere.sve").string(), err));
+        CHECK(!err.empty() && has(err, "cannot be opened"));
+        CHECK(!tower.on_gpu());
     }
 
     fs::remove_all(dir);
