@@ -325,6 +325,21 @@ inline int64_t answer_reserve_cells() {
     return 32768;
 }
 
+// (unit 2, SAGUARO_HY4_DEV_LOGITS=1) The logits window stays on the card: the placement says so and the host puts
+// its window (and its picker) on the head's card; the engine's copy then runs card to card.  Off until measured on
+// a card: the window in host memory, the picks on the host, as unit 1 had it.
+inline bool dev_logits_on() {
+    const char* e = std::getenv("SAGUARO_HY4_DEV_LOGITS");
+    return e != nullptr && std::atoi(e) == 1;
+}
+
+// (unit 3, SAGUARO_HY4_ROWS=1) The decode step's rows run in one window over the conversations' memory each (the
+// engine's forward_rows); off: the rows one after the other, as unit 1 had it.  Off until measured on a card.
+inline bool rows_on() {
+    const char* e = std::getenv("SAGUARO_HY4_ROWS");
+    return e != nullptr && std::atoi(e) == 1;
+}
+
 inline ModelSpec empty_spec() {
     ModelSpec s;
     s.info.family = kFamily;
@@ -368,8 +383,10 @@ inline ModelSpec describe(const Geometry& geo, const ModelConfig& cfg) {
         d.cache_min_slots = 0;
         p.devices.push_back(d);
         p.expert_ram_bytes = copies_bytes(w, ::mm3::os::ram_total());
-        p.logits_dev = -1;
+        p.logits_dev = dev_logits_on() ? dev : -1;
         p.notes.push_back("routed experts without a slot run on the CPU from the model's file (page cache)");
+        if (p.logits_dev >= 0)
+            p.notes.push_back("the logits window stays on the card (SAGUARO_HY4_DEV_LOGITS=1): the picks run there too");
     }
     s.placement = std::move(p);
     s.must = std::move(w.must);
