@@ -50,8 +50,9 @@
 namespace strata::metal_engine {   // (metal/src/engine/window.cpp)
 bool window_room(double* available, double* keep);
 uint64_t window_arena_given();
+void window_load_done();   // before the first chat's memory: the load's unused copies go back
 uint64_t window_arena_regrow_room();
-void window_step_facts(double* decode_s, double* prefill_s, uint64_t* stalls);
+double window_gpu_at();   // when the last window or prompt chunk ended (ms)
 }  // namespace strata::metal_engine
 #endif
 
@@ -584,6 +585,7 @@ private:
         const auto step = []() -> strata::core::Step& { return strata::core::model_step(); };
         const char* v = std::getenv("SAGUARO_METAL_UNIFIED_DRAIN");
         const bool drain = v == nullptr || std::atoi(v) != 0;
+        me::window_load_done();
         ArenaHost::Ops o;
         o.give = [step](uint64_t n) { return step().window_arena_give(n); };
         o.grow = [step](uint64_t n) { return step().window_arena_grow(n); };
@@ -594,7 +596,7 @@ private:
         o.pct = [] { return (double) saguaro::mem::mac_pressure_state().pct; };
         o.level = [] { const int l = saguaro::mem::mac_pressure_state().level; return l >= 4 ? 2 : l >= 2 ? 1 : 0; };
         o.now_ms = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-        o.gpu_s = [] { double d = 0, p = 0; me::window_step_facts(&d, &p, nullptr); return d + p; };
+        o.gpu_at = [] { return me::window_gpu_at(); };
         o.held = [](uint64_t) { return (uint64_t) strata::core::give_idle_host_ram().total(); };
         o.phys = saguaro::mem::mac_phys_bytes();
         arena_ = std::make_unique<ArenaHost>(std::move(o), drain);
