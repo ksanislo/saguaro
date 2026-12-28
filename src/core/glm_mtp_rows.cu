@@ -113,9 +113,23 @@ int Glm5Model::multi_mtp_cap() {
     return v;
 }
 
-int Glm5Model::mtpw_window() const { return mtpw_ != nullptr ? mtpw_->W : 1; }
+int Glm5Model::mtpw_window() const {
+    if (host_state_ && host_drafts_ > 0) return host_draft_width();   // (the host's verify window: glm_host.cu)
+    return mtpw_ != nullptr ? mtpw_->W : 1;
+}
 
 size_t Glm5Model::mtpw_kin_offset(int il) const {
+    if (host_state_ && host_drafts_ > 0) {
+        // (the host's window record stands in the conversation's fixed part: a layer's record is its place among
+        //  this part's recurrent layers, x the window rows' KDA inputs - host_open's kin_layer)
+        if (il < l0_ || il >= l1_ || !g_.is_recr(il)) return 0;
+        int k = 0;
+        for (int j = l0_; j < il; ++j)
+            if (g_.is_recr(j)) ++k;
+        const int64_t DI = g_.d_inner();
+        const int64_t kl = (int64_t) host_draft_width() * (3 * DI + 2 * g_.kda_head_dim + g_.n_head);
+        return (size_t) k * kl;
+    }
     if (mtpw_ == nullptr || il < 0 || il >= (int) mtpw_->kin_of.size() || mtpw_->kin_of[(size_t) il] < 0) return 0;
     return (size_t) mtpw_->kin_of[(size_t) il] * mtpw_->kin_layer;
 }
@@ -922,7 +936,11 @@ bool Glm5Model::mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float
         d.ig_raw = C.ig_raw + (size_t) i * g.idx_key;
         d.ig_cache = rb.state + (*rb.dsa_ig)[(size_t) il];
         d.ape = Ly.ape;
-        d.pooled = pool_rows_base(rb.seq) + (*rb.dsa_pool)[(size_t) il];
+        // (the pooled keys' base: the binding's pool base for the program - re-read after the reserve above, a growth
+        // may have moved it - and the conversation's fixed part for the host's verify windows, glm_host.cu's
+        // host_draft_run, where there is no seq_ to look up and the reserve above is a no-op)
+        float* pbase = host_state_ ? rb.pool : pool_rows_base(rb.seq);
+        d.pooled = pbase + (*rb.dsa_pool)[(size_t) il];
         d.idx_key = g.idx_key;
         d.kpool = g.idx_kpool;
         d.ring = rb.ring;
