@@ -6,10 +6,11 @@ Branch `q1-glm-kvwindow-144`, base `q1-glm-draft-144`. No card, no model start: 
 
 ## Done
 
-Steps 1-3 (the original estimate's unit 5) plus the fix round (the review's FF-1, FF-2, M-1, L-2 — four commits,
-labelled steps 4-7) — eight commits in all, each compiling and CPU-tested, feature-OFF byte-identical everywhere.
-The review's two FIX-FIRST findings are both written: the prompt path crosses the split (step 4) and unit 7 reads
-beside answers (step 5).
+Nine commits: the original three steps (unit 5's declaration, the engine host path, the reads across the split)
+plus their doc/report commit, then the fix round — the review's FF-1, FF-2, M-1, L-2 as four commits (labelled
+steps 4-7) and this doc/report update (step 8) — each compiling and CPU-tested, feature-OFF byte-identical
+everywhere. The review's two FIX-FIRST findings are both written: the prompt path crosses the split (step 4) and
+unit 7 reads beside answers (step 5).
 
 ### Step 1 — the declaration (`5934d1d59b`)
 
