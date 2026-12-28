@@ -406,6 +406,15 @@ struct Draft::Impl {
 
     bool context(const float* taps, int T, int pos0, size_t stride, std::string& err) {
         const int NT = (int) g.taps.size();
+        // (the model host, external_ring: the ring rows are the conversation's state part, bound per call with
+        // bind_ring().  A feed with the ring unbound - a part that could not be bound - is refused here rather than
+        // written through a null pointer; the caller's non-fatal path (mm3_model.cu's context feed) says so once and
+        // the conversation decodes without drafts.  Without external_ring the rows are always allocated.)
+        for (const auto& l : L)
+            if (l.kc == nullptr || l.vc == nullptr) {
+                err = "the draft's ring is not bound to a conversation";
+                return false;
+            }
         if (stride == 0) stride = (size_t) T;
         for (int a = 0; a < T; a += max_rows) {
             const int n = std::min(max_rows, T - a);
