@@ -38,12 +38,13 @@ public:
     ArenaHost(const ArenaHost&) = delete;
     ArenaHost& operator=(const ArenaHost&) = delete;
 
-    // What the arena should give before a chat takes `bytes` more, so that macOS keeps its part.
+    // What the arena should give before a chat takes `bytes` more, so that macOS keeps its part: at most those bytes, as
+    // kv_read_give has it - what macOS lacks beyond them it asks for itself (post), or every short chat empties the arena.
     uint64_t short_of(uint64_t bytes) const {
         double avail = 0, keep = 0;
         if (!o_.room(avail, keep)) return 0;
         if (o_.now_ms() - gave_at_ < kSeenMs) avail += (double) gave_;
-        return std::min(experts_give((uint64_t) std::max(0.0, avail), bytes, (uint64_t) std::max(0.0, keep)), o_.used());
+        return std::min({experts_give((uint64_t) std::max(0.0, avail), bytes, (uint64_t) std::max(0.0, keep)), bytes, o_.used()});
     }
     uint64_t give_way(uint64_t bytes) {
         const uint64_t got = bytes ? o_.give(bytes) : 0;
