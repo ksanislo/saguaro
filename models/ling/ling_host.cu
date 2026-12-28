@@ -98,6 +98,7 @@ struct TowerFile {
 bool LingTower::encode(const std::string& blob, const std::string& out, std::string& err,
                        const std::atomic<bool>* abandon) {
     std::lock_guard lk(mu_);
+    on_gpu_.store(false);   // (REVIEW-RESULT F3: where the LAST encode ran - a refusal or a failure leaves it false)
     if (!want_gpu_.load()) {
         err = "ling: the picture tower computes only on a card (Ling has no CPU reader)";
         return false;
@@ -133,7 +134,7 @@ bool LingTower::encode(const std::string& blob, const std::string& out, std::str
             (!rows.empty() && std::fwrite(rows.data(), 4, rows.size(), to.f) != rows.size()))
             return err = "cannot write " + out, false;
     }
-    on_gpu_ = true;
+    on_gpu_.store(true);
     return in.close() && to.close();
 }
 

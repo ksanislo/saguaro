@@ -102,8 +102,12 @@ public:
     bool encode(const std::string& blob, const std::string& out, std::string& err,
                 const std::atomic<bool>* abandon = nullptr) override;
 
-    // Where the LAST encode ran (R1's order answered per encode; the loan is the tower's peak_bytes()).
-    bool on_gpu() const override { return on_gpu_; }
+    // Where the LAST encode ran (R1's order answered per encode; the loan is the tower's peak_bytes()).  Reset
+    // at every encode's start, set true only by a completed one: a refusal or a failure leaves it false (REVIEW-
+    // RESULT F3: the old never-reset member still answered true after the first success plus any later refusal).
+    // Lock-free like want_gpu_ - mu_ guards the tower's lifecycle alone (the glimmer twin's convention,
+    // models/glimmer/vision/glm_tower.hpp:99-108).
+    bool on_gpu() const override { return on_gpu_.load(); }
 
     // R1's order (QfnTower::place's, models/qfn/qfn_tower.cpp:99-112): the free VRAM now; else the park, then the
     // encode; else - here, a refusal at the next encode, for Ling has no CPU reader to fall back to.  A pure
@@ -136,7 +140,7 @@ private:
     std::unique_ptr<::ling::VisionTower> tw_;
     int dev_ = -1;
     std::atomic<bool> want_gpu_{true};
-    bool on_gpu_ = false;
+    std::atomic<bool> on_gpu_{false};
 };
 
 }  // namespace saguaro::model::ling
