@@ -521,6 +521,10 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
         gf::mla_q_abs(W.q + (size_t) t0 * qd, qd, Ly.k_b, g.n_head, g.qk_nope, g.kv_lora, T, W.q_abs + (size_t) t0 * ad,
                       ad, s);
     uint16_t* const lat = (uint16_t*) (state_ + dsa_lat_[(size_t) il]);
+    // the K/V window (unit 5): this layer's host-tier latent runs and the split - a row below the split is read from
+    // the host's region.  Null / 0 with no window (host_split_ 0, or a layer whose host runs are null).
+    const uint16_t* lat_host = (host_split_ > 0 && !dsa_lat_host_.empty()) ? dsa_lat_host_[(size_t) il] : nullptr;
+    const long long split = lat_host != nullptr ? host_split_ : 0;
     // every token's selection into its own row of W.cells, then one batched attention (not under KV streaming: there a
     // token's blocks are made resident right before its own attention)
     const int64_t nsm = g.n_sel_max();
@@ -554,7 +558,7 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
         // KV streaming: this token's blocks resident before its attention (the next token's resolve runs after it)
         const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
         if (batched && gf::mla_attend(W.q_abs + (size_t) t * ad, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora,
-                                      W.ctx + (size_t) t * ad, s, lat_q8_))
+                                      W.ctx + (size_t) t * ad, s, lat_q8_, lat_host, split))
             continue;
         if (batched) {   // (the first token: the split attention is not available here - every token per token)
             batched = false;
@@ -564,15 +568,15 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
             }
         }
         gf::mla(W.q + (size_t) t * qd, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head,
-                (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
+                (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_, nullptr, false, lat_host, split);
     }
     if (rows && !gf::mla_attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, W.cells, nsm, nsel.data(), T, g.n_head,
-                                      g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad, s, lat_q8_)) {
+                                      g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad, s, lat_q8_, lat_host, split)) {
         for (int t = t0; t < t0 + T; ++t) {   // (no tensor-core attention here: per token, as without the rows)
             const int* cells = W.cells + (size_t) (t - t0) * nsm;
             const int n_sel = nsel[(size_t) (t - t0)];
             if (batched && gf::mla_attend(W.q_abs + (size_t) t * ad, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora,
-                                          W.ctx + (size_t) t * ad, s, lat_q8_))
+                                          W.ctx + (size_t) t * ad, s, lat_q8_, lat_host, split))
                 continue;
             if (batched) {
                 batched = false;
@@ -582,7 +586,7 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
                 }
             }
             gf::mla(W.q + (size_t) t * qd, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head,
-                    (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
+                    (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_, nullptr, false, lat_host, split);
         }
     }
     if (batched)
