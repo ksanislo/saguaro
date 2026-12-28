@@ -1106,13 +1106,22 @@ if(MAYA_BUILD_TESTS)
   # restore, card and RAM limits that rise and fall, a slow or failing disk, a stop and a new start on the same
   # folder; after every step the state equals a fresh read of the tokens, no cell is counted twice or leaked and
   # no record nobody can free (runtime/conv/tests/store_stress_test.cpp; no GPU, no engine).  The suite runs a
-  # fixed set of seeds under 20 s; off the suite --seeds N [--start K] runs N seeds and prints the seed on a
-  # failure.  The folders stay under the build tree - inside the worktree, never a temp folder outside it.
+  # fixed set of seeds to a 17.5 s budget (the plan keeps it under 25 s); off the suite --seeds N [--start K] runs
+  # N seeds and prints the seed on a failure.  The folders stay under the build tree - inside the worktree, never a
+  # temp folder outside it.
+  # store-hunt2-144: half the seeds run on the device seat over gpu::fake (the real mem::DevicePartMemory and
+  # backend_cuda.cpp behind src/gpu/fake/compat, as host_stress_test does) with the card's room rising and falling
+  # (a fake foreign process grabbing and giving VRAM back); copies that fail at any moment (a park, a restore, a
+  # checkpoint), a crash mid-write (the file cut short or one byte garbled at a random place, a new store on the
+  # folder: the chat whole, older or refused, never wrong) and the pictures' keys (two chats with one opening and
+  # different pictures never share a state) are covered beside it.  Still CPU only: the fake's device memory is
+  # host memory underneath.
   add_executable(store_stress_test runtime/conv/tests/store_stress_test.cpp runtime/conv/src/store.cpp
-                            runtime/conv/src/session_io.cpp runtime/conv/src/session_log.cpp)
+                            runtime/conv/src/session_io.cpp runtime/conv/src/session_log.cpp
+                            runtime/mem/src/part_memory_device.cpp runtime/mem/src/backend_cuda.cpp)
   target_include_directories(store_stress_test PRIVATE include runtime/conv/include runtime/mem/include
-    runtime/exec/include runtime/sample/include runtime/artifact/include)
-  target_link_libraries(store_stress_test PRIVATE Threads::Threads)
+    runtime/exec/include runtime/sample/include runtime/artifact/include src/gpu/fake/compat src/gpu/fake)
+  target_link_libraries(store_stress_test PRIVATE maya_gpu_fake Threads::Threads)
   target_compile_definitions(store_stress_test PRIVATE STRESS_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/store_stress_test_files")
   add_test(NAME store_stress_test COMMAND store_stress_test)
   set_tests_properties(store_stress_test PROPERTIES TIMEOUT 120)
