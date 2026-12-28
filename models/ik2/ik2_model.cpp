@@ -20,6 +20,7 @@ Ik2Model::Ik2Model(const ModelConfig& cfg) : cfg_(cfg) {
 Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     if (!why_.empty()) return Status::fail("ik2: " + why_);
     if (bound_) return {};
+    drive_ = host_drive();   // (ik2-drive: SAGUARO_IK2_HOST_DRIVE, OFF until measured - read here and by the engine alike)
 #ifdef IK2_MODEL_ENGINE
     ::ik2::host::Config c;
     c.model = cfg_.pack, c.ctx = (int) ctx_, c.chunk = kChunk, c.tp = tp_;
@@ -35,16 +36,25 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
         if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
             c.cache_gb = (double) cfg_.cache_slots[0] * (double) s.placement->devices[0].cache_slot_bytes / 1073741824.0;
         const uint64_t need = s.placement ? s.placement->expert_ram_bytes : 0;
-        c.experts = [this, need, ledger = in.ram ? in.ram->ledger : nullptr](std::vector<::ik2::host::HostLayer>& out, std::string& why) {
-            if (cfg_.expert_ram_bytes >= 0 && (uint64_t) cfg_.expert_ram_bytes < need) {   // (nothing here reads the drive)
-                why = "the experts past the card need " + std::to_string(need >> 20) + " MiB of RAM, the plan has " +
-                      std::to_string(cfg_.expert_ram_bytes >> 20) + " MiB for them";
-                return false;
-            }
-            if (!experts_.open(cfg_.pack, geo_, why, nullptr, ledger)) return false;
-            out = experts_.layers();
-            return true;
-        };
+        if (drive_) {
+            // (ik2-drive: the store takes what the RAM and the plan's grant hold and the rest stays on the drive;
+            // the engine serves every expert through the host - no page of the store is registered, so none that a
+            // give-way may return is ever read by the card)
+            c.drive = [this, ledger = in.ram ? in.ram->ledger : nullptr](::ik2::host::DriveSource& ds, std::string& why) {
+                return drive_source(ds, why, ledger);
+            };
+        } else {
+            c.experts = [this, need, ledger = in.ram ? in.ram->ledger : nullptr](std::vector<::ik2::host::HostLayer>& out, std::string& why) {
+                if (cfg_.expert_ram_bytes >= 0 && (uint64_t) cfg_.expert_ram_bytes < need) {   // (nothing here reads the drive)
+                    why = "the experts past the card need " + std::to_string(need >> 20) + " MiB of RAM, the plan has " +
+                          std::to_string(cfg_.expert_ram_bytes >> 20) + " MiB for them";
+                    return false;
+                }
+                if (!experts_.open(cfg_.pack, geo_, why, nullptr, ledger)) return false;
+                out = experts_.layers();
+                return true;
+            };
+        }
     }
     if (!::ik2::host::load(c, err)) return Status::fail("ik2: " + err);
     bound_ = true;
@@ -54,9 +64,34 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
 #endif
 }
 
+#ifdef IK2_MODEL_ENGINE
+// (ik2-drive step 1: the engine's drive source - the store's table (a standing copy's place, null where gone), its
+// miss path (NcExperts::put's tier_->acquire, nc_experts.cpp:185-193) and its give (step 2))
+bool Ik2Model::drive_source(::ik2::host::DriveSource& ds, std::string& why, mem::Ledger* ledger) {
+    const uint64_t budget = cfg_.expert_ram_bytes >= 0 ? (uint64_t) cfg_.expert_ram_bytes : 0;
+    if (!experts_.open(cfg_.pack, geo_, why, nullptr, ledger, true, budget)) return false;
+    ds.table = experts_.table();
+    ds.miss = [this](int l, int e, const uint8_t** out, std::string& err) { return experts_.miss(l, e, out, err); };
+    ds.give = [this](uint64_t want, std::vector<const uint8_t*>& table) {
+        const uint64_t got = experts_.give_ram(want);
+        table = experts_.table();   // (a given expert's place is no longer readable by the card)
+        return got;
+    };
+    return true;
+}
+#endif
+
 Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w,
                      const std::atomic<bool>* stop) {
     if (!bound_) return Status::fail("ik2: not bound");
+    // (ik2-drive step 2: at the step's quiet point what a give-way took is read in again beside it, as far as the
+    // plan's grant allows (RamRefill's thread, as QFN's repin does - qfn_expert_host.cpp:249's quiet))
+    if (drive_) {
+        const int64_t held = experts_.ram_held();
+        const uint64_t grant = cfg_.expert_ram_bytes >= 0 ? (uint64_t) cfg_.expert_ram_bytes : 0;
+        const uint64_t h = held > 0 ? (uint64_t) held : 0;
+        if (grant > h) experts_.quiet(h, grant - h);
+    }
     if (rows.empty() || tokens.empty() || tokens.size() % rows.size()) return Status::fail("ik2: a call without tokens for its rows");
     for (int32_t t : tokens)
         if (t < 0 || t >= geo_.c.n_vocab) return Status::fail("ik2: token " + std::to_string(t) + " is outside the vocabulary");
@@ -124,15 +159,36 @@ uint64_t Ik2Model::take_back(int dev, uint64_t bytes) {
         std::fprintf(stderr, "ik2: the expert cache took no VRAM back: %s\n", err.c_str());
     return got;
 }
+// (ik2-drive step 2: the give-way table's rank 5 - the experts' RAM store gives `bytes` back at a quiet point (the
+// engine's thread, no step under way: ik2::host::give_ram's call), coldest first, never an expert a reader holds
+// (the store's fence); what went back is read in again at the steps' quiet points (run()'s experts_.quiet).)
+uint64_t Ik2Model::give_ram(uint64_t bytes) {
+    if (!bound_ || !drive_) return 0;
+    std::string err;
+    const uint64_t got = ::ik2::host::give_ram(bytes, err);
+    if (!got && !err.empty())
+        std::fprintf(stderr, "ik2: the experts' RAM store gave nothing back: %s\n", err.c_str());
+    return got;
+}
 #else
 uint64_t Ik2Model::give_way(int, uint64_t) { return 0; }
 uint64_t Ik2Model::take_back(int, uint64_t) { return 0; }
+uint64_t Ik2Model::give_ram(uint64_t) { return 0; }
 #endif
+
+// (ik2-drive step 3: what the store and the staging really hold once bound - the host's ledger books them (Model::
+// expert_ram_held / expert_cache_held), -1 / 0 where there is no drive store)
+int64_t Ik2Model::expert_ram_held() const { return drive_ && bound_ ? (int64_t) experts_.ram_held() : -1; }
+uint64_t Ik2Model::expert_cache_held() const { return drive_ && bound_ ? experts_.cache_held() : 0; }
 
 bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
                      const std::function<uint64_t()>& available) {
     if (cfg.cache_slots.empty() || cfg.cache_slots[0] < 0 || !s.placement || s.placement->devices.size() != 1) return true;
     if (cfg.cache_slots[0] >= s.placement->devices[0].cache_slots) return true;
+    // (ik2-drive: with SAGUARO_IK2_HOST_DRIVE on a load whose experts do not fit the RAM starts with the rest from
+    // the drive - the store takes what the RAM and the plan's grant hold (HostExperts::open's drive branch), so neither
+    // the short grant below nor the fits refusal is one any more)
+    if (host_drive()) return true;
     if (cfg.expert_ram_bytes >= 0 && (uint64_t) cfg.expert_ram_bytes < s.placement->expert_ram_bytes) {
         err = "the experts past the card need " + std::to_string(s.placement->expert_ram_bytes >> 20) + " MiB of RAM, the plan has " +
               std::to_string(cfg.expert_ram_bytes >> 20) + " MiB for them";
