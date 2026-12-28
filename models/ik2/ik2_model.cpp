@@ -161,6 +161,14 @@ Status Ik2Model::run_window(const Step& step, StepOut& out) {
     s.done = done;
     if (done < (int64_t) (R * (size_t) W)) {
         s.stopped = true;   // (the engine stopped: the rows it did not reach keep their last window)
+        // (the rows it did reach are past their window: their draft_meta is written before returning, so a stop
+        // ever added there leaves no conversation ahead of its window - today window() is all-or-error)
+        const size_t ran = (size_t) (done / W);
+        for (size_t r = 0; r < ran; ++r) {
+            DraftMeta* m = (DraftMeta*) metas[r];
+            m->win_base = step.rows[r].pos;
+            m->win_n = W;
+        }
         return s;
     }
     // the window this step ran becomes each conversation's last (the next call rolls back inside it)
