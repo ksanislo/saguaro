@@ -73,6 +73,24 @@ struct VisitState {
     bool operator==(const VisitState&) const = default;
 };
 
+// (ik2-pictures-144: one picture's rows for a prefill call - the host's picture step's answer (model.hpp's
+// PictureRows, the tower's SVE1 records built into spans), the picture's first image token at `pos` (absolute,
+// the prompt's own position, the IMG1 record's `start`), `n` rows of the model's width, f32 row-major.  The
+// family's prefill intersects them with its chunk (model.hpp:318: a chunk may hold part of a span; the
+// positions never move) and seats them for the call - hosted_row fills the engine's g_img from them, and the
+// engine's place_pictures copies the rows over the embeddings at their positions as the GENI path's own
+// pictures are copied (ik2_main.cu:2446).  The rows live as long as the call (the host's encoded file outlives
+// the read, model.hpp:320); a call without them seats none - an earlier call's rows are that call's no more.)
+struct Picture {
+    int64_t pos = 0;
+    const float* rows = nullptr;   // n x C f32, row-major
+    int n = 0;
+};
+// The template's picture placeholder - <|unused_200054|> (tools/ik2/chat_template.jinja:87), the token the
+// engine's own picture intake matches rows to (ik2_main.cu:12256's load_pictures, --image-token's default).
+// The family's prefill checks the prompt's picture positions carry it, as the GENI path's matching does.
+inline constexpr int kImageToken = 200054;
+
 // Loads the model; false + err. One GPU whose VRAM does not hold every expert keeps a cache of them there (the engine's
 // dynamic offload path) and fetches the others from host memory.
 bool load(const Config& c, std::string& err);
@@ -95,6 +113,12 @@ struct Row {
     int64_t pos = 0;
     int64_t win_base = -1;
     int win_n = 0;
+    // (ik2-pictures-144) the read's pictures' rows at their positions (empty: a text read).  A prefill row's:
+    // hosted_row seats them for the call (its own chunk's intersection with the read's picture set, the family's
+    // prefill) and the engine's place_pictures puts them over the embeddings.  A decode row's: none - the rows of
+    // an earlier call are that call's no more (hosted_par / hosted_window clear them; a decode's positions are past
+    // the prompt's, so a stale span could not be read there anyway - the clear is the rule, not the arithmetic).
+    std::span<const Picture> pics;
     uint64_t conv = 0;   // the conversation's id (the host's), for the drafter's context (draft()): which
                          // conversation's rows the engine's last pass ran and the context cache holds
 };

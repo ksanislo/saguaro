@@ -144,8 +144,30 @@ class Ik2Host(unittest.TestCase):
                 self.assertIn(word, why)
                 with self.assertRaisesRegex(ValueError, word):
                     ik2.served({**mine, "env": env | {ik2.SWITCH: "1"}}, args)
-            out, why = ik2.served({**cfg, "vision": {"exe": "/i/vision", "mmproj": "/m/mm.gguf"}}, ARGS)
-            self.assertIn("pictures", why)
+
+    def test_pictures_go_as_the_host_asks_them(self):
+        # (ik2-pictures-144 item 3: the config's "vision" entry is translated, not refused - mmproj +
+        #  vision_exe are the host's --mmproj / --vision-exe (app/model_host/host_main.cpp:847-851), as
+        #  QFN's is (serve/qfn_host.py:319); the loan is booked in the plan by the family's declaration
+        #  (models/ik2/ik2_spec.hpp's vision fact, ik2-pictures-144 step 1).  The encoder's "gpu" does not
+        #  carry over: the host's picture step decides per encode (R1's order).  A "vision" entry without
+        #  its mmproj or its encoder is refused by name.)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d, )
+            cfg["vision"] = {"exe": "/i/vision", "mmproj": "/m/mm.gguf", "gpu": True}
+            out = self.convert(cfg)
+            self.assertEqual((out["mmproj"], out["vision_exe"]), ("/m/mm.gguf", "/i/vision"))
+            self.assertTrue(any("vision" in n for n in out["host_notes"]))
+            line = model_host.host_args(out)
+            self.assertEqual(line[line.index("--mmproj") + 1], "/m/mm.gguf")
+            self.assertEqual(line[line.index("--vision-exe") + 1], "/i/vision")
+            for bad, word in (({"exe": "/i/vision"}, "mmproj"), ({"mmproj": "/m/mm.gguf"}, "encoder")):
+                with self.assertRaisesRegex(ValueError, word):
+                    self.convert({**cfg, "vision": bad})
+            # (no "vision" entry: no keys - the family serves text only, as before this unit)
+            out = self.convert(toy_host(d))
+            self.assertNotIn("mmproj", out)
+            self.assertNotIn("vision_exe", out)
 
     def test_the_strata_pack_is_refused_by_its_magic(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ik2, "HOST_DEFAULT", True):

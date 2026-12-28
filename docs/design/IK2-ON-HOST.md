@@ -19,7 +19,7 @@ kernel exists once. `saguaro-ik2` stays the default program for this model until
 | `par_step` (several chats in a step) | the engine, called by `decode` with several rows (`hosted_par`) |
 | experts in RAM behind a VRAM cache (one card) | the engine's dynamic offload path over runtime/experts' RAM store |
 | the CPU lane, expert pairs, K/V streaming | not yet |
-| pictures, Strata packs, src/ik2/metal | not yet |
+| pictures, Strata packs, src/ik2/metal | pictures: the host's picture input with the family's tower behind `vision::Tower` (ik2_tower.hpp, driving vision-glm over the mmproj; ik2-pictures-144, done). Strata packs, src/ik2/metal: not yet |
 
 ## The conversation's state
 
@@ -54,7 +54,7 @@ gain. A full visit's rows are found at `position % cells`, so chats of different
 
 ## What is refused, by name
 
-Pictures, a pair that cannot hold every expert, too little RAM for the experts (refused by name only with
+A pair that cannot hold every expert, too little RAM for the experts (refused by name only with
 `SAGUARO_IK2_HOST_DRIVE` off; with it on the rest is read from the pack file), q4 K/V, cards
 not numbered from 0, more than two cards, two cards without tensor parallelism, builds without CUDA or HIP. Drafting is
 not refused any more (unit 2, and serve/families/ik2.py translates it since ik2-joined-144).
@@ -80,7 +80,7 @@ below, or says what is done.
 | K/V streaming | `--kv-streaming on` | refused | unit 5 |
 | The CPU lane | `--threads` (the engine's lane) | refused - the host's path has no CPU lane | unit 4 |
 | Expert pairs, four cards | the engine's pair path | refused (>2 cards) | unit 6 |
-| Pictures | GENI + the vision tower | refused | unit 7 |
+| Pictures | GENI + the vision tower | the host's picture input: the family's tower (`ik2::Ik2Tower`, models/ik2/ik2_tower.hpp) drives vision-glm over the config's mmproj behind the `vision::Tower` seat; the server sizes every picture to the tower's grid and budget (serve/families/ik2_vision.py) and the rows are seated at the prompt's image tokens (`Row::pics`, ik2_host.hpp); a picture that does not fit ends that request alone | done - ik2-pictures-144 |
 | Strata packs | the engine reads them | refused by the pack's magic (read_geometry, ik2_spec.hpp:58) | unit 7 |
 | Cards not numbered from 0 | the engine's own `--peer-device` | refused: the engine numbers its cards from 0 (ik2_spec.hpp:133) - use CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES | none |
 | Mac (Metal) | saguaro-ik2-metal (src/ik2/metal) | not there yet; the Mac keeps saguaro-ik2 | unit 8 |
@@ -124,7 +124,11 @@ Each is at most about 2,000 moved lines and builds alone.
    RAM the rows run one after another).
 5. K/V streaming: the `kv_global` part as `Tier::both`, the engine's reads of host rows by `split`. **Not done.**
 6. Expert pairs and four cards. **Not done.**
-7. Pictures through the host's picture input; Strata packs. **Not done.**
+7. Pictures through the host's picture input; Strata packs. **Pictures done** (REPORT-ik2-pictures-144: the tower
+   behind `vision::Tower` with its loan booked - `kVisionLoan`, 1290 MiB, the T4 measurement docs/INKLING2.md keeps -
+   the rows seated at the prompt's image tokens through `Row::pics`, the family's tower driving vision-glm over the
+   mmproj, and the server sizing every picture to the tower's grid and budget so the tower's own preprocessor rules
+   are a no-op on what it receives; serve/families/ik2_vision.py). **Strata packs: not done.**
 8. Metal: src/ik2/metal behind the same `ik2_host.hpp` calls. **Not done.**
 9. serve/families/ik2.py is in (unit 9, commits a5140668a1 / 2aad2d0096 / 805d73f3f0 - its REPORT-ik2-server-144.md
    was never committed, so this file and those commits are its record): a saguaro-ik2 config translates to the host
@@ -234,6 +238,32 @@ Build (one T4, sm_75; the host path, the old program and the family's card tests
 
     Then the two constants flip: `HOST_DEFAULT` in serve/families/ik2.py (one line), and only after it `main`'s serve
     half is deleted.
+11. **Pictures** (ik2-pictures-144; needs the reader built and the mmproj file). Build vision-glm against the pinned
+    llama.cpp with the Inkling 2 tower patched in, then run the same picture request through the host and through the
+    old program and compare:
+
+        python tools/vision/inkling2v_patch.py third_party/llama.cpp
+        cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_DIR=third_party/llama.cpp -DMAYA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75
+        cmake --build build-vision -j6 --target maya-vision
+
+    The config is the old program's own with the `"vision"` entry (docs/INKLING2.md's "To run it"); `SAGUARO_IK2_HOST=1`
+    makes the server translate it through serve/families/ik2.py's `to_host` and start the host:
+
+        SAGUARO_IK2_HOST=1 /opt/llm/saguaro/.venv/bin/python -m serve.server --config ik2-mini.json --port 18977
+        curl -s localhost:18977/v1/chat/completions -H 'content-type: application/json' \
+            -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":[
+                   {"type":"text","text":"What is in this picture?"},
+                   {"type":"image_url","image_url":{"url":"data:image/png;base64,<the picture>"}}]}],
+                 "temperature":0,"max_tokens":64}'
+
+    Pass: the answer names what is in the picture; the load's placement figures book the tower's loan (the plan's
+    card demand counts `kVisionLoan`, 1290 MiB - D-031, host_plan.hpp:188; a card that cannot hold it is refused by
+    name); the host's announcement carries `images=1` (caps, host_main.cpp:918). Then the same request without the
+    switch (the old program, the reference) gives the same answer.
+    Then traffic: `tools/card_tests/picture_beside.py --url http://127.0.0.1:18977` (its #35/#36/#37 checks - the
+    picture beside other requests, the resume past a picture, the idle stop under load). A picture the tower refuses
+    (a corrupt blob, an unreadable file) ends that request alone - the server says so and the conversation stays.
 
 ## Unit 3: experts give way to chats (plan)
 
