@@ -1,60 +1,171 @@
-# REVIEW-RESULT-ling-draft-144 - Ling's MTP drafter on the model host (unit 4 of docs/design/LING-ON-HOST.md)
+# REVIEW-RESULT-ling-draft-144 - Ling's MTP drafter on the model host (re-review after the fix round)
 
 VERDICT: FIX-FIRST
 
-Reviewed `git diff 213d9699066ca255b5784b957e46940a3a7d61cb..HEAD` (6 commits, 0d23552120..587a567a80) against PLAN-ling-draft-144.md and REPORT-ling-draft-144.md. The four plan steps are implemented, committed per step, and the family's CPU tests pass (re-run here). But the change has two critical correctness bugs that no CPU test can reach and that make the drafter dead on arrival on a card: the first drafted step of every chat fails its own decode, and the drafter's K/V region is laid out so the engine's writes overlap from position 1. Both are FIX-FIRST.
+Re-review of `git diff 213d9699066ca255b5784b957e46940a3a7d61cb..HEAD` (now face8dabea, 13 commits: the six
+originals + the report + the seven fix commits) against PLAN-ling-draft-144.md, REPORT-ling-draft-144.md and
+FIX-REPORT.md. The two criticals and nits 3/4/5/7 from the first review (efdc8a6897) are genuinely fixed and pinned;
+the CUDA build of the changed targets is rc 0 with zero warnings, the HIP `-fsyntax-only` pass is clean on the three
+changed files with a HIP part, and the three CPU test modules pass (ling_spec_test 180/0, ling_draft_test 34/0,
+ling_unit_test ALL PASSED - re-run here). But the fix round is INCOMPLETE in a way that matters: `bind_row()` sets
+two in-call sentinels, and the MetaGuard that cured the first only puts back one of them. `draft_row()` and `keep()`
+still leave the rope-level `kMixed` sentinel standing whenever a call turns the rows, so an elastic-YaRN chat dies
+exactly at the trained-context crossing - the plan's own "a chat that passes 262,144 positions" must-hold. That is
+FIX-FIRST. It is a coder-fixable defect (one restore, mirrored from `run()`), so this is not a BLOCKED situation.
 
-Rules checked: D-069 (no decision by a card's product name anywhere in the code - `drafter_on()` reads the card's `vram_bytes` only, models/ling/ling_spec.hpp:470-475; the report's "one T4 first" is the manager's card-run order, not code. plans/arch-next/SPEC-saguaro.md is not present in this worktree, so D-069 - named in the brief - is the only rule id checkable; the diff carries no `@rule` tags)
+Rules checked: D-069 (no decision by a card's product name anywhere in the diff - the room rule reads `vram_bytes`
+only, `drafter_on()` models/ling/ling_spec.hpp:497-533; the report's "one T4 first" is the manager's card-run order,
+not code). plans/arch-next/SPEC-saguaro.md is not present in this worktree, so D-069 - named in the brief - is the
+only rule id checkable; the diff carries no `@rule` tags.
 
 ## Plan conformance
 
 | # | PLAN item | Status |
 |---|-----------|--------|
-| 1 | the MTP block's K/V and its ring of hidden rows as two declared state parts (follow a chat through park, checkpoint, save, load) | done (commit 0d23552120, fixed up in fa2854cc0c: `mtp_kv`/`mtp_h` in `state_parts()`, models/ling/ling_spec.hpp:272-291; `store_round` carries both through grow/checkpoint/park/save/load, models/ling/tests/ling_spec_test.cpp:326-339 - but see critical finding 2: the declared layout does not match how the engine writes the region) |
-| 2 | `Step.width > 1` through `step_window`/`commit_window`, the recurrent KDA state right after a partly accepted window, saguaro-ling's rule quoted | done (commit 62b38cae64: `decode()` runs `step_window()` per row, `keep()` binds and `commit_window()`s, models/ling/ling_host.cu:104-153; `ling_window.hpp` is the no-device bookkeeping. The quote is sound: the old program calls the very engine pair quoted - src/ling/ling_main.cu:1790/1828 call `step_window`/`commit_window`, whose rollback/commit is src/ling/ling_model.cu:6411-6413 as the report cites) |
-| 3 | a `ModelDrafter`; widths, sampling and acceptance are the HOST's; a drafter error never ends an answer | done (commit 4b028fa360, tests 401057a360: `LingDrafter`, models/ling/ling_draft.hpp:31-74, over the engine's `mtp_draft()`; `sizes_alone()`/`width_by_cost()` false; a refused row gets `n = 0` and the step goes on, ling_draft.hpp:56-61; only an unbound drafter fails the call) |
-| 4 | on by default where the model has the MTP block and the plan has room; off by the host's usual switch | done (commits 9ac36da922, 1986be6b4d, fa2854cc0c: `drafter_on()`, models/ling/ling_spec.hpp:470-475, Glimmer's rule plus the head-card room rule; the host's `--draft` is the switch, app/model_host/host_main.cpp:861 sets `cfg.drafter = true` either way. The report's gap 6 and open question 1 are honest: `--draft 0` still loads the block and books its 512 expert slots - a host-wide decision left to the manager, not a coder skip) |
-| - | "Must hold" invariants (greedy parity, one seed one text, two chats, parked mid-answer, past 262,144) | the plan's own header binds "NO card, no model start" today, so these are measured, not testable, here; the report lists the eight card runs for the manager (REPORT "The card runs left to the manager"). They will fail until findings 1-2 are fixed - run 3's "drafts accepted x of y is not zero" cannot pass while the block's K/V overlaps and the first drafted step dies |
-| - | Tests: the family's fake-card tests plus one that FAILS without the change, proven | done (ling_spec_test 178/0 and ling_draft_test 31/0 re-run here, both green; the report shows both take-out proofs: `drafter_on()` forced false fails 8 checks, `propose()` failing the whole call on a refused row fails 2) |
-| - | Commit per step; REPORT with done/not done, card memory booked, exact card test commands (one T4 first), known gaps | done (six commits, one per step plus the report; the REPORT carries all four pieces) |
+| 1 | the MTP block's K/V and its ring of hidden rows as two declared state parts (follow a chat through park, checkpoint, save, load) | done (commit 0d23552120, reworked by b550f0d129: the block's K/V is now TWO per-cell parts the engine can stride - `mtp_lat` (`bytes_per_cell = lat_row_bytes`, ling_spec.hpp:294-300) and `mtp_kpe` (`bytes_per_cell = n_rot * 2`, :301-307) - plus the fixed `mtp_h` ring (:308-314); `drafter_states()` binds each from its own region (:375-393); `store_round` writes each the way the engine strides it. This is the correct fix for the first review's critical 2 - the engine addresses `lat + p * lat_row_bytes` and `k_pe + p * n_rot` as two contiguous arrays (src/ling/ling_kernels.cu:510,520,533), which one interleaved cell could not match) |
+| 2 | `Step.width > 1` through `step_window`/`commit_window`, the recurrent KDA state right after a partly accepted window, saguaro-ling's rule quoted | done (commit 62b38cae64: `decode()` runs `step_window()` per row, `keep()` binds and `commit_window()`s, ling_host.cu:107-159; `ling_window.hpp` is the no-device bookkeeping. The quote is sound: the old program calls the engine's `step_window`/`commit_window` whose partly-accepted rule is the `kda_conv_rollback` -> `kda_commit_window` pair at src/ling/ling_model.cu:6411-6413) |
+| 3 | a `ModelDrafter`; widths, sampling and acceptance are the HOST's; a drafter error never ends an answer | done (commits 4b028fa360, 401057a360: `LingDrafter`, ling_draft.hpp:29-72, over the engine's `mtp_draft()`; `sizes_alone()`/`width_by_cost()` false; a refused row gets `n = 0` and the step goes on, ling_draft.hpp:52-57; only an unbound drafter fails the call) |
+| 4 | on by default where the model has the MTP block and the plan has room; off by the host's usual switch | done (commits 9ac36da922, 1986be6b4d, fa2854cc0c: `drafter_on()`, ling_spec.hpp:497-533, Glimmer's rule plus the head-card room rule; the host's `--draft` is the switch, host_main.cpp:861 sets `cfg.drafter = true` either way. The report's gap 6 / open question 1 are honest: the block loads by default but drafting is OFF by default (`a.draft = 0`, host_main.cpp:101), and whether `--draft 0` should skip loading the block is a host-wide decision left to the manager) |
+| - | "Must hold" invariants (greedy parity, one seed one text, two chats, parked mid-answer, past 262,144) | the plan's header binds "NO card, no model start" today, so these are measured on a card, not testable here; the report lists the eight card runs for the manager. BUT the "past 262,144 positions" invariant is broken by finding 1 below whenever drafting is on - card run 7 (`--max-context 524288`) cannot pass with `--draft` on until it is fixed |
+| - | Tests: the family's fake-card tests plus one that FAILS without the change, proven | done (ling_spec_test 180/0 and ling_draft_test 34/0 re-run here, both green; the report and FIX-REPORT show the take-out proofs: `drafter_on()` forced false fails the declaration checks, `propose()` failing the whole call on a refused row fails 2, and the MetaGuard put-back removed fails `meta_guard` 2). The tests do NOT reach finding 1 - no CPU test runs the engine's rope turning (see finding 1) |
+| - | Commit per step; REPORT with done/not done, card memory booked, exact card test commands (one T4 first), known gaps | done (the step commits + the report + the fix commits; the REPORT and FIX-REPORT carry all four pieces, honestly) |
 
-No required item is missing or deferred by the coder; the honest gaps are the report's own (no card run - the plan forbids one today). No test was changed from answered to refused and no assertion weakened (the seam-refusal check in tests/ling_unit_test.cpp:1547-1551 was strengthened: the drafter is now pinned NOT refused, and the old refusal of `parallel`/`tp` still stands). The verdict is FIX-FIRST on the two correctness findings below, not on plan conformance.
+No plan step is missing or deferred by the coder; the four numbered items are implemented and committed. The verdict
+is FIX-FIRST on the correctness finding below, not on plan conformance. The one conformance row that is not green is
+the "past 262,144" must-hold, which finding 1 breaks on a card.
 
 ## Findings
 
 ### Critical - FIX-FIRST
 
-1. **`draft_row()` leaves the conversation's `meta.len` at -1, so the same step's `decode()` refuses the chat - every drafted step kills its request.** `bind_row()` sets the in-call sentinel `meta.len = -1` (models/ling/ling_host.cu:240); `run()` restores it (ling_host.cu:266) and `keep()` restores it (ling_host.cu:145), but `draft_row()` (ling_host.cu:278-305) never does: after `bind_row(req.row, 1, b)` succeeds it runs `mtp_draft()`, `host_sync()`, `unbind()` (book only - the engine knows nothing of the host's `meta` part) and returns with `meta.len` still -1. The host's step runs drafting BEFORE decode (runtime/sched/src/host_loop.cpp:1883 `drafter_->propose(reqs, out)` -> :1942 `m_.begin(lane, s, g.out)` -> `Model::begin` defaults to `decode()`, include/saguaro/model/model.hpp:606), and `decode()`'s `bind_row(fresh = true)` hits the check at ling_host.cu:211-213: `row.pos != 0 && row.pos != meta.len` - the position P is neither 0 nor -1, so it fails "conversation X stands at -1 positions; a call at P is neither its next position nor 0". The failure path in `begin()` returns before any `keep()` (host_loop.cpp:1951-1957), so `meta.len` stays -1 and every later call to that conversation fails the same check - the chat is dead, and with it the step's other rows (the family's `decode()` returns on the first failed row, ling_host.cu:121). This fires on the FIRST step that offers a draft - i.e. the feature's main path, since the host sets `cfg.drafter = true` by default. The CPU tests cannot see it (no engine; `ling_draft_test` uses a fake `DraftRow`), and the report's own gap 1 admits no card has run any of it. Fix: restore `b.meta->len = req.row.pos` on every exit of `draft_row()` past a successful `bind_row()` (the draft writes no new trunk rows - the conversation stands where it stood; `run()`'s restore at :266 is the pattern), and pin it with a test that drives `draft_row`'s contract around `bind_row`/restore.
+1. **`draft_row()` and `keep()` leave the rope-level `kMixed` sentinel standing, so an elastic-YaRN chat dies at the
+   trained-context crossing - the plan's "past 262,144 positions" invariant.** `bind_row()` sets TWO in-call
+   sentinels: `meta.len = -1` (ling_host.cu:250) and, when the call turns the rows, the conversation's rope level is
+   marked `kMixed` over `[0, row.pos)` (ling_host.cu:251-252, `turns = engine_->host_turns_rows(row.pos, end, level)`,
+   `if (turns) set_row_level(index_, row.kv, 0, row.pos, kMixed)`). `run()` puts BOTH back: it restores `meta.len`
+   (:276) and re-writes the rope level to the engine's post-call level over the span it turned (:275,
+   `set_row_level(index_, row.kv, b.turns ? 0 : row.pos, row.pos + done, engine_->rope_level() ? kYarn : kPlain)`).
+   The fix round's `MetaGuard` (ling_spec.hpp:60-66, held in `draft_row()` at ling_host.cu:310) puts back only the
+   FIRST - `meta.len`. The coder's own comment at ling_host.cu:308-309 names the contract MetaGuard only half-keeps:
+   "the sentinel bind_row() set goes back on every exit - a failure included - or the same step's decode is refused".
+   `bind_row` sets two; MetaGuard restores one.
 
-2. **The `mtp_kv` part's layout overlaps itself under the engine's addressing - the block's K/V is garbage from position 1 on.** The part is declared as one interleaved cell, `bytes_per_cell = lat_row_bytes + n_rot * 2` ("the lat rows then the k_pe rows, one run a cell", models/ling/ling_spec.hpp:213, :282), and `drafter_states()` hands the engine `lat = base` and `k_pe = base + lat_row` (ling_spec.hpp:362-363). The engine does NOT address the two rows interleaved: it indexes each as its own contiguous array by absolute position - `lat + p * kv_lora` halves (FP16) / `lat + p * rec_bytes` (INT8) and `k_pe + p * n_rot` halves (src/ling/ling_kernels.cu:510, :520, :533; the engine's own allocation proves it: `dev_alloc(g, ctx * lat_row_bytes)` and a SEPARATE `dev_alloc(g, ctx * R * 2)`, src/ling/ling_model.cu:942-944, and the trunk's host binding gives each its own part, ling_spec.hpp:254-263). With the family's pointers the engine therefore writes lat row p at `base + p * lat_row` while the store's cell p starts at `base + p * (lat_row + 2R)`: at Ling-3.2-air's figures (lat_row 1024, k_pe row 128) the lat row of position 1 (bytes 1024..2048) clobbers k_pe row 0 (1024..1152), and k_pe row 1 (1152..1280) clobbers the first 128 bytes of that same lat row. Every position >= 1 is corrupted, in both FP16 and INT8 (544 + 128). The block's attention reads those rows (`mtp_step` -> `mla_decode`, src/ling/ling_model.cu:6567), so the drafts are garbage: greedy verify rejects them all (the emitted text stays correct, but acceptance is ~0 and card run 3's "drafts accepted x of y is not zero" can never pass), and the store grows, parks, checkpoints, saves and loads a region whose bytes no reader interprets consistently. The test round trip passes only because it writes and reads the same declared layout (`store_round`, ling_spec_test.cpp:331-337) - nothing checks the engine's stride. Fix: declare the block's K/V the way the trunk does it - two runs the engine can stride (a `mtp_lat` part with `bytes_per_cell = lat_row_bytes` and a `mtp_kpe` part with `bytes_per_cell = n_rot * 2`, or one part with two runs if the store supports runs of unlike size), bind both in `drafter_states()`, and re-pin `declaration_mtp`'s size figures.
+   Neither `draft_row()` (ling_host.cu:288-322) nor `keep()` (ling_host.cu:133-159) has any `set_row_level` restore
+   (the only two call sites in the file are bind_row's :252 and run's :275). `host_turns_rows` (src/ling/
+   ling_model.cu:2802-2804) is `yarn_elastic_ && pos > 0 && (end > ctx_train) != (level == 1)`, and `yarn_elastic_`
+   is armed exactly when `o_.ctx > c_.ctx_train` (ling_model.cu:1335) with `ctx_train = 262144` (ling_gguf.hpp:26) -
+   i.e. precisely the >262,144 regime the rope part exists for (declared only `if (ctx > c.ctx_train)`,
+   ling_spec.hpp:316). Concretely, a chat with `--max-context 524288` and drafting on, decoding up to the boundary:
+   - the step whose row stands at `pos == 262144` (the last `kPlain` position, `rope_level_` still 0 because no call
+     has written past `ctx_train` yet - ling_model.cu:721 raises it only when `tok_end > ctx_train`): the host runs
+     propose BEFORE decode (host_loop.cpp:1883 -> :1942), so `draft_row()` binds first. `end = pos + 1 = 262145 >
+     ctx_train`, `level = kPlain`, so `turns = true`, `kMixed` lands on `[0, 262144)`, and `draft_row` returns with
+     the guard having restored `meta.len` but NOT the rope level. The same step's `decode()` -> `bind_row(fresh)` then
+     reads `level = row_level(...) = kMixed` and fails its own guard at ling_host.cu:227-230 ("failed while its rows
+     moved to another rope level: only a call at 0 is taken") - the chat dies on its first step at the boundary, and
+     with it the step's other rows (`decode()` returns on the first failed row, ling_host.cu:124).
+   - a width>1 step that crosses from below (`w.pos < 262144 < w.pos + W`): `draft_row` binds below the boundary
+     (`turns = false`, no leak) and `decode()`'s `run()` turns and restores correctly, but `keep()` (host_loop.cpp:
+     2034/:2053) then binds with `fresh = false`, `level = kYarn`, `(w.pos > ctx_train) = false`, so `turns = true`
+     again, `keep()` marks `kMixed` and returns without restoring - the NEXT step's `decode()` dies the same way.
+   So between the two, any drafted chat that reaches 262,144 positions loses itself there. The CPU tests cannot see
+   it (no engine, no rope turning; `ling_draft_test` uses a fake `DraftRow`), and the report's gap 1 admits no card
+   has run any of it - but card run 7 is exactly this chat, and runs 3-7 with `--draft` on cannot pass while it
+   stands. It is also the feature's own use case: the drafter is only ever exercised with `--draft N > 0`, and the
+   plan's "same tokens with drafts on and off" plus "past 262,144" must both hold with the feature on. Fix: give
+   `draft_row()` and `keep()` the rope-level restore `run()` has (each binds through `bind_row`, so each owes the
+   `set_row_level` put-back on every exit - or, if a draft/commit is not to turn the trunk's rows at all, bind them
+   so `turns` cannot fire); pin it with a test that drives `bind_row`'s turn/restore contract the way `meta_guard`
+   pins the `meta.len` half. NOTE for the manager: this is a real defect in the branch's own new code (steps 2-3),
+   not a regression from the fix round, and it is coder-fixable - hence FIX-FIRST, not BLOCKED.
 
 ### Nits
 
-3. **Two new `-Wsign-compare` warnings** - `placement_of()`'s loop was widened to `size_t i` but `n` stays `int`: models/ling/ling_spec.hpp:515 (`i < n`) and :518 (`i + 1 == n`). The CUDA build is rc 0 (no `-Werror`) but the repo builds under `maya_warnings` and both are on a changed line (scratch/review-cuda-build.log:5,8); the HIP pass on register.cpp shows the same two.
+2. **`models/ling/ling_draft.hpp:62` - a `-Wsign-compare` warning on branch-new code, visible in the HIP pass.**
+   `out.q[...] = k < q.size() ? ... : 1.0f` compares `int k` with `size_t q.size()`. The HIP `-fsyntax-only` pass on
+   `ling_host.cu` (clang `-Wall -Wextra`, scratch/review2-hip/warnings.log) reports it twice; `register.cpp` is now
+   0 warnings and `ling_model.cu` 0 sign-compare (147 pre-existing). It is NOT in the CUDA build because `ling_host.cu`'s
+   nvcc command carries no `-Wsign-compare` (only the CXX `register.cpp` gets `-Wall -Wextra`) - the same class as the
+   first review's nit 3, on a line that review's `hip_check.py` (return-code only) did not surface. Correct code
+   (`k` is non-negative); cast `k` to `size_t` or compare against `(size_t)`-cast `q.size()` for a clean HIP pass.
 
-4. **The load line lies under `--draft 0`** - `max_drafts()` returns `kWindow - 1 = 3` whenever `cfg_.draft <= 0` (models/ling/ling_host.cu:187), so `--draft 0` prints "the MTP block drafts: up to 3 drafts a row" (ling_host.cu:72-74) while the host offers none (`cfg_.max_draft = 0` empties the request list, host_loop.cpp:1850-1856). Cosmetic, but ref/RULES.md wants the load line to say what the drafter will offer.
+3. **`books_` is never pruned (first review's nit 6) - left to the manager, reason accepted.** The coder's FIX-REPORT
+   reasoning is sound and I do not contest it: the `Model` interface has no conversation-end hook (`settle` fires per
+   request, not per conversation end), adding one is a cross-cutting change (Model + HostLoop + every family), and
+   evicting a LIVE conversation's `MtpBook` is not provably safe on CPU (a fresh book drops `mtp_draft`'s catch-up
+   start and the block's `mla_decode` reads the whole K/V history, so garbage would persist). The growth is modest
+   and leak-free in kind (one `int` a position per chat that ever drafted, ids never reused). Noted so the manager
+   owns the decision; it is not a merge blocker on its own.
 
-5. **`keep()`'s defensive early return leaks the previous row's book** - at ling_host.cu:139 (`r >= views_.size()`) it returns before the `unbind(b)` at :140, leaving row r-1's `MtpBook` swapped into the engine; the next conversation's bind would swap on top of it. Unreachable with the current host (WindowLog clamps to the step's rows), but the cleanup is one line out of order.
+## The first review's findings - verified fixed here
 
-6. **`books_` is never pruned** - every conversation that ever drafted keeps an `MtpBook` (ling_host.cu:328) whose `tokens` vector is sized to its length (one int a position, ~1 MiB at 262,144); a long host accumulates one per chat for its life. Bound it or drop it when the conversation ends.
+- **Critical 1 (`draft_row()` left `meta.len` at -1)**: FIXED by `MetaGuard` (ling_spec.hpp:60-66; held at
+  ling_host.cu:310) and pinned by `ling_draft_test`'s `meta_guard` (FIX-REPORT shows the put-back removed -> 2 failed,
+  restored -> 34/0). The `meta.len` half of bind_row's contract is now kept on every exit. (The other half - the rope
+  `kMixed` - is finding 1 above.)
+- **Critical 2 (the `mtp_kv` interleaved cell overlapped itself)**: FIXED by splitting the block's K/V into the two
+  strided parts `mtp_lat` + `mtp_kpe` (ling_spec.hpp:294-307), bound from their own regions (`drafter_states()`,
+  :375-393) and written in `store_round` the way the engine strides them; `draft_row()`'s room check reads both
+  (ling_host.cu:296-303). The declared strides now match src/ling/ling_kernels.cu:510,520,533 exactly.
+- **Nit 3 (two `-Wsign-compare` in `placement_of`)**: FIXED - `n` is `size_t` (ling_spec.hpp:540); the CUDA rebuild
+  of the changed targets is rc 0 with zero warnings and the HIP pass on `register.cpp` is 0 warnings (verified here).
+- **Nit 4 (the load line lied under `--draft 0`)**: FIXED - `max_drafts()` reads the host's switch first
+  (ling_host.cu:195-198) and the load line says "the MTP block is loaded, but the host offers no drafts (--draft 0)"
+  when it is 0 (ling_host.cu:72-79).
+- **Nit 5 (`keep()`'s early return leaked the previous row's book)**: FIXED - the `r >= views_.size()` refusal now
+  `unbind(b)`s before returning (ling_host.cu:142-145).
+- **Nit 7 (missing trailing newlines)**: FIXED - ling_draft.hpp, ling_window.hpp, ling_host.cu, ling_draft_test.cpp
+  each end with a newline (verified).
+- **Nit 6 (`books_` never pruned)**: not changed, with the reason above (nit 3 here) - a manager decision, accepted.
 
-7. **Missing trailing newlines** - models/ling/ling_draft.hpp, ling_window.hpp, ling_host.cu, tests/ling_draft_test.cpp (each ends "\ No newline at end of file").
+## Checked and clean
 
-### Checked and clean
-
-- **Feature OFF is byte-identical**: with `shape_.drafter` false the path is `decode()` at W = 1 -> `step_window(W <= 1)` returns `step(tokens[0], pos0)` verbatim (src/ling/ling_model.cu:6191), `keep()` is a no-op (`WindowLog::keep` returns empty at width 1, ling_window.hpp:69-70 -> ling_host.cu:131-132), and `bind_row(fresh = true)` keeps the old `run()` semantics exactly (same checks in the same order, `reset()` at pos 0, `meta.len` restore, `set_row_level`); `copy_logits(..., 0)` is the old single-cell copy. The `describe()` refusal path clears `caps.drafts` (ling_spec.hpp:602-604) so a pack that will not read declares nothing.
+- **Feature OFF is byte-identical**: with `shape_.drafter` false the path is `decode()` at W = 1 -> `step_window`
+  verbatim, `keep()` returns at `rows.empty()` before any bind (ling_host.cu:134-135; WindowLog::keep is empty at
+  width 1), `drafter_` is never built so propose/draft_row never run, and no drafter part is declared. None of the fix
+  commits touch the off path (MetaGuard and the mtp split are drafter-only; `max_drafts()`/the load line are gated on
+  `shape_.drafter && engine_->has_mtp()`). Finding 1 is feature-ON only. The first review's checked-and-clean analysis
+  stands.
 - **Generated file**: `serve/qfn_engine.py` is not touched by this diff (no generator/source change owed).
-- **Locks/threads/stdout**: no new locks, none nested; the family stays one lane (`log_(1)`, ling_host.cu:28) and `views_`/`books_` are touched only inside a lane's call; every new `fprintf(stderr)` is a single line (the per-refused-row line in ling_draft.hpp:58 is one line a row).
-- **No paths outside the repo, no secrets** in the code; the report's toolchain paths are the sanctioned `/data/llm/toolchains` ones the brief itself names.
-- **D-069**: no product-name decision in the code (room comes from `vram_bytes`, drafter_on at ling_spec.hpp:470-475; the planner refuses a plan whose bytes do not fit).
-- The KDA rollback quote is sound (plan item 2): the old program calls the engine's `step_window`/`commit_window` (src/ling/ling_main.cu:1790, :1828), whose partly-accepted rule is the `kda_conv_rollback` -> `kda_commit_window` pair at src/ling/ling_model.cu:6411-6413 the report cites; `kda_decode_win` snapshots `conv_bak` (ling_model.cu:5836) so the rollback reads a fresh backup.
+- **Locks/threads/stdout**: no new locks, none nested (`MetaGuard` is a plain struct); the family stays one lane
+  (`log_(1)`, ling_host.cu:28) and `views_`/`books_` are touched only inside a lane's call; the new `fprintf(stderr)`
+  lines are single lines.
+- **No paths outside the repo, no secrets** in the code; the reports' toolchain paths are the sanctioned
+  `/data/llm/toolchains` ones the brief itself names.
+- **D-069**: no product-name decision in the code (the room rule reads `vram_bytes`, `drafter_on()`; the planner
+  refuses a plan whose bytes do not fit).
+- **Test change is legitimate, not a weakening**: `tests/ling_unit_test.cpp:1544-1551` flips the seam check from
+  "the drafter is refused" to "the drafter is on the host's state", matching `seam::refusal()` dropping the mtp
+  refusal (ling_host_seam.hpp:16-23) because the block's K/V and ring are now host state parts; the parallel/tp
+  refusals still stand. Both files are unchanged since the first review accepted this as a strengthening.
 
 ## What I ran (all in this worktree, CPU only, no GPU touched)
 
-- **CUDA build of the changed targets** - `scratch/build-cuda` as configured (`-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`, sm_75), forced a recompile of every changed translation unit and built `ling_engine`, `ling_model` (which carries `ling_host.cu` and `register.cpp` via models/ling/CMakeLists.txt:18-19), `ling_spec_test`, `ling_draft_test`, `ling_unit_test` with `nice -n 10 ninja -j 6`: **rc 0**, two new `-Wsign-compare` warnings (finding 3), log at scratch/review-cuda-build.log.
-- **HIP check of the changed files** - `-fsyntax-only` through the commands in `scratch/hip-syntax/configure/compile_commands.json` (the configure the coder ran once with `tools/hip_syntax_check.py --rocm ... --ggml ... --arch gfx1201`; its full sweep was stopped, 737 entries) on the three changed files that have a HIP part: `models/ling/ling_host.cu`, `src/ling/ling_model.cu`, `models/ling/register.cpp` - **all rc 0, no error**, and no warning on any changed hunk (the `ling_vmm.hpp`/toolchain-header warnings are pre-existing). **No HIP part**: `ling_spec.hpp`, `ling_window.hpp`, `ling_draft.hpp`, `ling_host_seam.hpp`, `ling_model.hpp` (headers, compiled inside the two `.cu` above), the three test files and `models/ling/CMakeLists.txt` (none is in the database). Scripts and output under scratch/review-hip/.
-- **The plan's test modules, one at a time** (CPU builds of the CUDA dir): `ling_spec_test` **178 checks, 0 failed**; `ling_draft_test` **31 checks, 0 failed**; `ling_unit_test` **ALL PASSED**. Matches the report's figures.
+- **CUDA build of the changed targets** - `scratch/build-cuda` as configured (`-DCMAKE_CUDA_COMPILER=
+  /usr/local/cuda-13.1/bin/nvcc`, sm_75), forced a recompile of every changed translation unit and built
+  `ling_engine`, `ling_model` (carries `ling_host.cu` + `register.cpp`), `ling_spec_test`, `ling_draft_test`,
+  `ling_unit_test` with `nice -n 10 ninja -j 6`, then a clean recompile of `ling_model.cu`: **rc 0, zero warnings,
+  zero errors** (the first review's two `-Wsign-compare` are gone). Log scratch/review2-cuda-build.log,
+  scratch/review2-cuda-engine.log.
+- **HIP check of the changed files** - `-fsyntax-only` through the commands in
+  `scratch/hip-syntax/configure/compile_commands.json` (the once-run `tools/hip_syntax_check.py --rocm ... --ggml ...
+  --arch gfx1201` configure, 737 entries; its full sweep stays stopped, per the brief) on the branch-changed files
+  with a HIP part: `models/ling/ling_host.cu`, `src/ling/ling_model.cu` - **all rc 0, no error**. `models/ling/
+  register.cpp` (not branch-changed, but it includes the changed `ling_spec.hpp` and is where nit 3 surfaced) is also
+  **rc 0, 0 warnings**. The warning census (scratch/review2-hip/): `ling_host.cu` 13 warnings of which 2 are the
+  `ling_draft.hpp:62` sign-compare (nit 2 here), `ling_model.cu` 147 pre-existing (0 sign-compare), `register.cpp` 0.
+  **No HIP part, so no check needed**: `ling_spec.hpp`, `ling_window.hpp`, `ling_draft.hpp`, `ling_host_seam.hpp`,
+  `ling_model.hpp` (headers, compiled inside the two `.cu` above) and the three test files + `models/ling/
+  CMakeLists.txt` (none is in the configure's database).
+- **The plan's test modules, one at a time** (TMPDIR=scratch/tmp, inside the worktree): `ling_spec_test` **180
+  checks, 0 failed**; `ling_draft_test` **34 checks, 0 failed**; `ling_unit_test` **ALL PASSED**. Matches FIX-REPORT.
+  None of the three references a CUDA/GPU symbol - they are CPU-only.
 
 ## Card runs left to the manager
 
-The report's eight (REPORT "The card runs left to the manager", T4 first) stand as written - but runs 1-8 will fail on findings 1-2 until they are fixed: run 3's drafted answer cannot be produced at all (finding 1 kills the first drafted step), and even with that fixed the acceptance figure cannot be non-zero while the block's K/V overlaps (finding 2). Nothing GPU-bound was run here, per the brief.
+The report's eight (REPORT-ling-draft-144.md "The card runs left to the manager", T4 first) stand, with the FIX-REPORT's
+three updates (run 1's describe now carries `mtp_lat`/`mtp_kpe`/`mtp_h`; runs 3-7 could not pass before the first
+review's two criticals and can be run as written now; run 8's load line under `--draft 0`). ONE addition from this
+review: **run 7 ("a chat past 262,144 positions") will fail while finding 1 stands if it is run with `--draft` on** -
+the drafted chat dies at the boundary. It should be run after finding 1 is fixed, or with `--draft 0` to confirm the
+non-drafted path (which is unaffected). Nothing GPU-bound was run here, per the brief.
