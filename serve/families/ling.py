@@ -280,9 +280,18 @@ def to_host(cfg: dict, args: list) -> dict:
                            "the width is fixed, it does not follow acceptance per step")
             else:
                 n = _whole("--spec-k", v)
-                draft = n if n > 0 else 0
-                way.append(f"--spec-k {n}: the host offers " +
-                           ("none" if draft == 0 else "up to that many drafts a row, its window clamping the width"))
+                # (clamped as the old program clamped at parse - src/ling/ling_main.cu's max(0, min(kMaxWin - 1,
+                # atoi)) - because the host's plan books 1 + draft cells a row (host_main.cpp:588) while the loop
+                # caps the width at 3: an unclamped --spec-k 512 would book 513 cells for 3 drafts)
+                draft = min(n, DRAFT_MAX) if n > 0 else 0
+                if draft == 0:
+                    way.append(f"--spec-k {n}: the host offers none")
+                elif n > DRAFT_MAX:
+                    way.append(f"--spec-k {n}: the host offers up to {draft} drafts a row - its window clamps {n} "
+                               "to the family's ceiling")
+                else:
+                    way.append(f"--spec-k {n}: the host offers up to {draft} drafts a row, its window clamping the "
+                               "width")
         else:   # --drafting
             d = str(v).lower()
             if d in ("off", "none", "0"):

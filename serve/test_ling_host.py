@@ -194,6 +194,16 @@ class LingHostDrafting(unittest.TestCase):
         self.assertEqual(self.convert(["--spec-k", "auto"])["draft"], ling.DRAFT_MAX)
         self.assertEqual(self.convert(["--spec-k", "-1"])["draft"], 0)   # (the engine clamps a negative to 0)
 
+    def test_spec_k_over_the_ceiling_is_clamped_as_the_old_program_clamped_at_parse(self):
+        """(REVIEW-RESULT-ling-joined-144 N1: the old program clamped --spec-k to kMaxWin - 1 at parse
+        (src/ling/ling_main.cu's max(0, min(kMaxWin - 1, atoi))); the host's plan books 1 + draft cells a row while
+        the loop caps the width at 3, so an unclamped number would book cells the host never drafts with.)"""
+        out = self.convert(["--spec-k", "512"])
+        self.assertEqual(out["draft"], ling.DRAFT_MAX)
+        note = next(n for n in out["host_notes"] if n.startswith("--spec-k 512:"))
+        self.assertIn("clamps 512", note)                 # (the clamp is said, not done in silence)
+        self.assertEqual(self.convert(["--spec-k", "4"])["draft"], ling.DRAFT_MAX)
+
     def test_the_last_of_drafting_and_spec_k_wins_as_the_engine_parse_takes_the_last(self):
         self.assertEqual(self.convert(["--spec-k", "2", "--drafting", "off"])["draft"], 0)
         self.assertEqual(self.convert(["--drafting", "off", "--spec-k", "2"])["draft"], 2)
