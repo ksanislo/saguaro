@@ -33,6 +33,16 @@ if(MAYA_BUILD_TESTS AND NOT WIN32)
   add_executable(ik2_hosted_call_test tests/ik2_hosted_call_test.cpp)
   target_link_libraries(ik2_hosted_call_test PRIVATE Threads::Threads maya_warnings)
   add_test(NAME ik2_hosted_call_test COMMAND ik2_hosted_call_test)
+  # the picture tower's encode over the fake reader (ik2-pictures-144): the seat's contract on CPU - the IMG1
+  # blob's pictures to the reader one at a time, its SVE1 records joined in prompt order, its refusals said by
+  # name, the READY width check, set_gpu / release / release_idle's lifecycle.  No GPU, no model, no card.
+  add_executable(ik2_fake_vision tests/ik2_fake_vision.cpp)
+  target_link_libraries(ik2_fake_vision PRIVATE maya_warnings)
+  add_executable(ik2_tower_test tests/ik2_tower_test.cpp)
+  target_include_directories(ik2_tower_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/sched/include)   # img1.hpp
+  target_link_libraries(ik2_tower_test PRIVATE ik2_model Threads::Threads maya_warnings)
+  add_dependencies(ik2_tower_test ik2_fake_vision)
+  add_test(NAME ik2_tower_test COMMAND ik2_tower_test)
   # the family's drafters (ik2-draft-144's steps 2 / 3): the prompt lookup's proposals over synthetic text, the
   # DSpark wrapper's shape and its refusals without the engine, and the model's drafter() wiring. No GPU.
   add_executable(ik2_lookup_test tests/ik2_lookup_test.cpp)
