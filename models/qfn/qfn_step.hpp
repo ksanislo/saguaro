@@ -139,6 +139,7 @@ private:
     bool land(Window& w, std::string& err);
     bool land_runs(Window& w, std::string& err);
     bool logits_down(int t, float* host);                    // on copy_: there when it was waited for
+    bool logits_across(int t, float* card);
     void feed_runs();
     bool commit_ran(int hbase);
     void graphs_of(const RowState& row, uint64_t conv);

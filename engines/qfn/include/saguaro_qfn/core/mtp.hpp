@@ -140,7 +140,11 @@ public:
     /// (idle() still waits for its last writes).
     bool draft_live() const { return live_; }
     int draft_have() const { return live_n_; }
+#if defined(SAGUARO_GPU_METAL)
+    float draft_prob(int j) const { return live_prob_[(size_t) j]; }   // (draft_launch() ran the whole round)
+#else
     float draft_prob(int j) const { return ((volatile float*) h_prob_)[j]; }
+#endif
     void draft_cancel() { live_ = false; }
     /// Capture the round graphs for T = 1..max_T and the step graphs now, with nothing in flight.
     bool prepare_rounds(int max_T, std::string& err);
