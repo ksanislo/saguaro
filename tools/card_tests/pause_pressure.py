@@ -234,13 +234,15 @@ def main(argv: list) -> int:
              "family does not search: the copy may not be short of memory")
         print(f"  the load: {short}", flush=True)
 
-        # the pressure: the N chats at once, until all finished or the cap
+        # the pressure: the N chats at once, until all finished or the cap (the caps stand on the ready time:
+        # the load's own time is the box's, and a long load must not eat the lone phase's share)
+        t_ready = time.monotonic()
         mark = cardrun.log_mark(srv.engine_log)
         asks = [Ask(a.port, model, [{"role": "user", "content": prompt}], a.max_tokens, a.ask_timeout)
                 for prompt, _names in tasks]
         for ask in asks:
             ask.start()
-        cap = time.monotonic() + a.minutes * 60
+        cap = t_ready + a.minutes * 60
         while any(t.is_alive() for t in asks) and time.monotonic() < cap:
             time.sleep(0.5)
         timed_out = any(t.is_alive() for t in asks)
@@ -254,7 +256,7 @@ def main(argv: list) -> int:
         # the lone runs: each chat alone afterwards (its reference; the plan judges by the known right answer,
         # not by equality with these) - capped so the whole run stays near the plan's ten minutes
         lone, lone_err = [], None
-        lone_cap = t_all + (a.minutes + 2) * 60
+        lone_cap = t_ready + (a.minutes + 2) * 60
         try:
             for prompt, _names in tasks:
                 if time.monotonic() > lone_cap:
