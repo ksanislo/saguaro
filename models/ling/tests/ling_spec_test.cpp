@@ -19,7 +19,7 @@ namespace lg = saguaro::model::ling;
 static int failures = 0, checks = 0;
 #define CHECK(x) (++checks, (x) ? (void) 0 : (++failures, (void) std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x)))
 
-// ---- a few_ram GGUF ----
+// ---- a small GGUF ----
 struct Gguf {
     std::string kv, dir;
     uint64_t n_kv = 0, n_t = 0, at = 0;
