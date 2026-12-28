@@ -434,6 +434,43 @@ int main() {
     cfg.pack = path + ".none";
     expect(f->describe(cfg).state.empty() && !f->factory(cfg)->bind({}).ok, "a missing file: the empty spec, bind names it");
     std::filesystem::remove(path);
+    // (ik2-joined: the conversation's last verify window - run() hands the engine its win_base / win_n (a call whose
+    //  pos falls inside the window has its convs rolled back first, ik2_host.hpp's Row contract) and clears it after
+    //  the call, so a width-1 step between two windows never leaves a stale record for the next one.)
+    {
+        fam::DraftMeta dm;
+        dm.win_base = 100, dm.win_n = 4;
+        PartRegion hostr;
+        hostr.base = &dm, hostr.bytes = sizeof(dm), hostr.dev = -1;
+        std::vector<PartView> pvs(fam::kPartsPerMember);
+        pvs.back().host = hostr;
+        SeqView sv;
+        sv.kv = KvView{pvs};
+        fam::DraftMeta* meta = fam::window_meta(sv);
+        expect(meta == &dm && meta->win_base == 100 && meta->win_n == 4, "the conversation's window is read from its draft_meta part");
+        fam::clear_window_meta(meta);
+        expect(dm.win_base == -1 && dm.win_n == 0, "the window is the conversation's no more after a call that was not it");
+        bool null_ok = true;
+        try {
+            fam::clear_window_meta(nullptr);
+        } catch (...) {
+            null_ok = false;
+        }
+        expect(null_ok, "clearing nothing is nothing");
+        SeqView bare;   // no parts: an older layout - no window is read or written
+        expect(fam::window_meta(bare) == nullptr, "a conversation without the parts has no window");
+        std::vector<PartView> shortv(fam::kPartsPerMember - 1);
+        SeqView sv2;
+        sv2.kv = KvView{shortv};
+        expect(fam::window_meta(sv2) == nullptr, "... nor one part short");
+        PartRegion tiny;
+        tiny.base = &dm, tiny.bytes = fam::kDraftMetaBytes - 1, tiny.dev = -1;   // (a region too small for the window)
+        std::vector<PartView> smallv(fam::kPartsPerMember);
+        smallv.back().host = tiny;
+        SeqView sv3;
+        sv3.kv = KvView{smallv};
+        expect(fam::window_meta(sv3) == nullptr, "... nor a region too small for it");
+    }
     std::printf("ik2_host_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
