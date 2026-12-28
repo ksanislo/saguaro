@@ -1349,7 +1349,9 @@ void engine_threads_case(bool device) {
     r.submit(0, prompt, 20, blob);
     r.submit(1, prompt_of(20, 10), 20);
     r.submit(2, prompt_of(30, 10), 20);
-    r.run();
+    for (const auto t0 = std::chrono::steady_clock::now();   // (a fast machine takes run()'s turns before the held encode is back)
+         !r.loop->idle() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20);)
+        r.run();
     CHECK(r.tower()->encodes() >= 1);   // the picture's encode ran (on the encoder thread)
     const auto th = toy::call_threads_of(*r.model);
     CHECK(th.size() > 30);   // the run really drove the engine: reads, steps, drafts
