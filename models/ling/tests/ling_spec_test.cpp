@@ -19,7 +19,7 @@ namespace lg = saguaro::model::ling;
 static int failures = 0, checks = 0;
 #define CHECK(x) (++checks, (x) ? (void) 0 : (++failures, (void) std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x)))
 
-// ---- a small GGUF ----
+// ---- a few_ram GGUF ----
 struct Gguf {
     std::string kv, dir;
     uint64_t n_kv = 0, n_t = 0, at = 0;
@@ -175,18 +175,18 @@ static void declaration_mtp(const std::string& pack) {
 
     // no room on the head card: the drafter is off, and the note says the block is not loaded
     cfg.devices = {0};
-    sm::ModelConfig small = cfg;
-    small.topology.devices.push_back({});
-    small.topology.devices[0].id = 0;
+    sm::ModelConfig few_ram = cfg;
+    few_ram.topology.devices.push_back({});
+    few_ram.topology.devices[0].id = 0;
     const uint64_t need = f.mtp.dense + f.mtp.slack + lg::mtp_work_bytes(f.c);
     uint64_t dense = f.emb + f.head;
     for (const lg::LayerFacts& l : f.layers) dense += l.dense;
-    small.topology.devices[0].vram_bytes = dense + need - 1;
-    const sm::ModelSpec cramped = lg::describe_config(small);
+    few_ram.topology.devices[0].vram_bytes = dense + need - 1;
+    const sm::ModelSpec cramped = lg::describe_config(few_ram);
     CHECK(cramped.caps.drafts.empty() && cramped.state.size() == 5);
     CHECK(has(cramped.placement->notes[0], "no room for the MTP block"));   // (the load line says why)
-    small.topology.devices[0].vram_bytes = dense + need;
-    CHECK(lg::describe_config(small).caps.drafts.size() == 1);
+    few_ram.topology.devices[0].vram_bytes = dense + need;
+    CHECK(lg::describe_config(few_ram).caps.drafts.size() == 1);
 
     // a pack with no MTP block never drafts, whatever the config asks
     lg::register_ling();
