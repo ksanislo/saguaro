@@ -1,6 +1,6 @@
 # MiniMax-M3.1-Flash (mm3) on the shared model host
 
-State 2026-12-26: units 1 and 2 are written, not run on a card (see REPORT-mm3-host-143.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
+State 2026-12-27: units 1 to 4 are written, not run on a card (see REPORT-mm3-host-143.md and REPORT-mm3-pictures-144.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
 `mm3` (`saguaro-model --family mm3 --pack <the pack folder>`: a pack is `mm3.txt` + `tensors.txt` beside the model's files, so
 the family is named, not read from a GGUF header).
 
@@ -8,14 +8,14 @@ the family is named, not read from a GGUF header).
 
 | Today | Lines | On the host |
 |---|---|---|
-| `mm3_main.cpp`: stdin protocol, queue, `--parallel` slots, stop / pause / wrap, sampling, DSpark verify, saved chats (`SlotStore`), parks, `INFO` / `VRAM` lines, profile file, `--calibrate-prefill`, `--ppl` | 3,157 | host (`runtime/sched`, `conv`, `serve`, `sample`), except: DSpark verify (unit 5), profile file (unit 3), the two measuring modes (stay in `saguaro-mm3`) |
+| `mm3_main.cpp`: stdin protocol, queue, `--parallel` slots, stop / pause / wrap, sampling, DSpark verify, saved chats (`SlotStore`), parks, `INFO` / `VRAM` lines, profile file, `--calibrate-prefill`, `--ppl` | 3,157 | host (`runtime/sched`, `conv`, `serve`, `sample`), except: DSpark verify (unit 5), the two measuring modes (stay in `saguaro-mm3`); the profile file is the family's (unit 3: loaded from and saved at `quiet()` to the settings' `profile` / `profile_out`) |
 | `mm3_park.hpp`, `mm3_state_gate.hpp`, `mm3_slots.hpp`, `mm3_serve_wire.hpp`, `mm3_sample.hpp`, `mm3_cands.hpp`, `mm3_kv_host_growth.hpp`, `mm3_kv_relief.hpp` | 1,040 | host; they go when `saguaro-mm3` goes |
 | `mm3_model.cu`: load, layer split, residency, pinned pool, promotions, CPU lane calls, the token / window / prompt paths, graphs, card pipeline; and K/V ring, elastic index keys, `state_save`, park jobs | 5,910 | family, through `Options::host_kv`; the second half of the list is the host's and is skipped in that mode |
 | `mm3_kernels.cu`, `mm3_exl3.cu`, `mm3_gguf.cu`, `mm3_gv.cu`, `src/ds4/ds4_iq*` | 7,270 + ds4 | family, called as they are |
 | `mm3_cpu*.cpp`, `mm3_lane_plan.hpp` | 790 | family (CPU lane) |
 | `mm3_tp.cu` (tensor parallel, EXL3 packs, one chat) | 3,530 | unit 7 |
 | `mm3_dspark.cu` | 731 | unit 5 |
-| `mm3_vision.cu` | 730 | unit 4 |
+| `mm3_vision.cu` | 730 | unit 4, written: the tower behind the vision seat (`models/mm3/mm3_tower.cpp`), its facts without a GPU in `mm3_vision.hpp` |
 
 ## How it fits together
 
@@ -44,8 +44,28 @@ the family is named, not read from a GGUF header).
 - `split` and the pointers are part of what a captured graph holds, so a slide drops the graphs (once per half window).
 - INT8 only; a BF16 cache with a window is refused by name.
 
-Settings read from the environment until the host has keys for them: `SAGUARO_MM3_CHUNK` (1024), `SAGUARO_MM3_STAGING` (48),
-`SAGUARO_MM3_PROFILE` (an expert profile to place by; none: round robin).
+Settings: the family's own (`ModelConfig::settings` - "chunk", "staging", "profile", "profile_out"; unit 3), the environment
+where the config is silent (`SAGUARO_MM3_CHUNK` 1024, `SAGUARO_MM3_STAGING` 48, `SAGUARO_MM3_PROFILE` none, `SAGUARO_MM3_PROFILE_OUT`
+never), as before.  The serve/ switch-over (unit 9) fills the config; until then the environment answers.
+
+## Pictures (unit 4)
+
+- The tower is the pack's own (no mmproj file): `describe()` serves the vision fact when the pack carries the tower's keys and a
+  readable geometry (`src/mm3/mm3_vision.hpp`'s `vision_in_pack` / `vision_geometry` - the engine's `Vision` reads the same code,
+  so the plan's loan and the tower's room cannot drift); `VisionSpec::in_pack` is the host's escape hatch (`picture_facts` keeps
+  the fact without an mmproj).
+- The loan: `vision_room_max` - the engine's carve for the largest picture (fixed part, two stage slots, the picture's scratch,
+  cuBLAS's workspace, each piece 256-byte aligned), pinned by the family's test against a hand count.  Booked on the first card
+  (`vision_loan_bytes`, D-031); the tower's `peak_bytes()` is the engine's own `room_bytes()`, and a drift says so, by name.
+- `models/mm3/mm3_tower.cpp`'s `Mm3Tower` is the seat adapter: the request's IMG1 blob read by the family's own reader, each
+  picture to the engine's `Vision::encode` (its room is the engine's lender's - the experts' staging slots - beside what the loop
+  lent), one SVE1 record per picture.  `place()` is R1's order as this tower has it: the engine's card, no park, and **no CPU
+  path** - a picture the room will not hold is refused, and that request alone ends.
+- The read's pictures are seated as the engine's images at every prefill call (`ReadCtx::pictures` -> `Model::set_images`; the
+  engine splices them at the image tokens' positions, intersected with each chunk), so interleaved reads carry the right rows.
+- Known card-run check: the engine's lender (`lend_slots`) mutates the expert / staging slot table, and an encode can run while
+  other rows decode - a forward starting during a lend can read slot memory being written (the old program was single-threaded).
+  `SAGUARO_MM3_VISION_LEND=1` (the lender's room even when there is free memory) is the test switch for the card run.
 
 ## What the host lacks for this model
 
@@ -53,7 +73,9 @@ Settings read from the environment until the host has keys for them: `SAGUARO_MM
    family pinned. Now `Placement::expert_ram_bytes` asks, the plan grants, `Model::expert_ram_held()` says what the family holds after `bind()`, and the store gets the rest (`chats_room`).
    The grant leaves room for the K/V host tier and for parking the chats the plan guarantees.
    NemoChonk reports its copies the same way.
-2. **A family's own settings** (chunk, staging, profile): `ModelConfig` has no place for them.
+2. (closed) **A family's own settings** (chunk, staging, profile): `ModelConfig::settings` is their place (a map the family names
+   its keys in); mm3 reads "chunk", "staging", "profile" and "profile_out" from it, the environment where the config is silent.
+   The serve/ switch-over (unit 9) fills them.
 3. (closed) **`describe()` was not told whether the plan runs a window.** `ModelConfig::kv_window` says it: -1 while it is open (the
    gather slots below are booked for any context past 32K, 276 MiB a card at 262K), then the family is described again with the
    window settled, and without one the slots are neither booked nor allocated.
@@ -63,8 +85,10 @@ Settings read from the environment until the host has keys for them: `SAGUARO_MM
 ## Units left, in order (each buildable alone)
 
 2. **K/V window**: written, see below.
-3. **Learned expert profile**: load / save in the family (`quiet()`), items 1 and 2 above in the host. ~300 lines.
-4. **Pictures**: `Vision` behind `vision::Tower`, its room from `lend_slots`; `set_images` from `ReadCtx::pictures`. ~400 lines.
+3. **Learned expert profile**: written (unit 3): load / save in the family (`quiet()` saves to the settings' `profile_out`,
+   atomically, when routings moved), items 1 and 2 above in the host (item 2 closed by `ModelConfig::settings`).
+4. **Pictures**: written (unit 4), see above: `Vision` behind `vision::Tower`, its room from the engine's lender; `set_images`
+   from `ReadCtx::pictures`.  Not run on a card.
 5. **DSpark**: its ring as a state part, `propose()` over `draft()`, steps of width > 1 through the window path. ~1,000 lines.
 6. **Several stages at once**: `lanes()` / `begin()` / `finish()` over `pipe_tick`, and a read beside steps. ~800 lines.
 7. **Tensor parallel** (`mm3_tp.cu`): needs its K/V shards as parts. ~2,000 lines.
