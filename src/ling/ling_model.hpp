@@ -106,6 +106,9 @@ struct Options {
     // The host's RAM book (model.hpp's BindInput::ram; null: the engine reads the machine's own): the experts'
     // RAM store's bytes are noted in its ledger and clamped by its free RAM less the conversations' promises.
     const saguaro::mem::HostBook* host_book = nullptr;
+    // The drafter's block on the host: the experts of blk.<n_layers> kept in VRAM on the card that carries it, out of
+    // that card's booked pool (the family books them in the plan; -1: none of the block's experts stay on a card).
+    int host_mtp_slots = -1;
 };
 
 struct TierStats {
@@ -222,15 +225,27 @@ public:
 
     // ---- the model host's seat (Options::host_state) ----
     // One conversation's state as the host holds it, per trunk layer: an MLA layer's rows or a KDA layer's states.
+    // With a drafter (mtp_lat / mtp_k_pe / mtp_hring) the MTP block's own K/V and its ring of hidden rows too.
     struct HostState {
         std::vector<void*> lat;
         std::vector<uint16_t*> k_pe;
         std::vector<float*> state, conv;
+        void* mtp_lat = nullptr;        // the block's lat rows (null: the family declared no drafter)
+        uint16_t* mtp_k_pe = nullptr;
+        float* mtp_hring = nullptr;
         bool operator==(const HostState&) const = default;
     };
     // The next call reads and writes this state: positions [pos, end), the stored rows [0, pos) at rope `level` (0 plain,
     // 1 YaRN).  Rows at the YaRN level go back to the plain one when the call ends within the trained context.
     void host_bind(const HostState& h, int64_t pos, int64_t end, int level);
+    // The drafter's bookkeeping as one conversation's: the positions its K/V stands at and the accepted tokens of
+    // those rows.  `book` takes the bound conversation's and gives its own - a swap, as conv_bind does for the
+    // trunk's host-side parts (the family keeps one a conversation; ling-draft-144 step 3).
+    struct MtpBook {
+        int done = 0;
+        std::vector<int> tokens;
+    };
+    void host_mtp_swap(MtpBook& book);
     // Whether the call bound by host_bind turns stored rows to the other level (a call that fails half way leaves them mixed).
     bool host_turns_rows(int64_t pos, int64_t end, int level) const;
     void host_sync();                               // the state's writes are done on every card (the host may move it)
@@ -599,6 +614,8 @@ private:
     int prefill_block_ = 0;
     bool mtp_loaded_ = false;
     MtpWeights mtp_;
+    size_t mtp_blob_ = 0;        // one routed expert of the MTP block (priced before the pool is split)
+    size_t mtp_pool_slots_ = 0;  // of them the host's plan keeps on the block's card
     bool any_host_unpinned_ = false;
     std::vector<std::string> vocab_tokens_;
     // (the fetch/admit counters: the 2-GPU pipelined prefill's stage_worker threads - one a GPU - all fetch and
