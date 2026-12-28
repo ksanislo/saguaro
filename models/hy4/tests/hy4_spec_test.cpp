@@ -2,6 +2,7 @@
 // GGUF header (the same declaration from both), the parts' sizes and layout, the placement, the refusals, and the parts
 // through the host's Store (growth, checkpoint, save and load).
 #include "hy4/hy4_family.hpp"
+#include "hy4/hy4_draft.hpp"
 #include "hy4/hy4_run.hpp"
 #include "hy4/hy4_spec.hpp"
 #include "hy4_model.hpp"   // (Options and external_refusal: no GPU header in it)
@@ -155,12 +156,59 @@ struct FakeEngine {
     int row_calls = 0, rows_seen = 0, want_seen = 0;
     bool dev_seen = false;
     std::vector<int64_t> positions;
-    bool bind_state(const ::hy4::StateView& v, int64_t p, std::string&) { return ++binds, tail = v.tail, pos = p, true; }
-    bool forward(const int*, int, int64_t, int, float*, std::string& e, bool = false) {
+    // (unit 6's drafter: what the family's templates ask of the engine - the last bind_state's view's drafter's
+    //  mark and text, the draft's and the catch-up's calls)
+    int64_t mark_seen = -99;
+    const int32_t* text_seen = nullptr;
+    int64_t text_n_seen = 0;
+    int draft_calls = 0, catch_calls = 0;
+    int draft_tok = 0, draft_n = 0, draft_floor_seen = -1;
+    int64_t draft_pos = 0, catch_upto = 0;
+    int forward_want = 0;
+    bool draft_ok = true, catch_ok = true;
+    bool bind_state(const ::hy4::StateView& v, int64_t p, std::string&) {
+        ++binds;
+        tail = v.tail;
+        pos = p;
+        mark_seen = v.mtp_done;
+        text_seen = v.text;
+        text_n_seen = v.text_n;
+        return true;
+    }
+    bool forward(const int*, int, int64_t, int want, float*, std::string& e, bool = false) {
+        forward_want = want;
         seen.clear();
         for (int64_t p = std::max<int64_t>(0, pos - 7); p < pos; ++p) seen.push_back(tail[p % 8]);
         if (!forward_ok) e = "forward";
         return forward_ok;
+    }
+    bool draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& c, std::string& e,
+               int base = -1, float sure = 0.0f) {
+        ++draft_calls;
+        draft_tok = tok;
+        draft_pos = pos;
+        draft_n = n;
+        draft_floor_seen = (int) floor;
+        if (!draft_ok) {
+            e = "draft";
+            return false;
+        }
+        d.clear();
+        c.clear();
+        for (int i = 0; i < n; ++i) {
+            d.push_back(tok + 1000 + i);
+            c.push_back(0.9f);
+        }
+        return true;
+    }
+    bool mtp_catch_up(int64_t upto, std::string& e) {
+        ++catch_calls;
+        catch_upto = upto;
+        if (!catch_ok) {
+            e = "catch";
+            return false;
+        }
+        return true;
     }
     bool forward_rows(std::span<const ::hy4::RowCall> rows, const int*, int want, float*, bool dev, std::string& e) {
         ++row_calls;
@@ -320,6 +368,127 @@ int main() {
         CHECK(hf::mtp_room(gp0.pack, 1024) == 0);
     }
 
+    // ---- unit 6's drafter's seat: the proposal over the conversation's bound state (its mark and tokens riding
+    //  the view), the verify window that commits nothing, and the kept cells committed at keep() - the tail, the
+    //  book and the mark (SeqView::mark, which the Store carries) all standing at the kept end
+    {
+        hf::Geometry geo;
+        std::string ge;
+        CHECK(hf::read_geometry((dir / "mtp").string(), geo, ge));
+        const ::hy4::StateShape sh = hf::state_shape(geo.pack.g, cfg.max_context, true);
+        const int64_t cells = 64;
+        std::vector<uint8_t> lat((size_t) 2 * cells * sh.latent_cell()), pool((size_t) 2 * cells * sh.pool_cell()),
+            rings(sh.rings_bytes()), hring(sh.hring_b), ml((size_t) cells * sh.mtp_kv_b),
+            mp((size_t) cells * sh.mtp_pool_b), mr(sh.mtp_ring_b);
+        std::vector<int32_t> tail(8, -1);
+        std::vector<sm::PartView> parts((size_t) hf::parts_of(true));
+        parts[hf::kLatent].vram = {lat.data(), lat.size(), cells, 0};
+        parts[hf::kPool].vram = {pool.data(), pool.size(), cells, 0};
+        parts[hf::kRings].vram = {rings.data(), rings.size(), 0, 0};
+        parts[hf::kTail].host = {tail.data(), 32, 0};
+        parts[(size_t) hf::kParts + hf::kHring].vram = {hring.data(), hring.size(), 0, 0};
+        parts[(size_t) hf::kParts + hf::kMtpLatent].vram = {ml.data(), ml.size(), cells, 0};
+        parts[(size_t) hf::kParts + hf::kMtpPool].vram = {mp.data(), mp.size(), cells, 0};
+        parts[(size_t) hf::kParts + hf::kMtpRing].vram = {mr.data(), mr.size(), 0, 0};
+        int32_t mark = 0;
+        sm::SeqView row;
+        row.conv = 7;
+        row.kv.parts = parts;
+        row.mark = &mark;
+        FakeEngine en;
+        hf::DraftBook book;
+        hf::Hy4Drafter<FakeEngine> dr(&en, sh, 0, 3, book);
+        CHECK(dr.kind() == sm::DraftKind::mtp && dr.max_drafts() == 3 && dr.max_drafts_beside() == 3);
+        // (the proposal: the request's tokens and the mark ride the view; the engine's draft over them; the drafts
+        //  and their probabilities out; the mark follows the anchor and the book takes the request's tokens)
+        const std::vector<int32_t> t = {100, 101, 102, 103, 104};
+        sm::spec::DraftReq q;
+        q.row = row;
+        q.row.pos = 5;
+        q.anchor = 105;
+        q.max_drafts = 2;
+        q.text = t;
+        q.request = 1;
+        std::vector<int32_t> dtok(3, 0);
+        std::vector<float> dq(3, 1.0f);
+        std::vector<int> dn(1, 9);
+        sm::spec::DraftOut out{dtok, dq, dn, 3, nullptr};
+        std::vector<sm::spec::DraftReq> rq{q};
+        CHECK(dr.propose(rq, out).ok && out.n[0] == 2);
+        CHECK(dtok[0] == 1105 && dtok[1] == 1106 && dq[0] == 0.9f && dq[1] == 0.9f);
+        CHECK(en.draft_calls == 1 && en.draft_tok == 105 && en.draft_pos == 5 && en.draft_n == 2 &&
+              en.draft_floor_seen == 0);
+        CHECK(en.mark_seen == 0 && en.text_n_seen == 5 && en.text_seen == t.data());
+        CHECK(mark == 6 && book.find(7) && book.find(7)->size() == 5);   // (the mark followed the anchor: pos + 1)
+        // (the next proposal of the same answer: the mark stands at the anchor's position, the catch-up finds the
+        //  block's rows valid to there)
+        const std::vector<int32_t> t2 = {100, 101, 102, 103, 104, 105, 1105};
+        q.row.pos = 7;
+        q.anchor = 1106;
+        q.text = t2;
+        rq[0] = q;   // (the request the drafter is asked with - the copy made at the first proposal is stale)
+        CHECK(dr.propose(rq, out).ok && out.n[0] == 2);
+        CHECK(en.draft_pos == 7 && en.mark_seen == 6 && mark == 8);
+        // (the verify window: every cell's logits out, nothing of it committed here - the tail and the mark stay)
+        const std::vector<int32_t> win = {1106, 2106, 2107};
+        row.pos = 7;
+        std::vector<float> lg((size_t) 3 * 1000, 0.0f);
+        const std::vector<int32_t> tail_before = tail;
+        const int64_t mark_before = mark;
+        CHECK(hf::run_window(en, sh, row, win, lg.data(), false, t2.data(), (int64_t) t2.size(), mark).ok);
+        CHECK(en.forward_want == 3 && en.pos == 7);
+        CHECK(tail == tail_before && mark == mark_before);   // (the host has not chosen yet)
+        // (the host kept two of the three: the tail and the book take the kept cells' tokens, the block's rows
+        //  follow to the kept end and the mark - which the Store carries - stands at it)
+        hf::WindowLog log;
+        log.rows = {row};
+        log.tokens = win;
+        log.width = 3;
+        const std::vector<int> kept{2};
+        std::string ke;
+        CHECK(hf::keep_window(en, sh, log, kept, book, ke).ok);
+        CHECK(en.catch_calls == 1 && en.catch_upto == 9);   // (the block's rows to the kept end: 7 + 2)
+        CHECK(mark == 9);
+        CHECK(tail[7 % 8] == 1106 && tail[8 % 8] == 2106 && tail[9 % 8] == -1);
+        CHECK(book.find(7) && book.find(7)->size() == 9);
+        CHECK(en.mark_seen == 8 && en.text_n_seen == 9);   // (the commit bound at the kept end, the book's tokens)
+        // (a keep() that does not match the step it commits is refused)
+        const std::vector<int> wide{4};
+        CHECK(!hf::keep_window(en, sh, log, wide, book, ke).ok);
+        // (a drafter that cannot run turns off once: the counts zeroed, the answer goes on, the engine not asked again)
+        FakeEngine en2;
+        en2.draft_ok = false;
+        hf::DraftBook book2;
+        hf::Hy4Drafter<FakeEngine> dr2(&en2, sh, 0, 3, book2);
+        int32_t mark2 = 5;
+        sm::SeqView row2 = row;
+        row2.conv = 8;
+        row2.mark = &mark2;
+        row2.pos = 5;
+        sm::spec::DraftReq q2;
+        q2.row = row2;
+        q2.anchor = 105;
+        q2.max_drafts = 2;
+        q2.text = t;
+        std::vector<sm::spec::DraftReq> rq2{q2};
+        std::vector<int> dn2(1, 9);
+        sm::spec::DraftOut out2{dtok, dq, dn2, 3, nullptr};
+        CHECK(dr2.propose(rq2, out2).ok && out2.n[0] == 0 && mark2 == 5);
+        CHECK(dr2.propose(rq2, out2).ok && out2.n[0] == 0 && en2.draft_calls == 1);   // (off: not asked again)
+        CHECK(book2.find(8) == nullptr);
+        // (the card's wait failing at the commit ends the call there - the host drops that row)
+        FakeEngine en3;
+        en3.catch_ok = false;
+        hf::DraftBook book3;
+        row.pos = 7;
+        hf::WindowLog log3;
+        log3.rows = {row};
+        log3.tokens = win;
+        log3.width = 3;
+        CHECK(!hf::keep_window(en3, sh, log3, kept, book3, ke).ok);
+        CHECK(en3.catch_calls == 1);
+    }
+
     // ---- the plan's figures
     {   // the card's buffers: the engine's sum (a number of its old in-class one), the first request's, 128 staging slots
         hf::Geometry geo;
@@ -368,7 +537,9 @@ int main() {
     CHECK(refuses(two, "one card"));
     sm::ModelConfig dr = cfg;
     dr.draft = 2;
-    CHECK(refuses(dr, "drafter"));
+    // (unit 6: --draft on a pack without the block is no longer refused - the placement's note says why and the
+    //  start serves text only; this build has no GPU engine at all, which is what bind says now)
+    CHECK(refuses(dr, "no GPU engine"));
     // (switches of the environment: before the load, and only where they change something)
     ::setenv("SAGUARO_HY4_RING_SLACK", "2048", 1);
     CHECK(refuses(cfg, "SAGUARO_HY4_RING_SLACK=2048"));
@@ -417,7 +588,9 @@ int main() {
         CHECK(no([](O& o) { o.gpus = {0, 1}; }) && no([](O& o) { o.gpus.clear(); }) && no([](O& o) { o.tp = -1; }));
         CHECK(no([](O& o) { o.tp = 2; }) && no([](O& o) { o.layer_split = {4}; }) && no([](O& o) { o.kv = -1; }));
         CHECK(no([](O& o) { o.kv_streaming = -1; }) && no([](O& o) { o.kv_resident = 4096; }) && no([](O& o) { o.kv_spill = -1; }));
-        CHECK(no([](O& o) { o.mtp = true; }) && no([](O& o) { o.dfly2 = true; }) && no([](O& o) { o.vision = true; }));
+        // (unit 6: the MTP block's rows are a conversation's state - o.mtp rides with them; DFly2 keeps its own
+        //  rows and is still refused)
+        CHECK(!no([](O& o) { o.mtp = true; }) && no([](O& o) { o.dfly2 = true; }) && no([](O& o) { o.vision = true; }));
         CHECK(no([](O& o) { o.snap_every = 4096; }));
     }
 
