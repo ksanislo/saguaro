@@ -1449,6 +1449,18 @@ Record* Store::fork(Record& r, int64_t pos, int64_t hint, std::string& err) {
 
 bool Store::checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err) {
     claim(r);
+    // (store-hunt2-144) the new checkpoint is copied into fresh bytes first: a copy that fails leaves the
+    // checkpoint before it standing as it was - each_fixed used to overwrite r.ckpt_fixed in place, so a
+    // refusal cleared the one before it too, and the demotion to a point happens only once the new one is whole.
+    std::vector<std::vector<uint8_t>> fresh(spec_.state.size());
+    const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
+        fresh[i].resize(reg.bytes);
+        return !reg.bytes || mem_.copy(fresh[i].data(), -1, reg.base, reg.dev, reg.bytes);
+    });
+    if (bad >= 0) {
+        err = "conv: the checkpoint copy of part " + spec_.state[(size_t) bad].name + " failed";
+        return false;
+    }
     if (cfg_.point_every > 0 && !r.ckpt_fixed.empty() && r.ckpt_tokens.size() < prompt.size()) {   // the last turn's stays behind
         const int64_t at = (int64_t) r.ckpt_tokens.size();
         std::erase_if(r.points, [&](const Point& q) { return q.pos >= (int64_t) prompt.size() || q.pos == at; });
@@ -1457,17 +1469,7 @@ bool Store::checkpoint(Record& r, std::span<const int32_t> prompt, std::string& 
         r.ckpt_fixed = {};
         thin_points(r, (int64_t) prompt.size());
     }
-    r.ckpt_fixed.resize(spec_.state.size());   // (the last turn's memory again: fresh pages cost more than the copy)
-    const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
-        r.ckpt_fixed[i].resize(reg.bytes);
-        return !reg.bytes || mem_.copy(r.ckpt_fixed[i].data(), -1, reg.base, reg.dev, reg.bytes);
-    });
-    if (bad >= 0) {
-        err = "conv: the checkpoint copy of part " + spec_.state[(size_t) bad].name + " failed";
-        r.ckpt_fixed.clear();
-        r.ckpt_tokens.clear();
-        return false;
-    }
+    r.ckpt_fixed = std::move(fresh);
     r.ckpt_tokens.assign(prompt.begin(), prompt.end());
     return true;
 }
