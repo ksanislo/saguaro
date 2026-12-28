@@ -17,7 +17,7 @@ CPU-side work only so far: no card has run any of this.
 | `ling_model.cu`: load, layer split, read pipeline, step, expert pool, CPU lane | the family, by calling `ling::Model` (`models/ling/ling_host.cu`); no second copy of a kernel |
 | `ling_kernels.cu` 2,983 lines | the family, unchanged |
 | `ling_drafting.hpp`, `Model::mtp_*`, `step_window`: the MTP drafter | not on the host yet (unit 4) |
-| `ling_vision.cu`: the picture tower | not on the host yet (unit 5) |
+| `ling_vision.cu`: the picture tower | the family, by calling the engine's own tower as a `vision::Tower` (`models/ling/ling_vision_host.hpp`); no second copy of a kernel (done, not run on a card) |
 | `ling_parity.*`: file and kernel checks | stays with `saguaro-ling` |
 
 ## 2. The seam
@@ -81,13 +81,14 @@ pictures, a step wider than one token a row.
 
 ## 3. What the host lacks for Ling
 
-From the user's side the host path cannot do two things `saguaro-ling` does today - pictures and drafts. Both are
-refused by name at the switch (`serve/families/ling.py`), never dropped in silence, and the jobs that fill them are
-units 5 and 4 below. The rest of this section is speed or robustness - nothing a user would name as a missing feature.
+From the user's side the host path cannot do one thing `saguaro-ling` does today - drafts. It is refused by name at
+the switch (`serve/families/ling.py`), never dropped in silence, and the job that fills it is unit 4 below. Pictures
+(unit 5) are written but not run on a card yet. The rest of this section is speed or robustness - nothing a user would
+name as a missing feature.
 
 | feature | `saguaro-ling` | host (today) | job |
 |---|---|---|---|
-| **Pictures** - `--mmproj` and the vision flags | reads them: `ling_vision.cu`'s tower encodes a picture with its 3-axis positions | refused by name: `--mmproj` / `--vision` / `--image` ("the model host serves no Ling pictures yet") | unit 5 - pictures through the host's tower lending |
+| **Pictures** - `--mmproj` and the vision flags | reads them: `ling_vision.cu`'s tower encodes a picture with its 3-axis positions | served (written, not run on a card): `--mmproj` names the tower file the host loads, `--vision off` turns pictures off; the server resizes to the tower's grid, the tower encodes the rows at their 3-axis positions | unit 5 - pictures through the host's tower lending (written) |
 | **Drafts** - MTP speculative decoding | `--drafting mtp` / `--mtp` / `--spec-k`: the MTP drafter (`ling_drafting.hpp`) drafts the tokens, `step_window` verifies them | one token a step; `--mtp`, `--spec-k` over 0 and `--drafting mtp` are refused by name ("the model host serves no Ling drafts yet"), and `--drafting off` / `auto` is taken but resolves to none | unit 4 - drafter: two parts, `ModelDrafter`, windows |
 
 The gaps in detail:
@@ -104,7 +105,7 @@ The gaps in detail:
    chat's speed.
 6. (closed) **A client's cancel inside a read call.** The host raises the stop flag for the chat being read too (`HostLoop::cancel`),
    so a read on several cards ends between blocks.
-7. **Reads beside answers** (`reads_beside`), pictures with their 3-axis positions.
+7. **Reads beside answers** (`reads_beside`); pictures with their 3-axis positions are unit 5 (written, not run on a card).
 8. **Room after the load.** Exact in the plan: the BLAS workspace (32 MiB, QFN's) and the prompt kernels' rows (72 MiB).
    Not measured: the kernels' code (144 MiB) and a chat's recorded step (8 MiB), and AMD's libraries (320 MiB, Hy4's figure).
 
@@ -116,7 +117,7 @@ The gaps in detail:
 | 2 | `q8`, 1M, the experts' RAM in the plan, the pool grows back (done, not run on a card) | ~350 | the same test, steps 5 to 8 |
 | 3 | Onto `runtime/experts`: RAM by expert, give-way, the drive's cache | ~600 | no slower than `saguaro-ling` with a third of the experts outside VRAM |
 | 4 | Drafter: two parts, `ModelDrafter`, windows | ~900 | greedy text the same with drafts on and off |
-| 5 | Pictures through the host's tower lending | ~800 | the picture smoke of `saguaro-ling` |
+| 5 | Pictures through the host's tower lending (done, not run on a card) | ~800 | the picture smoke of `saguaro-ling` |
 | 6 | One forward for several rows; reads beside answers | ~1,500 | 2 and 4 chats faster than taking turns |
 | 7 | `families/ling.py` and the server use the host | ~200 | no target slower than `saguaro-ling` |
 
