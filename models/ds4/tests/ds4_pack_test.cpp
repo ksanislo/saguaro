@@ -27,6 +27,11 @@ struct Shape {
     const char* ratios = "0,2,2,1,1,0";   // six layers and none past them
     int skip_expert = -1;                 // layer 2's expert left out
     bool engram = true;
+    // (ds4-pictures-144 unit 6) a pack that carries the engine's vision tower: the vision.* keys + image_token_id
+    // in ds4.txt and the tower's tensors in tensors.txt.  vision_skip_defining leaves out the tower's defining
+    // tensor (vision.patch_embed.proj.weight) - the keys alone, which the engine reads as no tower.
+    bool vision = false;
+    bool vision_skip_defining = false;
 };
 
 static void write_pack(const std::string& dir, const Shape& sh = {}) {
@@ -37,6 +42,13 @@ static void write_pack(const std::string& dir, const Shape& sh = {}) {
          "n_routed_experts 4\nnum_experts_per_tok 2\ncompress_ratios " << sh.ratios << "\nkv_source_layer_ids 1,3\n"
          "index_source_layer_ids 2\nrope_scaling.original_max_position_embeddings 65536\nrope_scaling.factor 16\n"
          "dspark_block_size 5\nengram_layer_ids 1\n";
+    // (unit 6) the tower's geometry, as load_vision reads it (ds4_model.cu:13685-13690).  rope_theta is a float
+    // key (the engine's Pack::num reads it with atof, :542).  D 64, heads 4 (hd 16), I 128, 2 layers, patch 14,
+    // merge 3, max_tokens 64; the aligner's out is the text model's width (hidden_size 1024).
+    if (sh.vision)
+        g << "vision.num_hidden_layers 2\nvision.hidden_size 64\nvision.num_attention_heads 4\n"
+             "vision.intermediate_size 128\nvision.patch_size 14\nvision.downsample_ratio 3\n"
+             "vision.max_image_tokens 64\nvision.rope_theta 10000.0\nimage_token_id 128001\n";
     std::ofstream t(dir + "/tensors.txt");
     unsigned long long off = 0;
     auto put = [&](const std::string& n, unsigned long long bytes) {
@@ -48,6 +60,8 @@ static void write_pack(const std::string& dir, const Shape& sh = {}) {
     put("layers.1.engram.embed.weight", 7000);
     put("head.weight", 9000);
     put("vision.patch.weight", 11000);
+    // (unit 6) the tower's defining tensor - read_pack's has_vw, load_vision's own condition for a tower
+    if (sh.vision && !sh.vision_skip_defining) put("vision.patch_embed.proj.weight", 1000000);
     for (int il = 0; il < 6; ++il) {
         put("layers." + std::to_string(il) + ".attn.wq_a.weight", 1u << 20);
         for (int e = 0; e < 4; ++e) {
@@ -235,6 +249,77 @@ int main(int argc, char** argv) {
                     }
     }
 
+    // ---- (ds4-pictures-144 unit 6) the pack's own vision tower: read_pack reads its geometry under the engine's
+    // own condition for a tower (load_vision, ds4_model.cu:13685-13690 - the layers, the image token, the patch
+    // embedding's tensor) and sizes the facts from the engine's carve re-derived pure (vision_room_max /
+    // vision_host_bytes, ds4_vision.cuh): the room one encode lays itself out in (the plan's loan of VRAM), the
+    // tower's pinned weights (host bytes the load's cudaHostAlloc takes), and a picture's span at most.  The figures
+    // are an independent hand count of the carve at the fixture's geometry - D 64, heads 4 (head_dim 16), I 128,
+    // 2 layers, patch 14, merge 3, max_tokens 64, the aligner's out the text model's 1024 - pinned here so the
+    // arithmetic is checked, not copied.  describe_host declares the fact (s.vision, caps.images) and the plan books
+    // the pinned weights (work.vision) inside the host total.  A pack whose tower's defining tensor is missing
+    // reads as text only, as the engine's load_vision reads it.
+    {
+        Shape vsh;
+        vsh.vision = true;
+        const std::string vdir = root + "/Vision/maya-ds4";
+        write_pack(vdir, vsh);
+
+        ds4::Pack vp;
+        CHECK(ds4::read_pack(vdir, vp, err));
+        CHECK(err.empty());
+        CHECK(vp.g.vision);
+        // the geometry as load_vision reads it (vision.rope_theta is a float key, read with atof as the engine's Pack::num does)
+        CHECK(vp.vision.layers == 2 && vp.vision.dim == 64 && vp.vision.heads == 4 && vp.vision.inter == 128);
+        CHECK(vp.vision.patch == 14 && vp.vision.merge == 3 && vp.vision.max_tokens == 64);
+        CHECK(vp.vision.out == 1024);                       // (load_vision: vg.out = g.dim - the text model's width)
+        CHECK(vp.vision.theta == 10000.0f);
+        // the facts, against the hand count of the carve: cells 61, max_n 549, qb 22912, slot_n 4194304, y_n 524288,
+        // qkv_n 484218, the room 112980480; host_n 1720320, pre 82688, the pinned weights 3523328
+        CHECK(maya::ds4::vision_room_max(vp.vision) == 112980480);
+        CHECK(maya::ds4::vision_host_bytes(vp.vision) == 3523328);
+        CHECK(vp.g.vision_peak_bytes == 112980480);
+        CHECK(vp.g.vision_host_bytes == 3523328);
+        CHECK(vp.g.vision_tokens_per_picture == 64);
+
+        // the declaration carries the fact
+        sm::ModelConfig vcfg;
+        vcfg.pack = vdir, vcfg.devices = {0};
+        const sm::ModelSpec vs = ds4::describe_host(vcfg);
+        CHECK(vs.info.family == "ds4");
+        CHECK(vs.caps.images);
+        CHECK(vs.vision.has_value());
+        if (vs.vision) {
+            CHECK(vs.vision->served && vs.vision->on_card && vs.vision->in_pack);
+            CHECK(vs.vision->peak_bytes == 112980480);
+            CHECK(vs.vision->tokens_per_picture == 64);
+        }
+        // the plan books the tower's pinned weights as host bytes, inside the host total (work_of's 4-arg form
+        // matches describe_host's, as the trunk's own block above checks)
+        ds4::StateLayout vl;
+        CHECK(ds4::state_layout(vp, vl, err));
+        const ds4::Work wv = ds4::work_of(vp, vl, 1048576, 0);
+        CHECK(wv.vision == 3523328);
+        CHECK(vs.placement && vs.placement->devices.size() == 1);
+        if (vs.placement && !vs.placement->devices.empty())
+            CHECK(vs.placement->devices[0].host_bytes == wv.host());
+
+        // a pack whose tower's defining tensor is missing reads as text only, as the engine reads it
+        Shape vsk;
+        vsk.vision = true, vsk.vision_skip_defining = true;
+        const std::string kdir = root + "/VisionNoKey/maya-ds4";
+        write_pack(kdir, vsk);
+        ds4::Pack vk;
+        CHECK(ds4::read_pack(kdir, vk, err));
+        CHECK(err.empty());
+        CHECK(!vk.g.vision);                               // (has_vw false: the coverage guard fails)
+        CHECK(vk.g.vision_peak_bytes == 0 && vk.g.vision_host_bytes == 0);
+        sm::ModelConfig kcfg;
+        kcfg.pack = kdir, kcfg.devices = {0};
+        const sm::ModelSpec vks = ds4::describe_host(kcfg);
+        CHECK(!vks.caps.images && !vks.vision.has_value());
+    }
+
     // ---- the engine's own buffers: V4.1-Flash's numbers, each sum's known terms and what they grow with
     {
         maya::ds4::WorkGeo g;
@@ -252,7 +337,7 @@ int main(int argc, char** argv) {
         CHECK(maya::ds4::ring_work_bytes(11u << 20) == 36ull * (11u << 20) && maya::ds4::ring_work_bytes(0) == 0);
         CHECK(maya::ds4::ring_work_bytes(300u << 20) == 4ull * (300u << 20));
         const ds4::Work w = ds4::work_of(p, l, 1048576, 0);
-        CHECK(s.placement->devices[0].work_bytes == w.card() && s.placement->devices[0].host_bytes == w.pinned + w.engram);
+        CHECK(s.placement->devices[0].work_bytes == w.card() && s.placement->devices[0].host_bytes == w.host());
         // (at the experts' own sizes, not the largest one's)
         CHECK(s.placement->expert_ram_bytes == p.expert_bytes + 2ull * (uint64_t) p.g.layers * p.expert_max + (1ull << 30) &&
               p.expert_bytes <= (uint64_t) p.experts * p.expert_max && !s.placement->expert_ram_whole);
