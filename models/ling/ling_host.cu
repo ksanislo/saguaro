@@ -69,10 +69,13 @@ public:
             if (cfg_.expert_ram_bytes >= 0) std::fprintf(stderr, ", the plan booked %.2f GiB", (double) cfg_.expert_ram_bytes / (double) (1ull << 30));
             std::fprintf(stderr, "\n[ling] %s\n", engine_->info().c_str());
             // (ref/RULES.md: one line at load that says the drafter is on, and what it will offer)
-            if (shape_.drafter && engine_->has_mtp())
-                std::fprintf(stderr, "[ling] the MTP block drafts: up to %d drafts a row, %d tokens at most a step\n",
-                             max_drafts(), kWindow);
-            else if (shape_.drafter)
+            if (shape_.drafter && engine_->has_mtp()) {
+                if (max_drafts() > 0)
+                    std::fprintf(stderr, "[ling] the MTP block drafts: up to %d drafts a row, %d tokens at most a step\n",
+                                 max_drafts(), kWindow);
+                else
+                    std::fprintf(stderr, "[ling] the MTP block is loaded, but the host offers no drafts (--draft 0)\n");
+            } else if (shape_.drafter)
                 std::fprintf(stderr, "[ling] the pack carries the MTP block but the engine did not load it: no drafts\n");
             vocab_ = engine_->cfg().vocab;
             if (shape_.drafter) drafter_ = std::make_unique<LingDrafter>([this](const spec::DraftReq& r, int max,
@@ -183,8 +186,13 @@ public:
     }
 
 private:
-    // The most drafts one row offers: a step of at most kWindow tokens (the engine's window).
-    int max_drafts() const { return cfg_.draft > 0 ? std::min(cfg_.draft, kWindow - 1) : kWindow - 1; }
+    // The most drafts one row offers: the host's switch first - --draft 0 offers none (the host's own default; a
+    // negative config is the drafter's own most) - then the engine's window (a step of at most kWindow tokens).
+    // REVIEW-RESULT nit 4: the load line says what the drafter will offer, so it reads this.
+    int max_drafts() const {
+        if (cfg_.draft == 0) return 0;
+        return cfg_.draft > 0 ? std::min(cfg_.draft, kWindow - 1) : kWindow - 1;
+    }
 
     // One conversation's state bound for a call: its layers' regions and, with a drafter, the block's K/V and its
     // ring, its position checked and its drafter's book swapped in.  `fresh`: a call that starts at the state's
