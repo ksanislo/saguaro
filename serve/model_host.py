@@ -42,6 +42,9 @@ from serve.logprobs import LpToken, logprobs_asked, parse_lp  # noqa: E402
 __all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "seen_devices", "gguf_tokenizer_dir"]
 
 MAX_SLOTS = 256
+# the engine's penalty window cap (docs/SETTINGS.md): a request's penalty_last_n of -1 - llama.cpp's "the whole
+# context" - asks for this, and the host clamps anything above it down to it (admission_parse.hpp's kPenaltyWindowCap)
+PENALTY_WINDOW_MAX = 4096
 MEMORY_END = ("(The answer was stopped here: no memory for its context to grow for 120 s, and nothing left that could "
               "give some. The conversation is kept - ask it to continue.)")
 
@@ -240,7 +243,14 @@ def _sampling_kv(sampling: dict, stop_ids) -> dict:
             on = True
     if on:
         n = sampling.get("penalty_last_n")
-        kv["penalty_last_n"] = n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 64
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            kv["penalty_last_n"] = n
+        elif n == -1 and not isinstance(n, bool):
+            # -1 is llama.cpp's "the whole context": the host would clamp it to 0 (no penalties), so it goes out
+            # as the engine's window, as StrataEngine.penalty_keys does (serve/server.py) and docs/SETTINGS.md promises
+            kv["penalty_last_n"] = PENALTY_WINDOW_MAX
+        else:
+            kv["penalty_last_n"] = 64
     seed = sampling.get("seed")
     if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
         kv["seed"] = seed
