@@ -3118,6 +3118,11 @@ void Model::host_bind(const HostState& h, int64_t pos, int64_t end, int level) {
     }
 }
 
+void Model::host_mrope(int64_t delta) {
+    rope_delta_ = (int) delta;
+    conv_mrope_ = delta != 0;
+}
+
 bool Model::host_turns_rows(int64_t pos, int64_t end, int level) const {
     return yarn_elastic_ && pos > 0 && (end > c_.ctx_train) != (level == 1);
 }
@@ -7307,6 +7312,7 @@ void Model::mtp_draft_rows(std::span<const DraftRowReq> reqs, std::vector<std::v
         mtp_.layer.k_pe = r.mtp_k_pe;
         mtp_.hring = r.mtp_hring;
         host_mtp_swap(*r.book);
+        rope_delta_ = (int) r.rope_delta;   // (a chat with pictures: its tokens' positions; the next bind sets the call's own)
         // (the block's rope runs at the row's level - the rows it drafts stand at, as the trunk's do)
         if (rope_level_ != r.level) {
             rope_level_ = r.level;

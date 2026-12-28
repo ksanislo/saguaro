@@ -10,7 +10,8 @@
 //   rope.<ctx>  per cell   host, only for a context past the trained one: the rope level of the position's k_pe rows
 //                          (RowLevel).  Per cell and not in meta, as a rollback takes meta back but not the rows; named
 //                          for the context, as the YaRN factor is context / trained context
-//   meta        fixed      host: the positions the recurrent state stands at (StateMeta)
+//   meta        fixed      host: the positions the recurrent state stands at, and the conversation's M-RoPE rope
+//                          delta (StateMeta; the delta is 0 for a conversation that never read a picture)
 //
 // With a drafter (the pack carries the MTP block, the config wants one and the head card has room for it) three more
 // parts, on the block's card - the last of the split, where the engine loads it (ling-draft-144 step 1):
@@ -23,8 +24,9 @@
 #pragma once
 
 #include "ling_gguf.hpp"
-#include "ling_host_seam.hpp"
 #include "ling_expert_tier.hpp"   // (unit 3: the experts' tiers - the drive's read cache's one figure)
+#include "ling_host_seam.hpp"
+#include "ling_vision_host.hpp"
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
 
@@ -71,6 +73,10 @@ enum RowLevel : uint8_t { kPlain = 0, kYarn = 1, kMixed = 2 };   // kMixed: a ca
 
 struct StateMeta {
     int64_t len = 0;   // positions in the KDA states (0: none; a call at 0 clears them)
+    // reserved[0]: the conversation's M-RoPE rope delta (ling-pictures-144 unit 5).  A picture's span consumes
+    // one text position for many image rows; the delta says where the rope counter stands beside the positions,
+    // and every later chunk and step continues from it (the old program keeps it per conversation: snap.rope_delta).
+    // 0: a conversation that never read a picture - plain rope.
     int64_t reserved[7] = {};
 };
 
@@ -667,6 +673,24 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     s.caps.layer_pause = false;
     s.caps.kv_formats = {"f16", "q8"};
     s.caps.parallel = {ParallelMode::layer_split, ParallelMode::cpu_lane};
+    // the vision fact (host-pictures-141 step 2, ling-pictures-144 unit 5): the mmproj the config names sizes
+    // the loan and the tokens-per-picture rule (the seat's contract); absent or unreadable: the family serves
+    // no pictures for this pack and the host's handshake reports images off - bind refuses a file that is there
+    // but broken, by name (the engine loads the same mmproj at bind)
+    if (!cfg.mmproj.empty()) {
+        std::string verr;
+        uint64_t peak = 0;
+        int tokens = 0;
+        if (vision_facts(cfg.mmproj, peak, tokens, verr) && peak > 0 && tokens > 0) {
+            s.caps.images = true;
+            VisionSpec v;
+            v.peak_bytes = peak;
+            v.tokens_per_picture = tokens;
+            v.served = true;
+            v.on_card = true;   // (ling::VisionTower computes on a card: its peak is a loan of VRAM)
+            s.vision = v;
+        }
+    }
     s.det = DeterminismClass::E1;
     s.point_every = 16384;   // (Qwen's grid, qfn_spec.hpp: also what a closed thinking or an edited turn goes back to)
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)

@@ -118,7 +118,8 @@ class LingHostTranslation(unittest.TestCase):
     def test_what_the_host_does_not_do_is_refused_by_name(self):
         # (unit 4: --drafting mtp / --spec-k / --mtp are translated now, not refused - LingHostDrafting below pins
         #  them.  What is still refused: the lookup drafter the host does not carry, and an unknown --drafting value.)
-        for extra, flag in ((["--mmproj", "/m/mm.gguf"], "--mmproj"), (["--tp", "2"], "--tp"),
+        for extra, flag in ((["--mmi1", "/m/i.mmi1"], "--mmi1"), (["--image", "/m/i.png"], "--image"),
+                            (["--vision-dump-emb", "/m/emb.bin"], "--vision-dump-emb"), (["--tp", "2"], "--tp"),
                             (["--ram-cap-gib", "12"], "--ram-cap-gib"), (["--drafting", "maybe"], "--drafting"),
                             (["--lookahead", "on"], "--lookahead"), (["--lookup", "1"], "--lookup"),
                             (["--layer-split", "18,32"], "--layer-split"), (["--offload", "cpu"], "--offload"),
@@ -140,6 +141,27 @@ class LingHostTranslation(unittest.TestCase):
         self.assertEqual(out["pack"], "/m/l.gguf")
         with self.assertRaises(ValueError):
             ling.to_host(config(), ["--gguf"])            # (no value: the engine's parse would not have one either)
+
+    def test_the_picture_tower_and_vision_off(self):
+        """(ling-pictures-144 unit 5: --mmproj names the tower file the host loads; --vision off turns pictures
+        off - the old program's --vision off clears the mmproj path too, src/ling/ling_main.cu:2905.  The host
+        config carries the tower as its "mmproj" key, which serve/model_host.py passes to saguaro-model as
+        --mmproj, and the host loads Ling's tower from it.)"""
+        out = ling.to_host(config(), ["--gguf", "/m/l.gguf", "--mmproj", "/m/mm.gguf"])
+        self.assertEqual(out["mmproj"], "/m/mm.gguf")
+        self.assertNotIn("--vision off", "; ".join(out["host_notes"]))    # (pictures on: nothing said)
+        # --vision off: the host serves no pictures, the mmproj does not go along, and the start says so
+        for v in ("off", "0"):
+            out = ling.to_host(config(), ["--gguf", "/m/l.gguf", "--mmproj", "/m/mm.gguf", "--vision", v])
+            self.assertNotIn("mmproj", out)
+            self.assertIn("--vision off", "; ".join(out["host_notes"]))
+        # no --mmproj: the host serves no pictures for this start, and the config carries no tower
+        self.assertNotIn("mmproj", ling.to_host(config(), ["--gguf", "/m/l.gguf"]))
+        # --vision with a value the host does not read, or without its value: refused by name
+        with self.assertRaises(ValueError):
+            ling.to_host(config(), ["--gguf", "/m/l.gguf", "--vision", "on"])
+        with self.assertRaises(ValueError):
+            ling.to_host(config(), ["--gguf", "/m/l.gguf", "--vision"])
 
     def test_a_repeated_flag_takes_its_last_value_wherever_it_stood(self):
         """(REVIEW-RESULT-ling-joined-144 N2: take() reads the flags in the args' order, so a repeated flag must
@@ -305,16 +327,16 @@ class LingHostSwitch(unittest.TestCase):
         self.assertIn("SAGUARO_HOST_LING", src)
 
     def test_served_refuses_to_start_rather_than_fall_back_when_asked(self):
-        cfg = config(env={ling.SWITCH: "1"}, args=list(ARGS) + ["--mmproj", "/m/mm.gguf"])
+        cfg = config(env={ling.SWITCH: "1"}, args=list(ARGS) + ["--tp", "2"])
         with self.assertRaises(ValueError):
             ling.served(cfg, cfg["args"])
 
     def test_served_says_why_when_the_host_cannot(self):
-        cfg = config(args=list(ARGS) + ["--mmproj", "/m/mm.gguf"])   # (DEFAULT_HOST below: wanted where carried)
+        cfg = config(args=list(ARGS) + ["--tp", "2"])   # (DEFAULT_HOST below: wanted where carried)
         with mock.patch.object(ling, "DEFAULT_HOST", True):
             out, why = ling.served(cfg, cfg["args"])
         self.assertIs(out, cfg)
-        self.assertIn("--mmproj", why)
+        self.assertIn("--tp", why)
 
     def test_host_exe_finds_the_hosts_own(self):
         cfg = config()
