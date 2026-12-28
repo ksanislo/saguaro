@@ -69,12 +69,16 @@ NOUNS = ("valve pump ledger harbour signal turbine archive lantern bridge furnac
          "mirror anchor copper cedar iron willow marble granite").split()
 
 
-def make_task(seed: int, items: int):
+def make_task(seed: int, items: int, back: int = 0):
     """(the prompt, the expected item names): a counting task whose right answer the tool knows - the list it
     wrote and the count.  At --items 300's default the answer runs 2,000+ tokens."""
     r = random.Random(f"pause-pressure-{seed}")
     names = [f"{r.choice(NOUNS)}-{r.choice(NOUNS)}-{i:03d}" for i in range(items)]
     listing = "\n".join(f"{i + 1}. {n}" for i, n in enumerate(names))
+    if back and back < items:                 # (a long prompt, a short answer: the card's next step lies in the answer)
+        return (f"Here is a list of {items} items, one per line:\n{listing}\n\n"
+                f"Write items 1 to {back} back exactly as they stand above: every item on its own line as 'N. name', in "
+                f"order, with nothing added, dropped or changed. End with the line 'TOTAL {back}'."), names[:back]
     prompt = (f"Here is a list of {items} items, one per line:\n{listing}\n\n"
               f"Count the items, then write the whole list back exactly as it stands above: every item on its own "
               f"line as 'N. name', numbered from 1 to {items} in order, with nothing added, dropped or changed. "
@@ -123,7 +127,8 @@ class Ask(threading.Thread):
         super().__init__(daemon=True)
         self.port, self.timeout = port, timeout
         self.body = {"model": model, "messages": messages, "max_tokens": max_tokens,
-                     "temperature": 0, "stream": True}
+                     "temperature": 0, "stream": True, "chat_template_kwargs": {"enable_thinking": False},
+                     "reasoning_effort": "off"}
         self.parts, self.stamps, self.finish, self.error = [], [], None, None
         self.t0 = self.t1 = 0.0
 
@@ -143,9 +148,10 @@ class Ask(threading.Thread):
                         self.error = str(d["error"])[:300]
                     for ch in d.get("choices") or []:
                         dl = ch.get("delta") or {}
-                        t = dl.get("content") or dl.get("reasoning_content") or ""
+                        t = dl.get("content") or ""      # (the answer alone: a thinking text has no line end before it)
                         if t:
                             self.parts.append(t)
+                        if t or dl.get("reasoning_content"):
                             self.stamps.append(time.monotonic())
                         self.finish = ch.get("finish_reason") or self.finish
         except Exception as e:                                         # noqa: BLE001 - any end is this request's record
@@ -176,6 +182,11 @@ def main(argv: list) -> int:
                        "help": "the counting task's items - its answer is 2,000+ tokens at 300 (default %(default)s)"}),
         (["--max-tokens"], {"type": int, "default": 4096,
                             "help": "each answer's cap (default %(default)s)"}),
+        (["--answer-items"], {"type": int, "default": 0,
+                              "help": "ask for the first N items only (default: the whole list)"}),
+        (["--rounds"], {"type": int, "default": 1,
+                        "help": "how often the chats are sent at once, new lists each time (default %(default)s)"}),
+        (["--no-lone"], {"action": "store_true", "help": "leave the lone runs out"}),
         (["--minutes"], {"type": float, "default": 6.0,
                          "help": "the pressure phase's cap in minutes - the plan asks for under 10 (default %(default)s)"}),
         (["--ask-timeout"], {"type": float, "default": 900.0,
@@ -210,7 +221,7 @@ def main(argv: list) -> int:
     tc["env"] = env
     out.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(json.dumps(tc, indent=1), encoding="utf-8")
-    tasks = [make_task(1000 + k, a.items) for k in range(a.chats)]
+    tasks = [make_task(1000 + k, a.items, a.answer_items) for k in range(a.chats * max(1, a.rounds))]
     print(f"pause-pressure: config {a.config} -> {cfg_path} on :{a.port}, exe {exe}, out {out}", flush=True)
     print(f"  the setting that makes the copy short of memory: parallel {a.chats} "
           f"(the chats sent at once; the host's budget and the plan's guarantee stand on it)", flush=True)
@@ -240,12 +251,21 @@ def main(argv: list) -> int:
         mark = cardrun.log_mark(srv.engine_log)
         asks = [Ask(a.port, model, [{"role": "user", "content": prompt}], a.max_tokens, a.ask_timeout)
                 for prompt, _names in tasks]
-        for ask in asks:
-            ask.start()
         cap = t_ready + a.minutes * 60
-        while any(t.is_alive() for t in asks) and time.monotonic() < cap:
-            time.sleep(0.5)
+        sent = []
+        for first in range(0, len(asks), a.chats):
+            if first and time.monotonic() > cap - 0.3 * a.minutes * 60:
+                break                                                  # (a round started late would only be cut)
+            now = asks[first:first + a.chats]
+            sent += now
+            for ask in now:
+                ask.start()
+            while any(t.is_alive() for t in now) and time.monotonic() < cap:
+                time.sleep(0.5)
+        asks, tasks = sent, tasks[:len(sent)]
         timed_out = any(t.is_alive() for t in asks)
+        for k, ask in enumerate(asks, 1):
+            (out / f"answer-{k:02d}.txt").write_text(ask.text, encoding="utf-8")
         log = cardrun.read_log(srv.engine_log, mark)
         pauses, ends = PAUSE_RE.findall(log), END_RE.findall(log)
         restores, gives = RESTORE_RE.findall(log), GIVE_RE.findall(log)
@@ -258,7 +278,7 @@ def main(argv: list) -> int:
         lone, lone_err = [], None
         lone_cap = t_ready + (a.minutes + 2) * 60
         try:
-            for prompt, _names in tasks:
+            for prompt, _names in ([] if a.no_lone else tasks[:a.chats]):
                 if time.monotonic() > lone_cap:
                     lone_err = "the lone phase ended at its cap"
                     break
