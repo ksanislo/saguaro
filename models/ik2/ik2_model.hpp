@@ -24,7 +24,16 @@ std::vector<::ik2::host::VisitState> visit_states(const Geometry& g, int tp, int
 
 // Whether the RAM holds the experts where the plan's slots leave some off the card (true where they do not).
 bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
-                     const std::function<uint64_t()>& available = nullptr);
+                      const std::function<uint64_t()>& available = nullptr);
+
+// (ik2-joined) The conversation's last verify window (the draft_meta part, ik2_spec.hpp's DraftMeta): null where the
+// conversation does not have the part - an older layout that never had a window, and none is read or written.  run()
+// hands the engine the row's win_base / win_n (a call whose pos falls inside the window has its convs rolled back
+// first, ik2_host.hpp's Row contract) and clears it after the call, so a width-1 step between two windows never
+// leaves a stale record for the next one (NemoChonk clears its window at every begin, nc_model.cpp:1215-1216).
+// run_window is the strict one: a window step fails by name without the part.
+DraftMeta* window_meta(const SeqView& r);
+void clear_window_meta(DraftMeta* m);
 
 class Ik2Model final : public Model {
 public:
