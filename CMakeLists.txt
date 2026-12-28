@@ -2435,9 +2435,11 @@ int main() {
     #  entities once; the unchanged ones (ds4_os.hpp, ds4_watchdog.hpp, ds4_lane_parity.hpp, ds4_par_exp.h,
     #  ds4_cpu_prepare_rows.hpp, ds4_iq1_codes.hpp, ds4_pdl.cuh, ds4_mx_kern.inc) come from src/ds4)
     target_include_directories(ling_engine PUBLIC ${_maya_gpu_include_directories} include src/ling src/hy4
-                                                    src/ds4 src/mm3 src/kernels/cuda third_party/ggml)
+                                                    src/ds4 src/mm3 src/kernels/cuda third_party/ggml
+                                                    runtime/experts/include runtime/mem/include)
+    # (unit 3: the experts' tiers on the shared expert code - runtime/experts' RAM store and drive's read cache)
     target_link_libraries(ling_engine PUBLIC maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
-                                               ${_maya_gpu_blas_target} Threads::Threads)
+                                               ${_maya_gpu_blas_target} saguaro_experts_tier Threads::Threads)
     # MAYA_LING_SWIGLU: the post-SiLU clamp (a negative limit) in the shared kernel sources (ds4_iq.cu, ds4_iq_cpu.cpp,
     # ds4_lane_parity.cpp, ds4_par_exp.h) - defined for this target ONLY, so every other engine compiles exactly the
     # sources it had before Ling

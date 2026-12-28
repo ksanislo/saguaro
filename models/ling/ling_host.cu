@@ -17,7 +17,7 @@ class LingModel final : public Model {
 public:
     explicit LingModel(ModelConfig cfg) : cfg_(std::move(cfg)) {}
 
-    Status bind(const BindInput&) override {
+    Status bind(const BindInput& in) override {
         try {
             Facts f = read_facts(cfg_.pack);
             if (const std::string why = make_shape(f, cfg_, &shape_); !why.empty()) return Status::fail(why);
@@ -27,6 +27,7 @@ public:
             o.host_rows = std::max(1, cfg_.parallel);
             o.ctx = (int) shape_.ctx;
             o.kv_q8 = shape_.q8;
+            o.host_book = in.ram;   // (unit 3 step 2: the experts' RAM tier notes its bytes in the host's ledger)
             if (cfg_.expert_ram_bytes >= 0) o.ram_cap_gib = (double) cfg_.expert_ram_bytes / (double) (1ull << 30);
             o.prefill_chunk = shape_.chunk;
             o.gpus = shape_.devices;
@@ -88,7 +89,6 @@ public:
     // Two or more cards take turns on a chunk's blocks: enough of them that the later cards are not idle.
     int read_chunk() const override { return shape_.devices.size() > 1 ? shape_.chunk * 2 * (int) shape_.devices.size() : shape_.chunk; }
 
-    int64_t expert_ram_held() const override { return engine_ ? (int64_t) engine_->host_ram_bytes() : -1; }
     uint64_t give_way(int dev, uint64_t bytes) override {
         try {
             return engine_ ? engine_->host_give_way(dev, (size_t) bytes) : 0;
@@ -105,6 +105,23 @@ public:
             std::fprintf(stderr, "[ling] card %d: the expert pool could not grow back: %s\n", dev, e.what());
             return 0;
         }
+    }
+
+    // (unit 3 step 2: the give-way table's rank 5 - the experts' RAM store gives back, coldest first; a read serves
+    // those experts from the drive.  host_quiet reads what went back in again at a quiet point.)
+    uint64_t give_ram(uint64_t bytes) override {
+        try {
+            return engine_ ? engine_->host_give_ram((size_t) bytes) : 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ling] the experts' RAM store could not give way: %s\n", e.what());
+            return 0;
+        }
+    }
+
+    int64_t expert_ram_held() const override { return engine_ ? (int64_t) engine_->host_ram_bytes() : -1; }
+    uint64_t expert_cache_held() const override { return engine_ ? engine_->host_cache_bytes() : 0; }
+    void quiet() override {
+        if (engine_) engine_->host_quiet();
     }
 
     // (a stop, or the chat's own cancel, ends a read of several cards between blocks)
