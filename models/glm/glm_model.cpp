@@ -5,6 +5,7 @@
 #include "glm/glm_pack.hpp"
 
 #if defined(SAGUARO_GLM_ENGINE)
+#include "saguaro/core/glm_kv_window.hpp"
 #include "saguaro/core/glm_model.hpp"
 #include "saguaro/platform/env_switch.hpp"
 #endif
@@ -67,34 +68,26 @@ Status row_regions(const ModelSpec& spec, const std::vector<Card>& cards, const 
             // the kv part is the windowed one (Tier::both): [0, split) in the host's pinned region, [split,
             // split + k.cells) in the card's window; the indexer's pooled keys are VRAM whole (s.cells).  Without a
             // window (split 0) every cell is in the card's region and the two caches hold the same positions, as before.
+            // The bounds are window_why's (glm_kv_window.hpp - the one description host_open and the test hold to too).
             const PartView& kv = v[(size_t) c.part_kv];
             const PartRegion &k = kv.vram, &x = v[(size_t) c.part_index].vram;
-            const int64_t split = kv.split;
-            if (split < 0)
-                return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window has a negative split");
-            if (split > 0) {
-                if (spec.state[(size_t) c.part_kv].tiers != Tier::both)
-                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V part is windowed but not declared Tier::both");
-                if (kv.host.base == nullptr || kv.host.cells < split)
-                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window holds " +
-                                        std::to_string(split) + " positions in the host tier, its region " +
-                                        std::to_string(kv.host.cells));
-                if (k.base == nullptr || k.cells <= 0)
-                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window has no VRAM window");
-                if (split + k.cells > x.cells)
-                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window reaches past the indexer's " +
-                                        std::to_string(x.cells) + " positions");
-                s.lat = k.base;
-                s.lat_cells = k.cells;
+            maya::core::WindowView w;
+            w.vram = k.base;
+            w.vram_cells = k.cells;
+            w.host = kv.host.base;
+            w.host_cells = kv.host.cells;
+            w.split = kv.split;
+            w.indexer_cells = x.cells;
+            w.both = spec.state[(size_t) c.part_kv].tiers == Tier::both;
+            if (const std::string why = maya::core::window_why(w, "glm: card " + std::to_string(c.dev) + "'s ");
+                !why.empty())
+                return Status::fail(why);
+            s.lat = k.base;
+            s.lat_cells = k.cells;
+            if (kv.split > 0) {
                 s.lat_host = kv.host.base;
-                s.split = split;
+                s.split = kv.split;
                 s.host_cells = kv.host.cells;
-            } else {
-                if (k.cells != x.cells)
-                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s two caches hold " +
-                                        std::to_string(k.cells) + " and " + std::to_string(x.cells) + " positions");
-                s.lat = k.base;
-                s.lat_cells = k.cells;
             }
             s.pool = x.base;
             s.cells = x.cells;

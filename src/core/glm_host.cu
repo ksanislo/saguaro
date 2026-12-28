@@ -6,6 +6,7 @@
 // rows) is `state_`, the latent rows and the pooled indexer keys are regions of their own, reached by the distance from
 // it - as the elastic layout reaches its caches inside one reservation, pool_x_ null.
 #include "glm_rows_state.hpp"
+#include "saguaro/core/glm_kv_window.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -125,13 +126,21 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
         return false;
     }
     // the K/V window (unit 5): [0, split) in the host's pinned region, [split, split + lat_cells) in the card's -
-    // together they must cover the conversation's positions, within the indexer's whole-context cells
-    if (s.split > 0 && (s.lat_host == nullptr || s.host_cells < s.split || s.lat_cells <= 0 ||
-                        s.split + s.lat_cells > s.cells)) {
-        err = "glm host: CUDA" + std::to_string(dev_) + ": the K/V window does not fit the layout (split " +
-              std::to_string(s.split) + ", window " + std::to_string(s.lat_cells) + ", host " +
-              std::to_string(s.host_cells) + ", indexer " + std::to_string(s.cells) + " cells)";
-        return false;
+    // together they must cover the conversation's positions, within the indexer's whole-context cells.  The bounds
+    // are window_why's (glm_kv_window.hpp - the one description row_regions and the test hold to too)
+    if (s.split > 0) {
+        WindowView w;
+        w.vram = s.lat;
+        w.vram_cells = s.lat_cells;
+        w.host = s.lat_host;
+        w.host_cells = s.host_cells;
+        w.split = s.split;
+        w.indexer_cells = s.cells;
+        w.both = true;   // (a split above 0 is the windowed part's, declared Tier::both at the load)
+        if (const std::string why = window_why(w, "glm host: CUDA" + std::to_string(dev_) + ": "); !why.empty()) {
+            err = why;
+            return false;
+        }
     }
     if (host_drafts_ > 0 && mtp_il_ >= 0 && s.drafter == nullptr) {
         err = "glm host: CUDA" + std::to_string(dev_) + ": the conversation carries no drafter part, the NextN block's";
@@ -165,13 +174,14 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
             c.dsa_ig[(size_t) il] = at;
             at += (int64_t) g_.idx_key * ik_ring_;
             // the card's run, offset by -split so a position p >= split lands at p - split; with no window
-            // (split 0, lat_cells == cells) this is the offset before the window
-            c.dsa_lat[(size_t) il] =
-                floats_from(c.state, (const char*) s.lat + run * s.lat_cells * (int64_t) h.lat_row -
-                                   s.split * (int64_t) h.lat_row);
-            c.dsa_lat_host[(size_t) il] = s.split > 0
-                                              ? (uint16_t*) ((const char*) s.lat_host + run * s.host_cells * (int64_t) h.lat_row)
-                                              : nullptr;
+            // (split 0, lat_cells == cells) this is the offset before the window.  window_card_run /
+            // window_host_run (glm_kv_window.hpp - the one description the test re-derives too)
+            c.dsa_lat[(size_t) il] = floats_from(
+                c.state, (const char*) s.lat + window_card_run(run, s.lat_cells, (int64_t) h.lat_row, s.split));
+            c.dsa_lat_host[(size_t) il] =
+                s.split > 0
+                    ? (uint16_t*) ((const char*) s.lat_host + window_host_run(run, s.host_cells, (int64_t) h.lat_row))
+                    : nullptr;
             c.dsa_pool[(size_t) il] = floats_from(c.state, (const char*) s.pool + run * s.cells * (int64_t) h.pool_row);
             ++run;
         }

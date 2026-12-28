@@ -35,6 +35,7 @@
 #pragma pop_macro("__shfl_sync")
 #endif
 #endif
+#include "saguaro/core/glm_kv_window.hpp"   // window_base: the two-tier read's base choice (one description)
 #include "saguaro/kernels/glm_batch.hpp"
 #include "saguaro/kernels/q8_1_finite.hpp"
 #include "dsa_topk.cuh"
@@ -483,7 +484,7 @@ __global__ void __launch_bounds__(128) kda_out_kernel(const float* __restrict__ 
 // (The same helper as glm_fast.cu's; the prompt path's two-tier read and write.)
 __device__ __forceinline__ const uint16_t* lat_base(const uint16_t* lat, const uint16_t* lat_host, long long split,
                                                     int cell) {
-    return (split > 0 && lat_host != nullptr && cell < split) ? lat_host : lat;
+    return maya::core::window_base(lat, lat_host, split, cell);
 }
 // value c of a latent row y into row `row` of a cache (FP16 rows, or INT8 records written by whole warps).
 // The value is held to the finite half range and the INT8 record's scale/cap run the shared finite quantization
