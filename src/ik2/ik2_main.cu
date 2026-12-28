@@ -14977,6 +14977,7 @@ int main(int argc, char** argv) {
             CU(cudaMemset(g_offs.dcache_ghost, 0, n_keys * sizeof(uint32_t)));
             const int mf = getenv("SAGUARO_IK2_MAX_FREQ") ? std::clamp(std::atoi(getenv("SAGUARO_IK2_MAX_FREQ")), 1, 63) : 7;
             const int gmult = getenv("SAGUARO_IK2_GHOST_MULT") ? std::max(1, std::atoi(getenv("SAGUARO_IK2_GHOST_MULT"))) : 2;
+            g_dc_gmult = gmult;   // (REVIEW-RESULT finding 3: the load's own multiplier - a give / take's refresh uses it, so an env above the default 2 carries through)
             g_offs.dcache.resize(EC.pools.size());
             for (size_t p = 0; p < EC.pools.size(); ++p) {
                 const auto& P = EC.pools[p];
