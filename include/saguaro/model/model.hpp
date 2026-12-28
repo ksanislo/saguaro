@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -714,6 +715,10 @@ struct ModelConfig {
     bool wide_read = true;        // the wide read's buffers, where the family has one (DevicePlace::read_bytes)
     bool lookup = false;          // prompt-lookup drafting
     bool vision = true;           // the vision tower, when the pack has one
+    // A family's own settings, named by the family (docs/design/MM3-ON-HOST.md's item 2: mm3's "chunk",
+    // "staging", "profile" and "profile_out" - the settings the family reads at the load).  The host fills them
+    // from its config (the serve/ switch-over); empty: the family reads its own environment, as before.
+    std::map<std::string, std::string> settings;
 };
 
 using DescribeFn = ModelSpec (*)(const ModelConfig&);
