@@ -537,7 +537,7 @@ inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out
 
 inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig& cfg) {
     Placement p;
-    const int n = (int) s.devices.size();
+    const size_t n = s.devices.size();
     p.layout = n == 1 ? "single" : "layer-split";
     for (size_t i = 0; i < n; ++i) {
         const LayerRange r = s.split[(size_t) i];
