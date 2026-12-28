@@ -488,7 +488,7 @@ class Steps(unittest.TestCase):
         """select_build_backend for real on a throwaway ROOT (every path it reassigns is put back after the test):
         this is what the setup itself does in check_pc, and what an engine path is supposed to follow."""
         saved = {n: getattr(maya, n) for n in ("BUILD", "EXE", "STAMP", "DS4_EXE", "MM3_EXE", "HY4_EXE", "IK2_EXE",
-                                              "LING_EXE")}
+                                              "LING_EXE", "MODEL_HOST_EXE")}
 
         def restore():
             for n, v in saved.items():
@@ -671,16 +671,22 @@ class Steps(unittest.TestCase):
         self.assertEqual(maya.exe_for_target(maya.LING_TARGET), root / "build" / "saguaro-ling")
 
     def build_writes_the_engine(self, conf, build, *rest, **kw):
-        """cmake_steps's stand-in: the compiler writes the target's program into the folder it was configured with."""
-        exe = maya.BUILD / build[build.index("--target") + 1]
-        exe.parent.mkdir(parents=True, exist_ok=True)
-        exe.write_text("ELF")
+        """cmake_steps's stand-in: the compiler writes every target's program into the folder it was configured with
+        (one `cmake --build --target a b` call names each target compile_engine's engine_targets chose - Ling's build
+        pairs the family's engine with the model host that carries it)."""
+        for target in build[build.index("--target") + 1:]:
+            if target.startswith("-"):
+                break
+            exe = maya.BUILD / target
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text("ELF")
         return None
 
     def test_the_amd_build_says_the_file_it_built(self):
         """mortar 12-02: 'Compiling Saguaro for AMD gfx1201 ...', '[ok] engine compiled: build/saguaro-ling' - a file
         the HIP build never wrote (it wrote build-hip/saguaro-ling) - and step 4's 'the engine was not built' on the
-        same wrong path.  One path now, and it is the file the build really produced."""
+        same wrong path.  One path now, and it is the file the build really produced.  And a Ling build pairs in the
+        model host that carries the family (SAGUARO_HOST_LING), so the line names both - both in build-hip/."""
         root = self.select_backend("hip")
         rocm = root / "rocm"
         pc = {"backend": "hip", "archs": ["gfx1201"], "rocm": str(rocm), "gpus": [{"index": 0}]}
@@ -693,12 +699,16 @@ class Steps(unittest.TestCase):
             meta = maya.compile_engine_hip(pc, root / "llama", "source-sha", target=maya.LING_TARGET)
         conf, build_cmd = steps.call_args.args[:2]
         self.assertEqual(str(root / "build-hip"), conf[conf.index("-B") + 1])      # (configured into the HIP folder)
-        self.assertEqual(build_cmd[build_cmd.index("--target") + 1], maya.LING_TARGET)
+        self.assertIn("-DSAGUARO_HOST_LING=ON", conf)             # (the family is registered in the host it builds with)
+        self.assertEqual(build_cmd[build_cmd.index("--target") + 1:][:2],
+                         [maya.LING_TARGET, maya.MODEL_HOST_TARGET])       # (the family's engine and the host that carries it)
         self.assertEqual([s for s in self.said if s.startswith("engine compiled:")],
-                         [f"engine compiled: {root / 'build-hip' / 'saguaro-ling'}"])
+                         [f"engine compiled: {root / 'build-hip' / 'saguaro-ling'}, "
+                          f"{root / 'build-hip' / 'saguaro-model'}"])
         self.assertTrue(maya.LING_EXE.is_file())                       # (step 4's exists() now finds it)
+        self.assertTrue(maya.MODEL_HOST_EXE.is_file())                 # (the host the family rides in, beside it)
         self.assertEqual(maya.exe_for_target(maya.LING_TARGET), maya.LING_EXE)
-        self.assertEqual((meta["backend"], meta["targets"]), ("hip", ["saguaro-ling"]))
+        self.assertEqual((meta["backend"], meta["targets"]), ("hip", ["saguaro-ling", "saguaro-model"]))
 
     def test_the_amd_config_names_the_hip_engine(self):
         """And the config it writes starts that same file: a server started from a config pointing at build/ would
