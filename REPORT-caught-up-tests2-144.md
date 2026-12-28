@@ -158,7 +158,8 @@ No product file changed (none was repaired), so no HIP syntax check and no CUDA 
   glm_lanes_device_test, glm_mmvq_device_test, glm_fast_routes_device_test, glm_attn_metal_test,
   glm_dflash2_metal_test, glm_head_metal_test, glm_read_metal_test, glm_read_bench, glm_rows_bench,
   glm_read_split_bench, glm_decode_bench.
-- Nemochonk: tests/device/ep_merge_device_test, tests/device/mm_gemv_parity_device_test,
+- Nemochonk: nemochonk_ep_merge_device_test (tests/ep_merge_device_test.cpp),
+  nemochonk_mm_gemv_parity_device_test (tests/mm_gemv_parity_device_test.cpp),
   dsa_topk_launch_test.cu, nemochonk_mm_native_route_device_test
   (tests/mm_native_route_device_test.cpp, label nemochonk-device), nemochonk_moe_read_device_test
   (tests/moe_read_device_test.cpp - the experts' card paths against the CPU rows; registered only when
