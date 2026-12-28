@@ -149,6 +149,14 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
+        // (the test's hook, glm-pictures-144 step 3) a program beside the reject-ALL marker refuses the
+        // picture on either backend: a picture that does not fit ends that request alone - the tower answers
+        // false and stays usable for the next picture
+        if (file_exists("glm-fake-reject-all")) {
+            std::printf("ERR the picture does not fit\n");
+            std::fflush(stdout);
+            continue;
+        }
         if (!write_sve1(out, encodes)) {
             std::printf("ERR cannot write %s\n", out.c_str());
             std::fflush(stdout);
