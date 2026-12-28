@@ -9,6 +9,8 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
+#include "../../app/model_host/host_plan.hpp"   // (unit 4: the host's picture_facts - the pack's own tower is served without an mmproj file)
+
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -32,8 +34,10 @@ static int g_checks = 0, g_failures = 0;
 constexpr int kLayers = 6, kDense = 1, kExperts = 8, kDim = 256, kFf = 256, kVocab = 300;
 constexpr int64_t kTrained = 65536;
 
-// the pack: mm3.txt, tensors.txt, one file of zeros that holds every tensor
-static std::string write_pack(const std::filesystem::path& dir, bool short_file = false, int topk = 16) {
+// the pack: mm3.txt, tensors.txt, one file of zeros that holds every tensor.  vision: 0 none, 1 the pack's own
+// tower (a small one: 64 wide, 8 heads, patch 14, merge 2, 3136 pixels at most), 2 its keys without the image
+// tokens' (a geometry the tower refuses), 3 its keys without its tensor (no tower in the pack).
+static std::string write_pack(const std::filesystem::path& dir, bool short_file = false, int topk = 16, int vision = 0) {
     std::filesystem::create_directories(dir);
     std::ofstream m(dir / "mm3.txt"), t(dir / "tensors.txt");
     std::string moe, sparse;
@@ -75,6 +79,15 @@ static std::string write_pack(const std::filesystem::path& dir, bool short_file 
                     l == kLayers - 1 ? 20000 : 17000, kFf, kDim);
     }
     add("language_model.lm_head.weight", "Q8_0", (uint64_t) kVocab * q8, kVocab, kDim);
+    if (vision) {
+        m << "vision.hidden_size 64\nvision.num_attention_heads 8\nvision.intermediate_size 128\n"
+          << "vision.num_hidden_layers 2\nvision.patch_size 14\nvision.temporal_patch_size 2\n"
+          << "vision.spatial_merge_size 2\nvision.projector_hidden_size 128\nvision.max_pixels 3136\n";
+        if (vision != 2) m << "vision.image_token 3\nvision.image_start 1\nvision.image_end 2\n";
+        m << "vision.image_mean 0.48145466,0.4578275,0.40821073\n"
+          << "vision.image_std 0.26862954,0.26130258,0.27577711\n";
+        if (vision != 3) add("vision_tower.vision_model.pre_layrnorm.weight", "F32", 64 * 4, 64, 0);
+    }
     std::ofstream(dir / "weights.bin").put(0);
     std::filesystem::resize_file(dir / "weights.bin", short_file ? off - 1 : off);
     return dir.string();
@@ -426,6 +439,69 @@ static void test_settings(const std::string& pack) {
     unsetenv("SAGUARO_MM3_CHUNK");
 }
 
+// unit 4 (mm3-pictures-144): the pack's own tower.  describe() serves the vision fact (the loan of VRAM the
+// largest picture's encode takes, the tokens-per-picture rule, the flags) and the host's picture_facts keeps
+// it without an mmproj file; the loan's arithmetic is pinned against an independent hand count of the
+// engine's carve (src/mm3's Vision Impl::layout's figures).  A pack whose tower's keys are broken serves text
+// only, the note saying why, by name.
+static void test_vision(const std::string& pack) {
+    const std::string vpack = write_pack(std::filesystem::path(pack).parent_path() / "vision", false, 16, 1);
+    const sm::ModelSpec s = fam::describe_family(config(vpack, {0}));
+    CHECK(s.caps.images);
+    CHECK(s.vision.has_value());
+    if (!s.vision) return;
+    CHECK(s.vision->served && s.vision->on_card && s.vision->in_pack);
+    CHECK(s.vision->tokens_per_picture == 4);   // (3136 pixels / 28^2)
+    // (the loan, hand-counted the way the engine's Impl does it: the fixed part, two stage slots and the
+    // picture's carve, each piece 256-byte aligned - D 64, P 3x2x14x14, the projector 128, out 256 (the pack's
+    // hidden_size), the MLP 128, N 16 patches at most, W max(128, 128, 256), the RoPE's one frequency)
+    const size_t D = 64, P = 3 * 2 * 14 * 14, Pj = 128, O = 256, F = 128, W = 256, N = 16;
+    auto al = [](size_t n) { return (n + 255) & ~(size_t) 255; };
+    size_t pre = 0;
+    pre = al(pre) + D * P * 4;                     // the patch embedding
+    pre = al(pre) + D * 4; pre = al(pre) + D * 4;  // the pre-layernorm's weight and bias
+    pre = al(pre) + 4;                             // the RoPE's frequencies ((8 / 3) / 2 = 1, F32)
+    pre = al(pre) + Pj * 4; pre = al(pre) + O * 4;   // the projector's biases
+    pre = al(pre) + Pj * 4; pre = al(pre) + O * 4;   // the merge MLP's biases
+    size_t stage = 0;
+    for (int i = 0; i < 4; ++i) stage = al(stage) + D * 4;                   // the four layernorms
+    stage = al(stage) + D * D * 2; stage += D * D * 2; stage += D * D * 2;   // wqkv (k and v right after)
+    stage = al(stage) + D * 4; stage += D * 4; stage += D * 4;               // bqkv (its biases right after)
+    stage = al(stage) + D * D * 2;                                           // wo
+    stage = al(stage) + D * 4;                                               // bo
+    stage = al(stage) + F * D * 2; stage = al(stage) + F * 4;
+    stage = al(stage) + D * F * 2; stage = al(stage) + D * 4;                // the MLP
+    const size_t slot = std::max(al(stage), al(Pj * (D * 2)));   // ... or the first projector matrix's rows
+    size_t off = 0;
+    off += al(pre) + al(slot) + al(slot);
+    off += al(N * P * 4) + al(N * D * 4) + al(N * 3 * D * 4);
+    off += al((size_t) 4 * N * N * 4) + al(N * D * 4);
+    off += al(N * W * 4) + al((N / 4) * O * 4) + al(N * W * 2) + al(N * 3 * 4);
+    off += al((size_t) 32 << 20);   // cuBLAS's workspace
+    CHECK(s.vision->peak_bytes == off);
+    // (the host's picture_facts: the pack's own tower is served without an mmproj file; a tower that is not
+    // the pack's own is not - the config's mmproj names it)
+    sm::ModelSpec kept = s;
+    saguaro::app::picture_facts(kept, false);
+    CHECK(kept.vision.has_value());
+    sm::ModelSpec dropped = s;
+    dropped.vision->in_pack = false;
+    saguaro::app::picture_facts(dropped, false);
+    CHECK(!dropped.vision.has_value());
+    // (a broken tower: keys without the image tokens' - text only, the note saying why, by name)
+    const sm::ModelSpec bad = fam::describe_family(
+        config(write_pack(std::filesystem::path(pack).parent_path() / "vision_broken", false, 16, 2), {0}));
+    CHECK(!bad.vision.has_value() && !bad.caps.images);
+    bool named = false;
+    for (const std::string& n : bad.placement->notes)
+        if (n.find("the pack's vision tower is not served") != std::string::npos) named = true;
+    CHECK(named);
+    // (the tower's keys without its tensor: no tower in the pack, no fact, no note)
+    const sm::ModelSpec none = fam::describe_family(
+        config(write_pack(std::filesystem::path(pack).parent_path() / "vision_none", false, 16, 3), {0}));
+    CHECK(!none.vision.has_value() && !none.caps.images);
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -453,6 +529,7 @@ int main() {
     test_host_kv_fault();
     test_booking(pack);
     test_settings(pack);
+    test_vision(pack);
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);
