@@ -279,6 +279,7 @@ public:
     uint64_t arena_grow(uint64_t room);   // the arena grows back within room (pressure_regrow_fits bounds it)
     uint64_t arena_used() const { return st_ ? st_->arena_used_bytes() : 0; }
     uint64_t unified_free() const;   // the room under the footprint cap (the unified Broker's free bytes, D-046)
+    double gpu_at() const { return gpu_at_ms_; }
     uint64_t arena_given() const { return st_ ? st_->given_bytes() : 0; }   // MU-2: what the arena has given back
     uint64_t regrow_room() const;    // MU-2: what a regrow may take now (the cap less the footprint and the n-gram reserve)
     // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`; step: 0 decode, 1 prefill,
@@ -1671,13 +1672,11 @@ void stream_atexit() {
 }
 }  // namespace
 
-// The arena, once the rest is allocated (the MTP layer loads after init): what the GPU working set and the RAM leave
-// with SAGUARO_METAL_KEEP_FREE_GB kept for macOS (default: 7 GB, or 15% of the RAM when that is more - the M5 Max
-// froze with an 89 GB arena and 7 GB left beside a 50 GB n-gram table read through the file cache; mac_facts.hpp);
-// SAGUARO_METAL_ARENA_GB sets it.
-bool Window::stream_arena(std::string& err) {
-    const uint64_t phys = saguaro::mem::mac_phys_bytes();
-    const double gb = 1e9;
+// The host code's device copies of the weights go once, when the load is over: every large device allocation made so far.
+// The model host asks for it at the end of its load (window_load_done): the chats' memory, allocated after, is of the same kind.
+static void give_host_copies() {
+    static bool done = false;
+    if (std::exchange(done, true)) return;
     if (!(std::getenv("SAGUARO_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("SAGUARO_METAL_KEEP_HOST_WEIGHTS")) == "1")) {
         std::vector<void*> purged;
         const uint64_t g = strata::gpu::purge_device_allocations(32u << 20, &purged);
@@ -1687,6 +1686,16 @@ bool Window::stream_arena(std::string& err) {
         std::fprintf(stderr, "strata metal stream: %.2f GB of the host code's device weight copies given back (unused by the "
                              "Metal window)\n", g / 1e9);
     }
+}
+
+// The arena, once the rest is allocated (the MTP layer loads after init): what the GPU working set and the RAM leave
+// with SAGUARO_METAL_KEEP_FREE_GB kept for macOS (default: 7 GB, or 15% of the RAM when that is more - the M5 Max
+// froze with an 89 GB arena and 7 GB left beside a 50 GB n-gram table read through the file cache; mac_facts.hpp);
+// SAGUARO_METAL_ARENA_GB sets it.
+bool Window::stream_arena(std::string& err) {
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
+    const double gb = 1e9;
+    give_host_copies();
     const double used = (double) cx_->allocated();
     // what macOS gives now without paging anything out (arena_avail: free, purgeable, the clean file cache; not other
     // programs' inactive memory, freed only by compressing or swapping it) - mac_memory.hpp's page counts, the one sampler
@@ -4680,6 +4689,8 @@ bool window_mem_report(std::string& mem, int64_t* gap, std::string& line, uint64
     return true;
 }
 // MU-2 (the P3 exit): the armed regrow's figures - the arena's given bytes and the room a regrow may take now
+void window_load_done() { give_host_copies(); }
+double window_gpu_at() { return g_the_window != nullptr ? g_the_window->gpu_at() : 0; }
 uint64_t window_arena_given() {
     if (g_the_window == nullptr || !g_the_window->ready()) return 0;
     return g_the_window->arena_given();

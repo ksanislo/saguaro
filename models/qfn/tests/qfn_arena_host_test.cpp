@@ -29,7 +29,7 @@ struct Mac {
         o.pct = [this] { return 100 * free() / phys; };
         o.now_ms = [this] { return now; };
         o.level = [this] { return level; };
-        o.gpu_s = [this] { return gpu; };
+        o.gpu_at = [this] { return gpu; };
         o.phys = (uint64_t) phys;
         o.log = [](std::string_view) {};
         return o;
@@ -81,6 +81,7 @@ int main() {
         check(m.arena == 10 * GB, "the pressure thread only posts");
         m.now += 1000, m.gpu += 1, a.tick();
         check(m.arena < 10 * GB, "the next quiet moment gives");
+        check(a.short_of((uint64_t) (1 * GB)) == (uint64_t) (3 * GB - (10 * GB - m.arena)), "a chat right after: what macOS's ask freed counts, though macOS does not show it yet");
         const double at = m.arena;
         for (int i = 0; i < 30; ++i) m.now += 1000, m.gpu += 1, m.see(), a.tick();
         check(m.arena == at, "nothing comes back while the warning stands");

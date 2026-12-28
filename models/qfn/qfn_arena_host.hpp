@@ -27,7 +27,7 @@ public:
         std::function<bool(double& available, double& keep)> room;   // what macOS can give now, and what stays with it
         std::function<double()> pct, now_ms;                         // macOS's available share; a clock
         std::function<int()> level;                                  // 0 normal, 1 warn, 2 critical
-        std::function<double()> gpu_s;                               // the seconds of GPU work so far
+        std::function<double()> gpu_at;                              // when the last work on the GPU ended
         std::function<uint64_t(uint64_t)> held;                      // RAM held only to save work later, asked first
         uint64_t phys = 0;
         std::function<void(std::string_view)> log;
@@ -80,15 +80,15 @@ private:
             asks.swap(asks_);
         }
         if (!pressure_) return;
-        const double s = o_.gpu_s();
-        running_ = s != gpu_s_;
-        gpu_s_ = s;
+        const double at = o_.gpu_at();
+        running_ = at != gpu_at_;
+        gpu_at_ = at;
         if (!asks.empty()) (void) drain_.run_batch(asks);
         (void) drain_.tick(o_.now_ms());
     }
     saguaro::mem::UnifiedGiveDrain::Ops drain_ops() {
         saguaro::mem::UnifiedGiveDrain::Ops d;
-        d.give = [this](size_t n) { return (size_t) o_.give(n); };
+        d.give = [this](size_t n) { return (size_t) give_way(n); };   // (a chat asking next counts it too)
         d.regrow = [this](size_t n) { back_ += o_.grow(n); };
         d.arena_given = o_.given, d.cap_room = o_.cap_room, d.pct = o_.pct, d.level = o_.level, d.now_ms = o_.now_ms, d.phys = o_.phys;
         if (o_.held) d.held = [this](size_t n) { return (size_t) o_.held(n); };
@@ -102,7 +102,7 @@ private:
     Ops o_;
     bool pressure_, running_ = false;
     const Model::IdleChats* chats_ = nullptr;   // (while tick() runs)
-    double gpu_s_ = 0, gave_at_ = -1e18;
+    double gpu_at_ = 0, gave_at_ = -1e18;
     uint64_t gave_ = 0, back_ = 0;   // given in the last moments; come back and not booked yet
     std::mutex mu_;
     std::vector<saguaro::mem::PressureRequest> asks_;
