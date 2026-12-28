@@ -75,6 +75,44 @@ inline uint64_t expert_file_bytes(uint64_t max_blob) {
     return (uint64_t) kExpertCacheSlots * ((max_blob + experts::kPage - 1) / experts::kPage * experts::kPage);
 }
 
+// The expert pool's slot mechanics, host side (unit 3 step 3): what a give-way and a take-back do to one
+// layer's tables (Layer::h_slot / Layer::h_owner / Layer::n_res) - the engine's PoolMover (ling_model.cu) and
+// tests/ling_expert_tier_test.cpp both ride on these, so the decision and the tables move together.
+//
+// Giving an expert's slot back: false when the expert is not in a slot or the layer is at its floor (never
+// below a route's experts + 2 spares).  The table stays contiguous - the top slot's expert moves into the
+// freed one - and n_res shrinks by one.
+inline bool pool_drop_slot(std::vector<int>& h_slot, std::vector<int>& h_owner, int& n_res, int e, int floor_slots) {
+    if (n_res <= floor_slots || e < 0 || (size_t) e >= h_slot.size()) return false;
+    const int s = h_slot[(size_t) e];
+    if (s < 0 || s >= n_res) return false;
+    const int top = n_res - 1;
+    if (s != top) {
+        const int te = h_owner[(size_t) top];
+        if (te >= 0 && te < (int) h_slot.size()) {
+            h_slot[(size_t) te] = s;
+            h_owner[(size_t) s] = te;
+        }
+    }
+    h_slot[(size_t) e] = -1;
+    --n_res;
+    h_owner.resize(std::max<size_t>(1, (size_t) n_res), -1);
+    return true;
+}
+
+// Taking a slot for an expert: the slot's index (n_res - 1 after), or -1 when the expert already stands or
+// the table is at its capacity or the load's size.  h_owner grows to hold the slot.
+inline int pool_take_slot(std::vector<int>& h_slot, std::vector<int>& h_owner, int& n_res, int e, int capacity,
+                          int n_res_load) {
+    if (e < 0 || (size_t) e >= h_slot.size() || h_slot[(size_t) e] >= 0) return -1;
+    if (n_res >= capacity || n_res >= n_res_load) return -1;
+    h_owner.resize(std::max((size_t) n_res + 1, (size_t) n_res_load), -1);
+    h_slot[(size_t) e] = n_res;
+    h_owner[(size_t) n_res] = e;
+    ++n_res;
+    return n_res - 1;
+}
+
 // The experts' tiers behind one source: the RAM store (by expert, hottest first - host_blobs' place) and the
 // drive's read cache (the shards' place).  Every byte through OsHostMem, so the host's ledger sees it.
 class HostExpertTier {

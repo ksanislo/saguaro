@@ -31,6 +31,10 @@ namespace saguaro::mem {
 struct HostBook;   // (the host's RAM book: its ledger and its free RAM - model.hpp's BindInput::ram)
 }
 
+namespace saguaro::experts {
+class Residency;   // (the shared residency policy: where each expert lives - unit 3 step 3's give-way / take-back)
+}
+
 namespace ling {
 
 // The experts' tiers on the shared expert code (ling_expert_tier.hpp); the engine's half is unit 3's.
@@ -572,6 +576,7 @@ private:
     std::unique_ptr<hy4::Lane> lane_;
     std::vector<std::unique_ptr<sys::DirectGgufReader>> ssd_readers_;   // one a shard
     std::unique_ptr<HostExpertTier> tier_;   // (host_state: the experts' tiers on the shared expert code)
+    std::unique_ptr<saguaro::experts::Residency> res_;   // (host_state: the pool's give-way / take-back decided by the shared policy, unit 3 step 3)
     std::vector<Gpu> gpus_;
     std::vector<std::vector<bool>> p2p_mat_;
     std::vector<Layer> layers_;
@@ -686,6 +691,7 @@ private:
     bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
     static void graph_set_drop(Gpu::GraphSet& gs);
     size_t pool_take_gpu(Gpu& gp, size_t room);   // pool_give_gpu's way back
+    friend class PoolMover;   // (unit 3 step 3: the expert pool as experts::Residency's Mover - ling_model.cu)
     void graphs_off(Gpu& gp);                    // n_res is baked into captured launches - recapture next step
     void rope_apply_level(Gpu& gp, cudaStream_t s);  // write the current RopeLevel to gp.d_rope on s
     void rope_raise();                           // crossing: re-rotate the live rows, then level 1 everywhere
