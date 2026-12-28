@@ -1,119 +1,115 @@
-# REVIEW-RESULT - ik2-joined-144 (review of git diff 9e92f84f05..HEAD)
+# REVIEW-RESULT-ik2-pictures-144 - review of saguaro/q1-ik2-pictures-144 (unit 7: pictures)
 
-MERGE-WITH-NITS
+MERGE
 
-The five plan items are done and committed, each answered with file:line as the plan binds; the two code fixes
-(item 1's window gate + token-path fallback, item 4's drafting translation) are correct and tested where CPU tests
-can reach them, the extra stale-verify-window bug the reading found is fixed on both halves with fail-before proofs,
-the feature OFF is unchanged (every new path gated on a window being open or on `g_fast || g_off_dynamic`;
-`HOST_DEFAULT` stays False, serve/families/ik2.py:24; every ik2_main.cu change inside the hosted call path, the old
-program untouched), no generated file touched (serve/qfn_engine.py absent from the diff), no locks/threads/stdout
-interleaving in the new code (the engine additions run on the engine's call thread, one stream, nothing prints), no
-secrets, no paths outside the repo in code (the doc's one absolute path is the harness's own venv python), D-069
-clean, no test weakened (the two changed refusals in serve/test_ik2_host.py's `test_what_the_host_does_not_run_is_named`
-are the plan's item 4 itself - translated now, covered by the new `test_drafting_goes_as_the_host_asks_it`). I re-ran
-everything CPU-only here: the numbers all match the report. Three nits, none FIX-FIRST; two of them are about the
-report's/comment's claim to reproduce "the engine's own gate" exactly, which it does not.
+Reviewed `git diff 5ccbe782266ab1e364efa967f8bff4baf579b7cd..HEAD` (4 commits: 9ba9ebe390, 03bf02bc19,
+49c447141f, 6a54fd84ea) against PLAN-ik2-pictures-144.md and REPORT-ik2-pictures-144.md. I ran the CUDA build of
+the changed targets, the HIP `-fsyntax-only` check of the changed files and every test module the report names
+(myself, no GPU used); all green, figures matching the report.
 
-## Findings by severity
+Rules checked: D-031, D-069 (plans/arch-next/SPEC-saguaro.md is absent from this worktree; the two ids are the
+ones REVIEW-BRIEF.md and the diff name - D-031's vision-loan booking is verified done at
+app/model_host/host_plan.hpp:188 / host_main.cpp:492 `d.vision_loan_bytes = s.vision->peak_bytes`, fed by
+models/ik2/ik2_spec.hpp's vision fact; D-069: no runtime decision by a card product name anywhere in the diff -
+`kVisionLoan` is a fixed measurement figure from docs/INKLING2.md section 10, the same shape QFN's loan takes, and
+the encode's backend is decided per encode from the card's free VRAM, models/ik2/ik2_tower.cpp:105's `place`).
 
-### Medium (pre-existing, outside the plan's scope - not FIX-FIRST)
+## What I ran (here, no GPU touched)
 
-M1. `hosted_window`'s new gate omits `g_block`, which the gates it cites also carry. src/ik2/ik2_main.cu:18562
-(`const bool block = g_fast || g_off_dynamic;`) vs the engine's own use_block at ik2_main.cu:17837
-(`(g_fast || g_off_dynamic) && g_block && !need_logits`) and :10359 (`... && g_block && g_block_exact && ...`).
-`g_block` is false for SAGUARO_IK2_BLOCK=0 (ik2_main.cu:12687), when the load finds the window would change the
-answers under non-default `SAGUARO_IK2_EXPERT_MMA_SPLIT`/`_DOWN` (ik2_main.cu:12691-12696 - "the verify window would
-then change the answers"), and on a sub-sm_70 card without the Pascal block kernels (ik2_main.cu:12734). In those
-shapes a hosted verify window still runs `fast_block` (ik2_main.cu:18575) where the engine's own spec path would run
-`forward()`. Why this is not FIX-FIRST: pre-existing (before this branch `hosted_window` ran `fast_block` ungated -
-the branch strictly narrows it), the plan's item 1 asked about the drive shape (answered and fixed), the reachable
-triggers are hidden tuning env vars or a card class the load refuses anyway (Ampere-or-newer, ik2_main.cu's own
-header line), and the default shapes are byte-identical. But the comment at ik2_main.cu:18548-18549 and the report's
-"the engine's own gate - `g_fast || g_off_dynamic` - (:10359, :17837)" (REPORT:33-34) overstate what the gate
-reproduces; a follow-up should either add `g_block` to the gate or correct the claim.
-
-### Nits
-
-N1. docs/design/IK2-ON-HOST.md:253-254 cites "the sm_70-class refusal, ik2_main.cu:12680" - the block-path's
-sm-class gating is ik2_main.cu:12734-12746; :12680 is the `--drafting auto` measurement comment. Cosmetic.
-
-N2. REPORT-ik2-joined-144.md is committed with -f against ref/RULES.md's 12-28 line (REPORT-*.md normally not
-committed) - disclosed by the report itself (known gap 7), following the mm3-dspark precedent (38f1e8d3d2 N1): a
-manager action to `git rm --cached` it at merge, as with REPORT-mm3-dspark-144.md.
-
-### Observations (no action)
-
-- `run()`'s engine-error return (models/ik2/ik2_model.cpp:141) skips the `clear_window_meta` loop (:145), leaving a
-  stale `draft_meta` - harmless: a failed hosted call leaves the engine's tables unknown and the process must be
-  restarted (src/ik2/ik2_hosted_call.hpp's contract), and the stop path (`done < k*n`) breaks and clears.
-- `hosted_rollback` (src/ik2/ik2_main.cu:18417-18431) skips null recs per visit ("a conversation without the
-  records: nothing to undo") - right for the older layouts `window_meta` tolerates; `window_open(0, n, 0)` after a
-  pos-0 window rolls back through a zero `rec_old`, the same zeros `hosted_clear_convs` wrote - benign.
-- The report's citations spot-checked and holding: hosted_drop_all (ik2_main.cu:18104, called at :18210, :18300),
-  g_bgraph (:7822, captured at :8674, unreachable under the forced `g_graph = false`), drive's `g_off_want = false`
-  (:13001-13002) and `g_off_dynamic` (:13014-13015), `tab_blob` allocations (:14739-14742, :15314-15317), the old
-  program's load clearing the draft path (ik2_main.cu:12323-12324), NemoChonk's rollback-and-clear
-  (models/nemochonk/model/nc_model.cpp:1164-1170, :1215-1216), the host's drafter ask (runtime/sched/src/host_loop.cpp:174-176),
-  the near-end trim (host_loop.cpp:1845-1847), the draft line (host_loop.cpp:2325), `gives_way`
-  (app/model_host/host_main.cpp:535), the mtp probe (host_main.cpp:839-843), draft default 0 (host_main.cpp:101, :861),
-  the family's drafters and tp2 bind (models/ik2/ik2_model.cpp:23-25, :36-39, :297-303), the `mtp_pack`/`draft`
-  config keys (serve/model_host.py:57-58, :76).
-- The doc's card-test list matches the programs' real CLIs: `ik2_card_test` takes every flag the list uses
-  (--pack/--tokens/--gen/--chats/--slots/--max-context/--give/--ram-grant, models/ik2/tests/ik2_card_test.cpp:41-59)
-  and prints the `generated:` / `free now ... first figure ...` lines it expects (ik2_card_test.cpp:186, :212);
-  the targets exist (models/ik2/CMakeLists.txt:40, CMakeLists.txt:2270, :2280) and tools/ik2/t4_check.sh is there.
-- Fail-before artifacts present (scratch/failbefore, scratch/fb2, scratch/fb3) and the base files carry no
-  `window_open` / `window_meta` and do raise "the model host does not draft yet" (verified against 9e92f84f05).
-
-## What I re-ran myself (CPU/compile only - no GPU binary, no engine, no nvidia-smi load)
-
-- CUDA: `cmake --build scratch/build-cuda -j6 --target ik2_engine ik2_model saguaro-ik2` at HEAD (existing cache:
-  nvcc /usr/local/cuda-13.1/bin/nvcc, sm_75, MAYA_ENABLE_CUDA=ON, SAGUARO_HOST_IK2=ON) - rc 0, 0 errors, only the
-  pre-existing #177-D / #128-D warnings (scratch/review_cuda_build.log). `ik2_engine` carries SAGUARO_IK2_HOSTED=1
-  (CMakeLists.txt:2262), so the changed hosted code compiled.
-- HIP: `scratch/hip_check.py --reuse` (the one-time configure's 753-entry database: rocm-7.1-syntax +
-  llama.cpp-3cf03257, gfx1201 - scratch/hip-syntax/configure.log checked) - `src/ik2/ik2_main.cu` as-is OK and with
-  -DSAGUARO_IK2_HOSTED=1 OK on every database entry, `models/ik2/ik2_model.cpp` OK (its entry carries
-  -DIK2_MODEL_ENGINE=1, so the changed `run()` is covered); rc 0 (scratch/review_hip_check.log). The tool's 668-file
-  sweep was NOT run (the integration runs it once). **No HIP part**: models/ik2/tests/ik2_host_test.cpp,
-  models/ik2/tests/ik2_hosted_call_test.cpp (CPU-only tests, no database entries), serve/families/ik2.py,
-  serve/test_ik2_host.py, docs/design/IK2-ON-HOST.md.
-- CPU tests, one at a time, all matching the report's figures: `ik2_host_test` 352 checks / 0 failed;
-  `ik2_hosted_call_test` 18 / 0; `ik2_store_test` 29 / 0; `ik2_lookup_test` 126 / 0; `serve.test_ik2_host` 10 tests
-  OK; `tools/check_env_ban.py` clean (3200 reads, all in the allowlist); `serve.test_legacy_env_warn` +
-  `tools.test_settings_doc` 23 tests OK. (The four C++ binaries rebuilt first from HEAD, rc 0.)
+- CUDA build (nvcc /usr/local/cuda-13.1, sm_75, `-DSAGUARO_HOST_IK2=ON`,
+  `-DMAYA_GGML_DIR=/data/llm/toolchains/llama.cpp-3cf03257`, `-j6`): targets `ik2_engine`, `ik2_model`,
+  `saguaro-ik2` (the three the changed files - src/ik2/ik2_main.cu, models/ik2/* - belong to) build, rc 0, only the
+  pre-existing #128-D/#177-D warnings. Matches the report.
+- HIP `-fsyntax-only` (tools/hip_syntax_check.py's configure, rocm-7.1-syntax + llama.cpp-3cf03257, gfx1201, over
+  the changed files' own compile_commands.json entries): `src/ik2/ik2_main.cu` (both database entries, with and
+  without `-DSAGUARO_IK2_HOSTED=1`), `models/ik2/ik2_model.cpp`, `models/ik2/ik2_tower.cpp` - all clean. The
+  753-entry sweep was not run (ref/RULES.md: the integration's). Files with no HIP part: none - every changed
+  .cu/.cpp carries a HIP entry.
+- CPU tests (scratch/build-cpu, `-DMAYA_ENABLE_CUDA=OFF`, TMPDIR inside the worktree, one module at a time):
+  `ik2_host_test` 365/0, `ik2_tower_test` 18/0, `ik2_hosted_call_test` 18/0, `ik2_store_test` 29/0,
+  `ik2_lookup_test` 126/0; `serve.test_ik2_pictures` 16 OK, `serve.test_ik2_host` 11 OK; regressions
+  `serve.test_nemochonk_pictures` 20 OK, `serve.test_glimmer_pictures` 18 OK, `serve.test_inkling2_frontend`
+  46 OK (1 skip, as before), `serve.test_model_host` 68 OK (59 skips, as before), `serve.test_preprocess` 11 OK,
+  `serve.test_families` 1 OK. Every figure matches REPORT-ik2-pictures-144.md.
 
 ## Plan conformance
 
-| # | Plan item (PLAN-ik2-joined-144.md) | Status |
-|---|---|---|
-| 1 | hosted_window + fast_block under SAGUARO_IK2_HOST_DRIVE: answered (neither - a null table; the drive's miss path does not serve it) and fixed (the engine's own gate + the token-path fallback) | done - 61082e65c8 (with M1's note: the gate stops short of `g_block`, pre-existing) |
-| 2 | hosted_window after a give/take: answered (nothing to fix - hosted_drop_all, g_bgraph never captured, host_recs, off_tables rebuild) | done - answered in REPORT-ik2-joined-144.md:41-51, citations verified |
-| 3 | DSpark drafter's memory and the verify window's buffers; may the give-way take the drafter's experts: answered (booked once either way, DRAFT-3; the give-way cannot) | done - answered in REPORT-ik2-joined-144.md:53-70, ik2_spec.hpp:30-33/:157-171/:275-278/:310-325 verified |
-| 4 | serve/families/ik2.py: translate --drafting/--draft/--spec, refuse only what the host does not do; the old program's default stays | done - 6f8b182fbd, serve/families/ik2.py:197-243, tested (serve/test_ik2_host.py's new test, fail-before shown) |
-| 5 | docs/design/IK2-ON-HOST.md: every unit's state + ONE ordered card-test list (one T4 first) with commands and expected results | done - 4c3bf201b6; the list's commands/flags/outputs checked against the real programs (above); the never-written REPORT-ik2-server-144.md disclosed and reconstructed from unit 9's commits |
-| - | "Commit per step, REPORT-ik2-joined-144.md: answers, done / not done (honest), known gaps" | done - per-step commits 61082e65c8 / 378ce1c36c / 6f8b182fbd / 4c3bf201b6, the report at 4d8b2df43b (-f, its own gap 7 discloses it) |
-| - | "CPU build and tests, CUDA + HIP compile of the changed files; NO card, no model start" | done and re-verified here (above); the card list is left to the manager |
-| - | "The old program keeps working unchanged and stays the default" + quote how nemochonk does it | done - HOST_DEFAULT False (serve/families/ik2.py:24), every engine change inside the hosted path; the NemoChonk quotes (nc_model.cpp:1164-1170, :1215-1216) verified line for line |
-| + | (beyond the plan) the stale-verify-window rollback fix, both halves, each with a test that fails without it | done - 61082e65c8 (window_open, hosted_rollback on every path) + 378ce1c36c (run() reads/clears draft_meta); CPU tests at both halves, fail-before proofs present; the end-to-end interleave needs the card (the report's gap 5, honest) |
+| # | PLAN item | State |
+|---|-----------|-------|
+| 1 | The tower behind vision::Tower with its memory booked in the plan | done (9ba9ebe390): models/ik2/ik2_tower.{hpp,cpp}, `kVisionLoan`/`kPictureTokens` in models/ik2/ik2_spec.hpp's `describe`, booked at host_plan.hpp:188 / host_main.cpp:492 |
+| 2 | The picture's rows at the prompt's place, the picture keys (Request::img_keys) with them | done (03bf02bc19): `Row::pics` + `hosted_seat` (src/ik2/ik2_main.cu:18440), prefill's intersect-and-seat (models/ik2/ik2_model.cpp:167-200); the keys ride the generic host-pictures-141 branch (serve/server.py:7102-7111), which family `ik2` now selects (serve/server.py:7093-7096) |
+| 3 | serve/families/ik2.py: pictures through, no longer refused | done (49c447141f): the refusal removed, the "vision" entry translated to `mmproj` + `vision_exe` (serve/families/ik2.py:191-208), serve/families/ik2_vision.py new |
+| 4 | A picture that does not fit ends that request alone | done (verified, no code needed; recorded in 6a54fd84ea): host_loop.cpp:940-941's `fail(..., false)` for the encode and pic_build refusals, :617-629's admission refusals, prefill's refusals as every prefill failure (:1159), the family's own matching (ik2_model.cpp) as the safety net in either mis-size direction |
+| - | Tests on the fake card, one that fails without the change | done: `ik2_tower_test` cannot build on the base (ik2_tower.hpp is new); `ik2_host_test`'s six prefill checks fail on the base (it refused every picture - "not bound" / the GENI words vs the base's "pictures are not on the host path yet") |
+| - | Commit per step; state in docs/design/IK2-ON-HOST.md; REPORT with done/not-done, memory booked, exact card test commands (one T4 first), known gaps | done: four commits, one per step; the design doc's tables/refusal list/unit-7 row/card step 11 updated (6a54fd84ea); the report carries all four |
+| - | Ken: a REAL port on the shared code, the old program's loop never called or wrapped, the old program unchanged and the default, the precedent quoted | done: `Ik2Tower` drives the external reader over `glimmer::vision::VisionProc` - the QFN shape, quoted (qfn_tower.cpp:169's retry, qfn_model.cpp:94's bind order, qfn_spec.hpp:519's fact); src/ik2's GENI loop untouched; `HOST_DEFAULT` still False (serve/families/ik2.py:24) |
 
-No required item missing or deferred; no test changed from "answered" to refused or weakened.
+Nothing missing, nothing deferred by the coder. The one deviation from the plan's letter - the port follows QFN's
+external-reader tower rather than "MiniMax's pictures ... the nearest example" (mm3_tower's in-pack tower) - is
+justified in the report and code (Inkling 2's reader reads its pictures from the mmproj alone,
+tools/vision/maya_vision.cpp:152; the in-pack shape does not fit), the plan's binding items are the four numbered
+ones, and the vision::Tower seat is MiniMax's seat. Not a missing item.
 
-Rules checked: D-069 (no new card-product-name decision - the T4 mentions are the plan's own ordered-list
-requirement and a quoted historical figure; no code gates on a product name); SPEC-saguaro.md absent in this
-worktree (verified - no plans/ tree), so "none touched" for it; ref/RULES.md 12-28 noted (N2). tools/review_lint.py: OK.
+## Findings
 
-## GPU tests left to the manager (I ran none - no card)
+### Correctness
 
-The ONE ordered list, docs/design/IK2-ON-HOST.md "The card tests, in order (one T4 first)" - ten steps with
-commands and expected results. The two that are the first exercise of this job's fixes: step 5 (drive ON forces the
-cache path, so every verify window runs through the new token-path fallback - M1's shapes should be watched there)
-and step 7's two-chats case (a width-1 step between two windows - the rollback and the window clear, end to end).
-Then steps 8-10 (DSpark, the pair, the server unit) and `HOST_DEFAULT` flips last, per the doc.
+- The seat path is sound. `CallGate::call` (src/ik2/ik2_hosted_call.hpp:72-86) is synchronous and one call at a
+  time, so prefill's local `pics` vector outlives the engine's read of it; `hosted_seat` copies the rows into
+  `g_img` (ik2_main.cu:18440-18455) in the GENI path's own `Pictures` shape, `row_at` indexed by the absolute
+  positions `place_pictures` (:2446) and the single-token guards (:10168, :10348, :10363) read - the same
+  positions `forward` passes as `pos0`. A width-1 prefill row can never take the `hosted_par` route (it needs
+  `rows.size() > 1`, ik2_main.cu:18678), and every decode route (`hosted_par`, `hosted_window`) clears `g_img`
+  first, so no stale span is readable; `hosted_row` re-seats per row, so a text read clears.
+- prefill's matching (ik2_model.cpp:167-200) is the GENI path's own, in both directions: too many rows for the
+  span is caught by the image-token check, too few by `seen != seated`; the width is the model's; the offsets
+  (`p.rows + (a - p.pos)`) and the chunk intersection are right.
+- The tower (ik2_tower.cpp) is a faithful mirror of QfnTower's lifecycle: one mutex `mu_`, no nested acquire
+  (`encode` holds it; `encode_once`'s `stop_locked`/`start` run under it; `release_idle` try-locks; the
+  destructor locks once), the READY width checked against the model's (:141), the reader's ERR said by its own
+  words (:204-206), the BMP writer correct (54-byte header, 24bpp, bottom-up, BGR swap, :39-58).
+- Behaviour with the feature OFF is unchanged: `HOST_DEFAULT` stays False; the `to_host` translation only runs
+  with the switch on; `describe` adds the vision fact only when the config names an mmproj; `bind` builds the
+  tower only then; `prefill` with no pictures runs exactly as before; in the engine the hosted path's `g_img`
+  was always empty (pictures were refused), and `hosted_seat` with no pics leaves it empty - the same state.
+  `serve/qfn_engine.py` (the generated file) is untouched (0 lines in the diff).
+- No paths outside the repo, no secrets in the diff.
 
-REVIEW-RESULT.md the only file written and committed (named-path add); no code edited, no GPU test binary run, no
-engine, no nvidia-smi load; worktree-contained (the brief's own toolchain paths for the HIP database excepted),
-scratch/ for every log; relative paths only; no cd, no git stash, no pkill -f/pgrep -f; no sub-agents; tests one at
-a time, the plan's and the report's own; no Co-Authored-By/Claude-Session/Assisted-by lines; no git add -A; nothing
-pushed (the manager's job).
+### Nits (no fix required)
+
+1. A failed GPU encode retries on the CPU twice: once inside `Ik2Tower::encode` (ik2_tower.cpp:162-167) and
+   once more by the shared `HostLoop::run_tower` (host_loop.cpp:1390-1399). The third attempt repeats a CPU
+   attempt that already failed - wasteful but harmless, and the shape is exactly QFN's through the same shared
+   code (qfn_tower.cpp:169-178); fixing it would change shared host_loop behaviour, not this branch's.
+2. `describe` books `kVisionLoan` whenever the config names an mmproj, while `Ik2Tower::peak_bytes()` returns 0
+   when its config's `gpu` is false (ik2_tower.cpp/hpp) - an over-book, never an under-book, and unreachable
+   from the server path (to_host deliberately does not carry the encoder's "gpu" over, serve/families/ik2.py's
+   note). The ik2_host_test check ("a tower the config keeps off the card lends nothing") documents the intent.
+3. `hosted_seat` sizes `g_img.row_at` to the last absolute position + n (ik2_main.cu:18447) - bounded by the
+   context, fine, just larger than the GENI path's prompt-sized vector.
+
+### Tests
+
+- The tests exercise the change: `ik2_tower_test` drives the real `Ik2Tower` over the fake reader (the IMG1 blob
+  out, the SVE1 records joined in prompt order - the fake's rows say which picture each is - the ERR words, the
+  READY width refusal, set_gpu/release/release_idle's lifecycle, the restart); `ik2_host_test`'s six new prefill
+  checks cover the valid set and each refusal by name; `serve.test_ik2_pictures` checks the geometry readings,
+  the budget, `span()` against the tower's arithmetic done by hand, and `Service.prepare` end to end over the
+  pack's own template. None of the changed assertions is weakened; `test_ik2_host.py`'s replaced refusal test is
+  the feature itself (refusal -> translation), the reverse direction the brief singles out.
+
+## GPU tests left to the manager (none ran here - no card, no engine started)
+
+The plan's card-test list (docs/design/IK2-ON-HOST.md step 11, REPORT-ik2-pictures-144.md's "The card tests"):
+
+1. `python tools/vision/inkling2v_patch.py third_party/llama.cpp` (the pin is not checked out in this worktree),
+   then build `maya-vision` (tools/vision, `-DMAYA_VISION_CUDA=ON`, sm_75, `-j6`).
+2. `SAGUARO_IK2_HOST=1 ... -m serve.server --config ik2-mini.json --port 18977` + the one picture request
+   (docs/INKLING2.md:424's config): the answer names what is in the picture, the load books the 1290 MiB loan
+   (D-031), the announcement carries `images=1`; then the same request through the old program (no switch) gives
+   the same answer - one T4 first.
+3. `tools/card_tests/picture_beside.py --url http://127.0.0.1:18977` (checks #35/#36/#37: the picture beside
+   other requests, the resume past a picture, the idle stop under load), and a refused picture ends that request
+   alone with the conversation staying.
+
+`HOST_DEFAULT` stays off until those pass (the plan's rule). The full HIP 753-entry sweep is the integration's.
