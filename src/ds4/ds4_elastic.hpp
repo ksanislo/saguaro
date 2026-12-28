@@ -322,6 +322,25 @@ struct Pool {
         std::vector<uint64_t> h;
     };
     std::vector<Tail> tails;   // [device index] (va 0: a plain allocation, nothing taken)
+    // (DS4_HOST_GIVE_WAY unit 2 step 4) the tail goes whole: its granules unmapped and released, its
+    // reservation freed, the record reset - the device's free memory follows back.  tail_alloc's second call
+    // for one device (the retry re-places after a cleared take) drops the tail it replaces first, or the
+    // second call overwrites the first's books (t.bytes, t.va, t.h.assign) and leaks both; the retry's undo
+    // drops the attempt's tails so the re-placement runs against the memory it started from.  (Granules
+    // already given to the free list - t.h[i] == 0, counted in taken_in - stand: they are the pool's now and
+    // the books follow them; the retry clears the take before re-placing, so at load's tail_alloc none has
+    // been given.)
+    void tail_drop(int di) {
+        if (di < 0 || (size_t) di >= tails.size()) return;
+        Tail& t = tails[(size_t) di];
+        for (size_t i = 0; i < t.h.size(); ++i)
+            if (t.h[i] != 0) {
+                be->vmm_unmap(ids[(size_t) di], (void*) (t.va + i * gran), gran);
+                be->vmm_release(t.h[i]);
+            }
+        if (t.va != 0) be->vmm_addr_free((void*) t.va, t.bytes);
+        t = Tail{};
+    }
     // device di's tail: `bytes` of address space, every granule backed and zeroed (null: no memory / no address
     // space).  ONE grant over the whole tail - every granule stands mapped and the run starts at the reservation's
     // own base (the backend's vmm_set_access: CUDA the whole span, HIP hy4's G16 from the base) - then the whole
@@ -329,22 +348,8 @@ struct Pool {
     // cudaDeviceSynchronize added).
     uint8_t* tail_alloc(int di, size_t bytes) {
         if (tails.size() < ids.size()) tails.resize(ids.size());
+        tail_drop(di);
         Tail& t = tails[(size_t) di];
-        // (DS4_HOST_GIVE_WAY unit 2 step 4: the placement may call this a second time for one device - the
-        // retry re-places after a cleared take - so a tail that stands goes first: its granules unmapped and
-        // released, its reservation freed.  Without it the second call overwrites the first's books (t.bytes,
-        // t.va, t.h.assign) and leaks the first's granules and address space.  Granules already given to the
-        // free list (t.h[i] == 0, counted in taken_in) stand: they are the pool's now and the books follow
-        // them; the retry clears the take before re-placing, so at load's tail_alloc none has been given.)
-        if (t.va != 0 || !t.h.empty()) {
-            for (size_t i = 0; i < t.h.size(); ++i)
-                if (t.h[i] != 0) {
-                    be->vmm_unmap(ids[(size_t) di], (void*) (t.va + i * gran), gran);
-                    be->vmm_release(t.h[i]);
-                }
-            if (t.va != 0) be->vmm_addr_free((void*) t.va, t.bytes);
-            t = Tail{};
-        }
         t.bytes = up(bytes);
         void* va = nullptr;
         if (be->vmm_reserve(ids[(size_t) di], t.bytes, gran, &va) != saguaro::mem::BackendError::ok || va == nullptr) {
