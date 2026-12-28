@@ -93,8 +93,6 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
     const bool opened = h.open(path, g, err, plenty, ram.book.ledger);
     expect(opened, err.c_str());
     if ((int) h.layers().size() != g.c.n_layer) return expect(false, "a layer each");
-    std::ifstream in(path, std::ios::binary);
-    const std::vector<char> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto src = saguaro::artifact::GgufSource::create(path, err);
     bool same = true, pages = true;
     uint64_t bytes = 0;
@@ -106,8 +104,10 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
             for (const auto& t : src->tensors()) {
                 if (t.name != "blk." + std::to_string(l) + ".ffn_" + role + "_exps.weight") continue;
                 const size_t one = (size_t) fam::tensor_bytes(t) / g.c.E;
+                saguaro::artifact::MappedView v;
+                expect(src->map(t, v), "the reader maps the tensor");
                 for (int e = 0; e < g.c.E; ++e)
-                    same = same && !std::memcmp(x.base + (size_t) e * x.stride + at, file.data() + t.offset + (size_t) e * one, one);
+                    same = same && !std::memcmp(x.base + (size_t) e * x.stride + at, v.at((size_t) e * one), one);
                 at += one;
             }
         expect(at == x.bytes, "an expert's bytes are its tensors' parts");
@@ -136,15 +136,15 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
 // (the same reading check_experts does against the store)
 static std::vector<uint8_t> file_expert(const std::string& path, const fam::Geometry& g, int l, int e, std::string& err) {
     std::vector<uint8_t> out;
-    std::ifstream in(path, std::ios::binary);
-    const std::vector<char> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto src = saguaro::artifact::GgufSource::create(path, err);
     if (!src) return out;
     for (const char* role : {"gate_up", "down"})
         for (const auto& t : src->tensors()) {
             if (t.name != "blk." + std::to_string(l) + ".ffn_" + role + "_exps.weight") continue;
             const size_t one = (size_t) fam::tensor_bytes(t) / g.c.E;
-            const uint8_t* p = (const uint8_t*) file.data() + t.offset + (size_t) e * one;
+            saguaro::artifact::MappedView v;
+            if (!src->map(t, v)) return out;
+            const uint8_t* p = v.at((size_t) e * one);
             out.insert(out.end(), p, p + one);
         }
     return out;

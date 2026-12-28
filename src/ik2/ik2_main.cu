@@ -363,7 +363,7 @@ struct Layer {
     // the experts: types, bytes an expert, host blocks, scales (host)
     int ty[3];
     size_t eb[3];            // bytes of a role's part of an expert
-    size_t stride[3];        // bytes between two experts' parts in host[r] (eb, or 2 eb in a fused gate_up, or slot_bytes)
+    size_t stride[3];        // bytes between two experts' parts in host[r] (eb, 2 eb in a fused gate_up, slot_bytes, or the host store's: more)
     const uint8_t* host[3];
     bool host_contig = false;
     size_t slot_bytes = 0;
@@ -4480,7 +4480,7 @@ void peer_fetch(const Model& M, int l, TwoGpu& T, const uint8_t** blob, const in
         CU(cudaStreamWaitEvent(T.s, T.ev_ad, 0));
         T.apend = false;
     }
-    k::off_peer_plan(blob, top, M.c.K, l * M.c.E, g_offs.host[l], Ly.slot_bytes, T.stage[g_offs.pool[l]], T.fl, T.cnt,
+    k::off_peer_plan(blob, top, M.c.K, l * M.c.E, g_offs.host[l], Ly.stride[0], T.stage[g_offs.pool[l]], T.fl, T.cnt,
                      kFetchHere, T.s);
     k::off_fetch_copy(T.fl, Ly.slot_bytes, g_offs.blocks, T.s);
     const int nl = g_ahead.nl;   // (the look-ahead: its share of the next visit's likely misses, after its own copies)
@@ -4508,7 +4508,7 @@ void part_one(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, const ui
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     const PartState::Lay& P = g_mpart.lay[l];
-    k::off_part_plan(blob, top, c.K, c.n_layer * c.E + l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, G.fl,
+    k::off_part_plan(blob, top, c.K, c.n_layer * c.E + l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st, G.fl,
                      G.cnt, kFetchHere, G.pblob, P.bytes, s, d ? nullptr : g_offs.stage[g_offs.pool[l]].tag);
     CU(cudaEventRecord(G.ev_pl, s));
     CU(cudaStreamWaitEvent(G.cs, G.ev_pl, 0));
@@ -4536,7 +4536,7 @@ void part_ahead(const Model& M, int d, PartGpu& G, const uint8_t* const* tab_n, 
     if (cap <= 0) return;
     CU(cudaStreamWaitEvent(G.cs, g_ahead.ev_top, 0));
     k::off_ahead_plan(tab_n, kFetchHere, pred, g_ahead.n, c.n_layer * c.E + nl * c.E, g_offs.host[nl],
-                      g_offs.tab ? 0 : Ln.slot_bytes, sn, fl, G.cnt, cap, G.cs);
+                      g_offs.tab ? 0 : Ln.stride[0], sn, fl, G.cnt, cap, G.cs);
     CU(cudaEventRecord(ev, G.cs));
     pend = true;
     k::off_fetch_copy_part(fl, g_mpart.lay[nl].part[d], g_mpart.blocks, G.cs);
@@ -5638,7 +5638,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         if (g_off) {   // (the offload path: the picks the tier does not hold copied into staging, their slots filled)
             const auto& st = g_offs.stage[g_offs.pool[l]];
             if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
-                k::off_lane_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
+                k::off_lane_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st, g_offs.fl, g_offs.cnt,
                                  g_offs.heat, g_offs.cost, g_offs.fmt[l], W.xq, C, W.sg, W.su, l, g_offs.job_d,
                                  g_offs.ls, g_offs.cls, g_s, g_two.on);
                 k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
@@ -5653,7 +5653,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             }
             if (g_mpart.on) {   // (SAGUARO_IK2_PART: the misses in parts on every GPU - part_one / part_two, the rows taken)
                 const int Cd = g_mpart.Cd;
-                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st,
+                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st,
                                   g_offs.fl, g_offs.cnt, g_offs.heat, g_s);   // (the heat and the counts: no copy here)
                 if (g_ahead.pend) {   // (the look-ahead's plan for this visit done before this one's)
                     CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
@@ -5701,7 +5701,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
                 }
             } else {
-                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl,
+                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st, g_offs.fl,
                                   g_offs.cnt,
                                   g_offs.heat, g_s);
 #ifdef MAYA_USE_SYCL
@@ -5713,7 +5713,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         const int cap = ahead_cap(sn, c.K);
                         if (cap > 0) {
                             k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n,
-                                              g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.slot_bytes, sn,
+                                              g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.stride[0], sn,
                                               g_ahead.fl, g_offs.cnt, cap, g_s);
                             sb_ahead = Ln.slot_bytes;
                         }
@@ -5733,7 +5733,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         CU(cudaEventRecord(g_ahead.ev_f, g_s));
                         CU(cudaStreamWaitEvent(g_ahead.s, g_ahead.ev_f, 0));
                         k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n, nl * c.E,
-                                          g_offs.host[nl], g_offs.tab ? 0 : Ln.slot_bytes, sn, g_ahead.fl, g_offs.cnt, cap,
+                                          g_offs.host[nl], g_offs.tab ? 0 : Ln.stride[0], sn, g_ahead.fl, g_offs.cnt, cap,
                                           g_ahead.s);
 #ifdef MAYA_USE_SYCL
                         if (g_ahead.host) {
@@ -6462,7 +6462,7 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
         hf.n = n;
         const k::OffStage& st = f ? g_peer[f - 1].stage[pool] : g_offs.stage[pool];
         for (int j = 0; j < n; ++j) {
-            hf.src[j] = g_offs.host[lm] + (size_t) ex[((size_t) f * n + j) % ex.size()] * Lm.slot_bytes;
+            hf.src[j] = g_offs.host[lm] + (size_t) ex[((size_t) f * n + j) % ex.size()] * Lm.stride[0];
             hf.dst[j] = st.data + (size_t) j * st.sb;
         }
         CU(cudaMemcpy(f ? g_peer[f - 1].fl : g_offs.fl, &hf, sizeof hf, cudaMemcpyHostToDevice));
@@ -7002,7 +7002,7 @@ void wl_verify(Model& M) {
         const int e = sl.key % c.E;
         a.resize(Ly.slot_bytes), b.resize(Ly.slot_bytes);
         CU(cudaMemcpy(a.data(), g_wl.reg[sl.reg].p + sl.lo, Ly.slot_bytes, cudaMemcpyDeviceToHost));
-        if (Ly.host_contig) std::memcpy(b.data(), Ly.host[0] + (size_t) e * Ly.slot_bytes, Ly.slot_bytes);
+        if (Ly.host_contig) std::memcpy(b.data(), Ly.host[0] + (size_t) e * Ly.stride[0], Ly.slot_bytes);
         else {
             size_t off = 0;
             for (int r = 0; r < 3; ++r) std::memcpy(b.data() + off, Ly.host[r] + (size_t) e * Ly.stride[r], Ly.eb[r]), off += Ly.eb[r];
@@ -7560,7 +7560,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     std::vector<ik2::lane::LayerW> lw(c.n_layer);
     for (int l = 0; l < c.n_layer; ++l) {
         const Layer& Ly = M.L[l];
-        lw[l] = {Ly.host[0], Ly.slot_bytes, Ly.eb[0], Ly.eb[0] + Ly.eb[1], Ly.ty[0], Ly.ty[2], g_offs.fmt[l]};
+        lw[l] = {Ly.host[0], Ly.stride[0], Ly.eb[0], Ly.eb[0] + Ly.eb[1], Ly.ty[0], Ly.ty[2], g_offs.fmt[l]};
     }
     g_offs.cost = dalloc<k::LaneCost>(1);
     g_offs.ls = dalloc<k::LaneState>(1);
@@ -7669,7 +7669,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         fh.n = std::min(8, st.n);
         std::vector<const uint8_t*> slots(fh.n);
         for (int i = 0; i < fh.n; ++i) {
-            fh.src[i] = g_offs.tab ? g_offs.htab_h[(size_t) l * c.E + ex[i]] : g_offs.host[l] + (size_t) ex[i] * Ly.slot_bytes;
+            fh.src[i] = g_offs.tab ? g_offs.htab_h[(size_t) l * c.E + ex[i]] : g_offs.host[l] + (size_t) ex[i] * Ly.stride[0];
             fh.dst[i] = st.data + (size_t) i * st.sb;
             slots[i] = fh.dst[i];
         }
@@ -8053,7 +8053,7 @@ void part_win_plan(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, con
     const PartState::Lay& P = g_mpart.lay[l];
     const int q = g_offs.pool[l];
     k::off_part_plan_win(blob, n, row, k::kGroupMax, top, S, c.n_layer * c.E + l * c.E, g_offs.host[l],
-                         g_offs.tab ? 0 : Ly.slot_bytes, G.st[q], G.flw, kPartWinFl, G.cnt, kFetchHere, G.pwblob,
+                         g_offs.tab ? 0 : Ly.stride[0], G.st[q], G.flw, kPartWinFl, G.cnt, kFetchHere, G.pwblob,
                          P.bytes, g_mpart.wcap[q], d ? nullptr : g_offs.stage[q].tag, s);
     CU(cudaEventRecord(G.ev_pl, s));
     CU(cudaStreamWaitEvent(G.cs, G.ev_pl, 0));
