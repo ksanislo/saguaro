@@ -5,6 +5,7 @@
 // (ling-draft-144 step 3): the widths, the sampling and the acceptance are the host's.
 #include "ling/ling_host.hpp"
 
+#include "ling/ling_draft.hpp"
 #include "ling/ling_spec.hpp"
 #include "ling/ling_window.hpp"
 #include "ling_model.hpp"
@@ -74,6 +75,12 @@ public:
             else if (shape_.drafter)
                 std::fprintf(stderr, "[ling] the pack carries the MTP block but the engine did not load it: no drafts\n");
             vocab_ = engine_->cfg().vocab;
+            if (shape_.drafter) drafter_ = std::make_unique<LingDrafter>([this](const spec::DraftReq& r, int max,
+                                                                                 std::vector<int>& tokens,
+                                                                                 std::vector<float>& q, std::string& err) {
+                return draft_row(r, max, tokens, q, err);
+            },
+                                                                         max_drafts());
             return {};
         } catch (const std::exception& e) {
             engine_.reset();
@@ -139,6 +146,8 @@ public:
         }
         return {};
     }
+
+    spec::ModelDrafter* drafter() override { return drafter_.get(); }
 
     // Two or more cards take turns on a chunk's blocks: enough of them that the later cards are not idle.
     int read_chunk() const override { return shape_.devices.size() > 1 ? shape_.chunk * 2 * (int) shape_.devices.size() : shape_.chunk; }
@@ -259,6 +268,36 @@ private:
         }
     }
 
+    // One row's drafts (the drafter's seam): the row's state bound, the engine's mtp_draft over its book, the
+    // drafts and their probabilities out.  False: this row drafts nothing and the answer goes on.
+    bool draft_row(const spec::DraftReq& req, int max, std::vector<int>& tokens, std::vector<float>& q, std::string& err) {
+        try {
+            if (!engine_ || !engine_->has_mtp()) {
+                err = "the MTP block is not loaded";
+                return false;
+            }
+            // (the drafts' rows stand past the conversation's length: the region must hold them)
+            if (index_.mtp_kv >= 0 && (int64_t) req.row.kv.parts[(size_t) index_.mtp_kv].vram.cells < req.row.pos + max + 1) {
+                err = "the drafter's K/V region is short for the drafts";
+                return false;
+            }
+            Bound b;
+            if (const Status s = bind_row(req.row, 1, b); !s.ok) {
+                err = s.message;
+                return false;
+            }
+            std::vector<float> confs;
+            engine_->mtp_draft(req.anchor, (int) req.row.pos, max, 0.0f, tokens, confs);
+            engine_->host_sync();
+            unbind(b);
+            q.assign(confs.begin(), confs.end());
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+
     // The engine's logits row into the host's window, complete on return.
     void copy_logits(const float* lg, const sample::LogitsWindow& w, int row, int cell) {
         if (!lg || !w.rows || row >= w.n_rows || cell >= w.width || w.vocab < vocab_)
@@ -277,6 +316,7 @@ private:
     int vocab_ = 0;
     const std::atomic<bool>* stop_ = nullptr;
     std::unique_ptr<::ling::Model> engine_;
+    std::unique_ptr<LingDrafter> drafter_;
     WindowLog log_;
     std::vector<SeqView> views_;
     std::unordered_map<uint64_t, ::ling::Model::MtpBook> books_;
