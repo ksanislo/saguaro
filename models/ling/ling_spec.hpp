@@ -59,12 +59,12 @@ inline bool shared_step_on() {
 
 // (ling-batch-144 step 3) The host's turn figure for reads beside answers (Model::read_turn_ms): a read call of
 // about this many milliseconds' tokens, then decoding of its own time (host_main's rule: beside_ms, decode_share
-// 1, beside_least 1024).  0 (the default): the host's own share - reads and answers take turns as the loop does
-// them.  The engine binds one state a call, so a read and a step cannot run at once: the family says so
+// 1, beside_least 1024).  1000: a chat beside a 43K read on two T4 23 tok/s, the read 50 s; with 0, the host's own
+// share, 2.3 tok/s and 87 s (a step after a read finds the pool full of the read's experts).  The engine binds one state a call, so a read and a step cannot run at once: the family says so
 // (reads_beside() stays false) and gives the host its figure.
 inline double read_turn_ms_env() {
     const char* e = std::getenv("SAGUARO_LING_READ_TURN_MS");
-    return e == nullptr ? 0.0 : std::atof(e);
+    return e == nullptr ? 1000.0 : std::atof(e);
 }
 inline constexpr int kPmapRing = 8;        // ling::Model::kPfPmapRing
 inline constexpr int kMtpRing = 256;       // ling::Model::MtpWeights::kRing: the hidden ring's rows

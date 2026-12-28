@@ -130,6 +130,19 @@ The gaps in detail:
 
 Each unit builds alone and leaves `saguaro-ling` as it is. Tensor parallel (`--tp 2`) follows unit 6.
 
+## 4a. Measured (Tesla T4, 2026-12-28, Maya-S IQ2_XXS, FP16 K/V, greedy; `saguaro-ling` = the old program)
+
+| | host | `saguaro-ling` |
+|---|---|---|
+| one card, 300 tokens, four prompts | 38-41 tok/s, first word 0.1-0.9 s | 37-40 tok/s, 0.7-0.8 s |
+| one card, a 43K read (both cards tried) | 85-88 s | 81-84 s |
+| ... again after a restart | 0.9 s | 83 s (reads it anew) |
+| two cards, 300 tokens | 47-50 tok/s | 47-48 tok/s |
+| two cards, a 43K read | 44.3 s | 44.4 s |
+| two cards, two chats at once | 25 + 25 tok/s | not served |
+| a chat beside an 18K read, one card | 17 tok/s | 8.4 tok/s |
+| a picture (shapes, colours, text) | right; the next turn 1.6-3.5 s | the server never passed pictures on |
+
 ## 5. The card tests, in the order to run them
 
 One list, consolidated from the three unit reports (`REPORT-ling-experts-144.md`, `REPORT-ling-draft-144.md`,
