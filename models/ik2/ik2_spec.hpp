@@ -247,6 +247,10 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     // What the host path does today; the engine's own modes not here yet are in docs/design/IK2-ON-HOST.md.
     s.caps.layer_pause = false;
     s.caps.parallel = {ParallelMode::tp};
+    // The DSpark drafter the family can serve (ik2_spark.hpp), where the config names a drafter pack; the engine's
+    // own fit is a second refusal (it leaves the drafter out where it does not fit, and says so). The prompt lookup
+    // is never declared here: model.hpp's DraftKind note (runtime-provided, not a family's declaration).
+    if (!cfg.mtp_pack.empty()) s.caps.drafts = {DraftKind::dspark};
     s.det = DeterminismClass::E1;
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
         if (row.family == std::string_view(kFamily)) s.answer_reserve = row.cells;

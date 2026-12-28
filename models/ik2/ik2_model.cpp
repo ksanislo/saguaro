@@ -5,6 +5,7 @@
 #include "saguaro/mem/host_book.hpp"
 
 #include "ik2_lookup.hpp"
+#include "ik2_spark.hpp"
 
 #include <algorithm>
 
@@ -16,9 +17,12 @@ Ik2Model::Ik2Model(const ModelConfig& cfg) : cfg_(cfg) {
     } catch (const std::exception& e) {
         why_ = std::string("reading ") + cfg.pack + ": " + e.what();
     }
-    // The prompt-lookup drafter (docs/design/IK2-ON-HOST.md unit 2, step 2): the host asks it only with --draft
-    // above 0 (off by default - off until measured), and its width is the verify window's: kWindowMax - 1 drafts.
-    if (cfg.drafter) drafter_ = std::make_unique<LookupDrafter>(::ik2::host::kWindowMax - 1, (size_t) std::max<int64_t>(1, ctx_));
+    // The drafters (docs/design/IK2-ON-HOST.md unit 2): the host asks them only with --draft above 0 (off by
+    // default - off until measured). The prompt lookup's width is the verify window's: kWindowMax - 1 drafts.
+    if (cfg.drafter) {
+        lookup_ = std::make_unique<LookupDrafter>(::ik2::host::kWindowMax - 1, (size_t) std::max<int64_t>(1, ctx_));
+        if (!cfg.mtp_pack.empty()) spark_ = std::make_unique<SparkDrafter>();
+    }
 }
 
 Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
@@ -27,6 +31,10 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
 #ifdef IK2_MODEL_ENGINE
     ::ik2::host::Config c;
     c.model = cfg_.pack, c.ctx = (int) ctx_, c.chunk = kChunk, c.tp = tp_;
+    // The DSpark drafter (ik2_spark.hpp): named by mtp_pack, loaded with the engine (Config::draft). Not on a
+    // pair: the engine's --draft is one GPU only ("a drafter's state is one conversation's" - the load's own rule,
+    // which it dies on past one GPU), so the family does not name one there and the prompt lookup serves.
+    c.draft = tp_ == 1 ? cfg_.mtp_pack : std::string();
     std::string err;
     const ModelSpec s = describe(geo_, cfg_);
     c.keep = (size_t) host_keep(s, 0, ctx_, cfg_.parallel);
@@ -73,7 +81,11 @@ Status Ik2Model::run(std::span<const SeqView> rows, std::span<const int32_t> tok
     Status s;
 #ifdef IK2_MODEL_ENGINE
     std::vector<::ik2::host::Row> hr;
-    for (size_t r = 0; r < rows.size(); ++r) hr.push_back({&st[r], tokens.data() + r * n, (int) n, rows[r].pos});
+    for (size_t r = 0; r < rows.size(); ++r) {
+        ::ik2::host::Row h;
+        h.st = &st[r], h.tokens = tokens.data() + r * n, h.n = (int) n, h.pos = rows[r].pos, h.conv = rows[r].conv;
+        hr.push_back(h);
+    }
     const int dev = w && w->where == sample::Where::kDevice ? 0 : -1;
     for (size_t at = 0; at < hr.size(); at += ::ik2::host::kMaxRows) {
         const size_t k = std::min<size_t>(::ik2::host::kMaxRows, hr.size() - at);
@@ -138,7 +150,7 @@ Status Ik2Model::run_window(const Step& step, StepOut& out) {
     for (size_t r = 0; r < R; ++r) {
         ::ik2::host::Row h;
         h.st = &st[r], h.tokens = step.tokens.data() + r * (size_t) W, h.n = W, h.pos = step.rows[r].pos;
-        h.win_base = metas[r]->win_base, h.win_n = metas[r]->win_n;
+        h.win_base = metas[r]->win_base, h.win_n = metas[r]->win_n, h.conv = step.rows[r].conv;
         hr.push_back(h);
     }
     Status s;
@@ -168,7 +180,14 @@ Status Ik2Model::run_window(const Step& step, StepOut& out) {
 std::unique_ptr<Model> make_model(const ModelConfig& cfg) { return std::make_unique<Ik2Model>(cfg); }
 void register_ik2() { register_family(kFamily, &describe_config, &make_model); }
 
-spec::ModelDrafter* Ik2Model::drafter() { return drafter_.get(); }
+spec::ModelDrafter* Ik2Model::drafter() {
+#ifdef IK2_MODEL_ENGINE
+    // The DSpark head where the engine's load took one (Config::draft named the pack and its fit kept it); the
+    // prompt lookup where it did not - the answers are the same either way, the host verifies every token.
+    if (spark_ && bound_ && ::ik2::host::has_drafter()) return spark_.get();
+#endif
+    return lookup_.get();
+}
 
 bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
                      const std::function<uint64_t()>& available) {

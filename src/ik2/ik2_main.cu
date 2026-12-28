@@ -12172,7 +12172,7 @@ bool keep_read_on() {
 }
 
 #ifdef SAGUARO_IK2_HOSTED
-void hosted_serve(Model& M);
+void hosted_serve(Model& M, ik2::draft::Drafter* drafter);
 int engine_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
@@ -15176,7 +15176,7 @@ int main(int argc, char** argv) {
 
 #ifdef SAGUARO_IK2_HOSTED
     if (!g_fast && !(g_off && g_off_dynamic)) die("neither the resident nor the offload path is on (the lines above say why)");
-    hosted_serve(M);
+    hosted_serve(M, drafter);   // (the load's drafter for the hosted draft() calls; null where the load left it out)
     return 0;
 #endif
     if (serve) {
@@ -17874,9 +17874,29 @@ struct HostedCall {
     bool window = false;   // (ik2_host.hpp's window()) the rows' verify windows through the block path: logits
                            // [rows][n][n_vocab], each row's n tokens one window, its convs rolled back to a pos
                            // inside its last window first
+    std::span<const ik2::host::DraftRow> drows = {};   // (ik2_host.hpp's draft()) the rows' drafts through the
+    int32_t* out = nullptr;                           // DSpark drafter: out [rows][stride], n[r] per row
+    int stride = 0;
+    int* n = nullptr;
 };
 ik2::host::CallGate<HostedCall> g_hgate;
 int g_hchunk = 0;
+
+// The DSpark drafter (ik2_draft.cu, Config::draft) and the state its context needs (docs/design/IK2-ON-HOST.md
+// unit 2, step 3). The drafter's context is one cache - the engine's rule since the CLI: "a drafter's state is
+// one conversation's" (the load's --tp / serve refusal) - so it serves the conversation whose rows the engine's
+// last pass ran (g_hdraft_conv; the taps in g_taps are those of the rows it ran) and whose rows the cache holds
+// (g_hdraft_own, [0, g_hdraft_ctx) of it). A pass at position 0 (a new conversation's read) takes the
+// context over and its chunks' rows are written as they run; another conversation's rows get no drafts until it
+// reads again - the host verifies every token, so no drafts is always safe, only slower. Per-conversation contexts
+// (state parts, DRAFT-3) are a later unit.
+ik2::draft::Drafter* g_hdraft = nullptr;
+uint64_t g_hdraft_conv = 0;   // the conversation of the last pass that filled g_taps (g_hdraft_taps: whether any did)
+int64_t g_hdraft_p0 = 0;      // that pass's first position, g_hdraft_n its token count
+int64_t g_hdraft_n = 0;
+bool g_hdraft_taps = false;
+uint64_t g_hdraft_own = 0;   // the conversation the context cache holds (0: none)
+int64_t g_hdraft_ctx = 0;    // its rows: [0, g_hdraft_ctx) (the tail may be a rolled-back window's)
 
 // The conversations the token graphs were recorded for: the graphs hold a conversation's addresses, so each slot keeps
 // its own (g_fgraph / g_tpgraph are the bound slot's) and a state at other addresses takes the slot longest unused.
@@ -17966,6 +17986,21 @@ void hosted_clear_convs(Model& M, const std::vector<ik2::host::VisitState>& st) 
     use_dev(0);
 }
 
+// The drafter's taps of a pass that just ran (g_taps holds its rows: the stream at the start of the tap layers and
+// the final normed hidden). The owned conversation's context is written for the pass's positions - a read's chunks
+// as they run (the CLI's forward_prefill_sup does the same), a window's rows whole (a partly accepted window's tail
+// is overwritten by the next window's rows, and lies past the next anchor until then: the drafter reads the context
+// only up to its anchor). A pass at position 0 - a new conversation's read - takes the context over.
+void hosted_taps(const ik2::host::Row& R, int64_t p0, int64_t n) {
+    if (!g_hdraft) return;
+    g_hdraft_conv = R.conv, g_hdraft_p0 = p0, g_hdraft_n = n, g_hdraft_taps = true;
+    if (p0 == 0) g_hdraft_own = R.conv, g_hdraft_ctx = 0;   // (a new conversation: its read rebuilds the context)
+    if (g_hdraft_own != R.conv || g_hdraft_ctx < p0) return;   // (not the context's conversation, or a gap behind it)
+    const int m = (int) std::min<int64_t>(n, g_taps_ld);
+    drafter_write_context(g_hdraft, g_taps, g_taps_ld, 0, m, (int) p0);
+    g_hdraft_ctx = std::max(g_hdraft_ctx, p0 + n);
+}
+
 // row r's tokens through forward(), its last token's logits where wanted; false: stopped between two passes
 bool hosted_row(Model& M, HostedCall& c, size_t r) {
     const auto& R = c.rows[r];
@@ -17978,6 +18013,7 @@ bool hosted_row(Model& M, HostedCall& c, size_t r) {
     const int read = ik2::host::in_passes(R.n, g_hchunk, c.stop, [&](int at, int n, bool last) {
         forward(M, R.tokens + at, n, (int) R.pos + at, false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
                 std::string(), lo, &am, t_exp);
+        hosted_taps(R, R.pos + at, n);   // (the drafter's context for the chunk's rows, as they run)
         c.done += n;
     });
     if (read == R.n) {
@@ -18022,6 +18058,7 @@ void hosted_par(Model& M, HostedCall& c) {
         else V.kv_cap = (*c.rows[0].st)[caps.size() - 1].cap;
     }
     par_step(M, T, tok, pos, sl, c.logits != nullptr, am);
+    g_hdraft_taps = false;   // (par_step leaves no taps of its rows in g_taps: the last pass's are another's or stale)
     for (size_t v = 0; v < M.V.size(); ++v) M.V[v].kv_cap = caps[v];
     c.done += T;
     if (!c.logits) return;
@@ -18076,6 +18113,7 @@ void hosted_window(Model& M, HostedCall& c) {
             block_rollback((int) (R.pos - R.win_base));   // (undo the last window's conv tail to here)
         lo.clear();
         fast_block(M, R.tokens, R.n, (int) R.pos, OutMode::kLogits, lo, nullptr);
+        hosted_taps(R, R.pos, R.n);   // (the drafter's context for the window's rows; the last row's taps are the fresh ones)
         c.done += R.n;
         if (!c.logits) continue;
         float* to = c.logits + r * (size_t) R.n * V;
@@ -18089,6 +18127,38 @@ void hosted_window(Model& M, HostedCall& c) {
     g_graph = graph;
 }
 
+// The rows' drafts through the DSpark drafter (ik2_host.hpp's draft()): one row at a time. A row drafts only where
+// the drafter's context is its conversation's (g_hdraft_own) and the engine's last taps-filling pass was its own
+// (g_hdraft_conv): the Markov head reads f_rnn from the taps of the position before its anchor, and those are in
+// g_taps only until the next pass runs. Elsewhere the row gets no drafts (n = 0) - the host verifies every token,
+// so no drafts is always safe, only slower. The context itself was written by the passes' hook (hosted_taps); here:
+// f_rnn, the anchor's embedding (as the CLI's spec_drafts makes it) and the proposals - the drafter's best tokens,
+// no noise (the host samples and accepts; its q of 1.0 stands for a point). The head is the load's own: the FP16
+// copy where there is one (the fold's), else nothing - the Q8_0 head the load set on the drafter reads its own.
+void hosted_draft(Model& M, HostedCall& c) {
+    const Config& cfg = M.c;
+    if (!g_hdraft) {
+        c.err = "ik2: the engine has no drafter";
+        return;
+    }
+    use_dev(0);
+    static float* raw = nullptr, *anchor_h = nullptr;
+    if (!raw) raw = dalloc<float>(cfg.C), anchor_h = dalloc<float>(cfg.C);
+    for (size_t r = 0; r < c.drows.size(); ++r) {
+        const ik2::host::DraftRow& R = c.drows[r];
+        c.n[r] = 0;
+        const int k = std::min<int>(R.max_drafts, ik2::draft::kBlock - 1);
+        if (k <= 0 || R.pos < 1 || !g_hdraft_taps || R.conv != g_hdraft_conv || R.conv != g_hdraft_own ||
+            g_hdraft_ctx < R.pos || R.pos - 1 < g_hdraft_p0)
+            continue;   // (no drafts for this row: the drafter's context or taps are not its conversation's current ones)
+        drafter_set_f_rnn(g_hdraft, g_taps, g_taps_ld, (int) (R.pos - 1 - g_hdraft_p0));
+        embed_row(M, R.anchor, raw, anchor_h);
+        drafter_propose(g_hdraft, R.anchor, anchor_h, (int) R.pos, M.out_w.f16, cfg.n_rows, cfg.n_vocab,
+                        c.out + r * (size_t) c.stride, k);
+        c.n[r] = k;
+    }
+}
+
 void hosted_run(Model& M, HostedCall& c) {
     for (const auto& R : c.rows)
         if (R.st->size() != (size_t) M.c.n_visit * g_tpn) {
@@ -18096,6 +18166,7 @@ void hosted_run(Model& M, HostedCall& c) {
             return;
         }
     if (c.window) return hosted_window(M, c);
+    if (!c.drows.empty()) return hosted_draft(M, c);
     bool one = g_fast && g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
     for (const auto& R : c.rows) one = one && R.n == 1 && R.pos > 0;
     static_assert(kParMax == ik2::host::kMaxRows);
@@ -18105,7 +18176,8 @@ void hosted_run(Model& M, HostedCall& c) {
 }
 }  // namespace
 
-void hosted_serve(Model& M) {
+void hosted_serve(Model& M, ik2::draft::Drafter* drafter) {
+    g_hdraft = drafter;   // (the load's drafter for the hosted draft() calls; null where the load left it out)
     g_hslots.resize(kParMax);
     g_slots.assign(kParMax, std::vector<SlotVisit>(M.V.size()));
     if (g_fast && g_tpn == 1) par_init(M);
@@ -18132,7 +18204,12 @@ bool load(const Config& cfg, std::string& err) {
     std::thread([cfg] {
         std::vector<std::string> a = {"saguaro-ik2", "--model", cfg.model, "--serve", "--max-context", std::to_string(cfg.ctx),
                                       "--chunk", std::to_string(cfg.chunk), "--tp", std::to_string(cfg.tp),
-                                      "--drafting", "off", "--kv-streaming", "off"};
+                                      "--kv-streaming", "off"};
+        // The DSpark drafter (ik2-draft-144's step 3): the engine's own --draft load takes it from here - its fit,
+        // its head fold, its taps' rows (g_taps). Where it does not fit the load leaves it out and says so (a NOTE
+        // line) and has_drafter() is false; the answers are the same, without drafting's speed.
+        if (!cfg.draft.empty()) a.insert(a.end(), {"--draft", cfg.draft, "--drafting", "on"});
+        else a.insert(a.end(), {"--drafting", "off"});
         if (cfg.cache_gb > 0) a.insert(a.end(), {"--cache-gb", std::to_string(cfg.cache_gb)});
         std::vector<char*> av;
         for (std::string& x : a) av.push_back(x.data());
@@ -18164,6 +18241,14 @@ bool window(std::span<const Row> rows, float* logits, int dev, int64_t& done, st
     const bool ok = g_hgate.call(c, err);
     done = c.done;
     return ok;
+}
+
+bool has_drafter() { return g_hdraft != nullptr; }
+
+bool draft(std::span<const DraftRow> rows, int32_t* out, int stride, int* n, std::string& err) {
+    HostedCall c;
+    c.drows = rows, c.out = out, c.stride = stride, c.n = n;
+    return g_hgate.call(c, err);
 }
 }  // namespace ik2::host
 #endif
