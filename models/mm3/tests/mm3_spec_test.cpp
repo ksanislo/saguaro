@@ -208,6 +208,15 @@ static void test_refusals(const std::string& pack, const std::string& broken) {
     CHECK(why(config(pack, {0, 1, 2, 3, 4, 5, 6, 7})).find("name fewer cards") != std::string::npos);
     CHECK(why(config(broken, {0})).find("outside its file") != std::string::npos);
     CHECK(why(config(pack + "-none", {0})).find("mm3.txt") != std::string::npos);
+    // (mm3-stages-144 unit 6: the pipeline's logits come back to the host, so the stages and the card-window switches
+    //  together are refused by name - stages alone is served)
+    setenv("SAGUARO_MM3_STAGES", "1", 1);
+    CHECK(why(config(pack, {0})).empty());
+    setenv("SAGUARO_MM3_DEV_LOGITS", "1", 1);
+    CHECK(why(config(pack, {0})).find("are not combined yet") != std::string::npos);
+    unsetenv("SAGUARO_MM3_DEV_LOGITS");
+    CHECK(why(config(pack, {0})).empty());
+    unsetenv("SAGUARO_MM3_STAGES");
 }
 
 static void test_caches(const std::string& pack) {
