@@ -185,6 +185,9 @@ class HostEngineTest(unittest.TestCase):
                 got.append(t)
             if len(got) == 5:
                 cancel.set()
+        # (caught-up-tests-144) the toy's own stop token can end the request before the cancel lands, so
+        # assertLess on its own passed with the cancel path broken: the finish says the cancel ended it
+        self.assertEqual(e.last["finish"], "cancel", "the cancel ended the request, not the stop token")
         self.assertLess(len(got), 100000)
         self.assertEqual(got, toy_greedy(p2 + [1], len(got)))
         # a generator left early: the slot drains, the next request is clean
