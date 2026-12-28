@@ -668,6 +668,7 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     s.caps.kv_formats = {"f16", "q8"};
     s.caps.parallel = {ParallelMode::layer_split, ParallelMode::cpu_lane};
     s.det = DeterminismClass::E1;
+    s.point_every = 16384;   // (Qwen's grid, qfn_spec.hpp: also what a closed thinking or an edited turn goes back to)
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
         if (std::string_view(row.family) == kFamily) s.answer_reserve = row.cells;
     uint64_t dense = 0;
