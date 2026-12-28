@@ -130,20 +130,23 @@ public:
         if (rows.empty()) return {};
         const std::vector<int32_t>& tokens = log_.tokens(lane);
         const int W = rows.front().width;
+        Bound b;
         try {
             for (size_t r = 0; r < rows.size(); ++r) {
                 const WindowRow& w = rows[r];
                 if (r >= views_.size()) return Status::fail("ling: keep() with fewer rows than the step ran");
-                Bound b;
+                unbind(b);   // (the row before, if its book is still in)
+                b = Bound{};
                 if (const Status s = bind_row(views_[r], w.cells, b, false); !s.ok) return s;
                 engine_->commit_window(w.cells, W, (int) w.pos, tokens.data() + r * (size_t) W);
                 engine_->host_sync();
                 if (b.meta) b.meta->len = w.pos + w.cells;
-                unbind(b);
             }
         } catch (const std::exception& e) {
+            unbind(b);
             return Status::fail(std::string("ling: ") + e.what());
         }
+        unbind(b);
         return {};
     }
 
@@ -271,6 +274,7 @@ private:
     // One row's drafts (the drafter's seam): the row's state bound, the engine's mtp_draft over its book, the
     // drafts and their probabilities out.  False: this row drafts nothing and the answer goes on.
     bool draft_row(const spec::DraftReq& req, int max, std::vector<int>& tokens, std::vector<float>& q, std::string& err) {
+        Bound b;
         try {
             if (!engine_ || !engine_->has_mtp()) {
                 err = "the MTP block is not loaded";
@@ -281,7 +285,6 @@ private:
                 err = "the drafter's K/V region is short for the drafts";
                 return false;
             }
-            Bound b;
             if (const Status s = bind_row(req.row, 1, b); !s.ok) {
                 err = s.message;
                 return false;
@@ -293,6 +296,7 @@ private:
             q.assign(confs.begin(), confs.end());
             return true;
         } catch (const std::exception& e) {
+            unbind(b);
             err = e.what();
             return false;
         }
