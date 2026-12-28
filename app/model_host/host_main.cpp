@@ -24,6 +24,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(__APPLE__)
+#include "../../runtime/mem/platform/mac/mac_memory.hpp"
+#include "../../runtime/mem/platform/mac_facts.hpp"
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -507,6 +511,23 @@ mem::MachineFacts facts_of(const std::vector<int>& devs, mem::PartMemory& memory
     return f;
 }
 
+// The most the engine holds of a Mac's one memory (mac_facts.hpp's footprint_cap, the arena's and the K/V's own limit).
+uint64_t pool_cap(const std::vector<int>& devs, mem::PartMemory& memory) {
+#if defined(__APPLE__)
+    mem::MacHostMemory hm;
+    size_t fr = 0, tot = 0;
+    memory.mem_info(devs.empty() ? 0 : devs[0], &fr, &tot);
+    if (!tot || !mem::mac_host_memory(hm)) return 0;
+    mem::ArenaMem m;
+    m.phys = (double) hm.total, m.working_set = (double) tot, m.filecache_min = (double) mem::mac_filecache_min_bytes();
+    if (const char* e = std::getenv("SAGUARO_METAL_KEEP_FREE_GB"); e && *e) m.keep_gb = std::atof(e);
+    if (const char* e = std::getenv("SAGUARO_METAL_LEAVE_SHARE")) m.leave_share = std::atof(e);
+    return (uint64_t) mem::footprint_cap(m);
+#else
+    return (void) devs, (void) memory, 0;
+#endif
+}
+
 // The memory plan for the spec: per card from the family's placement (host_plan.hpp), or - a family that places
 // nothing, one card - the pooled demand above.  `why`: the set cannot carry the family at all (no placement for
 // several cards, a placement outside the set); the plan's verdict is the caller's.
@@ -550,7 +571,8 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         if (!h.why.empty()) return h;
         h.per_card = true;
         const uint64_t ram = total_ram_bytes() / (uint64_t) a.copies;
-        const mem::MachineFacts facts = card_facts(a.devices, memory, ram, a.ttm_limit, a.mode == "plan");
+        mem::MachineFacts facts = card_facts(a.devices, memory, ram, a.ttm_limit, a.mode == "plan");
+        if (memory.unified()) one_pool(d, facts, pool_cap(a.devices, memory));
         // book as used: the conversations start at the Store's first size (initial_cells) and grow; the cache at
         // load is sized past that, the floor checked at the full context
         const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
@@ -563,6 +585,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
             q.cache = cache_fit(spec, a.devices, q.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
             if (q.cache.any) mem::grant_expert_ram(q.plan, d, cards_experts(q.cache));
             mem::settle_expert_ram(q.plan);
+            if (memory.unified()) one_pool_left(q.plan, cards_experts(q.cache));
             return q;
         };
         h = at(0);

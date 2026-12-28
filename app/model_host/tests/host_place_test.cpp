@@ -589,6 +589,29 @@ void window_cases() {
     one.integrated = true;
     fake::configure(one);
     CHECK(mem::make_device_part_memory()->unified(), "an integrated GPU's memory is unified");
+    // ... and what the host's side needs is the pool's too, which ends at the process's own limit
+    mem::ModelDemand pd;
+    pd.device_must_bytes = {5ull << 30}, pd.overhead_host_bytes = 2ull << 30;
+    pd.expert_bytes = pd.expert_ram_bytes = 9ull << 30, pd.expert_ram_always = pd.expert_ram_whole = true;
+    mem::MachineFacts pf;
+    pf.devices.resize(1);
+    pf.devices[0].vram_bytes = pf.ram_bytes = 32ull << 30;
+    const mem::PlanResult two = mem::plan(pf, pd, pc);
+    app::one_pool(pd, pf, 20ull << 30);
+    const mem::PlanResult pool = mem::plan(pf, pd, pc);
+    CHECK(two.valid && pool.valid && pool.devices[0].need == two.devices[0].need + (2ull << 30) && pool.devices[0].capacity <= 20ull << 30 &&
+              two.expert_ram == 9ull << 30 && pool.expert_ram == 0,
+          "one pool: the host's part counts on the card (%llu, %llu)", (unsigned long long) two.devices[0].need,
+          (unsigned long long) pool.devices[0].need);
+    mem::PlanResult left = pool;
+    left.expert_ram = 2ull << 30, left.expert_ssd = 1ull << 30;
+    app::one_pool_left(left, 3ull << 30);
+    CHECK(left.expert_ram == 0 && left.expert_ssd == 3ull << 30, "one pool: the experts past the arena are the file's");
+    CHECK(app::chats_room(left) == pool.host_capacity - pool.devices[0].need - (3ull << 30), "one pool: parked chats get what is left");
+    app::one_pool_left(left, 90ull << 30);
+    CHECK(app::chats_room(left) == 1, "one pool: ... and nothing past it");
+    app::one_pool(pd, pf, 6ull << 30);
+    CHECK(!mem::plan(pf, pd, pc).valid, "one pool: past the limit it does not fit");
 }
 // SAGUARO_HOST_WINDOW_GROWS (the PLAN's four items, on the fake's cards): QFN's numbers (host_plan.hpp's
 // WindowGrow - trigger 512 MiB, band 512 MiB, step 256 MiB, cell step 8192); the window grows into free card
