@@ -37,6 +37,11 @@ public:
 
 private:
     Status run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w, const std::atomic<bool>* stop);
+    // A decode step of width > 1 (a verify window: docs/design/IK2-ON-HOST.md unit 2): each row's tokens through the
+    // engine's block path (ik2_host.hpp's window()), every cell's logits to the step's window, the conversation's
+    // draft_meta read for its last window and written with this one's, so a partly accepted window's conv tail is
+    // rolled back by the next call.
+    Status run_window(const Step& step, StepOut& out);
 
     ModelConfig cfg_;
     Geometry geo_;

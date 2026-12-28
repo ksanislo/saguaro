@@ -91,10 +91,73 @@ Status Ik2Model::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
 }
 
 Status Ik2Model::decode(const Step& step, StepOut& out) {
-    if (step.shape.width != 1) return Status::fail("ik2: a verify window (drafting) is not on the host path yet");
     if (step.rows.empty() || step.tokens.size() < step.rows.size()) return Status::fail("ik2: a step without a token a row");
     // (no stop flag: the host samples every row of a step that returns ok, so a step is whole or fails)
-    return run(step.rows, step.tokens.first(step.rows.size()), &out.logits, nullptr);
+    if (step.shape.width == 1) return run(step.rows, step.tokens.first(step.rows.size()), &out.logits, nullptr);
+    return run_window(step, out);
+}
+
+// A decode step of width > 1 (a verify window): see ik2_model.hpp's run_window.
+Status Ik2Model::run_window(const Step& step, StepOut& out) {
+    if (!bound_) return Status::fail("ik2: not bound");
+    const size_t R = step.rows.size();
+    const int W = step.shape.width;
+    if (W < 2 || W > ::ik2::host::kWindowMax)
+        return Status::fail("ik2: a verify window of " + std::to_string(W) + " tokens, the block path takes 2 .. " +
+                            std::to_string(::ik2::host::kWindowMax));
+    if (step.tokens.size() < R * (size_t) W) return Status::fail("ik2: a step without a token a row");
+    for (size_t i = 0; i < R * (size_t) W; ++i) {
+        const int32_t t = step.tokens[i];
+        if (t < 0 || t >= geo_.c.n_vocab) return Status::fail("ik2: token " + std::to_string(t) + " is outside the vocabulary");
+    }
+    sample::LogitsWindow* w = &out.logits;
+    if (!w->rows || w->n_rows < (int) R || w->width != W || w->vocab != geo_.c.n_vocab)
+        return Status::fail("ik2: the logits window does not fit the step");
+    // every row's conversation state and its last window's position (the draft_meta part, host memory)
+    std::vector<std::vector<::ik2::host::VisitState>> st;
+    std::vector<const DraftMeta*> metas;
+    std::string err;
+    st.reserve(R), metas.reserve(R);
+    for (const SeqView& r : step.rows) {
+        if (r.pos < 0) return Status::fail("ik2: a negative position");
+        if (r.kv.parts.size() < (size_t) kPartsPerMember)
+            return Status::fail("ik2: the conversation does not have this layout's state parts");
+        const PartView& mp = r.kv.parts[kPartsPerMember - 1];   // member 0's draft_meta (the window is the conversation's)
+        if (!mp.host.base || mp.host.bytes < kDraftMetaBytes) return Status::fail("ik2: the conversation has no draft_meta");
+        st.push_back(visit_states(geo_, tp_, ctx_, r.kv, r.pos + (int64_t) W, err));
+        if (st.back().empty()) return Status::fail(err);
+        metas.push_back((const DraftMeta*) mp.host.base);
+    }
+    std::vector<::ik2::host::Row> hr;
+    hr.reserve(R);
+    for (size_t r = 0; r < R; ++r) {
+        ::ik2::host::Row h;
+        h.st = &st[r], h.tokens = step.tokens.data() + r * (size_t) W, h.n = W, h.pos = step.rows[r].pos;
+        h.win_base = metas[r]->win_base, h.win_n = metas[r]->win_n;
+        hr.push_back(h);
+    }
+    Status s;
+#ifdef IK2_MODEL_ENGINE
+    const int dev = w->where == sample::Where::kDevice ? 0 : -1;
+    int64_t done = 0;
+    if (!::ik2::host::window(hr, const_cast<float*>(w->rows), dev, done, err)) return Status::fail("ik2: " + err);
+    s.done = done;
+    if (done < (int64_t) (R * (size_t) W)) {
+        s.stopped = true;   // (the engine stopped: the rows it did not reach keep their last window)
+        return s;
+    }
+    // the window this step ran becomes each conversation's last (the next call rolls back inside it)
+    for (size_t r = 0; r < R; ++r) {
+        DraftMeta* m = (DraftMeta*) metas[r];
+        m->win_base = step.rows[r].pos;
+        m->win_n = W;
+    }
+#else
+    (void) w;
+    (void) s;
+    return Status::fail("ik2: this build has no Inkling 2 kernels (it needs CUDA or HIP; the Metal engine is a later unit)");
+#endif
+    return s;
 }
 
 std::unique_ptr<Model> make_model(const ModelConfig& cfg) { return std::make_unique<Ik2Model>(cfg); }
