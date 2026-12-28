@@ -24,6 +24,12 @@ struct Ds4Model::Impl {
     bool bound = false;
     const std::atomic<bool>* stop = nullptr;
     CacheRoom room;    // of the plan's experts, what the engine left free for the conversations
+    // (DS4_HOST_DRAFT, unit 4) the DSpark drafter over the engine's draft()/draft blocks, and the verify windows
+    // of the last step of more than one cell a row: their tail buffers, until the host's verdict (keep()) commits
+    // each one with the cells it kept.  Empty without the switch or the pack's blocks.
+    std::unique_ptr<Ds4Drafter> drafter;
+    int spec_windows = 0;
+    std::vector<int32_t*> spec_tails;
 
     int engine_dev() const { return cfg.devices.empty() ? 0 : cfg.devices[0]; }
 
@@ -52,7 +58,15 @@ struct Ds4Model::Impl {
         }
         for (size_t j = 0; j < lay.sources.size(); ++j) h.ckv.push_back((uint8_t*) parts[at++].vram.base);
         for (const auto& s : lay.sources) h.ik.push_back(s.ik ? (uint8_t*) parts[at++].vram.base : nullptr);
-        tail = lay.tail > 0 ? (int32_t*) parts[at].host.base : nullptr;
+        if (lay.tail > 0) ++at;   // (the Engram's tail: host memory, the last part before the drafter's)
+        tail = lay.tail > 0 ? (int32_t*) parts[at - 1].host.base : nullptr;
+        // (DS4_HOST_DRAFT, unit 4) the DSpark blocks' rings, last (host_state()'s order): one window ring a block,
+        // card memory the engine points the blocks' rows at (HostState::dwin).  Their size was checked above.
+        if (lay.drafter_rings > 0) {
+            const uint8_t* const base = (const uint8_t*) parts[at++].vram.base;
+            for (int i = 0; i < lay.drafter_rings; ++i)
+                h.dwin.push_back((uint8_t*) base + (size_t) i * lay.drafter_ring_bytes);
+        }
         return {};
     }
     Status attach(int slot, const SeqView& row, int64_t end, int32_t*& tail) {
@@ -69,6 +83,62 @@ struct Ds4Model::Impl {
                                 std::to_string(w.vocab) + ") is not this step's");
         return {};
     }
+};
+
+// (DS4_HOST_DRAFT, unit 4) the DSpark drafter: the engine's draft() over a conversation's own drafter rings (the
+// state's `drafter_rings` part, which seq_attach points the blocks' rows at), one conversation at a time - the
+// engine's own rule for draft() ("one conversation drafts exactly as before").  The widths, the sampling and the
+// acceptance are the host's (host_loop.cpp); this offers the engine's argmax chain and its confidences and nothing
+// else.  The old program's draft loop (src/ds4/ds4_main.cpp) is untouched.
+class Ds4Drafter final : public spec::ModelDrafter {
+public:
+    explicit Ds4Drafter(Ds4Model::Impl& m) : m_(m) {}
+    DraftKind kind() const override { return DraftKind::dspark; }
+    // The engine's block, cut to what a step of every conversation the engine serves can verify: an even share of
+    // the engine's verify window per conversation (ds4_pack.hpp's draft_width - saguaro-ds4's own round takes it the
+    // same way), and ModelConfig::draft cuts it further when the host was told.  0: no drafts fit, the host offers none.
+    int max_drafts() const override {
+        return draft_width(m_.engine.draft_block(), m_.cfg.draft, m_.engine.verify_max(), m_.engine.seq_count());
+    }
+    // (the host's DraftWidth weighs the width: the engine's confidences go out as the drafts' probabilities)
+    bool width_by_cost() const override { return true; }
+    Status propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) override {
+        Ds4Model::Impl& p = m_;
+        if (!p.bound) return Status::fail("ds4: not bound");
+        std::fill(out.n.begin(), out.n.end(), 0);
+        const int most = max_drafts();
+        for (size_t k = 0; k < reqs.size(); ++k) {
+            const spec::DraftReq& q = reqs[k];
+            const int want = std::min({q.max_drafts, most, out.stride});
+            if (want <= 0) continue;
+            maya::ds4::HostState h;
+            int32_t* tail = nullptr;
+            if (Status s = p.regions(q.row, q.row.pos + 1, h, tail); !s.ok) return s;
+            std::string err;
+            const int n = (int) std::min<int64_t>(p.lay.tail, q.row.pos);
+            if (!p.engine.seq_attach((int) k, h, q.row.pos, tail, n, err)) return Status::fail("ds4: " + err);
+            p.engine.seq_bind((int) k);
+            std::vector<int> d;
+            std::vector<float> c;
+            // temperature 0: the engine's argmax chain (its own draws stay off - the host verifies point masses),
+            // cut to `want`; no confidence cut of the engine's (the host's DraftWidth weighs the width instead)
+            if (!p.engine.draft(q.anchor, d, c, err, 0.0f, 1.0f, 0, 0.0f, 0, 0, want, 0.0f, 0.0f, 0))
+                return Status::fail("ds4: " + err);
+            const int got = (int) std::min<size_t>(d.size(), (size_t) want);
+            for (int j = 0; j < got; ++j) {
+                out.tokens[k * (size_t) out.stride + (size_t) j] = d[(size_t) j];
+                // the drafter's confidence that its draft holds: what DraftRates measures acceptance against
+                // (host_loop.cpp's observe_row).  q stays a point mass where the span is empty (exact match).
+                if (!out.q.empty() && k * (size_t) out.stride + (size_t) j < out.q.size() && (size_t) j < c.size())
+                    out.q[k * (size_t) out.stride + (size_t) j] = c[(size_t) j];
+            }
+            out.n[k] = got;
+        }
+        return {};
+    }
+
+private:
+    Ds4Model::Impl& m_;
 };
 
 Ds4Model::Ds4Model(const ModelConfig& cfg) : p_(std::make_unique<Impl>()) {
@@ -95,7 +165,10 @@ Status Ds4Model::bind(const BindInput& in) {
     o.max_context = p.cfg.max_context > 0 ? p.cfg.max_context : p.pack.g.trained_context;
     o.gpus = p.cfg.devices.empty() ? std::vector<int>{0} : p.cfg.devices;
     o.seqs = std::max(1, p.cfg.parallel);
-    o.dspark = false, o.lookup = false, o.vision = false;
+    // (DS4_HOST_DRAFT, unit 4) the DSpark blocks load with the drafter on: their rings ride in the state's
+    // `drafter_rings` part (HostState::dwin), which state_layout() sized under the same switch, so the two agree or
+    // the check below refuses.  Off without it: no blocks, no rings, no drafter (as before).
+    o.dspark = p.lay.drafter_rings > 0, o.lookup = false, o.vision = false;
     maya::ds4::startup_profile(o, nullptr);
     o.profile_readonly = true;
     maya::ds4::startup_arch_defaults();
@@ -129,6 +202,8 @@ Status Ds4Model::bind(const BindInput& in) {
     const maya::ds4::HostLayout h = p.engine.host_layout();
     bool same = h.win_bytes == p.lay.win_bytes && h.ckv_row == p.lay.ckv_row && h.ik_row == p.lay.ik_row &&
                 h.tail == p.lay.tail && h.sources.size() == p.lay.sources.size() &&
+                h.drafter_rings == p.lay.drafter_rings &&
+                h.drafter_ring_bytes == (size_t) p.lay.drafter_ring_bytes &&
                 std::equal(h.comp_bytes.begin(), h.comp_bytes.end(), p.lay.comp_bytes.begin(), p.lay.comp_bytes.end());
     for (size_t j = 0; same && j < h.sources.size(); ++j)
         same = h.sources[j].layer == p.lay.sources[j].layer && h.sources[j].ratio == p.lay.sources[j].ratio &&
@@ -156,9 +231,21 @@ Status Ds4Model::bind(const BindInput& in) {
         }
     }
     p.bound = true;
+    // (DS4_HOST_DRAFT, unit 4) the one load line the switch asks for (ref/RULES.md): what is on, what it costs a
+    // conversation, and how wide a step may be - the engine's verify window shared by the conversations it serves
+    if (o.dspark) {
+        p.drafter = std::make_unique<Ds4Drafter>(p);
+        std::fprintf(stderr, "[ds4] the DSpark drafter is on (SAGUARO_DS4_HOST_DRAFT): %d blocks, %d tokens a step at "
+                             "most (%d of them a block; the engine's verify window of %d rows shared by %d "
+                             "conversations), %.1f MiB of rings a conversation; the widths, the sampling and the "
+                             "acceptance are the host's\n",
+                     h.drafter_rings, p.drafter->max_drafts(), p.engine.draft_block(), p.engine.verify_max(), o.seqs,
+                     (double) p.lay.drafter_rings_bytes / (1 << 20));
+    }
     std::fprintf(stderr, "[ds4] on the model host: one card, %d rows, %lld tokens of context, %.1f MiB kept for the "
-                         "conversations and the logits; no drafter, no pictures yet\n",
-                 o.seqs, (long long) o.max_context, (double) o.host_state_bytes / (1 << 20));
+                         "conversations and the logits; %s, no pictures yet\n",
+                 o.seqs, (long long) o.max_context, (double) o.host_state_bytes / (1 << 20),
+                 o.dspark ? "the DSpark drafter" : "no drafter");
     return {};
 }
 
@@ -190,36 +277,90 @@ Status Ds4Model::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
 Status Ds4Model::decode(const Step& step, StepOut& out) {
     Impl& p = *p_;
     if (!p.bound) return Status::fail("ds4: not bound");
-    if (step.shape.width != 1) return Status::fail("ds4: drafts are not on the model host yet (a step of one token a row)");
+    p.spec_windows = 0, p.spec_tails.clear();   // (a step's windows await this step's keep())
+    const int W = step.shape.width;
     const int n = (int) step.rows.size();
-    if (n < 1 || n > p.engine.seq_count() || step.tokens.size() < (size_t) n)
+    if (W < 1) return Status::fail("ds4: a step of " + std::to_string(W) + " cells a row");
+    if (n < 1 || n > p.engine.seq_count() || step.tokens.size() < (size_t) n * (size_t) W)
         return Status::fail("ds4: a step of " + std::to_string(n) + " rows, 1 to " +
                             std::to_string(p.engine.seq_count()) + " are served");
     if (Status s = p.window(out.logits, n); !s.ok) return s;
+    if (out.logits.width != W)
+        return Status::fail("ds4: the logits window is " + std::to_string(out.logits.width) +
+                            " cells a row, the step is " + std::to_string(W));
     std::vector<int> seqs((size_t) n);
     std::vector<int32_t*> tails((size_t) n, nullptr);
     for (int i = 0; i < n; ++i) {
         const SeqView& row = step.rows[(size_t) i];
         seqs[(size_t) i] = i;
-        if (Status s = p.attach(i, row, row.pos + 1, tails[(size_t) i]); !s.ok) return s;
+        if (Status s = p.attach(i, row, row.pos + W, tails[(size_t) i]); !s.ok) return s;
     }
     std::string err;
-    bool ok;
-    if (n == 1) {   // (a lone chat: the engine's own one-token step, as saguaro-ds4 takes it)
-        p.engine.seq_bind(0);
-        ok = p.engine.step(step.tokens[0], true, err);
-    } else {
-        ok = p.engine.step_multi(seqs.data(), step.tokens.data(), n, err);
+    if (W == 1) {
+        bool ok;
+        if (n == 1) {   // (a lone chat: the engine's own one-token step, as saguaro-ds4 takes it)
+            p.engine.seq_bind(0);
+            ok = p.engine.step(step.tokens[0], true, err);
+        } else {
+            ok = p.engine.step_multi(seqs.data(), step.tokens.data(), n, err);
+        }
+        if (!ok || !p.engine.host_settle(false, err)) return Status::fail("ds4: " + err);
+        for (int i = 0; i < n; ++i) {
+            if (tails[(size_t) i] != nullptr) p.engine.seq_tail(i, tails[(size_t) i], p.lay.tail);
+            if (!p.engine.logits_row(i, const_cast<float*>(out.logits.cell_at(i, 0)),
+                                     out.logits.where == sample::Where::kDevice, err))
+                return Status::fail("ds4: " + err);
+        }
+        return {};
     }
-    if (!ok || !p.engine.host_settle(false, err)) return Status::fail("ds4: " + err);
-    for (int i = 0; i < n; ++i) {
-        if (tails[(size_t) i] != nullptr) p.engine.seq_tail(i, tails[(size_t) i], p.lay.tail);
-        if (!p.engine.logits_row(i, const_cast<float*>(out.logits.cell_at(i, 0)),
-                                 out.logits.where == sample::Where::kDevice, err))
-            return Status::fail("ds4: " + err);
-    }
+    // (DS4_HOST_DRAFT, unit 4) a verify window, the host's own verdict to come (keep()).  Every row's whole width
+    // goes to the engine: the host repeats a row's last cell past its drafts (host_loop.cpp) and this family cannot
+    // tell a repeat from a draft, so the window is the step's shape and keep() undoes what the host did not keep.
+    // Causal attention leaves the rows a host reads (0 .. its accepted drafts) untouched by the repeats behind them
+    // (src/ds4/ds4_model.cu's attn_multi: row t attends rows 0 .. t of its own conversation), so those logits are
+    // what a window of exactly the row's cells would have given.  The rows in all must fit the engine's verify
+    // window: max_drafts() keeps the host's widths inside it (an even share of it per conversation) and this refuses
+    // a shape past it rather than run one the engine's backups do not cover.
+    if ((int64_t) n * W > p.engine.verify_max())
+        return Status::fail("ds4: a step of " + std::to_string(n) + " rows of " + std::to_string(W) +
+                            " cells is past the engine's verify window of " + std::to_string(p.engine.verify_max()) +
+                            " rows");
+    std::vector<int> lens((size_t) n, W);
+    std::vector<const int32_t*> toks((size_t) n);
+    for (int i = 0; i < n; ++i) toks[(size_t) i] = step.tokens.data() + (size_t) i * (size_t) W;
+    if (!p.engine.step_multi_spec(seqs.data(), toks.data(), lens.data(), n, err) ||
+        !p.engine.host_settle(false, err))
+        return Status::fail("ds4: " + err);
+    p.spec_windows = n, p.spec_tails = tails;
+    for (int i = 0; i < n; ++i)
+        for (int c = 0; c < W; ++c)
+            if (!p.engine.logits_row(i * W + c, const_cast<float*>(out.logits.cell_at(i, c)),
+                                     out.logits.where == sample::Where::kDevice, err))
+                return Status::fail("ds4: " + err);
     return {};
 }
+
+Status Ds4Model::keep(int lane, std::span<const int> cells) {
+    Impl& p = *p_;
+    if (p.spec_windows <= 0) return {};   // (a step of one cell a row: what it ran is what the conversation keeps)
+    if (lane != 0 || (int) cells.size() != p.spec_windows)
+        return Status::fail("ds4: keep() of " + std::to_string(cells.size()) + " cells on lane " +
+                            std::to_string(lane) + ", the step had " + std::to_string(p.spec_windows));
+    std::string err;
+    for (int i = 0; i < p.spec_windows; ++i) {
+        // (the host sampled and accepted from the window's logits itself, so this is the engine's rollback and
+        // drafter seeding with the host's verdict: the first `cells[i]` rows are the conversation's state, the rest
+        // undone, and the blocks' rings seeded with the kept rows - the next propose() drafts from what was kept)
+        if (!p.engine.spec_commit(i, cells[(size_t) i], err)) return Status::fail("ds4: " + err);
+        // (the Engram's look-back rides with the regions: the tail of what the host kept, not of the window)
+        if (p.spec_tails[(size_t) i] != nullptr)
+            p.engine.seq_tail(i, p.spec_tails[(size_t) i], p.lay.tail);
+    }
+    p.spec_windows = 0, p.spec_tails.clear();
+    return {};
+}
+
+spec::ModelDrafter* Ds4Model::drafter() { return p_->drafter.get(); }
 
 int Ds4Model::read_chunk() const { return p_->bound ? p_->engine.prompt_chunk() : 0; }
 
