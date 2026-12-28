@@ -4,12 +4,20 @@
 // grows; the first answer once more from its checkpoint).  One line a token and a hash of its logits: the two modes'
 // outputs must be the same file.
 //   hy4_host_check --pack <model>/saguaro-hy4 --mode engine|host --gpu N [--ctx 8192] [--gen 48] [--share 0.0]
+// The two switches of hy4-rows-144, each an A/B against the run without it - every run with them must be the same
+// file as the run without (the hashes are the evidence):
+//   SAGUARO_HY4_DEV_LOGITS=1 (unit 2): the logits window on the head card's memory, in both modes - the engine's copy
+//     runs card to card and this test copies the window back to hash it.
+//   SAGUARO_HY4_ROWS=1 (unit 3): the host mode's side-by-side decode runs in ONE engine window over the chats' memory
+//     each (the family's own switch; this file needs no change for it).
 #include "hy4/hy4_family.hpp"
 #include "hy4/hy4_spec.hpp"
 #include "hy4_model.hpp"
 
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -24,6 +32,13 @@ namespace hf = saguaro::model::hy4fam;
 static int die(const std::string& e) {
     std::fprintf(stderr, "hy4_host_check: %s\n", e.c_str());
     return 1;
+}
+static bool ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "hy4_host_check: %s\n", what);
+        return false;
+    }
+    return true;
 }
 static uint64_t hash(const float* v, int n) {
     uint64_t h = 1469598103934665603ull;
@@ -86,20 +101,32 @@ int main(int argc, char** argv) {
         o.vram_experts = share;
         hy4::Model m;
         if (!m.load(o, err)) return die(err);
+        // (unit 2: SAGUARO_HY4_DEV_LOGITS=1 - the window on the head card's memory, the engine's copy card to card;
+        //  the test copies it back to hash, so the file must be the same as the run without it)
+        const bool dev = hf::dev_logits_on();
+        float* dlg = nullptr;
+        if (dev && !ck(cudaMalloc((void**) &dlg, (size_t) V * 4), "cudaMalloc the logits window")) return 1;
+        auto back = [&]() -> bool {
+            return !dev || ck(cudaMemcpy(lg.data(), dlg, (size_t) V * 4, cudaMemcpyDeviceToHost),
+                              "cudaMemcpy the logits window back");
+        };
         for (int c = 0; c < 2; ++c) {
             const std::vector<int32_t>& p = prompt[(size_t) c];
             const int n = (int) p.size();
             for (int at = 0; at < n; at += hf::kChunk) {   // (the host's chunks)
                 const int t = std::min(hf::kChunk, n - at);
-                if (!m.forward(p.data() + at, t, at, at + t == n ? 1 : 0, lg.data(), err)) return die(err);
+                if (!m.forward(p.data() + at, t, at, at + t == n ? 1 : 0, dev ? dlg : lg.data(), err, dev)) return die(err);
             }
+            if (!back()) return 1;
             note(c, lg.data());
             for (int i = 1; i < gen; ++i) {
                 const int id = next[(size_t) c];
-                if (!m.forward(&id, 1, n + i - 1, 1, lg.data(), err)) return die(err);
+                if (!m.forward(&id, 1, n + i - 1, 1, dev ? dlg : lg.data(), err, dev)) return die(err);
+                if (!back()) return 1;
                 note(c, lg.data());
             }
         }
+        if (dev) cudaFree(dlg);
     } else {
         const sm::ModelSpec spec = hf::describe_config(cfg);
         hf::Hy4Family fam(cfg);
@@ -113,8 +140,18 @@ int main(int argc, char** argv) {
         saguaro::conv::Store st(spec, *mem, sc);
         saguaro::conv::Record* r[2] = {st.create(0, err), st.create(0, err)};
         if (!r[0] || !r[1]) return die(err);
+        // (unit 2: SAGUARO_HY4_DEV_LOGITS=1 - the window on the head card's memory, as the host's is: the family's
+        //  copy runs card to card and the test copies it back to hash, so the file must be the same as without it)
+        const bool dev = hf::dev_logits_on();
+        float* dwin = nullptr;
+        if (dev && !ck(cudaMalloc((void**) &dwin, (size_t) V * 2 * 4), "cudaMalloc the logits window")) return 1;
+        auto back = [&]() -> bool {
+            return !dev || ck(cudaMemcpy(lg.data(), dwin, (size_t) V * 2 * 4, cudaMemcpyDeviceToHost),
+                              "cudaMemcpy the logits window back");
+        };
         saguaro::sample::LogitsWindow w;
-        w.rows = lg.data();
+        w.rows = dev ? (const float*) dwin : lg.data();
+        w.where = dev ? saguaro::sample::Where::kDevice : saguaro::sample::Where::kHost;
         w.n_rows = 2;
         w.vocab = V;
         auto view = [&](int c, int64_t pos) {
@@ -135,6 +172,7 @@ int main(int argc, char** argv) {
                 if (!s.ok) return die(s.message);
                 r[c]->fed.assign(p.begin(), p.begin() + (long) (at + t));
             }
+            if (!back()) return 1;
             note(c, lg.data());
         }
         if (!st.checkpoint(*r[0], prompt[0], err)) return die(err);
@@ -153,6 +191,7 @@ int main(int argc, char** argv) {
             so.logits = w;
             const sm::Status d = fam.decode(s, so);
             if (!d.ok) return d;
+            if (!back()) return sm::Status::fail("cudaMemcpy the logits window back");
             for (size_t k = 0; k < cs.size(); ++k) {
                 r[cs[k]]->fed.push_back(ids[k]);
                 note(cs[k], lg.data() + k * (size_t) V);
@@ -175,6 +214,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "hy4_host_check: the answer from the checkpoint is %s\n", out[0] == was ? "the same" : "ANOTHER");
         if (out[0] != was) return 2;
+        if (dev) cudaFree(dwin);
     }
     for (const auto& c : out)
         for (const std::string& l : c) std::printf("%s\n", l.c_str());
