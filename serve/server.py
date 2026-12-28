@@ -88,7 +88,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import glimmer, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts)
+from serve.families import glimmer, ling_pictures, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Ling's picture facts)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -7085,10 +7085,11 @@ class Service:
             # blob carries them after the pictures, each frame with its own start.
             if videos and not getattr(self.template, "glimmer", False):
                 raise ValueError(f"{self.model} on the model host reads pictures, not videos")
-            # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG] and
-            # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
-            # family's.
+            # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG],
+            # Glimmer's <|patch|>, Ling's <|image_pad|> - each family's serve/families/ module); the rest of
+            # the step is the family's.
             prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
+                    else ling_pictures if getattr(self.engine, "family", None) == "ling"
                     else glimmer if getattr(self.template, "glimmer", False) else nemochonk)
             # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
             #  leaves during a decode stops it instead of paying it; prepare_videos checks it between its
