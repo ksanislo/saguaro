@@ -86,6 +86,11 @@ struct Options {
     bool external_state = false;  // the caller owns the conversations' memory (the model host): no cache is allocated or
                                   // planned here, every forward runs over what Model::bind_state named (one GPU, no
                                   // drafter, no KV streaming, no restore points; no warm-up: there is nothing to run on)
+    bool give_way = false;        // (Options::external_state; unit 4) the expert VRAM gives way to a growing chat: the
+                                  // load reserves each layer's expert slots in blocks behind one range each, and
+                                  // Model::give_vram / take_vram move them between answers (the family reads
+                                  // SAGUARO_HY4_GIVE_WAY=1).  Off: the defaults - Impl::give_way frees whole layers
+                                  // when an allocation fails, as before
 };
 
 /// Options::external_state: what of the options the declared parts do not describe (null: nothing).  The model host's
@@ -202,6 +207,15 @@ public:
     StateShape state_shape() const;
     bool bind_state(const StateView& v, int64_t pos, std::string& err);
     bool settle(std::string& err);
+    /// (Options::external_state + Options::give_way; unit 4) the expert VRAM gives way to a growing chat: whole
+    /// blocks of the load's expert reservations go back - their physical bytes to the card, the block's most routed
+    /// experts moved into the remaining slots, the rest to the CPU lane (Model::give_vram) - and come back with the
+    /// lane's most routed experts (Model::take_vram).  Between answers only; the bytes given are the card's free
+    /// ones (gp.used follows what is physically held).  give_ready(): the load reserved blocks - false where the GPU
+    /// has no virtual memory or none took, and the whole-layer give_way runs instead, as before
+    size_t give_vram(int dev, size_t bytes);
+    size_t take_vram(int dev, size_t bytes);
+    bool give_ready() const;
     /// Whether a forward may start at pos (the sliding-window rings still hold the window before it)
     bool resumable(int64_t pos) const;
     /// (Options::snap_every) The latest restore point at or before upto whose sequence is ids' start, put back
