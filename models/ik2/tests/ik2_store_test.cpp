@@ -8,6 +8,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -26,12 +27,13 @@ static void expect(bool ok, const std::string& what) {
 
 static constexpr int64_t kCtx = 4096;
 
-// position p's rows of every full visit, the whole of every ring and history: written with, or compared to, `seed`'s values
+// position p's rows of every full visit, the rows of every ring a conversation of `used` positions reads, the histories: written with, or compared to, `seed`'s values
 static bool touch(const fam::Geometry& g, int tp, const Record& r, int64_t used, int seed, bool write, bool fixed_only = false) {
     std::string err;
     const auto st = fam::visit_states(g, tp, kCtx, KvView{r.views}, used, err);
     if (st.empty()) return expect(false, err), false;
     const size_t KD = (size_t) (g.c.KV / tp) * g.c.D, row = KD * (size_t) fam::kv_value_bytes();
+    const size_t cc[4] = {KD, KD, (size_t) g.c.C, (size_t) g.c.C};
     bool same = true;
     auto piece = [&](void* p, size_t n, size_t key) {
         uint8_t* b = (uint8_t*) p;
@@ -45,18 +47,25 @@ static bool touch(const fam::Geometry& g, int tp, const Record& r, int64_t used,
         const auto& x = st[i];
         const bool slide = g.sliding((int) (i % (size_t) g.c.n_visit));
         if (slide || !fixed_only)
-            for (int64_t p = 0; p < (slide ? x.cap : used); ++p) {
+            for (int64_t at = slide ? std::max<int64_t>(0, used - g.c.window) : 0; at < used; ++at) {
+                const int64_t p = slide ? at % x.cap : at;
                 piece((uint8_t*) x.k + (size_t) p * row, row, i * 100000 + (size_t) p * 2);
                 piece((uint8_t*) x.v + (size_t) p * row, row, i * 100000 + (size_t) p * 2 + 1);
             }
         size_t h = 0;
         for (float* q : {x.h_k, x.h_v}) piece(q, 12 * KD, 777 + i * 10 + h++);
         for (float* q : {x.h_attn, x.h_mlp}) piece(q, 12 * (size_t) g.c.C, 777 + i * 10 + h++);
+        // the verify window's records (ik2_host.hpp's VisitState): they follow the conversation through a park or a
+        // save (docs/design/IK2-ON-HOST.md unit 2), so they are written and compared like the histories
+        for (int ci = 0; ci < 4; ++ci) {
+            piece(x.rec_old[ci], fam::kDraftRecOld * cc[ci] * 4, 555000 + i * 1000 + (size_t) ci * 10);
+            piece(x.rec_x[ci], fam::kDraftRecX * cc[ci] * 4, 555000 + i * 1000 + (size_t) ci * 10 + 5);
+        }
     }
     return same;
 }
 
-static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, const std::string& name) {
+static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, const std::string& name, int64_t n) {
     const fs::path dir = fs::temp_directory_path() / ("ik2_store_test_" + std::to_string((long) ::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
@@ -64,6 +73,10 @@ static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, co
     sc.initial_cells = 16, sc.max_cells = kCtx, sc.dir = dir.string();
     sc.identity = saguaro::conv::spec_identity(spec, "pack");
     std::string err;
+    // the window's position (the draft_meta part) is written with a mark and looked for again after the park and the
+    // save: a chat parked in mid-answer comes back to its window (docs/design/IK2-ON-HOST.md unit 2)
+    auto meta = [](const Record& rr) { return (fam::DraftMeta*) rr.views[fam::kPartsPerMember - 1].host.base; };
+    const int64_t kMarkBase = 4242, kMarkN = 5;
     {
         auto mem = saguaro::mem::make_host_part_memory();
         Store store(spec, *mem, sc);
@@ -73,24 +86,30 @@ static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, co
         touch(g, tp, *r, 16, 1, true);
         r->fed.assign(16, 7);
         const int64_t before = r->views[0].vram.cells;
-        expect(store.ensure_cells(*r, 100, err) && r->views[0].vram.cells > before, name + "grown " + err);
+        expect(store.ensure_cells(*r, n, err) && r->views[0].vram.cells > before, name + "grown " + err);
         expect(touch(g, tp, *r, 16, 1, false), name + "the growth keeps every visit's rows");
-        touch(g, tp, *r, 100, 2, true);
-        r->fed.assign(100, 7);
-        expect(store.checkpoint(*r, std::vector<int32_t>(100, 7), err), name + "checkpoint " + err);
-        touch(g, tp, *r, 100, 3, true, true);
-        expect(!touch(g, tp, *r, 100, 2, false), name + "the rings and histories were changed");
-        expect(store.restore_checkpoint(*r, err) && touch(g, tp, *r, 100, 2, false), name + "back at the checkpoint " + err);
+        meta(*r)->win_base = kMarkBase, meta(*r)->win_n = kMarkN;
+        touch(g, tp, *r, n, 2, true);
+        r->fed.assign((size_t) n, 7);
+        expect(store.checkpoint(*r, std::vector<int32_t>((size_t) n, 7), err), name + "checkpoint " + err);
+        expect(r->ckpt_fixed[1].size() == spec.state[1].fixed_bytes / (uint64_t) spec.state[1].ring * (uint64_t) std::min(n, spec.state[1].ring_live),
+               name + "the checkpoint keeps the ring's live rows alone");
+        touch(g, tp, *r, n, 3, true, true);
+        expect(!touch(g, tp, *r, n, 2, false), name + "the rings and histories were changed");
+        expect(store.restore_checkpoint(*r, err) && touch(g, tp, *r, n, 2, false), name + "back at the checkpoint " + err);
         expect(store.park(*r, err), name + "parked " + err);
-        expect(store.make_resident(*r, err) && touch(g, tp, *r, 100, 2, false), name + "back from host memory " + err);
+        expect(store.make_resident(*r, err) && touch(g, tp, *r, n, 2, false), name + "back from host memory " + err);
+        // (park frees the views until make_resident: the window's position is looked for once it is back)
+        expect(meta(*r)->win_base == kMarkBase && meta(*r)->win_n == kMarkN, name + "the window's position survived the park");
         expect(store.save(*r, err), name + "saved " + err);
     }
     auto mem = saguaro::mem::make_host_part_memory();
     Store again(spec, *mem, sc);
     expect(again.load_dir() == 1, name + "a new store finds the file");
     for (Record* r : again.records()) {
-        expect(again.make_resident(*r, err) && r->fed.size() == 100, name + "loaded " + err);
-        expect(touch(g, tp, *r, 100, 2, false), name + "every visit's state is the saved one");
+        expect(again.make_resident(*r, err) && r->fed.size() == (size_t) n, name + "loaded " + err);
+        expect(touch(g, tp, *r, n, 2, false), name + "every visit's state is the saved one");
+        expect(meta(*r)->win_base == kMarkBase && meta(*r)->win_n == kMarkN, name + "the window's position is the saved one");
     }
     fs::remove_all(dir);
 }
@@ -106,9 +125,11 @@ int main() {
     if (ok) {
         ModelConfig cfg;
         cfg.pack = path, cfg.max_context = kCtx, cfg.devices = {0};
-        round_trip(g, fam::describe(g, cfg), 1, "f16: ");
+        const int64_t ring = fam::ring_rows(g, kCtx);
+        expect(ring < 3000 && ring > 100, "3000 positions pass the ring's end");
+        for (int64_t n : {(int64_t) 100, ring + 5, (int64_t) 3000}) round_trip(g, fam::describe(g, cfg), 1, "f16, " + std::to_string(n) + ": ", n);
         ::setenv("SAGUARO_IK2_KV", "fp8", 1);
-        round_trip(g, fam::describe(g, cfg), 1, "fp8: ");
+        round_trip(g, fam::describe(g, cfg), 1, "fp8: ", 3000);
         ::unsetenv("SAGUARO_IK2_KV");
     }
     fs::remove(path);

@@ -4,6 +4,18 @@
 Today's program `saguaro-glm` (src/program/generate.cpp) stays the default until the new path is measured on cards.
 Status words: done = in the tree and built; card = needs a card test; open = not written.
 
+State 2026-12-28 (glm-joined-144): the three separately-reviewed units are joined on the shared host - glm-draft (MTP
+drafts, unit 4), glm-kvwindow (the K/V window, unit 5) and glm-pictures/ports-server (pictures + the serve side, unit 6
+and the paragraph below). The serve side is ported - a `saguaro-glm` config runs on the model host with
+`SAGUARO_GLM_HOST=1` (`serve/families/glm.py`; the shared machinery is `serve/families/host_port.py`) - and it now
+translates the drafts (`--mtp`), the K/V window (`--kv-resident N` -> `--kv-window N`) and the pictures
+(`--vision-mmproj` and the config's vision entry -> `--mmproj` / `--vision-exe`), and `--spec N` to the host's `--draft`
+(N >= 2 -> N - 1); those are no longer refused by name. DFlash, the profiles and the refused engine switches still are
+(this file's open units are refused by name); a layout the host does not run yet falls back to `saguaro-glm` with one log
+line. `saguaro-glm` stays the default (`DEFAULT_HOST` in `serve/families/glm.py`, flipped after the card tests at the
+foot of this file). Setup pairs the GLM build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in
+`saguaro.py`). No card has run any of this.
+
 ## Who does what
 
 | today | file | on the host |
@@ -17,8 +29,8 @@ Status words: done = in the tree and built; card = needs a card test; open = not
 | weights, expert cache, RAM tier, CPU lane, kernels, the step | src/core/glm_*, src/kernels | family, unchanged |
 | prompt path (chunks, streamed experts, read help) | src/core/glm_prefill.cu | family, unchanged |
 | layer split | glm_auto_bounds, glm_search_bounds | family: `--layout K1,K2,..`, else shared out by the cards' memory |
-| MTP / DFlash drafts | glm_mtp*.cu, glm_dflash*.cu, src/spec | open (unit 4) |
-| pictures | tools/vision, generate.cpp's image rows | open (unit 6) |
+| MTP / DFlash drafts | glm_mtp*.cu, glm_dflash*.cu, src/spec | MTP: unit 4, joined (host_draft_run over the window's record); card gate below. DFlash: open, refused by name |
+| pictures | tools/vision, generate.cpp's image rows | host: the external vision-glm program behind vision::Tower (unit 6: glm_pictures.hpp's loan, glm_tower.hpp's GlmTower over the config's mmproj); the rows seated at the image tokens' places by prefill (seat_image_rows); a picture that does not fit ends that request alone (a card's refusal falls back to the CPU inside the tower's encode; refused on both, encode answers false and the host's fail() ends the request - pinned in glm_pic_tower_test, tower reusable after) |
 
 ## How a call works
 
@@ -62,8 +74,14 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    SAGUARO_GLM_RAM_GB, else the free RAM less the headroom and one whole chat, and the engine then takes that size. The free
    RAM leaves ZFS's cache out, so name the size on such a machine. The planner's own "experts in RAM" line comes on top of
    it and reads too low; it decides nothing.
-2. K/V in host RAM: a part may be `Tier::both`, but the engine's streaming (SAGUARO_GLM_KV_RESIDENT) keeps its own ring and
-   page maps. Until unit 5 a chat's K/V stays on the cards.
+2. K/V in host RAM: unit 5's window is joined - a chat's K/V splits between the host's pinned region (`[0, split)`) and
+   the card's window (`[split, split + lat_cells)`); `host_open` offsets each DSA layer's latent run by `-split` (a
+   position `p >= split` lands at `p - split`) and records the host-tier run's base per layer (`dsa_lat_host`, absolute
+   position; src/core/glm_host.cu). But the reads across the split are not written: no kernel reads `dsa_lat_host_` /
+   `host_split_` yet (include/saguaro/core/glm_model.hpp:544-545 are set and never read), so an attention read of a
+   position below split - which the indexer's whole-context pool can select once `ctx > window` - lands before the card's
+   window, wrong. Until the mla / rows / window / token paths read the host tier, a chat whose context passes the window
+   is not served correctly. This is unit 5's open half (REPORT-glm-joined-144.md, item 1).
 3. The fixed part is about 250 MB a chat (93 MB indexer rings, 153 MB KDA states). Each reply-start checkpoint copies it.
    The engine's own snapshots keep only the open group's ring rows and the KDA states.
 4. Layout search: the host passes cards and memory; glm_search_bounds' cost model still needs a loaded engine.
@@ -81,14 +99,141 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
 1. Declaration, pack reader, plan. Done, CPU-tested.
 2. One chat on 1..16 cards: load, prefill, greedy decode. Written; card.
 3. Rows together and steps under way at once, the RAM tier in the plan. Written; card.
-4. MTP drafts. About 900 lines, not started. The state after a verify window is the hard part: the KDA states cannot go back,
-   and the host tells the family what it kept only by the next call's position. Plan: the window records its rows' KDA inputs
-   (mtpw's `kin`) and the states before it in the chat's fixed part, and the next call, at p0 + kept, replays up to there
-   (mtpw_commit_part) before it steps. Then the NextN block's rows as a fourth part, Model::drafter() over
-   mtpw_draft_queue / _take, and mtpw_part taking its rows from HostConv instead of the sequences.
-5. K/V streaming on the host's windowed parts. About 700 lines.
-6. Pictures: the tower's room lent from the expert pool, rows injected at image positions. About 500 lines.
+4. MTP drafts. Joined (glm-draft), CPU-tested; card gate below. The state after a verify window is the hard part: the KDA states cannot go back,
+   and the host tells the family what it kept only by the next call's position. As planned: the window records its rows'
+   KDA inputs (mtpw's `kin`) and the states before it in the chat's fixed part, and the commit replays up to what was kept
+   (mtpw_commit_part's batched replay) before the next call, at p0 + kept, steps. The NextN block's rows ride a fourth
+   ("drafter") part - the block's latent rows a position, its pooled keys in the head card's indexer part's run past the
+   trunk's - and Model::drafter() (GlmDrafter) runs the block's chain over them (host_draft_run), the window's rows coming
+   from HostConv rather than the sequences. Widths, sampling and acceptance are the host's; a drafter error hands back no
+   drafts and ends no answer. The card invariants (greedy drafts on == off, one seed one text, two chats, a chat parked
+   mid-answer) are the manager's. DFlash stays open (the host refuses SAGUARO_GLM_DFLASH).
+   Two join findings (REPORT-glm-joined-144.md): `host_draft_run` runs each conversation's chain serially and synchronizes
+   every step (src/core/glm_host.cu:1113, :1214), so R conversations x W steps are R*W single-row launches where the old
+   engine's `mtpw_draft_queue` batches n <= 16 into W batched rows (src/core/glm_mtp_rows.cu:1041,
+   SAGUARO_GLM_MULTI_MTP_DRAFT_ROWS on by default). Correctness is unaffected - the window verifies, a wrong or missing
+   draft is simply not accepted - so batching is a throughput follow-up if it matters on a card (item 5). A give-way while
+   a drafted step runs is safe under the single-thread host-loop contract: `host_window` and `host_draft_run` each
+   synchronize within their call (glm_host.cu:947, :1214) and the draft chain's expert reads (`rows_moe`, :1196) complete
+   before either returns, while the store's give-way (`host_give` -> `give_ram` -> `pool_give`) fires at the loop thread's
+   quiet points (`Store::host_room` / `settle`), so the pool never moves with a draft or window in flight (glm_host.cu:613,
+   :664-666); the encode thread runs the vision tower and never gives way (item 3).
+5. K/V streaming on the host's windowed parts. Joined (glm-kvwindow): the window's shape and its booking are done and
+   CPU-tested (models/glm/tests/glm_kvwindow_test.cpp, 39 checks - the plan books the drafter, the window staging and the
+   tower each once, all on and all off; `host_open` offsets each latent run by `-split` and records `dsa_lat_host` /
+   `host_split`). The open half is the reads across the split: no kernel reads the host-tier runs yet, so an attention read
+   at a position below split - which the indexer's whole-context pool can select once `ctx > window` - is wrong until the
+   mla / rows / window / token paths are written ("What the host lacks" item 2; item 1 of the join report). The card gate
+   is below.
+6. Pictures. Done, CPU-tested; card. The external vision-glm program behind vision::Tower (glm_tower.hpp's GlmTower over
+   the config's mmproj, glm_pictures.hpp's 2 GiB loan estimate and 4096-token cap); the plan books the loan on the first
+    card's line (D-031 - not the expert pool's lent slots, the sketch's first idea) and the 512 MiB picture cache on the
+    host; the rows seated at the image tokens' places by prefill; a picture that does not fit ends that request alone.
+    serve/families/glm.py translates the config's vision entry and `--vision-mmproj` to `--mmproj` / `--vision-exe`
+    (glm-joined-144 item 4); what it must pass, the card commands and the known gaps are in REPORT-glm-pictures-144.md.
 7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. About 500 lines.
 8. Smaller: the expert profile and usage file as host settings, a small checkpoint, EXL3 packs,
    the split search from the pack alone.
 9. Card gates against saguaro-glm, then the default, then generate.cpp's loops go.
+
+## Card tests (one ordered list; one T4 first, then scale)
+
+Placeholders: `<pack-dir>` the GLM pack folder (`--family glm` is required for a folder pack, "What the host lacks"
+item 5), `<mtp-pack>` the MTP / NextN drafter pack `--mtp` names, `<mmproj>` the setup-downloaded `mmproj-BF16.gguf`,
+`<vision-glm>` the encoder program built from tools/vision (REPORT-glm-pictures-144.md commands 1-2), `<llama-pin>` the
+pinned llama.cpp. Build the host with the family (CUDA, touched targets only, `-j6` max - RULES 1.4.1):
+
+```sh
+cmake -S . -B scratch/build-card -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DSAGUARO_HOST_GLM=ON \
+      -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc
+cmake --build scratch/build-card --target saguaro-model -j6
+```
+
+Run in order; each expects the previous to have passed.
+
+1. **Plan + describe, every part on - each booked once (join item 2).**
+
+   ```sh
+   CUDA_VISIBLE_DEVICES=0 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> \
+       --mtp <mtp-pack> --mmproj <mmproj> --vision-exe <vision-glm> --kv-window 32768 --draft 3 --plan
+   CUDA_VISIBLE_DEVICES=0 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> \
+       --mtp <mtp-pack> --mmproj <mmproj> --vision-exe <vision-glm> --kv-window 32768 --draft 3 --describe
+   ```
+
+   Expect: plan's JSON books the fourth ("drafter") part, `vision_loan_bytes` inside the first card's `must`, and the K/V
+   window (`kv_resident_cells` = the window; `device_window + device_kv` = one cell + the indexer's, no part in two
+   places); describe carries `"images": 1`. Then the same two with none of `--mtp/--mmproj/--kv-window/--draft`: no
+   drafter part, no loan, `kv_resident_cells` 0, K/V all on the card. (Pinned CPU-side in `glm_kvwindow_test`, 39 checks.)
+
+2. **Unit 2 - one chat, greedy decode (1 card, then 1..16).**
+
+   ```sh
+   CUDA_VISIBLE_DEVICES=0 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> --serve
+   ```
+
+   Expect: the load line, a prefill, then greedy decode identical to `saguaro-glm` on the same prompt and seed. Repeat
+   with `--devices 0,..,N-1` for N = 1..16 (the layer split follows the cards' memory).
+
+3. **Unit 3 - rows together, steps under way, the RAM tier (several cards, several chats).**
+
+   ```sh
+   CUDA_VISIBLE_DEVICES=0,1,2,3 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> --parallel 4 --serve
+   ```
+
+   Send 4+ chats at once. Expect: rows batch (group_min = 4), steps overlap across the cards, parked chats get what the
+   RAM tier leaves (`SAGUARO_GLM_RAM_GB`, else free RAM less headroom), and each chat's answer matches `saguaro-glm`.
+
+4. **Unit 4 - MTP drafts, the four invariants.**
+
+   ```sh
+   # greedy drafts on == off
+   CUDA_VISIBLE_DEVICES=0 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> --mtp <mtp-pack> --draft 3 --serve
+   CUDA_VISIBLE_DEVICES=0 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> --serve
+   ```
+
+   Expect: identical output with and without `--mtp` (the window verifies; drafts only propose). Then: one seed one text
+   (same seed + prompt -> the same draft tokens); two chats (two conversations drafting at once, both correct); a chat
+   parked mid-answer (idle past `--resident`, resumed -> the continuation is correct). A drafter that erred hands back no
+   drafts and ends no answer (the host verifies without them).
+
+5. **Join item 3 - a give-way while a drafted step runs.**
+
+   ```sh
+   CUDA_VISIBLE_DEVICES=0 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> \
+       --mtp <mtp-pack> --draft 3 --parallel 4 --keep 1 --serve
+   ```
+
+   Four chats drafting while `--keep 1` (and a low `SAGUARO_GLM_RAM_GB`, or a second process filling VRAM) forces
+   give-way / parking under load. Expect: no corruption and no crash; the drafts verify; the pool moves only at the loop
+   thread's quiet points (a draft step or window is never in flight when `pool_give` runs - glm_host.cu:613, :664-666);
+   every answer completes.
+
+6. **Unit 5 / join item 1 - the K/V window with a context past the window.**
+
+   ```sh
+   CUDA_VISIBLE_DEVICES=0 ./scratch/build-card/saguaro-model --family glm --pack <pack-dir> \
+       --kv-window 8192 --cells 131072 --serve
+   ```
+
+   A conversation whose context passes the 8192-cell window. Expect: the window slides and the chat is served up to the
+   window - but an attention read of a position below split is **expected to be wrong here**: the indexer's whole-context
+   pool can select one and no kernel reads `dsa_lat_host` yet, so the read lands before the card's window (the open half
+   of unit 5, "What the host lacks" item 2). This test documents the gap; it passes once the mla / rows / window / token
+   paths read the host tier. With `--kv-window 0` (all in VRAM) the same context is served correctly - the no-window path
+   is byte-identical to before the window.
+
+7. **Unit 6 - pictures.** REPORT-glm-pictures-144.md's "Exact card test commands": build `<vision-glm>`, measure the loan
+   (`vision-glm --measure`), describe/plan book it on the first card's line, serve's first encode starts the program with
+   the arguments `glm_pic_tower_test` pins, then the overflow gates (a card refusal falls back to the CPU for that request;
+   a picture that does not fit ends that request alone and the tower is reusable for the next).
+
+8. **The serve side (join item 4) - the config translates, nothing refused that the host now does.**
+
+   ```sh
+   SAGUARO_GLM_HOST=1 <the serve/ server run with a saguaro-glm config naming --mtp, --kv-resident, --vision / --vision-mmproj, --spec>
+   ```
+
+   Expect: the host child is started with `--mtp <pack>`, `--kv-window N` (from `--kv-resident N`), `--mmproj` /
+   `--vision-exe` (from the config's vision entry / `--vision-mmproj`) and `--draft` (from `--spec N`, N >= 2 -> N - 1);
+   drafts, the K/V window and pictures are no longer refused by name. DFlash (`--dflash`), the profiles and the refused
+   engine switches still are, by name. Without `SAGUARO_GLM_HOST=1` the run is `saguaro-glm` (the default, unchanged).

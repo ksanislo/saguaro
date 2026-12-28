@@ -9,6 +9,8 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
+#include "../../app/model_host/host_plan.hpp"   // (unit 4: the host's picture_facts - the pack's own tower is served without an mmproj file)
+
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -18,6 +20,7 @@
 
 namespace sm = saguaro::model;
 namespace fam = saguaro::model::mm3;
+namespace mem = saguaro::mem;   // (mm3-joined-144 step 3: the planner's figures - card_demand's demand and plan())
 
 static int g_checks = 0, g_failures = 0;
 #define CHECK(c)                                                             \
@@ -32,8 +35,12 @@ static int g_checks = 0, g_failures = 0;
 constexpr int kLayers = 6, kDense = 1, kExperts = 8, kDim = 256, kFf = 256, kVocab = 300;
 constexpr int64_t kTrained = 65536;
 
-// the pack: mm3.txt, tensors.txt, one file of zeros that holds every tensor
-static std::string write_pack(const std::filesystem::path& dir, bool short_file = false, int topk = 16) {
+// the pack: mm3.txt, tensors.txt, one file of zeros that holds every tensor.  vision: 0 none, 1 the pack's own
+// tower (a small one: 64 wide, 8 heads, patch 14, merge 2, 3136 pixels at most), 2 its keys without the image
+// tokens' (a geometry the tower refuses), 3 its keys without its tensor (no tower in the pack).  draft: 0 the pack
+// carries no DSpark draft, >0 that many draft layers (unit 5: the ring's state part and the draft's booked bytes).
+static std::string write_pack(const std::filesystem::path& dir, bool short_file = false, int topk = 16, int vision = 0,
+                              int draft = 0) {
     std::filesystem::create_directories(dir);
     std::ofstream m(dir / "mm3.txt"), t(dir / "tensors.txt");
     std::string moe, sparse;
@@ -51,6 +58,13 @@ static std::string write_pack(const std::filesystem::path& dir, bool short_file 
       << "sparse_attention_config.sparse_topk_blocks " << topk << "\nsparse_attention_config.sparse_block_size 128\n"
       << "sparse_attention_config.sparse_local_block 1\nbos_token_id 1\neos_token_id 2\nformat gguf\nquant_name tiny-mm3\n"
       << "model_dir " << dir.string() << "\n";
+    if (draft) {   // (unit 5: the DSpark draft - draft_ring_geometry reads num_hidden_layers, the window here and the
+                   // KV heads and head dim above; the plan's booking reads the block and the target layers the draft
+                   // taps.  A small window keeps the ring's bytes small; the target layers are this pack's MoE layers.)
+        m << "dspark.num_hidden_layers " << draft << "\ndspark.dflash.sliding_window 128\n"
+          << "dspark.dspark_block_size 7\ndspark.dspark_target_layer_ids 1,4\n"
+          << "dspark.dspark_ffn_hidden_size 256\ndspark.dspark_markov_rank 16\n";
+    }
     uint64_t off = 0;
     t << "file 0 weights.bin\n";
     auto add = [&](const std::string& n, const char* ty, uint64_t bytes, int a, int b) {
@@ -75,6 +89,15 @@ static std::string write_pack(const std::filesystem::path& dir, bool short_file 
                     l == kLayers - 1 ? 20000 : 17000, kFf, kDim);
     }
     add("language_model.lm_head.weight", "Q8_0", (uint64_t) kVocab * q8, kVocab, kDim);
+    if (vision) {
+        m << "vision.hidden_size 64\nvision.num_attention_heads 8\nvision.intermediate_size 128\n"
+          << "vision.num_hidden_layers 2\nvision.patch_size 14\nvision.temporal_patch_size 2\n"
+          << "vision.spatial_merge_size 2\nvision.projector_hidden_size 128\nvision.max_pixels 3136\n";
+        if (vision != 2) m << "vision.image_token 3\nvision.image_start 1\nvision.image_end 2\n";
+        m << "vision.image_mean 0.48145466,0.4578275,0.40821073\n"
+          << "vision.image_std 0.26862954,0.26130258,0.27577711\n";
+        if (vision != 3) add("vision_tower.vision_model.pre_layrnorm.weight", "F32", 64 * 4, 64, 0);
+    }
     std::ofstream(dir / "weights.bin").put(0);
     std::filesystem::resize_file(dir / "weights.bin", short_file ? off - 1 : off);
     return dir.string();
@@ -165,12 +188,13 @@ static void test_refusals(const std::string& pack, const std::string& broken) {
     CHECK(why(c).find("at most 8 conversations") != std::string::npos);
     c = config(pack, {0});
     c.draft = 3;
-    CHECK(why(c).find("drafts are not on the model host yet (--draft 3)") != std::string::npos);
+    CHECK(why(c).empty());   // (unit 5: the DSpark draft is on the model host - --draft 3 is no refusal; this keyless
+                             // pack earns the "serving text only" note (test_dspark), which is no refusal either)
     c.draft = 0;
     c.lookup = true;
     CHECK(why(c).find("prompt lookup") != std::string::npos);
     c.lookup = false;
-    c.draft = -1;   // (the drafter's own most: this family has none)
+    c.draft = -1;   // (off: the switch wants --draft above 0)
     CHECK(why(c).empty());
     c = config(pack, {0});
     c.tp = 2;
@@ -404,6 +428,375 @@ static void test_booking(const std::string& pack) {
     CHECK(w64 - wide_work() == 48ull * 16 * 4 * 16 * 130 * 4);
 }
 
+// unit 3 (docs/design/MM3-ON-HOST.md's item 2): the family's own settings - the host's config names them
+// (ModelConfig::settings), else the family's environment, then the default.  A setting the config names wins
+// over the environment; the environment answers where the config is silent, as before.
+static void test_settings(const std::string& pack) {
+    sm::ModelConfig c = config(pack, {0});
+    c.settings["chunk"] = "256";
+    c.settings["staging"] = "20";
+    c.settings["profile"] = "/tmp/mm3_spec_test_profile.bin";
+    const auto has = [](const sm::ModelSpec& s, const char* what) {
+        for (const std::string& n : s.placement->notes)
+            if (n.find(what) != std::string::npos) return true;
+        return false;
+    };
+    const sm::ModelSpec s = fam::describe_family(c);
+    CHECK(has(s, "prompt chunk 256 tokens, 20 staging slots"));   // (the config's setting, not the default's)
+    CHECK(has(s, "expert profile /tmp/mm3_spec_test_profile.bin"));
+    setenv("SAGUARO_MM3_CHUNK", "512", 1);
+    CHECK(has(fam::describe_family(config(pack, {0})), "prompt chunk 512 tokens"));   // (the environment, where the config is silent)
+    CHECK(has(s, "prompt chunk 256 tokens"));   // (the config's setting still wins over the environment's)
+    unsetenv("SAGUARO_MM3_CHUNK");
+}
+
+// unit 4 (mm3-pictures-144): the pack's own tower.  describe() serves the vision fact (the loan of VRAM the
+// largest picture's encode takes, the tokens-per-picture rule, the flags) and the host's picture_facts keeps
+// it without an mmproj file; the loan's arithmetic is pinned against an independent hand count of the
+// engine's carve (src/mm3's Vision Impl::layout's figures).  A pack whose tower's keys are broken serves text
+// only, the note saying why, by name.
+static void test_vision(const std::string& pack) {
+    const std::string vpack = write_pack(std::filesystem::path(pack).parent_path() / "vision", false, 16, 1);
+    const sm::ModelSpec s = fam::describe_family(config(vpack, {0}));
+    CHECK(s.caps.images);
+    CHECK(s.vision.has_value());
+    if (!s.vision) return;
+    CHECK(s.vision->served && s.vision->on_card && s.vision->in_pack);
+    CHECK(s.vision->tokens_per_picture == 4);   // (3136 pixels / 28^2)
+    // (the loan, hand-counted the way the engine's Impl does it: the fixed part, two stage slots and the
+    // picture's carve, each piece 256-byte aligned - D 64, P 3x2x14x14, the projector 128, out 256 (the pack's
+    // hidden_size), the MLP 128, N 16 patches at most, W max(128, 128, 256), the RoPE's one frequency)
+    const size_t D = 64, P = 3 * 2 * 14 * 14, Pj = 128, O = 256, F = 128, W = 256, N = 16;
+    auto al = [](size_t n) { return (n + 255) & ~(size_t) 255; };
+    size_t pre = 0;
+    pre = al(pre) + D * P * 4;                     // the patch embedding
+    pre = al(pre) + D * 4; pre = al(pre) + D * 4;  // the pre-layernorm's weight and bias
+    pre = al(pre) + 4;                             // the RoPE's frequencies ((8 / 3) / 2 = 1, F32)
+    pre = al(pre) + Pj * 4; pre = al(pre) + O * 4;   // the projector's biases
+    pre = al(pre) + Pj * 4; pre = al(pre) + O * 4;   // the merge MLP's biases
+    size_t stage = 0;
+    for (int i = 0; i < 4; ++i) stage = al(stage) + D * 4;                   // the four layernorms
+    stage = al(stage) + D * D * 2; stage += D * D * 2; stage += D * D * 2;   // wqkv (k and v right after)
+    stage = al(stage) + D * 4; stage += D * 4; stage += D * 4;               // bqkv (its biases right after)
+    stage = al(stage) + D * D * 2;                                           // wo
+    stage = al(stage) + D * 4;                                               // bo
+    stage = al(stage) + F * D * 2; stage = al(stage) + F * 4;
+    stage = al(stage) + D * F * 2; stage = al(stage) + D * 4;                // the MLP
+    const size_t slot = std::max(al(stage), al(Pj * (D * 2)));   // ... or the first projector matrix's rows
+    size_t off = 0;
+    off += al(pre) + al(slot) + al(slot);
+    off += al(N * P * 4) + al(N * D * 4) + al(N * 3 * D * 4);
+    off += al((size_t) 4 * N * N * 4) + al(N * D * 4);
+    off += al(N * W * 4) + al((N / 4) * O * 4) + al(N * W * 2) + al(N * 3 * 4);
+    off += al((size_t) 32 << 20);   // cuBLAS's workspace
+    CHECK(s.vision->peak_bytes == off);
+    // (the host's picture_facts: the pack's own tower is served without an mmproj file; a tower that is not
+    // the pack's own is not - the config's mmproj names it)
+    sm::ModelSpec kept = s;
+    saguaro::app::picture_facts(kept, false);
+    CHECK(kept.vision.has_value());
+    sm::ModelSpec dropped = s;
+    dropped.vision->in_pack = false;
+    saguaro::app::picture_facts(dropped, false);
+    CHECK(!dropped.vision.has_value());
+    // (a broken tower: keys without the image tokens' - text only, the note saying why, by name)
+    const sm::ModelSpec bad = fam::describe_family(
+        config(write_pack(std::filesystem::path(pack).parent_path() / "vision_broken", false, 16, 2), {0}));
+    CHECK(!bad.vision.has_value() && !bad.caps.images);
+    bool named = false;
+    for (const std::string& n : bad.placement->notes)
+        if (n.find("the pack's vision tower is not served") != std::string::npos) named = true;
+    CHECK(named);
+    // (the tower's keys without its tensor: no tower in the pack, no fact, no note)
+    const sm::ModelSpec none = fam::describe_family(
+        config(write_pack(std::filesystem::path(pack).parent_path() / "vision_none", false, 16, 3), {0}));
+    CHECK(!none.vision.has_value() && !none.caps.images);
+}
+
+// unit 5 (mm3-dspark-144): the DSpark draft on the model host.  With --draft and a pack that carries the draft,
+// describe() declares the ring as one fixed state part on the head card (the last stage), caps the family a dspark
+// drafter, books the draft's own device bytes (its matrices and its taps) on the head card's work, and layer_caches
+// leaves the ring out of the per-layer caches - the draft binds it apart.  A pack without the draft serves text only,
+// the note saying so.  No GPU, no engine.
+static void test_dspark(const std::string& pack) {
+    const std::filesystem::path dir = std::filesystem::path(pack).parent_path();
+    const std::string dpack = write_pack(dir / "dspark", false, 16, 0, 1);   // (one draft layer)
+    // (the ring the pack's keys declare - n_layers 1, the 4 KV heads and 128 head dim above, the 128 window - and a
+    //  hand count of its bytes: one layer's K run then V run, ring rows of kv x BF16)
+    ::mm3::DraftRing r;
+    CHECK(::mm3::draft_ring_fill(1, 4, 128, 128, r));
+    CHECK(r.window == 128 && r.n_layers == 1 && r.kv == 512 && r.ring == 192 && r.row_bytes == 1024);
+    CHECK(r.bytes == 2 * (128 + 64) * (4 * 128 * 2));
+
+    sm::ModelConfig c = config(dpack, {0, 1});
+    c.draft = 3;
+    const sm::ModelSpec s = fam::describe_family(c);
+    // (no refusal: the draft is on the host now - without unit 5 --draft 3 was refused here, so this and the part
+    // checks below are the ones that fail on a revert)
+    CHECK(s.placement && !s.placement->devices.empty());
+    if (!s.placement || s.placement->devices.empty()) return;
+    const sm::StatePart* rp = nullptr;
+    for (const sm::StatePart& p : s.state)
+        if (p.name == "dspark_ring") rp = &p;
+    CHECK(rp != nullptr);
+    CHECK(!s.state.empty() && s.state.back().name == "dspark_ring");   // (the ring is the last state part)
+    if (!rp) return;
+    CHECK(rp->bytes_per_cell == 0 && rp->fixed_bytes == r.bytes && rp->fixed_bytes > 0);
+    CHECK(rp->tiers == sm::Tier::vram && rp->blocks == 1);
+    CHECK(rp->layers.begin == 0 && rp->layers.end == kLayers);   // (a fixed part's layers are not read per cell)
+    CHECK(rp->dev == s.placement->devices.back().dev);           // (the head card: the draft lives there)
+    CHECK(s.caps.drafts.size() == 1 && s.caps.drafts[0] == sm::DraftKind::dspark);
+    // (the draft's own device bytes are booked on the head card's work - the ring itself is the state part above,
+    // which the planner books per conversation - over exactly what the same pack books with the draft off)
+    std::string err;
+    const auto shape = fam::read_shape(dpack, err);
+    CHECK(shape != nullptr);
+    if (shape) {
+        sm::ModelConfig off = config(dpack, {0, 1});   // (draft stays -1: no ring, no draft bytes booked)
+        const sm::ModelSpec s0 = fam::describe_family(off);
+        if (s0.placement && s0.placement->devices.size() == 2) {
+            const int T = fam::chunk_tokens(c);
+            const uint64_t booked = ::mm3::draft_plan_bytes(shape->pk, T, true) + ::mm3::draft_taps_bytes(shape->pk, T);
+            CHECK(booked > 0);
+            CHECK(s.placement->devices.back().work_bytes - s0.placement->devices.back().work_bytes == booked);
+        }
+    }
+    // (layer_caches leaves the ring out: with it among the parts, the per-layer caches still come out whole - without
+    // unit 5's skip, the ring's zero-row part fails here with "does not hold positions")
+    {
+        constexpr int64_t kCells = 512;
+        std::vector<std::vector<uint8_t>> mem;
+        std::vector<sm::PartView> parts;
+        for (const sm::StatePart& p : s.state) {
+            sm::PartView v;
+            if (p.bytes_per_cell == 0) {
+                mem.emplace_back((size_t) p.fixed_bytes);
+                v.vram = {mem.back().data(), p.fixed_bytes, 0, p.dev};   // (a fixed part: one region, no cells)
+            } else {
+                mem.emplace_back((size_t) (p.bytes_per_cell * kCells));
+                v.vram = {mem.back().data(), mem.back().size(), kCells, p.dev};
+            }
+            parts.push_back(v);
+        }
+        std::vector<::mm3::HostKv> kv;
+        CHECK(fam::layer_caches(s, sm::KvView{parts}, 0, kCells, kv, err) && kv.size() == (size_t) kLayers);
+    }
+    // (a pack without the draft: --draft 3 serves text only, the note saying so, and nothing is capped or declared)
+    sm::ModelConfig kc = config(pack, {0, 1});
+    kc.draft = 3;
+    const sm::ModelSpec keyless = fam::describe_family(kc);
+    CHECK(keyless.placement && !keyless.placement->devices.empty());
+    CHECK(keyless.caps.drafts.empty());
+    bool noted = false;
+    if (keyless.placement)
+        for (const std::string& n : keyless.placement->notes)
+            if (n.find("serving text only") != std::string::npos) noted = true;
+    CHECK(noted);
+    for (const sm::StatePart& p : keyless.state)
+        CHECK(p.name != "dspark_ring");
+}
+
+// (mm3-joined-144 step 2) the draft ring is never rebuilt: park carries it whole (part_to_host over the fixed
+// part, store.cpp's park), restore carries it back whole (fill_views over the parked bytes), and the checkpoint
+// and the undo keep its bytes whole too (each_fixed covers every fixed part, the ring included).  A chat parked,
+// restored or rolled back with drafts on finds its ring exactly as it left it - no rebuild, and no window where
+// drafts are off for one.  Pinned here on the runtime's own store: the ring's bytes after every move.
+static void test_ring_moves(const std::string& pack) {
+    const std::filesystem::path dir = std::filesystem::path(pack).parent_path();
+    const std::string dpack = write_pack(dir / "ring_moves", false, 16, 0, 1);
+    sm::ModelConfig c = config(dpack, {0, 1});
+    c.draft = 3;
+    c.max_context = 2048;
+    const sm::ModelSpec s = fam::describe_family(c);
+    int ring = -1;
+    for (size_t i = 0; i < s.state.size(); ++i)
+        if (s.state[i].name == "dspark_ring") ring = (int) i;
+    CHECK(ring >= 0 && s.state[(size_t) ring].fixed_bytes > 0);
+    if (ring < 0) return;
+    const uint64_t fixed = s.state[(size_t) ring].fixed_bytes;
+    const auto mem = saguaro::mem::make_host_part_memory();
+    saguaro::conv::StoreConfig sc;
+    sc.initial_cells = 64;
+    sc.max_cells = 2048;
+    for (const sm::StatePart& p : s.state) sc.part_dev.push_back(p.dev);
+    saguaro::conv::Store store(s, *mem, sc);
+    std::string err;
+    saguaro::conv::Record* rec = store.create(0, err);
+    CHECK(rec != nullptr);
+    if (!rec) return;
+    auto ring_at = [&]() -> uint8_t* {
+        const sm::PartRegion& v = store.kv(*rec).parts[(size_t) ring].vram;
+        CHECK(v.base != nullptr && v.bytes >= fixed && v.cells == 0);
+        return (uint8_t*) v.base;
+    };
+    auto fill = [&](int turn) {
+        uint8_t* at = ring_at();
+        if (!at) return;
+        for (uint64_t b = 0; b < fixed; ++b) at[b] = (uint8_t) (turn * 37 + b % 251);
+    };
+    auto holds = [&](int turn) {
+        const uint8_t* at = ring_at();
+        if (!at) return false;
+        for (uint64_t b = 0; b < fixed; ++b)
+            if (at[b] != (uint8_t) (turn * 37 + b % 251)) return false;
+        return true;
+    };
+    fill(1);
+    CHECK(holds(1));
+    CHECK(store.park(*rec, err) && store.make_resident(*rec, err) && holds(1));   // (parked and back: the ring whole)
+    fill(2);
+    const std::vector<int32_t> prompt = {1, 2, 3};
+    CHECK(store.checkpoint(*rec, prompt, err));
+    fill(3);
+    CHECK(store.restore_checkpoint(*rec, err) && holds(2));   // (rolled back to the reply start: the ring as it stood there)
+    CHECK(rec->fed == prompt);
+    rec->fed = {1, 2, 3, 4, 5};   // (the tokens decoded past the checkpoint)
+    fill(4);
+    CHECK(store.keep_undo(*rec));
+    fill(5);
+    store.go_back(*rec);   // (the device fault's way back: the ring as the undo kept it)
+    CHECK(holds(4) && rec->fed.size() == 5);
+    CHECK(store.stats().parks == 1 && store.stats().restores == 1);
+}
+
+// (mm3-joined-144 step 3) the plan books the ring, the DSpark pack, the tower's room and the expert pool each
+// ONCE - drafting on and off, pictures on and off.  card_demand's figures against a hand count: the ring's
+// fixed bytes once per conversation at R conversations with its allocation's rounding (the delta of drafting
+// on against off, less the draft's own device bytes counted from the pack's keys - test_dspark's count), the
+// draft's booking on the head card the same with the tower present and without, the loan once in the demand
+// and once in the planner's first card (kept against dropped, the same spec), the expert RAM once (the
+// demand's figure is the family's, never rows- or draft- or tower-multiplied).
+static void test_booked_once(const std::string& pack) {
+    const std::filesystem::path dir = std::filesystem::path(pack).parent_path();
+    const std::string dpack = write_pack(dir / "booked_ds", false, 16, 0, 1);   // (the draft, no tower)
+    const std::string vpack = write_pack(dir / "booked_v", false, 16, 1, 1);    // (the tower and the draft)
+    ::mm3::DraftRing r;
+    CHECK(::mm3::draft_ring_fill(1, 4, 128, 128, r));
+    const uint64_t ring = r.bytes;   // (the hand count: 2 x (window + block) rows x 4 KV heads x 128 x BF16)
+
+    // (the draft's own device bytes, counted from the pack's keys the way test_dspark counts them)
+    std::string err;
+    const auto shape = fam::read_shape(dpack, err);
+    CHECK(shape != nullptr);
+    uint64_t draft_work = 0;
+    if (shape) {
+        sm::ModelConfig tc = config(dpack, {0, 1});
+        tc.draft = 3;
+        const int T = fam::chunk_tokens(tc);
+        draft_work = ::mm3::draft_plan_bytes(shape->pk, T, true) + ::mm3::draft_taps_bytes(shape->pk, T);
+    }
+    CHECK(draft_work > 0);
+
+    const auto demand = [&](const std::string& p, int draft, mem::ModelDemand& out) {
+        sm::ModelConfig c = config(p, {0, 1});
+        c.draft = draft;
+        c.max_context = 2048;
+        sm::ModelSpec s = fam::describe_family(c);
+        saguaro::app::picture_facts(s, false);
+        CHECK(saguaro::app::card_demand(s, {0, 1}, 2, 1, &out, 2048, 0).empty());
+        return s;
+    };
+    mem::ModelDemand d_ds, d_nod, d_v, d_nv;
+    const sm::ModelSpec s_ds = demand(dpack, 3, d_ds);    // (draft on, no tower)
+    const sm::ModelSpec s_nod = demand(dpack, -1, d_nod);   // (draft off, no tower)
+    const sm::ModelSpec s_v = demand(vpack, 3, d_v);      // (draft on, tower)
+    const sm::ModelSpec s_nv = demand(vpack, -1, d_nv);   // (draft off, tower)
+
+    // (the ring: one fixed state part on the head card; drafting off, none - and none booked)
+    int rings = 0;
+    const sm::StatePart* rp = nullptr;
+    for (const sm::StatePart& p : s_v.state)
+        if (p.name == "dspark_ring") ++rings, rp = &p;
+    CHECK(rings == 1 && rp != nullptr && rp->fixed_bytes == ring && rp->dev == 1);
+    for (const sm::StatePart& p : s_nod.state)
+        CHECK(p.name != "dspark_ring");
+
+    // (the head card's (card 1's) must: the delta of drafting on against off is the ring at 2 conversations
+    // with its rounding, plus the draft's own device bytes - nothing else; the same delta with the tower
+    // present, so the draft's booking does not depend on it)
+    const uint64_t slack = saguaro::app::alloc_slack(ring);
+    CHECK(d_ds.device_must_bytes[1] - d_nod.device_must_bytes[1] == ring * 2 + slack * 2 + draft_work);
+    CHECK(d_v.device_must_bytes[1] - d_nv.device_must_bytes[1] == d_ds.device_must_bytes[1] - d_nod.device_must_bytes[1]);
+
+    // (the tower's room: once in the demand - the tower's peak - and the planner counts it into the first
+    // card's must exactly once: kept against dropped, the same spec's demand otherwise identical)
+    CHECK(s_v.vision.has_value() && s_nv.vision.has_value());
+    CHECK(d_v.vision_loan_bytes > 0 && d_v.vision_loan_bytes == s_v.vision->peak_bytes);
+    CHECK(d_nv.vision_loan_bytes > 0 && d_nv.vision_loan_bytes == s_nv.vision->peak_bytes);   // (the tower's room, drafting off too)
+    CHECK(d_ds.vision_loan_bytes == 0 && d_nod.vision_loan_bytes == 0);   // (no tower in the pack: no loan)
+    sm::ModelSpec dropped = s_v;
+    dropped.vision->in_pack = false;
+    saguaro::app::picture_facts(dropped, false);
+    CHECK(!dropped.vision);
+    mem::ModelDemand dd;
+    CHECK(saguaro::app::card_demand(dropped, {0, 1}, 2, 1, &dd, 2048, 0).empty());
+    mem::MachineFacts facts;
+    for (int i = 0; i < 2; ++i) {
+        mem::DeviceFact df;
+        df.vram_bytes = 16ull << 30;
+        facts.devices.push_back(df);
+    }
+    facts.ram_bytes = 64ull << 30;
+    mem::PlanConfig pc;
+    pc.parallel = 2;
+    pc.max_context = 2048;
+    const mem::PlanResult pv = mem::plan(facts, d_v, pc);
+    const mem::PlanResult pd = mem::plan(facts, dd, pc);
+    CHECK(pv.devices.size() == 2 && pd.devices.size() == 2);
+    if (pv.devices.size() == 2 && pd.devices.size() == 2) {
+        CHECK(pv.devices[0].must - pd.devices[0].must == d_v.vision_loan_bytes);   // (card 0: the loan once)
+        CHECK(pv.devices[1].must == pd.devices[1].must);   // (the head card: no loan there - the draft is not the loan)
+    }
+
+    // (the expert pool: once - the demand's figure is the family's placement's, the same with every switch
+    // and in both packs)
+    for (const mem::ModelDemand* d : {&d_ds, &d_nod, &d_v, &d_nv, &dd})
+        CHECK(d->expert_ram_bytes > 0 && d->expert_ram_bytes == d_ds.expert_ram_bytes);
+}
+
+// (mm3-joined-144 step 4, unit 8) SAGUARO_MM3_DEV_LOGITS: off - the default, and any value but 1 - the placement
+// says what it always said, logits_dev -1: the window in host memory, the picks on the host, as every unit before
+// had it.  On (=1): the window stays on the head's card (the last stage's, where the head's rows and the draft
+// are) and the note says so, by name.  This is the declaration the host's plan and its picker read
+// (host_main.cpp's head_dev, host_loop.cpp's window); the engine's card-to-card copy and the picker's run are
+// the card's side of the switch (the report's card list).
+static void test_dev_logits(const std::string& pack) {
+    const std::filesystem::path dir = std::filesystem::path(pack).parent_path();
+    const std::string dpack = write_pack(dir / "devlog", false, 16, 0, 1);
+    unsetenv("SAGUARO_MM3_DEV_LOGITS");
+    const auto spec_with = [&](int draft) {
+        sm::ModelConfig c = config(dpack, {0, 1});
+        c.draft = draft;
+        return fam::describe_family(c);
+    };
+    const int head = [&] {
+        const sm::ModelSpec s = spec_with(3);
+        CHECK(s.placement && !s.placement->devices.empty());
+        return s.placement ? (int) s.placement->devices.back().dev : -2;   // (the head card: the last stage's)
+    }();
+    const auto dev_of = [&](int draft) {
+        const sm::ModelSpec s = spec_with(draft);
+        return s.placement ? (int) s.placement->logits_dev : -2;
+    };
+    CHECK(dev_of(3) == -1);   // (the default: host memory)
+    CHECK(dev_of(-1) == -1);
+    setenv("SAGUARO_MM3_DEV_LOGITS", "0", 1);
+    CHECK(dev_of(3) == -1);   // (only 1 turns it on)
+    setenv("SAGUARO_MM3_DEV_LOGITS", "1", 1);
+    CHECK(dev_of(3) == head);
+    CHECK(dev_of(-1) == head);   // (drafting off too: the window is the target's)
+    const sm::ModelSpec on = spec_with(3);
+    bool noted = false;
+    if (on.placement)
+        for (const std::string& n : on.placement->notes)
+            if (n.find("the logits window stays on the card " + std::to_string(head)) != std::string::npos &&
+                n.find("SAGUARO_MM3_DEV_LOGITS=1") != std::string::npos)
+                noted = true;
+    CHECK(noted);
+    unsetenv("SAGUARO_MM3_DEV_LOGITS");
+    CHECK(dev_of(3) == -1);   // (and off again where it was unset)
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -430,6 +823,12 @@ int main() {
     test_take();
     test_host_kv_fault();
     test_booking(pack);
+    test_settings(pack);
+    test_vision(pack);
+    test_dspark(pack);
+    test_ring_moves(pack);
+    test_booked_once(pack);
+    test_dev_logits(pack);
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);

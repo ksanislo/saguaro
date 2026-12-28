@@ -32,6 +32,7 @@
 #include "saguaro/program/prompt_chunks.hpp"   // (PF1: a forward's equal chunks)
 #include "saguaro/core/granule_arena.hpp"   // (G3: the streamed host rows' granule arena, the GLM P125g pattern)
 #include "hy4_elastic.hpp"               // (G3: the elastic K/V's byte spans and backing regions)
+#include "hy4_give.hpp"                  // (unit 4: the give-way's block and slot arithmetic, no GPU)
 #include "hy4_conv.hpp"                  // (H5: the saved conversations' file arithmetic, no GPU)
 
 #include <atomic>
@@ -443,6 +444,11 @@ size_t vmm_granule(int dev) {
     hipGetLastError();
     return step;
 }
+#elif defined(MAYA_USE_HIP)
+// (unit 4) this ROCm has no hipMemCreate / hipMemMap: no granule, so no expert blocks either - the give-way's
+// reservations are the same API the elastic rows use, and the kv #else branch keeps the whole-context allocation
+// there; the give-way keeps the plain expert allocation (Model::give_ready() says false).
+size_t vmm_granule(int) { return 0; }
 #endif  // MAYA_USE_HIP && SAGUARO_HY4_HIP_VMM
 
 }  // namespace
@@ -520,7 +526,9 @@ struct Layer {
     std::vector<int*> ps_map;
     std::vector<const uint8_t*> ps_ptr;   // (each expert's pinned blob, null: in VRAM - the CPU lane's too)
     bool partial() const {
-        return !dense && !mtp && (tpm < 0 ? n_res < (int) slot_of.size() : !lane_e.empty());
+        // (unit 4) a layer whose slots live in blocks is partial whatever n_res says: a give can put any of its
+        // experts on the CPU lane (the lane, its staging and HY4_HOT's scores exist for it - a full share included)
+        return !dense && !mtp && (tpm < 0 ? (n_res < (int) slot_of.size() || gvm != nullptr) : !lane_e.empty());
     }
     // expert e is the CPU lane's here (a member's slot -1 alone is another member's expert)
     bool on_lane(int e) const { return tpm < 0 ? slot_of[(size_t) e] < 0 : !lane_e.empty() && lane_e[(size_t) e] != 0; }
@@ -541,6 +549,9 @@ struct Layer {
                                  //  streaming branch); null: an ordinary cudaMalloc; a DFly2 layer names its trunk's
     void* poolv = nullptr;       // (G4) ... and behind the indexer's pooled keys: the same reservation rule on the
                                  //  group scale (ix_kpool positions a row), charged one step, grown as pools complete
+    void* gvm = nullptr;         // (unit 4; Options::give_way) the VMM reservation behind the expert slots when the
+                                 //  layer's slots live in blocks that can go back (give_vram / take_vram); null: an
+                                 //  ordinary allocation - Impl::give_way frees whole layers, as before
     int ring = 0;                // its rows (0: a row a position)
     // KV streaming (an indexed layer, Options::kv_resident): kv a ring of res rows with a tag a slot, every position's
     // row in the host's rows as well; hi: one past the last position ever stored (hi <= res: the ring has not wrapped,
@@ -789,7 +800,13 @@ struct Model::Impl {
     // nowhere else.
     std::mutex give_mu;
     size_t gave_mb = 0;   // (MB of resident experts given back this start: the load's NOTE line)
-    static bool give_way_cb(void* ctx, Gpu* gp, size_t bytes) { return ((Impl*) ctx)->give_way(*gp, bytes); }
+    static bool give_way_cb(void* ctx, Gpu* gp, size_t bytes) {
+        Impl* x = (Impl*) ctx;
+        // (unit 4) the block layers give their coldest block back first (the physical bytes the driver returns);
+        // what they cannot, the whole-layer give below still can (the layers without blocks)
+        if (x->give_on && x->give_vram_blocks(gp->dev, bytes) >= bytes) return true;
+        return x->give_way(*gp, bytes);
+    }
     // freed_out (the kv-priority relief's accounting): the bytes actually given back, 0 when none - the caller
     // retries the grow with them and the refusal's line names them
     bool give_way(Gpu& gp, size_t bytes, size_t* freed_out = nullptr) {
@@ -805,6 +822,7 @@ struct Model::Impl {
             Layer* best = nullptr;
             for (Layer& l : L)
                 if (l.gpu == gi && !l.ext && l.experts != nullptr && l.n_res > 0 && !l.slot_of.empty() && l.partial() &&
+                    l.gvm == nullptr &&   // (unit 4: the block layers give their blocks back, not the layer whole)
                     (best == nullptr || (double) l.blob * l.n_res > (double) best->blob * best->n_res))
                     best = &l;
             if (best == nullptr) break;
@@ -966,6 +984,8 @@ struct Model::Impl {
         std::vector<char> pend_on;     // [n_layer] (the window's rows of that layer are in pend)
         int64_t pend_pos = 0;          // (the window's first position)
         int pend_T = 0;                // (... and its rows)
+        bool pend_rows = false;        // (forward_rows' window: its rows are several conversations', all kept - no
+                                       //  drafts on this path: they count whole, whatever a later end says)
         int64_t win_tokens = 0, win_picks = 0, win_hits = 0;
         int64_t swaps = 0, picks = 0, hits = 0, rounds = 0;
         double swap_s = 0;
@@ -1198,6 +1218,73 @@ struct Model::Impl {
     // slots of the positions below the old end - ring were overwritten when the sequence was read (#1091)
     int64_t ring_lo = 0;
     bool bound = false;                  // (Options::external_state: bind_state has named a conversation)
+    // (forward_rows, unit 3) A window over several conversations' memory: the rows' positions and token counts and,
+    // per layer per row, the conversation's cache pointers - bind_rows works them out as bind_state works one
+    // conversation's out.  The window's cache work (the rows' stores, the indexer's pools and picks, the attention)
+    // runs per row over these; the per-token work runs over the whole window.  off: one conversation's window, the
+    // layers' own pointers (bind_state's), as before.
+    struct RowsWin {
+        bool on = false;
+        std::vector<int64_t> pos;                   // [rows] the row's first position
+        std::vector<int> nn, at;                    // [rows] the row's tokens, and its first token in the window
+        std::vector<std::vector<uint16_t*>> kv;     // [layers][rows] the latent cache (a ring's rows, or a row a position)
+        std::vector<std::vector<float*>> pooled, ivg;   // [layers][rows] the indexer's pooled keys, value|gate ring
+        std::vector<const int32_t*> tail;           // [rows] the Engram's history (host memory)
+        const int* ids = nullptr;                   // the window's tokens (the Engram's lookups read them past a row's pos)
+    };
+    RowsWin rw_;
+    // (forward_rows) Name the rows' conversations: every row's memory holds its positions (state_holds, as
+    // bind_state checks one conversation's), and the per-layer per-row cache pointers are worked out as bind_state
+    // works one out.  Each row's ring stands at its own pos: its state holds [0, pos), its ring [pos - ring, pos) -
+    // the host only sends a conversation's history length or its reply-start checkpoint, both of which the ring holds.
+    bool bind_rows(std::span<const RowCall> rows, const StateShape& s, std::string& err) {
+        rw_ = RowsWin{};
+        rw_.on = true;
+        rw_.pos.reserve(rows.size());
+        rw_.nn.reserve(rows.size());
+        rw_.at.reserve(rows.size());
+        rw_.tail.reserve(rows.size());
+        int at = 0;
+        for (const RowCall& rc : rows) {
+            if (rc.state == nullptr || rc.n <= 0 || rc.pos < 0) {
+                err = "forward_rows: a row without memory or tokens";
+                rw_.on = false;
+                return false;
+            }
+            if (!state_holds(s, *rc.state, rc.pos, err)) {
+                err = std::string("forward_rows: ") + err;
+                rw_.on = false;
+                return false;
+            }
+            rw_.pos.push_back(rc.pos);
+            rw_.nn.push_back(rc.n);
+            rw_.at.push_back(at);
+            rw_.tail.push_back(rc.state->tail);
+            at += rc.n;
+        }
+        rw_.kv.assign((size_t) g.n_layer, std::vector<uint16_t*>());
+        rw_.pooled.assign((size_t) g.n_layer, std::vector<float*>());
+        rw_.ivg.assign((size_t) g.n_layer, std::vector<float*>());
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const StateView& v = *rows[r].state;
+            size_t ring_at = 0;
+            int ix = 0;
+            for (int il = 0; il < g.n_layer; ++il) {
+                if (g.swa[(size_t) il]) {
+                    rw_.kv[(size_t) il].push_back((uint16_t*) (v.rings + ring_at));
+                } else {
+                    rw_.kv[(size_t) il].push_back(
+                        (uint16_t*) (v.latent + (size_t) ix * (size_t) v.cells * s.latent_cell()));
+                    rw_.pooled[(size_t) il].push_back(
+                        (float*) (v.pool + (size_t) ix * (size_t) v.cells * s.pool_cell()));
+                    rw_.ivg[(size_t) il].push_back((float*) (v.rings + ring_at));
+                    ++ix;
+                }
+                ring_at += s.ring_bytes(il);
+            }
+        }
+        return true;
+    }
     // restore points (Options::snap_every, hy4_snap.hpp): slot i keeps the point (i + 1) * snap_every - each
     // sliding-window layer's rows of the n_swa positions before it, then the head's state a position before (the MTP
     // block's first input) - in pinned host memory (snap_host[i], snap_bytes; kept once allocated)
@@ -1469,6 +1556,8 @@ struct Model::Impl {
             if (gp.fxst) cudaStreamSynchronize(gp.fxst);
         }
         kv_vmm_free();   // (G3: the elastic rows' reservations, with the devices idle; the cudaMalloc'd ones are freed below)
+        give_free();     // (unit 4: the expert blocks' reservations - the mapped blocks unmapped, the handles released,
+                         //  the ranges returned; before the cudaMalloc'd ones below, which the blocks are not)
         for (size_t i = 0; i < fx.mem.size(); ++i) {
             if (fx.pinned[i]) cudaHostUnregister(fx.mem[i]);
             ram_free(fx.mem[i], fx.bytes[i]);
@@ -4161,7 +4250,18 @@ struct Model::Impl {
             std::sort(res.begin(), res.end());
             for (int s2 = 0; s2 < l.n_res; ++s2) l.slot_of[(size_t) res[(size_t) s2]] = s2;
             VPart vpool(l.mtp ? kVDrafter : kVPool);
-            if (grow_wanted() && N == 1 && !l.mtp && l.ix && !l.dense && l.n_res < g.n_expert) {
+            // (unit 4; Options::give_way) the slots as blocks behind one reservation: the lane must take any of
+            // the layer's experts (a give can put any of them on it), so a layer the lane's format does not take
+            // keeps the plain allocation - as does every layer where the GPU has no virtual memory or the driver
+            // refuses the reservation (the first refusal is said once at the load)
+            bool blk = false;
+            if (give_on && !l.mtp && l.tpm < 0 && !l.dense && !grow_wanted() && l.n_res > 0) {
+                std::string gerr;
+                blk = l.cex.init(l.tg, l.td, lat, ff, gerr) && give_reserve(l, gp);
+            }
+            if (blk) {
+                if (!gp.alloc(l.slot_d, (size_t) g.n_expert, err)) return false;
+            } else if (grow_wanted() && N == 1 && !l.mtp && l.ix && !l.dense && l.n_res < g.n_expert) {
                 // (HY4_KV_GROW: the cache's rows and the experts in one allocation - caches() takes its first part)
                 const size_t kvb = (size_t) o.max_ctx * kv_rb();
                 if (!gp.alloc(l.grow_buf, kvb + l.blob * (size_t) std::max(1, l.n_res), err) ||
@@ -4371,6 +4471,39 @@ struct Model::Impl {
         for (auto& ar : kv_arena)
             if (ar) ar->release(kv_pinner());
     }
+    // (unit 4; Options::give_way) one layer's expert slots as blocks behind one VMM reservation: the load maps
+    // every block (give_reserve), a give unmaps the coldest block - its wanted experts moved into lower free slots
+    // first, the rest to the CPU lane (give_vram_blocks) - and a take maps blocks back and fills them from the
+    // lane (take_vram_blocks).  The slots keep their addresses (every kernel reads l.experts + slot * blob), n_res
+    // stays the load's slot count through give and take, and the maps stay a permutation (hy4_give.hpp).  The
+    // charge follows what is physically held: gp.used and vbytes[kVPool] go down with an unmapped block and up
+    // with a mapped one, so the host's room figures follow the give.
+    struct GiveVmm {
+        void* base = nullptr;
+        int dev = 0;
+        uint64_t va = 0;               // the reservation's extent: the load's whole slots' bytes, rounded
+        size_t gran = 0;
+        size_t blob = 0;               // one expert's bytes
+        int n_cap = 0;                 // the load's slot count (n_res stays this through give and take)
+        int n_exp = 0;                 // g.n_expert (the map's rows)
+        int B = 0;                     // slots a full block holds
+        int n_blk = 0;
+        uint64_t step = 0;             // a full block's bytes, rounded to the granule
+        std::vector<char> mapped;      // [n_blk]: the block's range is mapped (its slots' bytes held)
+        std::vector<unsigned long long> handles;   // [n_blk]: the allocation handle, 0 once granted / unmapped
+    };
+    std::vector<std::unique_ptr<GiveVmm>> give_vmms;
+    bool give_on = false;              // (Options::give_way && external_state; set at Impl::load)
+    std::string give_off_why;          // (why the first reservation was refused - the load's NOTE line)
+    std::vector<float> give_prof_f;    // (prof_in as floats - the pick's scores where HY4_HOT's are not)
+    const void* bound_latent = nullptr, *bound_pool = nullptr, *bound_rings = nullptr;   // (bind_state's last view)
+    // block k's bytes: its slots' blobs, rounded to the granule (what create / unmap deal with)
+    static uint64_t give_blk_bytes(const GiveVmm& r, int k) {
+        int lo = 0, hi = 0;
+        ::hy4::give::block_range(k, r.B, r.n_cap, lo, hi);
+        const uint64_t b = (uint64_t) (hi - lo) * r.blob;
+        return (b + r.gran - 1) / r.gran * r.gran;
+    }
 #if defined(MAYA_USE_HIP)
     // (G12) said once a load when the rows stay one whole-context allocation after all: what refused the elastic
     // reservation, and what the same answer costs.  The plan already charged the context (vram_lazy false), so the
@@ -4554,6 +4687,106 @@ struct Model::Impl {
             v.addr_free((CUdeviceptr) rec->base, (size_t) rec->va);
         }
         kv_vmms.clear();
+    }
+    // (unit 4) the block functions of this branch: the reservation, one block's map, the run's access grant, one
+    // block's give-back, and a reservation's teardown - the same shapes the elastic rows use (kv_vmm_back above),
+    // per block instead of per growing prefix
+    bool give_vmm_reserve(GiveVmm& r, std::string& why) {
+        const Vmm& v = vmm();
+        CUdeviceptr p = 0;
+        if (v.reserve(&p, (size_t) r.va, r.gran, 0, 0) != CUDA_SUCCESS || p == 0) {
+            if (p != 0) v.addr_free(p, (size_t) r.va);
+            why = "cuMemAddressReserve refused";
+            return false;
+        }
+        r.base = (void*) p;
+        return true;
+    }
+    // map block k's range with one new allocation; the handle is kept for the run's access grant (give_blk_grant)
+    bool give_blk_map(GiveVmm& r, int k, std::string& why) {
+        const Vmm& v = vmm();
+        const uint64_t off = (uint64_t) k * r.step, bytes = give_blk_bytes(r, k);
+        CUmemAllocationProp p{};
+        p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        p.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        p.location.id = r.dev;
+        CUmemGenericAllocationHandle h = 0;
+        if (v.create(&h, (size_t) bytes, &p, 0) != CUDA_SUCCESS) {
+            why = "cuMemCreate refused";
+            return false;
+        }
+        if (v.map((CUdeviceptr) r.base + off, (size_t) bytes, 0, h, 0) != CUDA_SUCCESS) {
+            v.release(h);
+            why = "cuMemMap refused";
+            return false;
+        }
+        r.handles[k] = (unsigned long long) h;
+        r.mapped[k] = 1;
+        return true;
+    }
+    // one access grant over the run of freshly mapped blocks [k0, k1] (QFN's commit_run form - a range covering
+    // several whole allocations), then the handles released: the mappings hold the memory, as the elastic rows'
+    // are (a grant per block would start mid-reservation on a released handle - the form the 12-02 card refused)
+    bool give_blk_grant(GiveVmm& r, int k0, int k1, std::string& why) {
+        const Vmm& v = vmm();
+        const uint64_t off = (uint64_t) k0 * r.step;
+        const uint64_t bytes = (uint64_t) k1 * r.step + give_blk_bytes(r, k1) - off;
+        CUmemAccessDesc ad{};
+        ad.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        ad.location.id = r.dev;
+        ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (v.access((CUdeviceptr) r.base + off, (size_t) bytes, &ad, 1) != CUDA_SUCCESS) {
+            why = "cuMemSetAccess refused";
+            return false;
+        }
+        for (int k = k0; k <= k1; ++k)
+            if (r.handles[k]) {
+                v.release((CUmemGenericAllocationHandle) r.handles[k]);
+                r.handles[k] = 0;
+            }
+        return true;
+    }
+    // unmap block k and release its handle: the physical bytes go back to the card (the give's accounting).
+    // false: the range stays mapped (the give ends with what it has)
+    bool give_blk_unmap(GiveVmm& r, int k, std::string& why) {
+        const Vmm& v = vmm();
+        cudaSetDevice(r.dev);
+        const uint64_t off = (uint64_t) k * r.step, bytes = give_blk_bytes(r, k);
+        if (v.unmap((CUdeviceptr) r.base + off, (size_t) bytes) != CUDA_SUCCESS) {
+            why = "cuMemUnmap refused";
+            return false;
+        }
+        if (r.handles[k]) {
+            v.release((CUmemGenericAllocationHandle) r.handles[k]);
+            r.handles[k] = 0;
+        }
+        r.mapped[k] = 0;
+        return true;
+    }
+    // a run's maps dropped whole (a map or a grant refused: the range goes back with what of it was taken)
+    void give_run_drop(GiveVmm& r, int k0, int k1) {
+        const Vmm& v = vmm();
+        cudaSetDevice(r.dev);
+        for (int k = k0; k <= k1; ++k) {
+            if (r.mapped[k] && v.unmap((CUdeviceptr) r.base + (uint64_t) k * r.step, (size_t) give_blk_bytes(r, k)) !=
+                                CUDA_SUCCESS)
+                std::fprintf(stderr, "saguaro hy4: GPU %d: block %d's unmap refused (its VRAM stays with the driver)\n",
+                             r.dev, k);
+            if (r.handles[k]) {
+                v.release((CUmemGenericAllocationHandle) r.handles[k]);
+                r.handles[k] = 0;
+            }
+            r.mapped[k] = 0;
+        }
+    }
+    // the reservation given back: every mapped block unmapped, the handles released, the range returned (at the
+    // teardown, with the device idle)
+    void give_vmm_free(GiveVmm& r) {
+        give_run_drop(r, 0, r.n_blk - 1);
+        const Vmm& v = vmm();
+        cudaSetDevice(r.dev);
+        v.addr_free((CUdeviceptr) r.base, (size_t) r.va);
+        r.base = nullptr;
     }
 #elif defined(SAGUARO_HY4_HIP_VMM)
     // (G12) the same elastic rows on ROCm's own virtual memory API - hipMemAddressReserve / hipMemCreate / hipMemMap /
@@ -4835,6 +5068,114 @@ struct Model::Impl {
         }
         kv_vmms.clear();
     }
+    // (unit 4) the block functions of this branch: the reservation, one block's map, the run's access grant, one
+    // block's give-back, and a reservation's teardown - the shapes the elastic rows use on ROCm (kv_vmm_back
+    // above), per block instead of per growing prefix.  No zeroing of a fresh map, unlike the rows': a block's
+    // slots are read only through a map that names an expert, and every expert's bytes are copied into its slot
+    // before the map is uploaded (the load's blobs, a give's moves, a take's fill) - an empty slot is never read.
+    bool give_vmm_reserve(GiveVmm& r, std::string& why) {
+        hipDeviceptr_t p = 0;
+        if (hipMemAddressReserve(&p, (size_t) r.va, 0, 0, 0) != hipSuccess || p == 0) {
+            if (p != 0 && hipMemAddressFree(p, (size_t) r.va) != hipSuccess) hipGetLastError();
+            hipGetLastError();
+            why = "hipMemAddressReserve refused";
+            return false;
+        }
+        r.base = (void*) p;
+        return true;
+    }
+    // map block k's range with one new allocation; the handle is kept for the run's access grant (give_blk_grant)
+    bool give_blk_map(GiveVmm& r, int k, std::string& why) {
+        hipMemAllocationProp p{};
+        p.type = hipMemAllocationTypePinned;
+        p.location.type = hipMemLocationTypeDevice;
+        p.location.id = r.dev;
+        hipMemGenericAllocationHandle_t h = 0;
+        const uint64_t off = (uint64_t) k * r.step, bytes = give_blk_bytes(r, k);
+        int rc = hipMemCreate(&h, (size_t) bytes, &p, 0);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemCreate", rc, bytes, off);
+            hipGetLastError();
+            return false;
+        }
+        rc = hipMemMap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, 0, h, 0);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemMap", rc, bytes, off);
+            hipGetLastError();
+            if (hipMemRelease(h) != hipSuccess) hipGetLastError();
+            return false;
+        }
+        r.handles[k] = (unsigned long long) h;
+        r.mapped[k] = 1;
+        return true;
+    }
+    // one grant over the run of freshly mapped blocks (QFN's commit_run form on gfx1201 - a range covering several
+    // whole allocations, the shape the card has never refused; a grow-span grant at a mid-reservation offset on a
+    // released handle is what it refused, G16 - the run's handles are released only after the grant accepted)
+    bool give_blk_grant(GiveVmm& r, int k0, int k1, std::string& why) {
+        hipMemAccessDesc a{};
+        a.location.type = hipMemLocationTypeDevice;
+        a.location.id = r.dev;
+        a.flags = hipMemAccessFlagsProtReadWrite;
+        const uint64_t off = (uint64_t) k0 * r.step;
+        const uint64_t bytes = (uint64_t) k1 * r.step + give_blk_bytes(r, k1) - off;
+        const int rc = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemSetAccess", rc, bytes, off);
+            hipGetLastError();
+            return false;
+        }
+        for (int k = k0; k <= k1; ++k)
+            if (r.handles[k]) {
+                if (hipMemRelease((hipMemGenericAllocationHandle_t) r.handles[k]) != hipSuccess) hipGetLastError();
+                r.handles[k] = 0;
+            }
+        return true;
+    }
+    // unmap block k and release its handle: the physical bytes go back to the card (the give's accounting).
+    // false: the range stays mapped (the give ends with what it has)
+    bool give_blk_unmap(GiveVmm& r, int k, std::string& why) {
+        cudaSetDevice(r.dev);
+        const uint64_t off = (uint64_t) k * r.step, bytes = give_blk_bytes(r, k);
+        const int rc = hipMemUnmap((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes);
+        if (rc != hipSuccess) {
+            hip_why(why, "hipMemUnmap", rc, bytes, off);
+            hipGetLastError();
+            return false;
+        }
+        if (r.handles[k]) {
+            if (hipMemRelease((hipMemGenericAllocationHandle_t) r.handles[k]) != hipSuccess) hipGetLastError();
+            r.handles[k] = 0;
+        }
+        r.mapped[k] = 0;
+        return true;
+    }
+    // a run's maps dropped whole (a map or a grant refused: the range goes back with what of it was taken)
+    void give_run_drop(GiveVmm& r, int k0, int k1) {
+        cudaSetDevice(r.dev);
+        for (int k = k0; k <= k1; ++k) {
+            if (r.mapped[k] &&
+                hipMemUnmap((hipDeviceptr_t) ((char*) r.base + (uint64_t) k * r.step), (size_t) give_blk_bytes(r, k)) !=
+                    hipSuccess) {
+                std::fprintf(stderr, "saguaro hy4: HIP%d: block %d's unmap refused (its VRAM stays with the driver)\n",
+                             r.dev, k);
+                hipGetLastError();
+            }
+            if (r.handles[k]) {
+                if (hipMemRelease((hipMemGenericAllocationHandle_t) r.handles[k]) != hipSuccess) hipGetLastError();
+                r.handles[k] = 0;
+            }
+            r.mapped[k] = 0;
+        }
+    }
+    // the reservation given back: every mapped block unmapped, the handles released, the range returned (at the
+    // teardown, with the device idle)
+    void give_vmm_free(GiveVmm& r) {
+        give_run_drop(r, 0, r.n_blk - 1);
+        cudaSetDevice(r.dev);
+        if (hipMemAddressFree((hipDeviceptr_t) r.base, (size_t) r.va) != hipSuccess) hipGetLastError();
+        r.base = nullptr;
+    }
 #else
     // (a HIP build whose ROCm has no hipMemCreate / hipMemMap keeps the whole-context allocation, said once at the
     //  load - the plan charged the context, so every figure is the pre-G3 start; the host rows still grow)
@@ -4849,7 +5190,286 @@ struct Model::Impl {
     bool kv_grow_rows(Layer&, int64_t, std::string&) { return true; }
     bool kv_grow_pool(Layer&, int64_t, std::string&) { return true; }
     void kv_vmm_free() {}
+    // (unit 4) this ROCm has no hipMemCreate / hipMemMap: no blocks - vmm_granule() is 0 here, so give_reserve
+    // never gets as far as these; they say the same once, should anything ever call them
+    bool give_vmm_reserve(GiveVmm&, std::string& why) { why = "no virtual memory on this ROCm"; return false; }
+    bool give_blk_map(GiveVmm&, int, std::string& why) { why = "no virtual memory on this ROCm"; return false; }
+    bool give_blk_grant(GiveVmm&, int, int, std::string& why) { why = "no virtual memory on this ROCm"; return false; }
+    bool give_blk_unmap(GiveVmm&, int, std::string& why) { why = "no virtual memory on this ROCm"; return false; }
+    void give_run_drop(GiveVmm&, int, int) {}
+    void give_vmm_free(GiveVmm&) {}
 #endif
+    // (unit 4) the shared give-way machinery (the block functions above are per backend).  Between answers only -
+    // the host's quiet and room calls: an answer runs on one placement, as HY4_HOT's moves do.  A give unmaps
+    // whole blocks, the coldest first, until `want` bytes are back; a take maps whole blocks back (the
+    // reservation's extent is the load's, so at most the load's count) and fills them from the CPU lane.  The
+    // maps stay a permutation (hy4_give.hpp), n_res stays the load's slot count, and gp.used follows what is
+    // physically held - the host's room figures move with the give.
+    bool give_ready() const { return !give_vmms.empty(); }
+    // every reservation given back (the teardown, with the devices idle - ~Impl, before the cudaMalloc'd ones)
+    void give_free() {
+        for (auto& rec : give_vmms)
+            if (rec && rec->base != nullptr) give_vmm_free(*rec);
+        give_vmms.clear();
+    }
+    // the layer's routed-ness scores: HY4_HOT's counts where they stand (the load placed the slots by them), else
+    // the input profile's (as floats, built once - the load places by them where HY4_HOT's are not), else none
+    // (every expert scores 0 and the pick falls to the order)
+    const float* give_scores(const Layer& l) {
+        const size_t base = (size_t) l.il * (size_t) g.n_expert;
+        if (hot.on && hot.score.size() >= base + (size_t) g.n_expert) return hot.score.data() + base;
+        if (give_prof_f.empty() && !prof_in.empty()) give_prof_f.assign(prof_in.begin(), prof_in.end());
+        if (give_prof_f.size() >= base + (size_t) g.n_expert) return give_prof_f.data() + base;
+        return nullptr;
+    }
+    // the layer's give state for the arithmetic (the maps' copies; hy4_give.hpp's pick and plans read it)
+    ::hy4::give::State give_state(const Layer& l, const GiveVmm& r) {
+        ::hy4::give::State st;
+        st.n_cap = r.n_cap;
+        st.B = r.B;
+        st.n_blk = r.n_blk;
+        st.mapped = r.mapped;
+        st.slot_of = l.slot_of;
+        st.score = give_scores(l);
+        return st;
+    }
+    // the layer's expert slots as blocks behind one reservation: the load's whole extent reserved, every block
+    // mapped, one access grant over the run (the slots keep their addresses - every kernel reads l.experts +
+    // slot * blob).  The caller has checked the lane's format (a give can put any of the layer's experts on it)
+    // and n_res > 0.  false: no blocks - the caller keeps the plain allocation; the first refusal is kept for the
+    // load's NOTE line (a GPU without virtual memory says it there, not here)
+    bool give_reserve(Layer& l, Gpu& gp) {
+        const size_t gran = vmm_granule(gp.dev);
+        if (gran == 0) return false;
+        auto rec = std::make_unique<GiveVmm>();
+        rec->dev = gp.dev;
+        rec->gran = gran;
+        rec->blob = l.blob;
+        rec->n_cap = l.n_res;
+        rec->n_exp = g.n_expert;
+        rec->B = ::hy4::give::block_slots(l.blob, rec->n_cap);
+        rec->n_blk = ::hy4::give::n_blocks(rec->n_cap, rec->B);
+        rec->step = ((uint64_t) l.blob * (uint64_t) rec->B + gran - 1) / gran * gran;
+        rec->va = (uint64_t) (rec->n_blk - 1) * rec->step + give_blk_bytes(*rec, rec->n_blk - 1);
+        rec->mapped.assign((size_t) rec->n_blk, 0);
+        rec->handles.assign((size_t) rec->n_blk, 0);
+        std::string why;
+        bool ok = give_vmm_reserve(*rec, why);
+        for (int k = 0; ok && k < rec->n_blk; ++k) ok = give_blk_map(*rec, k, why);
+        if (ok) ok = give_blk_grant(*rec, 0, rec->n_blk - 1, why);
+        if (!ok) {
+            // the reservation's extent is the load's: a partial map is no state to keep - the range goes back
+            if (rec->base != nullptr) give_vmm_free(*rec);
+            if (give_off_why.empty()) give_off_why = why;
+            return false;
+        }
+        uint64_t held = 0;
+        for (int k = 0; k < rec->n_blk; ++k) held += give_blk_bytes(*rec, k);
+        l.experts = (uint8_t*) rec->base;
+        l.gvm = rec.get();
+        gp.used += held;               // (as gp.alloc charges the cudaMalloc: what is physically held)
+        gp.vbytes[kVPool] += held;
+        give_vmms.push_back(std::move(rec));
+        return true;
+    }
+    // give way: unmap whole blocks until `want` bytes are back, the coldest block first - the one holding the
+    // least routed experts, the layers' and the blocks' far ends keeping ties.  The block's experts: the most
+    // routed into the lowest free slots below it (device-to-device copies), the rest to the CPU lane (slot -1).
+    // The map (slot_d) goes up after the copies and before the unmap - a slot's bytes are read until then.  A
+    // refused unmap ends the give with what it has.  0: nothing given (no blocks, a fetch or pstream in the way,
+    // or nothing left to give)
+    size_t give_vram_blocks(int dev, size_t want) {
+        if (!give_on || want == 0) return 0;
+        if (ps.on || fx.mode != 0) return 0;   // (their copies ride the blocks; off on the external path anyway)
+        std::lock_guard<std::mutex> lk(give_mu);
+        int gi = -1;
+        for (size_t i = 0; i < G.size(); ++i)
+            if (G[i].dev == dev) {
+                gi = (int) i;
+                break;
+            }
+        if (gi < 0) return 0;
+        Gpu& gp = G[(size_t) gi];
+        cudaSetDevice(gp.dev);
+        cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        size_t freed = 0;
+        std::vector<::hy4::give::Move> moves;
+        std::vector<int> gone;
+        while (freed < want) {
+            // the pick: the mapped block with the least routed experts, the far ends keeping ties
+            Layer* bl = nullptr;
+            GiveVmm* br = nullptr;
+            int bk = -1;
+            double best = 0;
+            bool first = true;
+            for (int il = (int) L.size() - 1; il >= 0; --il) {
+                Layer& l = L[(size_t) il];
+                if (l.gpu != gi || l.gvm == nullptr) continue;
+                GiveVmm& r = *(GiveVmm*) l.gvm;
+                ::hy4::give::State st = give_state(l, r);
+                const int k = ::hy4::give::pick_block(st);
+                if (k < 0) continue;
+                const double sc = ::hy4::give::block_score(st, k);
+                if (first || sc < best) {
+                    first = false;
+                    bl = &l;
+                    br = &r;
+                    bk = k;
+                    best = sc;
+                }
+            }
+            if (bl == nullptr) break;   // (nothing mapped: more was asked than there is to give)
+            Layer& l = *bl;
+            GiveVmm& r = *br;
+            ::hy4::give::give_plan(give_state(l, r), bk, moves, gone);
+            for (const ::hy4::give::Move& m : moves)
+                (void) cudaMemcpyAsync((uint8_t*) r.base + (size_t) m.to * l.blob,
+                                       (uint8_t*) r.base + (size_t) m.from * l.blob, l.blob,
+                                       cudaMemcpyDeviceToDevice, gp.s);
+            for (int e : gone) l.slot_of[(size_t) e] = -1;
+            for (const ::hy4::give::Move& m : moves) l.slot_of[(size_t) m.e] = m.to;
+            if (cudaStreamSynchronize(gp.s) != cudaSuccess) {
+                std::fprintf(stderr, "saguaro hy4: GPU %d: a give's copies failed (the card is in an error state - "
+                             "the next forward will say so)\n", dev);
+                break;
+            }
+            (void) cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * (size_t) g.n_expert,
+                                   cudaMemcpyHostToDevice, gp.s);
+            (void) cudaStreamSynchronize(gp.s);
+            std::string why;
+            if (!give_blk_unmap(r, bk, why)) {
+                std::fprintf(stderr, "saguaro hy4: GPU %d: block %d of layer %d did not give way (%s) - the give "
+                             "ends with what it has\n", dev, bk, l.il, why.c_str());
+                std::fflush(stderr);
+                break;
+            }
+            const uint64_t by = give_blk_bytes(r, bk);
+            freed += by;
+            gp.used -= by;
+            if (gp.vbytes[kVPool] >= by) gp.vbytes[kVPool] -= by;
+            gave_mb += by >> 20;
+            std::fprintf(stderr, "saguaro hy4: GPU %d: the expert blocks give way: layer %d's block %d "
+                         "(%.2f MiB: %zu experts moved, %zu to the CPU lane) freed for a later allocation\n",
+                         dev, l.il, bk, (double) by / 1048576.0, moves.size(), gone.size());
+            std::fflush(stderr);
+        }
+        return freed;
+    }
+    // take back: map whole blocks (the reservation's extent is the load's, so at most the load's count), fill
+    // each from the CPU lane with the layer's most routed lane experts (the staging bounce's copies, as
+    // HY4_KV_GROW's grow_set runs), and upload the layer's map after the copies have landed.  A refused map ends
+    // the take with what it has (the mapped blocks stay; their unfilled slots are empty - the experts stay on
+    // the lane, and no kernel reads an empty slot).  0: nothing taken
+    size_t take_vram_blocks(int dev, size_t want) {
+        if (!give_on || want == 0) return 0;
+        if (sh[0].h_stage == nullptr || lane == nullptr) return 0;   // (the fill's copies run through them)
+        std::lock_guard<std::mutex> lk(give_mu);
+        int gi = -1;
+        for (size_t i = 0; i < G.size(); ++i)
+            if (G[i].dev == dev) {
+                gi = (int) i;
+                break;
+            }
+        if (gi < 0) return 0;
+        Gpu& gp = G[(size_t) gi];
+        cudaSetDevice(gp.dev);
+        cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        size_t got = 0;
+        for (int il = (int) L.size() - 1; il >= 0; --il) {
+            Layer& l = L[(size_t) il];
+            if (l.gpu != gi || l.gvm == nullptr) continue;
+            GiveVmm& r = *(GiveVmm*) l.gvm;
+            // the layer's unmapped blocks, lowest first, whole, while they fit (the first that does not ends it)
+            std::vector<int> blocks;
+            uint64_t need = 0;
+            bool stop = false;
+            for (int k = 0; k < r.n_blk; ++k) {
+                if (r.mapped[k]) continue;
+                const uint64_t by = give_blk_bytes(r, k);
+                if (got + need + by > want) {
+                    stop = true;
+                    break;
+                }
+                blocks.push_back(k);
+                need += by;
+            }
+            if (blocks.empty()) {
+                if (stop) break;
+                continue;
+            }
+            std::string why;
+            bool ok = true;
+            for (int k : blocks)
+                if (!give_blk_map(r, k, why)) {
+                    ok = false;
+                    break;
+                }
+            if (ok && !give_blk_grant(r, blocks.front(), blocks.back(), why)) ok = false;
+            if (!ok) {
+                for (int k : blocks)
+                    if (r.mapped[k]) give_run_drop(r, k, k);
+                std::fprintf(stderr, "saguaro hy4: GPU %d: layer %d's block(s) did not come back (%s) - the take "
+                             "ends with what it has\n", dev, l.il, why.c_str());
+                std::fflush(stderr);
+                break;
+            }
+            got += need;
+            gp.used += need;
+            gp.vbytes[kVPool] += need;
+            // the fill: the run's free slots, lowest first; the layer's lane experts, most routed first
+            ::hy4::give::State st = give_state(l, r);
+            const std::vector<int> order = ::hy4::give::fill_order(st);
+            std::vector<int> slots;
+            {
+                std::vector<char> taken((size_t) r.n_cap, 0);
+                for (int e = 0; e < (int) l.slot_of.size(); ++e)
+                    if (l.slot_of[(size_t) e] >= 0 && l.slot_of[(size_t) e] < r.n_cap)
+                        taken[(size_t) l.slot_of[(size_t) e]] = 1;
+                for (int k : blocks) {
+                    int lo = 0, hi = 0;
+                    ::hy4::give::block_range(k, r.B, r.n_cap, lo, hi);
+                    for (int s2 = lo; s2 < hi; ++s2)
+                        if (!taken[s2]) slots.push_back(s2);
+                }
+            }
+            const int n_fill = (int) std::min(order.size(), slots.size());
+            bool fill_ok = true;
+            for (int b0 = 0; fill_ok && b0 < n_fill; b0 += kStage) {
+                const int nb = std::min<int>(kStage, n_fill - b0);
+                auto gather = [&](int it) {
+                    const int i = it / 3, role = it % 3;
+                    const size_t e = (size_t) order[(size_t) (b0 + i)];
+                    uint8_t* dst = sh[0].h_stage + (size_t) i * stage_blob + l.tr[role];
+                    const uint8_t* src = role == 0 ? l.cex.G(e) : role == 1 ? l.cex.U(e) : l.cex.D(e);
+                    std::memcpy(dst, src, role == 2 ? l.cex.d_stride : l.cex.g_stride);
+                };
+                if (lane && nb >= 2) lane->parallel_for(nb * 3, gather);
+                else
+                    for (int it = 0; it < nb * 3; ++it) gather(it);
+                for (int i = 0; i < nb; ++i)
+                    if (cudaMemcpyAsync((uint8_t*) r.base + (size_t) slots[(size_t) (b0 + i)] * l.blob,
+                                        sh[0].h_stage + (size_t) i * stage_blob, l.tr[2] + l.cex.d_stride,
+                                        cudaMemcpyHostToDevice, gp.s) != cudaSuccess) {
+                        fill_ok = false;
+                        break;
+                    }
+                if (fill_ok && cudaStreamSynchronize(gp.s) != cudaSuccess) fill_ok = false;
+            }
+            if (!fill_ok) {
+                std::fprintf(stderr, "saguaro hy4: GPU %d: layer %d's take's copies failed (the card is in an error "
+                             "state - the next forward will say so); the block(s) stay mapped and empty\n", dev, l.il);
+                break;
+            }
+            for (int i = 0; i < n_fill; ++i) l.slot_of[(size_t) order[(size_t) i]] = slots[(size_t) i];
+            (void) cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * (size_t) g.n_expert,
+                                   cudaMemcpyHostToDevice, gp.s);
+            (void) cudaStreamSynchronize(gp.s);
+            if (stop) break;
+        }
+        return got;
+    }
     bool caches(Layer& l, Gpu& gp, std::string& err) {
         VPart vpart(l.mtp ? kVDrafter : kVKv);
         if (o.external_state) {   // (bind_state names the rows)
@@ -5192,6 +5812,9 @@ struct Model::Impl {
     bool load(const Options& opt, std::string& err) {
         const double t0 = now_s();
         o = opt;
+        // (unit 4) the expert blocks (Options::give_way, the family's SAGUARO_HY4_GIVE_WAY=1): the load reserves
+        // each layer's slots in blocks that can go back; the internal starts keep the whole-layer give_way
+        give_on = o.give_way && o.external_state;
         if (o.trial) {   // (a drafting trial's load: nothing written)
             o.room_report = false;
             o.profile_out.clear();
@@ -5686,6 +6309,29 @@ struct Model::Impl {
                 }
                 if (used && !scratch(G[gi], err, nullptr, part ? blob * stage_slots() : 0)) return false;
             }
+        }
+        if (give_on) {   // (unit 4) what the blocks became: the INFO line's figures, or the one refusal said once
+            size_t n_l = 0, n_blk = 0;
+            uint64_t blk_b = 0;
+            for (const Layer& l : L)
+                if (l.gvm != nullptr) {
+                    const GiveVmm& r = *(const GiveVmm*) l.gvm;
+                    ++n_l;
+                    n_blk += (size_t) r.n_blk;
+                    blk_b += r.va;
+                }
+            char buf[384];
+            if (n_l == 0)
+                std::snprintf(buf, sizeof buf,
+                              "NOTE the expert blocks are not reserved: %s - the experts stay one allocation per "
+                              "layer and Impl::give_way frees whole layers, as before",
+                              give_off_why.empty() ? "no layer's slots took blocks" : give_off_why.c_str());
+            else
+                std::snprintf(buf, sizeof buf,
+                              "INFO the expert blocks: %zu layers' slots in %zu blocks of at most 64 MiB behind one "
+                              "reservation each (%.2f GiB; Model::give_vram / take_vram move them between answers)",
+                              n_l, n_blk, (double) blk_b / 1073741824.0);
+            info.push_back(buf);
         }
         // the head
         Gpu& hg = G[(size_t) head_gpu];
@@ -6605,8 +7251,15 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(gp.s4, gp.evf, 0));
             ok = mm_multi(gi, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T,
                           xa_pre);
-            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                        kv_q8, l.hs());
+            if (rw_.on) {
+                for (size_t r = 0; r < rw_.pos.size(); ++r)
+                    k::kv_store(gp.kvr + (size_t) rw_.at[r] * KR, rw_.nn[r], KL, R, l.kv_a_norm, g.eps,
+                                gp.pos + rw_.at[r], l.base, rw_.kv[(size_t) l.il][r],
+                                l.res > 0 ? l.res : l.ring, gp.s4, kv_q8, l.hs());
+            } else {
+                k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring,
+                            gp.s4, kv_q8, l.hs());
+            }
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
         } else {
@@ -6638,9 +7291,17 @@ struct Model::Impl {
         }
         ok = ok && mm(gp, l.q_b, gp.qr, g.q_lora, T, gp.q, (size_t) H * g.k_mla, 1.0f, qr_pre);
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
-        if (!afork)
-            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
-                        l.hs());
+        if (!afork) {
+            if (rw_.on) {
+                for (size_t r = 0; r < rw_.pos.size(); ++r)
+                    k::kv_store(gp.kvr + (size_t) rw_.at[r] * KR, rw_.nn[r], KL, R, l.kv_a_norm, g.eps,
+                                gp.pos + rw_.at[r], l.base, rw_.kv[(size_t) l.il][r],
+                                l.res > 0 ? l.res : l.ring, s, kv_q8, l.hs());
+            } else {
+                k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s,
+                            kv_q8, l.hs());
+            }
+        }
         if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
         Deq dq;
         // q: q_pe rotated in place, q_nope into the latent space through k_b, both side by side in qcat
@@ -6679,15 +7340,28 @@ struct Model::Impl {
                                 D, T, ik_pre);
             dbg("indexer_gate", l.il, gp, gp.ivt, T, 2 * D, D, D);
             dbg("indexer_q", l.il, gp, gp.iq, T, (size_t) IH * D);
-            k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, kv_q8);
             // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
             const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
-            if (g1 > g0)
-                k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                           l.pooled, si, kv_q8);
+            if (rw_.on) {
+                // (a rows window: each row's value|gate rows into its own ring, its completed groups pooled into its
+                //  own keys - the row's store before the row's pool, the stream in order)
+                for (size_t r = 0; r < rw_.pos.size(); ++r) {
+                    k::store_rows(gp.ivt + (size_t) rw_.at[r] * 2 * D, rw_.nn[r], 2 * D, rw_.ivg[(size_t) l.il][r],
+                                  ring, gp.pos + rw_.at[r], si, kv_q8);
+                    const int64_t rg0 = rw_.pos[r] / KP, rg1 = (rw_.pos[r] + rw_.nn[r]) / KP;
+                    if (rg1 > rg0)
+                        k::ix_pool(rw_.ivg[(size_t) l.il][r], ring, (int) rg0, (int) (rg1 - rg0), KP, D, l.ix_ape,
+                                   l.ix_pnorm, g.eps, R, l.base, rw_.pooled[(size_t) l.il][r], si, kv_q8);
+                }
+            } else {
+                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, kv_q8);
+                if (g1 > g0)
+                    k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                               l.pooled, si, kv_q8);
+            }
             ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
             dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
-            if (!kv_q8) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
+            if (!kv_q8 && !rw_.on) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
             part(gp, "attn: the indexer's projections and pools", T);
             const int npool_ld = (int) (o.max_ctx / KP + 1), maxk = g.ix_top_k + KP;
             const int top = g.ix_top_k / KP - 1;
@@ -6873,7 +7547,34 @@ struct Model::Impl {
             const bool split = tpm >= 0 && tp > 1 && ix_split && !ix_check && tp_ixw && tp_ixf && T > W &&
                                p0 >= (int64_t) (top + 1) * KP && p0 + T > (int64_t) ix_split_from &&
                                (int64_t) o.max_ctx / KP < 65536 && gp.row0 + T <= Tc && top <= ixw_ld;
-            if (split) {
+            if (rw_.on) {
+                // (a rows window: the picks and the attention per row, over the row's own pooled keys and cache -
+                //  a sub-batch never crosses two conversations.  One row covering the whole window keeps the combine's
+                //  own q8 rows for v_b (vb8); with several rows v_b's mm_heads makes them from the window's rows.)
+                for (size_t r = 0; r < rw_.pos.size(); ++r) {
+                    const int at = rw_.at[r], ts = rw_.nn[r];
+                    const int n_pool = (int) ((rw_.pos[r] + ts - 1) / KP);
+                    k::ix_score(gp.iq + (size_t) at * IH * D, gp.wt + (size_t) at * IH, ts, IH, D,
+                                rw_.pooled[(size_t) l.il][r], gp.pos + at, KP, n_pool, gp.score, npool_ld, si, kv_q8);
+                    k::ix_select(gp.score, npool_ld, ts, gp.pos + at, KP, top, gp.keys + (size_t) at * maxk, maxk,
+                                 gp.knk + at, si);
+                }
+                part(gp, "attn: the indexer's scores and picks", T);
+                if (!joined) {   // (the indexer forked - its picks made, the attention after them)
+                    CK(cudaEventRecord(gp.evj, gp.s4));
+                    CK(cudaStreamWaitEvent(s, gp.evj, 0));
+                    joined = true;
+                }
+                for (size_t r = 0; r < rw_.pos.size(); ++r) {
+                    const int at = rw_.at[r], ts = rw_.nn[r];
+                    const bool vo = vb8 && at == 0 && ts == T;
+                    k::attention(gp.qcat + (size_t) at * H * KR, ts, H, KL, R, rw_.kv[(size_t) l.il][r], 0,
+                                 gp.keys + (size_t) at * maxk, maxk, nullptr, gp.knk + at, maxk, scale, l.sinks,
+                                 gp.ws, gp.o + (size_t) at * H * KL, s, kv_q8, q8o(vo, gp.xq, gp.xd));
+                    vb_pre = vb_pre || vo;
+                    part(gp, "attn: gathering kernel", T);
+                }
+            } else if (split) {
                 // member j's sub-batches: [j nsb / tp, (j + 1) nsb / tp) - its rows' picks made here, packed into the
                 // host's rows (gp.row0 on), its flag v; then every other member's unpacked once its flag says v
                 const int nsb = (T + kSub - 1) / kSub;
@@ -6948,20 +7649,33 @@ struct Model::Impl {
                          df.ws ? df.ws : gp.ws, gp.o, s, kv_q8);
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
-            // (NVIDIA, the prompt path: the whole chunk's window attention in one attn_flash launch)
-            const bool fl = T > W && !l.wrapped() && flash_on() &&
-                            k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa, scale,
-                                          l.sinks, gp.o, s, kv_q8);
-            if (fl) part(gp, "attn: one pass (flash)", T);
-            for (int t0 = 0; !fl && t0 < T; t0 += kSub) {
-                const int ts = std::min(kSub, T - t0);
-                if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq)) continue;
-                const bool vo = vb8 && t0 == 0 && ts == T;
-                k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
-                             gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
-                             q8o(vo, gp.xq, gp.xd));
-                vb_pre = vb_pre || vo;
-                part(gp, "attn: gathering kernel", T);
+            if (rw_.on) {
+                // (a rows window: each row's window attention over its own ring's rows, its own positions' window)
+                for (size_t r = 0; r < rw_.pos.size(); ++r) {
+                    const int at = rw_.at[r], ts = rw_.nn[r];
+                    const bool vo = vb8 && at == 0 && ts == T;
+                    k::attention(gp.qcat + (size_t) at * H * KR, ts, H, KL, R, rw_.kv[(size_t) l.il][r], l.ring,
+                                 nullptr, 0, gp.lo + at, gp.nk + at, g.n_swa, scale, l.sinks, gp.ws,
+                                 gp.o + (size_t) at * H * KL, s, kv_q8, q8o(vo, gp.xq, gp.xd));
+                    vb_pre = vb_pre || vo;
+                    part(gp, "attn: gathering kernel", T);
+                }
+            } else {
+                // (NVIDIA, the prompt path: the whole chunk's window attention in one attn_flash launch)
+                const bool fl = T > W && !l.wrapped() && flash_on() &&
+                                k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa,
+                                              scale, l.sinks, gp.o, s, kv_q8);
+                if (fl) part(gp, "attn: one pass (flash)", T);
+                for (int t0 = 0; !fl && t0 < T; t0 += kSub) {
+                    const int ts = std::min(kSub, T - t0);
+                    if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq)) continue;
+                    const bool vo = vb8 && t0 == 0 && ts == T;
+                    k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
+                                 gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
+                                 q8o(vo, gp.xq, gp.xd));
+                    vb_pre = vb_pre || vo;
+                    part(gp, "attn: gathering kernel", T);
+                }
             }
         }
         part0(gp);
@@ -8481,10 +9195,19 @@ struct Model::Impl {
         hot.pend_on[(size_t) l.il] = 1;
     }
     // the last token window's rows before position `end` kept - their routes into the window's picks - the others
-    // dropped (a forward from an earlier position reads them again: drafts not kept)
-    void hot_settle(int64_t end) {
+    // dropped (a forward from an earlier position reads them again: drafts not kept).  A rows window's rows (unit 3)
+    // are all kept (no drafts on this path): they count whole, whatever `end` says.
+    void hot_settle(int64_t end, bool whole = false) {
         if (hot.pend_T <= 0) return;
-        const int keep = (int) std::max<int64_t>(0, std::min<int64_t>(hot.pend_T, end - hot.pend_pos));
+        const int keep = (whole || hot.pend_rows)
+                             ? hot.pend_T
+                             : (int) std::max<int64_t>(0, std::min<int64_t>(hot.pend_T, end - hot.pend_pos));
+        hot_count_keep(keep);
+    }
+    // (forward_rows) the window before this one's routes - a rows window's or a single one's - all kept: the next
+    // call reads other positions, none of them back
+    void hot_settle_all() { hot_settle(0, true); }
+    void hot_count_keep(int keep) {
         const int nu = g.n_used;
         const std::vector<Layer>& LL = lane_layers();
         for (int il = 0; keep > 0 && il < g.n_layer; ++il) {
@@ -8501,6 +9224,7 @@ struct Model::Impl {
         hot.win_tokens += keep;
         std::fill(hot.pend_on.begin(), hot.pend_on.end(), 0);
         hot.pend_T = 0;
+        hot.pend_rows = false;
     }
     // the kept picks folded into the scores (the old ones fading by the kept tokens), then up to max_swaps swaps of
     // a layer's lowest scored VRAM experts with its highest scored CPU-lane ones.  Between requests only (idle()):
@@ -10032,6 +10756,101 @@ struct Model::Impl {
     void engram_gather(int e, int T, int64_t p0) {
         for (int t = 0; t < T; ++t) engram_row(e, t, p0);
     }
+    // (forward_rows, unit 3) The token at position p of row r: the window's ids at and past the row's position, the
+    // row's tail before it (its last kStateTail tokens - an n-gram of at most 8 reaches at most 7 back), -1 before
+    // the conversation's start (the pad, as engram_row's p - sft < 0)
+    int32_t row_tok(size_t r, int64_t p) const {
+        const int64_t pos = rw_.pos[r];
+        if (p >= pos) return rw_.ids[(size_t) rw_.at[r] + (size_t) (p - pos)];
+        if (p < pos - kStateTail) return -1;
+        return rw_.tail[r][(size_t) (p % kStateTail)];
+    }
+    // (forward_rows) A rows window's lookups: every module's rows of every token, each token's history from its own
+    // row (engram_row's, per row - the window's ids and the rows' tails in place of the one conversation's tokens)
+    void engram_gather_rows() {
+        for (int e = 0; e < pk.eg.modules; ++e)
+            for (size_t r = 0; r < rw_.pos.size(); ++r)
+                for (int t = rw_.at[r]; t < rw_.at[r] + rw_.nn[r]; ++t) engram_row_rows(e, t, r);
+    }
+    void engram_row_rows(int e, int t, size_t r) {
+        const Engram& eg = pk.eg;
+        const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
+        const uint64_t* mult = eg.mult.data() + (size_t) e * n;
+        const uint64_t* primes = eg.primes.data() + (size_t) e * cols;
+        const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
+        uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * hd;
+        float* const v_dst = eg_wslot ? pp.valid2 : h_valid;
+        float* const s_dst = eg_wslot ? pp.egs2 : h_egs;
+        auto cid = [&](int tk) -> int64_t {
+            return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
+        };
+        {
+            const int64_t p = rw_.pos[r] + (t - (int64_t) rw_.at[r]);
+            uint64_t toks[8];
+            const int64_t c0 = cid(row_tok(r, p));
+            const bool dead = c0 < 0;
+            toks[0] = (uint64_t) (dead ? eg.pad : c0);
+            for (int sft = 1; sft < n; ++sft) {
+                const int64_t c = p - sft < 0 ? -1 : cid(row_tok(r, p - sft));
+                toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
+            }
+            uint64_t rolling = toks[0] * mult[0];
+            for (int oo = 1; oo < n; ++oo) {
+                rolling ^= toks[oo] * mult[oo];
+                for (int h = 0; h < eg.heads; ++h) {
+                    const int col = (oo - 1) * eg.heads + h;
+                    const uint64_t row = rolling % primes[col] + offs[col];
+                    std::memcpy(dst + ((size_t) t * cols + col) * hd, eg_table + row * (uint64_t) hd, (size_t) hd);
+                    float sc = 1.0f;
+                    if (eg_scale != nullptr) {
+                        uint16_t sb;
+                        std::memcpy(&sb, eg_scale + row * 2, 2);
+                        bf16_to_f32(&sb, 1, &sc);
+                        s_dst[((size_t) e * Tc + (size_t) t) * cols + col] = sc;
+                    }
+                }
+            }
+            if (e == 0) v_dst[t] = dead ? 0.0f : 1.0f;
+        }
+    }
+    // (forward_rows) a rows window's rows' pages asked for first, as engram_willneed's (MADV_WILLNEED, per token)
+    void engram_willneed_rows() {
+        if (!eg_willneed_on() || eg_table == nullptr) return;
+        for (int e = 0; e < pk.eg.modules; ++e)
+            for (size_t r = 0; r < rw_.pos.size(); ++r)
+                for (int t = rw_.at[r]; t < rw_.at[r] + rw_.nn[r]; ++t) {
+#if !defined(_WIN32)
+                    const Engram& eg = pk.eg;
+                    const int n = eg.ngram, hd = eg.head_dim;
+                    auto cid = [&](int tk) -> int64_t {
+                        return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
+                    };
+                    const uint64_t* mult = eg.mult.data() + (size_t) e * n;
+                    const uint64_t* primes = eg.primes.data() + (size_t) e * eg.cols();
+                    const uint64_t* offs = eg.offsets.data() + (size_t) e * eg.cols();
+                    const int64_t p = rw_.pos[r] + (t - (int64_t) rw_.at[r]);
+                    uint64_t toks[8];
+                    const int64_t c0 = cid(row_tok(r, p));
+                    toks[0] = (uint64_t) (c0 < 0 ? eg.pad : c0);
+                    for (int sft = 1; sft < n; ++sft) {
+                        const int64_t c = p - sft < 0 ? -1 : cid(row_tok(r, p - sft));
+                        toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
+                    }
+                    uint64_t rolling = toks[0] * mult[0];
+                    for (int oo = 1; oo < n; ++oo) {
+                        rolling ^= toks[oo] * mult[oo];
+                        for (int h = 0; h < eg.heads; ++h) {
+                            const int col = (oo - 1) * eg.heads + h;
+                            const uint64_t row = rolling % primes[col] + offs[col];
+                            const uintptr_t a = (uintptr_t) (eg_table + row * (uint64_t) hd), b = a & ~(uintptr_t) 4095;
+                            (void) madvise((void*) b, (a - b) + (size_t) hd, MADV_WILLNEED);
+                        }
+                    }
+#else
+                    (void) e, (void) r, (void) t;
+#endif
+                }
+    }
     // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
     // are looked up on several threads (eg_crew)
     void engram_row(int e, int t, int64_t p0) {
@@ -11092,10 +11911,11 @@ struct Model::Impl {
 
     // (HY4_LOGIT_HASH: every window's logits rows hashed, bit by bit, as they come - printed with the reports at the
     //  end; two builds or settings that print the same hash made the same logits for every row)
-    bool window(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
+    bool window(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err,
+                bool logits_dev = false) {
         if (grow_cap < o.max_ctx && !grow_fit(p0 + T, err)) return false;   // (HY4_KV_GROW: the rows not lent)
-        if (!window_run(ids, T, p0, want, logits_out, err)) return false;
-        if (logit_hash && want > 0 && logits_out != nullptr) {
+        if (!window_run(ids, T, p0, want, logits_out, err, logits_dev)) return false;
+        if (logit_hash && want > 0 && logits_out != nullptr && !logits_dev) {
             const size_t n = (size_t) want * g.n_vocab;
             for (size_t i = 0; i < n; ++i) {
                 uint32_t b;
@@ -11118,6 +11938,10 @@ struct Model::Impl {
         int* const hp = pos ? pos : h_pos;
         win_t0 = now_s();
         cur_p0 = p0;
+        if (rw_.on && T > W) {
+            err = "a rows window takes at most " + std::to_string(W) + " tokens";
+            return false;
+        }
         if (T > W && ps.on && T >= ps.min_T) {   // (HY4_PSTREAM: the first passes copied ahead)
             if (!ps_chunk(err)) return false;
         } else {
@@ -11157,6 +11981,10 @@ struct Model::Impl {
                     for (int i = w; i < n_look; i += nt) engram_row(i / T, i % T, p0);
                 });
                 eg_crew->wait();
+            } else if (rw_.on) {
+                // (a rows window: every token's n-grams from its own row's tail and the window's ids)
+                engram_willneed_rows();
+                engram_gather_rows();
             } else {
                 if (T <= W) engram_willneed(T, p0);
                 for (int e = 0; e < pk.eg.modules; ++e) engram_gather(e, T, p0);
@@ -11164,18 +11992,35 @@ struct Model::Impl {
             eg_last_s = now_s() - te;
             st.engram_ms += eg_last_s * 1e3;
         }
-        for (int t = 0; t < T; ++t) {
-            const int64_t p = p0 + t;
-            hp[t] = (int) p;
-            hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
-            hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
+        if (rw_.on) {
+            for (size_t r = 0; r < rw_.pos.size(); ++r)
+                for (int t = rw_.at[r]; t < rw_.at[r] + rw_.nn[r]; ++t) {
+                    const int64_t p = rw_.pos[r] + (t - rw_.at[r]);
+                    hp[t] = (int) p;
+                    hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
+                    hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
+                }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const int64_t p = p0 + t;
+                hp[t] = (int) p;
+                hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
+                hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
+            }
         }
         return true;
     }
-    bool window_run(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
+    bool window_run(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err,
+                    bool logits_dev = false) {
         if (!win_begin(ids, T, p0, err)) return false;
         const int E = g.n_embd, hc = g.hc;
-        if (tp > 1) return window_tp(ids, T, p0, want, logits_out, err);
+        if (tp > 1) {
+            if (logits_dev) {
+                err = "a logits window on the card needs one GPU (tensor parallel copies to the host)";
+                return false;
+            }
+            return window_tp(ids, T, p0, want, logits_out, err);
+        }
 
         // (HY4_FETCH_PROF=1, one GPU's token windows: the host's time to queue the layers, the GPU's from the first
         //  layer to the head, the wall time - reported at the end)
@@ -11269,7 +12114,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
             if (!hand_off(cur, head_gpu, hg.x, G[(size_t) cur].x, sizeof(float) * T * hc * E, err)) return false;
         }
-        if (!head_tail(ids, T, p0, want, logits_out, err)) return false;
+        if (!head_tail(ids, T, p0, want, logits_out, err, logits_dev)) return false;
         CK(cudaStreamSynchronize(hg.s));
         if (wprof) {
             float ms = 0.0f;
@@ -11290,7 +12135,7 @@ struct Model::Impl {
     // then the wanted rows' logits, and the MTP block over the chunk (its own caches).  Queued, not waited for.
     // (HY4_PP: x_in - a pipelined chunk's final state in pp.hx, stage 1's copy of it; null: hg.x, as before)
     bool head_tail(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err,
-                   const float* x_in = nullptr) {
+                   bool logits_dev = false, const float* x_in = nullptr) {
         const int E = g.n_embd, hc = g.hc;
         Gpu& hg = G[(size_t) head_gpu];
         k::hc_head(x_in ? x_in : hg.x, T, hc, E, hh_fn, hh_scale, hh_base, g.eps, g.hc_eps, hg.hcur, hg.s, hc_el());
@@ -11320,7 +12165,10 @@ struct Model::Impl {
                 std::fprintf(stderr, "DUMP logits[last] %.4f %.4f %.4f ... %.4f %.4f %.4f\n", lr[0], lr[1], lr[2],
                              lr[lr.size() - 3], lr[lr.size() - 2], lr[lr.size() - 1]);
             }
-            CK(cudaMemcpyAsync(logits_out, hg.logits, sizeof(float) * want * g.n_vocab, cudaMemcpyDeviceToHost, hg.s));
+            // (the head's rows into the caller's buffer: on the card when the window is the host's on this GPU
+            //  (logits_dev), else to the host - the same bytes either way)
+            CK(cudaMemcpyAsync(logits_out, hg.logits, sizeof(float) * want * g.n_vocab,
+                               logits_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, hg.s));
         }
         if (M.mtp && (T > W || mtp_eager)) {
             if (p0 > mtp_done && !mtp_catch_up(p0, err)) return false;
@@ -11798,7 +12646,8 @@ struct Model::Impl {
             int* const hp = pp.pos[k % 3];
             CK(cudaMemcpyAsync(hg.pos, hp, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
             pp_hpos = hp;
-            const bool okh = head_tail(ids + off[(size_t) k], cT[(size_t) k], cp0[(size_t) k], w, logits_out, err, pp.hx);
+            const bool okh = head_tail(ids + off[(size_t) k], cT[(size_t) k], cp0[(size_t) k], w, logits_out, err, false,
+                                       pp.hx);
             pp_hpos = nullptr;
             if (!okh) return false;
             CK(cudaSetDevice(hg.dev));
@@ -13065,6 +13914,17 @@ StateShape Model::state_shape() const {
 
 bool Model::bind_state(const StateView& v, int64_t pos, std::string& err) {
     Impl& x = *m;
+    // (unit 4) HY4_HOT counts a window's routes at the next forward by position (hot_settle): with the host's chats
+    // sharing this engine, a window's rows must be settled when the binding names another conversation - their
+    // positions belong to the conversation that bound last (x.end still is).  The view's pointers are the test; a
+    // rebind of the same conversation (a growth's reallocation changes them) settles a window the next forward
+    // would settle anyway: the same rows, counted once either way
+    if (x.hot.on && x.hot.pend_T > 0 && x.bound &&
+        (v.latent != x.bound_latent || v.pool != x.bound_pool || v.rings != x.bound_rings))
+        x.hot_settle(x.end);
+    x.bound_latent = v.latent;
+    x.bound_pool = v.pool;
+    x.bound_rings = v.rings;
     x.bound = false;
     if (!x.o.external_state) {
         err = "bind_state: this start keeps its own conversation";
@@ -13963,11 +14823,13 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
     return true;
 }
 
-bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
+bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
+                    bool logits_dev) {
     if (n <= 0) {
         err = "an empty forward";
         return false;
     }
+    m->rw_.on = false;   // (one conversation's window: a rows window's, if any, is over)
     if (m->o.external_state && !m->bound) {
         err = "external state: no conversation is bound";
         return false;
@@ -13996,6 +14858,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
             m->hot.rec = true;
             m->hot.pend_pos = pos0;
             m->hot.pend_T = n;
+            m->hot.pend_rows = false;
         }
     }
     m->ring_lo = ring_lo_at(pos0, m->ring_lo, m->end, m->ring);   // (#1091)
@@ -14020,6 +14883,10 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     const int Tc = Impl::fwd_chunk(n, m->Tc), last = std::min(n, Tc), head = n - last;
     int done = 0;
     if (m->pp_go(n)) {   // (HY4_PP=1 - the chunks pipelined over the two GPUs, end and st.tokens with them)
+        if (logits_dev) {
+            err = "HY4_PP copies the logits to the host: a logits window on the card needs HY4_PP unset";
+            return false;
+        }
         if (!m->pp_forward(ids, n, pos0, want, logits_out, err)) {
             m->name_fault(err);
             return false;
@@ -14030,7 +14897,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         const int T = done < head ? std::min(Tc, head - done) : last;
         if (m->spill() && !m->spill_flush(pos0 + done, pos0 + done, err)) return false;
         if (!m->snap_take(pos0 + done, err)) return false;   // (restore points the window may write over)
-        if (!m->window(ids + done, T, pos0 + done, done + T == n ? want : 0, logits_out, err)) {
+        if (!m->window(ids + done, T, pos0 + done, done + T == n ? want : 0, logits_out, err, logits_dev)) {
             m->name_fault(err);
             return false;
         }
@@ -14050,6 +14917,74 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     if (m->inject) m->inject_report();
     return true;
 }
+bool Model::forward_rows(std::span<const RowCall> rows, const int* ids, int want, float* logits_out,
+                         bool logits_dev, std::string& err) {
+    Impl& x = *m;
+    if (!x.o.external_state) {
+        err = "forward_rows: this start keeps its own conversation";
+        return false;
+    }
+    if (rows.empty()) {
+        err = "forward_rows: no rows";
+        return false;
+    }
+    int64_t total = 0;
+    for (const RowCall& rc : rows) {
+        if (rc.n <= 0) {
+            err = "forward_rows: a row without tokens";
+            return false;
+        }
+        total += rc.n;
+    }
+    want = std::max(0, std::min(want, (int) total));
+    x.tops_n = 0;
+    x.rw_.on = false;   // (until bind_rows names this call's rows: a stale window must not serve)
+    // (HY4_HOT: the window before this one's routes - all kept: the next call reads other positions, none of them back)
+    x.hot_settle_all();
+    // (HY4_LEND: a token window's - the decode carve, resumed where a picture or a failed prompt left a GPU suspended)
+    if (!x.lend_enter(W, err)) {
+        x.name_fault(err);
+        return false;
+    }
+    const StateShape s = state_shape();
+    // the rows in groups of at most W tokens (the token path's): one window a group, its rows' tokens back to back
+    size_t r0 = 0;
+    int64_t done = 0;
+    while (r0 < rows.size()) {
+        size_t r1 = r0;
+        int64_t ng = 0;
+        while (r1 < rows.size() && ng + rows[r1].n <= W) {
+            ng += rows[r1].n;
+            ++r1;
+        }
+        if (ng == 0) {   // (a row of more than W tokens: the host's steps are one token a row)
+            err = "forward_rows: a row of more than " + std::to_string(W) + " tokens";
+            return false;
+        }
+        if (!x.bind_rows(rows.subspan(r0, r1 - r0), s, err)) return false;
+        const int64_t p0 = x.rw_.pos.front();
+        // the group's wanted logits: the last `want` tokens of the whole window, those of this group's span
+        const int64_t w0 = std::max<int64_t>(done, total - want), w1 = std::min<int64_t>(done + ng, total);
+        float* out = logits_out != nullptr ? logits_out + (size_t) (w0 - (total - want)) * (size_t) x.g.n_vocab : nullptr;
+        x.hot.rec = x.hot.on && !x.hot.quiet;
+        if (x.hot.rec) {
+            x.hot.pend_pos = p0;
+            x.hot.pend_T = (int) ng;
+            x.hot.pend_rows = true;
+        }
+        if (!x.window(ids + done, (int) ng, p0, (int) (w1 - w0), out, err, logits_dev)) {
+            x.hot.rec = false;
+            x.name_fault(err);
+            return false;
+        }
+        x.hot.rec = false;
+        x.st.tokens += ng;
+        done += ng;
+        r0 = r1;
+    }
+    x.rw_ = Impl::RowsWin{};   // (the window is over: the layers' own pointers serve the next single conversation's)
+    return true;
+}
 void Model::answered(int64_t end) {
     if (m->hot.on && !m->hot.quiet) m->hot_settle(end < 0 ? m->o.max_ctx : end);
 }
@@ -14067,6 +15002,11 @@ void Model::idle() {
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "saguaro hy4: HY4_KV_GROW: %s\n", err.c_str());
 }
+// (unit 4; Options::give_way) the expert VRAM gives way to a growing chat: the coldest blocks' physical bytes back
+// (give_vram_blocks), and whole blocks back for the lane's experts (take_vram_blocks).  Between answers only
+size_t Model::give_vram(int dev, size_t bytes) { return m->give_vram_blocks(dev, bytes); }
+size_t Model::take_vram(int dev, size_t bytes) { return m->take_vram_blocks(dev, bytes); }
+bool Model::give_ready() const { return m->give_ready(); }
 
 int Model::vocab() const { return m->g.n_vocab; }
 int Model::row_top(int r) const { return m->row_top(r); }

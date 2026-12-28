@@ -16,7 +16,7 @@ CPU-side work only so far: no card has run any of this.
 | `ling_gguf.hpp`: file set and geometry | the family (`models/ling/ling_spec.hpp` reads the same code) |
 | `ling_model.cu`: load, layer split, read pipeline, step, expert pool, CPU lane | the family, by calling `ling::Model` (`models/ling/ling_host.cu`); no second copy of a kernel |
 | `ling_kernels.cu` 2,983 lines | the family, unchanged |
-| `ling_drafting.hpp`, `Model::mtp_*`, `step_window`: the MTP drafter | not on the host yet (unit 3) |
+| `ling_drafting.hpp`, `Model::mtp_*`, `step_window`: the MTP drafter | the family, by calling the engine's `mtp_draft` / `step_window` / `commit_window` behind a `ModelDrafter` (unit 4, done; the widths, the sampling and the acceptance are the host's) |
 | `ling_vision.cu`: the picture tower | not on the host yet (unit 5) |
 | `ling_parity.*`: file and kernel checks | stays with `saguaro-ling` |
 
@@ -41,6 +41,12 @@ State parts:
 | `kda.<card>` | fixed | each KDA block's recurrent state, then its convolution tail |
 | `rope.<context>` | per cell, host, 1 B | only past the trained context: the rope level of the position's row |
 | `meta` | fixed, host | the position the recurrent state stands at |
+
+With a drafter (unit 4) three more parts, on the block's card - the last of the split, where the engine loads the
+block: `mtp_lat` (per cell, the block's own lat rows, 1,024 B FP16 / 544 B INT8 a position - the same figure as
+`mla_lat`), `mtp_kpe` (per cell, the block's own k_pe rows, 128 B a position) and `mtp_h` (fixed, the ring of hidden
+rows its step reads, 256 rows of `n_embd` floats - 4.0 MiB). They are ordinary parts: the store grows, windows,
+parks, checkpoints, saves and loads them.
 
 A call must start at `meta`'s position or at 0; anything else is refused by name. The latent rows are a part a block so
 that a growing chat moves one block's rows at a time: the plan books half of the largest part beside the rows (3.5 GiB at
@@ -81,14 +87,30 @@ pictures, a step wider than one token a row.
 
 ## 3. What the host lacks for Ling
 
+From the user's side the host path cannot do one thing `saguaro-ling` does today - pictures (unit 5 below), refused by
+name at the switch (`serve/families/ling.py`), never dropped in silence. Drafts (unit 4) are on the host now: the
+family calls the engine's MTP drafter behind a `ModelDrafter`, and `serve/families/ling.py` translates the old
+`--drafting` / `--spec-k` / `--mtp` settings to the host's `draft` (ling-joined-144) - but neither has been run on a
+card yet. The rest of this section is speed or robustness - nothing a user would name as a missing feature.
+
+| feature | `saguaro-ling` | host (today) | job |
+|---|---|---|---|
+| **Pictures** - `--mmproj` and the vision flags | reads them: `ling_vision.cu`'s tower encodes a picture with its 3-axis positions | refused by name: `--mmproj` / `--vision` / `--image` ("the model host serves no Ling pictures yet") | unit 5 - pictures through the host's tower lending |
+| **Drafts** - MTP speculative decoding | `--drafting mtp` / `--mtp` / `--spec-k`: the MTP drafter (`ling_drafting.hpp`) drafts the tokens, `step_window` verifies them | the family calls the engine's `mtp_draft` behind a `ModelDrafter` (unit 4, done); `serve/families/ling.py` translates `--drafting mtp/auto`, `--spec-k` and `--mtp` to the host's `draft` (ling-joined-144); not run on a card yet | unit 4 - done in code; the card test below is what settles it |
+
+The gaps in detail:
+
 1. **Giving RAM back.** The experts' RAM is booked at the load and stays: parked chats that need more go to the session
    files. The shared RAM store gives way by expert; Ling gets that by moving onto it.
 2. **RAM by use.** The planner knows the machine's RAM, not what other programs hold now. The engine takes the smaller
    of the booking and what is free less 8 GiB; the chats' share is not corrected.
 3. **A guarantee for every chat.** The plan wants room for all `--parallel` chats at the full context. `saguaro-ling`
    starts several chats at 1M and lets them share what there is.
-4. **Drafts.** The MTP block has its own K/V and a ring of hidden rows: two more parts, a `ModelDrafter`, and
-   `step_window` / `commit_window` through `Step.width > 1`.
+4. (closed) **Drafts.** The MTP block's own K/V and its ring of hidden rows are three state parts (`mtp_lat`,
+   `mtp_kpe`, `mtp_h`, section 2), the `ModelDrafter` is the family's `LingDrafter` over the engine's `mtp_draft`, and
+   `step_window` / `commit_window` run `Step.width > 1` (unit 4); `serve/families/ling.py` translates the old settings
+   to the host's `draft` (ling-joined-144). The block's experts are booked in the head card's pool
+   (`Options::host_mtp_slots`) and are never given way - the drafter's is the one part of the pool that is pinned.
 5. **Rows in one step.** A step runs its rows one after another (as `--parallel` does today): N chats share one
    chat's speed.
 6. (closed) **A client's cancel inside a read call.** The host raises the stop flag for the chat being read too (`HostLoop::cancel`),
@@ -103,10 +125,77 @@ pictures, a step wider than one token a row.
 |---|---|---|---|
 | 1 | Family, plan, one and several cards, several chats, saves (done, not run on a card) | ~900 new, ~220 moved | the card test in `REPORT-ling-host-143.md` passes |
 | 2 | `q8`, 1M, the experts' RAM in the plan, the pool grows back (done, not run on a card) | ~350 | the same test, steps 5 to 8 |
-| 3 | Onto `runtime/experts`: RAM by expert, give-way, the drive's cache | ~600 | no slower than `saguaro-ling` with a third of the experts outside VRAM |
-| 4 | Drafter: two parts, `ModelDrafter`, windows | ~900 | greedy text the same with drafts on and off |
+| 3 | Onto `runtime/experts`: RAM by expert, give-way, the drive's cache (done, not run on a card) | ~600 | no slower than `saguaro-ling` with a third of the experts outside VRAM |
+| 4 | Drafter: two parts, `ModelDrafter`, windows (done, not run on a card) | ~900 | greedy text the same with drafts on and off |
 | 5 | Pictures through the host's tower lending | ~800 | the picture smoke of `saguaro-ling` |
 | 6 | One forward for several rows; reads beside answers | ~1,500 | 2 and 4 chats faster than taking turns |
-| 7 | `families/ling.py` and the server use the host | ~200 | no target slower than `saguaro-ling` |
+| 7 | `families/ling.py` and the server use the host (done, not run on a card; the drafting translation is ling-joined-144) | ~200 | no target slower than `saguaro-ling` |
 
 Each unit builds alone and leaves `saguaro-ling` as it is. Tensor parallel (`--tp 2`) follows unit 6.
+
+## 5. The card tests, in the order to run them
+
+One list, consolidated from the three unit reports (`REPORT-ling-experts-144.md`, `REPORT-ling-draft-144.md`,
+`REPORT-ling-server-144.md`). **One Tesla T4 (sm_75) first** - the measured card - then any other NVIDIA card of
+compute capability 6.1 or newer (a P40 / GTX 10, not a P100) and the RX 9070 XT (HIP) after. `<gguf>` is a
+Ling-3.2-air GGUF that carries the MTP block (`blk.42`); nothing here was run on a card - these are the commands the
+manager runs and what each must show. `DEFAULT_HOST` stays `False` until step E3 passes.
+
+**A. Build and carry (T4 first).**
+
+- **A1.** Build the model host with the family and the tests:
+  `cmake -S . -B scratch/build-t4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_HOST_LING=ON -DMAYA_BUILD_TESTS=ON`
+  then `cmake --build scratch/build-t4 -j 6 --target saguaro-model`. Must come out: rc 0, no errors. (The pair and
+  the P40: the same with `-DCMAKE_CUDA_ARCHITECTURES=61`; the RX 9070 XT: the HIP build, `compile_engine_hip`.)
+- **A2.** `./scratch/build-t4/saguaro-model --engines` must print `saguaro-model: carries the Ling family` - the line
+  `serve/families/ling.py`'s `carries_ling` reads; a host without it is refused by name at the start.
+
+**B. The drafter (unit 4 - the newest code; `--draft` is its switch).**
+
+- **B1.** `./scratch/build-t4/saguaro-model --pack <gguf> --family ling --devices 0 --draft 0 --describe` - the parts
+  and the booking: `mtp_lat` / `mtp_kpe` / `mtp_h` in the state (section 2), `caps.drafts: ["mtp"]`, and the head
+  card's line carrying the block (its `cache_slots` up by `n_expert`, `mtp_work_bytes` + `mtp_read_bytes` in its work).
+- **B2.** `... --draft 3 --plan` - the plan fits with the block's weights (0.055 GiB), its buffers and its 512 expert
+  slots booked; the load line says which of the three the drafter is (on / no room / no block).
+- **B3.** `... --draft 3 --serve` and one greedy chat (temperature 0, a fixed seed): the load line says "the MTP block
+  drafts", the done line's "drafts accepted x of y" is **not** zero, and the answer's text is **byte for byte** the
+  `--draft 0` answer to the same prompt and seed. This is unit 4's "greedy text the same with drafts on and off".
+
+**C. The experts' tiers and the give-way (unit 3).**
+
+- **C1.** At the load of B3 (or `--devices 0` with a chat): `ling experts: the shared tiers - the RAM store N experts
+  (X GiB of the Y GiB asked) ...` and `ling experts: the shared residency - the pool's M slots on 1 cards ranked by
+  the profile's counts ...`.
+- **C2.** One chat decodes; no `could not be read` line.
+- **C3.** When the host takes VRAM back (a chat grows): `ling elastic: CUDA0 layer L gives expert E's slot back (...)`;
+  at a quiet point: `ling elastic: CUDA0 layer L takes expert E back (...)`. A RAM give-way shows in the host's own
+  give-way log (rank 5, `expert_ram_tier`), the store's count dropping; the refill that reads it back in rides the
+  source's stats. **The drafter's block is the one part of the pool never given** (question 1): no `gives expert ...
+  back` line ever names the block's layer (`blk.42`).
+- **C4.** The old program unchanged: `saguaro-ling` with the same pack logs the old lines (`ling ssd: ...`) and no
+  `shared tiers` line.
+
+**D. The drafter's robustness (unit 4 runs 4-8).**
+
+- **D1.** The same chat sampled (`temperature 0.8`, one seed): one seed, one text, run twice - identical.
+- **D2.** Two chats at once (`--parallel 2 --draft 3`): both answers whole, neither's drafts leaking into the other.
+- **D3.** A chat parked in mid-answer (`--session-dir`, kill, restart, continue): the drafts' K/V (`mtp_lat` /
+  `mtp_kpe`) and the ring (`mtp_h`) come back with it and the answer continues from the right position.
+- **D4.** A chat past 262,144 positions (`--max-context 524288`): the block's rows turn to the YaRN level with the
+  trunk's and the answer stays whole (the re-review's RopeGuard crossing).
+- **D5.** `--draft 0` after all of it: no drafts offered, and the block's memory is the only difference.
+
+**E. The server path (unit 7).**
+
+- **E1.** Serve the new path: `SAGUARO_LING_HOST=1 ./saguaro.sh` (the switch read from the environment or the config's
+  `env`). Send one fixed greedy request (temperature 0, a fixed seed) and a second the model would end on
+  `<|im_end|>` / `<|endoftext|>`; record both answers, the usage figures and `nvidia-smi`'s VRAM.
+- **E2.** Serve the old path: `./saguaro.sh` with `SAGUARO_LING_HOST` unset (or `=0`) - `saguaro-ling`, the default.
+  Send the same two requests; record the same.
+- **E3.** The parity checks: (a) the greedy answers from E1 and E2 are byte-identical; (b) the stop-set request ends
+  where `saguaro-ling`'s does (Ling's template uses neither `<|im_end|>` nor `<|endoftext|>`, so the host's extra stop
+  tokens must not fire); (c) the VRAM from E1 is within `saguaro-ling`'s from E2 for the same pack and quant - book
+  the figure. Then the engine's own card tests: `ctest --test-dir scratch/build-t4 -R ling` (`ling_kernels_test`,
+  `ling_mv_heads_parity_test`; `ling_spec_test` is the CPU fake-card stand-in).
+- **E4.** Flip the default - only after E1-E3 pass: set `DEFAULT_HOST = True` in `serve/families/ling.py` (the one
+  constant), re-run E1 and E2 without the environment variable, and `saguaro-ling` yields to the host.

@@ -3,6 +3,7 @@
 #include "../../../app/model_host/host_ram.hpp"
 #include "../../../tests/ik2_synth_model.hpp"
 #include "ik2/ik2_model.hpp"
+#include "ik2/ik2_tower.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +23,7 @@ static void expect(bool ok, const char* what) {
 }
 static bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
 
-// every visit's rows and histories inside its part, none overlapping, all of the part used
+// every visit's rows, histories and verify-window records inside their parts, none overlapping, all of the parts used
 static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int64_t ctx, int64_t cells) {
     std::vector<std::vector<uint8_t>> mem;
     std::vector<PartView> pv;
@@ -38,11 +39,13 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
     expect(st.size() == (size_t) g.c.n_visit * tp, "a visit state per member and visit");
     if (st.size() != (size_t) g.c.n_visit * tp) return;
     const size_t KD = (size_t) (g.c.KV / tp) * g.c.D, row = KD * (size_t) fam::kv_value_bytes();
+    const size_t cc[4] = {KD, KD, (size_t) g.c.C, (size_t) g.c.C};
     for (int m = 0; m < tp; ++m) {
         std::set<std::pair<uint8_t*, size_t>> spans;
         size_t total = 0, part_bytes = 0;
         int full = 0;
-        for (int i = 0; i < fam::kPartsPerMember; ++i) part_bytes += mem[(size_t) (m * fam::kPartsPerMember + i)].size();
+        // the four parts the visits' state is laid into (draft_meta is the family's, not the visits')
+        for (int i = 0; i < fam::kPartsPerMember - 1; ++i) part_bytes += mem[(size_t) (m * fam::kPartsPerMember + i)].size();
         const StatePart& kp = s.state[(size_t) (m * fam::kPartsPerMember)];
         uint8_t* base = mem[(size_t) (m * fam::kPartsPerMember)].data();
         for (int v = 0; v < g.c.n_visit; ++v) {
@@ -56,8 +59,17 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
             const std::pair<void*, size_t> a[] = {{x.k, x.cap * row}, {x.v, x.cap * row}, {x.h_k, 12 * KD}, {x.h_v, 12 * KD},
                                                   {x.h_attn, 12 * (size_t) g.c.C}, {x.h_mlp, 12 * (size_t) g.c.C}};
             for (const auto& [p, n] : a) spans.insert({(uint8_t*) p, n}), total += n;
+            // the verify window's records (ik2_host.hpp's VisitState): rec_old ([3][C']) then rec_x ([kBlock][C']) a conv
+            for (int i = 0; i < 4; ++i) {
+                const std::pair<void*, size_t> rc[] = {{x.rec_old[i], fam::kDraftRecOld * cc[i] * 4},
+                                                       {x.rec_x[i], fam::kDraftRecX * cc[i] * 4}};
+                for (const auto& [p, n] : rc) {
+                    expect(p != nullptr, "the verify window's records are laid out");
+                    spans.insert({(uint8_t*) p, n}), total += n;
+                }
+            }
         }
-        expect(spans.size() == (size_t) g.c.n_visit * 6 && total == part_bytes, "the visits use every byte of the parts");
+        expect(spans.size() == (size_t) g.c.n_visit * 14 && total == part_bytes, "the visits use every byte of the parts");
         bool apart = true;
         const uint8_t* end = nullptr;
         for (const auto& [p, n] : spans) apart = apart && (!end || p >= end), end = p + n;
@@ -66,8 +78,9 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
     expect(fam::visit_states(g, tp, ctx, kv, cells + 1, err).empty() && has(err, "positions"), "a call past the region is refused");
     pv[0].split = 1;
     expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "host memory"), "host rows are refused");
-    pv[0].split = 0, pv.back().vram.dev = 7;
+    pv[0].split = 0, pv[3].vram.dev = 7;   // (draft_rec: a part the visits' records live in, on another card)
     expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "card"), "a part on another card is refused");
+    pv[3].vram.dev = 0;
 }
 
 static uint64_t plenty() { return uint64_t(1) << 40; }   // (not the machine's own: it may be busy)
@@ -80,8 +93,6 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
     const bool opened = h.open(path, g, err, plenty, ram.book.ledger);
     expect(opened, err.c_str());
     if ((int) h.layers().size() != g.c.n_layer) return expect(false, "a layer each");
-    std::ifstream in(path, std::ios::binary);
-    const std::vector<char> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto src = saguaro::artifact::GgufSource::create(path, err);
     bool same = true, pages = true;
     uint64_t bytes = 0;
@@ -93,8 +104,10 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
             for (const auto& t : src->tensors()) {
                 if (t.name != "blk." + std::to_string(l) + ".ffn_" + role + "_exps.weight") continue;
                 const size_t one = (size_t) fam::tensor_bytes(t) / g.c.E;
+                saguaro::artifact::MappedView v;
+                expect(src->map(t, v), "the reader maps the tensor");
                 for (int e = 0; e < g.c.E; ++e)
-                    same = same && !std::memcmp(x.base + (size_t) e * x.stride + at, file.data() + t.offset + (size_t) e * one, one);
+                    same = same && !std::memcmp(x.base + (size_t) e * x.stride + at, v.at((size_t) e * one), one);
                 at += one;
             }
         expect(at == x.bytes, "an expert's bytes are its tensors' parts");
@@ -117,6 +130,150 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
     x.n_expert = (decltype(x.n_expert)) ((3ull << 30) / 4096);
     err.clear();
     expect(!fam::HostExperts::fits(x, err, nullptr, nothing) && has(err, "4.0 GiB are assumed") && has(err, "unknown"), "unknown RAM is not unlimited, and is said");
+}
+
+// expert (l, e)'s bytes as the file holds them: its gate_up slice then its down slice, in the slot's order
+// (the same reading check_experts does against the store)
+static std::vector<uint8_t> file_expert(const std::string& path, const fam::Geometry& g, int l, int e, std::string& err) {
+    std::vector<uint8_t> out;
+    auto src = saguaro::artifact::GgufSource::create(path, err);
+    if (!src) return out;
+    for (const char* role : {"gate_up", "down"})
+        for (const auto& t : src->tensors()) {
+            if (t.name != "blk." + std::to_string(l) + ".ffn_" + role + "_exps.weight") continue;
+            const size_t one = (size_t) fam::tensor_bytes(t) / g.c.E;
+            saguaro::artifact::MappedView v;
+            if (!src->map(t, v)) return out;
+            const uint8_t* p = v.at((size_t) e * one);
+            out.insert(out.end(), p, p + one);
+        }
+    return out;
+}
+
+// (ik2-drive) SAGUARO_IK2_HOST_DRIVE: a load whose experts do not fit the RAM starts with the rest from the drive.
+// The store takes what the RAM and the grant hold; table() says where every standing copy is, null where gone; miss()
+// reads a gone one from the pack file; a give-way returns the store's RAM (never an expert a reader holds); a take-back
+// reads what went back in again; a read that fails ends the answer with the error, never with wrong numbers.
+static void check_drive(const std::string& path, const fam::Geometry& g) {
+    std::string err;
+    const std::string drv = path + ".drive";
+    std::filesystem::copy_file(path, drv, std::filesystem::copy_options::overwrite_existing);
+
+    // (ik2-drive step 3) the plan books what is really held: with the switch on a smaller grant is a plan and the
+    // staging is booked beside the store; with it off, as before this unit
+    ModelConfig bcfg;
+    bcfg.pack = path, bcfg.max_context = 4096, bcfg.devices = {0};
+    ::setenv("SAGUARO_IK2_HOST_DRIVE", "1", 1);
+    const ModelSpec bs = fam::describe(g, bcfg);
+    expect(bs.placement && !bs.placement->expert_ram_must, "the switch on: a grant under everything is still a plan");
+    expect(bs.placement && bs.placement->expert_file_bytes == fam::drive_cache_bytes(g.expert_max),
+           "the switch on: the drive's staging is booked beside the store");
+    ::unsetenv("SAGUARO_IK2_HOST_DRIVE");
+    const ModelSpec bs0 = fam::describe(g, bcfg);
+    expect(bs0.placement && bs0.placement->expert_ram_must && bs0.placement->expert_file_bytes == 0,
+           "the switch off: the whole store is required and nothing is booked for the drive");
+
+    // a store with a grant past everything: every expert stands, table() full
+    {
+        fam::HostExperts h;
+        expect(h.open(drv, g, err, plenty, nullptr, true, g.expert_bytes * 2), err.c_str());
+        const size_t n = (size_t) g.c.n_layer * g.c.E;
+        expect(h.table().size() == n, "the table covers every expert");
+        bool all = true;
+        for (const uint8_t* p : h.table()) all = all && p != nullptr;
+        expect(all && h.note().empty(), "a grant past everything: every expert stands, nothing stayed on the drive");
+
+        // give RAM away, then use a given expert: the bytes that arrive are the file's, and the page that went back
+        // reads zero - so the answer came from the drive's re-read, not from a page that still held the bytes
+        const int l = 0, e = 0;
+        const uint8_t* old = h.table()[(size_t) (l * g.c.E + e)];
+        const std::vector<uint8_t> want = file_expert(drv, g, l, e, err);
+        expect(!want.empty() && !std::memcmp(old, want.data(), want.size()), "a standing copy is the file's");
+        const uint64_t total = (uint64_t) h.ram_held();
+        const uint64_t got = h.give_ram(uint64_t(1) << 40);
+        expect(got > 0 && got <= total, "the give-way returned the store's RAM");
+        expect(h.table()[(size_t) (l * g.c.E + e)] == nullptr, "a given expert's place is gone from the table");
+        bool zero = true;
+        for (size_t i = 0; i < want.size(); ++i) zero = zero && old[i] == 0;
+        expect(zero, "the page that went back reads zero (the re-read below is what answers, not it)");
+        const uint8_t* out = nullptr;
+        expect(h.miss(l, e, &out, err) && out && !std::memcmp(out, want.data(), want.size()),
+               "a given expert read again is the file's");
+
+        // a take-back reads what went back in again, hottest first
+        const uint64_t tb = h.take_back_ram(g.expert_bytes, err);
+        expect(tb > 0 && err.empty(), "the take-back took bytes");
+        expect(h.ram_held() > 0, "what the take-back took is held again");
+        bool some = false;
+        for (const uint8_t* p : h.table()) some = some || p != nullptr;
+        expect(some, "a taken-back expert stands again in the table");
+        const uint8_t* out2 = nullptr;
+        expect(h.miss(l, e, &out2, err) && out2 && !std::memcmp(out2, want.data(), want.size()),
+               "a taken-back expert answers from RAM, the file's bytes");
+    }
+
+    // a give while a copy runs: an expert a reader holds is never given - the copy still reads it, and only once the
+    // reader is gone does the next give-way return it
+    {
+        fam::HostExperts h;
+        expect(h.open(drv, g, err, plenty, nullptr, true, g.expert_bytes * 2), err.c_str());
+        const int l = 0, e = 0;
+        const uint8_t* old = h.table()[(size_t) (l * g.c.E + e)];
+        const std::vector<uint8_t> want = file_expert(drv, g, l, e, err);
+        const uint8_t* run = nullptr;
+        expect(h.miss(l, e, &run, err), "a copy under way reads a standing expert");   // (the hold: as a copy in flight)
+        const uint64_t total = (uint64_t) h.ram_held();
+        const uint64_t got = h.give_ram(uint64_t(1) << 40);
+        expect(got < total, "the expert a reader holds is not given: less came back than the store held");
+        expect(run && !std::memcmp(run, want.data(), want.size()), "the running copy still reads the file's bytes");
+        expect(h.table()[(size_t) (l * g.c.E + e)] == nullptr, "a held expert is gone from the table for new readers");
+        // (the reader's hold ends with the next miss; the place then goes with the next give-way)
+        const uint8_t* next = nullptr;
+        expect(h.miss(0, 1, &next, err), "the next expert reads (the held one's hold ends here)");
+        const uint64_t got2 = h.give_ram(uint64_t(1) << 40);
+        expect(got2 > 0, "once the reader is gone the held expert is given");
+        bool zero = true;
+        for (size_t i = 0; i < want.size(); ++i) zero = zero && old[i] == 0;
+        expect(zero, "the held expert's page goes back once nothing reads it");
+    }
+
+    // a load whose experts do not fit the RAM: the store takes what the grant holds, the rest stays on the drive
+    {
+        fam::HostExperts h;
+        expect(h.open(drv, g, err, plenty, nullptr, true, g.expert_bytes / 4), err.c_str());
+        size_t standing = 0, gone = 0;
+        for (const uint8_t* p : h.table()) p ? ++standing : ++gone;
+        expect(standing > 0 && gone > 0, "a grant under everything: some stand, some stay on the drive");
+        expect(!h.note().empty(), "the store says what stayed on the drive");
+        // a gone expert reads from the pack file, its bytes the file's
+        int gl = -1, ge = -1;
+        for (size_t i = 0; i < h.table().size(); ++i)
+            if (!h.table()[i]) { gl = (int) (i / g.c.E), ge = (int) (i % g.c.E); break; }
+        const std::vector<uint8_t> want = file_expert(drv, g, gl, ge, err);
+        const uint8_t* out = nullptr;
+        expect(h.miss(gl, ge, &out, err) && out && !std::memcmp(out, want.data(), want.size()),
+               "a gone expert read from the drive is the file's");
+        expect(h.cache_held() > 0, "the drive's reads land in staging the plan books");
+    }
+
+    // a read that fails: the pack file ends under the store, and a gone expert's read ends with the error
+    {
+        const std::string brk = path + ".drivebreak";
+        std::filesystem::copy_file(path, brk, std::filesystem::copy_options::overwrite_existing);
+        fam::HostExperts h;
+        expect(h.open(brk, g, err, plenty, nullptr, true, g.expert_bytes / 4), err.c_str());
+        int gl = -1, ge = -1;
+        for (size_t i = 0; i < h.table().size(); ++i)
+            if (!h.table()[i]) { gl = (int) (i / g.c.E), ge = (int) (i % g.c.E); break; }
+        expect(gl >= 0, "a gone expert to read");
+        std::filesystem::resize_file(brk, 0);   // (the file ends: the read below cannot bring the bytes)
+        const uint8_t* out = nullptr;
+        err.clear();
+        expect(!h.miss(gl, ge, &out, err) && !err.empty(), "a failing drive read ends with the error, not with bytes");
+        std::filesystem::remove(brk);
+    }
+
+    std::filesystem::remove(drv);
 }
 
 // a failed open keeps nothing of itself or of an earlier one; the RAM is asked before the card is touched
@@ -152,7 +309,7 @@ static void check_buffers(const std::string& path, const fam::Geometry& g) {
     const DevicePlace d = fam::describe(g, cfg).placement->devices[0];
     // one expert: 12288 values, 6912 bytes as NVFP4 (layers 0 - 2), 13056 as Q8_0 (layer 3)
     expect(g.layer_expert == std::vector<uint64_t>({6912, 6912, 6912, 13056}), "an expert's bytes a layer");
-    const uint64_t rest = (1ull << 30) + 32 * 12, K = (uint64_t) g.c.K, mib2 = 2ull << 20;
+    const uint64_t rest = ((uint64_t) fam::kRoomMb << 20) + 32 * 12, K = (uint64_t) g.c.K, mib2 = 2ull << 20;
     expect(d.cache_stream_bytes == rest + mib2 + K * (13056 + 8), "a looped core: one stage, of its largest expert");
     fam::Geometry flat = g;
     flat.c.n_pass = 1;
@@ -211,16 +368,71 @@ int main() {
     expect(f != nullptr, "registered");
     ModelSpec s = f->describe(cfg);
     expect(s.info.family == "ik2" && s.info.vocab == 64 && s.info.layers == 4, "the identity");
-    expect(s.state.size() == 3 && s.placement && s.placement->devices.size() == 1, "one card: three parts");
+    expect(s.state.size() == 5 && s.placement && s.placement->devices.size() == 1, "one card: five parts");
     expect(s.state[0].bytes_per_cell == 2 * 3 * 32 * 2 && s.state[0].blocks == 6, "kv_global: FP16 K and V of 3 visits");
     expect(s.state[1].fixed_bytes == 2ull * 3 * (16 + 2048) * 32 * 2, "kv_ring: window + chunk rows of 3 visits");
     expect(s.state[2].fixed_bytes == 6ull * 3 * (2 * 32 + 2 * 64) * 4, "conv_hist: every visit's four histories");
+    // the verify window's records and position (docs/design/IK2-ON-HOST.md unit 2)
+    expect(s.state[3].fixed_bytes == 6ull * (3 + 8) * (2 * 32 + 2 * 64) * 4 && s.state[3].tiers == Tier::vram && s.state[3].dev == 0,
+           "draft_rec: every visit's four convs' records, on the card");
+    expect(s.state[4].fixed_bytes == 16 && s.state[4].tiers == Tier::host && s.state[4].dev == -1, "draft_meta: the window's position, host memory");
+    expect(fam::draft_rec_bytes(g, 1) == s.state[3].fixed_bytes, "draft_rec_bytes agrees with the part");
     const DevicePlace& d0 = s.placement->devices[0];
     expect(d0.weight_bytes == g.dense_bytes && d0.cache_slots == 4 * 3, "one card: the dense weights, the experts as a cache");
     expect((uint64_t) d0.cache_slots * d0.cache_slot_bytes >= g.expert_bytes && d0.host_bytes == fam::pinned_bytes(g), "the slots hold them all");
     expect(s.placement->expert_ram_bytes == g.expert_bytes + 12 * 4096 && s.placement->expert_ram_whole, "the RAM they would take: all of them");
     expect(s.placement->logits_dev == 0 && s.caps.drafts.empty() && !s.caps.images && !s.caps.kv_host_tier, "nothing unfinished is declared");
     check_views(g, s, 1, 4096, 100);
+    // (ik2-pictures-144 step 1: the vision fact - where the config names the mmproj the declaration carries the
+    // picture reader's loan (kVisionLoan, the T4 measurement docs/INKLING2.md's section 10 keeps) and the seat's
+    // worst case (kPictureTokens), served on the card; the host's picture_facts keeps it and the planner counts
+    // it (host_plan.hpp:243, host_main.cpp:492).  Without one: none, as the check above says.)
+    {
+        ModelConfig vc = cfg;
+        vc.mmproj = "/m/mmproj-BF16.gguf";
+        const ModelSpec vs = fam::describe(g, vc);
+        expect(vs.vision.has_value() && vs.vision->peak_bytes == fam::kVisionLoan &&
+                   vs.vision->tokens_per_picture == fam::kPictureTokens && vs.vision->served && vs.vision->on_card &&
+                   !vs.vision->in_pack,
+               "the vision fact: the loan the plan counts, the seat's worst case, served on the card");
+        expect(vs.caps.images, "the announcement carries the pictures' fact");
+        expect(vs.vision->peak_bytes > 0, "a tower that takes pictures never answers 0 (model.hpp:481)");
+        // (the tower itself: a missing reader or mmproj is named at construction - the bind's refusal (ik2_model.cpp)
+        //  - and nothing is started here (Q9).  The files' presence is all it checks.)
+        fam::Ik2Tower::Config tc;
+        tc.loan = fam::kVisionLoan;
+        bool threw = false;
+        try {
+            fam::Ik2Tower t(tc);
+        } catch (const std::exception& e) {
+            threw = has(e.what(), "is not named");
+        }
+        expect(threw, "the reader is not named: by name");
+        tc.exe = path, tc.mmproj = path + ".none";
+        threw = false;
+        try {
+            fam::Ik2Tower t(tc);
+        } catch (const std::exception& e) {
+            threw = has(e.what(), "is not a file");
+        }
+        expect(threw, "the mmproj is not a file: by name");
+        tc.mmproj = path;
+        threw = false;
+        try {
+            const fam::Ik2Tower t(tc);
+            expect(t.peak_bytes() == fam::kVisionLoan && t.tokens_per_picture() == 4096 && !t.on_gpu(),
+                   "the tower's figures: the loan, the cap, nothing started (Q9)");
+        } catch (const std::exception&) {
+            expect(false, "the tower stands over its two files");
+        }
+        tc.gpu = false;
+        try {
+            const fam::Ik2Tower t(tc);
+            expect(t.peak_bytes() == 0, "a tower the config keeps off the card lends nothing");
+        } catch (const std::exception&) {
+            expect(false, "the tower stands over its two files");
+        }
+    }
 
     ::setenv("SAGUARO_IK2_KV", "fp8", 1);
     ModelSpec s8 = f->describe(cfg);
@@ -237,8 +449,10 @@ int main() {
     fam::Geometry g2 = g;
     g2.c.H = 16;
     s2 = fam::describe(g2, cfg);
-    expect(s2.placement->layout == "tp2" && s2.placement->devices.size() == 2 && s2.state.size() == 6, "the pair: three parts a card");
-    expect(s2.state[3].dev == 1 && s2.state[3].bytes_per_cell * 2 == s.state[0].bytes_per_cell, "half the K/V heads a card");
+    expect(s2.placement->layout == "tp2" && s2.placement->devices.size() == 2 && s2.state.size() == 10, "the pair: five parts a card");
+    expect(s2.state[5].dev == 1 && s2.state[5].bytes_per_cell * 2 == s.state[0].bytes_per_cell, "half the K/V heads a card");
+    expect(s2.state[8].fixed_bytes == fam::draft_rec_bytes(g2, 2) && s2.state[8].dev == 1, "the pair: a card's own records");
+    expect(s2.state[9].fixed_bytes == 16 && s2.state[9].tiers == Tier::host && s2.state[9].dev == -1, "the pair: the window's position, host memory");
     expect(s2.placement->devices[1].weight_bytes == g.dense_bytes + g.expert_bytes / 2, "half the experts a card");
     check_views(g2, s2, 2, 4096, 100);
     cfg.layout = "layer-split";
@@ -246,21 +460,94 @@ int main() {
     cfg.layout.clear(), cfg.devices = {1};
     expect(has(f->describe(cfg).placement->notes.at(0), "VISIBLE"), "a card past the first: by the visible-devices setting");
     check_experts(path, g);
+    check_drive(path, g);
     check_failed_open(path, g);
     check_buffers(path, g);
     cfg.devices = {0};
     expect(fam::host_keep(s, 0, 4096, 2) > fam::host_keep(s, 0, 4096, 1) + s.state[0].bytes_per_cell * 4096, "a second chat's state is kept free too");
+    // (ik2-give, unit 3: the give-way's premises - the plan books a floor of a layer's experts for the cache, and
+    // the state at the load's cells is less than at the full context, so a load at the ceiling starts with more
+    // experts on the card and the chats' growth takes the rest back)
+    expect(d0.cache_min_slots == 3, "the cache's floor: a layer's experts");
+    expect(fam::load_cells(1048576) == 4096 && fam::load_cells(2048) == 2048 && fam::load_cells(0) == 0,
+           "the load's cells: the ceiling's default, a smaller ceiling itself");
+    expect(fam::host_keep(s, 0, 1048576, 1) > fam::host_keep(s, 0, fam::load_cells(1048576), 1),
+           "a 1M context keeps less at the load's cells than at the ceiling");
 
     auto m = f->factory(cfg);
     ReadCtx rc;
     const int32_t t = 1;
     expect(has(m->prefill(SeqView{}, {&t, 1}, rc).message, "not bound"), "a read before bind is refused");
+    // (ik2-pictures-144: the read's pictures' rows - the host's picture step's answer (model.hpp's PictureRows,
+    //  pic_build's validation) intersected with the chunk by prefill (model.hpp:318) and seated for the call
+    //  (ik2_host.hpp's Row::pics).  The refusals are the GENI path's own matching's (ik2_main.cu's
+    //  load_pictures); a valid set passes the checks and reaches the call (unbound here, as above).)
+    {
+        std::vector<float> rows(2 * 64, 0.5f);   // (the synthetic model's C: 64)
+        const PictureRows pr{1, 2, 64, rows.data(), 1, 2};
+        const int32_t good[] = {1, ::ik2::host::kImageToken, ::ik2::host::kImageToken, 3};
+        auto with = [&](const PictureRows& p, std::span<const int32_t> chunk) {
+            const std::vector<PictureRows> ps{p};
+            rc.pictures = ps;
+            return m->prefill(SeqView{}, chunk, rc);
+        };
+        expect(has(with(pr, good).message, "not bound"), "a valid picture set passes the checks");
+        expect(has(with({1, 2, 63, rows.data(), 1, 2}, good).message, "wide, the model's"), "the rows' width is the model's");
+        expect(has(with({1, 2, 64, nullptr, 1, 2}, good).message, "not placed"), "the rows are placed");
+        const int32_t bad[] = {1, 7, ::ik2::host::kImageToken, 3};
+        expect(has(with(pr, bad).message, "does not carry the image token"), "the picture's positions carry the image token");
+        const int32_t many[] = {::ik2::host::kImageToken, ::ik2::host::kImageToken, ::ik2::host::kImageToken};
+        expect(has(with(pr, many).message, "more image tokens than its pictures have rows"),
+               "... and no more of them than the pictures have rows");
+        // (a chunk that holds none of the picture's span seats none: the picture is the next chunk's)
+        const int32_t other[] = {1, 2, 3};
+        expect(has(with({10, 2, 64, rows.data(), 1, 2}, other).message, "not bound"),
+               "a chunk without the picture's span seats none");
+    }
+    expect(m->give_way(0, 1 << 20) == 0 && m->take_back(0, 1 << 20) == 0, "unbound: the tier gives and takes nothing");
 #ifndef IK2_MODEL_ENGINE
     expect(has(m->bind({}).message, "no Inkling 2 kernels"), "a CPU build refuses to bind");
 #endif
     cfg.pack = path + ".none";
     expect(f->describe(cfg).state.empty() && !f->factory(cfg)->bind({}).ok, "a missing file: the empty spec, bind names it");
     std::filesystem::remove(path);
+    // (ik2-joined: the conversation's last verify window - run() hands the engine its win_base / win_n (a call whose
+    //  pos falls inside the window has its convs rolled back first, ik2_host.hpp's Row contract) and clears it after
+    //  the call, so a width-1 step between two windows never leaves a stale record for the next one.)
+    {
+        fam::DraftMeta dm;
+        dm.win_base = 100, dm.win_n = 4;
+        PartRegion hostr;
+        hostr.base = &dm, hostr.bytes = sizeof(dm), hostr.dev = -1;
+        std::vector<PartView> pvs(fam::kPartsPerMember);
+        pvs.back().host = hostr;
+        SeqView sv;
+        sv.kv = KvView{pvs};
+        fam::DraftMeta* meta = fam::window_meta(sv);
+        expect(meta == &dm && meta->win_base == 100 && meta->win_n == 4, "the conversation's window is read from its draft_meta part");
+        fam::clear_window_meta(meta);
+        expect(dm.win_base == -1 && dm.win_n == 0, "the window is the conversation's no more after a call that was not it");
+        bool null_ok = true;
+        try {
+            fam::clear_window_meta(nullptr);
+        } catch (...) {
+            null_ok = false;
+        }
+        expect(null_ok, "clearing nothing is nothing");
+        SeqView bare;   // no parts: an older layout - no window is read or written
+        expect(fam::window_meta(bare) == nullptr, "a conversation without the parts has no window");
+        std::vector<PartView> shortv(fam::kPartsPerMember - 1);
+        SeqView sv2;
+        sv2.kv = KvView{shortv};
+        expect(fam::window_meta(sv2) == nullptr, "... nor one part short");
+        PartRegion tiny;
+        tiny.base = &dm, tiny.bytes = fam::kDraftMetaBytes - 1, tiny.dev = -1;   // (a region too small for the window)
+        std::vector<PartView> smallv(fam::kPartsPerMember);
+        smallv.back().host = tiny;
+        SeqView sv3;
+        sv3.kv = KvView{smallv};
+        expect(fam::window_meta(sv3) == nullptr, "... nor a region too small for it");
+    }
     std::printf("ik2_host_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

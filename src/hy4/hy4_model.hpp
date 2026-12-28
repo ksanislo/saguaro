@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <cstdio>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,11 @@ struct Options {
     bool external_state = false;  // the caller owns the conversations' memory (the model host): no cache is allocated or
                                   // planned here, every forward runs over what Model::bind_state named (one GPU, no
                                   // drafter, no KV streaming, no restore points; no warm-up: there is nothing to run on)
+    bool give_way = false;        // (Options::external_state; unit 4) the expert VRAM gives way to a growing chat: the
+                                  // load reserves each layer's expert slots in blocks behind one range each, and
+                                  // Model::give_vram / take_vram move them between answers (the family reads
+                                  // SAGUARO_HY4_GIVE_WAY=1).  Off: the defaults - Impl::give_way frees whole layers
+                                  // when an allocation fails, as before
 };
 
 /// Options::external_state: what of the options the declared parts do not describe (null: nothing).  The model host's
@@ -121,6 +127,16 @@ struct Stats {
     double stream_ms = 0;                    // ... their copies into the pinned bounce
 };
 
+/// (Options::external_state; unit 3, docs/design/HY4-ON-HOST.md) One conversation of a multi-conversation forward:
+/// its memory (as bind_state takes it) and the positions this call runs it at - `n` tokens at pos .. pos + n - 1,
+/// in forward_rows()'s `ids` at the row's own offset.  The host's decode step's rows: one token a row (no drafts on
+/// this path), each at its conversation's history length.
+struct RowCall {
+    const StateView* state = nullptr;
+    int64_t pos = 0;
+    int n = 0;
+};
+
 class Model {
 public:
     Model();
@@ -130,8 +146,23 @@ public:
 
     bool load(const Options& o, std::string& err);
     /// ids at positions pos0 .. pos0 + n - 1 (the caches hold the positions before pos0: resumable(pos0)); logits_out
-    /// (if given) gets the logits of the last `want` positions, [want][vocab] F32
-    bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err);
+    /// (if given) gets the logits of the last `want` positions, [want][vocab] F32.  logits_dev (the model host's
+    /// window on the card, docs/design/HY4-ON-HOST.md unit 2): logits_out is the head GPU's memory and the copy
+    /// stays on the card; false: host memory, the copy device-to-host as before.  HY4_PP and tensor parallel copy
+    /// to the host either way and are refused with it.
+    bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
+                 bool logits_dev = false);
+    /// (Options::external_state; unit 3) THE shared step's engine call: several conversations' rows in one window.
+    /// `rows` names each conversation's memory and position, `ids` their tokens back to back (row r's at the offset
+    /// its predecessors' counts sum to).  The per-token work (the embeddings, the layers' GEMVs, the experts, the
+    /// head) runs over all the rows' tokens together; the cache work (the rows' stores, the indexer's pools and
+    /// picks, the attention) runs per row over its own memory - a row never sees another's.  The rows go in groups
+    /// of at most k::kMaxWin tokens (the token path's), one window a group.  `want`: the last `want` tokens of the
+    /// whole window get their logits into `logits_out` ([want][vocab] F32; `logits_dev`: on the head GPU, else host
+    /// memory - as forward()).  The conversations' memory is the caller's: settle() before it moves.  A failed call
+    /// leaves every row at its pos (the tail stays the one before it, as run_row's).
+    bool forward_rows(std::span<const RowCall> rows, const int* ids, int want, float* logits_out, bool logits_dev,
+                      std::string& err);
     /// The MTP block's drafts (Options::mtp): up to n tokens after `tok` at position pos (the caches hold the positions
     /// before it), each MTP step's top token and its probability, stopping after one below `floor`.  A forward keeps
     /// the block's caches in step with the trunk's (every forward runs it over its tokens), so the drafts after an
@@ -176,6 +207,15 @@ public:
     StateShape state_shape() const;
     bool bind_state(const StateView& v, int64_t pos, std::string& err);
     bool settle(std::string& err);
+    /// (Options::external_state + Options::give_way; unit 4) the expert VRAM gives way to a growing chat: whole
+    /// blocks of the load's expert reservations go back - their physical bytes to the card, the block's most routed
+    /// experts moved into the remaining slots, the rest to the CPU lane (Model::give_vram) - and come back with the
+    /// lane's most routed experts (Model::take_vram).  Between answers only; the bytes given are the card's free
+    /// ones (gp.used follows what is physically held).  give_ready(): the load reserved blocks - false where the GPU
+    /// has no virtual memory or none took, and the whole-layer give_way runs instead, as before
+    size_t give_vram(int dev, size_t bytes);
+    size_t take_vram(int dev, size_t bytes);
+    bool give_ready() const;
     /// Whether a forward may start at pos (the sliding-window rings still hold the window before it)
     bool resumable(int64_t pos) const;
     /// (Options::snap_every) The latest restore point at or before upto whose sequence is ids' start, put back

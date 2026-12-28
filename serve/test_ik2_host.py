@@ -1,0 +1,234 @@
+"""serve/test_ik2_host.py - a saguaro-ik2 config over the model host (serve/families/ik2.py, unit 9).  CPU only.
+
+The toy host: a file with the ik2 row's stamp literal (app/model_host/families.hpp's "inkling2_loop") stands in for
+a saguaro-model built with -DSAGUARO_HOST_IK2=ON - carries_ik2 reads it from the file, nothing is started.
+"""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from serve import model_host, server  # noqa: E402
+from serve.families import ik2  # noqa: E402
+
+# the production shape: what write_config_ik2 writes for one T4 (families/ik2.layout's args, --drafting off)
+ARGS = ["--model", "/m/Inkling-2-Mini-UD-Q4_K_XL.gguf", "--max-context", "32768",
+        "--gpus", "1", "--chunk", "2048", "--threads", "8", "--drafting", "off"]
+
+
+def config(**more):
+    return {"exe": "/i/build/saguaro-ik2", "args": list(ARGS), "gpu": [0], "tokenizer": "/m/saguaro-ik2/tokenizer",
+            "model_name": "Inkling-2-Mini", "sampling": {"temperature": 1.0, "top_p": 1.0},
+            "reasoning_effort": "high", "installer": {"family": "ik2"}, **more}
+
+
+def toy_host(d, carries=True):
+    """A config whose saguaro-model is a file in `d`, with or without the ik2 row's stamp in it."""
+    if carries:
+        (Path(d) / "saguaro-model").write_bytes(b"x" * 4096 + ik2.CARRIES + b"\0y")
+    return {k: v for k, v in config(exe=str(Path(d) / "saguaro-ik2")).items() if k != "host_exe"}
+
+
+class Ik2Host(unittest.TestCase):
+    def setUp(self):
+        self.shell = os.environ.pop(ik2.SWITCH, None)
+
+    def tearDown(self):
+        os.environ.pop(ik2.SWITCH, None)
+        if self.shell is not None:
+            os.environ[ik2.SWITCH] = self.shell
+
+    def convert(self, cfg, args=ARGS):
+        return ik2.to_host(cfg, args)
+
+    def test_the_production_shape(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = self.convert(toy_host(d))
+            line = model_host.host_args(out)
+            for flag, value in (("--family", "ik2"), ("--devices", "0"), ("--max-context", "32768"),
+                                ("--parallel", "1")):
+                self.assertEqual(line[line.index(flag) + 1], value, flag)
+            self.assertEqual(line[line.index("--pack") + 1], ARGS[1])
+            self.assertTrue(model_host.is_model_host(out))
+            self.assertEqual((out["engine"], out["family"], out["exe"]),
+                             ("model-host", "ik2", str(Path(d) / "saguaro-model")))
+            self.assertEqual(out["env"][ik2.SWITCH], "1")
+            self.assertNotIn("args", out)
+            self.assertEqual(out["installer"], {"family": "ik2"})          # (the family's own server branches still read it)
+            self.assertNotIn("draft", out)                                 # (--drafting off: the host's default is no
+            self.assertNotIn("mtp_pack", out)                              #  drafting, as the old program's default is)
+            self.assertNotIn("--draft", model_host.host_args(out))
+
+    def test_a_pair_goes_as_tensor_parallel(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d, )
+            cfg["gpu"] = [0, 1]
+            out = self.convert(cfg, ARGS[:1] + ARGS[1:2] + ["--gpus", "2", "--chunk", "8192", "--threads", "8",
+                                                            "--drafting", "off"])
+            self.assertEqual((out["layout"], out["devices"]), ("tp2", [0, 1]))
+            self.assertTrue(any("tensor parallel" in n for n in out["host_notes"]))
+            line = model_host.host_args(out)
+            self.assertEqual((line[line.index("--layout") + 1], line[line.index("--devices") + 1]), ("tp2", "0,1"))
+            for args in (["--tp", "1", "--gpus", "2"], ["--gpus", "3"], ["--tp", "4"]):
+                with self.assertRaises(ValueError):
+                    self.convert(cfg, ARGS[:2] + args)
+            one = {**cfg, "gpu": [0]}
+            with self.assertRaises(ValueError):
+                self.convert(one, ARGS[:2] + ["--tp", "2"])
+
+    def test_drafting_goes_as_the_host_asks_it(self):
+        # (ik2-joined item 4: the host does drafting, so --drafting / --draft are translated, not refused; the
+        #  old program's default for this model - --drafting off - stays the default: no keys, no --draft flag)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d)
+            for v in ("on", "auto"):
+                out = self.convert(cfg, ARGS + ["--drafting", v])
+                self.assertEqual(out["draft"], ik2.DRAFT_WIDTH)
+                line = model_host.host_args(out)
+                self.assertEqual(line[line.index("--draft") + 1], str(ik2.DRAFT_WIDTH))
+                self.assertTrue(any("drafting" in n for n in out["host_notes"]))
+            # (--draft alone: as the engine has it (ik2_main.cu's load), drafting on with the named pack)
+            out = self.convert(cfg, ARGS[:10] + ["--draft", "/m/mtp-Inkling-2-Mini.gguf"])
+            self.assertEqual((out["draft"], out["mtp_pack"]), (ik2.DRAFT_WIDTH, "/m/mtp-Inkling-2-Mini.gguf"))
+            line = model_host.host_args(out)
+            self.assertEqual(line[line.index("--mtp") + 1], "/m/mtp-Inkling-2-Mini.gguf")
+            self.assertTrue(any("mtp_pack" in n for n in out["host_notes"]))
+            # (--drafting off + --draft: the old program clears the path - so does the translation)
+            out = self.convert(cfg, ARGS + ["--draft", "/m/mtp.gguf"])
+            self.assertNotIn("draft", out)
+            self.assertNotIn("mtp_pack", out)
+            self.assertTrue(any("--draft dropped" in n for n in out["host_notes"]))
+            # (a pair serves the prompt lookup only: no pack is named there, the width still goes)
+            pair = {**cfg, "gpu": [0, 1]}
+            pair_args = ARGS[:1] + ARGS[1:2] + ["--gpus", "2", "--chunk", "8192", "--threads", "8"]
+            out = self.convert(pair, pair_args + ["--drafting", "on"])
+            self.assertEqual((out["layout"], out["draft"]), ("tp2", ik2.DRAFT_WIDTH))
+            self.assertNotIn("mtp_pack", out)
+            out = self.convert(pair, pair_args + ["--draft", "/m/mtp.gguf"])
+            self.assertNotIn("mtp_pack", out)
+            self.assertTrue(any("prompt lookup only" in n for n in out["host_notes"]))
+            # (the old program turns drafting off with --parallel; the host drafts across its rows - noted)
+            out = self.convert(cfg, ARGS + ["--drafting", "on", "--parallel", "2"])
+            self.assertEqual(out["parallel"], 2)
+            self.assertTrue(any("--parallel" in n for n in out["host_notes"]))
+            # (a value the old program dies on, QFN's --spec, and a valueless --draft are refused by name)
+            for args, word in ((ARGS + ["--drafting", "maybe"], "--drafting"),
+                               (ARGS + ["--spec", "/m/spec.gguf"], "--spec is QFN"),
+                               (ARGS[:10] + ["--draft"], "GGUF path")):
+                with self.assertRaisesRegex(ValueError, word):
+                    self.convert(cfg, args)
+            # (the old program's lookup knobs do nothing on the host, whose lookup is its own - named, not dropped)
+            out = self.convert({**cfg, "env": {"SAGUARO_IK2_LOOKUP": "0"}}, ARGS + ["--drafting", "on"])
+            self.assertIn("SAGUARO_IK2_LOOKUP", out["host_ignored"])
+
+    def test_what_the_host_does_not_run_is_named(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ik2, "HOST_DEFAULT", True):
+            cfg = toy_host(d)
+            for args, env, word in (
+                    (ARGS + ["--drafting", "maybe"], {}, "--drafting"),
+                    (ARGS + ["--spec", "/m/spec.gguf"], {}, "--spec"),
+                    (ARGS + ["--kv-streaming", "on"], {}, "--kv-streaming"),
+                    (ARGS + ["--kv-resident", "8"], {}, "--kv-resident"),
+                    (ARGS, {"SAGUARO_IK2_KV": "q4"}, "SAGUARO_IK2_KV"),
+                    (ARGS, {"SAGUARO_IK2_EP": "1"}, "SAGUARO_IK2_EP"),
+                    (ARGS, {"SAGUARO_IK2_CPU": "1"}, "SAGUARO_IK2_CPU"),
+                    (ARGS, {"SAGUARO_IK2_TP": "1"}, "SAGUARO_IK2_TP"),
+                    (ARGS[:1] + ARGS[1:2] + ["--peer-device", "1"] + ARGS[2:], {}, "--peer-device")):
+                mine = {**cfg, "env": env}
+                out, why = ik2.served(mine, args)
+                self.assertIs(out, mine)
+                self.assertIn(word, why)
+                with self.assertRaisesRegex(ValueError, word):
+                    ik2.served({**mine, "env": env | {ik2.SWITCH: "1"}}, args)
+
+    def test_pictures_go_as_the_host_asks_them(self):
+        # (ik2-pictures-144 item 3: the config's "vision" entry is translated, not refused - mmproj +
+        #  vision_exe are the host's --mmproj / --vision-exe (app/model_host/host_main.cpp:847-851), as
+        #  QFN's is (serve/qfn_host.py:319); the loan is booked in the plan by the family's declaration
+        #  (models/ik2/ik2_spec.hpp's vision fact, ik2-pictures-144 step 1).  The encoder's "gpu" does not
+        #  carry over: the host's picture step decides per encode (R1's order).  A "vision" entry without
+        #  its mmproj or its encoder is refused by name.)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d, )
+            cfg["vision"] = {"exe": "/i/vision", "mmproj": "/m/mm.gguf", "gpu": True}
+            out = self.convert(cfg)
+            self.assertEqual((out["mmproj"], out["vision_exe"]), ("/m/mm.gguf", "/i/vision"))
+            self.assertTrue(any("vision" in n for n in out["host_notes"]))
+            line = model_host.host_args(out)
+            self.assertEqual(line[line.index("--mmproj") + 1], "/m/mm.gguf")
+            self.assertEqual(line[line.index("--vision-exe") + 1], "/i/vision")
+            for bad, word in (({"exe": "/i/vision"}, "mmproj"), ({"mmproj": "/m/mm.gguf"}, "encoder")):
+                with self.assertRaisesRegex(ValueError, word):
+                    self.convert({**cfg, "vision": bad})
+            # (no "vision" entry: no keys - the family serves text only, as before this unit)
+            out = self.convert(toy_host(d))
+            self.assertNotIn("mmproj", out)
+            self.assertNotIn("vision_exe", out)
+
+    def test_the_strata_pack_is_refused_by_its_magic(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ik2, "HOST_DEFAULT", True):
+            pack = Path(d) / "Inkling-2-Mini-SQ-20.strata"
+            pack.write_bytes(b"STRATA\x00\x01rest")
+            cfg = toy_host(d)
+            out, why = ik2.served(cfg, ARGS[:1] + ["--model", str(pack)] + ARGS[2:])
+            self.assertIn("Strata", why)
+
+    def test_the_default_stays_saguaro_ik2(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "platform", "linux"):
+            cfg = toy_host(d)
+            self.assertFalse(ik2.HOST_DEFAULT)                       # (the plan's one constant: the card tests flip it)
+            self.assertFalse(ik2.wanted(cfg))                        # (not set: saguaro-ik2 serves it)
+            self.assertTrue(ik2.wanted({**cfg, "env": {ik2.SWITCH: "1"}}))
+            self.assertFalse(ik2.wanted({**cfg, "env": {ik2.SWITCH: "0"}}))
+            os.environ[ik2.SWITCH] = "0"
+            self.assertFalse(ik2.wanted(cfg))
+            os.environ[ik2.SWITCH] = "1"
+            self.assertFalse(ik2.wanted({**cfg, "env": {ik2.SWITCH: "0"}}))   # (the config's own wins)
+            del os.environ[ik2.SWITCH]
+            with mock.patch.object(sys, "platform", "win32"):
+                self.assertFalse(ik2.wanted(cfg))
+                self.assertTrue(ik2.wanted({**cfg, "env": {ik2.SWITCH: "1"}}))
+            with mock.patch.object(sys, "platform", "darwin"):
+                self.assertFalse(ik2.wanted({**cfg, "env": {ik2.SWITCH: "1"}}))
+            for backend in ("metal", "intel"):
+                self.assertFalse(ik2.wanted({**cfg, "backend": backend, "env": {ik2.SWITCH: "1"}}))
+
+    def test_a_saguaro_model_without_the_family(self):
+        for kw in ({"carries": False},):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "platform", "linux"):
+                cfg = toy_host(d, **kw)
+                self.assertFalse(ik2.wanted(cfg))
+                self.assertIs(ik2.served(cfg, ARGS)[0], cfg)
+                self.assertTrue(ik2.wanted({**cfg, "env": {ik2.SWITCH: "1"}}))    # (asked for: it says what is missing)
+
+    def test_only_inkling_2_configs(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d)
+            self.assertFalse(ik2.wanted({**cfg, "installer": {"family": "glm"}, "exe": "/i/build/saguaro-glm"}))
+            self.assertTrue(ik2.is_ik2({"exe": "/i/build/maya-ik2.exe"}))
+            self.assertFalse(ik2.is_ik2({"exe": "/i/build/saguaro-ik2-metal"}))
+
+    def test_the_settings_that_go_as_notes_or_are_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d, )
+            out = self.convert(cfg, ARGS + ["--eos", "270"])
+            self.assertTrue(any("--eos" in n for n in out["host_notes"]))
+            out = self.convert({**cfg, "env": {"SAGUARO_IK2_SLOT_DIR": "/v/ik2-chats",
+                                               "SAGUARO_IK2_SLOT_DAYS": "3", "SAGUARO_IK2_DRAFT_FILE": "/v/f"}}, ARGS)
+            self.assertEqual(out["session_dir"], "/v/ik2-chats/host")
+            self.assertEqual(out["host_ignored"], ["SAGUARO_IK2_DRAFT_FILE", "SAGUARO_IK2_SLOT_DAYS"])
+            out = self.convert({**cfg, "env": {"SAGUARO_IK2_KV": "fp8", "SAGUARO_IK2_ROOM_MB": "1024"}}, ARGS)
+            self.assertEqual(out["env"]["SAGUARO_IK2_KV"], "fp8")               # (the family's own reads go along)
+            self.assertEqual(out["env"]["SAGUARO_IK2_ROOM_MB"], "1024")
+
+    def test_the_server_wires_it(self):
+        self.assertIn("ik2_host", server.main.__code__.co_names)               # (the start's branch is there)
+        self.assertEqual(server.HOST_DEFAULTS_KEY.get("ik2"), "ik2")           # (its sampling defaults are the model's)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -56,8 +56,17 @@ public:
 
     /// Loads the draft (the pack's dspark.* tensors) onto device dev, sharing the target's head (on dev) and its
     /// embeddings (emb: the mapped BF16 table).  max_rows: the most context rows one call takes.
+    /// external_ring (the model host, Options::host_kv): the ring rows live in each conversation's state part, bound
+    /// per call with bind_ring() - load() allocates none of its own (plan_bytes leaves them out), and propose() reads
+    /// the whole window (the conversation's part holds only rows its own feeds wrote, so the valid-run truncation
+    /// state_save / state_load keep for the saved-chat path does not apply here).
     bool load(const Pack& pk, int dev, cudaStream_t s, cublasHandle_t blas, const maya::mm3::exl3::Mat* head,
-              const uint16_t* emb, int max_rows, std::string& err);
+              const uint16_t* emb, int max_rows, bool external_ring, std::string& err);
+    /// (external_ring) Point every draft layer's ring rows at one conversation's ring - `base` the state part's
+    /// device memory, `bytes` its size (DraftRing::bytes).  A host-side repoint: the kernels' arguments are taken at
+    /// enqueue, so a context feed or proposal already queued keeps the ring it was enqueued with.  false + err where
+    /// the part is too small or the draft is not loaded.
+    bool bind_ring(void* base, size_t bytes, std::string& err);
     /// (before load) the target's token rows from f(id, dst: D BF16 values) instead of emb - a GGUF's table, in its
     /// block type: the mask row once, each proposal's anchor row
     void set_emb_rows(std::function<void(int, uint16_t*)> f);
@@ -84,8 +93,9 @@ public:
     /// Device bytes the draft holds.
     size_t bytes() const;
     /// The device bytes load() will hold for this pack and max_rows (its allocations, from the pack's geometry - the
-    /// placement's room for the draft before it loads; 0: the pack has no draft).
-    static size_t plan_bytes(const Pack& pk, int max_rows);
+    /// placement's room for the draft before it loads; 0: the pack has no draft).  external_ring: the ring lives in
+    /// the conversation's state part (draft_plan_bytes' figure), so its bytes are left out.
+    static size_t plan_bytes(const Pack& pk, int max_rows, bool external_ring = false);
 
     // ---- (bl4) the draft's per-conversation state: the ring rows of the last min(n, window) positions,
     // saved and read back as the .bin's trailing "dspark" section (mm3_state_gate.hpp's codec).  The

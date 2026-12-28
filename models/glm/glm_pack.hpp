@@ -5,6 +5,7 @@
 #pragma once
 
 #include "glm/glm_spec.hpp"
+#include "glm/glm_pictures.hpp"
 
 #include "saguaro/core/glm_pack_index.hpp"
 #include "saguaro/core/glm_host_rules.hpp"
@@ -27,6 +28,10 @@ namespace saguaro::model::glm {
 
 struct Pack {
     std::string dir;                     // the pack folder (what the engine loads)
+    std::string first;                   // the first GGUF shard's path (dir/../<names[0]>): the picture reader's
+                                         // text model - it opens it vocab-only for the markers (glm-pictures-144
+                                         // unit 6; the old server's "vision" entry's "model", serve/server.py's
+                                         // vision_step)
     Geometry geometry;
     std::vector<uint64_t> dense;         // per trunk layer: its dense weights on a card
     uint64_t common = 0, head = 0;       // ... the rows every card holds, the last card's
@@ -67,6 +72,7 @@ inline bool read_pack(const std::string& path, Pack& p, std::string& err) {
     }
     std::vector<std::string> names;
     if (!maya::core::pack_shard_names(p.dir, names, err)) return false;
+    p.first = p.dir + "/../" + names[0];
     try {
         std::vector<std::unique_ptr<maya::GgufFile>> files;
         for (const std::string& n : names) files.push_back(std::make_unique<maya::GgufFile>(p.dir + "/../" + n));
@@ -159,18 +165,61 @@ struct Card {
     uint64_t ram = 0;                   // its share of the experts' copy in RAM
     uint64_t pinned = 0;                // the prompt path's own pinned RAM
     int part_kv = -1, part_index = -1, part_rings = -1;   // its parts in ModelSpec::state
+    int part_drafter = -1;              // ... the fourth ("drafter") part, on the card holding the NextN block
 };
 
-// The fixed part of a conversation on layers [l0, l1) (Glm5Model::host_part): the residual pair, each KDA layer's state
-// and conv history, each DSA layer's two indexer rings, the position mark.
-inline uint64_t fixed_bytes(const Geometry& g, int l0, int l1, int64_t ctx) {
+// The drafts a row a step the family serves (0: off): what the host asked for, on a pack carrying the NextN
+// block, capped at rows_max() - 1 - the engine's host_drafts clamp (rows_max() is 8 on the host's path,
+// glm_rows.cu's rows_max; SAGUARO_GLM_MULTI_MTP's larger cap is not run here, so this never exceeds the
+// engine's own cap and the two agree).
+inline int draft_width_of(const ModelConfig& cfg, const Geometry& g) {
+    if (!cfg.drafter || cfg.draft <= 0 || !g.has_drafter) return 0;
+    return std::min(cfg.draft, kStepRows - 1);
+}
+
+// The fixed part of a conversation on layers [l0, l1) (Glm5Model::host_part): the residual pair, each KDA layer's
+// state and conv history, each DSA layer's two indexer rings, the position mark.  With `drafts` a step's verify
+// window's record (the engine's host_drafts() on): each recurrent layer's states before the window and its window
+// rows' KDA inputs, and on the part holding the NextN block its two indexer rings and the window rows' trunk hidden
+// states - the same arithmetic the engine's host_part adds.
+inline uint64_t fixed_bytes(const Geometry& g, int l0, int l1, int64_t ctx, int drafts = 0) {
     const int64_t ring = std::min<int64_t>(ctx, kIndexRing);
     int64_t floats = (int64_t) 2 * g.hc * g.n_embd;
-    for (int il = l0; il < l1; ++il)
+    int n_kda = 0;
+    for (int il = l0; il < l1; ++il) {
         floats += g.head_kv[(size_t) il] == 0
                       ? (int64_t) g.d_inner() * g.kda_head_dim + (int64_t) 3 * g.d_inner() * (g.d_conv - 1)
                       : (int64_t) 2 * g.idx_key * ring;
+        n_kda += g.head_kv[(size_t) il] == 0;
+    }
+    if (drafts > 0) {
+        const int64_t W = 1 + drafts, DI = g.d_inner();
+        const int64_t run = DI * g.kda_head_dim + 3 * DI * (g.d_conv - 1);
+        const int64_t kin = W * (3 * DI + 2 * g.kda_head_dim + g.n_head);
+        if (n_kda > 0) floats += (int64_t) n_kda * (run + kin);
+        if (l1 == g.layers) floats += (int64_t) 2 * g.idx_key * ring + W * g.n_embd;
+    }
     return (uint64_t) floats * 4 + kStateMark;
+}
+
+// The verify window's and the drafts' working buffers on a card (Glm5Model::host_draft_alloc, glm_host.cu): the
+// window's rows - `rows` (rows_max()) at most, their residual pairs on the device, their embeddings and the
+// residual on its way to the next part pinned - and the commit's replay scratch on every card with KDA layers;
+// the card holding the NextN block (`block`) also the drafts' rows (`host_rows` slots), the chain's hidden state
+// and the cache rows' / draft steps' embeddings.  Booked against the pool's spare, before the conversations'
+// regions, as the program's mtpw_alloc's are.
+inline uint64_t draft_work_bytes(const Geometry& g, int64_t rows, int64_t host_rows, int width, bool kda,
+                                 bool block) {
+    const int64_t E = g.n_embd, hcE = (int64_t) g.hc * g.n_embd;
+    uint64_t b = (uint64_t) rows * 2 * (uint64_t) hcE * 4 + (uint64_t) rows * (uint64_t) E * 4 +
+                 (uint64_t) rows * (uint64_t) hcE * 4;
+    if (kda) b += 8ull * 5 * (uint64_t) g.d_inner() * 4;   // gf::kKdaLayers (glm_fast.hpp) x 5 x d_inner
+    if (block) {
+        const int64_t S = std::max<int64_t>(1, host_rows);
+        b += (uint64_t) S * (uint64_t) E * 4 * 3 + (uint64_t) S * (uint64_t) ((2 * E / 32) * 36) +
+             (uint64_t) width * (uint64_t) E * 4 + (uint64_t) E * 4;
+    }
+    return b;
 }
 
 // The route state of a batched step's grouped experts on a card (Glm5Model::win_alloc, 16 tokens, 32 pipelined slots).
@@ -240,6 +289,7 @@ inline int64_t context_of(const Geometry& g, int64_t max_context) {
 // else shared out by the cards' memory. Returns why it cannot, or "".
 inline std::string place(const ModelConfig& cfg, const Pack& p, std::vector<Card>& cards) {
     const Geometry& g = p.geometry;
+    const int drafts = draft_width_of(cfg, g);
     const std::vector<int> devs = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
     const int n = (int) devs.size();
     if (n > 16 || n > g.layers) return std::to_string(n) + " cards for " + std::to_string(g.layers) + " layers";
@@ -297,9 +347,18 @@ inline std::string place(const ModelConfig& cfg, const Pack& p, std::vector<Card
                 c.work += (uint64_t) (std::min(cfg.parallel, kStepRows) - 1) * kScratchSlots * c.slot +
                           group_window_bytes(g, c.l0, c.l1);
         }
-        c.fixed = fixed_bytes(g, c.l0, c.l1, ctx);
+        if (drafts > 0) {   // the verify window's and the drafts' working buffers (host_draft_alloc)
+            int kda = 0;
+            for (int il = c.l0; il < c.l1; ++il) kda += g.head_kv[(size_t) il] == 0;
+            c.work += draft_work_bytes(g, kStepRows, std::clamp<int64_t>(cfg.parallel, 1, kStepRows),
+                                       1 + drafts, kda > 0, i + 1 == n);
+        }
+        c.fixed = fixed_bytes(g, c.l0, c.l1, ctx, drafts);
         cards.push_back(c);
     }
+    if (drafts > 0 && !cards.empty() && cards.back().dsa == 0)
+        return "the NextN block's pooled keys ride in the last card's indexer part, and the last card holds no DSA "
+               "layer (give it one)";
     return {};
 }
 
@@ -363,23 +422,34 @@ inline PoolBytes pool_bytes(const ModelConfig& cfg, const Geometry& g, const Car
 }
 
 // The spec the host serves from: describe()'s with each card's state parts, the per-card report, and only the
-// abilities the family's Model has here (docs/design/GLM-ON-HOST.md lists the rest).
-inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards) {
+// abilities the family's Model has here (docs/design/GLM-ON-HOST.md lists the rest).  With `drafts` (the engine's
+// host_drafts() value the Model serves): the fourth ("drafter") part on the card holding the NextN block, the
+// block's pooled keys' run in that card's indexer part, and the drafts' cap.
+//
+// The K/V host tier IS declared (unit 5): the kv part is Tier::both - the Store's windowed part (model.hpp's
+// PartView: positions [0, split) in the host's pinned RAM, [split, split + vram.cells) in the card's VRAM; the
+// window slides only when the host runs one, StoreConfig::window_cells, and split is 0 without it - every cell in
+// VRAM, the path the engine took before the window).  The indexer's pooled keys stay in VRAM whole (the indexer
+// scores every completed pool a token - glm_rows.cu's dsa_score reads them all - so they are read from the card,
+// and at 128 bytes a position a layer they are an eighth of the latent rows); so do the drafter's rows (the NextN
+// block stands on the head card alone) and the rings.  caps.kv_host_tier follows the kv part, as describe() has it.
+inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards, int drafts = 0) {
     const Geometry& g = p.geometry;
     ModelSpec s = describe(g);
-    s.caps.read_beside = s.caps.layer_pause = s.caps.images = s.caps.kv_host_tier = false;
-    s.caps.drafts.clear();
+    s.caps.read_beside = s.caps.layer_pause = s.caps.images = false;
+    s.caps.drafts = drafts > 0 ? std::vector<DraftKind>{DraftKind::mtp} : std::vector<DraftKind>{};
     s.vision.reset();
     s.state.clear();
-    const auto part = [&](const char* name, const Card& c, uint64_t per_cell, uint64_t fixed) {
+    const auto part = [&](const char* name, const Card& c, uint64_t per_cell, uint64_t fixed, int blocks = -1,
+                          Tier tiers = Tier::vram) {
         StatePart x;
         x.name = cards.size() == 1 ? name : std::string(name) + "." + std::to_string(&c - cards.data());
-        x.tiers = Tier::vram;
+        x.tiers = tiers;
         x.bytes_per_cell = per_cell;
         x.fixed_bytes = fixed;
         x.layers = LayerRange{c.l0, c.l1};
         x.dev = c.dev;
-        x.blocks = per_cell > 0 ? c.dsa : 1;
+        x.blocks = blocks > 0 ? blocks : (per_cell > 0 ? c.dsa : 1);
         s.state.push_back(x);
         return (int) s.state.size() - 1;
     };
@@ -387,11 +457,17 @@ inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards) {
     pl.layout = cards.size() == 1 ? "single" : "layer-split";
     for (size_t i = 0; i < cards.size(); ++i) {
         Card& c = cards[i];
+        // the card holding the NextN block (the last): its pooled keys ride in the indexer part's run past the
+        // trunk's (glm_host.cu's host_open), one run more than the card's DSA layers
+        const bool last = drafts > 0 && i + 1 == cards.size();
         if (c.dsa > 0) {
-            c.part_kv = part("kv", c, (uint64_t) c.dsa * kv_row_bytes(g), 0);
-            c.part_index = part("indexer", c, (uint64_t) c.dsa * pool_row_bytes(g), 0);
+            c.part_kv = part("kv", c, (uint64_t) c.dsa * kv_row_bytes(g), 0, -1, Tier::both);
+            const int runs = c.dsa + (last ? 1 : 0);
+            c.part_index = part("indexer", c, (uint64_t) runs * pool_row_bytes(g), 0, runs);
         }
         c.part_rings = part("rings", c, 0, c.fixed);
+        // the fourth part: the NextN block's own latent rows, one a position (glm_spec.hpp's "drafter")
+        if (last) c.part_drafter = part("drafter", c, kv_row_bytes(g), 0, 1);
         DevicePlace d;
         d.dev = c.dev;
         d.role = "stage " + std::to_string(i) + " layers " + std::to_string(c.l0) + "-" + std::to_string(c.l1 - 1);
@@ -438,7 +514,24 @@ inline ModelSpec describe_config_on(const ModelConfig& cfg, const maya::platform
             const maya::platform::HostRamFigure ram = maya::platform::host_ram_to_size_from(paths);
             book_prompt_ram(p.geometry, cards, ram.bytes);
             share_ram_tier(p, cards, ram_tier_bytes(p, cards, ctx, ram.bytes));
-            ModelSpec s = describe_placed(p, cards);
+            ModelSpec s = describe_placed(p, cards, draft_width_of(cfg, p.geometry));
+            // unit 6 (glm-pictures-144): the picture tower - the external vision-glm program over the config's
+            // mmproj (glm_tower.hpp's GlmTower).  The fact is the config's, not the pack's: the tower is the
+            // separate mmproj file (families/glm.py's VISION; unit 1 left Geometry::vision false for it), so
+            // the config naming it is what serves the fact - describe()'s g.vision path stays for a pack that
+            // carries its own tower.  The host's picture step books the loan (host_plan.hpp's picture_facts
+            // keeps it while the mmproj is named and the tower serves; a tower the config keeps off cards
+            // serves on the CPU with no loan, the seat's contract's other half).
+            if (!cfg.mmproj.empty()) {
+                const VisionTuning t = vision_tuning_of(cfg);
+                VisionSpec v;
+                v.peak_bytes = t.gpu ? kVisionLoanEstimate : 0;
+                v.tokens_per_picture = t.max_tokens;
+                v.served = true;    // GlmTower reads them, on the card when the config lets it and the room is there
+                v.on_card = t.gpu;
+                s.vision = v;
+                s.caps.images = true;
+            }
             if (!ram.known) s.placement->notes.push_back(kRamUnknownNote);
             if (cfg.topology.devices.size() == cards.size())
                 for (size_t i = 0; i < cards.size(); ++i) s.placement->devices[i].numa = cfg.topology.devices[i].numa_node;

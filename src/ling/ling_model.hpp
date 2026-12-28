@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -26,8 +27,20 @@
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
+#include "saguaro/mem/backend.hpp"
+
+namespace saguaro::mem {
+struct HostBook;   // (the host's RAM book: its ledger and its free RAM - model.hpp's BindInput::ram)
+}
+
+namespace saguaro::experts {
+class Residency;   // (the shared residency policy: where each expert lives - unit 3 step 3's give-way / take-back)
+}
 
 namespace ling {
+
+// The experts' tiers on the shared expert code (ling_expert_tier.hpp); the engine's half is unit 3's.
+class HostExpertTier;
 
 // Recoverable request-scoped routing/input error (fails the request, engine stays alive).
 struct RouteError : public std::runtime_error {
@@ -91,7 +104,18 @@ struct Options {
     // the engine allocates and reserves none.  prefill_chunk is then taken as given (the host's plan priced it).
     bool host_state = false;
     int host_rows = 1;                       // recorded steps kept, one set a bound state
+    // (ling-batch-144 step 1) The most rows a step holds (the host's parallel): with it (> 1) the window buffers
+    // hold host_step_rows x kMaxWin tokens and a step of several rows runs in one forward (step_rows) - each row's
+    // attention on its own state, every layer's expert work grouped over all the rows' tokens.  0: as before,
+    // one row a step (the buffers at kMaxWin).
+    int host_step_rows = 0;
     std::vector<double> host_pool_bytes;     // the expert pool per GPU, in bytes (< 0: every expert of its layers)
+    // The host's RAM book (model.hpp's BindInput::ram; null: the engine reads the machine's own): the experts'
+    // RAM store's bytes are noted in its ledger and clamped by its free RAM less the conversations' promises.
+    const saguaro::mem::HostBook* host_book = nullptr;
+    // The drafter's block on the host: the experts of blk.<n_layers> kept in VRAM on the card that carries it, out of
+    // that card's booked pool (the family books them in the plan; -1: none of the block's experts stay on a card).
+    int host_mtp_slots = -1;
 };
 
 struct TierStats {
@@ -208,29 +232,51 @@ public:
 
     // ---- the model host's seat (Options::host_state) ----
     // One conversation's state as the host holds it, per trunk layer: an MLA layer's rows or a KDA layer's states.
+    // With a drafter (mtp_lat / mtp_k_pe / mtp_hring) the MTP block's own K/V and its ring of hidden rows too.
     struct HostState {
         std::vector<void*> lat;
         std::vector<uint16_t*> k_pe;
         std::vector<float*> state, conv;
+        void* mtp_lat = nullptr;        // the block's lat rows (null: the family declared no drafter)
+        uint16_t* mtp_k_pe = nullptr;
+        float* mtp_hring = nullptr;
         bool operator==(const HostState&) const = default;
     };
     // The next call reads and writes this state: positions [pos, end), the stored rows [0, pos) at rope `level` (0 plain,
     // 1 YaRN).  Rows at the YaRN level go back to the plain one when the call ends within the trained context.
     void host_bind(const HostState& h, int64_t pos, int64_t end, int level);
+    // (ling-batch-144 step 1) A step of several rows in one forward: every row's own state bound for the call -
+    // row r's positions [pos[r], end[r]), the one rope level the call runs at.  Every row must stand at its own
+    // level and no row may turn its stored rows (host_turns_rows false for every row): the engine's rope level is
+    // one a call, so a turning or a mixed step is the family's to run a row at a time.  Throws on anything else.
+    // One row binds as host_bind does (its recorded step set with it), so step_rows() may take the single-row path.
+    void host_bind_rows(std::span<const HostState> rows, std::span<const int64_t> pos, std::span<const int64_t> end,
+                        int level);
+    // The drafter's bookkeeping as one conversation's: the positions its K/V stands at and the accepted tokens of
+    // those rows.  `book` takes the bound conversation's and gives its own - a swap, as conv_bind does for the
+    // trunk's host-side parts (the family keeps one a conversation; ling-draft-144 step 3).
+    struct MtpBook {
+        int done = 0;
+        std::vector<int> tokens;
+    };
+    void host_mtp_swap(MtpBook& book);
     // Whether the call bound by host_bind turns stored rows to the other level (a call that fails half way leaves them mixed).
     bool host_turns_rows(int64_t pos, int64_t end, int level) const;
     void host_sync();                               // the state's writes are done on every card (the host may move it)
     size_t host_give_way(int dev, size_t bytes);    // the expert pool gives room back; the bytes freed
     size_t host_take_back(int dev, size_t bytes);   // the pool grows again, at most to its size at the load; the bytes taken
+    // The experts' RAM tier (the shared store, unit 3): gives `bytes` back, coldest first (the host's give-way
+    // rank 5 - chats and other programs take the RAM); at a quiet point what went back is read in again, on its
+    // own thread.  host_ram_bytes / host_cache_bytes: what the tiers hold (the host's expert_ram_held and its
+    // cache's line).
+    size_t host_give_ram(size_t bytes);
+    void host_quiet();
+    uint64_t host_cache_bytes() const;
     // The host's stop flag: a read of several blocks ends at a block's end on every card, host_read() tokens in.
     void host_stop(const std::atomic<bool>* flag) { host_stop_ = flag; }
     int host_read() const { return host_read_; }    // the tokens the last prefill() read
     uint64_t host_pinned_bytes(int gi) const { return gpus_[(size_t) gi].host_total; }   // its pinned buffers beside the experts
-    uint64_t host_ram_bytes() const {               // the experts' copies in RAM
-        uint64_t n = 0;
-        for (const Layer& l : layers_) n += l.host_bytes;
-        return n;
-    }
+    uint64_t host_ram_bytes() const;                // the experts' copies in RAM (host_state: the store's)
     uint64_t host_dev_bytes(int gi) const {         // what the engine allocated on a card, its expert pool with it
         const Gpu& g = gpus_[(size_t) gi];
         return g.dev_total + (elastic_kv_ ? g.vram_pool_bytes : 0);
@@ -246,13 +292,44 @@ public:
 
     static constexpr int kMaxWin = 4;
     const float* step_window(const int* tokens, int W, int pos0);
-    void commit_window(int n_accept, int W, int pos0, const int* tokens);
+    // (ling-batch-144 step 1) One forward for a step of R rows x W cells, the rows bound by host_bind_rows:
+    // the tokens row major (row r's cells at tokens + r * W, at positions pos[r] + c).  R == 1 runs the
+    // single-row path (step / step_window, the recorded steps with it); R > 1 the multi-row forward - every
+    // row's attention on its own state (the window kernels, a row at a time within the forward), every layer's
+    // expert work grouped over all the rows' tokens (the window path's own grouping, W = R x W cells).  No row
+    // sees another's state; a row's cells are causal among themselves only, as the host's Step is.  Returns the
+    // head card's logits, R x W rows of vocab.
+    const float* step_rows(const int* tokens, int R, int W);
+    // `slot` (ling-batch-144 step 1): >= 0 the row's scratch of the last multi-row step - its KDA window's q/k/v
+    // and the rec's inputs stand in the row's region until keep(), and the rec is ran again for the row's state
+    // before the commit.  -1 (the default): the single-row path's, exactly as before.
+    void commit_window(int n_accept, int W, int pos0, const int* tokens, int slot = -1);
 
     // Propose up to max_k draft tokens using blk.42 MTP with per-token floor + cumulative confidence cut.
     // Optionally outputs full draft distributions (for exact Leviathan rejection sampling when temp > 0).
     void mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::vector<int>& drafts,
                    std::vector<float>& confs, float floor0 = 0.0f, float cum_min = 0.0f,
                    std::vector<std::vector<float>>* draft_logits_out = nullptr);
+
+    // (ling-batch-144 step 2) The MTP block's drafts for several rows in one call - the shared step's draft phase
+    // through the same path: each row's own MTP state and book (the row's mtp_lat / mtp_k_pe / mtp_hring as
+    // host_bind_rows bound them and the family's MtpBook, swapped in and out for the row's turn), the catch-up over
+    // the ring and the draft loop mtp_draft()'s own, per row.  A row whose base_pos is past its book or whose K/V
+    // regions are short drafts nothing (0 drafts for it); the others go on.  Per row: the drafts and their
+    // probabilities, in the request's order.
+    struct DraftRowReq {
+        void* mtp_lat = nullptr;        // the row's MTP block lat rows (null: the row drafts nothing)
+        uint16_t* mtp_k_pe = nullptr;
+        float* mtp_hring = nullptr;
+        MtpBook* book = nullptr;        // the row's bookkeeping (swapped in for the row's turn)
+        int base_tok = 0;               // the anchor (the last sampled token, not yet in the row's state)
+        int base_pos = 0;               // its position
+        int max_k = 0;
+        int level = 0;                  // the row's stored rows' rope level (the call runs the block at it)
+        int64_t kv_cells = 0;           // the row's K/V regions' cells (the room check mtp_draft_rows makes)
+    };
+    void mtp_draft_rows(std::span<const DraftRowReq> reqs, std::vector<std::vector<int>>& drafts,
+                        std::vector<std::vector<float>>& confs);
 
     int argmax_logits(const float* logits_dev);
     void argmax_rows(const float* logits_dev, int W, int* out_ids);
@@ -275,6 +352,7 @@ private:
 
     struct Layer {
         int dev_idx = 0;
+        int il = -1;          // the model's layer index (the experts' layout's layer is il - n_dense_lead)
         bool kda = false;
         int kvr_slot = -1;      // this layer's place in its GPU's kept K/V tiles (prompt only; -1 = none)
         int kvr_filled = 0;     // kept tiles written so far in this prompt
@@ -326,6 +404,7 @@ private:
         uint8_t* host_blobs = nullptr;
         size_t host_bytes = 0;
         bool host_pinned = false;
+        bool tier_pinned = false;                 // (host_state: the store's copies are pinned, fl.hptr names them)
         bool host_registered = false;
         bool host_nohuge = false;
         int n_res = 0;
@@ -557,6 +636,11 @@ private:
     sys::RestoreExpect restore_expect_;
     std::unique_ptr<hy4::Lane> lane_;
     std::vector<std::unique_ptr<sys::DirectGgufReader>> ssd_readers_;   // one a shard
+    float* mtp_rd_ = nullptr;   // (host_state: the drafter's rows of a prompt read, mtp_rd_rows_ of them)
+    int mtp_rd_rows_ = 0;
+    std::unique_ptr<saguaro::mem::Backend> tier_pins_;   // (the tiers' pinned memory; outlives tier_)
+    std::unique_ptr<HostExpertTier> tier_;   // (host_state: the experts' tiers on the shared expert code)
+    std::unique_ptr<saguaro::experts::Residency> res_;   // (host_state: the pool's give-way / take-back decided by the shared policy, unit 3 step 3)
     std::vector<Gpu> gpus_;
     std::vector<std::vector<bool>> p2p_mat_;
     std::vector<Layer> layers_;
@@ -579,6 +663,8 @@ private:
     int prefill_block_ = 0;
     bool mtp_loaded_ = false;
     MtpWeights mtp_;
+    size_t mtp_blob_ = 0;        // one routed expert of the MTP block (priced before the pool is split)
+    size_t mtp_pool_slots_ = 0;  // of them the host's plan keeps on the block's card
     bool any_host_unpinned_ = false;
     std::vector<std::string> vocab_tokens_;
     // (the fetch/admit counters: the 2-GPU pipelined prefill's stage_worker threads - one a GPU - all fetch and
@@ -650,6 +736,15 @@ private:
     std::vector<HostState> host_sets_;   // host_state: whose pointers each recorded step set holds, and when last bound
     std::vector<uint64_t> host_used_;
     uint64_t host_clock_ = 0;
+    // (ling-batch-144 step 1) The multi-row binding of the call under way (host_bind_rows / step_rows): the rows'
+    // states, positions and the call's rope level.  Empty between calls; a single-row call binds as host_bind does
+    // and leaves this empty.
+    std::vector<HostState> rows_states_;
+    std::vector<int64_t> rows_pos_, rows_end_;
+    int rows_R_ = 0;
+    int rows_W_ = 0;
+    int rows_level_ = 0;
+    int win_cap_ = kMaxWin;   // the window buffers' tokens (host_step_rows x kMaxWin with the multi-row seat)
     const std::atomic<bool>* host_stop_ = nullptr;
     int host_read_ = 0;
     void conv_init();   // load: the extra conversations' KDA buffers / drafter rings (the reservation itself
@@ -667,10 +762,14 @@ private:
     size_t kv_drop_conv(Gpu& gp, int conv);       // kv-priority: a parked conversation's trunk span gives way (the
                                                   //  drafter pair is kept - it has no restore point); records the eviction
     void kv_conv_advance(int64_t tok_end);       // every entry that writes cache rows: back, raise rope, track hi
+    int tables_from_card(Gpu& gp);
+    void seed_residency();
+    void residency_from_card(Gpu& gp);
     size_t pool_give_gpu(Gpu& gp, size_t need_b);   // unback expert-slot granules (host/SSD copies exist); graphs off
     bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
     static void graph_set_drop(Gpu::GraphSet& gs);
     size_t pool_take_gpu(Gpu& gp, size_t room);   // pool_give_gpu's way back
+    friend class PoolMover;   // (unit 3 step 3: the expert pool as experts::Residency's Mover - ling_model.cu)
     void graphs_off(Gpu& gp);                    // n_res is baked into captured launches - recapture next step
     void rope_apply_level(Gpu& gp, cudaStream_t s);  // write the current RopeLevel to gp.d_rope on s
     void rope_raise();                           // crossing: re-rotate the live rows, then level 1 everywhere
@@ -689,11 +788,28 @@ private:
     void transfer_bytes(int g_from, int g_to, const void* p_src, void* p_dst, size_t bytes);
 
     void decode_segment(int gi, bool capture_safe);
-    void kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
-    void mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x);
+    // (ling-batch-144 step 1) One row's slice of a multi-row window step: the row's cells' offset in the step's
+    // token-major buffers, its own d_step block, and the scratch that stands until keep() (its KDA window's
+    // q/k/v and the rec's inputs, its conv tail's backup, its MLA split-attention part).  Null: the single-row
+    // path's own buffers, exactly as before.
+    struct WinRow {
+        int off = 0;                // the row's first cell in the step (r * W)
+        const int* d_step = nullptr;   // the row's kStepInts block (set_step_win wrote it)
+        float* kda_buf = nullptr;      // the row's w_kda_buf region (null: l.w_kda_buf)
+        float* conv_bak = nullptr;     // the row's conv tail backup (null: l.conv_bak)
+        float* qc = nullptr;           // the row's rec q scratch (null: gp.qc + off * DI)
+        float* g2 = nullptr;           // the row's rec gate scratch (null: gp.g2 + off * DI)
+        float* part = nullptr;         // the row's MLA part region (null: gp.mla_part)
+    };
+    void kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x, const WinRow* row = nullptr);
+    void mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x, const WinRow* row = nullptr);
     void ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false);
-    void ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false);
+    // `rows` (ling-batch-144 step 1): > 1 the W tokens are that many rows' windows and the CPU lane's route packs
+    // go per row (W = rows x width); 0: one window, exactly as before.
+    void ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial = false,
+                            int rows = 0);
     void decode_segment_win(int gi, int W, bool capture_safe);
+    void decode_segment_rows(int gi, int R, int W);   // (ling-batch-144 step 1) the multi-row forward's one card
     void kda_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
     void mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
     void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);

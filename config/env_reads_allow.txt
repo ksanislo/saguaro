@@ -26,6 +26,7 @@ engines/qfn/include/saguaro_qfn/core/geometry_table.hpp	SAGUARO_QWEN4_PATH
 engines/qfn/include/saguaro_qfn/core/kv_elastic_vram.hpp	SAGUARO_KV_ELASTIC_VRAM
 engines/qfn/include/saguaro_qfn/core/kv_elastic_vram.hpp	SAGUARO_KV_ELASTIC_VRAM_LOG_S
 engines/qfn/include/saguaro_qfn/core/kv_elastic_vram.hpp	SAGUARO_KV_ELASTIC_VRAM_STEP
+engines/qfn/include/saguaro_qfn/core/mmq_load_notes.hpp	SAGUARO_DENSE_MMQ
 engines/qfn/include/saguaro_qfn/core/pin_budget.hpp	SAGUARO_PIN_RESERVE_MIB
 engines/qfn/include/saguaro_qfn/core/pin_budget.hpp	SAGUARO_TEST_PIN_BUDGET_MIB
 engines/qfn/include/saguaro_qfn/core/pin_budget.hpp	SAGUARO_TEST_PIN_LEFT_KIB
@@ -923,6 +924,7 @@ models/qfn/qfn_prompt.cpp	SAGUARO_STAGE_SERVE
 models/qfn/qfn_prompt.cpp	SAGUARO_TEST_PINNED_SHARE
 models/qfn/qfn_read.cpp	SAGUARO_FAST_LANE
 models/qfn/qfn_read.cpp	SAGUARO_PLE_GATHER_PIECE
+models/qfn/qfn_read.cpp	SAGUARO_READ_STOP_LAYER
 models/qfn/qfn_read.cpp	SAGUARO_READ_TURNS
 models/qfn/qfn_resident.cpp	SAGUARO_KEEP_MAPPING
 models/qfn/qfn_resident.cpp	SAGUARO_KV_HOST_ELASTIC
@@ -953,12 +955,14 @@ saguaro.py	SAGUARO_GLM_DFLASH_TEST
 saguaro.py	SAGUARO_GLM_RAM_HEADROOM_GB
 saguaro.py	SAGUARO_HIP_ALLOW_ROCM6
 saguaro.py	SAGUARO_IK2_KV
+saguaro.py	SAGUARO_INSTALL_LOCK_PATH
 saguaro.py	SAGUARO_METAL_ARENA_GB
 saguaro.py	SAGUARO_NO_BROWSER
 saguaro.py	SAGUARO_SH
 saguaro.py	SAGUARO_UPDATE_REEXEC
 serve/admin.py	SAGUARO_MOCK_RELOAD_S
 serve/admin.py	SAGUARO_RESTART_ON_UPDATE
+serve/families/ik2.py	SAGUARO_IK2_SLOT_DIR
 serve/frontend.py	SAGUARO_DS4_KEEP_THINKING
 serve/httpserver.py	SAGUARO_HTTP_BACKLOG
 serve/lifeline.py	SAGUARO_LIFELINE
@@ -1021,6 +1025,7 @@ serve/server.py	SAGUARO_REQUEST_QUIET_S
 serve/server.py	SAGUARO_REQUEST_TIMEOUT_S
 serve/server.py	SAGUARO_RESERVE_RESTARTED
 serve/server.py	SAGUARO_RESTART_ON_UPDATE
+serve/server.py	SAGUARO_SERVER_HEAP_TRIM
 serve/server.py	SAGUARO_SERVER_LOG
 serve/server.py	SAGUARO_START_RETRY_S
 serve/server.py	SAGUARO_SUPERVISOR
@@ -1589,6 +1594,7 @@ src/ds4/ds4_model.cu	SAGUARO_DS4_HELPER_GB
 src/ds4/ds4_model.cu	SAGUARO_DS4_HELPER_SHARED
 src/ds4/ds4_model.cu	SAGUARO_DS4_HIP_PEER_AR
 src/ds4/ds4_model.cu	SAGUARO_DS4_HOST_FREE
+src/ds4/ds4_model.cu	SAGUARO_DS4_HOST_GIVE_WAY
 src/ds4/ds4_model.cu	SAGUARO_DS4_INDEX_CHECK
 src/ds4/ds4_model.cu	SAGUARO_DS4_INPLACE_TRIM_GB
 src/ds4/ds4_model.cu	SAGUARO_DS4_INPLACE_TRIM_MS
@@ -2014,6 +2020,8 @@ src/ik2/ik2_main.cu	SAGUARO_IK2_GRP
 src/ik2/ik2_main.cu	SAGUARO_IK2_HEADROOM_MB
 src/ik2/ik2_main.cu	SAGUARO_IK2_HFETCH
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST
+src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_DRIVE
+src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_GIVE
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_STAGE
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOT
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOT_FILE
@@ -2290,6 +2298,8 @@ tools/card_tests/test_batch_stamp.py	SAGUARO_TEST_EXE
 tools/card_tests/test_host_grow_edge.py	SAGUARO_TEST_EXE
 tools/card_tests/test_port_batch.py	SAGUARO_ONE
 tools/check_non_linux.py	SAGUARO_GGML_DIR
+tools/check_tests_leave_nothing.py	SAGUARO_TEST_BUILD_QFN
+tools/check_tests_leave_nothing.py	SAGUARO_TEST_BUILD_TOP
 tools/ds4/concurrent_check.py	SAGUARO_API_KEY
 tools/gate/g0.py	SAGUARO_G0_KERNEL_CMD
 tools/gate/run.py	SAGUARO_CLOCK_CMD

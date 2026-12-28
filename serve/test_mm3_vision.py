@@ -1,4 +1,5 @@
 """serve/mm3_vision.py: the resize (the model's image_processor.py smart_resize), the spans and the GENI file."""
+import shutil
 import struct
 import tempfile
 import unittest
@@ -34,7 +35,9 @@ class SmartResize(unittest.TestCase):
 class Spans(unittest.TestCase):
     def setUp(self):
         self.g = V.Geometry()
-        self.v = V.Vision(self.g, Path(tempfile.mkdtemp()), lambda s: b"")
+        self.wd = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.wd, ignore_errors=True)
+        self.v = V.Vision(self.g, self.wd, lambda s: b"")
         self.pics = [V.Picture(b"\0" * (56 * 84 * 3), 84, 56, 2 * 3), V.Picture(b"\1" * (28 * 28 * 3), 28, 28, 1)]
 
     def test_expand(self):

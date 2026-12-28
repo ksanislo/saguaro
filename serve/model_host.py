@@ -235,12 +235,18 @@ def _sampling_kv(sampling: dict, stop_ids) -> dict:
             kv["top_k"] = tk if 1 <= tk <= 64 else 64
     pens = {"repetition_penalty": "penalty_repeat", "frequency_penalty": "penalty_freq",
             "presence_penalty": "penalty_present"}
+    # penalty_last_n=0 is llama.cpp's "no penalties at all" (docs/SETTINGS.md's Repetition penalties), and the line
+    # driver sends no penalty key for it (StrataEngine.penalty_keys, serve/server.py): this table sends none either,
+    # so the same request gets the same answer on the host as on the engine (ling-server-144 step 2)
+    n0 = sampling.get("penalty_last_n")
+    no_pen = isinstance(n0, int) and not isinstance(n0, bool) and n0 == 0
     on = False
-    for k, w in pens.items():
-        v = sampling.get(k)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != (1.0 if k == "repetition_penalty" else 0.0):
-            kv[w] = float(v)
-            on = True
+    if not no_pen:
+        for k, w in pens.items():
+            v = sampling.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != (1.0 if k == "repetition_penalty" else 0.0):
+                kv[w] = float(v)
+                on = True
     if on:
         n = sampling.get("penalty_last_n")
         if isinstance(n, int) and not isinstance(n, bool) and n > 0:
@@ -304,6 +310,10 @@ class ModelHostEngine:
         self.args = known_args(self.args, env)
         self.stop_ids = [int(s) for s in stop_ids]
         self.picture_limits = dict(cfg.get("picture_limits") or {})   # (a family whose pictures the server resizes to a limit)
+        # (ik2-pictures-144: the tower's mmproj file - the family's server-side preprocessor reads the picture
+        # geometry from it (serve/families/ik2_vision.py); empty for a family whose tower needs no server-side
+        # geometry, as the host's config names none)
+        self.mmproj = str(cfg.get("mmproj") or "")
         self.log_path, self.env = log_path, env
         # (what the server's card check asks before a start: what this command line keeps on each card)
         self.spawn = (self.args[0], self.args[1:], None, log_path, env)

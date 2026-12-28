@@ -30,6 +30,7 @@ namespace {
 struct Lib {
     bool ok = false;
     saguaro_kq_run_fn run = nullptr;
+    saguaro_kq_sm61_run_fn sm61_run = nullptr;
     // SAGUARO_MMQ_DIRECT=1: saguaro_kq_tab, opened with this library (null: no pointer table for these types)
     saguaro_kq_tab_has_fn tab_has = nullptr;
     saguaro_kq_tab_run_fn tab_run = nullptr;
@@ -128,7 +129,8 @@ Lib open_lib() {
     const auto abi = (saguaro_kq_abi_fn) sym(h, "saguaro_kq_abi");
     const auto init = (saguaro_kq_init_fn) sym(h, "saguaro_kq_init");
     L.run = (saguaro_kq_run_fn) sym(h, "saguaro_kq_run");
-    if (abi == nullptr || init == nullptr || L.run == nullptr || abi() / 100000 != STRATA_KQ_ABI_VERSION ||
+    L.sm61_run = (saguaro_kq_sm61_run_fn) sym(h, "saguaro_kq_sm61_run");
+    if (abi == nullptr || init == nullptr || L.run == nullptr || L.sm61_run == nullptr || abi() / 100000 != STRATA_KQ_ABI_VERSION ||
         abi() % 100000 != abi_args_size()) {
         std::fprintf(stderr, "saguaro: K-quant prompt kernels: %s is from another engine version - these experts take "
                              "the FP16 prompt path\n", path.c_str());
@@ -177,6 +179,12 @@ int run(int type, const void* args, void* stream) {
     int dev = 0;
     cudaGetDevice(&dev);
     return lib().ok ? lib().run(dev, type, args, stream) : -1;
+}
+
+int sm61_run(const Product& product, void* stream) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return available() ? lib().sm61_run(dev, &product, stream) : -1;
 }
 
 bool tab_has(int type) { return available() && lib().tab_has != nullptr && lib().tab_has(type) != 0; }

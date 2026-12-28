@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -1334,12 +1335,38 @@ void cases(bool device) {
         std::fprintf(stderr, "[%s] host_pictures_test: all checks passed\n", g_seat);
 }
 
+// (mm3-joined-144 step 1) the engine is driven by one thread: a picture chat - its encode held on the encoder
+// thread so it overlaps the decode - beside text chats decoding with drafts.  Every prefill, decode, read and
+// propose comes from one thread: the premise the engine's ordering assumes (src/mm3/mm3_model.cu's chunk_ -
+// the feeds and the taps buffer are ordered by stream order, enqueued from that one thread).
+void engine_threads_case(bool device) {
+    g_seat = device ? "device seat, one thread drives the engine" : "host seat, one thread drives the engine";
+    Rig r(device, "toy-slow-pic", 3, 2);   // "slow": a decode step takes a moment; "pic": the tower and its encode thread
+    r.tower()->hold_ms = 60;
+    const std::string blob = tmp_name("threads");
+    write_img1(blob, {solid(10, 77)});
+    const auto prompt = pic_prompt(prompt_of(1, 10), 4, prompt_of(2, 5));
+    r.submit(0, prompt, 20, blob);
+    r.submit(1, prompt_of(20, 10), 20);
+    r.submit(2, prompt_of(30, 10), 20);
+    r.run();
+    CHECK(r.tower()->encodes() >= 1);   // the picture's encode ran (on the encoder thread)
+    const auto th = toy::call_threads_of(*r.model);
+    CHECK(th.size() > 30);   // the run really drove the engine: reads, steps, drafts
+    CHECK(std::adjacent_find(th.begin(), th.end(),
+                             [](const std::thread::id& a, const std::thread::id& b) { return a != b; }) == th.end());
+    CHECK(r.ev.s[0].finish == "length" && r.ev.s[1].finish == "length" && r.ev.s[2].finish == "length");
+    std::filesystem::remove(blob);
+}
+
 }  // namespace
 
 int main() {
     toy::register_toy();
     cases(false);
     cases(true);
+    engine_threads_case(false);
+    engine_threads_case(true);
     if (g_fail) {
         std::fprintf(stderr, "host_pictures_test: %d FAILURES\n", g_fail);
         return 1;

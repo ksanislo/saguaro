@@ -1,5 +1,7 @@
 // models/ik2/tests/ik2_hosted_call_test.cpp - the calls between the host's thread and the hosted engine's: a call that
-// throws ends in an error and not in a wait, on every thread that waits; a read's stop flag. No GPU.
+// throws ends in an error and not in a wait, on every thread that waits; a read's stop flag; a call inside the
+// conversation's last verify window (ik2_host.hpp's window_open, the Row contract every path runs by). No GPU.
+#include "../../../src/ik2/ik2_host.hpp"
 #include "../../../src/ik2/ik2_hosted_call.hpp"
 
 #include <chrono>
@@ -82,6 +84,14 @@ int main() {
     expect(ik2::host::in_passes(5, 2, &stop, [&](int, int, bool) { stop = true; }) == 2, "stopped after a pass");
     expect(ik2::host::in_passes(5, 2, &stop, pass) == 0 && at.empty(), "stopped before the first");
     expect(ik2::host::in_passes(1, 2, nullptr, pass) == 1, "no flag");
+    // (ik2-joined, item 1 / the stale-window fix: a call whose pos falls inside the conversation's last verify window
+    //  continues it - the engine rolls the convs back to pos first, on every path the call runs (ik2_host.hpp's Row
+    //  contract).  The width-1 and shared-step paths ran no rollback before: a step between two windows read the
+    //  rejected tail's conv history.)
+    expect(ik2::host::window_open(100, 4, 100) && ik2::host::window_open(100, 4, 103), "a position inside the window");
+    expect(!ik2::host::window_open(100, 4, 104) && !ik2::host::window_open(100, 4, 99), "... and one outside it");
+    expect(!ik2::host::window_open(-1, 0, 0) && !ik2::host::window_open(100, 0, 100) && !ik2::host::window_open(-1, 4, 3),
+           "no window: win_base -1 or win_n 0");
     std::printf("ik2_hosted_call_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

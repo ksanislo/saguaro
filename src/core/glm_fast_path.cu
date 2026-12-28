@@ -1771,6 +1771,16 @@ bool Glm5Model::fast_setup(std::string& err) {
             if (ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT) mtp_draft_setup(false);
         }
     }
+    // the host's verify windows and the NextN block's drafts (host_drafts(), glm_host.cu): the commit's replay
+    // scratch and the window's / the drafts' working buffers on every part, and on the part with the block its cache
+    // rows' buffers and the draft head's rows - the host feeds the drafts (no token_embd on the device)
+    if (host_state_ && host_drafts_ > 0 && !dflash_on_) {
+        if (mtp_il_ >= 0 && l1_ == g_.n_layers) {
+            if (!mtp_cache_setup(err)) return false;
+            mtp_draft_setup(false);
+        }
+        if (!host_draft_alloc(err)) return false;
+    }
     if (mtp_il_ >= 0 && F->mtp_dv == 0 && F->mtp_emb_h == nullptr &&
         ws_map_.find("output.weight") != ws_map_.end() &&
         ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT) {

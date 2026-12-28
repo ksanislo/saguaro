@@ -11,17 +11,29 @@
 //                          (RowLevel).  Per cell and not in meta, as a rollback takes meta back but not the rows; named
 //                          for the context, as the YaRN factor is context / trained context
 //   meta        fixed      host: the positions the recurrent state stands at (StateMeta)
+//
+// With a drafter (the pack carries the MTP block, the config wants one and the head card has room for it) three more
+// parts, on the block's card - the last of the split, where the engine loads it (ling-draft-144 step 1):
+//   mtp_lat     per cell   the MTP block's own lat rows - one run a cell, strided by absolute position as the
+//                          engine writes them (src/ling/ling_kernels.cu: lat + p * lat_row_bytes)
+//   mtp_kpe     per cell   the MTP block's own k_pe rows - one run a cell, strided by absolute position the same
+//                          way (k_pe + p * n_rot); the block's K/V is two parts, not one interleaved cell, because
+//                          the engine indexes each as its own contiguous array (REVIEW-RESULT finding 2)
+//   mtp_h       fixed      the ring of hidden rows its step reads (kMtpRing rows of n_embd floats), a chat's own
 #pragma once
 
 #include "ling_gguf.hpp"
 #include "ling_host_seam.hpp"
+#include "ling_expert_tier.hpp"   // (unit 3: the experts' tiers - the drive's read cache's one figure)
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,13 +44,48 @@ inline constexpr const char* kFamily = "ling";
 inline constexpr const char* kArchitecture = "bailingmoe3";
 inline constexpr int kWindow = 4;          // ling::Model::kMaxWin: its buffers hold a window of four
 inline constexpr int kPrefillBatch = 32;   // ling::Model::kPfBatch: experts a prompt stage buffer holds
+
+// (ling-batch-144) The shared step's switch (ref/RULES.md: every change behind its own switch, OFF until
+// measured): SAGUARO_LING_SHARED_STEP - a step of several rows runs in one forward (the engine's host_bind_rows /
+// step_rows: every row's attention on its own state, every layer's expert work grouped over all the rows'
+// tokens); unset or 0: the rows run one after another, as before.  The engine allocates the multi-row buffers and
+// the plan books them with it on - describe and bind read the same switch in the same process.
+inline bool shared_step_on() {
+    const char* e = std::getenv("SAGUARO_LING_SHARED_STEP");
+    return e != nullptr && e[0] != '0';
+}
+
+// (ling-batch-144 step 3) The host's turn figure for reads beside answers (Model::read_turn_ms): a read call of
+// about this many milliseconds' tokens, then decoding of its own time (host_main's rule: beside_ms, decode_share
+// 1, beside_least 1024).  0 (the default): the host's own share - reads and answers take turns as the loop does
+// them.  The engine binds one state a call, so a read and a step cannot run at once: the family says so
+// (reads_beside() stays false) and gives the host its figure.
+inline double read_turn_ms_env() {
+    const char* e = std::getenv("SAGUARO_LING_READ_TURN_MS");
+    return e == nullptr ? 0.0 : std::atof(e);
+}
 inline constexpr int kPmapRing = 8;        // ling::Model::kPfPmapRing
+inline constexpr int kMtpRing = 256;       // ling::Model::MtpWeights::kRing: the hidden ring's rows
 
 enum RowLevel : uint8_t { kPlain = 0, kYarn = 1, kMixed = 2 };   // kMixed: a call failed while it turned the rows
 
 struct StateMeta {
     int64_t len = 0;   // positions in the KDA states (0: none; a call at 0 clears them)
     int64_t reserved[7] = {};
+};
+
+// The in-call hold on a conversation's meta part: bind_row() sets the sentinel (len = -1) while a call runs, and
+// every exit of the call puts the conversation's own length back.  A call that writes no new trunk rows - a draft -
+// puts back where the conversation stood (REVIEW-RESULT-ling-draft-144 finding 1: a sentinel left behind makes the
+// same step's decode refuse the chat, and the chat dies).  The guard makes the put-back unmissable: it runs on
+// every exit, a failure included.  (run() and keep() restore by hand: a call that fails half way leaves the
+// sentinel standing on purpose - only a call at 0 is taken after it.)
+struct MetaGuard {
+    StateMeta* meta = nullptr;
+    int64_t len = 0;
+    ~MetaGuard() {
+        if (meta) meta->len = len;
+    }
 };
 
 struct LayerFacts {
@@ -48,6 +95,14 @@ struct LayerFacts {
     std::string quant;    // its gate/up/down types
 };
 
+// The MTP (drafter) block: the block next after the trunk's (blk.<n_layers>), when the pack carries one.  Priced
+// as the trunk's layers are (ling-draft-144 step 1).
+struct MtpFacts {
+    bool present = false;      // nextn_predict_layers >= 1 and the block's tensors are in the file
+    uint64_t dense = 0, slack = 0, blob = 0;
+    std::string quant;
+};
+
 struct Facts {
     ::ling::Config c;
     std::string name;
@@ -55,6 +110,7 @@ struct Facts {
     uint64_t emb = 0, head = 0;    // token_embd; output_norm + output
     uint64_t max_blob = 0;
     std::vector<LayerFacts> layers;
+    MtpFacts mtp;
 };
 
 // One allocation's rounding (host_plan.hpp's alloc_slack: whole 2 MiB pages from 1 MiB on).
@@ -87,6 +143,9 @@ inline Facts read_facts(const std::string& path) {
     f.layers.resize((size_t) f.c.n_layers);
     std::vector<uint64_t> role((size_t) f.c.n_layers * 3, 0);
     std::vector<std::string> types((size_t) f.c.n_layers * 3);
+    std::vector<uint64_t> mtp_role(3, 0);
+    std::vector<std::string> mtp_types(3);
+    bool mtp_seen = false;
     for (const maya::TensorInfo& t : g.tensors()) {
         if (t.name == "token_embd.weight") {
             if (t.shape.size() != 2) throw std::runtime_error("GGUF: unexpected token_embd shape");
@@ -100,20 +159,29 @@ inline Facts read_facts(const std::string& path) {
         }
         if (t.name.rfind("blk.", 0) != 0) continue;
         const int il = std::stoi(t.name.substr(4));
-        if (il < 0 || il >= f.c.n_layers) continue;   // the drafter's block: not loaded here
-        LayerFacts& l = f.layers[(size_t) il];
+        if (il < 0 || il > f.c.n_layers) continue;
+        const bool mtp = il == f.c.n_layers;   // the drafter's block, next after the trunk's
+        if (mtp && f.c.n_nextn < 1) continue;
+        LayerFacts* l = mtp ? nullptr : &f.layers[(size_t) il];
         const char* names[3] = {"ffn_gate_exps.", "ffn_up_exps.", "ffn_down_exps."};
         int r = -1;
         for (int k = 0; k < 3; ++k)
             if (t.name.find(names[k]) != std::string::npos) r = k;
         if (r >= 0) {
-            role[(size_t) il * 3 + (size_t) r] = ::ling::tensor_bytes(t) / (uint64_t) std::max(1, f.c.n_expert);
-            types[(size_t) il * 3 + (size_t) r] = t.type_name();
+            uint64_t& slot = mtp ? mtp_role[(size_t) r] : role[(size_t) il * 3 + (size_t) r];
+            slot = ::ling::tensor_bytes(t) / (uint64_t) std::max(1, f.c.n_expert);
+            (mtp ? mtp_types[(size_t) r] : types[(size_t) il * 3 + (size_t) r]) = t.type_name();
             continue;
         }
         const uint64_t b = dense_bytes(t);
-        l.dense += b;
-        l.slack += round_up(b);
+        if (mtp) {
+            mtp_seen = true;
+            f.mtp.dense += b;
+            f.mtp.slack += round_up(b);
+        } else {
+            l->dense += b;
+            l->slack += round_up(b);
+        }
     }
     if (f.vocab <= 0 || f.head == 0) throw std::runtime_error("GGUF: no token_embd / output tensor in " + path);
     for (int il = 0; il < f.c.n_layers; ++il) {
@@ -126,6 +194,14 @@ inline Facts read_facts(const std::string& path) {
         const std::string* q = &types[(size_t) il * 3];
         l.quant = q[0] == q[1] && q[1] == q[2] ? q[0] : q[0] + "/" + q[1] + "/" + q[2];
         f.max_blob = std::max(f.max_blob, l.blob);
+    }
+    if (mtp_seen && mtp_role[0] && mtp_role[1] && mtp_role[2]) {
+        f.mtp.present = true;
+        f.mtp.blob = align256(align256(align256(mtp_role[0]) + mtp_role[1]) + mtp_role[2]);
+        f.mtp.quant = mtp_types[0] == mtp_types[1] && mtp_types[1] == mtp_types[2] ? mtp_types[0]
+                                                                                    : mtp_types[0] + "/" + mtp_types[1] +
+                                                                                          "/" + mtp_types[2];
+        f.max_blob = std::max(f.max_blob, f.mtp.blob);
     }
     return f;
 }
@@ -166,6 +242,23 @@ inline uint64_t lat_row_bytes(const ::ling::Config& c, bool q8) {
     return q8 ? (uint64_t) c.kv_lora + (uint64_t) (c.kv_lora / 32) * 2 : (uint64_t) c.kv_lora * 2;
 }
 
+// The drafter's own buffers on the block's card (ling::Model's MtpWeights): the embedding row it builds, the two
+// quantised halves of it, the row it hands the output head and the small ones.  The ring of hidden rows is NOT here:
+// it is the conversation's own state part (mtp_h), booked per conversation.
+inline uint64_t mtp_work_bytes(const ::ling::Config& c) {
+    const uint64_t E = c.n_embd;
+    return E * 4 + 2 * E + (2 * E / 32) * 4 + E * 4 + (256 << 10);
+}
+
+inline uint64_t mtp_ring_bytes(const ::ling::Config& c) { return (uint64_t) kMtpRing * c.n_embd * 4; }
+
+// What the block's prompt catch-up holds while it reads (src/ling/ling_model.cu's mtp_prefill_prompt: the embedding
+// rows, their two quantised halves, the hidden rows and the row the eh_proj multiplies - a chunk's worth, allocated
+// for the call and freed at its end).  Booked, not resident: the read must not find the card short.
+inline uint64_t mtp_read_bytes(const ::ling::Config& c, int64_t chunk) {
+    return (uint64_t) std::max<int64_t>(1, chunk) * (uint64_t) c.n_embd * 20;
+}
+
 // Where the parts stand in ModelSpec::state (-1: none); `meta` is the last part.
 struct PartIndex {
     struct Card {
@@ -174,10 +267,12 @@ struct PartIndex {
     std::vector<Card> cards;
     std::vector<int> lat;   // per layer
     int rope = -1, meta = -1;
+    int mtp_lat = -1, mtp_kpe = -1, mtp_h = -1;   // the drafter's three parts (-1: no drafter)
 };
 
 inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::vector<LayerRange>& split,
-                                          const std::vector<int>& devices, bool q8, int64_t ctx, PartIndex* index = nullptr) {
+                                          const std::vector<int>& devices, bool q8, int64_t ctx, PartIndex* index = nullptr,
+                                          bool drafter = false) {
     std::vector<StatePart> out;
     PartIndex ix;
     ix.lat.assign((size_t) c.n_layers, -1);
@@ -212,6 +307,34 @@ inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::ve
             at.kda = (int) out.size(), out.push_back(kda);
         }
         ix.cards.push_back(at);
+    }
+    if (drafter) {
+        // The drafter's parts, on the block's card: the last of the split, where the engine loads the block.  Its
+        // K/V is two per-cell parts - the lat rows and the k_pe rows - because the engine strides each as its own
+        // contiguous array by absolute position (src/ling/ling_kernels.cu's kv write: lat + p * lat_row_bytes,
+        // k_pe + p * n_rot); one interleaved cell would overlap itself from position 1 (REVIEW-RESULT finding 2).
+        const int dev = devices.empty() ? kAnyDevice : devices.back();
+        StatePart lat;
+        lat.name = "mtp_lat";
+        lat.tiers = Tier::vram;
+        lat.layers = {c.n_layers, c.n_layers + 1};
+        lat.dev = dev;
+        lat.bytes_per_cell = lat_row_bytes(c, q8);
+        ix.mtp_lat = (int) out.size(), out.push_back(lat);
+        StatePart kpe;
+        kpe.name = "mtp_kpe";
+        kpe.tiers = Tier::vram;
+        kpe.layers = {c.n_layers, c.n_layers + 1};
+        kpe.dev = dev;
+        kpe.bytes_per_cell = (uint64_t) c.n_rot * 2;
+        ix.mtp_kpe = (int) out.size(), out.push_back(kpe);
+        StatePart h;
+        h.name = "mtp_h";
+        h.tiers = Tier::vram;
+        h.layers = {c.n_layers, c.n_layers + 1};
+        h.dev = dev;
+        h.fixed_bytes = mtp_ring_bytes(c);
+        ix.mtp_h = (int) out.size(), out.push_back(h);
     }
     if (ctx > c.ctx_train) {
         StatePart r;
@@ -263,6 +386,35 @@ inline std::string layer_states(const ::ling::Config& c, const std::vector<Layer
     return {};
 }
 
+// The drafter's three regions of one conversation: the MTP block's lat rows, its k_pe rows and its ring of hidden
+// rows.  `end`: the positions the call writes; `ring`: the size the family declared.  Each K/V part is the engine's
+// own contiguous array, strided by absolute position.  Empty: the family declared no drafter, or a region is short.
+struct DrafterState {
+    uint8_t* lat = nullptr;
+    uint16_t* k_pe = nullptr;
+    float* hring = nullptr;
+};
+
+inline std::string drafter_states(const PartIndex& ix, const KvView& kv, int64_t end, uint64_t ring, DrafterState* out) {
+    *out = {};
+    if (ix.mtp_lat < 0 || ix.mtp_kpe < 0 || ix.mtp_h < 0) return "ling: this conversation has no drafter's parts";
+    if ((int) kv.parts.size() != ix.meta + 1) return "ling: the conversation's parts are not this family's";
+    const PartRegion& a = kv.parts[(size_t) ix.mtp_lat].vram;
+    const PartRegion& k = kv.parts[(size_t) ix.mtp_kpe].vram;
+    const PartRegion& r = kv.parts[(size_t) ix.mtp_h].vram;
+    if (!a.base || a.cells < end)
+        return "ling: the drafter's lat rows region holds " + std::to_string(a.cells) + " cells, the call needs " +
+               std::to_string(end);
+    if (!k.base || k.cells < end)
+        return "ling: the drafter's k_pe rows region holds " + std::to_string(k.cells) + " cells, the call needs " +
+               std::to_string(end);
+    if (!r.base || r.bytes < ring) return "ling: the drafter's ring of hidden rows is short";
+    out->lat = (uint8_t*) a.base;
+    out->k_pe = (uint16_t*) k.base;
+    out->hring = (float*) r.base;
+    return {};
+}
+
 // The rope level of a conversation's stored rows [0, pos).
 inline RowLevel row_level(const PartIndex& ix, const KvView& kv, int64_t pos) {
     if (ix.rope < 0 || pos <= 0) return kPlain;
@@ -271,6 +423,25 @@ inline RowLevel row_level(const PartIndex& ix, const KvView& kv, int64_t pos) {
 inline void set_row_level(const PartIndex& ix, const KvView& kv, int64_t from, int64_t to, RowLevel v) {
     if (ix.rope >= 0 && to > from) std::memset((uint8_t*) kv.parts[(size_t) ix.rope].host.base + from, v, (size_t) (to - from));
 }
+
+// The rope half of bind_row()'s put-back, for a call that turns the rows and writes no new trunk rows of its own -
+// the drafter's seam and keep()'s commit.  bind_row() marks the conversation's rope level kMixed over [0, pos)
+// while such a call runs (those are the rows the call may move to the other level); once the call is done they
+// stand at the level the engine is at.  run() puts that back by hand over the span it wrote, and a call that fails
+// half way leaves it standing on purpose; these two owe it on every exit, a failure included, because a draft's
+// error must not end the answer and a kMixed left standing is refused by bind_row() itself - the same step's
+// decode dies with it (REVIEW-RESULT-ling-draft-144 finding 1).  `raised` reads the engine's rope level once the
+// call is done.  The guard runs on every exit, so the put-back is unmissable, as MetaGuard's is for meta.len.
+struct RopeGuard {
+    const PartIndex* ix = nullptr;
+    const KvView* kv = nullptr;
+    bool turns = false;   // bind_row() turned the rows and marked them: only then is there a put-back
+    int64_t pos = 0;      // the call's start: the marked span is [0, pos)
+    std::function<bool()> raised;
+    ~RopeGuard() {
+        if (turns && ix && kv && raised) set_row_level(*ix, *kv, 0, pos, raised() ? kYarn : kPlain);
+    }
+};
 
 // ---- the engine's buffers on a card (ling::Model's constructor), priced from the geometry --------------------------
 
@@ -286,9 +457,12 @@ inline int prefill_chunk(uint64_t room_bytes, int64_t ctx) {
     return (int) std::max<int64_t>(1, std::min<int64_t>(p, ctx));
 }
 
-inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int P, int64_t ctx) {
+// (ling-batch-144 step 1) `rows`: the shared step's rows (1 without the switch - the buffers as before).  With
+// it the engine's window buffers hold rows x kWindow tokens (one forward for a step of several rows) and the KDA
+// layers' conv-tail backups and window scratch stand a row each until keep(); the plan books the same.
+inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int P, int64_t ctx, int rows = 1) {
     const ::ling::Config& c = f.c;
-    const uint64_t W = kWindow, E = c.n_embd, H = c.n_head, DI = c.d_inner(), KL = c.kv_lora, R = c.n_rot, FE = c.n_ff_exp;
+    const uint64_t W = (uint64_t) std::max(1, rows) * kWindow, E = c.n_embd, H = c.n_head, DI = c.d_inner(), KL = c.kv_lora, R = c.n_rot, FE = c.n_ff_exp;
     const uint64_t QH = c.qk_head, QN = c.qk_nope, VH = c.v_head, SH = c.n_ff_shexp, FF = c.n_ff, NE = c.n_expert, NU = c.n_used;
     const uint64_t M = std::max(DI, H * VH), eh = std::max(W * 16 * FE, W * FF);
     const StageShape sh = stage_shape(c, r);
@@ -309,8 +483,11 @@ inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int 
     b.add(std::max<uint64_t>(NU * 2, 16) * f.max_blob);                           // fxs.stage
     if (last) b.add(W * (uint64_t) f.vocab * 4);
     b.add(256 << 10);                                                             // the small ones together
-    // a KDA layer's window scratch, a MoE layer's tables
-    for (int i = 0; i < sh.kda; ++i) b.add(kda_conv_bytes(c)), b.add(kda_state_bytes(c)), b.add((6 * W * DI + W * H) * 4), b.add(H * 4);
+    // a KDA layer's window scratch, a MoE layer's tables (ling-batch-144 step 1: the conv tail's backup stands a
+    // row each with the shared step; the window's q/k/v are the W-scaled term below; the rec's state_tmp stays one)
+    for (int i = 0; i < sh.kda; ++i)
+        b.add((uint64_t) std::max(1, rows) * kda_conv_bytes(c)), b.add(kda_state_bytes(c)),
+            b.add((6 * W * DI + W * H) * 4), b.add(H * 4);
     for (int i = 0; i < sh.moe; ++i) b.add(NE * 4), b.add(NE * 4), b.add(NE * 4), b.add(NE * 8);
     if (P > 1) {
         const uint64_t p = (uint64_t) P, bq = std::min<uint64_t>(p, 256), bk = 1024;
@@ -331,9 +508,11 @@ inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int 
     return b;
 }
 
-// The engine's pinned RAM for a card's buffers, beside the experts' copies.
-inline uint64_t pinned_bytes(const Facts& f, int cards, int P) {
-    const uint64_t W = kWindow, E = f.c.n_embd, NE = f.c.n_expert, NU = f.c.n_used, p = (uint64_t) P;
+// The engine's pinned RAM for a card's buffers, beside the experts' copies.  `rows`: the shared step's rows
+// (ling-batch-144 step 1 - the CPU lane's host copies stand the step's tokens, rows x kWindow).
+inline uint64_t pinned_bytes(const Facts& f, int cards, int P, int rows = 1) {
+    const ::ling::Config& c = f.c;
+    const uint64_t W = (uint64_t) std::max(1, rows) * kWindow, E = c.n_embd, NE = c.n_expert, NU = c.n_used, p = (uint64_t) P;
     uint64_t b = 2 * W * E * 4 + (64 << 10);                                                      // h_cur, h_cpu_out, the small ones
     b += 2ull * kPrefillBatch * f.max_blob + kPmapRing * NE * 4 + p * NU * 8;                     // h_pf_stage, h_pf_pmap, h_pf_ids, h_pf_w
     return cards > 1 ? b + p * E * 4 : b;                                                         // h_xfer
@@ -357,8 +536,19 @@ struct Shape {
     int64_t ctx = 0;
     int chunk = 0;
     bool q8 = false;   // the K/V rows' format
+    bool drafter = false;   // the MTP block loads and drafts (make_shape's rule)
+    uint64_t head_room = 0;   // the head card's VRAM less its dense weights (0: the topology does not describe it)
 };
 inline constexpr int64_t kMaxContext = 1 << 20;   // the longest saguaro-ling is offered with (families/ling.py CONTEXTS)
+
+// The drafter on: the pack carries the MTP block, the config wants one (the host's usual switch, ModelConfig::drafter)
+// and the head card has room for the block beside the trunk's.  A card the topology does not describe is taken at its
+// word - the planner refuses a plan whose bytes do not fit (ling-draft-144 step 4).
+inline bool drafter_on(const Facts& f, const ModelConfig& cfg, uint64_t head_room) {
+    if (!f.mtp.present || !cfg.drafter) return false;
+    const uint64_t need = f.mtp.dense + f.mtp.slack + mtp_work_bytes(f.c);
+    return head_room == 0 || head_room >= need;
+}
 
 inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out) {
     Shape s;
@@ -377,7 +567,7 @@ inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out
     const int moe = std::max(0, f.c.n_layers - f.c.n_dense_lead);
     if ((int) s.devices.size() > std::max(1, moe)) return "ling: more cards than MoE layers";
     s.split = split_layers(f.c, (int) s.devices.size());
-    uint64_t room = 0;
+    uint64_t room = 0, head_left = 0;
     for (size_t i = 0; i < s.devices.size(); ++i) {
         uint64_t dense = (i == 0 ? f.emb : 0) + (i + 1 == s.devices.size() ? f.head : 0), vram = 0;
         for (int il = s.split[i].begin; il < s.split[i].end; ++il) dense += f.layers[(size_t) il].dense;
@@ -385,18 +575,21 @@ inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out
             if (d.id == s.devices[i]) vram = d.vram_bytes;
         if (vram == 0) continue;
         const uint64_t left = vram > dense ? vram - dense : 1;
+        if (i + 1 == s.devices.size()) head_left = left;
         room = room == 0 ? left : std::min(room, left);
     }
     s.chunk = prefill_chunk(room, s.ctx);
+    s.head_room = head_left;
+    s.drafter = drafter_on(f, cfg, head_left);
     *out = std::move(s);
     return {};
 }
 
 inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig& cfg) {
     Placement p;
-    const int n = (int) s.devices.size();
+    const size_t n = s.devices.size();
     p.layout = n == 1 ? "single" : "layer-split";
-    for (int i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         const LayerRange r = s.split[(size_t) i];
         const StageShape sh = stage_shape(f.c, r);
         const bool last = i + 1 == n;
@@ -413,26 +606,47 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
             d.weight_bytes += f.layers[(size_t) il].dense;
             d.slack_bytes += f.layers[(size_t) il].slack;
         }
-        const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx);
-        d.work_bytes = w.sum;
+        if (last && s.drafter) {   // (the MTP block loads on the last card, as the engine does it)
+            d.weight_bytes += f.mtp.dense;
+            d.work_bytes += mtp_work_bytes(f.c) + mtp_read_bytes(f.c, s.chunk);
+            d.slack_bytes += f.mtp.slack;
+        }
+        // (ling-batch-144 step 1) The shared step's rows (the switch, the same the engine allocates with): the
+        // window buffers and the KDA scratch stand that many rows' tokens; without it, one row's, as before.
+        const int rows = shared_step_on() ? std::max(1, cfg.parallel) : 1;
+        const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx, rows);
+        d.work_bytes += w.sum;
         d.slack_bytes += w.slack + (uint64_t) sh.moe * (2ull << 20);   // (the expert pool: each layer's run on whole granules)
 #if defined(MAYA_USE_HIP)
         d.scratch_bytes = late_bytes(cfg.parallel, true);
 #else
         d.scratch_bytes = late_bytes(cfg.parallel, false);
 #endif
-        d.host_bytes = pinned_bytes(f, n, s.chunk);
+        d.host_bytes = pinned_bytes(f, n, s.chunk, rows);
         d.cache_slot_bytes = f.max_blob;
         d.cache_slots = (int64_t) sh.moe * f.c.n_expert;
         d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c);
+        if (last && s.drafter) {   // (after the block's share: the cache's own counts)
+            d.cache_slot_bytes = std::max(d.cache_slot_bytes, f.mtp.blob);
+            d.cache_slots += f.c.n_expert;
+            d.cache_min_slots += pool_floor(f.c);
+        }
         p.devices.push_back(d);
     }
     p.logits_dev = s.devices.back();
     p.notes.push_back("ling: prompt chunks of " + std::to_string(s.chunk) + ", " + (s.q8 ? "INT8" : "FP16") + " K/V" +
-                      (s.ctx > f.c.ctx_train ? ", YaRN once a chat passes " + std::to_string(f.c.ctx_train) : "") + ", no drafter");
+                      (s.ctx > f.c.ctx_train ? ", YaRN once a chat passes " + std::to_string(f.c.ctx_train) : "") +
+                      (s.drafter
+                           ? ", the MTP block drafts"
+                           : (f.mtp.present && cfg.drafter ? ", no room for the MTP block on the head card: no drafter"
+                                                           : ", no drafter")));
     // the copies of the experts outside VRAM, whole layers; what the plan does not grant is read from the drive
     for (const LayerFacts& l : f.layers) p.expert_ram_bytes += l.blob * (uint64_t) f.c.n_expert;
     p.expert_ram_whole = true;
+    // (unit 3 step 4: the drive's read cache behind the experts - 16 whole slots of the largest expert, the one
+    //  figure ::ling::expert_file_bytes gives and the engine opens with (src/ling/ling_expert_tier.hpp), as
+    //  nemochonk books its own (models/nemochonk/model/nc_spec.hpp:208))
+    p.expert_file_bytes = ::ling::expert_file_bytes(f.max_blob);
     return p;
 }
 
@@ -454,6 +668,7 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     s.caps.kv_formats = {"f16", "q8"};
     s.caps.parallel = {ParallelMode::layer_split, ParallelMode::cpu_lane};
     s.det = DeterminismClass::E1;
+    s.point_every = 16384;   // (Qwen's grid, qfn_spec.hpp: also what a closed thinking or an edited turn goes back to)
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
         if (std::string_view(row.family) == kFamily) s.answer_reserve = row.cells;
     uint64_t dense = 0;
@@ -468,14 +683,16 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     s.must.push_back({"head", f.head, "", {0, 0}});
     Shape sh;
     const std::string why = make_shape(f, cfg, &sh);
+    if (sh.drafter) s.caps.drafts = {DraftKind::mtp};
     if (!why.empty()) {
+        s.caps.drafts.clear();   // (a pack that will not read declares nothing it cannot serve)
         s.state = state_parts(f.c, split_layers(f.c, 1), {}, false, f.c.ctx_train);
         s.placement = Placement{};
         s.placement->layout = "none";
         s.placement->notes.push_back(why);
         return s;
     }
-    s.state = state_parts(f.c, sh.split, sh.devices, sh.q8, sh.ctx);
+    s.state = state_parts(f.c, sh.split, sh.devices, sh.q8, sh.ctx, nullptr, sh.drafter);
     s.placement = placement_of(f, sh, cfg);
     return s;
 }
