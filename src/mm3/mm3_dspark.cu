@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "mm3_draft_ring.hpp"
 #include "mm3_kernels.cuh"
 #include "mm3_os.hpp"   // (seek_cur: a 64-bit skip on every OS)
 
@@ -92,6 +93,8 @@ RingRuns ring_runs(size_t ring, size_t p0, size_t m) {
 struct Draft::Impl {
     DraftGeo g;
     int dev = 0, ring = 0, max_rows = 0;
+    bool ext_ring = false;     // (Options::host_kv) the ring rows live in each conversation's state part (bind_ring)
+    DraftRing ringgeo;         // the ring's layout (the part the conversations carry)
     cudaStream_t s = nullptr;
     cublasHandle_t blas = nullptr;
     const x3::Mat* head = nullptr;
@@ -120,7 +123,7 @@ struct Draft::Impl {
     bool fc16 = false;
     float* apart = nullptr;   // window_attn's split partials (the block's queries)
     float* mkpart = nullptr;  // markov_greedy's blocks' argmax
-    static constexpr int kSplits = 16;
+    static constexpr int kSplits = (int) kDraftAttnSplits;   // (the shared header's figure: plan_bytes counts with it)
     float *hid1 = nullptr, *fin1 = nullptr, *cw = nullptr, *cb = nullptr, *inv = nullptr;
     // scratch
     float *ctx = nullptr, *xn = nullptr, *h = nullptr, *q = nullptr, *kk = nullptr, *vv = nullptr, *att = nullptr;
@@ -252,12 +255,13 @@ struct Draft::Impl {
     }
 
     bool load(const Pack& pk, int dev_, cudaStream_t s_, cublasHandle_t blas_, const x3::Mat* head_,
-              const uint16_t* emb_, int max_rows_, std::string& err) {
+              const uint16_t* emb_, int max_rows_, bool external_ring_, std::string& err) {
         dev = dev_;
         s = s_;
         blas = blas_;
         head = head_;
         emb = emb_;
+        ext_ring = external_ring_;
         max_rows = std::max(max_rows_, 8);
         g.dim = (int) pk.num("hidden_size");
         g.n_head = (int) pk.num("num_attention_heads");
@@ -287,6 +291,10 @@ struct Draft::Impl {
             return false;
         }
         ring = g.window + 64;
+        if (!draft_ring_fill(g.n_layers, g.n_kv, g.hd, g.window, ringgeo)) {
+            err = "dspark: the draft's ring geometry is not readable";
+            return false;
+        }
         cudaSetDevice(dev);
         const int D = g.dim, Q = g.n_head * g.hd, KV = g.n_kv * g.hd, F = g.ff, V = g.vocab, R = g.rank;
         const int NT = (int) g.taps.size();
@@ -332,8 +340,10 @@ struct Draft::Impl {
                 !vec(pk, P + "input_layernorm.weight", 1.0f, l.in1, (size_t) D, err) ||
                 !vec(pk, P + "post_attention_layernorm.weight", 1.0f, l.post1, (size_t) D, err) ||
                 !vec(pk, P + "self_attn.q_norm.weight", 1.0f, l.qn1, (size_t) g.hd, err) ||
-                !vec(pk, P + "self_attn.k_norm.weight", 1.0f, l.kn1, (size_t) g.hd, err) ||
-                !alloc(l.kc, (size_t) ring * KV, err) || !alloc(l.vc, (size_t) ring * KV, err))
+                !vec(pk, P + "self_attn.k_norm.weight", 1.0f, l.kn1, (size_t) g.hd, err))
+                return false;
+            // (the model host: the ring rows are the conversation's state part, bound per call - none allocated here)
+            if (!ext_ring && (!alloc(l.kc, (size_t) ring * KV, err) || !alloc(l.vc, (size_t) ring * KV, err)))
                 return false;
         }
         std::vector<float> inv_h((size_t) g.n_rot / 2);
@@ -368,6 +378,28 @@ struct Draft::Impl {
             }
             if (!alloc(maskf, (size_t) D, err)) return false;
             DK(cudaMemcpy(maskf, mf.data(), (size_t) D * 4, cudaMemcpyHostToDevice));
+        }
+        return true;
+    }
+
+    // (external_ring) the conversation's ring: every draft layer's K and V runs into the state part's device memory,
+    // K's run then V's per layer in the draft layer's order (DraftRing's layout).  A host-side repoint - the kernels
+    // already enqueued keep the ring they were enqueued with, so a feed or proposal in flight is untouched.
+    bool bind_ring(void* base, size_t bytes, std::string& err) {
+        if (L.empty()) {
+            err = "dspark: the draft is not loaded";
+            return false;
+        }
+        if (base == nullptr || bytes < ringgeo.bytes) {
+            err = "dspark: the conversation's ring is " + std::to_string(bytes) + " B, the draft's ring takes " +
+                  std::to_string(ringgeo.bytes) + " B";
+            return false;
+        }
+        uint8_t* at = (uint8_t*) base;
+        for (auto& l : L) {
+            l.kc = (uint16_t*) at;
+            l.vc = (uint16_t*) (at + ringgeo.ring * ringgeo.row_bytes);
+            at += ringgeo.layer_bytes;
         }
         return true;
     }
@@ -443,12 +475,18 @@ struct Draft::Impl {
         // position 0 keeps the full window as the base passed it: truncating there would set lo[t] = t
         // instead of 0 and drop the run's own first rows from every draft row's attention - on every
         // conversation under `window` positions, save or no save.
+        // (the model host: the ring is the conversation's own state part, moved whole - a restore or a
+        // checkpoint brings back exactly the rows its feeds wrote, and the block's rejected rows are
+        // overwritten before the next proposal reads past them, so the full window is always valid and
+        // the run's truncation does not apply.)
         int w = g.window;
-        if (fill_from > P)
-            w = 0;
-        else if (fill_from > 0) {
-            const long long room = (long long) P - fill_from + 1;
-            if (room < (long long) w) w = (int) room;
+        if (!ext_ring) {
+            if (fill_from > P)
+                w = 0;
+            else if (fill_from > 0) {
+                const long long room = (long long) P - fill_from + 1;
+                if (room < (long long) w) w = (int) room;
+            }
         }
         k::draft_block(anc, maskf, D, B, P, w, h, pos, lo, s);
         const float scale = 1.0f / std::sqrt((float) g.hd);
@@ -671,9 +709,10 @@ struct Draft::Impl {
 Draft::Draft() : p(new Impl) {}
 Draft::~Draft() { delete p; }
 bool Draft::load(const Pack& pk, int dev, cudaStream_t s, cublasHandle_t blas, const x3::Mat* head,
-                 const uint16_t* emb, int max_rows, std::string& err) {
-    return p->load(pk, dev, s, blas, head, emb, max_rows, err);
+                 const uint16_t* emb, int max_rows, bool external_ring, std::string& err) {
+    return p->load(pk, dev, s, blas, head, emb, max_rows, external_ring, err);
 }
+bool Draft::bind_ring(void* base, size_t bytes, std::string& err) { return p->bind_ring(base, bytes, err); }
 void Draft::set_emb_rows(std::function<void(int, uint16_t*)> f) { p->emb_row = std::move(f); }
 const DraftGeo& Draft::geo() const { return p->g; }
 bool Draft::context(const float* taps, int T, int pos0, std::string& err, size_t stride) {
@@ -706,26 +745,8 @@ void Draft::park_state(int n, uint8_t* at, std::array<uint8_t, kDsparkHeaderByte
     p->park_state(n, at, hdr, segs);
 }
 
-size_t Draft::plan_bytes(const Pack& pk, int max_rows) {
-    // (Impl::load's alloc() calls, in its order - keep the two alike)
-    const size_t D = (size_t) pk.num("hidden_size"), hd = (size_t) pk.num("head_dim");
-    const size_t Q = (size_t) pk.num("num_attention_heads") * hd, KV = (size_t) pk.num("num_key_value_heads") * hd;
-    const size_t V = (size_t) pk.num("vocab_size"), NL = (size_t) pk.num("dspark.num_hidden_layers");
-    const size_t F = (size_t) pk.num("dspark.dspark_ffn_hidden_size"), R = (size_t) pk.num("dspark.dspark_markov_rank");
-    const size_t B = (size_t) pk.num("dspark.dspark_block_size"), NT = pk.ints("dspark.dspark_target_layer_ids").size();
-    const size_t ring = (size_t) pk.num("dspark.dflash.sliding_window", 4096) + 64;
-    const size_t n_rot = (size_t) pk.num("rotary_dim", (double) hd * pk.num("partial_rotary_factor", 1.0));
-    if (NL == 0 || B == 0 || NT == 0 || D == 0) return 0;
-    const size_t Rw = (size_t) std::max(max_rows, 8), M = std::max(D, std::max(Q, F));
-    const auto mx = [](size_t N, size_t K) { return N * K + N * (K / 32); };   // (E4M3 + a scale every 32)
-    size_t b = D * NT * D * 2 + 2 * D * 4 + 2 * V * R * 2 + (D + R) * 4 + 4;   // fc, the norms, Markov, confidence
-    b += NL * (mx(Q, D) + 2 * mx(KV, D) + mx(D, Q) + 2 * mx(F, D) + mx(D, F) + 2 * D * 4 + 2 * hd * 4 +
-               2 * ring * KV * 2);                                              // the layers, their rings
-    b += 16 * 16 * M * 4 + k::attn_part_floats((int) B, (int) (KV / hd), Impl::kSplits) * 4 +
-         k::markov_part_floats() * 4 + n_rot / 2 * 4;
-    b += (2 * Rw * D + B * D + B * Q + 2 * Rw * KV + B * Q + B * D + 2 * B * F + B * D + B * V + V + R + B) * 4;
-    b += (Rw * M + B * D + R) * 2 + (Rw + B + 1 + B) * 4 + D * 4;               // x16 hid16 embb, the ints, maskf
-    return b;
+size_t Draft::plan_bytes(const Pack& pk, int max_rows, bool external_ring) {
+    return draft_plan_bytes(pk, max_rows, external_ring);   // (the one copy, mm3_draft_ring.hpp)
 }
 
 }  // namespace mm3

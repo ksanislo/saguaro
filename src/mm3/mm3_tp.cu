@@ -683,7 +683,7 @@ struct TpEngine::Impl {
                 const Tensor* et = pk.get(P + "embed_tokens.weight");
                 // (on the head member's own stream: a device's work that waits on the host goes on one stream, in
                 //  order - the draft's context steps on a second stream, parked behind a wait, held up the first)
-                if (!draftm->load(pk, hm.id, hm.s, hm.blas, &head, (const uint16_t*) pk.data(*et), kDraftRows, err))
+                if (!draftm->load(pk, hm.id, hm.s, hm.blas, &head, (const uint16_t*) pk.data(*et), kDraftRows, false, err))
                     return false;
                 const auto& tl = draftm->geo().taps;
                 for (size_t j = 0; j < tl.size(); ++j) {
