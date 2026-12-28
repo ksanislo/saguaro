@@ -5682,7 +5682,7 @@ def install_lock_path() -> Path:
     """The folder's one lock file (INSTALL_LOCK, beside this file's folder): the file's INODE is the lock - it is
     never removed, so a concurrent take cannot slip onto a fresh inode while the holder's fd is still open.
     SAGUARO_INSTALL_LOCK_PATH, set, is that file instead (a test's own folder - see the constant's note)."""
-    env = os.environ.get(INSTALL_LOCK_PATH_ENV)
+    env = os.environ.get("SAGUARO_INSTALL_LOCK_PATH")  # (INSTALL_LOCK_PATH_ENV)
     if env:
         return Path(env)
     return ROOT / INSTALL_LOCK

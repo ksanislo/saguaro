@@ -954,6 +954,7 @@ saguaro.py	SAGUARO_GLM_DFLASH_TEST
 saguaro.py	SAGUARO_GLM_RAM_HEADROOM_GB
 saguaro.py	SAGUARO_HIP_ALLOW_ROCM6
 saguaro.py	SAGUARO_IK2_KV
+saguaro.py	SAGUARO_INSTALL_LOCK_PATH
 saguaro.py	SAGUARO_METAL_ARENA_GB
 saguaro.py	SAGUARO_NO_BROWSER
 saguaro.py	SAGUARO_SH
@@ -2342,6 +2343,8 @@ tools/test_setup_ds4.py	SAGUARO_DS4_NUMA_STAGE
 tools/test_setup_ds4.py	SAGUARO_DS4_RING_MB
 tools/test_setup_ds4.py	SAGUARO_VRAM_RESERVE_SETUP_MB
 tools/test_setup_hy4.py	SAGUARO_HY4_HOT
+tools/test_tests_leave_nothing.py	SAGUARO_TEST_BUILD_QFN
+tools/test_tests_leave_nothing.py	SAGUARO_TEST_BUILD_TOP
 tools/test_update_cli.py	SAGUARO_UPDATE_REEXEC
 tools/test_win_syntax_check.py	SAGUARO_WIN_SYNTAX
 tools/vision_cache_e2e.py	SAGUARO_TEST_ENCODER_TRACE
