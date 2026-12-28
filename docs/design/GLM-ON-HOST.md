@@ -17,7 +17,7 @@ Status words: done = in the tree and built; card = needs a card test; open = not
 | weights, expert cache, RAM tier, CPU lane, kernels, the step | src/core/glm_*, src/kernels | family, unchanged |
 | prompt path (chunks, streamed experts, read help) | src/core/glm_prefill.cu | family, unchanged |
 | layer split | glm_auto_bounds, glm_search_bounds | family: `--layout K1,K2,..`, else shared out by the cards' memory |
-| MTP / DFlash drafts | glm_mtp*.cu, glm_dflash*.cu, src/spec | open (unit 4) |
+| MTP / DFlash drafts | glm_mtp*.cu, glm_dflash*.cu, src/spec | MTP: card (unit 4); DFlash: open |
 | pictures | tools/vision, generate.cpp's image rows | open (unit 6) |
 
 ## How a call works
@@ -81,11 +81,15 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
 1. Declaration, pack reader, plan. Done, CPU-tested.
 2. One chat on 1..16 cards: load, prefill, greedy decode. Written; card.
 3. Rows together and steps under way at once, the RAM tier in the plan. Written; card.
-4. MTP drafts. About 900 lines, not started. The state after a verify window is the hard part: the KDA states cannot go back,
-   and the host tells the family what it kept only by the next call's position. Plan: the window records its rows' KDA inputs
-   (mtpw's `kin`) and the states before it in the chat's fixed part, and the next call, at p0 + kept, replays up to there
-   (mtpw_commit_part) before it steps. Then the NextN block's rows as a fourth part, Model::drafter() over
-   mtpw_draft_queue / _take, and mtpw_part taking its rows from HostConv instead of the sequences.
+4. MTP drafts. Done, CPU-tested; card. The state after a verify window is the hard part: the KDA states cannot go back,
+   and the host tells the family what it kept only by the next call's position. As planned: the window records its rows'
+   KDA inputs (mtpw's `kin`) and the states before it in the chat's fixed part, and the commit replays up to what was kept
+   (mtpw_commit_part's batched replay) before the next call, at p0 + kept, steps. The NextN block's rows ride a fourth
+   ("drafter") part - the block's latent rows a position, its pooled keys in the head card's indexer part's run past the
+   trunk's - and Model::drafter() (GlmDrafter) runs the block's chain over them (host_draft_run), the window's rows coming
+   from HostConv rather than the sequences. Widths, sampling and acceptance are the host's; a drafter error hands back no
+   drafts and ends no answer. The card invariants (greedy drafts on == off, one seed one text, two chats, a chat parked
+   mid-answer) are the manager's. DFlash stays open (the host refuses SAGUARO_GLM_DFLASH).
 5. K/V streaming on the host's windowed parts. About 700 lines.
 6. Pictures: the tower's room lent from the expert pool, rows injected at image positions. About 500 lines.
 7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. About 500 lines.
