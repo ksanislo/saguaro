@@ -299,6 +299,42 @@ int64_t back(const model::ModelSpec& s, mem::PartMemory& m, const conv::StoreCon
     return state_of(s, *r, 0, false) ? (int64_t) r->fed.size() : -1;
 }
 
+// ---- points-gl-nc-144 step 2: no grid (point_every 0) - the checkpoint a continuation replaces stays as
+// the ONE point a chat keeps: a third checkpoint replaces that one, the point survives a save, a match goes
+// back to it, and a restore brings the state it was taken at.
+void kept_point(const fs::path& root) {
+    FakeMemory mem;
+    const auto s = spec();
+    conv::StoreConfig c = cfg(root / "kept_point", 4, 8);   // point_every stays 0: no grid
+    fs::create_directories(c.dir);
+    std::string err;
+    conv::Store st(s, mem, c);
+    conv::Record* r = st.create(1, err);
+    CHECK(r != nullptr, "create");
+    r->fed = {5, 6};
+    CHECK(st.ensure_cells(*r, 16, err), "%s", err.c_str());
+    state_of(s, *r, 0, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());   // the first request's reply start
+    r->fed = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9};
+    state_of(s, *r, 2, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());   // the continuation's: the first one stays
+    CHECK(r->points.size() == 1 && r->points[0].pos == 2, "%zu points", r->points.size());
+    r->fed = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9, 4, 4, 4, 4};
+    state_of(s, *r, 10, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());   // a third: ONE point - the one before it
+    CHECK(r->points.size() == 1 && r->points[0].pos == 10, "%zu points", r->points.size());
+    CHECK(st.save(*r, err), "%s", err.c_str());
+    std::vector<size_t> pts;
+    CHECK(back(s, mem, c, &pts) == 14 && pts == std::vector<size_t>{10}, "the point survives the save: %zu",
+          pts.size());
+    const std::vector<int32_t> prompt = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9, 7, 8};   // the next turn, a way on
+    const conv::Match m = st.match(prompt, 0, {});
+    CHECK(m.rec == r && m.reuse == 10 && m.from_ckpt, "the match goes back to the point: %lld", (long long) m.reuse);
+    CHECK(st.restore_checkpoint(*r, err, 10), "%s", err.c_str());
+    CHECK(r->fed.size() == 10 && r->ckpt_tokens.size() == 10 && r->points.empty(), "restored at 10");
+    CHECK(state_of(s, *r, 0, false), "the state is the one the point was taken at");
+}
+
 void write_file(const fs::path& p, const std::string& b) { std::ofstream(p, std::ios::binary | std::ios::trunc) << b; }
 
 void growing_files(const fs::path& root) {
@@ -1603,6 +1639,7 @@ int main() {
     growing_files(root);
 #endif
     points_by_card(root);
+    kept_point(root);
     restart_file_current(root, s, mem);
 
     fs::remove_all(root);

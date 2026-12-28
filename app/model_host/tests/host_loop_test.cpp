@@ -3997,11 +3997,12 @@ void read_join_fault_cases(bool device) {
 //      checkpoint - the one the next turn would go back to - is gone with it;
 //   c. an edited last turn: the edit stands after the reply-start checkpoint, which still fits - the one
 //      shape the reply-start checkpoint already saves at point_every 0 (the F5 case above).
-// Step 2 keeps the replaced checkpoint as the chat's one point (Store::checkpoint, runtime/conv): (a) and
-// (b) then go back to it.  (The readings: Glimmer declares rewind 16, glm_spec.hpp - the rings' slots past
-// the window; NemoChonk declares none, the default 0, its state recurrent, nc_state.hpp.  rewind only
-// splits a read at a checkpoint close to its prompt's end, host_loop.cpp's read_ready - it saves none of
-// the three shapes; the reply-start checkpoint and the kept point do.)
+// Step 2 keeps the replaced checkpoint as the chat's one point (Store::checkpoint, runtime/conv), and
+// (a) and (b) go back to it (A1.size() - 3, the first request's reply start).  (The readings: Glimmer
+// declares rewind 16, glm_spec.hpp - the rings' slots past the window; NemoChonk declares none, the
+// default 0, its state recurrent, nc_state.hpp.  rewind only splits a read at a checkpoint close to its
+// prompt's end, host_loop.cpp's read_ready - it saves none of the three shapes; the reply-start
+// checkpoint and the kept point do.)
 void thinking_stop_cases(bool device) {
     g_seat = device ? "device seat (gpu::fake), no points" : "host seat, no points";
     const int32_t T = 250;
@@ -4023,9 +4024,8 @@ void thinking_stop_cases(bool device) {
         CHECK(r.ev.s[2].error.empty() && r.ev.s[2].toks == toy::toy_greedy(A3, 8));
         std::fprintf(stderr, "[%s] a closed thinking's next turn: reused %lld of %zu\n", g_seat,
                      (long long) r.ev.s[2].reused, A3.size());
-        CHECK(r.ev.s[2].reused == 0);   // (step 1 shows today: no checkpoint fits - the whole chat is read again.
-                                        // Step 2 keeps the replaced checkpoint as the chat's one point: this
-                                        // becomes A1.size() - 3.)
+        CHECK(r.ev.s[2].reused == (int64_t) A1.size() - 3);   // the first request's checkpoint, kept as the
+                                                               // chat's one point (points-gl-nc-144 step 2)
     }
     {   // b. the stopped answer's continuation replaced the checkpoint; the next turn re-renders differently
         Rig r(device, 1, 0, 4, 64, "", 7, T);
@@ -4047,7 +4047,7 @@ void thinking_stop_cases(bool device) {
         CHECK(r.ev.s[2].error.empty() && r.ev.s[2].toks == toy::toy_greedy(A3, 8));
         std::fprintf(stderr, "[%s] a stopped answer's next turn: reused %lld of %zu\n", g_seat,
                      (long long) r.ev.s[2].reused, A3.size());
-        CHECK(r.ev.s[2].reused == 0);   // (step 1 shows today, as above: step 2 makes it A1.size() - 3.)
+        CHECK(r.ev.s[2].reused == (int64_t) A1.size() - 3);   // (as above: the kept point.)
     }
     {   // c. the edited last turn: the reply-start checkpoint still fits (saved today, and after step 2)
         Rig r(device, 1, 0, 4, 64, "", 7, T);
