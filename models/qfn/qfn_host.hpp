@@ -86,6 +86,7 @@ public:
     virtual int64_t expert_ram_held() const { return -1; }
     virtual uint64_t expert_cache_held() const { return 0; }
     virtual void quiet() {}
+    virtual double turn(const Model::IdleChats& chats) { return (void) chats, -1; }
     virtual int64_t progress() const { return -1; }   // Model's calls of the same names
     virtual void stalled() {}
     virtual void side_thread() {}   // Model's call of the same name

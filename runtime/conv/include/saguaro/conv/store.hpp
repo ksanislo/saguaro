@@ -302,6 +302,9 @@ public:
     // A chat at rest gives its card memory back: its copy stays in RAM - or, past keep_bytes, in its current file.
     // False: it stays on the card.
     bool rest(Record& r, std::string& err);
+    // The same where RAM is the card's own memory (a Mac): it goes to its file, which is written first.  The bytes given
+    // back; 0: not yet, or its file cannot be written (`err`).
+    uint64_t rest_in_file(Record& r, std::string& err);
     std::chrono::steady_clock::time_point now() const { return cfg_.clock ? cfg_.clock() : std::chrono::steady_clock::now(); }
     // Whether r's card bytes fit in host RAM within keep_bytes (a pause in the middle of an answer).
     bool can_park(const Record& r) const;

@@ -85,6 +85,29 @@ int main() {
         for (int i = 0; i < 30; ++i) m.now += 1000, m.gpu += 1, m.see(), a.tick();
         check(m.arena == at, "nothing comes back while the warning stands");
     }
+    {   // a warning that lasts, the arena at its least: an idle chat's cells go, once beside running answers
+        Mac m;
+        m.other = 26 * GB, m.arena = m.least, m.level = 1, m.see();
+        int asked = 0, gone = 0;
+        bool idle = true, saved = false;
+        const saguaro::model::Model::IdleChats chats{[&](double s) { return idle && s == saguaro::mem::kUnifiedKvIdleS; },
+                                                     [&](double) -> uint64_t {
+                                                         ++asked;
+                                                         if (!saved) return saved = true, 0;   // (its file first)
+                                                         return ++gone, idle = false, m.other -= 8 * GB, (uint64_t) (8 * GB);
+                                                     }};
+        ArenaHost a(m.ops());
+        for (int i = 0; i < 90; ++i) m.now += 1000, a.tick(chats);
+        check(asked == 0, "no answer runs: the one chat of a single user stays");
+        for (int i = 0; i < 50; ++i) m.now += 1000, m.gpu += 1, a.tick();
+        for (int i = 0; i < 30; ++i) m.now += 1000, m.gpu += 1, a.tick(chats);
+        check(asked == 2 && gone == 1, "asked, written, given");
+        for (int i = 0; i < 300; ++i) m.now += 1000, m.gpu += 1, a.tick(chats);
+        check(asked == 2, "none is left: not asked again");
+        m.level = 0;
+        for (int i = 0; i < 400; ++i) m.now += 1000, m.gpu += 1, m.see(), a.tick(chats);
+        check(m.arena > m.least, "... and the arena grows into the room");
+    }
     {   // switched off (SAGUARO_METAL_UNIFIED_DRAIN=0): only the chats move it
         Mac m;
         m.see();

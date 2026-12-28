@@ -229,6 +229,7 @@ void QfnModel::side_thread() const {
 void QfnModel::quiet() {
     if (p_->engine) p_->engine->quiet();
 }
+double QfnModel::turn(const IdleChats& chats) { return p_->engine ? p_->engine->turn(chats) : -1; }
 int64_t QfnModel::progress() const { return p_->engine ? p_->engine->progress() : -1; }
 void QfnModel::stalled() {
     if (p_->engine) p_->engine->stalled();
