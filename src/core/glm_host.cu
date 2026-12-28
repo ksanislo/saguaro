@@ -6,6 +6,7 @@
 // rows) is `state_`, the latent rows and the pooled indexer keys are regions of their own, reached by the distance from
 // it - as the elastic layout reaches its caches inside one reservation, pool_x_ null.
 #include "glm_rows_state.hpp"
+#include "saguaro/core/glm_kv_window.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -125,13 +126,21 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
         return false;
     }
     // the K/V window (unit 5): [0, split) in the host's pinned region, [split, split + lat_cells) in the card's -
-    // together they must cover the conversation's positions, within the indexer's whole-context cells
-    if (s.split > 0 && (s.lat_host == nullptr || s.host_cells < s.split || s.lat_cells <= 0 ||
-                        s.split + s.lat_cells > s.cells)) {
-        err = "glm host: CUDA" + std::to_string(dev_) + ": the K/V window does not fit the layout (split " +
-              std::to_string(s.split) + ", window " + std::to_string(s.lat_cells) + ", host " +
-              std::to_string(s.host_cells) + ", indexer " + std::to_string(s.cells) + " cells)";
-        return false;
+    // together they must cover the conversation's positions, within the indexer's whole-context cells.  The bounds
+    // are window_why's (glm_kv_window.hpp - the one description row_regions and the test hold to too)
+    if (s.split > 0) {
+        WindowView w;
+        w.vram = s.lat;
+        w.vram_cells = s.lat_cells;
+        w.host = s.lat_host;
+        w.host_cells = s.host_cells;
+        w.split = s.split;
+        w.indexer_cells = s.cells;
+        w.both = true;   // (a split above 0 is the windowed part's, declared Tier::both at the load)
+        if (const std::string why = window_why(w, "glm host: CUDA" + std::to_string(dev_) + ": "); !why.empty()) {
+            err = why;
+            return false;
+        }
     }
     if (host_drafts_ > 0 && mtp_il_ >= 0 && s.drafter == nullptr) {
         err = "glm host: CUDA" + std::to_string(dev_) + ": the conversation carries no drafter part, the NextN block's";
@@ -165,13 +174,14 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
             c.dsa_ig[(size_t) il] = at;
             at += (int64_t) g_.idx_key * ik_ring_;
             // the card's run, offset by -split so a position p >= split lands at p - split; with no window
-            // (split 0, lat_cells == cells) this is the offset before the window
-            c.dsa_lat[(size_t) il] =
-                floats_from(c.state, (const char*) s.lat + run * s.lat_cells * (int64_t) h.lat_row -
-                                   s.split * (int64_t) h.lat_row);
-            c.dsa_lat_host[(size_t) il] = s.split > 0
-                                              ? (uint16_t*) ((const char*) s.lat_host + run * s.host_cells * (int64_t) h.lat_row)
-                                              : nullptr;
+            // (split 0, lat_cells == cells) this is the offset before the window.  window_card_run /
+            // window_host_run (glm_kv_window.hpp - the one description the test re-derives too)
+            c.dsa_lat[(size_t) il] = floats_from(
+                c.state, (const char*) s.lat + window_card_run(run, s.lat_cells, (int64_t) h.lat_row, s.split));
+            c.dsa_lat_host[(size_t) il] =
+                s.split > 0
+                    ? (uint16_t*) ((const char*) s.lat_host + window_host_run(run, s.host_cells, (int64_t) h.lat_row))
+                    : nullptr;
             c.dsa_pool[(size_t) il] = floats_from(c.state, (const char*) s.pool + run * s.cells * (int64_t) h.pool_row);
             ++run;
         }
@@ -308,6 +318,40 @@ bool Glm5Model::host_unbind(bool ok, std::string& err) {
     return good;
 }
 
+bool Glm5Model::host_read_end(const std::vector<HostState>& parts, bool ok, std::string& err) {
+    // The read's end (unit 7): the read ran beside steps on its own thread, so the bound row (state_) may be
+    // another conversation's by now - the mark goes to the read's own regions, at the position each part's
+    // prefill_finish left (pos_), and a row still bound as the read's is let go as host_unbind would.
+    size_t i = 0;
+    bool good = true;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++i) {
+        if (i >= parts.size() || parts[i].fixed == nullptr) {
+            if (good && ok) err = "glm host: the read's regions do not match the layout (" +
+                                  std::to_string(parts.size()) + " parts)";
+            good = false;
+            continue;
+        }
+        const uint64_t fixed = m->host_part().fixed_bytes;
+        cudaSetDevice(m->dev_);
+        // the host may move or free the regions once this returns, and steps under way may still be on the devices
+        cudaError_t e = cudaDeviceSynchronize();
+        HostMark k;
+        k.magic = kHostMagic;
+        k.pos = ok ? m->pos_ : -1;   // (a failed read left the recurrent states anywhere)
+        if (e == cudaSuccess)
+            e = cudaMemcpy((char*) parts[i].fixed + fixed - kHostMarkBytes, &k, sizeof k, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            if (good && ok) err = "glm host: CUDA" + std::to_string(m->dev_) + ": " + cudaGetErrorString(e);
+            good = false;
+        }
+        if (m->state_ == parts[i].fixed) m->host_drop();   // (the read's row is still the bound one: let go)
+        m->host_failed_ = !ok || e != cudaSuccess;
+    }
+    cudaSetDevice(dev_);
+    return good;
+}
+
 bool Glm5Model::host_logits(float* dst, bool on_device, std::string& err) {
     Glm5Model* tail = this;
     while (tail->split_next_) tail = tail->split_next_.get();
@@ -343,6 +387,8 @@ bool Glm5Model::host_issue(HostLane& L, const std::vector<HostRow>& rows, int at
             r.kda_S = &c.kda_S;
             r.kda_conv = &c.kda_conv;
             r.dsa_lat = &c.dsa_lat;
+            r.dsa_lat_host = &c.dsa_lat_host;
+            r.lat_split = c.split;
             r.dsa_ik = &c.dsa_ik;
             r.dsa_ig = &c.dsa_ig;
             r.dsa_pool = &c.dsa_pool;
@@ -840,6 +886,8 @@ bool Glm5Model::host_win_issue(HostWin& W, const std::vector<HostRow>& rows, boo
                 q.kda_S = &cc.kda_S;
                 q.kda_conv = &cc.kda_conv;
                 q.dsa_lat = &cc.dsa_lat;
+                q.dsa_lat_host = &cc.dsa_lat_host;
+                q.lat_split = cc.split;
                 q.dsa_ik = &cc.dsa_ik;
                 q.dsa_ig = &cc.dsa_ig;
                 q.dsa_pool = &cc.dsa_pool;
@@ -1138,6 +1186,8 @@ bool Glm5Model::host_draft_run(const std::vector<HostDraftReq>& reqs, HostDraftO
         rb.state = c.state;
         rb.ring = L->ik_ring_;
         rb.dsa_lat = &c.dsa_lat;
+        rb.dsa_lat_host = &c.dsa_lat_host;
+        rb.lat_split = c.split;
         rb.dsa_ik = &c.dsa_ik;
         rb.dsa_ig = &c.dsa_ig;
         rb.dsa_pool = &c.dsa_pool;
@@ -1166,6 +1216,8 @@ bool Glm5Model::host_draft_run(const std::vector<HostDraftReq>& reqs, HostDraftO
         rr.kda_S = &c.kda_S;
         rr.kda_conv = &c.kda_conv;
         rr.dsa_lat = &c.dsa_lat;
+        rr.dsa_lat_host = &c.dsa_lat_host;
+        rr.lat_split = c.split;
         rr.dsa_ik = &c.dsa_ik;
         rr.dsa_ig = &c.dsa_ig;
         rr.dsa_pool = &c.dsa_pool;

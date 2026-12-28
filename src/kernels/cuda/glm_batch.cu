@@ -35,6 +35,7 @@
 #pragma pop_macro("__shfl_sync")
 #endif
 #endif
+#include "saguaro/core/glm_kv_window.hpp"   // window_base: the two-tier read's base choice (one description)
 #include "saguaro/kernels/glm_batch.hpp"
 #include "saguaro/kernels/q8_1_finite.hpp"
 #include "dsa_topk.cuh"
@@ -475,6 +476,16 @@ __global__ void __launch_bounds__(128) kda_out_kernel(const float* __restrict__ 
 }
 
 // ---------------------------------------------------------------- DSA
+// The K/V window (unit 5): the latent rows of positions [0, split) live in the host's pinned region
+// (lat_host), the rest in the card's VRAM window (lat, whose base was moved up by split rows so an
+// ABSOLUTE position indexes both the same way).  Both bases are indexed by absolute cell, so a cell's
+// record base is just a pointer choice.  split == 0: no window - every position is in lat (the path
+// before the window), and every read below reduces to the byte-identical expression it was.
+// (The same helper as glm_fast.cu's; the prompt path's two-tier read and write.)
+__device__ __forceinline__ const uint16_t* lat_base(const uint16_t* lat, const uint16_t* lat_host, long long split,
+                                                    int cell) {
+    return maya::core::window_base(lat, lat_host, split, cell);
+}
 // value c of a latent row y into row `row` of a cache (FP16 rows, or INT8 records written by whole warps).
 // The value is held to the finite half range and the INT8 record's scale/cap run the shared finite quantization
 // (basalt PR 1999, as glm_fast.cu's lat8_store_warp): a huge latent cannot store an inf scale or dequantize past
@@ -522,7 +533,9 @@ __global__ void __launch_bounds__(512) dsa_prep_kernel(const DsaPrepArgs a) {
         const float inv = rsqrtf(ss / (float) a.kv_lora + a.eps);
         if (tid < a.kv_lora) {   // (kv_lora % 32 == 0: whole warps)
             const float y = v * inv * a.kv_norm[tid];
-            if (a.lat != nullptr) lat_put(a.lat, p, y, a.lat_q8, a.kv_lora, tid);
+            // the window (unit 5): a position below the split is written to the host's pinned region, at or above
+            // it to the card's window (lat, offset by -split: the absolute p indexes both the same way)
+            if (a.lat != nullptr) lat_put((uint16_t*) lat_base(a.lat, a.win_host, a.win_split, p), p, y, a.lat_q8, a.kv_lora, tid);
             if (a.lat_host != nullptr) {   // KV streaming: the host copy, and the block's VRAM slot when it is resident
                 lat_put(a.lat_host, p, y, a.lat_q8, a.kv_lora, tid);
                 const int sl = a.lat_table[p / a.lat_page];
@@ -710,7 +723,8 @@ constexpr size_t kF32Smem = (size_t) MB_CH * 512 * sizeof(uint16_t) + (size_t) M
 static_assert(kF32Smem <= 48 * 1024, "the F32 prompt attention must fit the default 48 KB of shared memory");
 __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
                                                        const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
-                                                       int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
+                                                       int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8,
+                                                       const uint16_t* __restrict__ lat_host, long long split) {
     constexpr int KV = 512;
     extern __shared__ float sm[];
     uint16_t* sL = (uint16_t*) sm;   // MB_CH x KV, FP16
@@ -743,9 +757,10 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
         for (int i = tid; i < MB_CH * KV / 4; i += blockDim.x) {
             const int s = i / (KV / 4), c4 = i - s * (KV / 4);
             const int cell = s_cell[s];
+            const uint16_t* const b = lat_base(lat, lat_host, split, cell);
             ((uint2*) sL)[i] = cell < 0 ? make_uint2(0u, 0u)
-                               : q8 ? lat8_h4(lat8_rec(lat, KV, cell), KV, c4)
-                                    : ((const uint2*) (lat + (size_t) KV * cell))[c4];
+                               : q8 ? lat8_h4(lat8_rec(b, KV, cell), KV, c4)
+                                    : ((const uint2*) (b + (size_t) KV * cell))[c4];
         }
         __syncthreads();
         for (int s = 0; s < MB_CH; ++s) {
@@ -872,7 +887,8 @@ __global__ void SAGUARO_FA_BOUNDS mla_attn_f32t_kernel(const float* __restrict__
                                                                const uint16_t* __restrict__ lat,
                                                                const int* __restrict__ cells_all,
                                                                const int* __restrict__ n_sel_arr, int n_sel_max,
-                                                               float scale, float* __restrict__ ctx) {
+                                                               float scale, float* __restrict__ ctx,
+                                                               const uint16_t* __restrict__ lat_host, long long split) {
     using namespace fa;
     constexpr int NG = C / 64;              // a thread's cell float4 groups: cells 4 cq + 64 g
     constexpr int QPT = H * KS / 4 / 256;   // Q float4 a thread a slice
@@ -919,12 +935,14 @@ __global__ void SAGUARO_FA_BOUNDS mla_attn_f32t_kernel(const float* __restrict__
             for (int r = 0; r < LPT; ++r) {
                 const int k8 = ((tid + 256 * r) % (KS / 8)) * 8;
                 if constexpr (Q8) {
-                    const uint8_t* rec = lat8_rec(lat, KV, lcell[r] >= 0 ? lcell[r] : 0);
+                    const uint8_t* rec = lat8_rec(lat_base(lat, lat_host, split, lcell[r] >= 0 ? lcell[r] : 0), KV,
+                                                  lcell[r] >= 0 ? lcell[r] : 0);
                     lw[r] = lcell[r] >= 0 ? __ldg(reinterpret_cast<const uint2*>(rec + k0 + k8)) : make_uint2(0u, 0u);
                     ld[r] = __ldg(reinterpret_cast<const unsigned short*>(rec + KV) + ((k0 + k8) >> 5));
                 } else {
                     lpre[r] = lcell[r] >= 0
-                                  ? __ldg(reinterpret_cast<const uint4*>(lat + (size_t) lcell[r] * KV + k0 + k8))
+                                  ? __ldg(reinterpret_cast<const uint4*>(
+                                        lat_base(lat, lat_host, split, lcell[r]) + (size_t) lcell[r] * KV + k0 + k8))
                                   : make_uint4(0u, 0u, 0u, 0u);
                 }
             }
@@ -1005,12 +1023,15 @@ __global__ void SAGUARO_FA_BOUNDS mla_attn_f32t_kernel(const float* __restrict__
                 const int i = tid + 256 * r, c = i >> 6, k8 = (i & 63) * 8;
                 const int cell = s0 + c0 + c < ns ? __ldg(cl + s0 + c0 + c) : -1;
                 if constexpr (Q8) {
-                    const uint8_t* rec = lat8_rec(lat, KV, cell >= 0 ? cell : 0);
+                    const uint8_t* rec = lat8_rec(lat_base(lat, lat_host, split, cell >= 0 ? cell : 0), KV,
+                                                  cell >= 0 ? cell : 0);
                     pw[r] = cell >= 0 ? __ldg(reinterpret_cast<const uint2*>(rec + k8)) : make_uint2(0u, 0u);
                     pd[r] = __ldg(reinterpret_cast<const unsigned short*>(rec + KV) + (k8 >> 5));
                 } else {
-                    ppre[r] = cell >= 0 ? __ldg(reinterpret_cast<const uint4*>(lat + (size_t) cell * KV + k8))
-                                        : make_uint4(0u, 0u, 0u, 0u);
+                    ppre[r] = cell >= 0
+                                  ? __ldg(reinterpret_cast<const uint4*>(lat_base(lat, lat_host, split, cell) +
+                                                                         (size_t) cell * KV + k8))
+                                  : make_uint4(0u, 0u, 0u, 0u);
                 }
             }
         };
@@ -1117,7 +1138,8 @@ constexpr size_t kTcSmem = (size_t) TC_HG * 512 * 4 + (size_t) TC_HG * 512 * 2 +
 __global__ void __launch_bounds__(256) mla_attn_tc_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
                                                           const int* __restrict__ cells_all,
                                                           const int* __restrict__ n_sel_arr, int n_sel_max, int n_head,
-                                                          float scale, float* __restrict__ ctx, bool q8) {
+                                                          float scale, float* __restrict__ ctx, bool q8,
+                                                          const uint16_t* __restrict__ lat_host, long long split) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     // Pascal (sm_6x): no tensor cores - mla_attn takes the F32 kernel there (major < 7), never this one
 #else
@@ -1152,9 +1174,10 @@ __global__ void __launch_bounds__(256) mla_attn_tc_kernel(const float* __restric
         for (int k = 0; k < PRE; ++k) {
             const int i = tid + k * 256, s = i / (KV / 8), c8 = i - s * (KV / 8);
             const int cell = c0 + s < ns ? cl[c0 + s] : -1;
+            const uint16_t* const b = lat_base(lat, lat_host, split, cell);
             pre[k] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
-                     : q8 ? lat8_h8(lat8_rec(lat, KV, cell), KV, c8)
-                          : ((const uint4*) (lat + (size_t) KV * cell))[c8];
+                     : q8 ? lat8_h8(lat8_rec(b, KV, cell), KV, c8)
+                          : ((const uint4*) (b + (size_t) KV * cell))[c8];
         }
     };
     issue(0);
@@ -1245,7 +1268,8 @@ constexpr size_t kT2Smem = (size_t) (T2_H + T2_C) * T2_LD * 2 + (size_t) T2_KP *
 __global__ void __launch_bounds__(256) mla_attn_tc2_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
                                                            const int* __restrict__ cells_all,
                                                            const int* __restrict__ n_sel_arr, int n_sel_max, int n_head,
-                                                           float scale, float* __restrict__ ctx, bool q8) {
+                                                           float scale, float* __restrict__ ctx, bool q8,
+                                                           const uint16_t* __restrict__ lat_host, long long split) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     // Pascal (sm_6x): no tensor cores - mla_attn takes the F32 kernel there (major < 7), never this one
 #else
@@ -1281,9 +1305,10 @@ __global__ void __launch_bounds__(256) mla_attn_tc2_kernel(const float* __restri
             __syncthreads();
             for (int i = tid; i < T2_C * (KV / 8); i += 256) {
                 const int rr = i / (KV / 8), c8 = i % (KV / 8), cell = s_cell[rr];
+                const uint16_t* const b = lat_base(lat, lat_host, split, cell);
                 const uint4 v = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
-                                : q8      ? lat8_h8(lat8_rec(lat, KV, cell), KV, c8)
-                                          : ((const uint4*) (lat + (size_t) KV * cell))[c8];
+                                : q8      ? lat8_h8(lat8_rec(b, KV, cell), KV, c8)
+                                          : ((const uint4*) (b + (size_t) KV * cell))[c8];
                 *(uint4*) (srow + rr * T2_LD + c8 * 8) = v;
             }
             __syncthreads();
@@ -1402,7 +1427,9 @@ __global__ void __launch_bounds__(256, 1) mla_attn_v70_kernel(const float* __res
                                                               const int* __restrict__ cells_all,
                                                               const int* __restrict__ n_sel_arr, int n_sel_max,
                                                               int n_head, float scale, float* __restrict__ ctx, bool q8,
-                                                              int cblk = 0, float* __restrict__ part = nullptr) {
+                                                              int cblk = 0, float* __restrict__ part = nullptr,
+                                                              const uint16_t* __restrict__ lat_host = nullptr,
+                                                              long long split = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     // Pascal (sm_6x): no tensor cores - mla_attn launches this on Volta only
 #else
@@ -1448,9 +1475,10 @@ __global__ void __launch_bounds__(256, 1) mla_attn_v70_kernel(const float* __res
         for (int r = 0; r < RPT; ++r) {
             const int i = tid + 256 * r, rr = i / (KV / 8), c8 = i % (KV / 8);
             const int cell = i0 + rr < ns ? cl[i0 + rr] : -1;
+            const uint16_t* const b = lat_base(lat, lat_host, split, cell);
             pre[r] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
-                     : q8      ? lat8_h8(lat8_rec(lat, KV, cell), KV, c8)
-                               : ((const uint4*) (lat + (size_t) KV * cell))[c8];
+                     : q8      ? lat8_h8(lat8_rec(b, KV, cell), KV, c8)
+                               : ((const uint4*) (b + (size_t) KV * cell))[c8];
         }
     };
     if (ns > cb0) fetch(cb0);
@@ -1614,7 +1642,8 @@ constexpr size_t kTcRegSmem = (size_t) TC_HG * 512 * 2 + (size_t) TC_CH * 512 * 
 __global__ void __launch_bounds__(256) mla_attn_tc_reg_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
                                                               const int* __restrict__ cells_all,
                                                               const int* __restrict__ n_sel_arr, int n_sel_max, int n_head,
-                                                              float scale, float* __restrict__ ctx, bool q8) {
+                                                              float scale, float* __restrict__ ctx, bool q8,
+                                                              const uint16_t* __restrict__ lat_host, long long split) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     // Pascal (sm_6x): no tensor cores - never picked there (it needs sm_75's fragment layout)
 #else
@@ -1650,9 +1679,10 @@ __global__ void __launch_bounds__(256) mla_attn_tc_reg_kernel(const float* __res
         for (int k = 0; k < PRE; ++k) {
             const int i = tid + k * 256, s = i / (KV / 8), c8 = i - s * (KV / 8);
             const int cell = c0 + s < ns ? cl[c0 + s] : -1;
+            const uint16_t* const b = lat_base(lat, lat_host, split, cell);
             pre[k] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
-                     : q8 ? lat8_h8(lat8_rec(lat, KV, cell), KV, c8)
-                          : ((const uint4*) (lat + (size_t) KV * cell))[c8];
+                     : q8 ? lat8_h8(lat8_rec(b, KV, cell), KV, c8)
+                          : ((const uint4*) (b + (size_t) KV * cell))[c8];
         }
     };
     issue(0);
@@ -1798,7 +1828,8 @@ __global__ void __launch_bounds__(256) mla_attn_mma_kernel(const float* __restri
                                                            const uint16_t* __restrict__ lat,
                                                            const int* __restrict__ cells_all,
                                                            const int* __restrict__ n_sel_arr, int n_sel_max, int n_head,
-                                                           float scale, float* __restrict__ ctx, bool q8) {
+                                                           float scale, float* __restrict__ ctx, bool q8,
+                                                           const uint16_t* __restrict__ lat_host, long long split) {
     extern __shared__ __align__(16) unsigned char mt_sm[];
     __half* sQ = (__half*) mt_sm;                 // MT_H x MT_LD
     __half* sL = sQ + MT_H * MT_LD;               // MT_C x MT_LD
@@ -1847,8 +1878,10 @@ __global__ void __launch_bounds__(256) mla_attn_mma_kernel(const float* __restri
             const int r = i / (MT_KV / 8), c8 = i - r * (MT_KV / 8);
             const int cell = s_cell[r];
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (cell >= 0)
-                v = q8 ? lat8_h8(lat8_rec(lat, MT_KV, cell), MT_KV, c8) : ((const uint4*) (lat + (size_t) MT_KV * cell))[c8];
+            if (cell >= 0) {
+                const uint16_t* const b = lat_base(lat, lat_host, split, cell);
+                v = q8 ? lat8_h8(lat8_rec(b, MT_KV, cell), MT_KV, c8) : ((const uint4*) (b + (size_t) MT_KV * cell))[c8];
+            }
             *(uint4*) (sL + r * MT_LD + 8 * c8) = v;
         }
         __syncthreads();
@@ -1958,7 +1991,8 @@ __global__ void __launch_bounds__(256) mla_attn_wmma_kernel(const _Float16* __re
                                                             const uint16_t* __restrict__ lat,
                                                             const int* __restrict__ cells_all,
                                                             const int* __restrict__ n_sel_arr, int n_sel_max,
-                                                            int n_head, float scale, float* __restrict__ ctx, bool q8) {
+                                                            int n_head, float scale, float* __restrict__ ctx, bool q8,
+                                                            const uint16_t* __restrict__ lat_host, long long split) {
 #if !MAYA_ROCWMMA
     __builtin_trap();   // (a device pass without rocWMMA: never launched there)
 #else
@@ -1990,9 +2024,10 @@ __global__ void __launch_bounds__(256) mla_attn_wmma_kernel(const _Float16* __re
         for (int k = 0; k < PRE; ++k) {
             const int i = tid + k * 256, s = i / (KV / 8), c8 = i - s * (KV / 8);
             const int cell = c0 + s < ns ? cl[c0 + s] : -1;
+            const uint16_t* const b = lat_base(lat, lat_host, split, cell);
             pre[k] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
-                     : q8 ? lat8_h8(lat8_rec(lat, KV, cell), KV, c8)
-                          : ((const uint4*) (lat + (size_t) KV * cell))[c8];
+                     : q8 ? lat8_h8(lat8_rec(b, KV, cell), KV, c8)
+                          : ((const uint4*) (b + (size_t) KV * cell))[c8];
         }
     };
     issue(0);
@@ -2101,7 +2136,8 @@ __device__ __forceinline__ int mla2_wmma_row(int i, int hi) {
 __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
         const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
-        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
+        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8,
+        const uint16_t* __restrict__ lat_host, long long split) {
     __shared__ __align__(16) _Float16 sl[16][512];
     __shared__ __align__(16) _Float16 ph[16][16], pl[16][16];
     __shared__ float scores[8][16][16], qi[8][16];
@@ -2135,9 +2171,10 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         __syncthreads();
         for (int i = tid; i < 16 * 512 / 8; i += 256) {
             const int r = i / 64, col = (i % 64) * 8, cell = cells[r];
+            const uint16_t* const b = lat_base(lat, lat_host, split, cell);
             *(uint4*)(&sl[r][col]) = cell < 0 ? make_uint4(0, 0, 0, 0)
-                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, col / 8)
-                     : *(const uint4*)(lat + (size_t)cell * 512 + col);
+                : q8 ? lat8_h8(lat8_rec(b, 512, cell), 512, col / 8)
+                     : *(const uint4*)(b + (size_t)cell * 512 + col);
         }
         __syncthreads();
         mla2_f8 dot = {};
@@ -2212,7 +2249,8 @@ using mf_f4 = float __attribute__((ext_vector_type(4)));
 __global__ void __launch_bounds__(256) mla_attn_mfma_kernel(
         const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
         const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
-        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
+        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8,
+        const uint16_t* __restrict__ lat_host, long long split) {
 #if defined(__gfx942__) || defined(__gfx950__)
     __shared__ __align__(16) _Float16 sl[16 * MF_LD];
     __shared__ __align__(16) _Float16 ph[16][16], pl[16][16];
@@ -2259,9 +2297,10 @@ __global__ void __launch_bounds__(256) mla_attn_mfma_kernel(
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int i = tid + 256 * k, r = i >> 6, col = (i & 63) * 8, cell = cells[r];
+            const uint16_t* const b = lat_base(lat, lat_host, split, cell);
             const uint4 v = cell < 0 ? make_uint4(0, 0, 0, 0)
-                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, col / 8)
-                     : *(const uint4*) (lat + (size_t) cell * 512 + col);
+                : q8 ? lat8_h8(lat8_rec(b, 512, cell), 512, col / 8)
+                     : *(const uint4*) (b + (size_t) cell * 512 + col);
             uint2* d = (uint2*) (&sl[r * MF_LD + col]);   // row stride 1032 bytes: 8-byte aligned only
             d[0] = make_uint2(v.x, v.y);
             d[1] = make_uint2(v.z, v.w);
@@ -2936,12 +2975,13 @@ bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, i
 #if !defined(MAYA_USE_HIP)
 // SAGUARO_GLM_PREFILL_ATTN_CHECK=1 (debug): the chosen kernel's ctx against the 16-head F32 kernel's, one line a call
 static void attn_check_f32(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
-                           int n_head, float scale, int T, const float* ctx, cudaStream_t s, bool lat_q8) {
+                           int n_head, float scale, int T, const float* ctx, cudaStream_t s, bool lat_q8,
+                           const uint16_t* lat_host, long long split) {
     const size_t n = (size_t) T * n_head * 512;
     float* ref = nullptr;
     if (cudaMalloc(&ref, n * sizeof(float)) == cudaSuccess) {
         mla_attn_kernel<<<dim3((unsigned) T, (unsigned) (n_head / MB_HG)), 256, kF32Smem, s>>>(
-            q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ref, lat_q8);
+            q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ref, lat_q8, lat_host, split);
         std::vector<float> A(n), B(n);
         cudaStreamSynchronize(s);
         cudaMemcpy(A.data(), ctx, n * sizeof(float), cudaMemcpyDeviceToHost);
@@ -2967,7 +3007,8 @@ static void attn_check_f32(const float* q_abs, const uint16_t* lat, const int* c
 #endif
 
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
-              int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
+              int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8, const uint16_t* lat_host,
+              int64_t split) {
     if (T <= 0) return;
     if (kv_lora != 512 || n_head % MB_HG != 0) {
         std::fprintf(stderr, "glm_batch mla_attn: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
@@ -3046,19 +3087,19 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
         }
         if (tc_ok[dev] == 1 && v70_ok[dev] == 1 && n_head % T2_H == 0)
             mla_attn_v70_kernel<false><<<dim3((unsigned) T, (unsigned) (n_head / T2_H)), 256, kV7Smem, s>>>(
-                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8, 0, nullptr, lat_host, split);
         else if (tc_ok[dev] == 1 && want_tc2 && tc2_ok[dev] == 1 && n_head % T2_H == 0)
             mla_attn_tc2_kernel<<<dim3((unsigned) T, (unsigned) (n_head / T2_H)), 256, kT2Smem, s>>>(
-                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8, lat_host, split);
         else if (tc_ok[dev] == 3)
             mla_attn_mma_kernel<<<dim3((unsigned) T, (unsigned) (n_head / MT_H)), 256, kMtSmem, s>>>(
-                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8, lat_host, split);
         else if (tc_ok[dev] == 2)
-            mla_attn_tc_reg_kernel<<<grid, 256, kTcRegSmem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+            mla_attn_tc_reg_kernel<<<grid, 256, kTcRegSmem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8, lat_host, split);
         else
-            mla_attn_tc_kernel<<<grid, 256, kTcSmem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+            mla_attn_tc_kernel<<<grid, 256, kTcSmem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8, lat_host, split);
         check("mla_attn_tc");
-        if (check_tc) attn_check_f32(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8);
+        if (check_tc) attn_check_f32(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8, lat_host, split);
         return;
     }
     // GPUs without tensor cores (Pascal; or SAGUARO_GLM_PREFILL_ATTN=f32): the register-tiled F32 kernel, 64 heads a
@@ -3078,22 +3119,24 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
         }
         if (lat_q8)
             mla_attn_f32t_kernel<true><<<(unsigned) T, 256, sizeof(fa::Smem), s>>>(q_abs, lat, cells, n_sel, n_sel_max,
-                                                                                   scale, ctx);
+                                                                                   scale, ctx, lat_host, split);
         else
             mla_attn_f32t_kernel<false><<<(unsigned) T, 256, sizeof(fa::Smem), s>>>(q_abs, lat, cells, n_sel, n_sel_max,
-                                                                                    scale, ctx);
+                                                                                     scale, ctx, lat_host, split);
         check("mla_attn_f32t");
-        if (check_tc) attn_check_f32(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8);
+        if (check_tc) attn_check_f32(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8, lat_host, split);
         return;
     }
 #endif
-    mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8,
+                                                lat_host, split);
     check("mla_attn");
 }
 
 #if defined(MAYA_USE_HIP)
 void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
-                   int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
+                   int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8,
+                   const uint16_t* lat_host, int64_t split) {
     if (T <= 0) return;
     if (kv_lora != 512 || n_head % HW_HG != 0) {
         std::fprintf(stderr, "glm_batch mla_attn_f16q: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
@@ -3102,7 +3145,7 @@ void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, c
     // kHwSmem is below the 64 KiB a workgroup may take without opting in
     const dim3 grid((unsigned) T, (unsigned) (n_head / HW_HG));
     mla_attn_wmma_kernel<<<grid, 256, kHwSmem, s>>>((const _Float16*) q16, lat, cells, n_sel, n_sel_max, n_head, scale, ctx,
-                                                    lat_q8);
+                                                    lat_q8, lat_host, split);
     check("mla_attn_wmma");
 }
 
@@ -3111,7 +3154,8 @@ bool mla_wmma2_default() { const int a = mla_wmma2_arch(); return a == 1 || a ==
 bool mla_mfma_supported() { return mla_wmma2_arch() == 5; }
 
 void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
-                    int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
+                    int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8,
+                    const uint16_t* lat_host, int64_t split) {
     if (T <= 0) return;
     if (kv_lora != 512 || n_head % 16 != 0) {
         std::fprintf(stderr, "glm_batch mla_attn_wmma2: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
@@ -3119,9 +3163,11 @@ void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, c
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head / 16));
     if (mla_wmma2_arch() == 5)
-        mla_attn_mfma_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        mla_attn_mfma_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8,
+                                                  lat_host, split);
     else
-        mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8,
+                                                   lat_host, split);
     check("mla_attn_wmma2");
 }
 #endif

@@ -186,6 +186,12 @@ public:
     /// state serves nothing but position 0
     bool host_bind(const std::vector<HostState>& parts, int64_t pos, std::string& err);
     bool host_unbind(bool ok, std::string& err);
+    /// A read's end (unit 7): the read ran beside steps, so the bound row (state_) may be another conversation's
+    /// by now - the position mark goes to the read's own regions (`parts`, the ones it was bound with), at the
+    /// position each part's prefill_finish left (pos_).  ok = false: the read failed, its recurrent states stand
+    /// anywhere (-1), as host_unbind's.  A row still bound as the read's is let go (host_drop); another's is left
+    /// to its own host_unbind.
+    bool host_read_end(const std::vector<HostState>& parts, bool ok, std::string& err);
     bool host_logits(float* dst, bool on_device, std::string& err);   // the last forward()'s row
     /// A step, one token of each of n conversations: host_begin queues it through every part, host_finish waits for it.
     /// host_lanes() of them may be under way, no conversation in two; they land in the order they began.

@@ -36,11 +36,13 @@ namespace {
 
 using bf16_t = __nv_bfloat16;
 
-constexpr size_t kScoreBudget = (size_t) 64 << 20;   // <= 64 MiB attention score tile
-constexpr int kFfnChunk = 2048;                      // MLP tile rows
-constexpr size_t kCublasWs = (size_t) 16 << 20;      // 16 MiB cuBLAS workspace
+// (the room arithmetic lives in ling_vision.hpp now - the family's CPU-side declaration prices the same
+// figures without a GPU build, ling-pictures-144 unit 5; these are the .cu's own spellings of them)
+constexpr size_t kScoreBudget = kVisionScoreBudget;   // <= 64 MiB attention score tile
+constexpr int kFfnChunk = kVisionFfnChunk;            // MLP tile rows
+constexpr size_t kCublasWs = kVisionCublasWs;         // 16 MiB cuBLAS workspace
 
-inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
+inline size_t align256(size_t n) { return vision_align(n); }
 
 __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.79788456080286536f * (x + 0.044715f * x * x * x)));
@@ -309,46 +311,10 @@ struct VisionTower::Impl {
     const void *lp0_w = nullptr, *lp0_b = nullptr, *lp2_w = nullptr, *lp2_b = nullptr;
     std::vector<BlockPtrs> blocks;
 
-    // Single-block weight staging bytes on GPU
-    size_t block_w_bytes() const {
-        const size_t D = (size_t) g.dim, FF = (size_t) g.ff;
-        size_t s = 0;
-        s += align256(D * 4) * 4;              // n1_w, n1_b, n2_w, n2_b (F32)
-        s += align256(3 * D * D * 2);          // qkv_w (BF16)
-        s += align256(3 * D * 4);              // qkv_b (F32)
-        s += align256(D * D * 2);              // proj_w (BF16)
-        s += align256(D * 4);                  // proj_b (F32)
-        s += align256(FF * D * 2);             // fc1_w (BF16)
-        s += align256(FF * 4);                 // fc1_b (F32)
-        s += align256(D * FF * 2);             // fc2_w (BF16)
-        s += align256(D * 4);                  // fc2_b (F32)
-        // Also covers projector + patch_embed + pos_embed when reused before/after blocks
-        const size_t p_init = align256(D * 1536 * 2) + align256(D * 4) + align256((size_t) g.grid * g.grid * D * 2);
-        const size_t p_proj = align256(D * 4) * 2 + align256((size_t) g.out_dim * 4 * D * 2) +
-                              align256((size_t) g.out_dim * 4) + align256((size_t) g.out_dim * g.out_dim * 2) +
-                              align256((size_t) g.out_dim * 4);
-        return std::max({s, p_init, p_proj});
-    }
+    // Single-block weight staging bytes on GPU (the arithmetic is the header's - one figure, one place)
+    size_t block_w_bytes() const { return vision_block_w_bytes(g); }
 
-    size_t room_for(int width, int height) const {
-        const int tok = g.tokens(width, height);
-        if (tok <= 0) return 0;
-        const size_t N = (size_t) tok * 4;
-        const size_t D = (size_t) g.dim, FF = (size_t) g.ff, OD = (size_t) g.out_dim;
-        size_t s = kCublasWs;
-        s += align256((size_t) height * width * 3);                    // d_rgb
-        s += align256(N * D * 4);                                      // x (F32)
-        s += align256(std::max(N * 1536 * 2, N * D * 2));              // x16 / patches16 (BF16)
-        s += align256(block_w_bytes());                                // 1-block / proj weights
-        // Shared working scratch for QKV/attn OR MLP OR projector
-        const size_t qkv_b = align256(N * 3 * D * 4) + align256(N * D * 4) * 3 + align256(kScoreBudget) +
-                             align256((size_t) g.heads * 512 * g.hd * 4);
-        const size_t mlp_b = align256((size_t) kFfnChunk * FF * 4) + align256((size_t) kFfnChunk * FF * 2) +
-                             align256((size_t) kFfnChunk * D * 4);
-        const size_t prj_b = align256((size_t) tok * OD * 4) * 2 + align256((size_t) tok * OD * 2);
-        s += std::max({qkv_b, mlp_b, prj_b}) + 4096;
-        return s;
-    }
+    size_t room_for(int width, int height) const { return vision_room_of(g, width, height); }
 };
 
 VisionTower::VisionTower() : p_(std::make_unique<Impl>()) {}
@@ -358,13 +324,10 @@ const VisionGeo& VisionTower::geo() const { return p_->g; }
 size_t VisionTower::last_bytes() const { return p_->last_b; }
 bool VisionTower::last_lent() const { return p_->last_l; }
 int VisionTower::device() const { return p_->dev; }
+void VisionTower::set_device(int dev) { p_->dev = dev; }
 
 size_t VisionTower::room_of(int width, int height) const { return p_->room_for(width, height); }
-size_t VisionTower::max_room_bytes() const {
-    const int f = p_->g.factor();
-    const int side = ((int) std::sqrt((double) p_->g.max_pixels) / f) * f;
-    return p_->room_for(side, side);
-}
+size_t VisionTower::max_room_bytes() const { return vision_max_room_bytes(p_->g); }
 
 bool VisionTower::load(const std::string& mmproj_path, int dev, std::string& err) {
     try {

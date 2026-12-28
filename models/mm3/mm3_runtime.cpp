@@ -4,11 +4,14 @@
 
 #include "ds4_os.hpp"          // (replace_file: the learned profile's atomic rename, as src/mm3's program does it)
 #include "mm3/mm3_spec.hpp"
+#include "mm3/mm3_stages.hpp"  // (mm3-stages-144 unit 6: StagesDrive - the host's lanes over the engine's pipe_tick)
 #include "mm3/mm3_tower.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <functional>
 #include <vector>
 
 namespace saguaro::model::mm3 {
@@ -58,6 +61,12 @@ public:
         const auto stop = [&](const std::string& why) { turn_off(why); none(); return Status{}; };
         // (the engine's context feed failed on an earlier step: no drafts from here on, until the next load)
         if (off_.load() || (engine_ != nullptr && engine_->draft_failed())) return none(), Status{};
+        // (mm3-stages-144 unit 6: the pipe empty before the draft.  The draft (draftm) shares the head card's stream and
+        //  the head's weights, and its context feed writes the conversation's ring (mm3_model.cu's draftm->load /
+        //  context); the drive drains the groups under way first, so the draft's head and ring work never interleaves a
+        //  group in flight on the head card.  A no-op with the pipe empty - which it is whenever every step is drafted
+        //  (width > 1 runs alone, the pipe untouched).)
+        if (gate_) gate_();
         for (size_t i = 0; i < reqs.size(); ++i) {
             out.n[i] = 0;
             const spec::DraftReq& r = reqs[i];
@@ -88,6 +97,10 @@ public:
         }
         return {};
     }
+
+    // (mm3-stages-144 unit 6: the seat's call, run before every propose - the pipe empty.  The seat (Mm3Model) sets
+    //  this at bind; null with the switch off.)
+    std::function<void()> gate_;
 
 private:
     Status turn_off(const std::string& why) {
@@ -170,6 +183,41 @@ public:
         // conversation's ring is on that card before binding it.)
         if (have_ring_)
             drafter_ = std::make_unique<Mm3Drafter>(engine_.get(), ring_part_, ring_, ring_dev_);
+        // (mm3-stages-144 unit 6: the stages switch - the host's lanes over the engine's pipe_tick, a read beside the
+        //  steps.  Off until measured: with it off every step runs through forward as before, bit for bit, and the drive
+        //  is never wired.  The refusal (mm3_spec.hpp) keeps SAGUARO_MM3_DEV_LOGITS out of this path - the pipeline's
+        //  logits come back to the host - so the window here is always the host's and the seat memcpys it.)
+        stages_ = stages_on();
+        if (stages_) {
+            StagesOps ops;
+            ops.stages = [this] { return engine_->pipe_stages(); };
+            ops.seqs = [this] { return engine_->seqs(); };
+            ops.vocab = [this] { return engine_->vocab(); };
+            ops.busy = [this] { return engine_->pipe_busy(); };
+            ops.tick = [this](const int* ids, const int* seq, const int* pos, int rows, int tag, std::string& err) {
+                return engine_->pipe_tick(ids, seq, pos, rows, tag, err);
+            };
+            ops.take = [this](int& tag, std::vector<float>& logits) { return engine_->pipe_take(tag, logits); };
+            ops.drop = [this] { engine_->pipe_drop(); };
+            ops.seat = [this](int slot, int row, std::string& err) { return seat_cb(slot, row, err); };
+            ops.store = [this](int lane, const float* logits, int rows, std::string& err) {
+                return store_cb(lane, logits, rows, err);
+            };
+            ops.run_alone = [this](int lane, const int* slots, std::string& err) { return run_alone_cb(lane, slots, err); };
+            ops.run_read = [this](std::string& err) { return run_read_cb(err); };
+            drive_.wire(std::move(ops));
+            lane_win_.assign((size_t) drive_.lanes(), nullptr);
+            if (drafter_)
+                drafter_->gate_ = [this] { std::string err; (void) drive_.drain(); };
+            const int st = engine_->pipe_stages();
+            if (st >= 2)
+                std::fprintf(stderr, "[mm3] the stages switch is on (SAGUARO_MM3_STAGES=1): the engine's %d stages run as "
+                                     "the host's lanes, a read beside the steps\n",
+                             st);
+            else
+                std::fprintf(stderr, "[mm3] the stages switch is on (SAGUARO_MM3_STAGES=1) but the engine has no pipeline "
+                                     "here (one stage): every step runs alone, as before\n");
+        }
         profile_saved_ = engine_->stats().profiled;   // (the loaded profile's routings count: nothing new since the load)
         // (unit 4: the seat adapter over the engine's tower.  The plan's loan and the tower's room are the
         // same figures - mm3_vision.hpp's - a drift says so, by name.)
@@ -192,6 +240,16 @@ public:
     Status prefill(const SeqView& row, std::span<const int32_t> ids, ReadCtx& ctx) override {
         if (!engine_) return Status::fail("mm3: not bound");
         if (ids.empty()) return Status::fail("mm3: an empty prompt chunk");
+        // (mm3-stages-144 unit 6: with the switch on, the read's machinery run synchronously - the host reads through
+        //  read_begin / read_landed while steps are under way and through prefill when they are not, so the pipe is
+        //  empty here and read_landed's drain is a no-op; the chunk runs through the engine's forward as a prefill
+        //  always did.  The switch off: today's body below, bit for bit.)
+        if (stages_) {
+            if (Status s = read_begin(row, ids, ctx); !s.ok) return s;
+            (void) read_landed();
+            return read_finish();
+        }
+        const SeatEnd seat_end{*this};
         if (Status s = seat_images(ctx.pictures); !s.ok) return s;
         if (Status s = seat(0, row, (int64_t) ids.size()); !s.ok) return s;
         float* out = nullptr;
@@ -263,8 +321,133 @@ public:
         return {};
     }
 
-    uint64_t give_way(int dev, uint64_t bytes) override { return engine_ ? engine_->give_way(dev, (size_t) bytes) : 0; }
-    uint64_t take_back(int dev, uint64_t bytes) override { return engine_ ? engine_->take_back(dev, (size_t) bytes) : 0; }
+    // ---- (mm3-stages-144 unit 6) the host's lanes over the engine's pipeline, and a read beside the steps.  With the
+    // switch off (stages_) every one of these is today's behaviour, bit for bit: lanes() 1, no reads beside, begin() is
+    // decode(), landed()/read_landed() true, finish()/read_finish() nothing, settle() the draft's only.)
+
+    int lanes() const override { return engine_ && stages_ ? drive_.lanes() : 1; }
+
+    bool reads_beside() const override { return engine_ != nullptr && stages_; }
+
+    // the engine's sequences are the lanes' slots: a step of more rows than the engine has sequences could never be
+    // seated, so the host is told before it plans them (the switch off: the default, nothing to reserve)
+    Status reserve(const StepShape& largest) override {
+        if (!engine_ || !stages_) return {};
+        if (largest.rows > engine_->seqs())
+            return Status::fail("mm3: a step of " + std::to_string(largest.rows) +
+                                " rows needs as many sequences (the engine has " + std::to_string(engine_->seqs()) + ")");
+        return {};
+    }
+
+    // a lane's step begun: the pipe's path (width 1, its rows ticked in) or the alone path (a drafted step, or no
+    // pipeline here, run through the engine's forward with the pipe empty).  The switch off: decode(), as before.
+    Status begin(int lane, const Step& step, StepOut& out) override {
+        if (!engine_) return Status::fail("mm3: not bound");
+        if (!stages_) return decode(step, out);
+        const size_t n = step.rows.size();
+        const int W = step.shape.width;
+        if (n == 0 || n > (size_t) engine_->seqs() || step.tokens.size() < n * (size_t) W)
+            return Status::fail("mm3: a step of " + std::to_string(n) + " rows of width " + std::to_string(W) +
+                                " (at most " + std::to_string(engine_->seqs()) + " rows)");
+        if (drafter_ == nullptr && W != 1)
+            return Status::fail("mm3: a step of width " + std::to_string(W) + " needs the DSpark drafter (none here)");
+        float* lg = nullptr;
+        bool dev = false;
+        if (Status s = window(out.logits, (int) n, W, lg, dev); !s.ok) return s;   // (dev: the refusal keeps it kHost)
+        if (lane < 0 || lane >= (int) lane_win_.size())
+            return Status::fail("mm3: no such lane (" + std::to_string(lane) + ")");
+        lane_win_[(size_t) lane] = lg;
+        pos_.clear();
+        conv_.clear();
+        pos_.reserve(n);
+        conv_.reserve(n);
+        for (size_t r = 0; r < n; ++r) {
+            pos_.push_back(step.rows[r].pos);
+            conv_.push_back(step.rows[r].conv);
+        }
+        const StageStep ss{step.tokens, pos_, conv_, W};
+        step_ = &step;   // (the seat's callbacks reach the step only while the drive holds it)
+        std::string err;
+        const bool ok = drive_.begin(lane, ss, err);
+        step_ = nullptr;
+        if (!ok) {
+            lane_win_[(size_t) lane] = nullptr;
+            return Status::fail("mm3: " + err);
+        }
+        return {};
+    }
+
+    bool landed(int lane) override {
+        if (!engine_ || !stages_) return true;   // (the switch off: begin() ran the step, nothing under way)
+        return drive_.landed(lane);              // (one tick: every group in flight runs a stage; a finished one lands)
+    }
+
+    Status finish(int lane) override {
+        if (!engine_) return Status::fail("mm3: not bound");
+        if (!stages_) return {};   // (the switch off: begin() ran the step, nothing under way)
+        std::string why;
+        if (!drive_.finish(lane, why)) return Status::fail("mm3: " + why);
+        if (lane >= 0 && lane < (int) lane_win_.size()) lane_win_[(size_t) lane] = nullptr;
+        return {};
+    }
+
+    // a read beside the steps: read_begin takes an engine sequence for the row (the seat seats its state and its
+    // pictures), read_landed drains the pipe and runs the chunk, read_finish gives the sequence back and returns the
+    // chunk's status.  The switch off: prefill(), as before.
+    Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
+        if (!engine_) return Status::fail("mm3: not bound");
+        if (!stages_) return prefill(row, chunk, ctx);
+        if (chunk.empty()) return Status::fail("mm3: an empty prompt chunk");
+        rd_row_ = &row;
+        rd_ids_ = chunk;
+        rd_ctx_ = &ctx;
+        rd_st_ = {};
+        std::string err;
+        int slot = -1;
+        if (!drive_.read_begin(slot, err)) {
+            rd_clear();
+            return Status::fail("mm3: " + err);
+        }
+        rd_slot_ = slot;
+        std::string serr;
+        if (!seat_for(slot, row, (int64_t) chunk.size(), serr)) {   // (the row's state seated into the read's sequence)
+            drive_.read_release();
+            rd_clear();
+            return Status::fail("mm3: " + serr);
+        }
+        return {};
+    }
+
+    bool read_landed() override {
+        if (!engine_ || !stages_) return true;   // (the switch off: the host reads with prefill, nothing under way)
+        return drive_.read_landed();   // (drains the pipe, runs the chunk through the seat; the status is the seat's)
+    }
+
+    Status read_finish() override {
+        if (!engine_ || !stages_) return {};   // (the switch off: today's default)
+        const Status s = rd_st_;
+        drive_.read_release();
+        rd_clear();
+        return s;
+    }
+
+    uint64_t give_way(int dev, uint64_t bytes) override {
+        if (!engine_) return 0;
+        // (mm3-stages-144 unit 6: the pipe empty - the sequences the groups under way hold are the engine's to move)
+        if (stages_) {
+            std::string err;
+            (void) drive_.drain();
+        }
+        return engine_->give_way(dev, (size_t) bytes);
+    }
+    uint64_t take_back(int dev, uint64_t bytes) override {
+        if (!engine_) return 0;
+        if (stages_) {
+            std::string err;
+            (void) drive_.drain();
+        }
+        return engine_->take_back(dev, (size_t) bytes);
+    }
 
     // (unit 4) the family's seat adapter over the engine's tower (null without one: the pack carries no tower,
     // or its geometry is unexpected - the placement's note says which)
@@ -275,7 +458,13 @@ public:
 
     // (unit 5) returns once the draft's context feed - the ring write behind a step - is done, so the host may move,
     // copy or free the conversation's ring (its state part) without racing the card.  A no-op without the draft.
-    void settle(uint64_t /*conv*/) override { if (engine_) engine_->settle_draft(); }
+    // (mm3-stages-144 unit 6: with the switch on, the lane serving this conversation lands first - its K/V writes
+    // complete - so the host may move the conversation's state.  The switch off: the draft's settle only, as before.)
+    void settle(uint64_t conv) override {
+        if (!engine_) return;
+        if (stages_) drive_.settle_conv(conv);
+        engine_->settle_draft();
+    }
 
     // A quiet point (the host's loop idle, nothing in flight): the learned expert profile saved beside the last
     // one's, atomically, and only when routings moved since the last save (docs/design/MM3-ON-HOST.md's item 2).
@@ -303,6 +492,11 @@ private:
     // tokens' positions (absolute, intersected with each chunk), an empty set clearing the last prompt's.
     // Every prefill call seats them anew, so a read's chunks - and another row's reads between them - carry
     // the right picture's rows, whichever way the loop interleaves.
+    // The seat ends with the read's call (SeatEnd): the engine looks the rows up by position, whichever chat is bound.
+    struct SeatEnd {
+        Mm3Model& m;
+        ~SeatEnd() { m.engine_->set_images({}); }
+    };
     Status seat_images(std::span<const PictureRows> pics) {
         std::vector<::mm3::Model::Image> imgs;
         imgs.reserve(pics.size());
@@ -347,6 +541,129 @@ private:
         (void) engine_->bind_draft_ring(pv.vram.base, pv.vram.bytes, err);
     }
 
+    // ---- (mm3-stages-144 unit 6) the drive's calls to the engine and the seat.  Each runs on the host's thread (the
+    // drive calls them from begin / landed / finish / drain / settle), reaching the stashed step_ / rd_* - set before
+    // the call, cleared after.  A bare err (no "mm3: " prefix): the drive carries it to the lane or the read, and the
+    // override that asked adds the prefix.  seat_for is seat()'s shape for the drive's bool / bare-err contract.
+    bool seat_for(int s, const SeqView& row, int64_t n, std::string& err) {
+        if (row.pos < 0 || row.pos + n > ctx_) {
+            err = "the context is full (" + std::to_string(ctx_) + ")";
+            return false;
+        }
+        if (!layer_caches(spec_, row.kv, row.pos, row.pos + n, caches_, err)) return false;
+        if (!engine_->set_host_kv(s, caches_.data(), err)) {
+            err = "the engine's K/V: " + err;
+            return false;
+        }
+        return true;
+    }
+    bool seat_cb(int slot, int row, std::string& err) {
+        if (step_ == nullptr || row < 0 || (size_t) row >= step_->rows.size()) {
+            err = "the step's row is missing";
+            return false;
+        }
+        return seat_for(slot, step_->rows[(size_t) row], 1, err);   // (the pipe takes one token a row)
+    }
+    bool store_cb(int lane, const float* logits, int rows, std::string& err) {
+        if (lane < 0 || lane >= (int) lane_win_.size() || lane_win_[(size_t) lane] == nullptr) {
+            err = "the lane has no window";
+            return false;
+        }
+        // (the window is the host's - the refusal keeps a device window out of the pipeline path - so a memcpy serves:
+        //  the group's logits are [rows][vocab], contiguous at the lane's window cell_at(0, 0))
+        std::memcpy(lane_win_[(size_t) lane], logits, (size_t) rows * (size_t) engine_->vocab() * sizeof(float));
+        return true;
+    }
+    bool run_alone_cb(int lane, const int* slots, std::string& err) {
+        if (step_ == nullptr) {
+            err = "the step is missing";
+            return false;
+        }
+        if (lane < 0 || lane >= (int) lane_win_.size() || lane_win_[(size_t) lane] == nullptr) {
+            err = "the lane has no window";
+            return false;
+        }
+        const Step& step = *step_;
+        const size_t n = step.rows.size();
+        const int W = step.shape.width;
+        float* lg = lane_win_[(size_t) lane];
+        const size_t v = (size_t) engine_->vocab();
+        if (drafter_ != nullptr) {
+            // (decode()'s row-by-row path, the engine's sequence per row from the drive's slots: each row's W tokens at
+            //  its position, its W logits at its window cell, its ring bound and the sequence bound before the forward
+            //  whose context feed writes this step's taps to the ring)
+            for (size_t r = 0; r < n; ++r) {
+                if (!seat_for(slots[r], step.rows[r], W, err)) return false;
+                bind_ring(step.rows[r]);
+                engine_->bind(slots[r]);
+                const int32_t* tok = step.tokens.data() + r * (size_t) W;
+                float* row_out = lg + r * (size_t) W * v;
+                if (!engine_->forward(tok, W, (int) step.rows[r].pos, W, row_out, err, false)) return false;
+            }
+            return true;
+        }
+        // (decode()'s batched path, width 1: the rows seated into the drive's sequences, forward_rows over them)
+        std::vector<int> seq(n), pos(n);
+        for (size_t r = 0; r < n; ++r) {
+            if (!seat_for(slots[r], step.rows[r], 1, err)) return false;
+            seq[r] = slots[r];
+            pos[r] = (int) step.rows[r].pos;
+        }
+        if (!engine_->forward_rows(step.tokens.data(), seq.data(), pos.data(), (int) n, lg, err, false)) return false;
+        return true;
+    }
+    bool run_read_cb(std::string& err) {
+        if (rd_row_ == nullptr || rd_ctx_ == nullptr) {
+            err = "the read is missing";
+            return false;
+        }
+        // (prefill()'s body, the row seated into the drive's read sequence at read_begin: bind it, bind its ring, and
+        //  run the chunk through the engine's forward - the pipe empty (read_landed drained it), so the token path is
+        //  served.  The status is the seat's (read_finish returns it); a stopped chunk says so, done.)
+        const SeatEnd seat_end{*this};   // (seated here, not at read_begin: steps run between the two)
+        if (Status s = seat_images(rd_ctx_->pictures); !s.ok) {
+            rd_st_ = s;
+            err = s.message;
+            return false;
+        }
+        engine_->bind(rd_slot_);
+        bind_ring(*rd_row_);
+        float* out = nullptr;
+        bool dev = false;
+        if (rd_ctx_->logits != nullptr)
+            if (Status s = window(*rd_ctx_->logits, 1, 1, out, dev); !s.ok) {
+                rd_st_ = s;
+                err = s.message;
+                return false;
+            }
+        const size_t n = rd_ids_.size(), step = (size_t) std::max(1, engine_->chunk());
+        for (size_t a = 0; a < n; a += step) {
+            if (a > 0 && stop_ != nullptr && stop_->load()) {
+                Status s;
+                s.stopped = true;
+                s.done = (int64_t) a;
+                rd_st_ = s;
+                return true;
+            }
+            const size_t m = std::min(step, n - a);
+            const bool last = a + m == n && out != nullptr;
+            if (!engine_->forward(rd_ids_.data() + a, (int) m, (int) (rd_row_->pos + (int64_t) a), last ? 1 : 0,
+                                  last ? out : nullptr, err, dev)) {
+                rd_st_ = Status::fail("mm3: " + err);
+                return false;
+            }
+        }
+        rd_st_ = {};
+        return true;
+    }
+    void rd_clear() {
+        rd_row_ = nullptr;
+        rd_ids_ = {};
+        rd_ctx_ = nullptr;
+        rd_slot_ = -1;
+        rd_st_ = {};
+    }
+
     ModelConfig cfg_;
     ModelSpec spec_;
     int64_t ctx_ = 0;
@@ -366,6 +683,24 @@ private:
     int ring_part_ = -1;
     int ring_dev_ = -1;
     std::unique_ptr<Mm3Drafter> drafter_;
+    // (mm3-stages-144 unit 6: the stages switch - the host's lanes over the engine's pipe_tick, a read beside the
+    //  steps.  stages_ is the switch (off until measured); drive_ the drive (wired at bind only with the switch on);
+    //  step_ the begin()'s step, for the seat's callbacks while the drive holds it; lane_win_[lane] the lane's logits
+    //  window (the drive stores a finished group's logits there); pos_ / conv_ the begin()'s step's rows' positions and
+    //  conversations, handed to the drive as its StageStep.)
+    bool stages_ = false;
+    StagesDrive drive_;
+    const Step* step_ = nullptr;
+    std::vector<float*> lane_win_;
+    std::vector<int64_t> pos_;
+    std::vector<uint64_t> conv_;
+    // (the read beside the steps: the row, its chunk, its context, the engine sequence and the chunk's status - stashed
+    //  at read_begin(), reached by run_read_cb, cleared at read_finish().)
+    const SeqView* rd_row_ = nullptr;
+    std::span<const int32_t> rd_ids_;
+    ReadCtx* rd_ctx_ = nullptr;
+    int rd_slot_ = -1;
+    Status rd_st_;
 };
 
 }  // namespace

@@ -252,6 +252,13 @@ public:
     // One row binds as host_bind does (its recorded step set with it), so step_rows() may take the single-row path.
     void host_bind_rows(std::span<const HostState> rows, std::span<const int64_t> pos, std::span<const int64_t> end,
                         int level);
+    // The conversation's M-RoPE rope delta (ling-pictures-144 unit 5): host_bind clears it and conv_mrope_ per
+    // call, but the delta belongs to the CONVERSATION, not the call - a picture's span consumes one text position
+    // for many image rows, and every later chunk and step continues from where the last left the counter (the old
+    // program keeps it per conversation: snap.rope_delta / snap.conv_mrope).  The model host persists it in the
+    // conversation's state and applies it here after every host_bind; 0 (a conversation that never read a picture)
+    // leaves the call on plain rope.
+    void host_mrope(int64_t delta);
     // The drafter's bookkeeping as one conversation's: the positions its K/V stands at and the accepted tokens of
     // those rows.  `book` takes the bound conversation's and gives its own - a swap, as conv_bind does for the
     // trunk's host-side parts (the family keeps one a conversation; ling-draft-144 step 3).
@@ -327,6 +334,7 @@ public:
         int max_k = 0;
         int level = 0;                  // the row's stored rows' rope level (the call runs the block at it)
         int64_t kv_cells = 0;           // the row's K/V regions' cells (the room check mtp_draft_rows makes)
+        int64_t rope_delta = 0;         // the conversation's M-RoPE delta (host_mrope): 0 without pictures
     };
     void mtp_draft_rows(std::span<const DraftRowReq> reqs, std::vector<std::vector<int>>& drafts,
                         std::vector<std::vector<float>>& confs);

@@ -151,14 +151,14 @@ class Tests(unittest.TestCase):
             with self.subTest(what):
                 a, b = function(self.recurrence, "bool on()")
                 head = self.recurrence.rindex("bool on()", 0, a)
-                rec = self.compile("version", self.recurrence[:head] + before + "bool on() { " + body + card + self.recurrence[b:])
+                rec = self.compile("mistaken", self.recurrence[:head] + before + "bool on() { " + body + card + self.recurrence[b:])
                 stock = self.stock_o
                 if in_stock:
                     a, _ = function(self.stock, "bool gdn_commit_layers(")
                     ns = re.search(r"namespace \w+::kernels", self.stock)
                     at = ns.start()
                     stock = self.compile("stock_version", self.stock[:at] + ns[0] + "::batch_gdn { bool kept(); }\n" + self.stock[at:a] + in_stock + self.stock[a:])
-                found = self.wrong("version", self.main_o, stock, rec)
+                found = self.wrong("mistaken", self.main_o, stock, rec)
                 if seen_by is None:
                     self.assertEqual(found, [])
                     continue

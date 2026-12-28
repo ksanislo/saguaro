@@ -88,7 +88,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import glimmer, ik2_vision, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's picture facts)
+from serve.families import glimmer, ik2_vision, ling_pictures, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's and Ling's picture facts)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -7096,6 +7096,7 @@ class Service:
             #  vision-glm behind the host's seat (models/ik2/ik2_tower.hpp), and serve/families/ik2_vision.py
             #  carries the family's facts: the marker pair, the mmproj's geometry, the span's rule)
             prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
+                    else ling_pictures if getattr(self.engine, "family", None) == "ling"
                     else glimmer if getattr(self.template, "glimmer", False)
                     else ik2_vision if getattr(self.engine, "family", None) == "ik2" else nemochonk)
             # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
@@ -13527,16 +13528,8 @@ def main() -> int:
             # also the bench's: tools/maya_bench.py start_command)
             vmem_file = Path(a.config).resolve().with_name("vision-memory.json")
             vcfg, venv, on_demand, fp, engine_env = vision_plan(cfg, env, vmem_file)
-            # P3 item 10 (MEM-13, D-031): the planned loan - the peak stored at the tower's maximum input - rides to
-            # the engine at load as --vision-loan-mib, the one number the planner counts (CTX-3, p3-plan-at-load).
-            # Read from the NORMALIZED config (vision_plan's): on the on-demand path the measurement is stored under
-            # the cap it chose and the config's max_tokens is re-stamped to it - the raw config's 4096 default would
-            # name a key never written on a card whose chosen cap is below 4096, and the loan would be missed
-            loan_gpu = (gpu_list(cfg) or [0])[0]
-            loan_args = vision_loan_args(vcfg, vmem_file, loan_gpu)
-            if loan_args:
-                print(f"[saguaro] images: the planned vision loan is {loan_args[1]} MiB (the stored peak at the tower's "
-                      "maximum input); the engine is told --vision-loan-mib", flush=True)
+            # (the planned loan's --vision-loan-mib is saguaro-qfn's option alone, serve_qfn passes it: every engine started
+            #  here ends at its load over an option it does not know)
             vgpu_in = vcfg_in.get("gpu") if vcfg_in else None
             gpu_in = vgpu_in is True or (isinstance(vgpu_in, int) and not isinstance(vgpu_in, bool))
             if on_demand:
@@ -13553,7 +13546,7 @@ def main() -> int:
             if len(gpu_list(cfg)) > 1 and models.family(cfg) not in ("ik2", "ling"):
                 print(f"[saguaro] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
             t0 = time.time()
-            engine = StrataEngine(cfg["exe"], engine_args(cfg) + loan_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
             engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
             warn_tight_ram(engine.info.get("arena_mib"))
             if vision is None and not vcfg and engine.info.get("vision") == "ds4":
