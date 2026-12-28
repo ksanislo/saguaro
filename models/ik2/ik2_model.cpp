@@ -5,6 +5,7 @@
 #include "saguaro/mem/host_book.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace saguaro::model::ik2 {
 
@@ -25,6 +26,10 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     std::string err;
     const ModelSpec s = describe(geo_, cfg_);
     c.keep = (size_t) host_keep(s, 0, ctx_, cfg_.parallel);
+    // (ik2-give, unit 3 step 1: the state at the load's cells - what the offload path's cache is sized with when
+    // SAGUARO_IK2_HOST_GIVE is on, so a load at the full context starts with as many experts on the card as one
+    // at the load's cells; the chats' growth takes the rest back through give_way / take_back)
+    c.keep_now = (size_t) host_keep(s, 0, load_cells(ctx_), cfg_.parallel);
     if (!ram_for_experts(cfg_, geo_, s, err)) return Status::fail("ik2: " + err);   // (before the card takes any weights)
     if (tp_ == 1) {
         if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
@@ -99,6 +104,30 @@ Status Ik2Model::decode(const Step& step, StepOut& out) {
 
 std::unique_ptr<Model> make_model(const ModelConfig& cfg) { return std::make_unique<Ik2Model>(cfg); }
 void register_ik2() { register_family(kFamily, &describe_config, &make_model); }
+
+#ifdef IK2_MODEL_ENGINE
+// (ik2-give, unit 3 step 6: the offload tier gives / takes VRAM back through the engine's thread - the host's
+// CardBudget asks in whole slots, the engine answers in whole units, and the bytes really moved are the answer)
+uint64_t Ik2Model::give_way(int dev, uint64_t bytes) {
+    if (!bound_) return 0;
+    std::string err;
+    const uint64_t got = ::ik2::host::give(dev, bytes, err);
+    if (!got && !err.empty())
+        std::fprintf(stderr, "ik2: the expert cache gave no VRAM back: %s\n", err.c_str());
+    return got;
+}
+uint64_t Ik2Model::take_back(int dev, uint64_t bytes) {
+    if (!bound_) return 0;
+    std::string err;
+    const uint64_t got = ::ik2::host::take(dev, bytes, err);
+    if (!got && !err.empty())
+        std::fprintf(stderr, "ik2: the expert cache took no VRAM back: %s\n", err.c_str());
+    return got;
+}
+#else
+uint64_t Ik2Model::give_way(int, uint64_t) { return 0; }
+uint64_t Ik2Model::take_back(int, uint64_t) { return 0; }
+#endif
 
 bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
                      const std::function<uint64_t()>& available) {

@@ -250,11 +250,20 @@ int main() {
     check_buffers(path, g);
     cfg.devices = {0};
     expect(fam::host_keep(s, 0, 4096, 2) > fam::host_keep(s, 0, 4096, 1) + s.state[0].bytes_per_cell * 4096, "a second chat's state is kept free too");
+    // (ik2-give, unit 3: the give-way's premises - the plan books a floor of a layer's experts for the cache, and
+    // the state at the load's cells is less than at the full context, so a load at the ceiling starts with more
+    // experts on the card and the chats' growth takes the rest back)
+    expect(d0.cache_min_slots == 3, "the cache's floor: a layer's experts");
+    expect(fam::load_cells(1048576) == 4096 && fam::load_cells(2048) == 2048 && fam::load_cells(0) == 0,
+           "the load's cells: the ceiling's default, a smaller ceiling itself");
+    expect(fam::host_keep(s, 0, 1048576, 1) > fam::host_keep(s, 0, fam::load_cells(1048576), 1),
+           "a 1M context keeps less at the load's cells than at the ceiling");
 
     auto m = f->factory(cfg);
     ReadCtx rc;
     const int32_t t = 1;
     expect(has(m->prefill(SeqView{}, {&t, 1}, rc).message, "not bound"), "a read before bind is refused");
+    expect(m->give_way(0, 1 << 20) == 0 && m->take_back(0, 1 << 20) == 0, "unbound: the tier gives and takes nothing");
 #ifndef IK2_MODEL_ENGINE
     expect(has(m->bind({}).message, "no Inkling 2 kernels"), "a CPU build refuses to bind");
 #endif

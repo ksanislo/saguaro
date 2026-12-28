@@ -118,6 +118,13 @@ inline int kv_value_bytes() {
 inline int64_t context_of(const ModelConfig& cfg, const Geometry& g) {
     return cfg.max_context > 0 ? cfg.max_context : g.trained_context;
 }
+// The cells at the load (ik2-give, unit 3 step 1): the conversations' first state size - the host's plan books
+// them at `--cells`, else the ceiling's 4096 (host_main.cpp's cells0).  The family does not see `--cells`, so it
+// takes the default; a host run with a different `--cells` books a keep_now above or below the truth, and the
+// give-way covers the difference (it gives down to its floor and takes back to the load's size).
+inline int64_t load_cells(int64_t ctx) {
+    return std::min<int64_t>(ctx > 0 ? ctx : 0, 4096);
+}
 inline int64_t ring_rows(const Geometry& g, int64_t ctx) {
     return std::min<int64_t>(ctx, g.c.window + kChunk);
 }

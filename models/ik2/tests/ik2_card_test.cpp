@@ -4,6 +4,9 @@
 // --slots: at most N experts in VRAM, the others read from RAM. --chats: N chats (the prompt less its first 0 .. N - 1
 // tokens) alone and then in shared steps, which must give the same ids.
 // --move: the K/V in a region of just the prompt's size first, moved to a larger one half-way (what the host's growth does).
+// --give N --take M (ik2-give, unit 3's card test): with SAGUARO_IK2_HOST_GIVE=1 and a pack whose experts do not all
+// fit, the tier gives N MiB of VRAM back once a token is in hand and takes M MiB (default N) back at a quiet point;
+// the answers must be the switch-off run's and the free VRAM at the take must stand at its first figure.
 #include "ik2/ik2_model.hpp"
 
 #include <cuda_runtime.h>
@@ -29,6 +32,7 @@ int main(int argc, char** argv) {
     std::string toks;
     int gen = 64, n_dev = 1, chats = 0;
     bool move = false;
+    int64_t give_mib = 0, take_mib = -1;   // (ik2-give, unit 3's card test: the tier gives / takes this much back)
     cfg.max_context = 8192;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -45,6 +49,8 @@ int main(int argc, char** argv) {
         else if (a == "--chats") chats = std::atoi(v.c_str());
         else if (a == "--devices") n_dev = std::atoi(v.c_str());
         else if (a == "--max-context") cfg.max_context = std::atoll(v.c_str());
+        else if (a == "--give") give_mib = std::atoll(v.c_str());
+        else if (a == "--take") take_mib = std::atoll(v.c_str());
         else return std::fprintf(stderr, "ik2_card_test: unknown %s\n", a.c_str()), 2;
     }
     if (!toks.empty() && toks[0] == '@') {
@@ -151,7 +157,31 @@ int main(int argc, char** argv) {
     need(model->prefill(row, ids, rc), "prefill");
     std::vector<int32_t> out{best()};
     HandleSet hs;
+    // (ik2-give, unit 3's card test: with SAGUARO_IK2_HOST_GIVE=1 and a pack whose experts do not all fit, --give
+    // MiB is given back once a token is in hand and --take MiB (default: the same) at the quiet point after the
+    // last one.  The answers must be the switch-off run's, and the free VRAM at the take must stand at its first
+    // figure - the lines below are the witnesses.)
+    bool gave = false, took = false;
+    size_t fr_give = 0, fr_take = 0, tot_gi = 0;
+    const int64_t take_at = 2 + std::max(1, gen / 4);
     for (int64_t pos = P; (int) out.size() < gen; ++pos) {
+        if (give_mib > 0 && !gave && (int) out.size() >= 2) {
+            check(cudaMemGetInfo(&fr_give, &tot_gi), "cudaMemGetInfo");
+            const uint64_t got = model->give_way(0, (uint64_t) give_mib << 20);
+            size_t fr1 = 0;
+            check(cudaMemGetInfo(&fr1, &tot_gi), "cudaMemGetInfo");
+            std::fprintf(stderr, "ik2_card_test: give %llu of %lld MiB asked: free %.2f -> %.2f GiB\n",
+                         (unsigned long long) got, (long long) give_mib, fr_give / 1073741824.0, fr1 / 1073741824.0);
+            gave = true;
+        }
+        if (gave && !took && (int) out.size() >= take_at) {
+            const uint64_t got = model->take_back(0, (uint64_t) (take_mib >= 0 ? take_mib : give_mib) << 20);
+            check(cudaMemGetInfo(&fr_take, &tot_gi), "cudaMemGetInfo");
+            std::fprintf(stderr, "ik2_card_test: take %llu of %lld MiB asked: free now %.2f GiB, first figure %.2f GiB\n",
+                         (unsigned long long) got, (long long) (take_mib >= 0 ? take_mib : give_mib),
+                         fr_take / 1073741824.0, fr_give / 1073741824.0);
+            took = true;
+        }
         if (pos == cells) {   // the larger region, run by run
             for (size_t i = 0; i < parts.size(); ++i) {
                 const StatePart& p = spec.state[i];
