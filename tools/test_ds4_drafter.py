@@ -180,7 +180,6 @@ class RequantLib(unittest.TestCase):
     def test_main_wires_the_default(self):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
-        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         got = {}
 
         def fake(d_, name, experts, dense, lib, jobs, out=None):
