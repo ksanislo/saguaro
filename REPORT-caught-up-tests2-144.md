@@ -157,9 +157,14 @@ No product file changed (none was repaired), so no HIP syntax check and no CUDA 
 - Glimmer, labelled glimmer-device / metal / bench: glm_read_device_test, glm_read_beside_test,
   glm_lanes_device_test, glm_mmvq_device_test, glm_fast_routes_device_test, glm_attn_metal_test,
   glm_dflash2_metal_test, glm_head_metal_test, glm_read_metal_test, glm_read_bench, glm_rows_bench,
-  glm_read_split_bench.
+  glm_read_split_bench, glm_decode_bench.
 - Nemochonk: tests/device/ep_merge_device_test, tests/device/mm_gemv_parity_device_test,
-  dsa_topk_launch_test.cu. (nemochonk's dsa_device_test, mqa_device_test and mm_device_test DID run here -
+  dsa_topk_launch_test.cu, nemochonk_mm_native_route_device_test
+  (tests/mm_native_route_device_test.cpp, label nemochonk-device), nemochonk_moe_read_device_test
+  (tests/moe_read_device_test.cpp - the experts' card paths against the CPU rows; registered only when
+  nemochonk_moe_read is a target), nemochonk_model_seams (tests/model_seams.cpp - G1's bisection, run by
+  hand on a card), nemochonk_speed_ab (tests/speed_ab_main.cpp - the family's speed A/B, run by hand on a
+  card). (nemochonk's dsa_device_test, mqa_device_test and mm_device_test DID run here -
   as cardless stub builds in scratch/fbuild/models/nemochonk/tests/device/ - and are in the list above.)
 
 ## Open questions
