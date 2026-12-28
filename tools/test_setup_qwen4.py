@@ -4,10 +4,12 @@ the model in the installer record), and tools/qwen4_dayone.py's dry run (nothing
 
     python -m unittest tools.test_setup_qwen4 -v
 """
+import atexit
 import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -31,6 +33,7 @@ else:
 
 # (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
 _real_state, _scratch = maya.install_state, tempfile.mkdtemp()
+atexit.register(shutil.rmtree, _scratch, ignore_errors=True)   # (the module's scratch folder: gone when the run ends)
 
 
 def _scratch_state(model_dir, old=None):

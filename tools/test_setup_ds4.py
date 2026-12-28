@@ -189,6 +189,7 @@ class Quant35(unittest.TestCase):
         # installer recorded (model_dir) - when it holds the quant's files; only what is missing comes from the
         # download (ds4_model_step)
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         (d / "config.json").write_text("{}")
         prev = {"args": ["--pack", str(d / "maya-ds4")], "installer": {"ds4_quant": "exl3", "model_dir": str(d)}}
         self.assertEqual(maya.ds4_dir(args(), models, prev, "exl3"), d)
@@ -197,6 +198,7 @@ class Quant35(unittest.TestCase):
         self.assertEqual(maya.ds4_dir(args(), models, prev, "exl3-3.5"),
                          models / "DeepSeek-V4.1-Flash-1017-3.5bpw")          # (another quant: not its files)
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         quiet = [patch.object(maya, "ROOT", d), patch.object(maya, "say", lambda *a: None),
                  patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None)]
         for q in quiet:
@@ -212,6 +214,7 @@ class Quant35(unittest.TestCase):
 
     def test_engram_linked(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         man = json.loads(maya.DS4_EXL3["exl3-3.5"]["manifest"].read_text(encoding="utf-8"))
         for i, k in enumerate(sorted(man["engram"]["files"])):
             man["engram"]["files"][k][0] = 3 + i               # (tiny stand-ins for the 101 GB tables)
@@ -255,6 +258,7 @@ def fake_pc(root: Path) -> list:
 class Config(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.patches = [patch.object(maya, "ROOT", self.root), patch.object(maya, "say", lambda *a: None),
                         patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None)] + \
             fake_pc(self.root)
@@ -533,6 +537,7 @@ class ExpertParallel(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.patches = [patch.object(maya, "ROOT", self.root), patch.object(maya, "say", lambda *a: None),
                         patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None)] + \
             fake_pc(self.root)
@@ -703,6 +708,7 @@ class LiveBoxParity(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.patches = [patch.object(maya, "ROOT", self.root), patch.object(maya, "say", lambda *a: None),
                         patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None),
                         patch.object(maya, "warn", lambda *a: None),
@@ -853,6 +859,7 @@ class Calibrate(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.cfg = self.root / "maya-ds4.json"
         self.cfg.write_text(json.dumps({"exe": str(maya.DS4_EXE), "gpu": [0, 1, 2], "installer": {"family": "deepseek",
                                         "quant": maya.DS4}, "args": ["--pack", "/m/maya-ds4", "--max-context",
@@ -1093,6 +1100,7 @@ class Gguf(unittest.TestCase):
         m = {"about": "x", "repo": "r", "folder": "f", "revision": "v", "download_gb": 30.0,
              "files": {"a.gguf": int(10e9), "b.gguf": int(20e9)}, "sha256": {"a.gguf": "0", "b.gguf": "0"}}
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         d, other = root / "m", root / "other"
         d.mkdir()
         other.mkdir()
@@ -1119,7 +1127,9 @@ class Gguf(unittest.TestCase):
 
     def _tables(self):
         """Small stand-ins for the table files, and the manifest that names them."""
-        models = Path(tempfile.mkdtemp()) / "models"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        models = root / "models"
         man = json.loads(maya.DS4_GGUF_MANIFEST.read_text(encoding="utf-8"))
         pair = man["abliterated"]["engram"]["from"]["Maya-XS"]
 
@@ -1230,6 +1240,7 @@ class Gguf(unittest.TestCase):
     def test_share_file_fallbacks(self):
         """The one copy: a hard link, else a symbolic link, else a copy (with room for it); a file there already stays."""
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         src = root / "s" / "t.gguf"
         src.parent.mkdir()
         src.write_bytes(b"0123456789")
@@ -1259,6 +1270,7 @@ class Gguf(unittest.TestCase):
             self.assertEqual(hashlib.sha256("\n".join("%s %d %s" % (k, v[0], v[1]) for k, v in sorted(files.items()))
                                             .encode()).hexdigest(), digest)
             tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
             d = tmp / maya.DS4_QUANTS[q]
             d.mkdir()
             small = json.loads(json.dumps(man))
@@ -1297,6 +1309,7 @@ class Gguf(unittest.TestCase):
             for i, k in enumerate(sorted(files)):
                 files[k][0] = i + 1
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         p = tmp / "download_gguf.json"
         p.write_text(json.dumps(man), encoding="utf-8")
         d = tmp / "UD-Q8_K_XL"
@@ -1332,6 +1345,7 @@ class Gguf(unittest.TestCase):
                     n += 1
                     files[k][0] = n
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         p = tmp / "download_gguf.json"
         p.write_text(json.dumps(man), encoding="utf-8")
         d = tmp / "Maya-XS"
@@ -1453,6 +1467,7 @@ class Gguf(unittest.TestCase):
     def test_gguf_config_with_the_vision_tower(self):
         pc = {"gpus": [{"index": 0}]}
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         (d / "maya-ds4").mkdir()
         (d / "maya-ds4" / "ds4.txt").write_text("hidden_size 4096\nvision.num_hidden_layers 32\nimage_token_id 1\n")
         quiet = [patch.object(maya, "ROOT", d), patch.object(maya, "say", lambda *a: None),
@@ -1529,6 +1544,7 @@ class Abliterated(unittest.TestCase):
         self.assertEqual(maya.ds4_dir(args(), Path("/models"), {}, "abliterated-256g"),
                          Path("/models") / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Mix-256G")
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         with patch.object(maya, "ROOT", root), patch.object(maya, "say", lambda *a: None), \
                 patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None):
             for q, name in (("abliterated-128g", "deepseek-v4.1-flash-abliterated"), ("gguf-q8", maya.DS4_MODEL_NAME)):
@@ -1541,6 +1557,7 @@ class Abliterated(unittest.TestCase):
         """The Q6_K tables for an orcarouter version: hard-linked from a quant beside it (no second copy), the
         sha256 its own folder checked once taken over; else downloaded."""
         models = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, models, ignore_errors=True)
         man = json.loads(maya.DS4_GGUF_MANIFEST.read_text(encoding="utf-8"))
         pair = man["abliterated"]["engram"]["from"]["Maya-XS"]
         src = models / "DeepSeek-V4.1-Flash-1017-Maya-GGUF" / "Maya-XS"
@@ -1564,13 +1581,19 @@ class Abliterated(unittest.TestCase):
             self.assertEqual((e / Path(n).name).stat().st_ino, (src / Path(n).name).stat().st_ino)   # (one file)
         with patch.object(maya, "read_json", lambda p: man if Path(p) == maya.DS4_GGUF_MANIFEST else real(p)):
             self.assertTrue(maya.ds4_abl_engram_there(d, models))
-            self.assertFalse(maya.ds4_abl_engram_there(Path(tempfile.mkdtemp()) / "A" / "Mix-128G", Path(tempfile.mkdtemp())))
+            missing_a = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, missing_a, ignore_errors=True)
+            missing_b = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, missing_b, ignore_errors=True)
+            self.assertFalse(maya.ds4_abl_engram_there(missing_a / "A" / "Mix-128G", missing_b))
 
     def test_free_space_counts_the_tables_when_needed(self):
         """The model step's free-space check adds the n-gram tables the setup downloads after it (also_gb) - only when
         no copy is there to use."""
         m = dict(maya.ds4_gguf_model("abliterated-128g"))
-        d = Path(tempfile.mkdtemp()) / "Mix-128G"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        d = root / "Mix-128G"
         shards = [d / n for n in m["files"]]
         free = (m["download_gb"] + 10) * 1e9
         with patch.object(maya, "say", lambda *a: None), patch.object(maya, "hf_token", return_value="t"), \
@@ -1584,6 +1607,7 @@ class Abliterated(unittest.TestCase):
 
     def test_token(self):
         home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
         clean = {k: "" for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
         with patch.dict(maya.os.environ, dict(clean, HF_HOME=str(home))):
             self.assertIsNone(maya.hf_token())
@@ -1595,6 +1619,8 @@ class Abliterated(unittest.TestCase):
     def test_download_sends_the_token(self):
         """curl gets the token as a header read from a file (-H @file) only the user can read, removed after."""
         src, dst = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, src, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, dst, ignore_errors=True)
         (src / "m-00001.gguf").write_bytes(b"x" * 1000)
         m = {"files": {"m-00001.gguf": 1000}, "download_gb": 1e-6, "gated": True}
         s = dst / "m-00001.gguf"
@@ -1619,7 +1645,9 @@ class Abliterated(unittest.TestCase):
 
     def test_no_token_stops_before_downloading(self):
         m = dict(maya.ds4_gguf_model("abliterated-256g"))
-        d = Path(tempfile.mkdtemp()) / "Mix-256G"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        d = root / "Mix-256G"
         shards = [d / n for n in m["files"]]
         said = []
         with patch.object(maya, "hf_token", return_value=None), patch.object(maya, "say", said.append), \
@@ -1660,6 +1688,7 @@ class Vision(unittest.TestCase):
 
     def setUp(self):
         self.models = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.models, ignore_errors=True)
         self.d = self.models / "DeepSeek-V4.1-Flash-1017-GGUF" / "UD-Q8_K_XL"
         self.d.mkdir(parents=True)
         self.v = maya.ds4_vision_dir(self.d)
@@ -1786,6 +1815,7 @@ class MayaQuants(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.quiet = [patch.object(maya, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
         for q in self.quiet:
             q.start()
@@ -2067,6 +2097,7 @@ class Rename(unittest.TestCase):
 
     def test_programs_and_stamp(self):
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         ext = ".exe" if maya.WIN else ""
         (root / "build").mkdir()
         (root / "build-vision" / "bin").mkdir(parents=True)
@@ -2087,6 +2118,7 @@ class Rename(unittest.TestCase):
 
     def test_programs_from_the_maya_age(self):
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         ext = ".exe" if maya.WIN else ""
         (root / "build").mkdir()
         (root / "build" / ("maya" + ext)).write_text("glm")
@@ -2098,6 +2130,7 @@ class Rename(unittest.TestCase):
 
     def test_config(self):
         m = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, m, ignore_errors=True)
         (m / "build").mkdir()
         (m / "build-vision" / "bin").mkdir(parents=True)
         for p in ("build/saguaro-glm.exe", "build/saguaro-ds4", "build-vision/bin/vision-glm"):
@@ -2123,6 +2156,8 @@ class Download(unittest.TestCase):
 
     def files(self, n=3, size=300_000):
         src, dst = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, src, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, dst, ignore_errors=True)
         data = {f"m-{i:05d}.gguf": bytes((i * 7 + k) % 251 for k in range(size + i)) for i in range(n)}
         for name, b in data.items():
             (src / name).write_bytes(b)
@@ -2187,6 +2222,7 @@ class Download(unittest.TestCase):
 class Start(unittest.TestCase):
     def test_server_command(self):
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         pack = d / "maya-ds4"
         (pack / "tokenizer").mkdir(parents=True)
         (pack / "tokenizer" / "vocab.json").write_text("{}")
@@ -2270,6 +2306,7 @@ class Drafting(unittest.TestCase):
         for p in self.quiet:
             p.start()
         self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def tearDown(self):
         for p in self.quiet:
@@ -2450,6 +2487,7 @@ class Model1214(unittest.TestCase):
         whatever the downloader named them.  (The matcher reads the real files' sha256; this pins what it matches
         against - the catalog - which is the part this change adds.)"""
         models = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, models, ignore_errors=True)
         try:
             cat = maya.import_catalog(models)
             by_rel = {e["rel"]: e for e in cat}
@@ -2474,6 +2512,7 @@ class Model1214(unittest.TestCase):
         way import_catalog builds 1214's, so the matching path itself is exercised without the 300 GB files."""
         import maya_import as MI
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         try:
             src = root / "dl"
             src.mkdir()
@@ -2505,6 +2544,7 @@ class Model1214(unittest.TestCase):
         self.assertEqual(maya.ds4_model_for(args(model=maya.DS4_1214), {"installer": {"quant": maya.DS4}}),
                          maya.DS4_1214)
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         patches = [patch.object(maya, "ROOT", root), patch.object(maya, "say", lambda *a: None),
                    patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None),
                    patch.object(maya, "warn", lambda *a: None)]
@@ -2599,6 +2639,7 @@ class Drafter1214(unittest.TestCase):
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.quiet = [patch.object(maya, n, lambda *a, **k: None) for n in ("say", "ok", "warn")]
         for p in self.quiet:
             p.start()

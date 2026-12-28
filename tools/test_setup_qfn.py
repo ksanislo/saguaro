@@ -16,10 +16,12 @@ quant runs.  No GPU, no network.
     python -m unittest tools.test_setup_qfn -v
 """
 from pathlib import Path
+import atexit
 import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -35,6 +37,7 @@ from serve import qfn_host  # noqa: E402  (host-texts-144: the start label names
 
 # (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
 _real_state, _scratch = maya.install_state, tempfile.mkdtemp()
+atexit.register(shutil.rmtree, _scratch, ignore_errors=True)   # (the module's scratch folder: gone when the run ends)
 
 
 def _scratch_state(model_dir, old=None):
