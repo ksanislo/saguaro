@@ -5,6 +5,7 @@
 #pragma once
 
 #include "glm/glm_spec.hpp"
+#include "glm/glm_pictures.hpp"
 
 #include "saguaro/core/glm_pack_index.hpp"
 #include "saguaro/core/glm_host_rules.hpp"
@@ -27,6 +28,10 @@ namespace saguaro::model::glm {
 
 struct Pack {
     std::string dir;                     // the pack folder (what the engine loads)
+    std::string first;                   // the first GGUF shard's path (dir/../<names[0]>): the picture reader's
+                                         // text model - it opens it vocab-only for the markers (glm-pictures-144
+                                         // unit 6; the old server's "vision" entry's "model", serve/server.py's
+                                         // vision_step)
     Geometry geometry;
     std::vector<uint64_t> dense;         // per trunk layer: its dense weights on a card
     uint64_t common = 0, head = 0;       // ... the rows every card holds, the last card's
@@ -67,6 +72,7 @@ inline bool read_pack(const std::string& path, Pack& p, std::string& err) {
     }
     std::vector<std::string> names;
     if (!maya::core::pack_shard_names(p.dir, names, err)) return false;
+    p.first = p.dir + "/../" + names[0];
     try {
         std::vector<std::unique_ptr<maya::GgufFile>> files;
         for (const std::string& n : names) files.push_back(std::make_unique<maya::GgufFile>(p.dir + "/../" + n));
@@ -500,6 +506,23 @@ inline ModelSpec describe_config_on(const ModelConfig& cfg, const maya::platform
             book_prompt_ram(p.geometry, cards, ram.bytes);
             share_ram_tier(p, cards, ram_tier_bytes(p, cards, ctx, ram.bytes));
             ModelSpec s = describe_placed(p, cards, draft_width_of(cfg, p.geometry));
+            // unit 6 (glm-pictures-144): the picture tower - the external vision-glm program over the config's
+            // mmproj (glm_tower.hpp's GlmTower).  The fact is the config's, not the pack's: the tower is the
+            // separate mmproj file (families/glm.py's VISION; unit 1 left Geometry::vision false for it), so
+            // the config naming it is what serves the fact - describe()'s g.vision path stays for a pack that
+            // carries its own tower.  The host's picture step books the loan (host_plan.hpp's picture_facts
+            // keeps it while the mmproj is named and the tower serves; a tower the config keeps off cards
+            // serves on the CPU with no loan, the seat's contract's other half).
+            if (!cfg.mmproj.empty()) {
+                const VisionTuning t = vision_tuning_of(cfg);
+                VisionSpec v;
+                v.peak_bytes = t.gpu ? kVisionLoanEstimate : 0;
+                v.tokens_per_picture = t.max_tokens;
+                v.served = true;    // GlmTower reads them, on the card when the config lets it and the room is there
+                v.on_card = t.gpu;
+                s.vision = v;
+                s.caps.images = true;
+            }
             if (!ram.known) s.placement->notes.push_back(kRamUnknownNote);
             if (cfg.topology.devices.size() == cards.size())
                 for (size_t i = 0; i < cards.size(); ++i) s.placement->devices[i].numa = cfg.topology.devices[i].numa_node;
