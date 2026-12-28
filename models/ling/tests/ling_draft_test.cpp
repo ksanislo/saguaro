@@ -74,17 +74,24 @@ static sm::spec::DraftReq req(int64_t pos, int32_t anchor, int max) {
 }
 
 static void drafter() {
-    // a fake engine: the first row drafts, the second refuses
-    lg::DraftRow engine = [](const sm::spec::DraftReq& r, int max, std::vector<int>& tokens, std::vector<float>& q,
-                             std::string& err) {
-        if (r.row.conv == 20) {
-            err = "the row's state is short";
-            return false;
-        }
-        const int n = std::min(max, 2);
-        for (int i = 0; i < n; ++i) {
-            tokens.push_back(100 + r.anchor + i);
-            q.push_back(0.9f - 0.1f * (float) i);
+    // A fake engine over the batched seam (ling-batch-144 step 2): the whole step's rows at once.  The first row
+    // drafts, the second drafts nothing (the engine's own per-row rule: no room, a past position).  `calls` pins
+    // one call a step - the rows used to run one after another here, and a step of R rows took R calls.
+    int calls = 0;
+    lg::DraftRows engine = [&calls](std::span<const sm::spec::DraftReq> reqs, int max,
+                                    std::vector<std::vector<int>>& tokens, std::vector<std::vector<float>>& q,
+                                    std::string& err) {
+        ++calls;
+        tokens.assign(reqs.size(), {});
+        q.assign(reqs.size(), {});
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            const sm::spec::DraftReq& r = reqs[i];
+            if (r.row.conv == 20) continue;   // (this row drafts nothing: the engine's per-row rule)
+            const int n = std::min({max, r.max_drafts, 2});
+            for (int k = 0; k < n; ++k) {
+                tokens[i].push_back(100 + r.anchor + k);
+                q[i].push_back(0.9f - 0.1f * (float) k);
+            }
         }
         return true;
     };
@@ -99,13 +106,14 @@ static void drafter() {
     sm::spec::DraftOut out{t, q, n, 2, nullptr};
     const sm::spec::DraftReq reqs[2] = {req(10, 7, 3), req(20, 8, 3)};
     const sm::Status st = d.propose(std::span<const sm::spec::DraftReq>(reqs, 2), out);
-    CHECK(st.ok);   // (a row that refuses drafts nothing; the answer goes on)
+    CHECK(st.ok);   // (the step's rows go on: the row that drafts nothing takes n = 0)
+    CHECK(calls == 1);   // (one call a step: the whole step's rows at once)
     CHECK(n[0] == 2 && n[1] == 0);
     CHECK(t[0] == 107 && t[1] == 108);
     CHECK(q[0] > 0.85f && q[0] < 0.95f && q[1] > 0.75f && q[1] < 0.85f);
-    CHECK(t[2] == 0 && t[3] == 0);   // (the refused row's slots: nothing written)
+    CHECK(t[2] == 0 && t[3] == 0);   // (the row that drafts nothing's slots: nothing written)
 
-    // the row asks for fewer than the drafter offers: it gets what it asked for
+    // the row asks for fewer than the drafter offers: it gets what it asked for (one call again)
     std::vector<int32_t> t2(2, 0);
     std::vector<float> q2(2, 0.0f);
     std::vector<int> n2(1, -1);
@@ -113,8 +121,24 @@ static void drafter() {
     const sm::spec::DraftReq one = req(10, 7, 1);
     CHECK(d.propose(std::span<const sm::spec::DraftReq>(&one, 1), out2).ok);
     CHECK(n2[0] == 1 && t2[0] == 107);
+    CHECK(calls == 2);
 
-    // a drafter that cannot run at all fails the call (the host then decodes without drafts)
+    // a call that cannot run at all: the step's rows go on without drafts (the answer does not end)
+    lg::LingDrafter refuse(
+        [](std::span<const sm::spec::DraftReq>, int, std::vector<std::vector<int>>&,
+           std::vector<std::vector<float>>&, std::string& err) {
+            err = "the MTP block is not loaded";
+            return false;
+        },
+        3);
+    std::vector<int32_t> t3(2, 0);
+    std::vector<float> q3(2, 0.0f);
+    std::vector<int> n3(2, 5);
+    sm::spec::DraftOut out3{t3, q3, n3, 1, nullptr};
+    CHECK(refuse.propose(std::span<const sm::spec::DraftReq>(reqs, 2), out3).ok);
+    CHECK(n3[0] == 0 && n3[1] == 0);   // (every row of the step, the rows that would have drafted included)
+
+    // an unbound drafter and one with no drafts to offer fail the call (the host then decodes without drafts)
     lg::LingDrafter none(nullptr, 3);
     CHECK(!none.propose(std::span<const sm::spec::DraftReq>(&one, 1), out2).ok);
     lg::LingDrafter empty(engine, 0);
