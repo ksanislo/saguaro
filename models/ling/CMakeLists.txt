@@ -39,4 +39,9 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ling_expert_tier_test PRIVATE ${_ling_inc} ${PROJECT_SOURCE_DIR}/runtime/experts/include)
   target_link_libraries(ling_expert_tier_test PRIVATE saguaro_experts_tier Threads::Threads)
   add_test(NAME ling_expert_tier_test COMMAND ling_expert_tier_test)
+  # the drafter's and the window's rules with no card: what a decode window commits after the host has chosen, when
+  # the KDA states roll back, where the drafter's catch-up starts, and what LingDrafter hands the host
+  add_executable(ling_draft_test tests/ling_draft_test.cpp)
+  target_include_directories(ling_draft_test PRIVATE ${_ling_inc})
+  add_test(NAME ling_draft_test COMMAND ling_draft_test)
 endif()
