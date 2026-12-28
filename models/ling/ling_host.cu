@@ -291,6 +291,9 @@ private:
                 err = s.message;
                 return false;
             }
+            // (the draft writes no new trunk rows: the conversation stands where it stood, and the sentinel
+            // bind_row() set goes back on every exit - a failure included - or the same step's decode is refused)
+            const MetaGuard guard{b.meta, req.row.pos};
             std::vector<float> confs;
             engine_->mtp_draft(req.anchor, (int) req.row.pos, max, 0.0f, tokens, confs);
             engine_->host_sync();
