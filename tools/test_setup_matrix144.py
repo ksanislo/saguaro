@@ -78,7 +78,8 @@ class Matrix(unittest.TestCase):
     def run_setup(self, *, cards, ram=96.0, nvcc_version=(12, 8), gcc=13,
                   gpp="g++ (Ubuntu 11.4.0 11.4.0) 11.4.0", models_dir=None, free_gb=None,
                   download_model=False, files="present", cut_download=False, home=None,
-                  context=None, quant="ud-q4_k_xl", gpus=None, root_space=False, models_name=None):
+                  context=None, quant="ud-q4_k_xl", gpus=None, root_space=False, models_name=None,
+                  nvcc=None, no_nvcc=False):
         """Runs maya.set_up_qfn end to end (--yes, no questions) on the faked machine.
 
         Returns (the config path or None, the setup's output, the exit code or None).  A refusal is the
@@ -90,7 +91,7 @@ class Matrix(unittest.TestCase):
         models = Path(models_dir) if models_dir else tmp / (models_name or "models")
         out = io.StringIO()
         a = args(model=maya.QFN, qfn_quant=quant, backend="cuda", yes=True, models_dir=str(models),
-                 context=context, download_model=download_model, gpus=gpus)
+                 context=context, download_model=download_model, gpus=gpus, nvcc=nvcc)
 
         nvcc = tmp / "cuda" / "bin" / "nvcc"
         nvcc.parent.mkdir(parents=True)
@@ -153,7 +154,7 @@ class Matrix(unittest.TestCase):
         stack.enter_context(patch.object(maya.S, "cuda_integrated_pci", lambda: {}))
         stack.enter_context(patch.object(maya.S, "out", side_effect=fake_out))
         stack.enter_context(patch.object(maya.shutil, "which", side_effect=fake_which))
-        stack.enter_context(patch.object(maya, "nvcc_candidates", lambda: [str(nvcc)]))
+        stack.enter_context(patch.object(maya, "nvcc_candidates", lambda: [] if no_nvcc else [str(nvcc)]))
         stack.enter_context(patch.object(maya.S, "nvcc_version", lambda c: nvcc_version))
         stack.enter_context(patch.object(maya, "gcc_major", lambda: gcc))
         stack.enter_context(patch.object(maya, "gpp_versions", lambda: []))
@@ -415,6 +416,25 @@ class FoldersAndToolchains(Matrix):
         self.assertIsNone(cfg)
         self.assertEqual(code, 1)
         self.assert_plain_stop(text, "cannot build for these GPUs", "CUDA 12.0 or newer")
+
+    def test_no_cuda_toolkit_at_all_stops_with_one_plain_sentence(self):
+        cfg, text, code = self.run_setup(cards=[nv(0, *RTX4060)], no_nvcc=True)
+        self.assertIsNone(cfg)
+        self.assertEqual(code, 1)
+        self.assert_plain_stop(text, "nvcc) is not installed", "CUDA 12.0 or newer")
+        self.assertIn("cuda-toolkit", text)                    # (the install hint, as every other toolkit line has)
+
+    def test_an_nvcc_that_does_not_say_its_version_stops_with_one_plain_sentence(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        nvcc = tmp / "nvcc"
+        nvcc.write_text("#!/bin/sh\nexit 0\n")
+        nvcc.chmod(0o755)
+        cfg, text, code = self.run_setup(cards=[nv(0, *RTX4060)], nvcc=str(nvcc),
+                                         nvcc_version=None)    # (the fake never answers --version)
+        self.assertIsNone(cfg)
+        self.assertEqual(code, 1)
+        self.assert_plain_stop(text, "does not say its version", "--nvcc")
 
     def test_cuda_13_on_a_pascal_card_stops_with_one_plain_sentence(self):
         """The other side of the window: a Tesla P40 with only CUDA 13 - CUDA 13 dropped Pascal."""
