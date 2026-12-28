@@ -1085,7 +1085,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache), nullptr,
                                                               spec.placement ? &*spec.placement : nullptr).c_str());
     const bool ex_pinned = spec.placement && spec.placement->expert_ram_pinned;
-    ram.family_holds(model->expert_ram_held(), ex_pinned);
+    ram.family_holds(model->expert_ram_noted() ? -1 : model->expert_ram_held(), ex_pinned);
     if (const uint64_t held = ram.experts())
         std::fprintf(stderr, "[host]   experts' RAM store: %s held of %s granted\n", gib(held).c_str(), gib(mp.expert_ram).c_str());
     const int best = model->read_chunk();   // known once the weights are bound
@@ -1276,10 +1276,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.vision_dev = memory->device_backed() ? a.devices[0] : -1;   // (the planner books the loan on the set's first card)
     hc.on_quiet = [&ram, &store, &m = *model, ex_pinned] {
         ram.chats(store.host_bytes());
-        ram.family_holds(m.expert_ram_held(), ex_pinned);
+        ram.family_holds(m.expert_ram_noted() ? -1 : m.expert_ram_held(), ex_pinned);
     };
     hc.on_done = [&ram, &store, &m = *model, ex_pinned](int slot, int64_t tokens) {
-        ram.family_holds(m.expert_ram_held(), ex_pinned);
+        ram.family_holds(m.expert_ram_noted() ? -1 : m.expert_ram_held(), ex_pinned);
         ram.trim_heap();
         if (const std::string l = ram.line(store.host_bytes(), m.expert_cache_held(), store.memory().freed(-1)); !l.empty())
             std::fprintf(stderr, "[host] host RAM ledger: %s; slot %d at %lld tokens\n", l.c_str(), slot, (long long) tokens);

@@ -344,6 +344,7 @@ public:
     }
 
     int64_t expert_ram_held() const override { return engine_ ? (int64_t) engine_->host_ram_bytes() : -1; }
+    bool expert_ram_noted() const override { return true; }   // (tier_->open() gets the book's ledger)
     uint64_t expert_cache_held() const override { return engine_ ? engine_->host_cache_bytes() : 0; }
     void quiet() override {
         if (engine_) engine_->host_quiet();

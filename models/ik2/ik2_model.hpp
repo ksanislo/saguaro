@@ -63,6 +63,7 @@ public:
     // point (the engine's thread, no step under way); what was given back is read in again at the steps' quiet points
     // (RamRefill).  0 without SAGUARO_IK2_HOST_DRIVE, as the base class's.)
     uint64_t give_ram(uint64_t bytes) override;
+    bool expert_ram_noted() const override { return true; }   // (its drive store notes itself)
     int64_t expert_ram_held() const override;      // (ik2-drive) what the store holds now (the plan books it)
     uint64_t expert_cache_held() const override;   // (ik2-drive) the drive's read cache beside it
 

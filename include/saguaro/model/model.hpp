@@ -677,6 +677,8 @@ public:
     // The RAM the experts' copies hold once bind() has returned, for a family whose copies stay as they are from then on
     // (-1: they may still grow, or are not counted: all of ModelConfig::expert_ram_bytes is theirs).
     virtual int64_t expert_ram_held() const { return -1; }
+    /// True: that store notes its bytes on BindInput::ram's ledger itself (the host does not add them again).
+    virtual bool expert_ram_noted() const { return false; }
     // ... and beside them the drive's read cache (the RAM ledger's line).
     virtual uint64_t expert_cache_held() const { return 0; }
 };
