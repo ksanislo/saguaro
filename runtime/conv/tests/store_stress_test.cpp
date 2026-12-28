@@ -8,7 +8,7 @@
 // After every step: a restored state equals a fresh read of the same tokens (state_of), no cell is counted twice or
 // leaked (the seat's live bytes equal what the records hold, a release of memory that is not live fails), and no record
 // nobody can free (the seed ends with every record dropped and the seat whole).
-// The suite runs a fixed set of seeds under 20 s; off the suite: --seeds N [--start K] runs N seeds from K and prints
+// The suite runs a fixed set of seeds to a 20 s budget (the plan keeps it under 25 s); off the suite: --seeds N [--start K] runs N seeds from K and prints
 // the seed on a failure.  CPU only: no GPU, no engine.
 // store-hunt2-144: half the seeds (the even ones) run on the device seat over gpu::fake - the real mem::DevicePartMemory
 // and backend_cuda.cpp behind src/gpu/fake/compat, as host_stress_test does - with the card's room a fake foreign process
@@ -71,13 +71,15 @@ namespace {
 // rises and falls; past it an allocation is refused, as a full card refuses one.
 // store-hunt2-144: `under` - when set (a device seed), every call goes to the real device seat over gpu::fake
 // (mem::DevicePartMemory), so the store runs against the seat a card uses, not a counting malloc; the wrapper still
-// counts what is live for the accounting checks.
+// counts what is live for the accounting checks.  `bad_copies`: the next this-many copies fail (a park, a restore,
+// a checkpoint met a copy that will not go through), as a card or a bus refuses one.
 struct Seat : mem::PartMemory {
     std::unique_ptr<mem::PartMemory> under;
     std::map<void*, std::pair<size_t, int>> live;
     int64_t live_bytes = 0, dev_bytes = 0;
     int64_t dev_cap = INT64_MAX;
     int double_free = 0;
+    std::atomic<int> bad_copies{0};
 
     void* alloc(int dev, size_t bytes) override {
         if (dev >= 0 && dev_bytes + (int64_t) bytes > dev_cap) return nullptr;
@@ -104,6 +106,7 @@ struct Seat : mem::PartMemory {
         if (under) under->release_pinned(p);
     }
     bool copy(void* d, int dd, const void* s, int sd, size_t n) override {
+        if (bad_copies > 0) return --bad_copies, false;   // (store-hunt2-144) a copy that will not go through
         if (under) return under->copy(d, dd, s, sd, n);
         std::memcpy(d, s, n);
         return true;
@@ -564,6 +567,78 @@ struct Run {
         CHECK(!r->dirty, "a saved chat is clean");
     }
 
+    // (store-hunt2-144 area 2) a copy that will not go through at this moment: a park, a restore or a checkpoint
+    // meets one, and the chat stays whole where it was - the store says no and changes nothing it cannot finish,
+    // and the checkpoint before a refused one stands as it was.
+    void op_copy_fail() {
+        if (chats.empty()) return;
+        card_full_clear();   // (the copy is the fault here, not a short card: room for what the op allocates first)
+        ram_free = 1ull << 40;
+        st->wait_io();
+        const int pick = (int) (rng() % 3);
+        std::string err;
+        if (pick == 0) {   // a park: the copy to RAM fails - the chat stays on the cards
+            conv::Record* r = nullptr;
+            for (Chat& c : chats) {
+                conv::Record* x = find(c.hint);
+                if (x && c.in_sync && x->tier == conv::Tier::device && !x->busy && !x->root) r = x;
+            }
+            if (!r) return;
+            seat.bad_copies = 1;
+            const bool ok = st->park(*r, err);
+            seat.bad_copies = 0;
+            CHECK(!ok, "the park whose copy fails says no: %s", err.c_str());
+            CHECK(r->tier == conv::Tier::device, "the refused park leaves the chat on the cards");
+            CHECK(state_of(toy, *r, 0, false), "the refused park leaves the state alone");
+        } else if (pick == 1) {   // a restore: the copy back fails - the chat stays parked, its bytes intact
+            conv::Record* r = nullptr;
+            for (Chat& c : chats) {
+                conv::Record* x = find(c.hint);
+                if (x && c.in_sync && x->tier == conv::Tier::host && !x->busy && !x->root && !x->parked.empty()) r = x;
+            }
+            if (!r) return;
+            const std::vector<int32_t> fed = r->fed;
+            seat.bad_copies = 1;
+            const bool ok = st->make_resident(*r, err);
+            seat.bad_copies = 0;
+            CHECK(!ok, "the restore whose copy fails says no: %s", err.c_str());
+            CHECK(r->tier == conv::Tier::host, "the refused restore leaves the chat parked");
+            CHECK(r->fed == fed, "the refused restore left the tokens alone");
+            CHECK(st->make_resident(*r, err), "the same restore with the copies back goes: %s", err.c_str());
+            CHECK(r->tier == conv::Tier::device, "the chat is back on the cards");
+            CHECK(r->fed == fed, "the restored chat holds its tokens");
+            CHECK(state_of(toy, *r, 0, false), "the restored state is a fresh read of the same tokens");
+            for (Chat& c : chats)
+                if (c.hint == r->hint) c.in_sync = true;
+        } else {   // a checkpoint: the copy of the fixed part fails - the checkpoint before it stands
+            Chat& c = chats[rng() % chats.size()];
+            conv::Record* r = find(c.hint);
+            if (!r || !c.in_sync || !bring(r)) return;
+            const Busy at_work(r);
+            if ((int64_t) r->fed.size() + 6 >= cfg.max_cells) return;
+            grow_to(*r, c, (int64_t) r->fed.size() + 3);
+            r->dirty = true;   // (the chat grew: the file, if any, is no longer current)
+            const std::vector<int32_t> first = r->fed;
+            if (!st->checkpoint(*r, first, err)) return;
+            const std::vector<int32_t> want_tokens = r->ckpt_tokens;
+            const std::vector<std::vector<uint8_t>> want_fixed = r->ckpt_fixed;
+            grow_to(*r, c, std::min((int64_t) r->fed.size() + 3, cfg.max_cells - 1));
+            r->dirty = true;
+            seat.bad_copies = 1;
+            const bool ok = st->checkpoint(*r, r->fed, err);
+            seat.bad_copies = 0;
+            CHECK(!ok, "the checkpoint whose copy fails says no: %s", err.c_str());
+            CHECK(r->ckpt_tokens == want_tokens, "the refused checkpoint leaves the one before standing");
+            CHECK(r->ckpt_fixed == want_fixed, "the standing checkpoint keeps its bytes");
+            CHECK(state_of(toy, *r, 0, false), "the refused checkpoint leaves the state alone");
+            CHECK(st->checkpoint(*r, r->fed, err), "the same checkpoint with the copies back goes: %s", err.c_str());
+            CHECK(r->ckpt_tokens == r->fed, "the checkpoint is at the chat's end now");
+        }
+        st->settle();
+        st->wait_io();
+        sync_chats();
+    }
+
     void op_limits() {
         std::string err;
         const int pick = (int) (rng() % 7);
@@ -853,39 +928,42 @@ struct Run {
         for (int k = 0; k < ops && fails == base; ++k) {
             ++g_op;
             const int x = (int) (rng() % 100);
-            if (x < 14) {
+            if (x < 13) {
                 g_op_name = "open";
                 op_open();
-            } else if (x < 44) {
+            } else if (x < 40) {
                 g_op_name = "extend";
                 op_extend();
-            } else if (x < 56) {
+            } else if (x < 52) {
                 g_op_name = "edit";
                 op_edit();
-            } else if (x < 63) {
+            } else if (x < 59) {
                 g_op_name = "park";
                 op_park();
-            } else if (x < 70) {
+            } else if (x < 66) {
                 g_op_name = "restore";
                 op_restore();
-            } else if (x < 76) {
+            } else if (x < 72) {
                 g_op_name = "save";
                 op_save();
-            } else if (x < 84) {
+            } else if (x < 79) {
                 g_op_name = "limits";
                 op_limits();
-            } else if (x < 88) {
+            } else if (x < 83) {
                 g_op_name = "disk";
                 op_disk();
-            } else if (x < 93) {
+            } else if (x < 88) {
                 g_op_name = "match";
                 op_match();
-            } else if (x < 96) {
+            } else if (x < 91) {
                 g_op_name = "drop";
                 op_drop();
-            } else if (x < 98) {
+            } else if (x < 93) {
                 g_op_name = "drop_unsafe";
                 op_drop_unsafe();
+            } else if (x < 97) {
+                g_op_name = "copy_fail";
+                op_copy_fail();
             } else {
                 g_op_name = "restart";
                 op_restart();
@@ -982,7 +1060,7 @@ int main(int argc, char** argv) {
     for (const uint64_t s : seeds) {
         if (!off_suite) {
             const double elapsed = std::chrono::duration<double>(Clock::now() - t0).count();
-            if (elapsed > 15.0) {
+            if (elapsed > 20.0) {
                 std::printf("store_stress_test: the suite's budget met after %d seeds (%.1f s)\n", run, elapsed);
                 break;
             }
