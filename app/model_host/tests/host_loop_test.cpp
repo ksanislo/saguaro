@@ -168,7 +168,10 @@ struct TestPicker final : saguaro::sample::WindowPicker {
             if (++seen % 3 == 0 || !r.card_can()) continue;
             saguaro::sample::LogitsWindow w;
             w.rows = r.logits, w.n_rows = r.n, w.vocab = vocab;
-            s.verify(w, nullptr, 0, std::span<const int32_t>(r.drafts, (size_t) (r.n - 1)), r.p, r.hist, r.hist_len, r.out);
+            // the card's pick as the host reference runs it (repeat-seed-144): every cell the plain draw at
+            // (seed, its position) - as device_picker.cpp launches the engine's sample_tokens
+            s.sample(w, std::span<const saguaro::sample::Params>(&r.p, 1), r.hist, r.hist_len,
+                     std::span<int32_t>(r.out, (size_t) r.n), r.mask);
             r.done = true;
         }
         return true;
@@ -410,7 +413,7 @@ struct Rig {
     }
     void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0,
                 int lp_top = -1, int last_n = 0, float rep = 1.0f, float freq = 0.0f, float pres = 0.0f,
-                int64_t root_doc = -1) {
+                int64_t root_doc = -1, float top_p = 0.95f) {
         sched::Submit s;
         s.slot = slot;
         s.prompt = std::move(prompt);
@@ -418,6 +421,7 @@ struct Rig {
         s.params.greedy = temp <= 0;
         s.params.temperature = (float) temp;
         s.params.seed = seed;
+        s.params.top_p = top_p;
         s.lp_top = lp_top;   // host-logprobs-142: the request's logprobs=<n> (-1: it asked none)
         s.params.penalty_last_n = last_n;
         s.params.penalty_repeat = rep;
@@ -2133,6 +2137,37 @@ void cases(bool device) {
         CHECK(a.ev.s[1].finish == "error" && !a.ev.s[1].error.empty());
         CHECK(b.ev.s[1].finish == "stop");
         CHECK(b.ev.s[1].toks == toy::toy_greedy(p2, 50, ref[5]));
+    }
+    {   // repeat-seed-144: one seed, one text whatever the draft widths are - the fixed widths 1..4 cells
+        // (0..3 drafts a step), and the adaptive width changing in between (DraftWidth follows the measured
+        // time, so a run's widths change and differ run to run).  The toy's logits and drafts depend on the
+        // position alone, so the text may not move with the widths: every draw is keyed (seed, position).
+        // top_p 1 and temperature 3: the toy's logits peak on one token (+10 over a <= 0.875 floor), so at
+        // the defaults (top_p 0.95, temperature 0.8) the cut keeps that one token and its probability is
+        // ~0.9998 - no draw is ever read and the widths would agree without the counter being right.  At
+        // top_p 1 / temperature 3 the peak holds ~half the mass: the draws decide, and they are keyed
+        // (seed, position) alone.
+        const std::vector<int32_t> p = prompt_of(8, 30);
+        std::vector<int32_t> ref;
+        for (const int draft : {0, 1, 2, 3}) {
+            Rig r(device, 1, draft, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+                  [](conv::StoreConfig&, sched::HostConfig& hc) { hc.fixed_draft = true; });
+            r.submit(0, p, 300, -1, 3.0, 1234, -1, 0, 1.0f, 0.0f, 0.0f, -1, 1.0f);
+            r.run();
+            CHECK(r.ev.s[0].toks.size() == 300);
+            if (draft == 0) ref = r.ev.s[0].toks;
+            else CHECK(r.ev.s[0].toks == ref);
+        }
+        {   // the adaptive width: the loop chooses it from the measured time and it changes in between
+            // (the table names every width a step ran at); the same text, and drafts did run
+            Rig r(device, 1, 3);
+            r.submit(0, p, 300, -1, 3.0, 1234, -1, 0, 1.0f, 0.0f, 0.0f, -1, 1.0f);
+            r.run();
+            CHECK(r.ev.s[0].toks == ref);
+            CHECK(r.ev.s[0].offered > 0 && r.ev.s[0].accepted > 0);
+            std::fprintf(stderr, "[%s] repeat-seed-144 adaptive widths: %s\n", g_seat,
+                         r.loop->draft_widths().table(1).c_str());
+        }
     }
 #if !defined(_WIN32)   // (the case's stderr capture is pipe / dup2 - POSIX-only; the Windows build does not
     // compile the tests - MAYA_BUILD_TESTS=OFF on every Windows path - and the case stays out of its reach)

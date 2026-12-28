@@ -1,4 +1,4 @@
-// The card's picks (device_picker.cpp over QFN's kernels) against the host reference (Sampler::verify), several chats a step.
+// The card's picks (device_picker.cpp over QFN's kernels) against the host reference (Sampler::sample), several chats a step.
 // A difference is allowed only where the two candidates are within rounding of each other; the test counts them.
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sample/picker.hpp"
@@ -102,8 +102,10 @@ int main(int argc, char** argv) {
                         w.rows = l.data() + (size_t) i * kWidth * (size_t) vocab;
                         w.n_rows = r.n;
                         w.vocab = vocab;
-                        Sampler().verify(w, nullptr, 0, {r.drafts, (size_t) (r.n - 1)}, r.p, r.hist, r.hist_len,
-                                         want.data() + (size_t) i * kWidth);
+                        // the picker's rule (repeat-seed-144): every cell the plain draw at (seed, its
+                        // position) - Sampler::sample, as device_picker.cpp launches sample_tokens
+                        Sampler().sample(w, std::span<const Params>(&r.p, 1), r.hist, r.hist_len,
+                                         std::span<int32_t>(want.data() + (size_t) i * kWidth, (size_t) r.n));
                     });
             for (auto& t : th) t.join();
             for (int i = 0; i < kRows; ++i) {
