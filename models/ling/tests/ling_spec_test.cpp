@@ -153,9 +153,12 @@ static void declaration_mtp(const std::string& pack) {
     const sm::ModelSpec no = lg::describe_config(off);
     CHECK(no.caps.drafts.empty() && no.state.size() == 5 && find_part(no, "mtp_kv") == nullptr && find_part(no, "mtp_h") == nullptr);
     CHECK(has(no.placement->notes[0], "no drafter"));
+    lg::Shape shp;
+    CHECK(lg::make_shape(f, cfg, &shp).empty());
     const uint64_t dw = s.placement->devices[0].weight_bytes - no.placement->devices[0].weight_bytes;
     const uint64_t db = s.placement->devices[0].work_bytes - no.placement->devices[0].work_bytes;
-    CHECK(dw == f.mtp.dense && db == lg::mtp_work_bytes(f.c));
+    CHECK(dw == f.mtp.dense);
+    CHECK(db == lg::mtp_work_bytes(f.c) + lg::mtp_read_bytes(f.c, shp.chunk));   // (the block's buffers and its read's)
     CHECK(s.placement->devices[0].cache_slots == no.placement->devices[0].cache_slots + NE);
     CHECK(s.placement->devices[0].cache_min_slots == no.placement->devices[0].cache_min_slots + 4);
 
@@ -177,6 +180,7 @@ static void declaration_mtp(const std::string& pack) {
     small.topology.devices[0].vram_bytes = dense + need - 1;
     const sm::ModelSpec cramped = lg::describe_config(small);
     CHECK(cramped.caps.drafts.empty() && cramped.state.size() == 5);
+    CHECK(has(cramped.placement->notes[0], "no room for the MTP block"));   // (the load line says why)
     small.topology.devices[0].vram_bytes = dense + need;
     CHECK(lg::describe_config(small).caps.drafts.size() == 1);
 

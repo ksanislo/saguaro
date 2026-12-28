@@ -212,6 +212,13 @@ inline uint64_t mtp_work_bytes(const ::ling::Config& c) {
 inline uint64_t mtp_row_bytes(const ::ling::Config& c, bool q8) { return lat_row_bytes(c, q8) + (uint64_t) c.n_rot * 2; }
 inline uint64_t mtp_ring_bytes(const ::ling::Config& c) { return (uint64_t) kMtpRing * c.n_embd * 4; }
 
+// What the block's prompt catch-up holds while it reads (src/ling/ling_model.cu's mtp_prefill_prompt: the embedding
+// rows, their two quantised halves, the hidden rows and the row the eh_proj multiplies - a chunk's worth, allocated
+// for the call and freed at its end).  Booked, not resident: the read must not find the card short.
+inline uint64_t mtp_read_bytes(const ::ling::Config& c, int64_t chunk) {
+    return (uint64_t) std::max<int64_t>(1, chunk) * (uint64_t) c.n_embd * 20;
+}
+
 // Where the parts stand in ModelSpec::state (-1: none); `meta` is the last part.
 struct PartIndex {
     struct Card {
@@ -523,7 +530,7 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
         }
         if (last && s.drafter) {   // (the MTP block loads on the last card, as the engine does it)
             d.weight_bytes += f.mtp.dense;
-            d.work_bytes += mtp_work_bytes(f.c);
+            d.work_bytes += mtp_work_bytes(f.c) + mtp_read_bytes(f.c, s.chunk);
             d.slack_bytes += f.mtp.slack;
         }
         const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx);
@@ -548,7 +555,10 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
     p.logits_dev = s.devices.back();
     p.notes.push_back("ling: prompt chunks of " + std::to_string(s.chunk) + ", " + (s.q8 ? "INT8" : "FP16") + " K/V" +
                       (s.ctx > f.c.ctx_train ? ", YaRN once a chat passes " + std::to_string(f.c.ctx_train) : "") +
-                      (s.drafter ? ", the MTP block drafts" : ", no drafter"));
+                      (s.drafter
+                           ? ", the MTP block drafts"
+                           : (f.mtp.present && cfg.drafter ? ", no room for the MTP block on the head card: no drafter"
+                                                           : ", no drafter")));
     // the copies of the experts outside VRAM, whole layers; what the plan does not grant is read from the drive
     for (const LayerFacts& l : f.layers) p.expert_ram_bytes += l.blob * (uint64_t) f.c.n_expert;
     p.expert_ram_whole = true;
