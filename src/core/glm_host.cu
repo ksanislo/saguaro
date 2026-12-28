@@ -308,6 +308,40 @@ bool Glm5Model::host_unbind(bool ok, std::string& err) {
     return good;
 }
 
+bool Glm5Model::host_read_end(const std::vector<HostState>& parts, bool ok, std::string& err) {
+    // The read's end (unit 7): the read ran beside steps on its own thread, so the bound row (state_) may be
+    // another conversation's by now - the mark goes to the read's own regions, at the position each part's
+    // prefill_finish left (pos_), and a row still bound as the read's is let go as host_unbind would.
+    size_t i = 0;
+    bool good = true;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++i) {
+        if (i >= parts.size() || parts[i].fixed == nullptr) {
+            if (good && ok) err = "glm host: the read's regions do not match the layout (" +
+                                  std::to_string(parts.size()) + " parts)";
+            good = false;
+            continue;
+        }
+        const uint64_t fixed = m->host_part().fixed_bytes;
+        cudaSetDevice(m->dev_);
+        // the host may move or free the regions once this returns, and steps under way may still be on the devices
+        cudaError_t e = cudaDeviceSynchronize();
+        HostMark k;
+        k.magic = kHostMagic;
+        k.pos = ok ? m->pos_ : -1;   // (a failed read left the recurrent states anywhere)
+        if (e == cudaSuccess)
+            e = cudaMemcpy((char*) parts[i].fixed + fixed - kHostMarkBytes, &k, sizeof k, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            if (good && ok) err = "glm host: CUDA" + std::to_string(m->dev_) + ": " + cudaGetErrorString(e);
+            good = false;
+        }
+        if (m->state_ == parts[i].fixed) m->host_drop();   // (the read's row is still the bound one: let go)
+        m->host_failed_ = !ok || e != cudaSuccess;
+    }
+    cudaSetDevice(dev_);
+    return good;
+}
+
 bool Glm5Model::host_logits(float* dst, bool on_device, std::string& err) {
     Glm5Model* tail = this;
     while (tail->split_next_) tail = tail->split_next_.get();

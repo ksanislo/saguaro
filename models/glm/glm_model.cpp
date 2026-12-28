@@ -9,10 +9,12 @@
 #include "saguaro/platform/env_switch.hpp"
 #endif
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace saguaro::model::glm {
@@ -26,6 +28,12 @@ Status GlmModel::bind(const BindInput&) {
     return Status::fail("glm: this build has no GLM engine (it needs CUDA or HIP); the family only plans here");
 }
 Status GlmModel::prefill(const SeqView&, std::span<const int32_t>, ReadCtx&) { return Status::fail("glm: not bound"); }
+bool GlmModel::reads_beside() const { return false; }
+Status GlmModel::read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
+    return prefill(row, chunk, ctx);
+}
+bool GlmModel::read_landed() { return true; }
+Status GlmModel::read_finish() { return {}; }
 Status GlmModel::decode(const Step&, StepOut&) { return Status::fail("glm: not bound"); }
 int GlmModel::lanes() const { return 1; }
 Status GlmModel::begin(int, const Step&, StepOut&) { return Status::fail("glm: not bound"); }
@@ -187,6 +195,35 @@ struct GlmModel::Impl {
         if (!err.empty()) return Status::fail("glm: " + err);
         return run(tokens, nullptr, sample::Where::kHost);
     }
+    // The row re-bound at a position of its own (unit 7: a read's end - the bound row may be another's by then,
+    // so the regions go in as they were, not through the row's view again)
+    Status enter_parts(std::vector<maya::core::Glm5Model::HostState>& parts, int64_t pos) {
+        std::string err;
+        return engine->host_bind(parts, pos, err) ? Status{} : Status::fail(err);
+    }
+
+    // A read under way beside the steps (Model::read_begin, unit 7): the prompt path's View keeps the read's layout
+    // apart (prefill_begin's background - the decode binds other sequences meanwhile), the run goes on a thread of
+    // its own, and read_finish() joins it, lets the row go (host_read_end: the bound row may be another's by then)
+    // and takes the chunk's last token through the step when the read owes logits.
+    struct Reading {
+        std::vector<maya::core::Glm5Model::HostState> parts;
+        int64_t pos = 0;
+        uint64_t conv = 0;
+        int32_t next = -1;
+        std::vector<int32_t> tokens;
+        float* dst = nullptr;
+        sample::Where where = sample::Where::kHost;
+        std::thread th;
+        std::atomic<bool> done{false};
+        bool ok = false;
+        std::string err;
+    };
+    std::unique_ptr<Reading> reading;
+    ~Impl() {
+        if (reading != nullptr && reading->th.joinable())   // (the loop ends a read before the model goes; a quit
+            reading->th.join();                             // still joins it here, before the engine under it)
+    }
 };
 
 GlmModel::GlmModel(const ModelConfig& cfg) : p_(std::make_unique<Impl>()) { p_->cfg = cfg; }
@@ -298,6 +335,116 @@ Status GlmModel::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
     // proposal drafts nothing until a window records again
     if (m.drafts > 0) m.engine->host_draft_forget(row.conv);
     return st;
+}
+
+// A read under way beside the steps (unit 7): the prompt path's View keeps the read's layout apart (prefill_begin's
+// background - the decode binds other sequences meanwhile), so the read runs on a thread of its own while the steps
+// go on.  The row's mark is written at the read's end (host_read_end: the bound row may be another's by then), and
+// the chunk's last token - whose logits the prompt path leaves - through the step there.
+bool GlmModel::reads_beside() const { return p_->engine != nullptr; }
+
+Status GlmModel::read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
+    Impl& m = *p_;
+    if (m.engine == nullptr) return Status::fail("glm: not bound");
+    if (chunk.empty()) return Status::fail("glm: an empty chunk");
+    if (!ctx.pictures.empty()) return Status::fail("glm: pictures are not served on the model host yet");
+    if (m.reading != nullptr) return Status::fail("glm: a read is already under way");
+    float* dst = nullptr;
+    if (ctx.logits != nullptr && ctx.logits->rows != nullptr) {
+        if (ctx.logits->vocab != m.pack.geometry.vocab || ctx.logits->n_rows < 1)
+            return Status::fail("glm: the read's logits window does not hold a row of " +
+                                std::to_string(m.pack.geometry.vocab));
+        dst = const_cast<float*>(ctx.logits->rows);
+    }
+    std::vector<int32_t> tokens(chunk.begin(), chunk.end());
+    int32_t next = -1;
+    if (dst != nullptr) {   // the last token through the step: the prompt path leaves no logits
+        next = tokens.back();
+        tokens.pop_back();
+    }
+    if (tokens.empty()) {   // (a one-token chunk whose last is all there is: nothing to read beside - the step takes
+        if (Status st = m.enter(row); !st.ok) return st;   // it here and now, as prefill() takes it)
+        Status st = m.run({next}, dst, ctx.logits->where);
+        return m.leave(std::move(st));
+    }
+    std::vector<maya::core::Glm5Model::HostState> parts;
+    if (Status st = m.regions(row, parts); !st.ok) return st;
+    std::string err;
+    if (!m.engine->host_bind(parts, row.pos, err)) return Status::fail(err);
+    if (!m.engine->prefill_begin((int64_t) tokens.size(), next, true, err)) {
+        // the prompt path takes no chunk this short (or none at all here): nothing was computed, the row is let go
+        // again (its mark stands where it was), and the token path reads it - as prefill() takes a read with no
+        // prompt path for it
+        std::string ignored;
+        (void) m.engine->host_unbind(true, ignored);
+        if (!err.empty()) return Status::fail("glm: " + err);
+        if (Status st = m.enter(row); !st.ok) return st;
+        Status st = m.read(tokens, next);
+        return m.leave(std::move(st));
+    }
+    auto R = std::make_unique<Impl::Reading>();
+    R->parts = std::move(parts);
+    R->pos = row.pos;
+    R->conv = row.conv;
+    R->next = next;
+    R->tokens = std::move(tokens);
+    R->dst = dst;
+    R->where = ctx.logits != nullptr ? ctx.logits->where : sample::Where::kHost;
+    Impl::Reading* const r = R.get();
+    maya::core::Glm5Model* const eng = m.engine.get();
+    m.reading = std::move(R);
+    r->th = std::thread([eng, r] {
+        try {
+            r->ok = eng->prefill_run(r->tokens, r->err);
+        } catch (const std::exception& e) {   // (a failure in the prompt path is the request's error)
+            r->err = e.what();
+            r->ok = false;
+        } catch (...) {
+            r->err = "the read failed";
+            r->ok = false;
+        }
+        r->done.store(true, std::memory_order_release);   // (ok / err stand below it: read_landed's release)
+    });
+    return {};
+}
+
+bool GlmModel::read_landed() {
+    Impl& m = *p_;
+    return m.reading == nullptr || m.reading->done.load(std::memory_order_acquire);
+}
+
+Status GlmModel::read_finish() {
+    Impl& m = *p_;
+    if (m.reading == nullptr) return {};
+    Impl::Reading& R = *m.reading;
+    R.th.join();   // (the read's thread joined; ok / err / the record stand below the done mark)
+    auto parts = std::move(R.parts);
+    const int64_t pos0 = R.pos;
+    const uint64_t conv = R.conv;
+    const int32_t next = R.next;
+    auto tokens = std::move(R.tokens);
+    float* const dst = R.dst;
+    const sample::Where where = R.where;
+    const bool ok = R.ok;
+    const std::string err = R.err;
+    m.reading.reset();
+    // the read ended: a window's record of this conversation is stale, as prefill() ends it
+    if (m.drafts > 0) m.engine->host_draft_forget(conv);
+    std::string qerr;
+    (void) m.engine->host_quiet(qerr);   // (the steps under way done before the read's lent tail goes back)
+    std::string fe;
+    const bool fok = m.engine->prefill_finish(fe);   // (every part's position the read left; the View clears)
+    std::string merr;
+    const bool mok = m.engine->host_read_end(parts, ok && fok, merr);
+    if (!ok) return Status::fail("glm: " + (err.empty() ? std::string("the read failed") : err));
+    if (!fok) return Status::fail("glm: " + fe);
+    if (!mok) return Status::fail(merr);
+    if (dst == nullptr) return {};
+    // the chunk's last token through the step (the prompt path leaves no logits): the row re-bound at the position
+    // the read left it at - host_read_end's mark stands there - and let go as ever
+    if (Status st = m.enter_parts(parts, pos0 + (int64_t) tokens.size()); !st.ok) return st;
+    Status st = m.run({next}, dst, where);
+    return m.leave(std::move(st));
 }
 
 int GlmModel::lanes() const { return p_->engine ? p_->engine->host_lanes() : 1; }
