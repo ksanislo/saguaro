@@ -2,7 +2,9 @@
 // CPU-only build, or cards below sm_70 alone) bind() refuses by name.
 #include "mm3/mm3_runtime.hpp"
 
+#include "ds4_os.hpp"          // (replace_file: the learned profile's atomic rename, as src/mm3's program does it)
 #include "mm3/mm3_spec.hpp"
+#include "mm3/mm3_tower.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -48,13 +50,20 @@ public:
         o.host_kv = true;
         o.max_ctx = (int) ctx_;
         o.seqs = std::max(1, cfg_.parallel);
-        o.chunk = chunk_tokens();
+        o.chunk = chunk_tokens(cfg_);
         o.chunk_given = true;   // (the plan booked this chunk's buffers)
-        o.staging = staging_slots();
-        o.vision = false;
+        o.staging = staging_slots(cfg_);
+        // (unit 4: the tower in the pack itself - the engine loads it when the family's describe() serves it
+        // (spec_.vision), on the first card the placement names, as the host's picture step books its loan)
+        o.vision = spec_.vision.has_value();
+        o.vision_gpu = 0;
         o.kv_k = o.kv_v = kKvFmt;
         o.kv_rot = true;
-        if (const char* f = ::mm3::env("MM3_PROFILE")) o.profile = f;
+        // (unit 3: the family's own settings - the host's config names them, else the environment, as before)
+        o.profile = profile_path(cfg_);
+        profile_out_ = profile_out_path(cfg_);
+        if (!profile_out_.empty())
+            std::fprintf(stderr, "[mm3] the learned expert profile is saved to %s at quiet points\n", profile_out_.c_str());
         for (const DevicePlace& d : spec_.placement->devices) {
             if (!o.gpus.empty()) o.layer_split.push_back(d.layers.begin);
             o.gpus.push_back(d.dev);
@@ -70,6 +79,17 @@ public:
         for (const std::string& l : e->info_lines()) std::fprintf(stderr, "[mm3] %s\n", l.c_str());
         if (e->vocab() != (int) spec_.info.vocab || e->seqs() != o.seqs) return Status::fail("mm3: the engine loaded another shape than declared");
         engine_ = std::move(e);
+        profile_saved_ = engine_->stats().profiled;   // (the loaded profile's routings count: nothing new since the load)
+        // (unit 4: the seat adapter over the engine's tower.  The plan's loan and the tower's room are the
+        // same figures - mm3_vision.hpp's - a drift says so, by name.)
+        if (::mm3::Vision* vis = engine_->vision_tower()) {
+            tower_ = std::make_unique<Mm3Tower>(vis);
+            if (spec_.vision && vis->room_bytes() != spec_.vision->peak_bytes)
+                std::fprintf(stderr, "[mm3] NOTE: the vision loan planned (%llu MiB) differs from the tower's room (%llu MiB)\n",
+                             (unsigned long long) (spec_.vision->peak_bytes >> 20),
+                             (unsigned long long) (vis->room_bytes() >> 20));
+        }
+        dim_ = shape->g.dim;
         return {};
     }
 
@@ -81,7 +101,7 @@ public:
     Status prefill(const SeqView& row, std::span<const int32_t> ids, ReadCtx& ctx) override {
         if (!engine_) return Status::fail("mm3: not bound");
         if (ids.empty()) return Status::fail("mm3: an empty prompt chunk");
-        if (!ctx.pictures.empty()) return Status::fail("mm3: pictures are not on the model host yet");
+        if (Status s = seat_images(ctx.pictures); !s.ok) return s;
         if (Status s = seat(0, row, (int64_t) ids.size()); !s.ok) return s;
         float* out = nullptr;
         if (ctx.logits != nullptr)
@@ -126,7 +146,48 @@ public:
     uint64_t give_way(int dev, uint64_t bytes) override { return engine_ ? engine_->give_way(dev, (size_t) bytes) : 0; }
     uint64_t take_back(int dev, uint64_t bytes) override { return engine_ ? engine_->take_back(dev, (size_t) bytes) : 0; }
 
+    // (unit 4) the family's seat adapter over the engine's tower (null without one: the pack carries no tower,
+    // or its geometry is unexpected - the placement's note says which)
+    saguaro::model::vision::Tower* tower() override { return tower_.get(); }
+
+    // A quiet point (the host's loop idle, nothing in flight): the learned expert profile saved beside the last
+    // one's, atomically, and only when routings moved since the last save (docs/design/MM3-ON-HOST.md's item 2).
+    // The engine counts the loaded profile's routings in stats().profiled, so a load with no traffic since saves
+    // nothing; a failed save says so once, by name.
+    void quiet() override {
+        if (!engine_ || profile_out_.empty()) return;
+        const long n = engine_->stats().profiled;
+        if (n == profile_saved_) return;
+        std::string err;
+        const std::string tmp = profile_out_ + ".tmp";
+        if (!engine_->save_profile(tmp, err) || !maya::ds4::os::replace_file(tmp, profile_out_)) {
+            std::remove(tmp.c_str());
+            if (!profile_warned_) {
+                profile_warned_ = true;
+                std::fprintf(stderr, "[mm3] the expert profile %s not saved: %s\n", profile_out_.c_str(), err.c_str());
+            }
+            return;
+        }
+        profile_saved_ = n;
+    }
+
 private:
+    // (unit 4) the read's pictures as the engine's images: the engine's forwards splice them at the image
+    // tokens' positions (absolute, intersected with each chunk), an empty set clearing the last prompt's.
+    // Every prefill call seats them anew, so a read's chunks - and another row's reads between them - carry
+    // the right picture's rows, whichever way the loop interleaves.
+    Status seat_images(std::span<const PictureRows> pics) {
+        std::vector<::mm3::Model::Image> imgs;
+        imgs.reserve(pics.size());
+        for (const PictureRows& p : pics) {
+            if (p.n_embd != dim_)
+                return Status::fail("mm3: the picture rows are " + std::to_string(p.n_embd) +
+                                    "-wide, the model's embedding is " + std::to_string(dim_) + "-wide");
+            imgs.push_back({(int) p.pos, std::vector<float>(p.rows, p.rows + (size_t) p.n * (size_t) p.n_embd)});
+        }
+        engine_->set_images(std::move(imgs));
+        return {};
+    }
     // the row's state as the engine's sequence s, room for n tokens at its position
     Status seat(int s, const SeqView& row, int64_t n) {
         if (row.pos < 0 || row.pos + n > ctx_) return Status::fail("mm3: the context is full (" + std::to_string(ctx_) + ")");
@@ -150,6 +211,11 @@ private:
     std::unique_ptr<::mm3::Model> engine_;
     std::vector<::mm3::HostKv> caches_;
     const std::atomic<bool>* stop_ = nullptr;
+    std::string profile_out_;   // (unit 3: where quiet()'s saves the learned profile; empty: never)
+    long profile_saved_ = -1;   // (the routings count of the last save, or of the load)
+    bool profile_warned_ = false;
+    std::unique_ptr<Mm3Tower> tower_;   // (unit 4: the engine's tower behind the vision seat; null: text only)
+    int dim_ = 0;                       // (the model's embedding width: the picture rows' n_embd)
 };
 
 }  // namespace

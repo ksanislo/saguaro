@@ -19,6 +19,7 @@
 namespace mm3 {
 
 struct VisionGeo;
+class Vision;
 class TpEngine;
 
 struct Options {
@@ -296,6 +297,10 @@ public:
         std::vector<float> rows;
     };
     const VisionGeo* vision() const;
+    /// The vision tower itself (Options::vision; null without it, and null on the tp path - the host's seat does
+    /// not use it): the host's picture step encodes through it (models/mm3's Mm3Tower, mm3-pictures-144 unit 4).
+    /// Its room is the engine's: the lender's (the staging slots) when its GPU has none free (Vision::set_lender).
+    Vision* vision_tower();
     bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err);
     void set_images(std::vector<Image> images);
 

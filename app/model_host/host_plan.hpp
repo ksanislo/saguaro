@@ -237,11 +237,12 @@ inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMe
     return f;
 }
 
-// What the host serves of a family's tower: pictures only where the config names the mmproj and the family's Model
-// encodes them (a file beside the pack is not enough), and a loan of VRAM only for a tower that computes on a card.
+// What the host serves of a family's tower: pictures only where the config names the mmproj, or the tower is the
+// pack's own and the family's Model encodes them (mm3's, mm3-pictures-144 unit 4 - a file beside the pack is not
+// enough), and a loan of VRAM only for a tower that computes on a card.
 inline void picture_facts(model::ModelSpec& s, bool mmproj) {
     if (!s.vision) return;
-    if (!mmproj || !s.vision->served) s.vision.reset();
+    if ((!mmproj && !s.vision->in_pack) || !s.vision->served) s.vision.reset();
     else if (!s.vision->on_card) s.vision->peak_bytes = 0;
 }
 

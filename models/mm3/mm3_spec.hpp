@@ -19,6 +19,7 @@
 #include "mm3_model.hpp"
 #include "mm3_pack.hpp"
 #include "mm3_sizes.hpp"
+#include "mm3_vision.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -54,14 +55,26 @@ inline std::shared_ptr<const Shape> read_shape(const std::string& dir, std::stri
     return s;
 }
 
-// What the family takes from the environment until the host has a setting for it: a prompt chunk's tokens
-// (saguaro-mm3's --chunk) and the staging slots a card (--staging).
-inline int env_int(const char* name, int def, int lo, int hi) {
-    const char* v = ::mm3::env(name);
-    return v == nullptr ? def : std::clamp(std::atoi(v), lo, hi);
+// The family's own settings (docs/design/MM3-ON-HOST.md's item 2): the host's config names them
+// (ModelConfig::settings - "chunk", "staging", "profile", "profile_out"); a setting absent or empty there falls
+// back to the family's environment (saguaro-mm3's switches), then the default.  (The serve/ switch-over fills
+// the config; until then the environment answers, as before.)
+inline std::string setting(const ModelConfig& cfg, const char* key, const char* env_name) {
+    const auto it = cfg.settings.find(key);
+    if (it != cfg.settings.end() && !it->second.empty()) return it->second;
+    const char* v = ::mm3::env(env_name);
+    return v == nullptr ? std::string() : std::string(v);
 }
-inline int chunk_tokens() { return env_int("MM3_CHUNK", 1024, 64, 16384); }
-inline int staging_slots() { return env_int("MM3_STAGING", 48, 16, 512); }
+inline int setting_int(const ModelConfig& cfg, const char* key, const char* env_name, int def, int lo, int hi) {
+    const std::string s = setting(cfg, key, env_name);
+    return s.empty() ? def : std::clamp(std::atoi(s.c_str()), lo, hi);
+}
+inline int chunk_tokens(const ModelConfig& cfg) { return setting_int(cfg, "chunk", "MM3_CHUNK", 1024, 64, 16384); }
+inline int staging_slots(const ModelConfig& cfg) { return setting_int(cfg, "staging", "MM3_STAGING", 48, 16, 512); }
+// The learned expert profile (src/mm3's --profile): the file the routings load from and, with "profile_out" set,
+// the file quiet()'s saves them to (atomically, when the routings moved since the last save).
+inline std::string profile_path(const ModelConfig& cfg) { return setting(cfg, "profile", "MM3_PROFILE"); }
+inline std::string profile_out_path(const ModelConfig& cfg) { return setting(cfg, "profile_out", "MM3_PROFILE_OUT"); }
 
 struct Stage {
     int dev = 0;
@@ -200,7 +213,7 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         s.placement = pl;
         return s;
     }
-    const int T = chunk_tokens(), slots = staging_slots();
+    const int T = chunk_tokens(cfg), slots = staging_slots(cfg);
     for (size_t i = 0; i < st.size(); ++i) {
         const Stage& x = st[i];
         const bool last = i + 1 == st.size();
@@ -262,6 +275,26 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
     pl.expert_ram_pinned = true;
     pl.notes.push_back("experts past the cards' slots: a pinned pool in RAM and the CPU lane, then the model's files");
     pl.notes.push_back("prompt chunk " + std::to_string(T) + " tokens, " + std::to_string(slots) + " staging slots a card");
+    if (!profile_path(cfg).empty()) pl.notes.push_back("expert profile " + profile_path(cfg) + ": the most routed experts stay in VRAM");
+    // (unit 4: the tower in the pack itself - the host's picture fact: the loan of VRAM an encode takes (the
+    // engine's tower's room, mm3_vision.hpp's figures) and the tokens-per-picture rule the picture step counts.
+    // A pack whose tower's geometry is unexpected serves text only, saying why, by name.)
+    if (::mm3::vision_in_pack(sh.pk)) {
+        ::mm3::VisionGeo vg;
+        std::string verr;
+        if (::mm3::vision_geometry(sh.pk, vg, verr)) {
+            s.caps.images = true;
+            VisionSpec v;
+            v.peak_bytes = ::mm3::vision_room_max(vg);
+            v.tokens_per_picture = (int) ::mm3::vision_tokens_per_picture(vg);
+            v.served = true;   // (the engine's tower encodes: the family's Mm3Tower)
+            v.on_card = true;
+            v.in_pack = true;
+            s.vision = v;
+        } else {
+            pl.notes.push_back("mm3: the pack's vision tower is not served: " + verr);
+        }
+    }
     s.placement = pl;
     return s;
 }
