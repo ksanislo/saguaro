@@ -5,6 +5,8 @@
 #include "glm/glm_pack.hpp"
 
 #if defined(SAGUARO_GLM_ENGINE)
+#include "glm/glm_tower.hpp"
+
 #include "saguaro/core/glm_model.hpp"
 #include "saguaro/platform/env_switch.hpp"
 #endif
@@ -12,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -33,6 +36,7 @@ bool GlmModel::landed(int) { return true; }
 Status GlmModel::finish(int) { return {}; }
 Status GlmModel::keep(int, std::span<const int>) { return {}; }
 spec::ModelDrafter* GlmModel::drafter() { return nullptr; }
+vision::Tower* GlmModel::tower() { return nullptr; }   // (no engine: no pictures - bind() refuses above)
 int64_t GlmModel::expert_ram_held() const { return -1; }
 uint64_t GlmModel::give_way(int, uint64_t) { return 0; }
 uint64_t GlmModel::take_back(int, uint64_t) { return 0; }
@@ -126,6 +130,8 @@ struct GlmModel::Impl {
     std::unique_ptr<maya::core::Glm5Model> engine;   // null: not bound
     int drafts = 0;                                  // the drafts a row a step the engine serves (0: off)
     std::unique_ptr<GlmDrafter> drafter;             // ... and its drafter (null with drafts off)
+    std::unique_ptr<GlmTower> tower;                 // (unit 6) the picture tower: the external vision-glm
+                                                     // program over the config's mmproj (null: text only)
 
     // The row's regions on every card.
     Status regions(const SeqView& row, std::vector<maya::core::Glm5Model::HostState>& parts) const {
@@ -171,6 +177,28 @@ Status GlmModel::bind(const BindInput& in) {
     if (!read_pack(m.cfg.pack, m.pack, err)) return Status::fail(err);
     if (err = place(m.cfg, m.pack, m.cards); !err.empty()) return Status::fail("glm: " + err);
     if (const std::string no = refused_switch(); !no.empty()) return Status::fail("glm: " + no);
+    // (unit 6, glm-pictures-144) the picture tower: the external vision-glm program over the config's mmproj
+    // (glm_tower.hpp).  Nothing starts here - the program starts at the first picture (Q9); a file that is
+    // not there refuses the load by name (the seat's contract's refusal's shape, qfn_model.cpp:107).
+    if (!m.cfg.mmproj.empty()) {
+        const VisionTuning t = vision_tuning_of(m.cfg);
+        GlmTower::Config c;
+        c.exe = m.cfg.vision_exe;
+        c.mmproj = m.cfg.mmproj;
+        c.model = m.pack.first;   // (the reader's markers come from the text model, vocab-only - the old
+                                  // server's "vision" entry's "model", saguaro.py's vision_step)
+        c.n_embd = m.pack.geometry.n_embd;
+        c.max_tokens = t.max_tokens;
+        c.threads = t.threads;
+        c.gpu = t.gpu;
+        c.no_flash_attn = t.no_flash_attn;
+        c.idle_s = t.idle_s;
+        try {
+            m.tower = std::make_unique<GlmTower>(c);
+        } catch (const std::exception& e) {
+            return Status::fail(std::string("glm: ") + e.what());
+        }
+    }
     // the drafts the host asked for (0: off - the NextN block is not loaded, as before)
     m.drafts = draft_width_of(m.cfg, m.pack.geometry);
     if (m.drafts == 0) {
@@ -231,8 +259,14 @@ Status GlmModel::bind(const BindInput& in) {
     if (m.drafts > 0) m.drafter = std::make_unique<GlmDrafter>(m.spec, m.cards, m.engine.get(), m.drafts);
     const std::string draft_word =
         m.drafts > 0 ? std::to_string(m.drafts) + " drafts a row" : std::string("drafts off");
-    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, %s, reads of %d tokens, %d step(s) under way at once\n",
-                 m.cards.size(), (long long) ctx, draft_word.c_str(), m.engine->prefill_chunk(), m.engine->host_lanes());
+    // (unit 6) the one load line names the pictures too (ref/RULES.md: a new buffer says what it booked)
+    const std::string vision_word = m.tower
+        ? "pictures: vision-glm over " + m.cfg.mmproj + " (" + std::to_string(m.tower->peak_bytes() >> 20) +
+              " MiB loan, " + std::to_string(m.tower->tokens_per_picture()) + " tokens a picture)"
+        : std::string("pictures off");
+    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, %s, reads of %d tokens, %d step(s) under way at once, %s\n",
+                 m.cards.size(), (long long) ctx, draft_word.c_str(), m.engine->prefill_chunk(), m.engine->host_lanes(),
+                 vision_word.c_str());
     return {};
 }
 
@@ -322,6 +356,7 @@ Status GlmModel::keep(int lane, std::span<const int> cells) {
 }
 
 spec::ModelDrafter* GlmModel::drafter() { return p_->drafter.get(); }
+vision::Tower* GlmModel::tower() { return p_->tower.get(); }   // (unit 6: null when the config names no mmproj)
 
 Status GlmModel::decode(const Step& step, StepOut& out) {
     Status st = begin(0, step, out);

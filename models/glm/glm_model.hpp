@@ -26,6 +26,9 @@ public:
     Status finish(int lane) override;
     Status keep(int lane, std::span<const int> cells) override;
     spec::ModelDrafter* drafter() override;
+    // (unit 6, glm-pictures-144) the picture tower: the external vision-glm program over the config's mmproj
+    // (glm_tower.hpp), null when the config names none (the family serves text only, as unit 1 declared it)
+    vision::Tower* tower() override;
     int64_t expert_ram_held() const override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;

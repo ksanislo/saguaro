@@ -143,6 +143,43 @@ int main() {
         // only what the Model does here
         CHECK(!s.caps.read_beside && !s.caps.images && !s.caps.kv_host_tier && s.caps.drafts.empty() && !s.vision);
     }
+    {   // unit 6 (glm-pictures-144): the picture fact is the config's - the mmproj it names serves the fact
+        // (describe_placed clears it; the config naming the mmproj is what re-serves it), on the tower's own
+        // tuning (the settings' keys, then the family's environment, then the defaults)
+        ModelConfig v = cfg;
+        v.mmproj = "fake-mmproj";   // (describe never reads it - the fact is the config's, not the file's)
+        {
+            const ModelSpec s = gs::describe_config(v);
+            CHECK(s.caps.images);
+            CHECK(s.vision && s.vision->served && s.vision->on_card);
+            CHECK(s.vision && s.vision->peak_bytes == gs::kVisionLoanEstimate);
+            CHECK(s.vision && s.vision->tokens_per_picture == gs::kVisionTokensDefault && gs::kVisionTokensDefault == 4096);
+        }
+        {   // the cap's roads: the config's settings beat the environment, the environment beats the default
+            setenv("SAGUARO_GLM_VISION_MAX_TOKENS", "1024", 1);
+            CHECK(gs::describe_config(v).vision->tokens_per_picture == 1024);
+            ModelConfig w = v;
+            w.settings["max_tokens"] = "2048";
+            CHECK(gs::describe_config(w).vision->tokens_per_picture == 2048);
+            unsetenv("SAGUARO_GLM_VISION_MAX_TOKENS");
+            CHECK(gs::describe_config(v).vision->tokens_per_picture == 4096);
+        }
+        {   // the config keeping the tower off cards: it serves on the CPU with no loan (the seat's contract's other half)
+            ModelConfig w = v;
+            w.settings["gpu"] = "0";
+            const ModelSpec s = gs::describe_config(w);
+            CHECK(s.caps.images && s.vision && s.vision->served && !s.vision->on_card);
+            CHECK(s.vision->peak_bytes == 0);
+            w.settings["gpu"] = "true";
+            CHECK(gs::describe_config(w).vision->on_card);
+        }
+        {   // the environment's gpu switch
+            setenv("SAGUARO_GLM_VISION_GPU", "off", 1);
+            const ModelSpec s = gs::describe_config(v);
+            CHECK(s.vision && !s.vision->on_card && s.vision->peak_bytes == 0);
+            unsetenv("SAGUARO_GLM_VISION_GPU");
+        }
+    }
     cfg.devices = {2, 0, 1};
     cfg.layout = "2,3";
     {
