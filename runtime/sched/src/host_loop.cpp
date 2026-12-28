@@ -14,6 +14,7 @@
 #include <tuple>
 #include <cstdio>
 #include <filesystem>
+#include <utility>
 
 #if defined(_WIN32)
 #include <process.h>   // _getpid: the answer files' unique names (the CRT's own)
@@ -229,7 +230,7 @@ std::vector<model::StepShape> HostLoop::step_shapes(const HostConfig& cfg, int l
 }
 
 HostLoop::~HostLoop() {
-    if (!reading_.empty()) m_.read_finish();
+    if (read_on_) m_.read_finish();
     store_.before_move = {};
     store_.memory().under_way = {}, store_.memory().land = {};
     if (store_.io()) store_.io()->on_change({});
@@ -1016,6 +1017,7 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
 
 // From here on the stop flag is the reads': a quit, or the one chat's cancel (one may be waiting already).
 void HostLoop::reads_begin() {
+    read_on_ = true;
     std::lock_guard lk(mu_);
     read_slots_.clear();
     bool gone = false;
@@ -1107,6 +1109,7 @@ void HostLoop::parts_ended() {
 }
 
 void HostLoop::reads_ended(model::Status st) {
+    read_on_ = false;
     beats_.fetch_add(1);
     allow_until_ms_.store(0);
     at_.store("the loop");
@@ -2161,7 +2164,7 @@ bool HostLoop::go_on(const std::string& what) {
     if (!st.ok) return std::fprintf(stderr, "[host] no recovery after the device's fault: %s\n", st.message.c_str()), false;
     faults_.push_back(t0), ++fault_no_, fault_tokens_ = stats_.tokens;
     under_way_.clear();
-    reading_.clear();
+    reading_.clear(), read_on_ = false;
     ahead_.points.clear();
     {
         std::lock_guard lk(mu_);   // (a cancel is told by drain() too)
@@ -2201,7 +2204,8 @@ void HostLoop::end_lost(const std::string& msg) {
     std::fprintf(stderr, "[host] the device does not answer after a failed step (%s) - the session ends\n", msg.c_str());
     ev_.lost("the device failed: " + msg);
     under_way_.clear();
-    if (!reading_.empty()) m_.read_finish(), reading_.clear();
+    if (std::exchange(read_on_, false)) m_.read_finish();   // (a fault while the rows are gathered: no read to end)
+    reading_.clear();
     for (Row& r : rows_) {
         r.lane = -1;
         if (r.used) fail(r, "the device failed: " + msg, false);

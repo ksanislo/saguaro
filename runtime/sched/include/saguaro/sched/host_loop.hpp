@@ -442,6 +442,7 @@ private:
     double read_rate_ = 0;        // prompt tokens a ms, measured (0: not yet)
     double decode_due_ms_ = 0;    // decode time owed since the last read beside it
     std::vector<Reading> reading_;   // the read call under way, its rows (empty: none)
+    bool read_on_ = false;           // the model has been handed reading_ (false: its rows are still being gathered)
     std::vector<model::Model::ReadPart> parts_;
     bool reads(const Row* r) const { return std::any_of(reading_.begin(), reading_.end(), [&](const Reading& c) { return c.row == r && !c.over; }); }
     grow_wait::StuckClock stuck_;

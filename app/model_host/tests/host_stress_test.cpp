@@ -143,7 +143,7 @@ struct Rec : sched::Events {
 struct Gate final : mem::PartMemory {
     std::unique_ptr<mem::PartMemory> m;
     bool short_ = false;      // every allocation refused (the shortfall the hold path waits behind)
-    int bad_copies = 0;       // this many of the next copies fail
+    std::atomic<int> bad_copies{0};       // (copies run on the store's own threads too) this many of the next copies fail
     size_t cap = SIZE_MAX;    // the card's bytes bounded (device seat only)
     size_t card = 0;
     std::map<void*, size_t> sizes;
@@ -162,7 +162,8 @@ struct Gate final : mem::PartMemory {
         m->release(p, dev);
     }
     bool copy(void* d, int dd, const void* s, int sd, size_t n) override {
-        if (bad_copies > 0) return --bad_copies, false;
+        for (int n = bad_copies.load(); n > 0;)
+            if (bad_copies.compare_exchange_weak(n, n - 1)) return false;
         if (toy::faults().lost) return false;
         return m->copy(d, dd, s, sd, n);
     }
@@ -282,7 +283,7 @@ struct RefusingModel final : sm::Model {
         return true;
     }
     sm::Status read_finish() override {
-        wrong += !reading;
+        if (!reading) return ++wrong, sm::Status::fail("no read is under way");
         reading = false;
         if (parts.empty()) return work(*row_, chunk_, *ctx_, false);
         for (ReadPart& p : std::exchange(parts, {}))
@@ -823,7 +824,9 @@ int main(int argc, char** argv) {
             ++hi;
         }
     }
-    const int fails = run_range(lo, hi);
+    int fails = run_range(lo, hi);
+    if (argc == 1)   // (the card lost while the rows of a shared read are still gathered)
+        for (const uint64_t s : {143, 190, 298, 986}) fails += run_range(s, s + 1);
     print_coverage();
     if (fails) {
         std::fprintf(stderr, "host_stress_test: %d failures (seeds %llu..%llu)\n", fails,
