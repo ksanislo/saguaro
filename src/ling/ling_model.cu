@@ -2765,6 +2765,11 @@ void Model::host_bind(const HostState& h, int64_t pos, int64_t end, int level) {
     }
 }
 
+void Model::host_mrope(int64_t delta) {
+    rope_delta_ = (int) delta;
+    conv_mrope_ = delta != 0;
+}
+
 bool Model::host_turns_rows(int64_t pos, int64_t end, int level) const {
     return yarn_elastic_ && pos > 0 && (end > c_.ctx_train) != (level == 1);
 }

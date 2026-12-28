@@ -217,6 +217,13 @@ public:
     // The next call reads and writes this state: positions [pos, end), the stored rows [0, pos) at rope `level` (0 plain,
     // 1 YaRN).  Rows at the YaRN level go back to the plain one when the call ends within the trained context.
     void host_bind(const HostState& h, int64_t pos, int64_t end, int level);
+    // The conversation's M-RoPE rope delta (ling-pictures-144 unit 5): host_bind clears it and conv_mrope_ per
+    // call, but the delta belongs to the CONVERSATION, not the call - a picture's span consumes one text position
+    // for many image rows, and every later chunk and step continues from where the last left the counter (the old
+    // program keeps it per conversation: snap.rope_delta / snap.conv_mrope).  The model host persists it in the
+    // conversation's state and applies it here after every host_bind; 0 (a conversation that never read a picture)
+    // leaves the call on plain rope.
+    void host_mrope(int64_t delta);
     // Whether the call bound by host_bind turns stored rows to the other level (a call that fails half way leaves them mixed).
     bool host_turns_rows(int64_t pos, int64_t end, int level) const;
     void host_sync();                               // the state's writes are done on every card (the host may move it)

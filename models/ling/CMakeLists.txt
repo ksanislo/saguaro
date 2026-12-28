@@ -3,7 +3,7 @@
 # and plans; its bind() refuses by name.
 set(_ling_inc ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/src/ling ${PROJECT_SOURCE_DIR}/include
               ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
-              ${PROJECT_SOURCE_DIR}/runtime/sample/include)
+              ${PROJECT_SOURCE_DIR}/runtime/sample/include ${PROJECT_SOURCE_DIR}/runtime/sched/include)
 add_library(ling_model STATIC register.cpp)
 target_include_directories(ling_model PRIVATE ${_ling_inc} INTERFACE ${PROJECT_SOURCE_DIR}/models)
 target_link_libraries(ling_model PRIVATE maya_warnings)
