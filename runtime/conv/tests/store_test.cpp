@@ -335,6 +335,33 @@ void kept_point(const fs::path& root) {
     CHECK(state_of(s, *r, 0, false), "the state is the one the point was taken at");
 }
 
+// (points-gl-nc-144 step 2) RAM that cannot hold the point (points_fit < 1): as today - the replaced
+// checkpoint goes, and the next turn reads the whole chat again.
+void kept_point_ram_short(const fs::path& root) {
+    FakeMemory mem;
+    const auto s = spec();
+    conv::StoreConfig c = cfg(root / "kept_point_short", 4, 8);
+    c.keep_bytes = 1u << 30;
+    c.host_free = [] { return (uint64_t) 32; };   // less than one 64 B fixed-part copy: points_fit < 1
+    fs::create_directories(c.dir);
+    std::string err;
+    conv::Store st(s, mem, c);
+    conv::Record* r = st.create(1, err);
+    CHECK(r != nullptr && st.points_fit(*r) == 0, "the budget holds no point");
+    r->fed = {5, 6};
+    CHECK(st.ensure_cells(*r, 16, err), "%s", err.c_str());
+    state_of(s, *r, 0, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());
+    r->fed = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9, 4, 4, 4, 4};
+    state_of(s, *r, 2, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());   // the replacement: as today, the old one goes
+    CHECK(r->points.empty(), "%zu points", r->points.size());
+    const std::vector<int32_t> prompt = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9, 7, 8};
+    const conv::Match m = st.match(prompt, 0, {});
+    CHECK(m.rec == nullptr && m.reuse == 0 && !m.from_ckpt, "the whole chat is read again: rec %p, reuse %lld",
+          (void*) m.rec, (long long) m.reuse);
+}
+
 void write_file(const fs::path& p, const std::string& b) { std::ofstream(p, std::ios::binary | std::ios::trunc) << b; }
 
 void growing_files(const fs::path& root) {
@@ -1640,6 +1667,7 @@ int main() {
 #endif
     points_by_card(root);
     kept_point(root);
+    kept_point_ram_short(root);
     restart_file_current(root, s, mem);
 
     fs::remove_all(root);
