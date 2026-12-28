@@ -26,6 +26,9 @@ SWITCH = "SAGUARO_LING_HOST"
 DEFAULT_HOST = False        # (PLAN-ling-server-144 step 1, the one constant: True serves a Ling config on the model
                             #  host by default where this install's saguaro-model carries the family; False - until
                             #  the card tests pass - keeps saguaro-ling the default)
+DRAFT_MAX = 3               # (kWindow - 1: models/ling/ling_spec.hpp:44's window holds kWindow = 4 tokens a step, so
+                            #  a row drafts at most 3; the host's scheduler caps cfg_.max_draft at the drafter's own
+                            #  most - LingDrafter's is kWindow - 1 - and the plan books 1 + draft cells a row)
 
 # read by saguaro-ling's own serve loop and driver alone (src/ling/ling_main.cu:1206, :1458): the model host does not
 # run that loop, so the start names the ones that are set instead of dropping them.  The engine's own environment
@@ -254,10 +257,16 @@ def to_host(cfg: dict, args: list) -> dict:
                 raise ValueError(f"{k} {v} is not served by the model host: it runs no Ling lookup drafts - start "
                                  f"with {SWITCH}=0")
     # (--drafting and --spec-k are the old program's two spellings of one setting; the last in the args wins, as the
-    # engine's parse takes the last.  The host's "draft": 0 offers none, a number its window clamps to kWindow - 1,
-    # and -1 the drafter's own most - which the host's DraftWidth then weighs per step, in place of the old program's
-    # one-start measurement.  With neither flag the host's own default (0, none) stands: the old program's default
-    # for this model, which serve/models.py's ling_draft_of also reads as "none".)
+    # engine's parse takes the last.  The host's "draft": 0 offers none and a number its window clamps to kWindow - 1;
+    # a value <= 0 is drafting OFF outright - the scheduler's gate reads > 0 (runtime/sched/src/host_loop.cpp's
+    # max_draft > 0 ? m_.drafter() : nullptr) - so the old program's "drafts by the engine's own window" (-1 in
+    # src/ling/ling_drafting.hpp, --spec-k auto, --drafting auto/on/mtp/1) maps to the family's ceiling DRAFT_MAX:
+    # the loop caps the width at the drafter's own most and the plan books 1 + draft cells a row, so 3 matches the
+    # engine's window exactly and the load line stays true.  The width is fixed at that number - Ling's drafter does
+    # not weigh it per step (LingDrafter::width_by_cost() false, models/ling/ling_draft.hpp) - and the notes say what
+    # the host really does (the load-line honesty rule behind fd366b1122).  With neither flag the host's own default
+    # (0, none) stands: the old program's default for this model, which serve/models.py's ling_draft_of also reads as
+    # "none".)
     draft = None
     for k in [k for k in opts if k in ("--drafting", "--spec-k")]:   # (the args' own order)
         v = opts.pop(k)
@@ -265,9 +274,10 @@ def to_host(cfg: dict, args: list) -> dict:
             raise ValueError(f"the config's args carry {k} without its value")
         if k == "--spec-k":
             if str(v) == "auto":
-                draft = -1
-                way.append("--spec-k auto: the MTP block drafts; the host's DraftWidth weighs the width per step "
-                           "(no one-start measurement)")
+                draft = DRAFT_MAX
+                way.append(f"--spec-k auto: the MTP block drafts at the family's ceiling - up to {DRAFT_MAX} drafts a "
+                           f"row, {DRAFT_MAX + 1} tokens at most a step; the host runs no one-start measurement and "
+                           "the width is fixed, it does not follow acceptance per step")
             else:
                 n = _whole("--spec-k", v)
                 draft = n if n > 0 else 0
@@ -279,15 +289,19 @@ def to_host(cfg: dict, args: list) -> dict:
                 draft = 0
                 way.append("--drafting off: no drafts run (the host's draft is 0)")
             elif d in ("auto", "on", "mtp", "1"):
-                draft = -1
-                way.append(f"--drafting {d}: the MTP block drafts; the host's DraftWidth weighs the width per step")
+                draft = DRAFT_MAX
+                measure = (" the host runs no one-start measurement and" if d == "auto" else "")
+                way.append(f"--drafting {d}: the MTP block drafts at the family's ceiling - up to {DRAFT_MAX} drafts "
+                           f"a row, {DRAFT_MAX + 1} tokens at most a step;{measure} the width is fixed, it does not "
+                           "follow acceptance per step")
             else:
                 raise ValueError(f"--drafting {v} is not a value the engine takes (off, none, 0, auto, on, mtp, 1)")
     # (--mtp loads the MTP block - which the host loads by default where the pack carries it and the head card has
     # room - so there is nothing to set; on its own the old program drafts nothing with it (its spec-k stays 0), and
     # the host's default (0) keeps that.  --mtp-check verifies the block at the start, which the host does not do;
-    # --draft-floor / --draft-cum cut the old draft chain by confidence, a part the host's DraftWidth plays instead.
-    # Each is said, not dropped.)
+    # --draft-floor / --draft-cum cut the old draft chain by confidence - the host has no part of that for Ling: its
+    # draft width is fixed (LingDrafter::width_by_cost() false), nothing weighs it per step.  Each is said, not
+    # dropped.)
     if opts.pop("--mtp", None) is not None:
         way.append("--mtp: the host loads the MTP block by default where the pack carries it; --drafting / --spec-k "
                    "choose the drafts (on its own the old program drafts nothing with it)")
@@ -296,7 +310,7 @@ def to_host(cfg: dict, args: list) -> dict:
     for k in ("--draft-floor", "--draft-cum"):
         v = opts.pop(k, None)
         if v is not None:
-            way.append(f"{k} {v}: the host's DraftWidth weighs the draft width per step; these have no part there")
+            way.append(f"{k} {v}: the host runs a fixed draft width for Ling - no confidence cut has a part there")
 
     # the engine's own environment: the calibration file and the expert profile it reads wherever it runs
     cal = take("--cal-file")

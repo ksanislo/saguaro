@@ -66,7 +66,8 @@ class LingHostTranslation(unittest.TestCase):
         line = model_host.host_args(out)
         for flag, value in (("--family", "ling"), ("--pack", "/m/ling-3.2-air.gguf"), ("--devices", "0"),
                             ("--parallel", "1"), ("--max-context", "262144"), ("--kv", "f16"),
-                            ("--draft", "-1"),   # (ARGS' --drafting auto -> the host's draft: the drafter's own most)
+                            ("--draft", "3"),   # (ARGS' --drafting auto -> the host's draft: the family's ceiling,
+                                                #  kWindow - 1; the scheduler drafts at any number > 0, capped there)
                             ("--session-dir", "/m/saguaro-ling/host")):
             self.assertEqual(line[line.index(flag) + 1], value, flag)
         self.assertTrue(model_host.is_model_host(out))
@@ -144,22 +145,38 @@ class LingHostTranslation(unittest.TestCase):
 class LingHostDrafting(unittest.TestCase):
     """(unit 4 / PLAN-ling-joined-144 question 4: the engine's MTP drafter is on the model host now, so the old
     drafting settings are translated to the host's "draft" instead of refused by name.  The host's "draft": 0 offers
-    none, a number its window clamps to kWindow - 1, and -1 the drafter's own most - which the host's DraftWidth then
-    weighs per step.  With none of the settings the host's own default (0) stands: the old program's default for this
-    model, which serve/models.py's ling_draft_of also reads as "none".)"""
+    none, a number its window clamps to kWindow - 1 - and a value <= 0 turns drafting OFF outright (the scheduler's
+    max_draft > 0 gate, runtime/sched/src/host_loop.cpp), so the old program's "drafts by the engine's own window"
+    (-1, auto/on/mtp/1) maps to the family's ceiling 3: the loop caps the width at the drafter's own most and the
+    plan books 1 + draft cells a row, so 3 matches the engine's window exactly.  The width is fixed at that number -
+    Ling's drafter does not weigh it per step (width_by_cost false) - and the notes say what the host really does.
+    With none of the settings the host's own default (0) stands: the old program's default for this model, which
+    serve/models.py's ling_draft_of also reads as "none".)"""
 
     def convert(self, args):
         return ling.to_host(config(), ["--gguf", "/m/l.gguf"] + args)
 
-    def test_drafting_mtp_on_and_one_offer_the_drafter_s_own_most(self):
+    def test_every_drafting_on_setting_offers_drafts_the_host_actually_runs(self):
+        """(REVIEW-RESULT-ling-joined-144 F1: the host's scheduler reads every --draft <= 0 as drafting OFF
+        (runtime/sched/src/host_loop.cpp's max_draft > 0 gate), so every setting the old program had draft must
+        translate to a number > 0 - this fails on the old -1 mapping, which silently turned drafting off.)"""
+        for extra in (["--drafting", "auto"], ["--drafting", "on"], ["--drafting", "mtp"], ["--drafting", "1"],
+                      ["--spec-k", "auto"], ["--spec-k", "3"]):
+            with self.subTest(extra=extra):
+                self.assertGreater(self.convert(extra)["draft"], 0)
+
+    def test_drafting_mtp_on_and_one_offer_the_family_ceiling(self):
         for v in ("mtp", "on", "1"):
             with self.subTest(v=v):
-                self.assertEqual(self.convert(["--drafting", v])["draft"], -1)
+                self.assertEqual(self.convert(["--drafting", v])["draft"], ling.DRAFT_MAX)
 
-    def test_drafting_auto_weighs_the_width_per_step_and_says_so(self):
+    def test_drafting_auto_drafts_at_the_ceiling_and_says_what_the_host_does(self):
         out = self.convert(["--drafting", "auto"])
-        self.assertEqual(out["draft"], -1)
-        self.assertTrue(any("DraftWidth" in n for n in out["host_notes"]))
+        self.assertEqual(out["draft"], ling.DRAFT_MAX)
+        note = next(n for n in out["host_notes"] if n.startswith("--drafting auto:"))
+        self.assertIn("the width is fixed", note)          # (the host does not weigh it per step for Ling)
+        self.assertNotIn("DraftWidth", note)
+        self.assertIn("no one-start measurement", note)    # (auto's measurement is not the host's to run)
 
     def test_drafting_off_none_and_zero_offer_none(self):
         for v in ("off", "none", "0"):
@@ -174,7 +191,7 @@ class LingHostDrafting(unittest.TestCase):
         self.assertEqual(self.convert(["--spec-k", "3"])["draft"], 3)
         self.assertEqual(self.convert(["--spec-k", "1"])["draft"], 1)
         self.assertEqual(self.convert(["--spec-k", "0"])["draft"], 0)
-        self.assertEqual(self.convert(["--spec-k", "auto"])["draft"], -1)
+        self.assertEqual(self.convert(["--spec-k", "auto"])["draft"], ling.DRAFT_MAX)
         self.assertEqual(self.convert(["--spec-k", "-1"])["draft"], 0)   # (the engine clamps a negative to 0)
 
     def test_the_last_of_drafting_and_spec_k_wins_as_the_engine_parse_takes_the_last(self):
