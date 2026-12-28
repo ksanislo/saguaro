@@ -61,30 +61,27 @@ class RefreshTargetsTests(unittest.TestCase):
                     patch.object(maya, "cuda_lib_dirs", return_value=[]), \
                     patch.object(maya, "cmake_steps", side_effect=fake_steps):
                 maya.refresh_engine(glm)              # the first model starts after the pull
-                # (PLAN-ports-server-144: GLM's target is a host family now - its build pairs in the model host)
-                self.assertEqual(built, ["maya", "saguaro-model"])
-                self.assertEqual(json.loads(stamp.read_text())["targets"], ["maya", "saguaro-model"])
+                self.assertEqual(built, ["maya"])
+                self.assertEqual(json.loads(stamp.read_text())["targets"], ["maya"])
                 maya.refresh_engine(glm)              # starting it again: nothing more to build
-                self.assertEqual(built, ["maya", "saguaro-model"])
+                self.assertEqual(built, ["maya"])
                 maya.refresh_engine(ds4)              # the other model: its own engine is still the old build
-                self.assertEqual(built, ["maya", "saguaro-model", "maya-ds4", "saguaro-model"])
-                self.assertEqual(json.loads(stamp.read_text())["targets"], ["maya", "maya-ds4", "saguaro-model"])
+                self.assertEqual(built, ["maya", "maya-ds4"])
+                self.assertEqual(json.loads(stamp.read_text())["targets"], ["maya", "maya-ds4"])
                 maya.refresh_engine(ds4)
                 maya.refresh_engine(glm)
-                self.assertEqual(built, ["maya", "saguaro-model", "maya-ds4", "saguaro-model"])
+                self.assertEqual(built, ["maya", "maya-ds4"])
                 ling = {"exe": str(build / "saguaro-ling"), "gpu": [0]}
                 with patch.object(maya, "LING_EXE", build / "saguaro-ling"):
                     maya.refresh_engine(ling)         # Ling's engine too: the model host that carries the family
-                    self.assertEqual(built, ["maya", "saguaro-model", "maya-ds4", "saguaro-model",
-                                             "saguaro-ling", "saguaro-model"])
+                    self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling", "saguaro-model"])
                     self.assertIn("saguaro-ling", json.loads(stamp.read_text())["targets"])
                     self.assertIn("saguaro-model", json.loads(stamp.read_text())["targets"])
                     ling_conf = [c for c, ts in confs if "saguaro-ling" in ts]
                     self.assertEqual(len(ling_conf), 1)            # (one Ling build, and it is the one with the flag)
                     self.assertIn("-DSAGUARO_HOST_LING=ON", ling_conf[0])
                     maya.refresh_engine(ling)         # starting it again: nothing more to build
-                    self.assertEqual(built, ["maya", "saguaro-model", "maya-ds4", "saguaro-model",
-                                             "saguaro-ling", "saguaro-model"])
+                    self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling", "saguaro-model"])
 
 
 class TwoEngineCarryTests(unittest.TestCase):
@@ -122,7 +119,8 @@ class TwoEngineCarryTests(unittest.TestCase):
 
             cfgs = {"maya": {"exe": str(build / "saguaro-glm"), "gpu": [0]},
                     "saguaro-ling": {"exe": str(build / "saguaro-ling"), "gpu": [0]}}
-            with patch.object(maya, "EXE", build / "saguaro-glm"), \
+            with patch.object(maya, "HOST_PAIRED", {"maya", "saguaro-ling"}), \
+                    patch.object(maya, "EXE", build / "saguaro-glm"), \
                     patch.object(maya, "LING_EXE", build / "saguaro-ling"), \
                     patch.object(maya, "MODEL_HOST_EXE", build / "saguaro-model"), \
                     patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", stamp), \
