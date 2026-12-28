@@ -175,7 +175,10 @@ def host_exe(cfg: dict) -> str:
 
 
 def options(args: list) -> dict:
-    """--name -> its value (True: none); the engine's short spellings (-m) ride too."""
+    """--name -> its value (True: none); the engine's short spellings (-m) ride too.  A flag repeated in the args
+    keeps its LAST value at its LAST position, so a consumer reading the dict in order sees what the engine's
+    sequential parse ends at (REVIEW-RESULT-ling-joined-144 N2: folding a repeat into its FIRST position made
+    `--spec-k 2 --drafting off --spec-k 3` translate to draft 0, where the old engine ends at 3)."""
     out, i = {}, 0
     args = [str(a) for a in args]
     while i < len(args):
@@ -183,7 +186,9 @@ def options(args: list) -> dict:
         i += 1
         if not (k.startswith("--") or (len(k) == 2 and k.startswith("-"))):
             raise ValueError(f"the config's args hold {k!r} where an option is expected")
-        out[k] = True
+        if k in out:
+            del out[k]           # (a repeat rides at its last position with its last value: the engine's parse
+        out[k] = True            #  takes the last, so consumers in dict order see the same ending)
         if i < len(args) and not re.match(r"-{1,2}[a-zA-Z]", args[i]):
             out[k] = args[i]
             i += 1
