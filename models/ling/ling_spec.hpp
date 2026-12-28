@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -400,6 +401,25 @@ inline RowLevel row_level(const PartIndex& ix, const KvView& kv, int64_t pos) {
 inline void set_row_level(const PartIndex& ix, const KvView& kv, int64_t from, int64_t to, RowLevel v) {
     if (ix.rope >= 0 && to > from) std::memset((uint8_t*) kv.parts[(size_t) ix.rope].host.base + from, v, (size_t) (to - from));
 }
+
+// The rope half of bind_row()'s put-back, for a call that turns the rows and writes no new trunk rows of its own -
+// the drafter's seam and keep()'s commit.  bind_row() marks the conversation's rope level kMixed over [0, pos)
+// while such a call runs (those are the rows the call may move to the other level); once the call is done they
+// stand at the level the engine is at.  run() puts that back by hand over the span it wrote, and a call that fails
+// half way leaves it standing on purpose; these two owe it on every exit, a failure included, because a draft's
+// error must not end the answer and a kMixed left standing is refused by bind_row() itself - the same step's
+// decode dies with it (REVIEW-RESULT-ling-draft-144 finding 1).  `raised` reads the engine's rope level once the
+// call is done.  The guard runs on every exit, so the put-back is unmissable, as MetaGuard's is for meta.len.
+struct RopeGuard {
+    const PartIndex* ix = nullptr;
+    const KvView* kv = nullptr;
+    bool turns = false;   // bind_row() turned the rows and marked them: only then is there a put-back
+    int64_t pos = 0;      // the call's start: the marked span is [0, pos)
+    std::function<bool()> raised;
+    ~RopeGuard() {
+        if (turns && ix && kv && raised) set_row_level(*ix, *kv, 0, pos, raised() ? kYarn : kPlain);
+    }
+};
 
 // ---- the engine's buffers on a card (ling::Model's constructor), priced from the geometry --------------------------
 

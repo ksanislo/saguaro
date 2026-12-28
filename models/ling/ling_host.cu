@@ -146,6 +146,10 @@ public:
                 unbind(b);   // (the row before, if its book is still in)
                 b = Bound{};
                 if (const Status s = bind_row(views_[r], w.cells, b, false); !s.ok) return s;
+                // (the commit writes no new trunk rows of its own - decode()'s step_window wrote them - so the rope
+                // level bind_row() marked kMixed goes back before the next row binds: REVIEW-RESULT finding 1)
+                const RopeGuard rope{&index_, &views_[r].kv, b.turns, views_[r].pos,
+                                     [this] { return engine_->rope_level() != 0; }};
                 engine_->commit_window(w.cells, W, (int) w.pos, tokens.data() + r * (size_t) W);
                 engine_->host_sync();
                 if (b.meta) b.meta->len = w.pos + w.cells;
@@ -305,9 +309,11 @@ private:
                 err = s.message;
                 return false;
             }
-            // (the draft writes no new trunk rows: the conversation stands where it stood, and the sentinel
-            // bind_row() set goes back on every exit - a failure included - or the same step's decode is refused)
+            // (the draft writes no new trunk rows: the conversation stands where it stood, and the two sentinels
+            // bind_row() set go back on every exit - a failure included - or the same step's decode is refused)
             const MetaGuard guard{b.meta, req.row.pos};
+            const RopeGuard rope{&index_, &req.row.kv, b.turns, req.row.pos,
+                                 [this] { return engine_->rope_level() != 0; }};
             std::vector<float> confs;
             engine_->mtp_draft(req.anchor, (int) req.row.pos, max, 0.0f, tokens, confs);
             engine_->host_sync();
