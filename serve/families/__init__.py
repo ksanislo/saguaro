@@ -16,6 +16,8 @@ CPU only; no GPU, no engine, no card.
 """
 from __future__ import annotations
 
+import jinja2
+
 from serve import loop_guard, mm3_vision
 from serve.frontend import (deepseek_effort_kwargs, deepseek_images, effort_kwargs, mark_literals, media_of,
                             openai_to_messages, unmark_literals)
@@ -30,7 +32,14 @@ def render_ids(svc, messages, tools, kwargs, suffix="") -> list[int]:
         if ids is not None:
             return ids
     marked, marked_tools, changed = mark_literals(messages, tools, svc.literals)
-    prompt = svc.template.render(marked, tools=marked_tools, **kwargs)
+    try:
+        prompt = svc.template.render(marked, tools=marked_tools, **kwargs)
+    except jinja2.exceptions.TemplateError as e:
+        # (the template's own refusals - "No messages provided.", "Unexpected message role." - are the client's
+        #  wrong shape: a ValueError here is the 400 ERR-2 every endpoint already answers with the exception's
+        #  words, where the TemplateError itself passes do_POST's except clauses, socketserver drops the
+        #  connection, and the client gets no answer at all - server-hunt-144)
+        raise ValueError(str(e)) from None
     if kwargs.get("enable_thinking") is False and prompt.endswith("<think>"):
         # GLM-5.3's template opens the thinking block whatever it is told (no enable_thinking, and an effort it
         # does not know means 'max'): with thinking off the answer was written inside an open <think>.  Close

@@ -1,7 +1,11 @@
 // models/glm/glm_model.hpp - the GLM-5.3-Flash family's Model on the shared host: today's engine
 // (maya::core::Glm5Model) with the conversations' state in the host's memory (src/core/glm_host.cu). Served: a text
-// read, a step of one token a row (all rows together, a lane a card: the next group starts while later cards still work
-// on the one before), the expert pool giving way. Refused by name: verify windows, pictures, EXL3 packs. docs/design/GLM-ON-HOST.md has the rest, in order.
+// read, pictures (unit 6, glm-pictures-144: the external vision-glm program behind tower() over the config's mmproj,
+// its rows seated at the image tokens' places by prefill), a step of one token a row (all rows together, a lane a
+// card: the next group starts while later cards still work on the one before), the expert pool giving way, and - when
+// the config wants them (ModelConfig::draft) and the pack carries the NextN block - the verify windows and the block's
+// drafts (Model::drafter() over host_draft_run, the kept rows through Model::keep). Refused by name: EXL3 packs.
+// docs/design/GLM-ON-HOST.md has the rest, in order.
 #pragma once
 
 #include "saguaro/model/model.hpp"
@@ -22,6 +26,11 @@ public:
     Status begin(int lane, const Step& step, StepOut& out) override;
     bool landed(int lane) override;
     Status finish(int lane) override;
+    Status keep(int lane, std::span<const int> cells) override;
+    spec::ModelDrafter* drafter() override;
+    // (unit 6, glm-pictures-144) the picture tower: the external vision-glm program over the config's mmproj
+    // (glm_tower.hpp), null when the config names none (the family serves text only, as unit 1 declared it)
+    vision::Tower* tower() override;
     int64_t expert_ram_held() const override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;

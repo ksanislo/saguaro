@@ -5,6 +5,7 @@
 #include "ling_capture.hpp"
 #include "ling_dense.hpp"
 #include "ling_elastic.hpp"
+#include "ling_expert_tier.hpp"
 #include "ling_host_seam.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
@@ -14,6 +15,7 @@
 #include "ling_sys.hpp"
 #include "ling_vmm.hpp"
 #include "saguaro/platform/give_back.hpp"
+#include "saguaro/mem/host_book.hpp"
 #include "ds4_iq.cuh"
 #include "hy4_kernels.cuh"
 #include "saguaro/program/prompt_chunks.hpp"
@@ -427,31 +429,49 @@ void Model::kv_conv_clear_evicted(int conv) {
     }
 }
 
+// The slot tables as they are on the card.  In the mix mode the resolver swaps experts on the card itself (fl.slot /
+// fl.owner), so h_slot / h_owner are only true after a prompt read them back; whoever changes the tables and uploads
+// them asks here first.  Lands the promotions under way and waits for the streams.  Returns the experts that had moved.
+int Model::tables_from_card(Gpu& gp) {
+    set_dev(gp.dev);
+    for (int il = std::max(gp.l0, c_.n_dense_lead); il < gp.l1; ++il) {
+        Layer& l = layers_[(size_t) il];
+        if (l.promo_pending_e < 0) continue;
+        CK(cudaEventSynchronize(l.ev_promo));
+        const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
+        if (psl < l.n_res) {
+            l.h_slot[(size_t) pe] = psl;
+            l.h_owner[(size_t) psl] = pe;
+            CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        }
+        l.promo_pending_e = l.promo_pending_v = l.promo_pending_sl = -1;
+        ++cpu_admitted_;
+    }
+    CK(cudaStreamSynchronize(gp.s));
+    CK(cudaStreamSynchronize(gp.s_copy));
+    int moved = 0;
+    std::vector<int> now((size_t) c_.n_expert);
+    for (int il = std::max(gp.l0, c_.n_dense_lead); il < gp.l1; ++il) {
+        Layer& l = layers_[(size_t) il];
+        if (l.n_res <= 0 || l.n_res >= c_.n_expert || l.fl.slot == nullptr) continue;
+        CK(cudaMemcpy(now.data(), l.fl.slot, now.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        for (int e = 0; e < c_.n_expert; ++e) moved += now[(size_t) e] != l.h_slot[(size_t) e];
+        l.h_slot = now;
+        l.h_owner.assign((size_t) l.n_res, -1);
+        for (int e = 0; e < c_.n_expert; ++e)
+            if (const int sl = now[(size_t) e]; sl >= 0 && sl < l.n_res) l.h_owner[(size_t) sl] = e;
+    }
+    return moved;
+}
+
 // Give `need_b` of the expert pool back to the driver: the layer with the most giveable slots loses its top ones
 // (never below a route's experts + 2 spares, and only layers whose experts have a host-RAM or SSD copy the runtime
 // cache refills a miss from).  The slot tables follow, the CUDA graphs die (n_res is baked into their launches),
 // and the granules unmap - their bytes answer the context cache's next kv_back_gpu.
 size_t Model::pool_give_gpu(Gpu& gp, size_t need_b) {
     if (gp.pool_reg.empty() || need_b == 0) return 0;
-    set_dev(gp.dev);
-    for (int il = std::max(gp.l0, c_.n_dense_lead); il < gp.l1; ++il) {
-        Layer& l = layers_[(size_t) il];
-        if (l.promo_pending_e >= 0) {   // (complete the in-flight promotions before the tables move, as prefill does)
-            CK(cudaEventSynchronize(l.ev_promo));
-            const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
-            if (psl < l.n_res) {
-                l.h_slot[(size_t) pe] = psl;
-                l.h_owner[(size_t) psl] = pe;
-                CK(cudaMemcpyAsync(l.fl.slot + pe, &l.h_slot[(size_t) pe], sizeof(int), cudaMemcpyHostToDevice, gp.s));
-            }
-            l.promo_pending_e = -1;
-            l.promo_pending_v = -1;
-            l.promo_pending_sl = -1;
-            ++cpu_admitted_;
-        }
-    }
-    CK(cudaStreamSynchronize(gp.s));
-    CK(cudaStreamSynchronize(gp.s_copy));
+    if (const int moved = tables_from_card(gp); moved > 0)
+        std::fprintf(stderr, "ling elastic: CUDA%d: %d slot entries read back from the card before the give-way\n", gp.dev, moved);
     graphs_off(gp);
     const int floor_slots = std::min(std::max(1, c_.n_used + 2), c_.n_expert);
     size_t got = 0;
@@ -523,16 +543,8 @@ size_t Model::pool_take_gpu(Gpu& gp, size_t room) {
         done[(size_t) best] = 1;
         if (first) {   // (no recorded step or queued copy reads the tables that change)
             first = false;
-            CK(cudaStreamSynchronize(gp.s));
-            CK(cudaStreamSynchronize(gp.s_copy));
+            (void) tables_from_card(gp);
             graphs_off(gp);
-        }
-        if (l.promo_pending_e >= 0) {   // (as pool_give_gpu: the promotion under way lands first)
-            CK(cudaEventSynchronize(l.ev_promo));
-            l.h_slot[(size_t) l.promo_pending_e] = l.promo_pending_sl;
-            l.h_owner[(size_t) l.promo_pending_sl] = l.promo_pending_e;
-            l.promo_pending_e = l.promo_pending_v = l.promo_pending_sl = -1;
-            ++cpu_admitted_;
         }
         Gpu::ElasticRegion& rg = gp.pool_reg[(size_t) l.el_pool];
         const size_t before = rg.mapped;
@@ -731,6 +743,145 @@ static void note_dense_converted(const maya::TensorInfo& t) {
                  "(the format the kernels read)\n", t.name.c_str(), std::string(t.type_name()).c_str());
 }
 
+// The tiers' pinned memory (the store is the system's own mapping, registered with the cards).
+class TierPins final : public saguaro::mem::Backend {
+    using E = saguaro::mem::BackendError;
+    E alloc_device(int, size_t, void**) override { return E::unsupported; }
+    E free_device(void*) override { return E::unsupported; }
+    E alloc_host(size_t, bool, void**) override { return E::unsupported; }
+    E free_host(void*) override { return E::unsupported; }
+    E register_host(void* p, size_t n) override {
+        if (cudaHostRegister(p, n, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) return E::ok;
+        (void) cudaGetLastError();
+        return E::unsupported;
+    }
+    E unregister_host(void* p) override { return cudaHostUnregister(p) == cudaSuccess ? E::ok : E::unsupported; }
+    E mem_get_info(int, size_t*, size_t*) override { return E::unsupported; }
+    const char* name() const override { return "ling-pins"; }
+};
+
+// (unit 3 step 3: the expert pool as experts::Residency's Mover - on the host path the shared policy decides
+//  which expert gives way and which comes back (coldest first out, hottest first in), and the slot mechanics
+//  below stay the engine's: the elastic region's granules, the slot tables, the graphs.  Seeding (the load's
+//  place_at_load) only looks at what stands - the engine filled the slots itself - so the policy's table
+//  starts at what is really there.)
+class PoolMover final : public experts::Mover {
+public:
+    explicit PoolMover(Model& m) : m_(m) {}
+
+    bool upload(int64_t layer, int64_t expert, int card) override {
+        const int n_moe = m_.c_.n_layers - m_.c_.n_dense_lead;
+        if (layer < 0 || layer >= n_moe || expert < 0 || expert >= m_.c_.n_expert) return false;
+        const int il = (int) layer + m_.c_.n_dense_lead;
+        const int e = (int) expert;
+        Model::Layer& l = m_.layers_[(size_t) il];
+        if (card == experts::kRamTier)   // (the policy's RAM tier: the store's copy when it has one)
+            return m_.tier_ && m_.tier_->source().ram().find(layer, expert) != nullptr;
+        if (l.h_slot[(size_t) e] >= 0) return true;   // (already stands: the seeding's look, or a re-upload that found it home)
+        if (seeding_) return false;
+        Model::Gpu* gp = card_of_layer(il);
+        if (gp == nullptr || l.el_pool < 0 || gp->pool_reg.empty()) return false;
+        if (l.n_res >= l.n_res_load) return false;   // (never beyond the size at the load)
+        // (a read from the drive holds the caller up: at most 1 GiB a call, as the old take-back's rule)
+        const bool from_file = m_.tier_ && m_.tier_->source().tier(layer, expert) == experts::Tier::File;
+        if (from_file && from_drive_ + l.blob > (1ull << 30)) return false;
+        prepare(*gp);
+        Model::Gpu::ElasticRegion& rg = gp->pool_reg[(size_t) l.el_pool];
+        const uint64_t need = align_up((uint64_t) (l.n_res + 1) * l.blob, gp->gran);
+        std::string why;
+        while (rg.mapped < std::min<uint64_t>(rg.cap, need)) {
+            uint64_t h = 0;
+            if (!vmm::make(gp->dev, gp->gran, &h, &why)) return false;
+            if (!vmm::back(gp->dev, gp->pool_base, rg.off + (size_t) rg.mapped, gp->gran, h, rg.off == 0, &why)) {
+                vmm::release(h);
+                return false;
+            }
+            rg.h[(size_t) (rg.mapped / gp->gran)] = h;
+            rg.mapped += gp->gran;
+            gp->vram_pool_bytes += gp->gran;
+        }
+        std::vector<uint8_t> tmp(l.blob);
+        if (!m_.read_expert_blob(l, e, tmp.data())) return false;
+        m_.set_dev(gp->dev);
+        CK(cudaMemcpyAsync(l.fl.vram + (size_t) l.n_res * l.blob, tmp.data(), l.blob, cudaMemcpyHostToDevice, gp->s));
+        CK(cudaStreamSynchronize(gp->s));
+        // (the tables: the expert takes the slot the bytes just landed in)
+        if (!pool_take_slot(l.h_slot, l.h_owner, l.n_res, e, (int) (rg.cap / l.blob), l.n_res_load)) return false;
+        l.fl.n_res = l.n_res;
+        l.cpu_cache_ready = false;
+        CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) m_.c_.n_expert * sizeof(int), cudaMemcpyHostToDevice, gp->s));
+        CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) l.n_res * sizeof(int), cudaMemcpyHostToDevice, gp->s));
+        if (from_file) from_drive_ += l.blob;
+        std::fprintf(stderr, "ling elastic: CUDA%d layer %d takes expert %d back (%.0f MB): %d of %d\n",
+                     gp->dev, il, e, (double) l.blob / 1048576.0, l.n_res, l.n_res_load);
+        return true;
+    }
+
+    bool drop(int64_t layer, int64_t expert) override {
+        const int n_moe = m_.c_.n_layers - m_.c_.n_dense_lead;
+        if (layer < 0 || layer >= n_moe || expert < 0 || expert >= m_.c_.n_expert) return false;
+        const int il = (int) layer + m_.c_.n_dense_lead;
+        const int e = (int) expert;
+        Model::Layer& l = m_.layers_[(size_t) il];
+        Model::Gpu* gp = card_of_layer(il);
+        if (gp == nullptr || l.el_pool < 0 || gp->pool_reg.empty()) return false;
+        const int floor_slots = std::min(std::max(1, m_.c_.n_used + 2), m_.c_.n_expert);
+        prepare(*gp);
+        // (the slot given back takes the top slot's expert, its bytes and its table entry: the table stays contiguous)
+        const int gone = l.h_slot[(size_t) e], top = l.n_res - 1;
+        if (l.n_res > floor_slots && gone >= 0 && gone < top) {
+            CK(cudaMemcpyAsync(l.fl.vram + (size_t) gone * l.blob, l.fl.vram + (size_t) top * l.blob, l.blob, cudaMemcpyDeviceToDevice, gp->s));
+            CK(cudaStreamSynchronize(gp->s));   // (the top's pages may leave below)
+        }
+        if (!pool_drop_slot(l.h_slot, l.h_owner, l.n_res, e, floor_slots)) return false;
+        l.fl.n_res = l.n_res;
+        l.cpu_cache_ready = false;
+        Model::Gpu::ElasticRegion& rg = gp->pool_reg[(size_t) l.el_pool];
+        const uint64_t end_g = std::min<uint64_t>(rg.mapped, align_up((uint64_t) l.n_res * l.blob, gp->gran));
+        uint64_t freed = 0;
+        while (rg.mapped > end_g) {
+            const uint64_t i = rg.mapped / gp->gran - 1;
+            vmm::unback(gp->pool_base, rg.off + (size_t) i * gp->gran, gp->gran);
+            vmm::release(rg.h[(size_t) i]);
+            rg.h[(size_t) i] = 0;
+            rg.mapped -= gp->gran;
+            freed += gp->gran;
+        }
+        gp->vram_pool_bytes = freed < gp->vram_pool_bytes ? gp->vram_pool_bytes - freed : 0;
+        m_.set_dev(gp->dev);
+        CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) m_.c_.n_expert * sizeof(int), cudaMemcpyHostToDevice, gp->s));
+        if (l.n_res > 0)
+            CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) l.n_res * sizeof(int), cudaMemcpyHostToDevice, gp->s));
+        std::fprintf(stderr, "ling elastic: CUDA%d layer %d gives expert %d's slot back (%.0f MB): %d left\n",
+                     gp->dev, il, e, (double) freed / 1048576.0, l.n_res);
+        return true;
+    }
+
+    void compute_on_cpu(int64_t, int64_t) override {}   // (the host path's lane reads the tiers itself: nothing to run)
+
+    bool seeding_ = false;   // (the load's place_at_load: uploads only look at what stands)
+
+private:
+    Model::Gpu* card_of_layer(int il) {
+        for (auto& gp : m_.gpus_)
+            if (gp.l0 <= il && il < gp.l1) return &gp;
+        return nullptr;
+    }
+
+    // (once per card per give-way / take-back: the promotion under way lands, the streams are done, the graphs
+    //  die - n_res is baked into their launches - as pool_give_gpu's rule says)
+    void prepare(Model::Gpu& gp) {
+        if (prepared_dev_ == gp.dev) return;
+        prepared_dev_ = gp.dev;
+        (void) m_.tables_from_card(gp);
+        m_.graphs_off(gp);
+    }
+
+    Model& m_;
+    int prepared_dev_ = -1;
+    uint64_t from_drive_ = 0;   // (bytes read from the drive this call: the old take-back's 1 GiB a call)
+};
+
 void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
                                const std::map<std::string, const maya::TensorInfo*>& want) {
     set_dev(g.dev);
@@ -902,10 +1053,13 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
             CK(cudaMemsetAsync(l.state, 0, st, g.s));
         }
         // Always allocate window KDA scratch so prompt lookup works without --mtp and trunk VRAM plan is MTP-invariant
-        l.conv_bak = (float*) dev_alloc(g, cs);
+        // (ling-batch-144 step 1): with the multi-row seat (host_step_rows > 1) the conv tail's backup and the
+        // window's q/k/v stand a row each until keep() - one region a row, the single-row path's the first.
+        const int kda_rows = o_.host_step_rows > 1 ? o_.host_step_rows : 1;
+        l.conv_bak = (float*) dev_alloc(g, (size_t) kda_rows * cs);
         l.state_tmp = (float*) dev_alloc(g, st);
         const size_t wb = ((size_t) 6 * kMaxWin * dic + (size_t) kMaxWin * hc) * sizeof(float);
-        l.w_kda_buf = (float*) dev_alloc(g, wb);
+        l.w_kda_buf = (float*) dev_alloc(g, (size_t) kda_rows * wb);
     } else {
         {
             const auto& t = at(b + "attn_q.weight");
@@ -983,6 +1137,15 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         l.fu = dev_mat_slice(tfu, E, c.n_ff_shexp, 0, E, sh0, shc);
         l.fd = dev_mat_slice(tfd, c.n_ff_shexp, E, sh0, shc, 0, E);
     }
+}
+
+// One routed expert's bytes for a block of E a row and FE of them per expert, of these three types: the three rows'
+// strides aligned to 256, back to back (the MTP block's and the trunk's layers alike).
+static size_t moe_blob(int etg, int etu, int etd, int E, int FE) {
+    const size_t eg = (size_t) iq::row_bytes(etg, E) * (size_t) FE;
+    const size_t eu = (size_t) iq::row_bytes(etu, E) * (size_t) FE;
+    const size_t ed = (size_t) iq::row_bytes(etd, FE) * (size_t) E;
+    return align256(align256(align256(eg) + eu) + ed);
 }
 
 // ------------------------------ constructor ------------------------------
@@ -1118,6 +1281,12 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     if (o_.load_mtp && c.n_nextn >= 1) {
         for (const auto& kv : mtp_want)
             if (kv.second == nullptr) throw std::runtime_error("GGUF: missing MTP tensor " + kv.first);
+        // The drafter's block's own expert, priced before the pool is split: the host's plan books its slots and the
+        // engine keeps that many of them on the card that carries the block (ling-draft-144 step 2).
+        const maya::TensorInfo* tg = mtp_want.at(mtp_prefix + "ffn_gate_exps.weight");
+        const maya::TensorInfo* tu = mtp_want.at(mtp_prefix + "ffn_up_exps.weight");
+        const maya::TensorInfo* td = mtp_want.at(mtp_prefix + "ffn_down_exps.weight");
+        mtp_blob_ = moe_blob((int) tg->type, (int) tu->type, (int) td->type, c.n_embd, c.n_ff_exp);
     }
 
     const int ngpu = (int) o_.gpus.size();
@@ -1518,6 +1687,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const int n_copies = (o_.tp && ngpu > 1) ? ngpu : 1;
         for (int gi = 0; gi < n_copies; ++gi) {
             Layer& l = layer_at(gi, il);
+            l.il = il;
             l.etg = (int) tg.type;
             l.etu = (int) tu.type;
             l.etd = (int) td.type;
@@ -1574,12 +1744,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         else if (min_free_b < (size_t) 10ULL << 30) P = std::min(P, 512);
         else if (min_free_b < (size_t) 14ULL << 30) P = std::min(P, 1024);
     }
-    const size_t mla_part_b = std::max(glmd::mla_dec_part_bytes(H), k::mla_dec_wmma_part_bytes(H, kMaxWin));
+    // Always allocate Wcap = kMaxWin (~18 MiB) so prompt lookup works without MTP and trunk VRAM plan is MTP-invariant!
+    // (ling-batch-144 step 1) With the host's multi-row seat (host_step_rows > 1) the window buffers hold that
+    // many rows x kMaxWin tokens - one forward for a step of several rows (step_rows); the plan books the same
+    // (ling_spec.hpp's work_bytes takes the width).
+    const int Wcap = o_.host_step_rows > 1 ? o_.host_step_rows * kMaxWin : kMaxWin;
+    win_cap_ = Wcap;
+    const size_t mla_part_b = std::max(glmd::mla_dec_part_bytes(H), k::mla_dec_wmma_part_bytes(H, Wcap));
     const size_t max_w16_elems = std::max<size_t>(
         {(size_t) H * c.qk_head * (size_t) E, (size_t) c.n_ff * (size_t) E, (size_t) H * (size_t) KL * c.qk_nope,
          (size_t) H * (size_t) c.v_head * (size_t) KL, (size_t) DI * (size_t) E});
-    // Always allocate Wcap = kMaxWin (~18 MiB) so prompt lookup works without MTP and trunk VRAM plan is MTP-invariant!
-    const int Wcap = kMaxWin;
     for (int gi = 0; gi < ngpu; ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
         set_dev(gp.dev);
@@ -1644,8 +1818,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.h_pos_win = (int*) host_alloc(gp, (size_t) Wcap * sizeof(int));
         gp.d_tok_win = (int*) dev_alloc(gp, (size_t) Wcap * sizeof(int));
         gp.h_tok_win = (int*) host_alloc(gp, (size_t) Wcap * sizeof(int));
-        gp.d_route_win = (k::RoutePackWin*) dev_alloc(gp, sizeof(k::RoutePackWin));
-        gp.h_route_win = (k::RoutePackWin*) host_alloc(gp, sizeof(k::RoutePackWin));
+        // (ling-batch-144 step 1) With the multi-row seat the CPU lane's route pack goes per row (one
+        // RoutePackWin a row, its W x n_used entries): as many as the seat holds rows.
+        const int route_packs = o_.host_step_rows > 1 ? o_.host_step_rows : 1;
+        gp.d_route_win = (k::RoutePackWin*) dev_alloc(gp, (size_t) route_packs * sizeof(k::RoutePackWin));
+        gp.h_route_win = (k::RoutePackWin*) host_alloc(gp, (size_t) route_packs * sizeof(k::RoutePackWin));
         if (gi == ((o_.tp && ngpu > 1) ? 0 : (ngpu - 1))) {
             gp.logits = (float*) dev_alloc(gp, (size_t) Wcap * c_.vocab * 4);
             gp.d_top = (float*) dev_alloc(gp, 2 * sizeof(float));
@@ -1658,7 +1835,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.d_top_pair = (float*) dev_alloc(gp, 2 * sizeof(float));
             gp.h_top_pair = (float*) host_alloc(gp, 2 * sizeof(float));
         }
-        gp.d_step = (int*) dev_alloc(gp, k::kStepInts * sizeof(int));
+        // (ling-batch-144 step 1) With the multi-row seat one kStepInts block a row (set_step_win per row writes
+        // it); block 0 is the single-row path's, exactly as before.
+        const int step_rows = o_.host_step_rows > 1 ? o_.host_step_rows : 1;
+        gp.d_step = (int*) dev_alloc(gp, (size_t) k::kStepInts * (size_t) step_rows * sizeof(int));
         gp.d_iota = (int*) dev_alloc(gp, (size_t) o_.ctx * sizeof(int));
         k::fill_iota(gp.d_iota, o_.ctx, gp.s);
         k::mla_dec_wmma_init();
@@ -1770,6 +1950,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const bool host_pool = o_.host_state && (size_t) gi < o_.host_pool_bytes.size();
         const bool host_sized = host_pool && o_.host_pool_bytes[(size_t) gi] >= 0.0;
         if (host_pool) budget = host_sized ? o_.host_pool_bytes[(size_t) gi] : 1e18;
+        // (the host's seat: the drafter's block on this card takes its slots out of the booked pool first, so the
+        //  trunk's split and the block's agree on what the card holds - ling-draft-144 step 2)
+        const bool mtp_pool_here = host_sized && o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty() &&
+                                   gi == ((o_.tp && ngpu > 1) ? 0 : ngpu - 1) && o_.host_mtp_slots >= 0;
+        if (mtp_pool_here) {
+            const size_t want = (size_t) std::min<int>(o_.host_mtp_slots, c.n_expert);
+            const size_t bytes = want * mtp_blob_;
+            mtp_pool_slots_ = bytes <= (size_t) std::max(0.0, budget) ? want : (size_t) std::max(0.0, budget) / mtp_blob_;
+            budget = budget > (double) (mtp_pool_slots_ * mtp_blob_) ? budget - (double) (mtp_pool_slots_ * mtp_blob_) : 0.0;
+        }
         size_t gpu_moe_bytes = 0;
         for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
             const int rem = std::max(0, c.n_expert - tp_placed_so_far[(size_t) il]);
@@ -1880,7 +2070,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         mtp_.layer.dev_idx = mtp_gi;
         mtp_.layer.kda = false;
-        if (elastic_kv_) {   // (the drafter's own cache joins this card's reservation: kv_reserve_gpu laid the pair
+        // on the model host the drafter's cache is the chat's own state part, bound per call (host_bind), like the trunk's
+        if (elastic_kv_ && !o_.host_state) {   // (the drafter's own cache joins this card's reservation: kv_reserve_gpu laid the pair
                              //  out at the trunk span's end and registered it with the trunk's regions before the
                              //  start backing, so the same grow hooks cover it and every granule stands INSIDE the
                              //  reserved bytes - LF1 died twice on pair arithmetic run a second time: at the
@@ -1919,13 +2110,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         mtp_.layer.tr[0] = 0;
         mtp_.layer.tr[1] = align256(mtp_.layer.eg_stride);
         mtp_.layer.tr[2] = align256(mtp_.layer.tr[1] + mtp_.layer.eu_stride);
-        mtp_.layer.blob = align256(mtp_.layer.tr[2] + mtp_.layer.ed_stride);
+        mtp_.layer.blob = moe_blob(mtp_.layer.etg, mtp_.layer.etu, mtp_.layer.etd, E, FE);
         max_blob_ = std::max(max_blob_, mtp_.layer.blob);
         mtp_.emb_buf = (float*) dev_alloc(glast, (size_t) E * 4);
         mtp_.eh_q = (int8_t*) dev_alloc(glast, (size_t) 2 * E);
         mtp_.eh_d = (float*) dev_alloc(glast, (size_t) (2 * E / 32) * 4);
-        mtp_.hring = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
-        CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
+        if (!o_.host_state) {   // (the host's seat: the ring is the conversation's own state part, bound per call)
+            mtp_.hring = (float*) dev_alloc(glast, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float));
+            CK(cudaMemsetAsync(mtp_.hring, 0, (size_t) MtpWeights::kRing * (size_t) E * sizeof(float), glast.s));
+        }
         mtp_.h_tmp = (float*) dev_alloc(glast, (size_t) E * sizeof(float));
         size_t fb = 0, tb = 0;
         CK(cudaMemGetInfo(&fb, &tb));
@@ -1933,6 +2126,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const double mtp_headroom = 0.75 * (double) (1ULL << 30);
         const double mtp_budget = std::max(0.0, (double) eff_fb - mtp_headroom);
         int mnr = std::min(c.n_expert, (int) std::floor(mtp_budget / (double) mtp_.layer.blob));
+        // (the host's seat: the plan's slots, taken out of the card's booked pool above - never what is free now)
+        if (o_.host_state) mnr = (int) std::min<size_t>(mtp_pool_slots_, (size_t) c.n_expert);
         mtp_.layer.n_res = std::max(0, mnr);
         if (mtp_.layer.n_res > 0) {
             mtp_.layer.fl.vram = (uint8_t*) dev_alloc(glast, (size_t) mtp_.layer.n_res * mtp_.layer.blob);
@@ -2057,41 +2252,65 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     size_t ram_slots_cnt = 0, ssd_slots_cnt = 0;
     bool any_ssd = false;
 
-    for (size_t idx : file_order) {
-        Layer& l = *tasks[idx].l;
-        if (o_.tp && ngpu > 1 && l.dev_idx > 0) continue;
-        if (l.n_res == c.n_expert) continue;
-        int tp_res_sum = l.n_res;
-        if (o_.tp && ngpu > 1 && tasks[idx].il < c.n_layers) {
-            tp_res_sum = 0;
-            for (int k = 0; k < ngpu; ++k) tp_res_sum += layer_at(k, tasks[idx].il).n_res;
-            if (tp_res_sum >= c.n_expert) continue;
+    if (o_.host_state) {
+        // (unit 3 step 2: the experts' RAM is the shared store - by expert, hottest first, within the host's
+        //  grant; what the grant does not hold is read from the drive through the cache.  host_blobs stays
+        //  null: a layer is no longer all RAM or all drive.  The store opens below, once the VRAM slots are
+        //  filled - its fill ranks by what the cards hold.)
+        for (size_t idx : file_order) {
+            const PackTask& tk = tasks[idx];
+            Layer& l = *tk.l;
+            if (o_.tp && ngpu > 1 && l.dev_idx > 0) continue;
+            if (tk.il >= c.n_layers) continue;   // (the drafter's block: not on the host)
+            if (l.n_res == c.n_expert) continue;
+            if (l.mixed_gu())
+                throw std::runtime_error("saguaro ling: layer " + std::to_string(tk.il) +
+                                         ": its gate and up experts are of different types, and the experts that "
+                                         "are not in VRAM have no path on the model host's tiers (the CPU lane "
+                                         "takes one type): every expert on the card serves it, or saguaro-ling");
+            l.ssd_backed = true;   // (a copy stands outside VRAM: the store's or the drive's)
+            const size_t non_vram = (size_t) std::max(0, c.n_expert - l.n_res);
+            planned_ssd_bytes += non_vram * l.blob;
+            ssd_slots_cnt += non_vram;
+            any_ssd = true;
         }
-        const size_t bytes = l.blob * (size_t) c.n_expert;
-        const size_t non_vram = (size_t) std::max(0, c.n_expert - tp_res_sum);
-        if (planned_ram_bytes + bytes <= ram_budget_bytes) {
-            l.host_bytes = bytes;
-            l.host_blobs = (uint8_t*) sys::alloc_nohuge(bytes);
-            if (l.host_blobs != nullptr) {
-                if (cpu_topo_.numa_nodes > 1 && gpus_[(size_t) l.dev_idx].numa_node >= 0) {
-                    (void) hy4::Lane::move_to_node(l.host_blobs, bytes, gpus_[(size_t) l.dev_idx].numa_node);
-                }
-                l.host_nohuge = true;
-                l.ssd_backed = false;
-                planned_ram_bytes += bytes;
-                ram_slots_cnt += non_vram;
-                continue;
+    } else {
+        for (size_t idx : file_order) {
+            Layer& l = *tasks[idx].l;
+            if (o_.tp && ngpu > 1 && l.dev_idx > 0) continue;
+            if (l.n_res == c.n_expert) continue;
+            int tp_res_sum = l.n_res;
+            if (o_.tp && ngpu > 1 && tasks[idx].il < c.n_layers) {
+                tp_res_sum = 0;
+                for (int k = 0; k < ngpu; ++k) tp_res_sum += layer_at(k, tasks[idx].il).n_res;
+                if (tp_res_sum >= c.n_expert) continue;
             }
+            const size_t bytes = l.blob * (size_t) c.n_expert;
+            const size_t non_vram = (size_t) std::max(0, c.n_expert - tp_res_sum);
+            if (planned_ram_bytes + bytes <= ram_budget_bytes) {
+                l.host_bytes = bytes;
+                l.host_blobs = (uint8_t*) sys::alloc_nohuge(bytes);
+                if (l.host_blobs != nullptr) {
+                    if (cpu_topo_.numa_nodes > 1 && gpus_[(size_t) l.dev_idx].numa_node >= 0) {
+                        (void) hy4::Lane::move_to_node(l.host_blobs, bytes, gpus_[(size_t) l.dev_idx].numa_node);
+                    }
+                    l.host_nohuge = true;
+                    l.ssd_backed = false;
+                    planned_ram_bytes += bytes;
+                    ram_slots_cnt += non_vram;
+                    continue;
+                }
+            }
+            l.host_blobs = nullptr;
+            l.host_bytes = 0;
+            l.ssd_backed = true;
+            any_ssd = true;
+            planned_ssd_bytes += non_vram * l.blob;
+            ssd_slots_cnt += non_vram;
         }
-        l.host_blobs = nullptr;
-        l.host_bytes = 0;
-        l.ssd_backed = true;
-        any_ssd = true;
-        planned_ssd_bytes += non_vram * l.blob;
-        ssd_slots_cnt += non_vram;
     }
 
-    if (any_ssd) {
+    if (any_ssd && !o_.host_state) {   // (host_state: the drive's reads go through the file tier, opened below)
         std::string derr;
         ssd_readers_.clear();
         for (const std::string& p : gf.paths()) {
@@ -2295,6 +2514,133 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         set_dev(gp.dev);
         CK(cudaStreamSynchronize(gp.s));
     }
+    if (o_.host_state) {
+        // (unit 3 step 2: the experts' tiers open here - the VRAM slots are filled, so the store's fill ranks
+        //  by what the cards hold: the experts outside VRAM hottest first (the profile's counts, or one of
+        //  every block in turn), the ones the cards hold last (the pool's give-way refills from them), and
+        //  the drive's read cache behind them.)
+        const experts::ExpertLayout layout = expert_layout(gf, c_, c_.n_dense_lead);
+        struct Rank {
+            double h;
+            int li, e;
+            bool held;
+        };
+        std::vector<Rank> rk;
+        rk.reserve((size_t) (c_.n_layers - c_.n_dense_lead) * (size_t) c_.n_expert);
+        for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
+            const Layer& l = layers_[(size_t) il];
+            const uint32_t* pc = has_profile ? profile.layer_counts(il - c_.n_dense_lead) : nullptr;
+            for (int e = 0; e < c_.n_expert; ++e)
+                rk.push_back({pc ? (double) pc[e] : 0.0, il - c_.n_dense_lead, e, l.h_slot[(size_t) e] >= 0});
+        }
+        std::stable_sort(rk.begin(), rk.end(), [&](const Rank& a, const Rank& b) {
+            if (a.held != b.held) return !a.held;   // (the ones outside VRAM first)
+            if (a.h != b.h) return a.h > b.h;        // (then the hottest)
+            return has_profile ? (a.li != b.li ? a.li < b.li : a.e < b.e)
+                               : (a.e != b.e ? a.e < b.e : a.li < b.li);   // (no profile: one of every block in turn)
+        });
+        std::vector<experts::RamStore::Pair> ranked;
+        ranked.reserve(rk.size());
+        for (const Rank& r : rk) ranked.push_back({(int32_t) r.li, (int32_t) r.e});
+        std::vector<int> layer_node;
+        for (int il = c_.n_dense_lead; il < c_.n_layers; ++il)
+            layer_node.push_back(gpus_[(size_t) layers_[(size_t) il].dev_idx].numa_node);
+        const saguaro::mem::HostBook* book = o_.host_book;
+        // (the RAM that can still be taken: the host's book when it has one; with no book at all, the
+        // machine's own reading - as host_quiet's does; a book without a reading: no limit but its room)
+        std::function<uint64_t()> free_ram;
+        if (book != nullptr && book->free) free_ram = book->free;
+        else if (book == nullptr) free_ram = [] { return hy4::ram_available(); };
+        tier_pins_ = std::make_unique<TierPins>();
+        tier_ = std::make_unique<HostExpertTier>();
+        std::string terr;
+        if (!tier_->open(layout, ranked, ram_budget_bytes, expert_file_bytes(layout.max_blob()), layer_node,
+                         free_ram, o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
+                         book ? book->expert_room() : ~uint64_t{0}, tier_pins_.get()))
+            throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
+        if (mtp_loaded_) {   // (mtp_prefill_prompt's rows: a card that is full later must not fail a read)
+            Gpu& gl = gpus_.back();
+            set_dev(gl.dev);
+            mtp_rd_rows_ = std::max(1, gl.pf_cap);
+            mtp_rd_ = (float*) dev_alloc(gl, (size_t) mtp_rd_rows_ * (size_t) c_.n_embd * 20);
+        }
+        if (tier_->pinned_bytes() > 0) {   // (the resolver's addresses: each pinned expert's, 0 = the lane's)
+            std::vector<unsigned long long> hp((size_t) c_.n_expert);
+            for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
+                Layer& l = layers_[(size_t) il];
+                if (l.n_res >= c_.n_expert || l.fl.hptr == nullptr) continue;
+                Gpu& gp = gpus_[(size_t) l.dev_idx];
+                set_dev(gp.dev);
+                bool any = false;
+                for (int e = 0; e < c_.n_expert; ++e) {
+                    const uint8_t* p = tier_->pinned(il - c_.n_dense_lead, e);
+                    void* d = nullptr;
+                    if (p != nullptr && cudaHostGetDevicePointer(&d, (void*) p, 0) != cudaSuccess) d = nullptr;
+                    hp[(size_t) e] = (unsigned long long) (uintptr_t) d;
+                    any = any || d != nullptr;
+                }
+                CK(cudaMemcpy((void*) l.fl.hptr, hp.data(), hp.size() * sizeof hp[0], cudaMemcpyHostToDevice));
+                l.tier_pinned = any;
+            }
+            std::fprintf(stderr, "ling experts: the cards read %.2f GiB of the RAM store in place (pinned)\n",
+                         (double) tier_->pinned_bytes() / (double) (1ULL << 30));
+        }
+        std::fprintf(stderr,
+                     "ling experts: the shared tiers - the RAM store %lld experts (%.2f GiB of the %.2f GiB asked)"
+                     "%s, the drive's read cache %d slots (%.2f GiB), O_DIRECT=%s\n",
+                     (long long) tier_->ram_count(), (double) tier_->ram_bytes() / (double) (1ULL << 30),
+                     (double) tier_->ram_budget() / (double) (1ULL << 30),
+                     tier_->ram_note().empty() ? "" : ("; " + tier_->ram_note()).c_str(),
+                     (int) tier_->cache_slots(), (double) tier_->cache_bytes() / (double) (1ULL << 30),
+                     tier_->source().files().direct() ? "on" : "off");
+        // (unit 3 step 3: the shared residency policy decides the pool's give-way and take-back on the host
+        //  path.  The facts are the load's own - the geometry, each card's pool slots, the layer split - and
+        //  the usage the saved profile's counts; place_at_load seeds the policy's table from what stands,
+        //  the mover only looking (the engine filled the slots itself).)
+        bool any_pool = false;
+        for (const auto& gp : gpus_)
+            if (!gp.pool_reg.empty()) any_pool = true;
+        if (any_pool) {
+            const int n_moe = c_.n_layers - c_.n_dense_lead;
+            experts::Facts f;
+            f.geo.n_layers = n_moe;
+            f.geo.n_expert = c_.n_expert;
+            f.geo.layer_bytes.assign((size_t) n_moe, 0);
+            for (int l = 0; l < n_moe; ++l)
+                f.geo.layer_bytes[(size_t) l] = layers_[(size_t) (c_.n_dense_lead + l)].blob;
+            f.layer_card.assign((size_t) n_moe, -1);
+            for (int gi = 0; gi < ngpu; ++gi) {
+                experts::CardOffer co;
+                co.dev = gpus_[(size_t) gi].dev;
+                for (int il = std::max(gpus_[(size_t) gi].l0, c_.n_dense_lead); il < gpus_[(size_t) gi].l1; ++il) {
+                    const Layer& l = layers_[(size_t) il];
+                    f.layer_card[(size_t) (il - c_.n_dense_lead)] = gi;
+                    for (int s = 0; s < l.n_res; ++s) co.slot_bytes.push_back(l.blob);
+                }
+                f.cards.push_back(std::move(co));
+            }
+            f.ram_budget = tier_->ram_budget();
+            experts::Usage u;
+            u.n_layers = n_moe;
+            u.n_expert = c_.n_expert;
+            if (has_profile) {
+                u.saved.assign((size_t) n_moe * (size_t) c_.n_expert, 0.0);
+                for (int l = 0; l < n_moe; ++l) {
+                    const uint32_t* pc = profile.layer_counts(l);
+                    for (int e = 0; e < c_.n_expert; ++e)
+                        u.saved[(size_t) l * c_.n_expert + e] = pc != nullptr ? (double) pc[e] : 0.0;
+                }
+            }
+            res_ = std::make_unique<experts::Residency>(f, std::move(u));
+            seed_residency();
+            size_t slots = 0;
+            for (const auto& co : f.cards) slots += co.slots();
+            std::fprintf(stderr,
+                         "ling experts: the shared residency - the pool's %zu slots on %d cards ranked by %s; "
+                         "the give-way and the take-back ride on it\n",
+                         slots, ngpu, has_profile ? "the profile's counts" : "the load's order");
+        }
+    }
     const std::vector<std::string> gf_paths = gf.paths();
     gb_paths_ = gf_paths;
     std::vector<sys::FingerprintTensor> fp_tensors;   // (the restore points' file fingerprint reads the tensor table)
@@ -2437,7 +2783,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         if (total_vram_experts == total_experts) {
             active_offload_ = OffloadMode::kGpu;
             pcie_share_ = 1.0;
-        } else if (any_host_unpinned_ || any_ssd) {
+        } else if ((any_host_unpinned_ || any_ssd) && !(tier_ && tier_->pinned_bytes() > 0)) {
             active_offload_ = OffloadMode::kCpu;
             pcie_share_ = 0.0;
         } else {
@@ -2490,6 +2836,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 Model::~Model() {
     gb_stop();
     wait_warmup();
+    res_.reset();    // (unit 3 step 3: the residency policy holds nothing of the cards'; it goes before the tiers')
+    tier_.reset();   // (the tiers' own threads end here, before the cards' are)
     if (!o_.profile_out.empty()) {
         std::string perr;
         (void) save_profile_now(o_.profile_out, perr);
@@ -2747,6 +3095,11 @@ void Model::host_bind(const HostState& h, int64_t pos, int64_t end, int level) {
     conv_hi_ = (int) pos;
     conv_mrope_ = false;
     rope_delta_ = 0;
+    if (mtp_loaded_ && h.mtp_lat) {   // (the drafter's block: its K/V and its ring are this conversation's too)
+        mtp_.layer.lat = h.mtp_lat;
+        mtp_.layer.k_pe = h.mtp_k_pe;
+        mtp_.hring = h.mtp_hring;
+    }
     if (host_turns_rows(pos, end, level) && level == 1) {
         const double scale = elastic::yarn_undo_scale(1.0 / yarn_factor_);
         for (Gpu& gp : gpus_) {
@@ -2769,6 +3122,77 @@ bool Model::host_turns_rows(int64_t pos, int64_t end, int level) const {
     return yarn_elastic_ && pos > 0 && (end > c_.ctx_train) != (level == 1);
 }
 
+// (ling-batch-144 step 1) The multi-row binding: every row's own state for one call (step_rows).  One row binds
+// as host_bind does - its recorded step set with it - so a step of one row keeps the graphs and the full speed.
+void Model::host_bind_rows(std::span<const HostState> rows, std::span<const int64_t> pos,
+                           std::span<const int64_t> end, int level) {
+    const size_t n = layers_.size();
+    if (!o_.host_state) throw std::runtime_error("ling: host_bind_rows: not the host's state");
+    const int R = (int) rows.size();
+    if (R < 1 || (int) pos.size() != R || (int) end.size() != R)
+        throw std::runtime_error("ling: host_bind_rows: rows, positions and ends disagree");
+    if (o_.host_step_rows <= 1)
+        throw std::runtime_error("ling: host_bind_rows: this build keeps no multi-row step");
+    if (R > o_.host_step_rows)
+        throw std::runtime_error("ling: host_bind_rows: a step of " + std::to_string(R) + " rows, the seat holds " +
+                                 std::to_string(o_.host_step_rows));
+    for (const HostState& h : rows)
+        if (h.lat.size() != n || h.k_pe.size() != n || h.state.size() != n || h.conv.size() != n)
+            throw std::runtime_error("ling: host_bind_rows: not the host's state");
+    int64_t hi = 0;
+    for (int r = 0; r < R; ++r) {
+        if (pos[r] < 0 || end[r] < pos[r] || end[r] > o_.ctx)
+            throw std::runtime_error("ling: host_bind_rows: positions " + std::to_string(pos[r]) + ".." +
+                                     std::to_string(end[r]) + " are past the context");
+        // (the engine's rope level is one a call: a row that would turn its stored rows, or a row at another
+        // level, is the family's to run a row at a time - host_turns_rows says which)
+        if (host_turns_rows(pos[r], end[r], level))
+            throw std::runtime_error("ling: host_bind_rows: a row of the step turns its stored rows to another "
+                                     "rope level - run that step a row at a time");
+        hi = std::max(hi, end[r]);
+    }
+    rows_states_.assign(rows.begin(), rows.end());
+    rows_pos_.assign(pos.begin(), pos.end());
+    rows_end_.assign(end.begin(), end.end());
+    rows_R_ = R;
+    rows_W_ = 0;
+    rows_level_ = level;
+    if (R == 1) {
+        host_bind(rows[0], pos[0], end[0], level);
+        return;
+    }
+    // (no recorded step is used for several rows - a row's state pointers change from launch to launch; the
+    // sets' graphs stay as they are and the next single-row host_bind drops and re-records what it needs)
+    for (size_t il = 0; il < n; ++il) {
+        Layer& l = layers_[il];
+        l.lat = rows[0].lat[il];
+        l.k_pe = rows[0].k_pe[il];
+        l.state = rows[0].state[il];
+        l.conv_state = rows[0].conv[il];
+    }
+    conv_hi_ = (int) hi;
+    conv_mrope_ = false;
+    rope_delta_ = 0;
+    if (mtp_loaded_ && rows[0].mtp_lat) {
+        mtp_.layer.lat = rows[0].mtp_lat;
+        mtp_.layer.k_pe = rows[0].mtp_k_pe;
+        mtp_.hring = rows[0].mtp_hring;
+    }
+    if (rope_level_ == level) return;
+    rope_level_ = level;
+    for (Gpu& gp : gpus_) {
+        set_dev(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+        rope_apply_level(gp, gp.s);
+    }
+}
+
+void Model::host_mtp_swap(MtpBook& book) {
+    if (!o_.host_state) throw std::runtime_error("ling: host_mtp_swap without the host's state");
+    std::swap(book.done, mtp_done_);
+    book.tokens.swap(mtp_tokens_);
+}
+
 void Model::host_sync() {
     for (Gpu& gp : gpus_) {
         set_dev(gp.dev);
@@ -2777,15 +3201,67 @@ void Model::host_sync() {
 }
 
 size_t Model::host_give_way(int dev, size_t bytes) {
+    if (o_.host_state) {
+        // (unit 3 step 3: the shared residency policy picks the coldest experts of the card; the pool's slots
+        //  are their Mover - never below a route's experts + 2 spares, the graphs die, the tables follow)
+        if (!res_ || bytes == 0) return 0;
+        for (size_t gi = 0; gi < gpus_.size(); ++gi)
+            if (gpus_[gi].dev == dev) {
+                if (gpus_[gi].pool_reg.empty()) return 0;
+                PoolMover mv{*this};
+                residency_from_card(gpus_[gi]);
+                return (size_t) res_->give_up((int) gi, bytes, mv).freed;
+            }
+        return 0;
+    }
     for (Gpu& gp : gpus_)
         if (gp.dev == dev) return pool_give_gpu(gp, bytes);
     return 0;
 }
 
-size_t Model::host_take_back(int dev, size_t bytes) {
+size_t Model::host_take_back(int dev, size_t room) {
+    if (o_.host_state) {
+        // (unit 3 step 3: at a quiet point the pairs the card gave go back in, hottest first, up to the size
+        //  at the load; a read from the drive holds the caller up, so at most 1 GiB a call - the mover's rule)
+        if (!res_ || room == 0) return 0;
+        for (size_t gi = 0; gi < gpus_.size(); ++gi)
+            if (gpus_[gi].dev == dev) {
+                if (gpus_[gi].pool_reg.empty() || room < gpus_[gi].gran) return 0;
+                PoolMover mv{*this};
+                residency_from_card(gpus_[gi]);
+                return (size_t) res_->take_back((int) gi, room, mv);
+            }
+        return 0;
+    }
     for (Gpu& gp : gpus_)
-        if (gp.dev == dev) return pool_take_gpu(gp, bytes);
+        if (gp.dev == dev) return pool_take_gpu(gp, room);
     return 0;
+}
+
+// (unit 3 step 2: the experts' RAM tier - the shared store.  The host's give-way rank 5 calls host_give_ram; at a
+// quiet point host_quiet reads what went back in again, on the refill's own thread.)
+uint64_t Model::host_ram_bytes() const {
+    if (tier_ && tier_->open_ok()) return tier_->ram_bytes();
+    uint64_t n = 0;
+    for (const Layer& l : layers_) n += l.host_bytes;
+    return n;
+}
+
+size_t Model::host_give_ram(size_t bytes) {
+    if (!tier_ || !tier_->open_ok() || bytes == 0) return 0;
+    tier_->giving();
+    return (size_t) tier_->give_ram(bytes);
+}
+
+void Model::host_quiet() {
+    if (!tier_ || !tier_->open_ok()) return;
+    const saguaro::mem::HostBook* book = o_.host_book;
+    const uint64_t room = book && book->free ? book->free() : hy4::ram_available();
+    (void) tier_->refill(tier_->ram_bytes(), room == 0 ? ~uint64_t{0} : room);
+}
+
+uint64_t Model::host_cache_bytes() const {
+    return tier_ && tier_->open_ok() ? tier_->cache_bytes() : 0;
 }
 
 bool Model::gb_can(const Layer& l) const {
@@ -3054,12 +3530,22 @@ void Model::calibrate_split_and_threads() {
         }
     }
     Layer* probe = nullptr;
+    std::vector<int> tier_at;
     for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
         Layer& cand = layer_at(0, il);
         if (cand.n_res < c_.n_expert && cand.host_blobs != nullptr &&
             cand.host_pinned && !cand.mixed_gu()) {   // (a layer with a CPU lane)
             probe = &cand;
             break;
+        }
+        if (cand.tier_pinned && !cand.mixed_gu()) {   // (the model host's store: four of its pinned experts)
+            for (int e = 0; e < c_.n_expert && tier_at.size() < 4; ++e)
+                if (tier_->pinned(il - c_.n_dense_lead, e) != nullptr) tier_at.push_back(e);
+            if (tier_at.size() == 4) {
+                probe = &cand;
+                break;
+            }
+            tier_at.clear();
         }
     }
     if (!probe || !lane_) {
@@ -3070,15 +3556,19 @@ void Model::calibrate_split_and_threads() {
     Gpu& gp = gpus_[(size_t) probe->dev_idx];
     set_dev(gp.dev);
     constexpr int kProbeK = 4;
+    const auto at = [&](int k) {
+        return tier_at.empty() ? probe->host_blobs + (size_t) k * probe->blob
+                               : tier_->pinned(probe->il - c_.n_dense_lead, tier_at[(size_t) k]);
+    };
     for (int r = 0; r < 3; ++r)
         for (int k = 0; k < kProbeK; ++k)
-            CK(cudaMemcpyAsync(gp.fxs.stage + (size_t) k * probe->blob, probe->host_blobs + (size_t) k * probe->blob,
+            CK(cudaMemcpyAsync(gp.fxs.stage + (size_t) k * probe->blob, at(k),
                                probe->blob, cudaMemcpyHostToDevice, gp.s_copy));
     CK(cudaStreamSynchronize(gp.s_copy));
     const auto tg0 = std::chrono::steady_clock::now();
     for (int r = 0; r < 16; ++r)
         for (int k = 0; k < kProbeK; ++k)
-            CK(cudaMemcpyAsync(gp.fxs.stage + (size_t) k * probe->blob, probe->host_blobs + (size_t) k * probe->blob,
+            CK(cudaMemcpyAsync(gp.fxs.stage + (size_t) k * probe->blob, at(k),
                                probe->blob, cudaMemcpyHostToDevice, gp.s_copy));
     CK(cudaStreamSynchronize(gp.s_copy));
     const double gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count() /
@@ -3086,10 +3576,14 @@ void Model::calibrate_split_and_threads() {
 
     std::vector<float> hx((size_t) c_.n_embd, 0.05f), ho((size_t) c_.n_embd, 0.0f);
     std::vector<hy4::CpuEntry> ents;
-    for (int k = 0; k < kProbeK; ++k) ents.push_back({0, k, 0.25f});
-    for (int r = 0; r < 3; ++r) hy4::cpu_experts(*lane_, probe->cex, ents, hx.data(), 1, ho.data());
+    for (int k = 0; k < kProbeK; ++k) ents.push_back({0, tier_at.empty() ? k : tier_at[(size_t) k], 0.25f});
+    const auto lane_run = [&] {
+        if (tier_at.empty()) hy4::cpu_experts(*lane_, probe->cex, ents, hx.data(), 1, ho.data());
+        else run_cpu_entries(*probe, ents, hx.data(), 1, ho.data());
+    };
+    for (int r = 0; r < 3; ++r) lane_run();
     const auto tc0 = std::chrono::steady_clock::now();
-    for (int r = 0; r < 16; ++r) hy4::cpu_experts(*lane_, probe->cex, ents, hx.data(), 1, ho.data());
+    for (int r = 0; r < 16; ++r) lane_run();
     const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count() /
                           (16.0 * (double) kProbeK);
     base_cpu_ms_per_exp_ = cpu_ms;
@@ -3156,6 +3650,20 @@ bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
         ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    if (o_.host_state && tier_ && l.il >= c_.n_dense_lead && l.il < c_.n_layers) {
+        // (unit 3 step 2: the drive's reads go through the shared file tier - its cache, its readers - not the
+        // engine's per-shard DirectGgufReader; the store's copies are read in place.  The lane's own path is
+        // run_cpu_entries' host branch, which holds a whole Batch for the call.)
+        bool ram = false;
+        std::string err;
+        if (!tier_->read(l.il - c_.n_dense_lead, e, dst, &ram, err)) {
+            std::fprintf(stderr, "ling: an expert's bytes could not be read: %s\n", err.c_str());
+            return false;
+        }
+        if (ram) ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+        else ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     const size_t nr = ssd_readers_.size();
     if (!l.ssd_backed || (size_t) l.gate_file >= nr || (size_t) l.up_file >= nr || (size_t) l.down_file >= nr) return false;
     const bool ok =
@@ -3175,7 +3683,56 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
     }
     const auto t0 = std::chrono::steady_clock::now();
     const int E = c_.n_embd, FE = c_.n_ff_exp;
-    if (l.host_blobs != nullptr) {
+    if (o_.host_state && tier_ && l.il >= c_.n_dense_lead && l.il < c_.n_layers) {
+        // (unit 3 step 2: the lane reads the experts where the tiers hold them - the store's copies in place,
+        //  the drive's through its cache; one Batch holds them for the call, and a give-way waits for it.
+        //  No copy of their own: the old host_blobs path read them in place too.)
+        std::vector<int> uniq;
+        uniq.reserve(entries.size());
+        for (const auto& ce : entries)
+            if (std::find(uniq.begin(), uniq.end(), ce.e) == uniq.end()) uniq.push_back(ce.e);
+        std::vector<int32_t> ids(uniq.begin(), uniq.end());
+        experts::Batch batch;
+        std::string err;
+        if (!tier_->acquire(l.il - c_.n_dense_lead, ids.data(), (int64_t) ids.size(), batch, err))
+            throw std::runtime_error("cpu lane: " + err);
+        const bool parity = o_.lane_parity && par::supported(l.etg) && par::supported(l.etd);
+        thread_local std::vector<const uint8_t*> blobp, gpv, upv, dpv;
+        blobp.assign((size_t) c_.n_expert, nullptr);
+        if (parity) {
+            gpv.assign((size_t) c_.n_expert, nullptr);
+            upv.assign((size_t) c_.n_expert, nullptr);
+            dpv.assign((size_t) c_.n_expert, nullptr);
+        }
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            const uint8_t* p = batch.blobs[i].p;
+            if (p == nullptr) throw std::runtime_error("cpu lane: an expert's bytes never landed");
+            blobp[(size_t) uniq[i]] = p;
+            if (parity) {
+                gpv[(size_t) uniq[i]] = p + l.tr[0];
+                upv[(size_t) uniq[i]] = p + l.tr[1];
+                dpv[(size_t) uniq[i]] = p + l.tr[2];
+            }
+        }
+        for (const auto& ce : entries) {
+            const int i = (int) (std::find(uniq.begin(), uniq.end(), ce.e) - uniq.begin());
+            if (batch.blobs[(size_t) i].from == experts::Tier::Ram)
+                ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+            else
+                ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (parity) {
+            par::cpu_experts_parity(*lane_, l.etg, l.etd, E, FE, l.cex.limit, entries, gpv.data(), upv.data(),
+                                    dpv.data(), x, T, out);
+        } else {
+            hy4::CpuExperts tmp = l.cex;
+            tmp.blobp = blobp.data();
+            tmp.off_g = l.tr[0];
+            tmp.off_u = l.tr[1];
+            tmp.off_d = l.tr[2];
+            hy4::cpu_experts(*lane_, tmp, entries, x, T, out);
+        }
+    } else if (l.host_blobs != nullptr) {
         ram_fetch_picks_.fetch_add((unsigned long long) entries.size(), std::memory_order_relaxed);
         if (o_.lane_parity && par::supported(l.etg) && par::supported(l.etd)) {
             thread_local std::vector<const uint8_t*> gp_v, up_v, dp_v;
@@ -3235,7 +3792,7 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
             hy4::cpu_experts(*lane_, tmp, remapped, x, T, out);
         }
     }
-    if (T == 1 && !o_.repeatable && l.host_blobs != nullptr) {
+    if (T == 1 && !o_.repeatable && (l.host_blobs != nullptr || (o_.host_state && tier_ && tier_->open_ok()))) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
                           (double) entries.size();
         if (cpu_ema_ms_per_exp_ <= 0.0) cpu_ema_ms_per_exp_ = ms;
@@ -3264,6 +3821,20 @@ bool Model::save_profile_now(const std::string& path, std::string& err) const {
                   pr.counts.begin() + (size_t) (c_.n_layers - c_.n_dense_lead) * c_.n_expert);
     }
     return pr.save(path, err);
+}
+
+// The policy's table from what stands in the slots (the load's look, and again when the card swapped experts itself).
+void Model::seed_residency() {
+    PoolMover seed{*this};
+    seed.seeding_ = true;
+    res_->place_at_load(seed);
+}
+
+// The card's own swaps reach the policy before it decides (host_give / host_take_back).
+void Model::residency_from_card(Gpu& gp) {
+    if (tables_from_card(gp) == 0) return;
+    res_ = std::make_unique<experts::Residency>(res_->facts(), res_->usage());
+    seed_residency();
 }
 
 // ------------------------------ seam dumps ------------------------------
@@ -3592,7 +4163,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         ++cpu_admitted_;
     }
 
-    const int k_gpu = (!o_.repeatable && l.host_pinned && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
+    const int k_gpu = (!o_.repeatable && (l.host_pinned || l.tier_pinned) && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
@@ -3629,6 +4200,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     for (int j2 = 0; j2 < NU; ++j2) {
         const int eid = rp.ids[j2];
         if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
+        if (res_ && eid >= 0 && eid < c.n_expert) res_->note_routing(il - c_.n_dense_lead, &eid, 1);   // (unit 3 step 3: the policy's live counts)
         if (rp.who[j2] == 1 && (is_mtp || !o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
             entries.push_back({o_.lane_parity ? (int) entry_slots.size() : 0, eid, o_.lane_parity ? 1.0f : rp.w[j2]});
             entry_slots.push_back(j2);
@@ -4541,6 +5113,22 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 const int e = blist[(size_t) b];
                 CK(cudaMemcpyAsync(g.pf_stage[buf] + (size_t) b * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
                                    cudaMemcpyHostToDevice, g.s_copy));
+            }
+        } else if (l.tier_pinned && il < c.n_layers) {   // (the model host's store: pinned copies go up from where they lie)
+            bool waited = false;
+            for (int b = 0; b < Bn; ++b) {
+                const int e = blist[(size_t) b];
+                const uint8_t* src = tier_->pinned(il - c.n_dense_lead, e);
+                if (src != nullptr) {
+                    ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+                } else {   // (one the store does not hold: read into the staging buffer, once that is free)
+                    if (!waited) CK(cudaEventSynchronize(g.ev_copy[buf]));
+                    waited = true;
+                    uint8_t* const via = g.h_pf_stage[buf] + (size_t) b * l.blob;
+                    if (!read_expert_blob(l, e, via)) throw std::runtime_error("prefill SSD expert read failed");
+                    src = via;
+                }
+                CK(cudaMemcpyAsync(g.pf_stage[buf] + (size_t) b * l.blob, src, l.blob, cudaMemcpyHostToDevice, g.s_copy));
             }
         } else {
             CK(cudaEventSynchronize(g.ev_copy[buf]));
@@ -5768,82 +6356,117 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
 
 // ------------------------------ windowed decode & MTP speculative loop ------------------------------
 
-void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
+// (ling-batch-144 step 1) `row`: one row of a multi-row step - its cells' offset in the token-major buffers, its
+// own KDA scratch (standing until keep()) and its conv tail's backup.  Null: the single window's, exactly as before.
+void Model::kda_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x, const WinRow* row) {
     (void) il;
     const Config& c = c_;
     const int DI = gp.tp_di, H = gp.tp_h;
     cudaStream_t s = gp.s;
-    float* q_buf = l.w_kda_buf;
+    const int off = row != nullptr ? row->off : 0;
+    const int8_t* xq = gp.xq + (size_t) off * c.n_embd;
+    const float* xd = gp.xd + (size_t) off * (c.n_embd / 32);
+    float* q_buf = row != nullptr ? static_cast<float*>(row->kda_buf) : l.w_kda_buf;
     float* k_buf = q_buf + (size_t) kMaxWin * DI;
     float* v_buf = k_buf + (size_t) kMaxWin * DI;
     float* kc_buf = v_buf + (size_t) kMaxWin * DI;
     float* vc_buf = kc_buf + (size_t) kMaxWin * DI;
     float* g1_buf = vc_buf + (size_t) kMaxWin * DI;
     float* beta_buf = g1_buf + (size_t) kMaxWin * DI;
+    float* f_buf = gp.f + (size_t) off * DI;
+    float* g2_buf = gp.g2 + (size_t) off * DI;
+    float* qc = gp.qc + (size_t) off * DI;
+    const size_t M2 = (size_t) std::max(DI, H * c.v_head);
+    int8_t* xq2 = gp.xq2 + (size_t) off * M2;
+    float* xd2 = gp.xd2 + (size_t) off * (M2 / 32);
 
     iq::MvJob j[6];
     auto mk = [&](const Mat& m, float* y, const float* bias = nullptr) {
-        return iq::MvJob{m.p, m.ld, m.type, m.k, m.n, W, gp.xq, gp.xd, y, (size_t) m.n, bias, 1.0f};
+        return iq::MvJob{m.p, m.ld, m.type, m.k, m.n, W, xq, xd, y, (size_t) m.n, bias, 1.0f};
     };
     j[0] = mk(l.wq, q_buf);
     j[1] = mk(l.wk, k_buf);
     j[2] = mk(l.wv, v_buf);
-    j[3] = mk(l.wf, gp.f, l.dt_bias);
+    j[3] = mk(l.wf, f_buf, l.dt_bias);
     j[4] = mk(l.wbeta, beta_buf);
-    j[5] = mk(l.wg, gp.g2);
+    j[5] = mk(l.wg, g2_buf);
     if (!iq::mv(j, 6, s)) throw std::runtime_error("kda_win: type not supported");
 
-    k::kda_prep_window(q_buf, k_buf, v_buf, gp.f, l.conv_q, l.conv_k, l.conv_v, l.conv_state, l.conv_bak, l.ssm_a,
-                       c.kda_lb, c.eps, W, H, c.kda_head, c.d_conv, gp.qc, kc_buf, vc_buf, g1_buf, s);
-    k::kda_rec_window_q8(gp.qc, kc_buf, vc_buf, g1_buf, beta_buf, l.state, l.state_tmp, gp.g2, l.ssm_norm, c.eps, W, H,
-                         c.kda_head, gp.xq2, gp.xd2, s);
+    k::kda_prep_window(q_buf, k_buf, v_buf, f_buf, l.conv_q, l.conv_k, l.conv_v, l.conv_state,
+                       row != nullptr ? static_cast<float*>(row->conv_bak) : l.conv_bak, l.ssm_a,
+                       c.kda_lb, c.eps, W, H, c.kda_head, c.d_conv, qc, kc_buf, vc_buf, g1_buf, s);
+    k::kda_rec_window_q8(qc, kc_buf, vc_buf, g1_buf, beta_buf, l.state, l.state_tmp, g2_buf, l.ssm_norm, c.eps, W, H,
+                         c.kda_head, xq2, xd2, s);
 
-    iq::MvJob o{l.wo.p, l.wo.ld, l.wo.type, l.wo.k, l.wo.n, W, gp.xq2, gp.xd2, gp.out, (size_t) l.wo.n, nullptr, 1.0f};
+    iq::MvJob o{l.wo.p, l.wo.ld, l.wo.type, l.wo.k, l.wo.n, W, xq2, xd2, gp.out + (size_t) off * c.n_embd,
+                (size_t) l.wo.n, nullptr, 1.0f};
     if (!iq::mv(&o, 1, s)) throw std::runtime_error("kda_win: output type not supported");
-    if (add_to_x) hy::add(gp.x, gp.out, (size_t) W * c.n_embd, s);
+    if (add_to_x) hy::add(gp.x + (size_t) off * c.n_embd, gp.out + (size_t) off * c.n_embd, (size_t) W * c.n_embd, s);
 }
 
-void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x) {
+// (ling-batch-144 step 1) `row`: one row of a multi-row step - its cells' offset in the token-major buffers, its
+// own d_step block and its MLA split-attention part region.  Null: the single window's, exactly as before.
+void Model::mla_decode_win(Gpu& gp, Layer& l, int il, int W, bool add_to_x, const WinRow* row) {
     (void) il;
     const Config& c = c_;
     const int H = gp.tp_h, KL = c.kv_lora, R = c.n_rot;
     cudaStream_t s = gp.s;
+    const int off = row != nullptr ? row->off : 0;
+    const int8_t* xq = gp.xq + (size_t) off * c.n_embd;
+    const float* xd = gp.xd + (size_t) off * (c.n_embd / 32);
+    float* qm = gp.qm + (size_t) off * H * c.qk_head;
+    float* kvall = gp.kvall + (size_t) off * (KL + R);
+    float* gate = gp.gate + (size_t) off * H;
+    int8_t* q8n = gp.q8n + (size_t) off * H * c.qk_nope;
+    float* d8n = gp.d8n + (size_t) off * H * (c.qk_nope / 32);
+    float* q_abs = gp.q_abs + (size_t) off * H * KL;
+    float* ctxo = gp.ctxo + (size_t) off * H * KL;
+    int8_t* q8c = gp.q8c + (size_t) off * H * KL;
+    float* d8c = gp.d8c + (size_t) off * H * (KL / 32);
+    float* o128 = gp.o128 + (size_t) off * H * c.v_head;
+    float* part = row != nullptr ? static_cast<float*>(row->part) : gp.mla_part;
+    const int* d_step = row != nullptr ? static_cast<const int*>(row->d_step) : gp.d_step;
+    const int* pos_dev = gp.d_pos_win + off;
+    const size_t M2 = (size_t) std::max(gp.tp_di, H * c.v_head);
+    int8_t* xq2 = gp.xq2 + (size_t) off * M2;
+    float* xd2 = gp.xd2 + (size_t) off * (M2 / 32);
+    float* out = gp.out + (size_t) off * c.n_embd;
 
     iq::MvJob j[3] = {
-        {l.wqm.p, l.wqm.ld, l.wqm.type, l.wqm.k, l.wqm.n, W, gp.xq, gp.xd, gp.qm, (size_t) l.wqm.n, nullptr, 1.0f},
-        {l.wkva.p, l.wkva.ld, l.wkva.type, l.wkva.k, l.wkva.n, W, gp.xq, gp.xd, gp.kvall, (size_t) l.wkva.n, nullptr, 1.0f},
-        {l.wgate.p, l.wgate.ld, l.wgate.type, l.wgate.k, l.wgate.n, W, gp.xq, gp.xd, gp.gate, (size_t) l.wgate.n, nullptr, 1.0f},
+        {l.wqm.p, l.wqm.ld, l.wqm.type, l.wqm.k, l.wqm.n, W, xq, xd, qm, (size_t) l.wqm.n, nullptr, 1.0f},
+        {l.wkva.p, l.wkva.ld, l.wkva.type, l.wkva.k, l.wkva.n, W, xq, xd, kvall, (size_t) l.wkva.n, nullptr, 1.0f},
+        {l.wgate.p, l.wgate.ld, l.wgate.type, l.wgate.k, l.wgate.n, W, xq, xd, gate, (size_t) l.wgate.n, nullptr, 1.0f},
     };
     if (!iq::mv(j, 3, s)) throw std::runtime_error("mla_win: type not supported");
 
-    k::mla_q_prep(gp.qm, W, H, c.qk_head, c.qk_nope, R, gp.d_pos_win, 0, c.rope_base, gp.q8n, gp.d8n, nullptr, s,
-                    gp.d_step + 3, nullptr, 24, 0, gp.d_rope);
-    iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, W, gp.q8n, gp.d8n, gp.q_abs, (size_t) H * KL, nullptr, 1.0f};
+    k::mla_q_prep(qm, W, H, c.qk_head, c.qk_nope, R, pos_dev, 0, c.rope_base, q8n, d8n, nullptr, s,
+                    d_step + 3, nullptr, 24, 0, gp.d_rope);
+    iq::MvJob kb{l.wkb.p, l.wkb.ld, l.wkb.type, c.qk_nope, KL, W, q8n, d8n, q_abs, (size_t) H * KL, nullptr, 1.0f};
     if (!iq::mv_heads(kb, H, (size_t) KL * l.wkb.ld, (size_t) W * c.qk_nope, (size_t) W * (c.qk_nope / 32), (size_t) KL, s))
         throw std::runtime_error("mla_win: k_b type not supported");
 
-    k::kv_store_split(gp.kvall, W, KL, R, l.kv_a_norm, c.eps, gp.d_pos_win, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
-                      s, gp.d_step + 3, nullptr, 24, 0, gp.d_rope);
+    k::kv_store_split(kvall, W, KL, R, l.kv_a_norm, c.eps, pos_dev, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe,
+                      s, d_step + 3, nullptr, 24, 0, gp.d_rope);
 
-    if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
-                         gp.d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
+    if (!k::mla_dec_wmma(q_abs, qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
+                         d_step + 2, W, H, KL, R, 1.0f / sqrtf((float) c.qk_head), part, ctxo, s)) {
         for (int t = 0; t < W; ++t)
-            if (!glmd::mla_dec(gp.q_abs + (size_t) t * H * KL, gp.qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
-                               l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx, gp.d_step + k::kStepWinCounts + t, H,
-                               KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo + (size_t) t * H * KL, s,
+            if (!glmd::mla_dec(q_abs + (size_t) t * H * KL, qm + (size_t) t * H * c.qk_head, c.qk_head, c.qk_nope,
+                               l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, gp.d_iota, o_.ctx, d_step + k::kStepWinCounts + t, H,
+                               KL, R, 1.0f / sqrtf((float) c.qk_head), part, ctxo + (size_t) t * H * KL, s,
                                true))
                 throw std::runtime_error("mla_win: mla_dec refused shape");
     }
 
-    hy::q8_heads(gp.ctxo, (size_t) H * KL, (size_t) KL, W, H, KL, gp.q8c, gp.d8c, s);
-    iq::MvJob vb{l.wvb.p, l.wvb.ld, l.wvb.type, KL, c.v_head, W, gp.q8c, gp.d8c, gp.o128, (size_t) H * c.v_head, nullptr, 1.0f};
+    hy::q8_heads(ctxo, (size_t) H * KL, (size_t) KL, W, H, KL, q8c, d8c, s);
+    iq::MvJob vb{l.wvb.p, l.wvb.ld, l.wvb.type, KL, c.v_head, W, q8c, d8c, o128, (size_t) H * c.v_head, nullptr, 1.0f};
     if (!iq::mv_heads(vb, H, (size_t) c.v_head * l.wvb.ld, (size_t) W * KL, (size_t) W * (KL / 32), (size_t) c.v_head, s))
         throw std::runtime_error("mla_win: v_b type not supported");
 
-    k::head_gate_out(gp.o128, gp.gate, W, H, c.v_head, gp.xq2, gp.xd2, nullptr, s);
-    iq::MvJob o{l.wom.p, l.wom.ld, l.wom.type, l.wom.k, l.wom.n, W, gp.xq2, gp.xd2, gp.out, (size_t) l.wom.n, nullptr, 1.0f};
+    k::head_gate_out(o128, gate, W, H, c.v_head, xq2, xd2, nullptr, s);
+    iq::MvJob o{l.wom.p, l.wom.ld, l.wom.type, l.wom.k, l.wom.n, W, xq2, xd2, out, (size_t) l.wom.n, nullptr, 1.0f};
     if (!iq::mv(&o, 1, s)) throw std::runtime_error("mla_win: output type not supported");
-    if (add_to_x) hy::add(gp.x, gp.out, (size_t) W * c.n_embd, s);
+    if (add_to_x) hy::add(gp.x + (size_t) off * c.n_embd, out, (size_t) W * c.n_embd, s);
 }
 
 void Model::ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial) {
@@ -5862,10 +6485,15 @@ void Model::ffn_dense_decode_win(Gpu& gp, Layer& l, int il, int W, const float* 
     else hy::add(gp.x, gp.out, (size_t) W * c.n_embd, s);
 }
 
-void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial) {
+// (ling-batch-144 step 1) `rows` > 1: the W tokens are that many rows' windows (W = rows x width) and the CPU
+// lane's route pack goes per row - one RoutePackWin a row, its width x n_used entries (a pack holds 32).  0: one
+// window, exactly as before.
+void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* next_norm, bool tp_partial, int rows) {
     const Config& c = c_;
     const int E = c.n_embd, FE = c.n_ff_exp, FS = gp.tp_sh, NU = c.n_used;
     cudaStream_t s = gp.s;
+    const int nrow = rows > 1 ? rows : 1;
+    const int wrow = W / nrow;   // (W = nrow x wrow: the rows' cells a time)
     const bool tp_slave = o_.tp && gpus_.size() > 1 && l.dev_idx > 0;
     const bool use_lane = !tp_slave && (l.n_res < c.n_expert) && !l.mixed_gu() &&   // (mixed gate / up: the GPU fetch, pinned RAM)
                           (active_offload_ == OffloadMode::kCpu || active_offload_ == OffloadMode::kMix || !l.host_pinned);
@@ -5983,16 +6611,23 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         ++cpu_admitted_;
     }
 
-    const int k_gpu = (!o_.repeatable && l.host_pinned && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
+    const int k_gpu = (!o_.repeatable && (l.host_pinned || l.tier_pinned) && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
     k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, stage_for(gp, l), k_gpu, adapt, 0.98f, s);
-    k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, gp.d_route_win, s);
+    // (ling-batch-144 step 1) One pack a row when the step is several rows' (a pack holds 32 entries: a row's
+    // width x n_used); the single window's one pack, as before.
+    for (int rr = 0; rr < nrow; ++rr) {
+        const size_t off = (size_t) rr * wrow;
+        k::pack_route_win_cpu(gp.d_ids + off * NU, gp.d_w + off * NU, gp.fxs.who + off * NU, wrow * NU,
+                              gp.d_route_win + rr, s);
+    }
     CK(cudaEventRecord(gp.ev_route, s));
 
     CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
-    CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost, gp.s_d2h));
+    CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, (size_t) nrow * sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost,
+                       gp.s_d2h));
     CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
 
     if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
@@ -6010,19 +6645,26 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     run_shared(s);
 
     CK(cudaEventSynchronize(gp.ev_d2h));
-    const k::RoutePackWin& rp = *gp.h_route_win;
     std::vector<hy4::CpuEntry> entries;
     std::vector<int> entry_slots;
     entries.reserve((size_t) (W * NU));
     entry_slots.reserve((size_t) (W * NU));
-    for (int t = 0; t < W; ++t) {
-        for (int j2 = 0; j2 < NU; ++j2) {
-            const int idx = t * NU + j2;
-            const int eid = rp.ids[idx];
-            if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
-            if (rp.who[idx] == 1 && (!o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
-                entries.push_back({o_.lane_parity ? (int) entry_slots.size() : t, eid, o_.lane_parity ? 1.0f : rp.w[idx]});
-                entry_slots.push_back(idx);
+    // (ling-batch-144 step 1) The rows' packs in turn: a row's cell t is the step's token off + t, and its
+    // entries' slots are the step's (token, pick) pairs - the lane reads h_cur at the token and part at the slot.
+    for (int rr = 0; rr < nrow; ++rr) {
+        const k::RoutePackWin& rp = gp.h_route_win[rr];
+        const int off = rr * wrow;
+        for (int t = 0; t < wrow; ++t) {
+            for (int j2 = 0; j2 < NU; ++j2) {
+                const int idx = t * NU + j2;
+                const int eid = rp.ids[idx];
+                if (eid >= 0 && eid < c.n_expert && !l.profile_counts.empty()) ++l.profile_counts[(size_t) eid];
+                if (res_ && eid >= 0 && eid < c.n_expert) res_->note_routing(il - c_.n_dense_lead, &eid, 1);   // (unit 3 step 3: the policy's live counts)
+                if (rp.who[idx] == 1 && (!o_.tp || gpus_.size() <= 1 || tp_own_[(size_t) il * (size_t) c.n_expert + (size_t) eid] < 0)) {
+                    entries.push_back({o_.lane_parity ? (int) entry_slots.size() : off + t, eid,
+                                       o_.lane_parity ? 1.0f : rp.w[idx]});
+                    entry_slots.push_back((off + t) * NU + j2);
+                }
             }
         }
     }
@@ -6065,10 +6707,14 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         const float dec_w = powf(0.98f, (float) W);
         for (int e = 0; e < c.n_expert; ++e) l.h_score[(size_t) e] *= dec_w;
         uint8_t active_mask[512] = {};
-        for (int i = 0; i < W * NU; ++i) {
-            const int e = rp.ids[i];
-            l.h_score[(size_t) e] += 1.0f;
-            if (e >= 0 && e < 512) active_mask[e] = 1;
+        // (ling-batch-144 step 1) The rows' packs in turn (the single window's one, as before).
+        for (int rr = 0; rr < nrow; ++rr) {
+            const k::RoutePackWin& rp = gp.h_route_win[rr];
+            for (int i = 0; i < wrow * NU; ++i) {
+                const int e = rp.ids[i];
+                l.h_score[(size_t) e] += 1.0f;
+                if (e >= 0 && e < 512) active_mask[e] = 1;
+            }
         }
         if (!entries.empty() && l.promo_pending_e < 0 && tok_promo_budget_ > 0) {
             int best_m = -1;
@@ -6144,6 +6790,67 @@ void Model::decode_segment_win(int gi, int W, bool capture_safe) {
         iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, W, gp.xq, gp.xd, gp.logits, (size_t) out_w_.n,
                     nullptr, 1.0f};
         if (!iq::mv(&j, 1, s)) throw std::runtime_error("output_win: type not supported");
+    }
+}
+
+// (ling-batch-144 step 1) The multi-row forward's one card: R rows x W cells in one pass.  Every row's attention
+// runs on its own state (the window kernels, a row at a time within the pass, the row's state pointed at per row
+// and its cells at their offset); every layer's expert work is the window path's own, grouped over all the rows'
+// tokens (W = R x W cells here).  No row sees another's state; the rows are independent, as the host's Step is.
+void Model::decode_segment_rows(int gi, int R, int W) {
+    Gpu& gp = gpus_[(size_t) gi];
+    const Config& c = c_;
+    const int E = c.n_embd;
+    cudaStream_t s = gp.s;
+    const int T = R * W;
+    if (gi == 0) {
+        if (!k::emb_rows(emb_.p, emb_.type, emb_.k, gp.d_tok_win, T, gp.x, s))
+            throw std::runtime_error("emb_rows: type not supported");
+    }
+    // (the rows' scratch: a row's KDA window and conv backup stand in their own region until keep(); its MLA
+    // part in its own region of the card's; both a row x kMaxWin wide at most)
+    const size_t part_row = k::mla_dec_wmma_part_bytes(gp.tp_h, kMaxWin);
+    bool normed = false;
+    for (int il = gp.l0; il < gp.l1; ++il) {
+        Layer& l = layers_[(size_t) il];
+        if (!normed) hy::rmsnorm(gp.x, (size_t) E, T, E, l.attn_norm, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
+        else k::add_rmsnorm_q8(gp.x, gp.out, l.attn_norm, T, E, c.eps, gp.cur, gp.xq, gp.xd, s);
+        for (int r = 0; r < R; ++r) {
+            const HostState& hs = rows_states_[(size_t) r];
+            l.lat = hs.lat[il];
+            l.k_pe = hs.k_pe[il];
+            l.state = hs.state[il];
+            l.conv_state = hs.conv[il];
+            WinRow row;
+            row.off = r * W;
+            row.d_step = gp.d_step + (size_t) r * k::kStepInts;
+            if (l.kda) {
+                const size_t dic = (size_t) gp.tp_di, hc = (size_t) gp.tp_h;
+                const size_t wb = (6 * kMaxWin * dic + kMaxWin * hc) * sizeof(float);
+                const size_t cs = 3 * (size_t) (c.d_conv - 1) * dic * sizeof(float);
+                row.kda_buf = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(l.w_kda_buf) + (size_t) r * wb);
+                row.conv_bak = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(l.conv_bak) + (size_t) r * cs);
+                kda_decode_win(gp, l, il, W, false, &row);
+            } else {
+                row.part = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(gp.mla_part) + (size_t) r * part_row);
+                mla_decode_win(gp, l, il, W, false, &row);
+            }
+        }
+        k::add_rmsnorm_q8(gp.x, gp.out, l.ffn_norm, T, E, c.eps, gp.cur, gp.xq, gp.xd, s);
+        const float* next_norm = nullptr;
+        if (!o_.repeatable && !o_.lane_parity) {
+            if (il + 1 < gp.l1) next_norm = layers_[(size_t) (il + 1)].attn_norm;
+            else if (gi == (int) gpus_.size() - 1) next_norm = out_norm_;
+        }
+        if (il < c.n_dense_lead) ffn_dense_decode_win(gp, l, il, T, next_norm);
+        else ffn_moe_decode_win(gp, l, il, T, next_norm, false, R);
+        normed = (next_norm != nullptr);
+    }
+    if (gi == (int) gpus_.size() - 1) {
+        if (!normed) hy::rmsnorm(gp.x, (size_t) E, T, E, out_norm_, c.eps, gp.cur, (size_t) E, s, {gp.xq, gp.xd});
+        iq::MvJob j{out_w_.p, out_w_.ld, out_w_.type, out_w_.k, out_w_.n, T, gp.xq, gp.xd, gp.logits, (size_t) out_w_.n,
+                    nullptr, 1.0f};
+        if (!iq::mv(&j, 1, s)) throw std::runtime_error("output: type not supported");
     }
 }
 
@@ -6348,7 +7055,65 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
     return gl.logits;
 }
 
-void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
+// (ling-batch-144 step 1) One forward for a step of R rows x W cells (host_bind_rows bound them).  One row: the
+// single-row path - step / step_window, the recorded steps with it - so a chat alone keeps its full speed.
+// Several rows: the multi-row forward (decode_segment_rows a card): every row's attention on its own state, every
+// layer's expert work grouped over all the rows' tokens.  No recorded step is used for several rows (a row's
+// state pointers change from launch to launch); the cards take turns on the rows' tokens as they do on one
+// window's (transfer_x, T = R x W).
+const float* Model::step_rows(const int* tokens, int R, int W) {
+    if (R != rows_R_ || R < 1 || W < 1 || W > kMaxWin || (size_t) R * W > (size_t) win_cap_)
+        throw std::runtime_error("ling: step_rows: no matching multi-row binding (the seat holds " +
+                                 std::to_string(rows_R_) + " rows, the window " + std::to_string(win_cap_) + " tokens)");
+    if (R == 1) {
+        if (W <= 1) return step(tokens[0], (int) rows_pos_[0]);
+        return step_window(tokens, W, (int) rows_pos_[0]);
+    }
+    if (!o_.host_state || o_.host_step_rows <= 1 || o_.tp)
+        throw std::runtime_error("ling: step_rows: this build keeps no multi-row step");
+    wait_warmup();
+    gb_tick();
+    for (int r = 0; r < R; ++r)
+        for (int cc = 0; cc < W; ++cc) check_token_id(tokens[(size_t) r * W + cc], "step_rows");
+    tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
+    promo_rr_ = c_.n_dense_lead + (((int) rows_pos_[0] * 7) % std::max(1, c_.n_layers - c_.n_dense_lead));
+    rows_W_ = W;
+    const int ngpu = (int) gpus_.size();
+    const int T = R * W;
+    for (int gi = 0; gi < ngpu; ++gi) {
+        Gpu& gp = gpus_[(size_t) gi];
+        set_dev(gp.dev);
+        for (int r = 0; r < R; ++r) {
+            const int off = r * W;
+            const int* tk = tokens + (size_t) off;
+            k::set_step_win(gp.d_step + (size_t) r * k::kStepInts, gp.d_tok_win + (size_t) off,
+                            gp.d_pos_win + (size_t) off, tk[0], W > 1 ? tk[1] : 0, W > 2 ? tk[2] : 0,
+                            W > 3 ? tk[3] : 0, W, (int) rows_pos_[(size_t) r], rope_delta_, gp.s);
+        }
+        if (gi > 0) transfer_x(gi - 1, gi, T, false);
+        decode_segment_rows(gi, R, W);
+    }
+    Gpu& gl = gpus_.back();
+    set_dev(gl.dev);
+    // (the drafter's ring takes every row's hidden rows at the row's own positions - the block's catch-up and
+    // drafts read them per row, as mtp_draft does for one)
+    if (mtp_loaded_) {
+        for (int r = 0; r < R; ++r) {
+            const float* hring = static_cast<const float*>(rows_states_[(size_t) r].mtp_hring);
+            if (hring != nullptr)
+                k::store_hring(gl.cur + (size_t) r * W * c_.n_embd, W, c_.n_embd, const_cast<float*>(hring),
+                               MtpWeights::kRing, (int) rows_pos_[(size_t) r], gl.s);
+        }
+    }
+    check_route_and_fault("step_rows");
+    return gl.logits;
+}
+
+// (ling-batch-144 step 1) `slot` >= 0: the row's scratch of the last multi-row step - its KDA window's q/k/v and
+// the rec's inputs stand in the row's region until keep(), and the rec is ran again for the row's post-window
+// state before a full commit copies it (the shared state_tmp stands the last row's, not this one's).  -1: the
+// single-row path's, exactly as before.
+void Model::commit_window(int n_accept, int W, int pos0, const int* tokens, int slot) {
     if (W <= 1) return;
     const Config& c = c_;
     const int ngpu = (int) gpus_.size();
@@ -6360,15 +7125,28 @@ void Model::commit_window(int n_accept, int W, int pos0, const int* tokens) {
             Gpu& gp = gpus_[(size_t) l.dev_idx];
             const int DI = gp.tp_di, H = gp.tp_h;
             set_dev(gp.dev);
-            float* q_buf = l.w_kda_buf;
+            const size_t wb = ((size_t) 6 * kMaxWin * DI + (size_t) kMaxWin * H) * sizeof(float);
+            const size_t cs = (size_t) 3 * (size_t) (c.d_conv - 1) * DI * sizeof(float);
+            float* q_buf = slot >= 0 ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(l.w_kda_buf) + (size_t) slot * wb)
+                                     : l.w_kda_buf;
             float* k_buf = q_buf + (size_t) kMaxWin * DI;
             float* v_buf = k_buf + (size_t) kMaxWin * DI;
             float* kc_buf = v_buf + (size_t) kMaxWin * DI;
             float* vc_buf = kc_buf + (size_t) kMaxWin * DI;
             float* g1_buf = vc_buf + (size_t) kMaxWin * DI;
             float* beta_buf = g1_buf + (size_t) kMaxWin * DI;
+            float* conv_bak = slot >= 0
+                                  ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(l.conv_bak) + (size_t) slot * cs)
+                                  : l.conv_bak;
             if (n_accept < W) {
-                k::kda_conv_rollback(l.conv_bak, q_buf, k_buf, v_buf, n_accept, H, c.kda_head, c.d_conv, l.conv_state, gp.s);
+                k::kda_conv_rollback(conv_bak, q_buf, k_buf, v_buf, n_accept, H, c.kda_head, c.d_conv, l.conv_state,
+                                     gp.s);
+            } else if (slot >= 0) {
+                // (the row's rec again over its own scratch: the same kernel over the same inputs, so the same
+                // state_tmp the step's rec left - the commit's copy is then the step's own bits)
+                k::kda_rec_window_q8(gp.qc + (size_t) slot * W * DI, kc_buf, vc_buf, g1_buf, beta_buf, l.state,
+                                     l.state_tmp, gp.g2 + (size_t) slot * W * DI, l.ssm_norm, c.eps, W, H, c.kda_head,
+                                     gp.xq2, gp.xd2, gp.s);
             }
             k::kda_commit_window(kc_buf, vc_buf, g1_buf, beta_buf, l.state, l.state_tmp, n_accept, W, H, c.kda_head, gp.s);
         }
@@ -6403,10 +7181,19 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
     float *tmp_eh = nullptr, *tmp_h = nullptr, *tmp_emb = nullptr;
     uint16_t* tmp_eh16 = nullptr;
     set_dev(gl.dev);
-    CK(cudaMalloc(&tmp_eh, (size_t) P * (size_t) (2 * E) * sizeof(float)));
-    CK(cudaMalloc(&tmp_eh16, (size_t) P * (size_t) (2 * E) * sizeof(uint16_t)));
-    CK(cudaMalloc(&tmp_h, (size_t) P * (size_t) E * sizeof(float)));
-    CK(cudaMalloc(&tmp_emb, (size_t) P * (size_t) E * sizeof(float)));
+    const size_t row = (size_t) P * (size_t) E;
+    float* const kept = P <= mtp_rd_rows_ ? mtp_rd_ : nullptr;   // (the model host: taken at the load, as its plan books them)
+    if (kept != nullptr) {
+        tmp_eh = kept;
+        tmp_h = tmp_eh + 2 * row;
+        tmp_emb = tmp_h + row;
+        tmp_eh16 = (uint16_t*) (tmp_emb + row);
+    } else {
+        CK(cudaMalloc(&tmp_eh, 2 * row * sizeof(float)));
+        CK(cudaMalloc(&tmp_eh16, 2 * row * sizeof(uint16_t)));
+        CK(cudaMalloc(&tmp_h, row * sizeof(float)));
+        CK(cudaMalloc(&tmp_emb, row * sizeof(float)));
+    }
 
     for (int off = 0; off < pairs; off += P) {
         const int T = std::min(P, pairs - off);
@@ -6432,10 +7219,12 @@ void Model::mtp_prefill_prompt(const int* tokens, int n, int pos0) {
                           mtp_.layer.lat, o_.kv_q8, mtp_.layer.k_pe, gl.s, nullptr, nullptr, 24, 0, gl.d_rope);
     }
     CK(cudaStreamSynchronize(gl.s));
-    cudaFree(tmp_eh);
-    cudaFree(tmp_eh16);
-    cudaFree(tmp_h);
-    cudaFree(tmp_emb);
+    if (kept == nullptr) {
+        cudaFree(tmp_eh);
+        cudaFree(tmp_eh16);
+        cudaFree(tmp_h);
+        cudaFree(tmp_emb);
+    }
     mtp_pf_h_host_.clear();
     mtp_pf_h_host_.shrink_to_fit();
     mtp_done_ = pos0 + pairs;
@@ -6493,6 +7282,77 @@ void Model::mtp_draft(int base_tok, int base_pos, int max_k, float floor, std::v
         cur_tok = id;
     }
     mtp_done_ = base_pos;
+}
+
+// (ling-batch-144 step 2) The MTP block's drafts for several rows in one call - the shared step's draft phase
+// through the same path: a row's own MTP state and book bound for its turn (pointer swaps and the book swap, as
+// host_bind / host_mtp_swap do for one), the catch-up over the ring and the draft loop mtp_draft()'s own.  A row
+// that cannot draft (no state, no book, no room, a past position) gets nothing and the others go on.
+void Model::mtp_draft_rows(std::span<const DraftRowReq> reqs, std::vector<std::vector<int>>& drafts,
+                           std::vector<std::vector<float>>& confs) {
+    drafts.assign(reqs.size(), {});
+    confs.assign(reqs.size(), {});
+    if (!mtp_loaded_ || reqs.empty()) return;
+    wait_warmup();
+    Gpu& gl = (o_.tp && gpus_.size() > 1) ? gpus_[0] : gpus_.back();
+    const int E = c_.n_embd;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const DraftRowReq& r = reqs[i];
+        if (r.mtp_lat == nullptr || r.mtp_k_pe == nullptr || r.mtp_hring == nullptr || r.book == nullptr) continue;
+        if (r.max_k <= 0 || r.base_pos <= 0) continue;
+        // (the drafts' rows must stand in the row's K/V regions, as draft_row's room check has them)
+        if (r.kv_cells > 0 && r.base_pos + r.max_k + 1 > r.kv_cells) continue;
+        // (the row's own state and book bound for its turn)
+        mtp_.layer.lat = r.mtp_lat;
+        mtp_.layer.k_pe = r.mtp_k_pe;
+        mtp_.hring = r.mtp_hring;
+        host_mtp_swap(*r.book);
+        // (the block's rope runs at the row's level - the rows it drafts stand at, as the trunk's do)
+        if (rope_level_ != r.level) {
+            rope_level_ = r.level;
+            for (Gpu& gp : gpus_) {
+                set_dev(gp.dev);
+                rope_apply_level(gp, gp.s);
+            }
+        }
+        check_token_id(r.base_tok, "mtp_draft_rows");
+        std::vector<int>& d = drafts[i];
+        std::vector<float>& q = confs[i];
+        const int base_tok = r.base_tok, base_pos = r.base_pos, max_k = r.max_k;
+        const int lo = std::max(mtp_done_, std::max(0, base_pos - MtpWeights::kRing + 1));
+        for (int p = lo; p < base_pos - 1; ++p) {
+            if (p + 1 >= (int) mtp_tokens_.size()) break;
+            const float* h_p = mtp_.hring + (size_t) (p % MtpWeights::kRing) * E;
+            const int next_t = mtp_tokens_[(size_t) (p + 1)];
+            (void) mtp_step(h_p, next_t, p + 1);
+        }
+        int cur_tok = base_tok;
+        const float* cur_h = mtp_.hring + (size_t) ((base_pos - 1) % MtpWeights::kRing) * E;
+        float cum_p = 1.0f;
+        for (int k = 0; k < max_k; ++k) {
+            const int p_mtp = base_pos + k;
+            if (p_mtp >= o_.ctx - 1) break;
+            const float* lg = mtp_step(cur_h, cur_tok, p_mtp);
+            set_dev(gl.dev);
+            k::top1_prob_f32(lg, c_.vocab, gl.d_arg_val, gl.d_arg_idx, gl.d_top_pair, gl.s);
+            CK(cudaMemcpyAsync(gl.h_top_pair, gl.d_top_pair, 2 * sizeof(float), cudaMemcpyDeviceToHost, gl.s));
+            CK(cudaStreamSynchronize(gl.s));
+            int id = 0;
+            std::memcpy(&id, &gl.h_top_pair[0], sizeof(int));
+            const float prob = gl.h_top_pair[1];
+            if (id < 0 || id >= c_.vocab || !std::isfinite(prob)) break;
+            cum_p *= prob;
+            d.push_back(id);
+            q.push_back(prob);
+            if (prob < 0.0f || k + 1 == max_k) break;
+            CK(cudaMemcpyAsync(mtp_.h_tmp, gl.hn, (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, gl.s));
+            cur_h = mtp_.h_tmp;
+            cur_tok = id;
+        }
+        mtp_done_ = base_pos;
+        host_mtp_swap(*r.book);
+    }
+    host_sync();
 }
 
 // ------------------------------ MTP block ------------------------------

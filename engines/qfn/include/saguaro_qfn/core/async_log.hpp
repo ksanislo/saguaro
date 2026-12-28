@@ -308,8 +308,8 @@ inline void async_log_flush(int64_t deadline_ms = 2000) {
     a.drain_stop.store(true);
     while (!a.drain_done.load() && !over(deadline_ms)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     a.exit_stop.store(true);
-    a.q.cv.notify_all();
-    while (!a.writer_done.load() && !over(deadline_ms)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // told again each round: a writer between its look at exit_stop and its sleep misses one (no lock: this must not wait)
+    while (a.q.cv.notify_all(), !a.writer_done.load() && !over(deadline_ms)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 /// Install (once; --serve calls it before READY): fd 2 through the pipe, the two threads up, the exit paths'

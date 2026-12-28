@@ -10,6 +10,7 @@ import contextlib
 import http.client
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -533,6 +534,7 @@ class LifeTest(unittest.TestCase):
                 raise RuntimeError("it ended")
             return Fake(cfg, *a, **k)
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         e = hc.HostCopies({"copies": [[0], [1]], "parallel": 2, "log": d + "/engine.log"}, died=Gone, make=make)
         self.assertEqual(e.copies_view()[1]["error"], f"it ended (its log: {d}/engine.copy-1.log)")
         with self.assertRaisesRegex(RuntimeError, "copy 0 .*engine.log"):
@@ -563,6 +565,7 @@ class LifeTest(unittest.TestCase):
 class RuleTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def copies(self, **kw):
         e = hc.HostCopies({"copies": [[0], [1]], "parallel": 4, "session_dir": self.dir, "copies_move": True, **kw}, make=NoEngine)
@@ -753,6 +756,7 @@ class RuleTest(unittest.TestCase):
 class ToyCopiesTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def engine(self, copies=2, **kw):
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 2, "draft": 3,
@@ -1077,6 +1081,7 @@ class ToyCopiesTest(unittest.TestCase):
 class ServerTest(unittest.TestCase):
     def test_the_server(self):
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         toy = d / "toy.sh"                            # (the toy has one device: both copies are given it)
         slow = d / "slow"
         toy.write_text(f'#!/bin/bash\nwhile [ -e {slow} ]; do sleep 0.1; done\nargs=("$@")\nfor i in "${{!args[@]}}"; do [ "${{args[$i]}}" = --devices ] && args[$((i+1))]=0; done\nexec {TOY} "${{args[@]}}"\n')

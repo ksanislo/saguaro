@@ -7,6 +7,14 @@ the chats, the saves, the memory plan, the give-way, the picks and the stop.
 
 Today's engine stays the default. The host path is off until it is measured on a card: `SAGUARO_HY4_HOST=1`.
 
+State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-hy4` config runs on the model host with
+`SAGUARO_HY4_HOST=1` (the same name the family's own C++ gate reads, so the translated config carries it): every old
+setting is translated to the host's own way or refused BY NAME (this file's open units are refused by name - several
+cards, drafters, pictures, the K/V streaming path); a layout the host does not run yet falls back to `saguaro-hy4` with
+one log line. `saguaro-hy4` stays the default (`DEFAULT_HOST` in `serve/families/hy4.py`, flipped after the card
+tests). Setup pairs the Hy4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in
+`saguaro.py`). No card has run any of this.
+
 ## 1. Who does what
 
 | Today (`src/hy4/`) | On the host |
@@ -56,11 +64,14 @@ On the host the Store owns those bytes and a call points the layers at them (`Mo
 2. **The CPU lane's RAM.** `DevicePlace::host_bytes` carries the pinned staging (`hy4_scratch.hpp` `pinned_bytes`). The
    mapped model file (43 to 90 GB, plus the n-gram table) is page cache; the host has no line for "wants to stay cached".
    Said in the placement's notes only. The lane's 4-bit copies need `Placement::expert_ram_bytes` (the ports' merge).
-3. **A step of several chats.** The engine's `forward()` runs one conversation. The adapter runs a step's rows one
-   after the other: correct, no gain from sharing. A batched step is unit 3.
+ 3. **A step of several chats.** The engine's `forward()` runs one conversation; `forward_rows()` (unit 3, built here)
+    runs a step's rows in one window over the conversations' memory each. The adapter's default still runs the rows one
+    after the other until a card run measures `SAGUARO_HY4_ROWS=1` (off until then).
 4. **Reads beside decode.** `reads_beside()` stays false: one scratch, one stream.
-5. **Logits on the card.** `forward()` copies the logits to the host; the placement says `logits_dev = -1` and the host
-   picks on the CPU. The card's picker needs the head's buffer as the window (unit 2).
+ 5. **Logits on the card.** `forward()` copies the logits to the host by default; with `logits_dev` (unit 2, built
+    here) the copy stays on the card and the placement says `logits_dev`, so the host picks on the head's card. Off
+    until a card run measures `SAGUARO_HY4_DEV_LOGITS=1` (the placement then says `logits_dev = -1`, the host picks on
+    the CPU).
 6. **A pack that is a folder.** `family_of()` opens `--pack` as a GGUF. The Hy4 pack is a folder (`hy4.txt`,
    `tensors.txt`, `engram.bin`): start with `--family hy4`. A Hy4 GGUF is recognised by its architecture and described
    from its header; binding it needs the packed folder and says so.
@@ -72,9 +83,9 @@ Each at most about 2,000 moved lines, each builds alone.
 | Unit | What | State |
 |---|---|---|
 | 1 | `models/hy4/`: spec, reader (folder and GGUF header), placement, registration, CPU tests; the engine's external state (`Options::external_state`, `Model::bind_state`); load, prefill and decode of one chat on one card | this branch, see `REPORT-hy4-host-143.md` |
-| 2 | the logits left on the card in the host's window; the stop flag between chunks | open |
-| 3 | rows of several chats in one step: `window()` over (chat, position) rows; `attn_core` takes the state a row | open |
-| 4 | `give_way` / `take_back` over `kv_give_experts`; the placer driven by the host's slots; `HY4_HOT` in `quiet()` | open |
+| 2 | the logits left on the card in the host's window; the stop flag between chunks | this branch, see `REPORT-hy4-rows-144.md` (`SAGUARO_HY4_DEV_LOGITS=1`, off until measured on a card) |
+| 3 | rows of several chats in one step: `forward_rows()` over (chat, position) rows; `attn_core` takes the state a row | this branch, see `REPORT-hy4-rows-144.md` (`SAGUARO_HY4_ROWS=1`, off until measured on a card) |
+| 4 | `give_way` / `take_back` over `kv_give_experts`; the placer driven by the host's slots; `HY4_HOT` in `quiet()` | this branch, see `REPORT-hy4-give-144.md` (`SAGUARO_HY4_GIVE_WAY=1`, off until measured on a card) |
 | 5 | several cards: the layer split first (parts per card, `StatePart::dev`), then tensor parallel | open |
 | 6 | the drafters: `hring` as a part, the MTP block's rows as parts, then DFly2 | open |
 | 7 | pictures: `hy4_vision.cu` behind `vision::Tower` | open |
@@ -89,13 +100,19 @@ Each at most about 2,000 moved lines, each builds alone.
 - The warm-up of `Model::load` runs forwards over the caches; on this path there are none at load, so it is left out
   (as `SAGUARO_HY4_NO_WARMUP`): the first request pays the kernels' first launches.
 
-## 6. Unit 4 in detail: experts give way to growing chats (not built)
+## 6. Unit 4 in detail: experts give way to growing chats (built - this branch)
 
-Today the family keeps the defaults (`give_way` and `take_back` return 0), so the chats' full context is kept out of the
-experts at the load (`hy4_family.cpp` bind: `reserve_gb` + state + half the largest part). Correct, but a long context
-nobody uses costs experts on the card. The unit makes that room lent. Source of the design: QFN's give-way
-(`engines/qfn/src/program/evict_experts.hpp`), then this engine's own `HY4_KV_GROW` (`grow_set`), which already moves
-slots both ways between answers.
+Built behind `SAGUARO_HY4_GIVE_WAY=1` (off until measured on a card): item 1's preferred shape (the blocks behind one
+reserved range, no kernel change), `Model::give_vram` / `take_vram` (items 2-3), the family's `give_way` / `take_back`
+/ `quiet` (item 4 - `quiet`'s `answered` + `idle` and `bind_state`'s settle of a pending window are ungated: HY4_HOT's
+bookkeeping over several chats is correct with or without the blocks), the load's reserve at the first cells (item 5),
+the refusals (item 6) and the tests (item 7, the card run left to the manager).  `REPORT-hy4-give-144.md`.
+
+Before the unit the family kept the defaults (`give_way` and `take_back` returned 0), so the chats' full context was
+kept out of the experts at the load (`hy4_family.cpp` bind: `reserve_gb` + state + half the largest part). Correct, but
+a long context nobody uses costs experts on the card. The unit makes that room lent. Source of the design: QFN's
+give-way (`engines/qfn/src/program/evict_experts.hpp`), then this engine's own `HY4_KV_GROW` (`grow_set`), which
+already moves slots both ways between answers.
 
 1. **Blocks that can go back.** Today a layer's experts are one allocation and `Impl::give_way` frees whole layers for
    good and turns `HY4_HOT` off. New, external path only: a layer's slots in blocks of B slots, each its own allocation,

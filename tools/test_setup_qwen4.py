@@ -4,10 +4,12 @@ the model in the installer record), and tools/qwen4_dayone.py's dry run (nothing
 
     python -m unittest tools.test_setup_qwen4 -v
 """
+import atexit
 import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -31,6 +33,7 @@ else:
 
 # (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
 _real_state, _scratch = maya.install_state, tempfile.mkdtemp()
+atexit.register(shutil.rmtree, _scratch, ignore_errors=True)   # (the module's scratch folder: gone when the run ends)
 
 
 def _scratch_state(model_dir, old=None):
@@ -1798,19 +1801,22 @@ class Metal(unittest.TestCase):
         one saguaro-qfn reads Qwen3.8-Flash-Next's or Qwen4-35B-A3B's sizes from the GGUF)."""
         got = []
         with tempfile.TemporaryDirectory() as t:
+            build = Path(t) / "build"   # (the build folder's own: clean_build_done's <BUILD>/<target>.stamp and .clean never touch the checkout's)
+            build.mkdir()
             with mock.patch.object(maya, "pick_cmake", return_value="cmake"), \
                     mock.patch.object(maya, "cached_generator", return_value=None), \
                     mock.patch.object(maya, "venv_tool", side_effect=lambda n: "/venv/ninja" if n == "ninja" else None), \
                     mock.patch.object(maya.shutil, "which", return_value=None), \
                     mock.patch.object(maya, "metal_cpp_step", return_value=Path("/m")), \
-                    mock.patch.object(maya, "cmake_steps", side_effect=lambda conf, build, env, x: got.append((conf, build)) or 0), \
+                    mock.patch.object(maya, "cmake_steps", side_effect=lambda conf, build_cmd, env, x: got.append((conf, build_cmd)) or 0), \
+                    mock.patch.object(maya, "BUILD", build), \
                     mock.patch.object(maya, "STAMP", Path(t) / "stamp.json"), \
                     mock.patch.object(maya, "read_json", return_value={}), \
                     contextlib.redirect_stdout(io.StringIO()):
                 meta = maya.compile_engine_metal(Path("/llama"), "src", target=maya.QFN_TARGET)
         (conf, _), = got
         self.assertFalse([c for c in conf if "GEO" in c])
-        self.assertEqual(conf[conf.index("-B") + 1], str(maya.BUILD / "qfn"))
+        self.assertEqual(conf[conf.index("-B") + 1], str(build / "qfn"))
         self.assertEqual(meta["targets"], [maya.QFN_TARGET])
 
     def test_engine_config_is_moved(self):

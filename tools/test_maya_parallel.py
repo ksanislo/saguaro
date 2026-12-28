@@ -152,6 +152,7 @@ class ParallelOptionTests(unittest.TestCase):
                         patch.object(sys, "argv", ["saguaro.py", "--config", str(self.path),
                                                    "--parallel", "4", action, "--no-start"]), \
                         patch.object(maya, "stop_signals"), \
+                        patch.object(maya, "acquire_install_lock"), \
                         patch.object(maya, mocked, return_value=True) as run:
                     self.assertEqual(maya.main(), 0)
                 run.assert_called_once()

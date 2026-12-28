@@ -19,12 +19,18 @@
 #include <new>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#if defined(_WIN32)
+#include <process.h>   // _getpid: the unique temp-folder names (the CRT's own)
+#define TEST_GETPID() _getpid()
+#else
+#include <cctype>
+#include <csignal>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#include <unistd.h>   // the temp names' getpid; the sweep below is POSIX-only
+#define TEST_GETPID() ::getpid()
 #endif
 
 using namespace strata::core;
@@ -152,16 +158,56 @@ bool rejects(const fs::path& p, const SessionFileIdentity& id, const char* expec
     }
     return !ok && !error.empty();
 }
+// The run's folders, removed on every way out: check()'s exit(1) runs atexit handlers (a local RAII object's
+// destructor does not run), and a run killed before either leaves its folders for the next run's sweep below.
+std::vector<fs::path> g_temp_dirs;
+void remove_temp_dirs() {
+    std::error_code ec;
+    for (const auto& d : g_temp_dirs) fs::remove_all(d, ec);
+}
+fs::path make_temp_dir(const std::string& name) {
+    static const bool registered = [] { std::atexit(remove_temp_dirs); return true; }();
+    (void) registered;
+    const auto d = fs::temp_directory_path() / name;
+    std::error_code ec;
+    fs::remove_all(d, ec);
+    fs::create_directories(d);
+    g_temp_dirs.push_back(d);
+    return d;
+}
+#ifndef _WIN32
+// A run killed before its guard ran (kill -9, a power cut): the next run removes this test's own old folders -
+// the same prefix, the pid in the name gone (kill(pid, 0)'s answer, as engines/qfn/metal's window.cpp asks) -
+// and never another's (a running twin's pid is alive, and a pid a living process has taken over is left be).
+void sweep_stale_temp_dirs(const std::string& prefix) {
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(fs::temp_directory_path(), ec)) {
+        if (!e.is_directory()) continue;
+        const std::string name = e.path().filename().string();
+        if (name.rfind(prefix, 0) != 0) continue;
+        size_t i = prefix.size();
+        while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
+        if (i == prefix.size()) continue;                       // no pid after the prefix: not this test's name
+        const long pid = std::strtol(name.substr(prefix.size(), i - prefix.size()).c_str(), nullptr, 10);
+        if (pid <= 0) continue;
+        if (pid != (long) ::getpid() && (kill((pid_t) pid, 0) == 0 || errno == EPERM)) continue;
+        fs::remove_all(e.path(), ec);
+    }
+}
+#else
+inline void sweep_stale_temp_dirs(const std::string&) {}   // (no cheap pid answer here: a killed run's folder stays)
+#endif
+
 } // namespace
 
 int main() {
+    sweep_stale_temp_dirs("strata-session-test-");
     // Q11: SAGUARO_CKPT_SPREAD decides which checkpoints a file carries (on by default). This run pins the OFF rule
     // for the assertions below (before the knob's first read, so the static takes it); the spread rule's pick is
     // checked through the explicit-spacing overload, and the rule itself in conversation_cache_test.
     set_env("SAGUARO_CKPT_SPREAD", "0");
-    const fs::path dir = fs::temp_directory_path() / ("strata-session-test-" + std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(dir);
+    const fs::path dir = make_temp_dir("strata-session-test-" + std::to_string((long) TEST_GETPID()) + "-" +
+                                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const SessionFileIdentity id{0x1111222233334444ull, 0x5555666677778888ull};
     const SavedConversation original = sample();
     const fs::path good = dir / "good.bin";

@@ -3,7 +3,7 @@
 # and plans; its bind() refuses by name.
 set(_ling_inc ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/src/ling ${PROJECT_SOURCE_DIR}/include
               ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
-              ${PROJECT_SOURCE_DIR}/runtime/sample/include)
+              ${PROJECT_SOURCE_DIR}/runtime/sample/include ${PROJECT_SOURCE_DIR}/runtime/experts/include)
 add_library(ling_model STATIC register.cpp)
 target_include_directories(ling_model PRIVATE ${_ling_inc} INTERFACE ${PROJECT_SOURCE_DIR}/models)
 target_link_libraries(ling_model PRIVATE maya_warnings)
@@ -31,4 +31,22 @@ if(MAYA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(ling_spec_test PRIVATE Threads::Threads)
   add_test(NAME ling_spec_test COMMAND ling_spec_test)
+
+  # unit 3 (PLAN-ling-experts-144): the experts on the shared expert tiers - the layout from the GGUF, the RAM
+  # store and the drive's read cache behind one source, the give-way and its way back.  No GPU, no engine: the
+  # tier is host code (src/ling/ling_expert_tier.hpp over runtime/experts).
+  add_executable(ling_expert_tier_test tests/ling_expert_tier_test.cpp)
+  target_include_directories(ling_expert_tier_test PRIVATE ${_ling_inc} ${PROJECT_SOURCE_DIR}/runtime/experts/include)
+  target_link_libraries(ling_expert_tier_test PRIVATE saguaro_experts_tier Threads::Threads)
+  add_test(NAME ling_expert_tier_test COMMAND ling_expert_tier_test)
+  # the drafter's and the window's rules with no card: what a decode window commits after the host has chosen, when
+  # the KDA states roll back, where the drafter's catch-up starts, and what LingDrafter hands the host
+  add_executable(ling_draft_test tests/ling_draft_test.cpp)
+  target_include_directories(ling_draft_test PRIVATE ${_ling_inc})
+  add_test(NAME ling_draft_test COMMAND ling_draft_test)
+  # the shared step's rules with no card (ling-batch-144 step 1): when a step's rows run in one forward, and the
+  # sentinels their state positions carry while the call runs
+  add_executable(ling_rows_test tests/ling_rows_test.cpp)
+  target_include_directories(ling_rows_test PRIVATE ${_ling_inc})
+  add_test(NAME ling_rows_test COMMAND ling_rows_test)
 endif()

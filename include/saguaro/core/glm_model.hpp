@@ -36,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -145,18 +146,40 @@ public:
         host_ram_ = std::move(ram_bytes);
         host_rows_ = std::clamp(rows, 1, rows_max());
     }
+    /// The drafts a host verify window carries at most (0: the host serves no drafts - the default).  Before
+    /// load_pack / load_pack_split: it sizes the window's records in every conversation's fixed part and the
+    /// NextN block's host buffers (glm_host.cu's host_draft_alloc), and reserves the rows' arena a window needs.
+    void host_drafts(int d) { host_drafts_ = std::clamp(d, 0, std::max(0, rows_max() - 1)); }
+    int host_drafts() const { return host_drafts_; }   // (the setting, clamped: the drafts a window carries at most)
+    int host_draft_width() const { return host_drafts_ > 0 ? 1 + host_drafts_ : 1; }
     static constexpr uint64_t kHostMarkBytes = 64;
     /// One part's state in one conversation: the fixed part, and per DSA layer a run of latent rows and of pooled keys
-    /// (`runs` runs of cells x lat_row / pool_row bytes, in layer order)
+    /// (`runs` runs of cells x lat_row / pool_row bytes, in layer order).  With host_drafts() on, the fixed part also
+    /// carries the verify window's record - each of this part's recurrent layers' states before the window and its
+    /// window rows' KDA inputs (rec_bytes) - and, on the part holding the NextN block, its two indexer rings
+    /// (mtp_ring_bytes) and the window rows' trunk hidden states (hx_bytes); the family's plan books them (glm_pack.hpp)
     struct HostPart {
         int dev = 0, l0 = 0, l1 = 0, runs = 0;
         uint64_t fixed_bytes = 0, lat_row = 0, pool_row = 0;
+        uint64_t rec_bytes = 0, mtp_ring_bytes = 0, hx_bytes = 0;
     };
     std::vector<HostPart> host_parts() const;
     struct HostState {
         void *fixed = nullptr, *lat = nullptr, *pool = nullptr;
         uint64_t fixed_bytes = 0;
-        int64_t cells = 0;
+        int64_t cells = 0;   // the pooled keys' cells - the whole context (the indexer part is VRAM whole, glm_pack.hpp)
+        // The K/V window (unit 5; the spec's kv part is Tier::both): positions [0, split) live in `lat_host` (the
+        // host's pinned, device-mapped region), [split, split + lat_cells) in `lat` (the card's window).  split 0:
+        // every cell is in `lat` and lat_cells == cells - the path before the window.  The engine indexes the latent
+        // rows by absolute position: host_open offsets `lat` by -split so a position p >= split lands at
+        // (p - split), and the reads below split take `lat_host` (dsa_lat_host, glm_host.cu).  host_cells is the
+        // host region's capacity (>= split).
+        void* lat_host = nullptr;
+        int64_t split = 0, lat_cells = 0, host_cells = 0;
+        // the NextN block's own per-position rows (the spec's fourth part, "drafter": one latent row and one pooled
+        // key row of it a position); null with host_drafts() off
+        void* drafter = nullptr;
+        uint64_t drafter_bytes = 0;
     };
     /// A read: a conversation at `pos` bound on every part (pos 0: a new one, its fixed part zeroed), then prefill() /
     /// forward(), then let go: the devices done with it, its new position noted in it.  ok = false: the call failed, the
@@ -166,17 +189,54 @@ public:
     bool host_logits(float* dst, bool on_device, std::string& err);   // the last forward()'s row
     /// A step, one token of each of n conversations: host_begin queues it through every part, host_finish waits for it.
     /// host_lanes() of them may be under way, no conversation in two; they land in the order they began.
+    /// A verify window (host_drafts() on): `width` > 1 and `toks` the row's width tokens (its anchor and its drafts),
+    /// its logits width x n_vocab at `logits`; host_window runs it, host_commit keeps the rows the host accepted.
     struct HostRow {
         std::vector<HostState> parts;
         int64_t pos = 0;
         int32_t token = 0;
-        float* logits = nullptr;   // its n_vocab floats go here
+        float* logits = nullptr;   // its n_vocab floats go here (one row, or width of them for a window)
+        int width = 1;
+        const int32_t* toks = nullptr;
+        uint64_t conv = 0;   // the conversation's id (a window's rows are kept and drafted by it)
     };
     int host_lanes() const { return n_parts_; }
     bool host_begin(int lane, const std::vector<HostRow>& rows, bool on_device, std::string& err);
+    /// A lane's verify window: every row's `width` tokens at pos .. pos + width - 1 through every part as batched
+    /// rows - one conversation's rows consecutive, its recurrent states run forward in row order.  The window's
+    /// record (each recurrent layer's states before it and its rows' KDA inputs) goes into the row's fixed part,
+    /// and the last part's head leaves the rows' trunk hidden states there too; host_finish waits for it as ever.
+    bool host_window(int lane, const std::vector<HostRow>& rows, bool on_device, std::string& err);
+    /// A finished window's kept rows: every row keeps `keeps[i]` of its width (1 .. width) - the recurrent states
+    /// replay from the fixed part's record up to there and the conversation's position becomes pos + keeps[i], so
+    /// the next call at that position is served (the DSA rows past it a later token rewrites before any query reads).
+    bool host_commit(int lane, std::span<const int> keeps, std::string& err);
     bool host_landed(int lane) const;
     bool host_finish(int lane, std::string& err);
     bool host_quiet(std::string& err);   // every step under way done on the devices (host_finish still reports each)
+    // ---- the NextN block's drafts (the family's Model::drafter() over these; glm_host.cu)
+    /// One conversation's request: `conv` its id (the last window's record), `state` its regions as they stand now
+    /// (the record's hx / bak / kin stand in `state.fixed`, so a parked chat's restore - new region addresses, the
+    /// same position - is served), `text` the tokens fed before the anchor, `anchor` the anchor's position,
+    /// `max_drafts` the most.
+    struct HostDraftReq {
+        uint64_t conv = 0;
+        HostState state;
+        std::span<const int32_t> text;
+        int64_t anchor = 0;
+        int max_drafts = 0;
+    };
+    /// out.tokens[i * stride + j] the drafts of req i (-1 past its count), out.n[i] their count (0: the record is
+    /// gone or moved - the host verifies without drafts, which ends no answer).
+    struct HostDraftOut {
+        std::span<int32_t> tokens;
+        std::span<int> n;
+        int stride = 0;
+    };
+    bool host_draft_run(const std::vector<HostDraftReq>& reqs, HostDraftOut& out, std::string& err);
+    /// A conversation's read ended (a new prompt or a failed step): its window's record goes, its next proposal
+    /// drafts nothing until a window records again.
+    void host_draft_forget(uint64_t conv);
     /// The expert pool on card `dev`: slots given up for the host's conversations / taken back; the bytes
     uint64_t host_give(int dev, uint64_t bytes);
     uint64_t host_take(int dev, uint64_t bytes);
@@ -477,6 +537,12 @@ private:
     // DSA pool cache lives in its own side arena (pool_x_) and dsa_pool_ indexes that; every consumer takes its base
     // from pool_base().  The elastic layout and the reference path keep the cache inside state_ (pool_x_ null).
     std::vector<int64_t> kda_S_, kda_conv_, dsa_lat_, dsa_ik_, dsa_ig_, dsa_pool_;
+    // the K/V window (unit 5, the host path): per DSA layer, the host-tier latent run's base (the host's pinned,
+    // device-mapped region, absolute position - a position p is at dsa_lat_host_[il] + p * lat_row).  The card's run
+    // is dsa_lat_[il], offset by -host_split_ so a position p >= host_split_ lands at p - host_split_.  Empty and
+    // host_split_ 0 with no window: every cell is in dsa_lat_[il] (the path before the window).
+    std::vector<uint16_t*> dsa_lat_host_;
+    int64_t host_split_ = 0;
     float* pool_x_ = nullptr;                     // the static state's pooled indexer keys (null: in state_)
     int64_t pool_xcap_ = 0;                       // its pools per DSA layer
     uint64_t pool_xbytes_ = 0;                    // ... and its bytes (the state/KV report follows the growth)
@@ -1069,13 +1135,52 @@ public:
     void host_settle(HostLane& L);
     int host_steps_ = 0;                                   // begun since the parts' last boundary
     int64_t host_cells_ = 0;                               // the bound conversation's cells (0: none bound)
-    std::map<const void*, std::array<const void*, 3>> host_seen_;   // fixed part -> the caches its graphs were captured with
+    std::map<const void*, std::array<const void*, 6>> host_seen_;   // fixed part -> the caches its graphs were captured with
     HostPart host_part() const;
     bool host_open(const HostState& s, int64_t pos, HostConv& c, std::string& err);   // the regions checked, the offsets
     void host_use(const HostConv& c);                      // the members every single-conversation path reads
     bool host_bind_part(const HostState& s, int64_t pos, std::string& err);
     void host_route_clear();                               // a failed route was another request's
     bool host_issue(HostLane& L, const std::vector<HostRow>& rows, int at, int n, bool on_device, std::string& err);
+    // ---- the host's verify windows and the NextN block's drafts (glm_host.cu; host_drafts() on)
+    int host_drafts_ = 0;                                  // host_drafts(): the drafts a window carries at most (0: off)
+    struct HostWinRow {   // one conversation's window under way on a lane
+        uint64_t conv = 0;
+        int64_t pos = 0;
+        int width = 1;
+        std::vector<HostState> parts;   // the row's regions on every part (host_commit replays from their records)
+    };
+    struct HostWin {   // a lane's window under way (host_window .. host_commit)
+        bool busy = false;
+        int width = 1;
+        std::vector<HostWinRow> rows;
+    };
+    struct HostDraftRec {   // a conversation's last window, for its next proposal.  Only its place is kept: the
+                            // window's hx / bak / kin stand in the conversation's fixed part, so the proposal reads
+                            // them from the regions the request carries (a restored chat is served, glm_host.cu)
+        uint64_t conv = 0;
+        int64_t p0 = 0, keep = 0;
+        int width = 1;
+        bool valid = false;
+    };
+    std::vector<HostWin*> host_win_;                       // the head's, one a lane
+    std::map<uint64_t, HostDraftRec> host_draft_;          // the head's: a conversation's last window
+    // the NextN block's draft working buffers (the last part, host_draft_alloc): a draft step's rows and the chain's
+    // hidden state (device) and the cache rows' / draft steps' embeddings (pinned), hd_slots_ slots (host_rows_)
+    float *hd_demb = nullptr, *hd_mh = nullptr, *hd_dh = nullptr, *hd_cemb = nullptr, *hd_demb_h = nullptr;
+    uint8_t* hd_catq = nullptr;
+    int hd_slots_ = 0;
+    // the verify window's working buffers (every part, host_draft_alloc): the rows' residual pairs (device), their
+    // token embeddings and the residual on its way to the next part (pinned), one hop event a row, and the window's
+    // end event - rows_max rows at most, one set a part (host_window runs to completion within its call)
+    float *hw_res = nullptr, *hw_emb_h = nullptr, *hw_hop_h = nullptr;
+    std::vector<cudaEvent_t> hw_ev_hop;
+    cudaEvent_t hw_done = nullptr;
+    bool host_draft_alloc(std::string& err);
+    void host_draft_free();
+    bool host_win_ok(std::string& err) const;              // host_drafts() on, the NextN block loaded, the rows' arena
+    bool host_win_issue(HostWin& W, const std::vector<HostRow>& rows, bool on_device, std::string& err);
+    bool host_win_commit(HostWin& W, std::span<const int> keeps, std::string& err);
     bool host_ready(int64_t end, std::string& err) const {
         if (!host_state_ || (state_ != nullptr && end <= host_cells_)) return true;
         err = state_ == nullptr ? "glm host: no conversation is bound" : "glm host: the call passes the conversation's cells";

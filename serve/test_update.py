@@ -105,7 +105,9 @@ class Pieces(unittest.TestCase):
         self.assertEqual(info["latest"]["summary"], "Saguaro 1.0.18: the small fixes.")
 
     def test_the_version_named_without_git_is_the_version_line(self):
-        u = U.Updater("1.0.17", root=Path(tempfile.mkdtemp()) / "not-checked-out")
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        u = U.Updater("1.0.17", root=root / "not-checked-out")
         self.assertEqual(u.label, "v1.0.17")
         self.assertEqual(u.info()["current_label"], "v1.0.17")
 
@@ -131,6 +133,7 @@ class Updating(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         src = self.tmp / "src"
         src.mkdir()
         sh(src, "init")
@@ -243,6 +246,7 @@ class Channels(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         repo = self.tmp / "repo"
         repo.mkdir()
         sh(repo, "init")
@@ -278,6 +282,7 @@ class BetaChannel(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         src = self.tmp / "src"
         src.mkdir()
         sh(src, "init")
@@ -362,6 +367,7 @@ class EngineStale(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.build = self.tmp / "build"
         self.build.mkdir()
         self.cfg = {"exe": str(self.build / "saguaro-glm")}

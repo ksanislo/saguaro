@@ -6,6 +6,7 @@ on - and what a setup again keeps.  No GPU, no network.
 """
 from pathlib import Path
 import json
+import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -80,7 +81,9 @@ class Gate(unittest.TestCase):
 
     def test_amd_companions(self):
         """A GGUF's pictures and drafting on AMD: the EXL3 repo's files, as on NVIDIA (no AMD-only text-only stop)."""
-        d = Path(tempfile.mkdtemp()) / "MiniMax-M3.1-Flash-Maya-XS"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        d = root / "MiniMax-M3.1-Flash-Maya-XS"
         exl3 = d.parent / maya.MM3_DIR
         (exl3 / "dspark").mkdir(parents=True)
         for n in maya.MM3_VISION_FILES + ("dspark/config.json",):
@@ -212,6 +215,7 @@ class Contexts(unittest.TestCase):
 class Config(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.pack = self.root / "MM" / "maya-mm3"
         self.pack.mkdir(parents=True)
         (self.pack / "mm3.txt").write_text("hidden_size 6144\nmax_position_embeddings 1048576\n"
@@ -359,6 +363,7 @@ class Reserve(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.pack = self.root / "MM" / "maya-mm3"
         self.pack.mkdir(parents=True)
         (self.pack / "mm3.txt").write_text("hidden_size 6144\nmax_position_embeddings 1048576\n")

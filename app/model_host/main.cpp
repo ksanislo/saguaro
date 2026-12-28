@@ -36,8 +36,32 @@ static void open_queues(int dev) {
 #include <string>
 
 int main(int argc, char** argv) {
-#if defined(SAGUARO_QFN_HOST_ENGINE)   // (serve/qfn_host.py looks for this line in the program: it serves Qwen's configs)
-    if (argc == 2 && std::string(argv[1]) == "--engines") return std::puts("saguaro-model: carries the QFN engine") < 0;
+#if defined(SAGUARO_QFN_HOST_ENGINE) || defined(SAGUARO_HOST_LING) || defined(SAGUARO_HOST_GLM) \
+    || defined(SAGUARO_HOST_DS4) || defined(SAGUARO_HOST_HY4) || defined(SAGUARO_HOST_MM3)
+    // (serve/qfn_host.py, serve/families/ling.py and serve/families/{glm,ds4,hy4,mm3}.py look for these lines in
+    //  the program - they read the file, they never run it; --engines is for a person asking what this build carries)
+    if (argc == 2 && std::string(argv[1]) == "--engines") {
+        int bad = 0;
+#if defined(SAGUARO_QFN_HOST_ENGINE)   // (it serves Qwen's configs)
+        bad |= std::puts("saguaro-model: carries the QFN engine") < 0;
+#endif
+#if defined(SAGUARO_HOST_LING)   // (models/ling over src/ling's engine: it serves Ling-3.2-air's configs)
+        bad |= std::puts("saguaro-model: carries the Ling family") < 0;
+#endif
+#if defined(SAGUARO_HOST_GLM)    // (models/glm over src/core's engine: it serves GLM-5.3-Flash's configs)
+        bad |= std::puts("saguaro-model: carries the GLM family") < 0;
+#endif
+#if defined(SAGUARO_HOST_DS4)    // (models/ds4 over src/ds4's engine: it serves DeepSeek-V4.1-Flash's configs)
+        bad |= std::puts("saguaro-model: carries the DeepSeek family") < 0;
+#endif
+#if defined(SAGUARO_HOST_HY4)    // (models/hy4 over src/hy4's engine: it serves Hy4-Flash's configs)
+        bad |= std::puts("saguaro-model: carries the Hy4 family") < 0;
+#endif
+#if defined(SAGUARO_HOST_MM3)    // (models/mm3 over src/mm3's engine: it serves MiniMax-M3.1-Flash's configs)
+        bad |= std::puts("saguaro-model: carries the MiniMax family") < 0;
+#endif
+        return bad;
+    }
 #endif
 #if !defined(SAGUARO_GPU_METAL)   // (no Metal kernels: its CPU ones cannot read the GPU's addresses)
     nemochonk::model::register_nemochonk();

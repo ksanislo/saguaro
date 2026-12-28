@@ -27,9 +27,38 @@ namespace saguaro::model::ik2 {
 
 inline constexpr const char* kFamily = "ik2";
 inline constexpr int kChunk = 2048;          // the engine's --chunk default
-inline constexpr int kPartsPerMember = 3;    // kv_global, kv_ring, conv_hist
+inline constexpr int kPartsPerMember = 5;    // kv_global, kv_ring, conv_hist, draft_rec, draft_meta
+inline constexpr int kDraftRecConvs = 4;     // the verify window's records: every visit's k, v, attn and mlp convs
+inline constexpr int kDraftRecOld = 3;       // rec_old: the conv history's rows before the window
+inline constexpr int kDraftRecX = 8;         // rec_x: the window's inputs (the block path's kBlock, ik2_draft.hpp)
 inline constexpr uint64_t kRamHeadroom = 2ull << 30;   // the RAM left to the system beside the experts
 inline constexpr uint64_t kReserve = 3ull << 29;   // the room the engine keeps beside weights at load (ik2_main.cu)
+
+// (ik2-pictures-144: the picture reader's VRAM while it encodes - the T4 measurement docs/INKLING2.md's section 10
+// keeps ("The encoder measures 1.29 GB on a T4 (4,096 image tokens; once, kept in vision-memory.json)"), booked as
+// 1290 MiB.  The planner counts it in must(d) (D-031) and the broker lends it while an encode runs; between encodes
+// nothing stands (Q9).  The reader's own input cap is 4,096 image tokens (tools/vision/inkling2v_patch.py's
+// set_limit_image_tokens(1, 4096)) - the seat's tokens_per_picture, the worst case the loan is sized against.)
+inline constexpr uint64_t kVisionLoan = 1290ull << 20;
+inline constexpr int kPictureTokens = 4096;
+
+// (ik2-drive: SAGUARO_IK2_HOST_DRIVE, OFF until measured - the family and the engine read it alike: the experts the
+// RAM does not hold are read from the pack file, a give-way returns the store's RAM, and the cache path - every
+// expert copy issued by the host - serves them.  With it off everything is as before this unit.)
+inline bool host_drive() {
+    const char* v = std::getenv("SAGUARO_IK2_HOST_DRIVE");
+    return v && *v && std::atoi(v) != 0;
+}
+// The drive's read cache: whole slots of the largest expert's size (SAGUARO_IK2_DRIVE_SLOTS of them, 8 by default).
+// What the plan books beside the store (Placement::expert_file_bytes).
+inline constexpr uint64_t kDriveSlotsDefault = 8;
+inline uint64_t drive_slots() {
+    const char* v = std::getenv("SAGUARO_IK2_DRIVE_SLOTS");
+    const long long n = v && *v ? std::atoll(v) : 0;
+    return n > 0 ? (uint64_t) n : kDriveSlotsDefault;
+}
+// The staging's bytes the plan books: the slots x the largest expert in whole pages (file_slot_bytes' own rounding).
+inline uint64_t drive_cache_bytes(uint64_t expert_max) { return drive_slots() * ((expert_max + 4095) / 4096 * 4096); }
 
 struct Geometry {
     ::ik2::metal::Ik2Config c;
@@ -118,9 +147,37 @@ inline int kv_value_bytes() {
 inline int64_t context_of(const ModelConfig& cfg, const Geometry& g) {
     return cfg.max_context > 0 ? cfg.max_context : g.trained_context;
 }
+// The cells at the load (ik2-give, unit 3 step 1): the conversations' first state size - the host's plan books
+// them at `--cells`, else the ceiling's 4096 (host_main.cpp's cells0).  The family does not see `--cells`, so it
+// takes the default; a host run with a different `--cells` books a keep_now above or below the truth, and the
+// give-way covers the difference (it gives down to its floor and takes back to the load's size).
+inline int64_t load_cells(int64_t ctx) {
+    return std::min<int64_t>(ctx > 0 ? ctx : 0, 4096);
+}
 inline int64_t ring_rows(const Geometry& g, int64_t ctx) {
     return std::min<int64_t>(ctx, g.c.window + kChunk);
 }
+
+// The verify window's conv records' bytes, a member's (docs/design/IK2-ON-HOST.md unit 2): every visit's four convs'
+// rec_old ([kDraftRecOld][C']) and rec_x ([kDraftRecX][C']) - the engine's block path (ik2_main.cu's conv_block)
+// writes them and block_rollback reads them to undo a partly accepted window. Two convs of KD (k, v) and two of C
+// (attn, mlp) a visit, the engine's cc = {KD, KD, C, C}.
+inline uint64_t draft_rec_bytes(const Geometry& g, int tp) {
+    const uint64_t KD = (uint64_t) (g.c.KV / tp) * g.c.D, C = g.c.C;
+    return (uint64_t) g.c.n_visit * (uint64_t) (kDraftRecOld + kDraftRecX) * (2 * KD + 2 * C) * 4;
+}
+
+// The conversation's verify-window position: the draft_meta part's bytes, host memory the family reads and writes
+// directly (NemoChonk keeps its window's base and count the same way, nc_state.hpp's Meta). win_base the last window's
+// first position (-1: no window), win_n its width; a call whose position falls inside the window continues it and the
+// engine rolls the convs back through it (ik2_host.hpp's window()).
+struct DraftMeta {
+    int64_t win_base = -1;
+    int32_t win_n = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(DraftMeta) == 16, "draft_meta is 16 bytes");
+inline constexpr uint64_t kDraftMetaBytes = sizeof(DraftMeta);
 
 // The cards: one, or a pair as tensor parallel. Empty `why`: `tp` is the width.
 inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp) {
@@ -170,6 +227,8 @@ inline uint64_t pinned_bytes(const Geometry& g) {
     return 56 * S + 8 * T + (T + 8) * c.C * 4 + 4ull * c.n_rows + 4 * 8192 + 4 * (2 + 2 * 4096) + 76 * ((uint64_t) c.E + rg / 8) + 16 * rg;
 }
 
+inline constexpr double kRoomMb = 256.0;   // SAGUARO_IK2_ROOM_MB's default on the host (ik2_main.cu room_mb)
+
 // What a card short of its experts holds beside its cache: the fetch stage (an expert a pick, for every slot size: the
 // looped core's and a larger one of the other layers, else each size there is), the cache's tables, and the room the
 // engine leaves free on this path (SAGUARO_IK2_ROOM_MB).
@@ -186,7 +245,7 @@ inline uint64_t offload_bytes(const Geometry& g) {
     std::sort(sizes.begin(), sizes.end());
     sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
     const uint64_t n = (uint64_t) std::max<int64_t>(c.K, (int64_t) env("SAGUARO_IK2_STAGE", c.K));
-    uint64_t b = (uint64_t) std::max(0.0, env("SAGUARO_IK2_ROOM_MB", 1024.0)) << 20;
+    uint64_t b = (uint64_t) std::max(0.0, env("SAGUARO_IK2_ROOM_MB", kRoomMb)) << 20;
     for (uint64_t s : sizes) b += n * (s + 8) + (2ull << 20);
     return b + 32 * (uint64_t) (c.n_layer * c.E);
 }
@@ -223,7 +282,12 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     // What the host path does today; the engine's own modes not here yet are in docs/design/IK2-ON-HOST.md.
     s.caps.layer_pause = false;
     s.caps.parallel = {ParallelMode::tp};
+    // The DSpark drafter the family can serve (ik2_spark.hpp), where the config names a drafter pack; the engine's
+    // own fit is a second refusal (it leaves the drafter out where it does not fit, and says so). The prompt lookup
+    // is never declared here: model.hpp's DraftKind note (runtime-provided, not a family's declaration).
+    if (!cfg.mtp_pack.empty()) s.caps.drafts = {DraftKind::dspark};
     s.det = DeterminismClass::E1;
+    s.point_every = 16384;   // (Qwen's grid, qfn_spec.hpp: also what a closed thinking or an edited turn goes back to)
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
         if (row.family == std::string_view(kFamily)) s.answer_reserve = row.cells;
     s.must.push_back({"dense", g.dense_bytes, g.dense_quant, LayerRange{0, c.n_layer}});
@@ -252,8 +316,26 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
             s.state.push_back(q);
         };
         part("kv_global", 2 * (uint64_t) g.n_full * KD * el, 0, 2 * g.n_full);
-        part("kv_ring", 0, 2 * (uint64_t) g.n_slide * (uint64_t) ring_rows(g, ctx) * KD * el, 1);
+        part("kv_ring", 0, 2 * (uint64_t) g.n_slide * (uint64_t) ring_rows(g, ctx) * KD * el, 2 * g.n_slide);
+        s.state.back().ring = ring_rows(g, ctx);   // (a checkpoint keeps the window's rows, and a draft window's more)
+        s.state.back().ring_live = std::min<int64_t>(ring_rows(g, ctx), g.c.window + 64);
         part("conv_hist", 0, (uint64_t) c.n_visit * 3 * (2 * KD + 2 * (uint64_t) c.C) * 4, 1);
+        // the verify window's records and position (docs/design/IK2-ON-HOST.md unit 2): draft_rec the block path's
+        // conv records (VRAM, the engine reads and writes them), draft_meta the window's position (host memory, the
+        // family reads and writes it). Declared either way (DRAFT-3: the drafter's parts are in the layout); a
+        // conversation that never drafts leaves them at their start.
+        part("draft_rec", 0, draft_rec_bytes(g, tp), 1);
+        {
+            StatePart q;
+            q.name = "draft_meta" + at;
+            q.tiers = Tier::host;
+            q.bytes_per_cell = 0;
+            q.fixed_bytes = kDraftMetaBytes;
+            q.blocks = 1;
+            q.layers = LayerRange{0, c.n_layer};
+            q.dev = -1;   // host memory
+            s.state.push_back(q);
+        }
         if (!why.empty()) continue;
         DevicePlace d;
         d.dev = m;
@@ -274,10 +356,27 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     if (why.empty() && tp == 1) {   // (a card that cannot hold them all reads the others from RAM, which then holds every one)
         p.expert_ram_bytes = g.expert_bytes + (uint64_t) (c.n_layer * c.E) * 4096;   // (each in whole pages)
         p.expert_ram_whole = true;
-        p.expert_ram_must = true;   // (nothing here reads the drive)
+        // (ik2-drive: with SAGUARO_IK2_HOST_DRIVE on a smaller grant is a plan - the store takes what the RAM and the
+        // grant hold and the rest stays on the drive, read through miss(); the staging the drive's reads land in is
+        // booked beside the store (expert_file_bytes), as NemoChonk's read cache is, nc_spec.hpp:208)
+        p.expert_ram_must = !host_drive();
+        if (host_drive()) p.expert_file_bytes = drive_cache_bytes(g.expert_max);
     }
     s.placement = p;
     for (DevicePlace& d : s.placement->devices) d.host_bytes += pinned_bytes(g);
+    // (ik2-pictures-144: the picture reader (ik2_tower.hpp), an external program on the first card - the QFN
+    // shape (qfn_spec.hpp:519): the vision fact where the config names the mmproj, the loan the planner counts
+    // (kVisionLoan, the T4 measurement) and the seat's worst case (kPictureTokens).  No mmproj: no fact - the
+    // host's picture_facts (host_plan.hpp:243) drops it and the family serves text only.)
+    if (!cfg.mmproj.empty()) {
+        VisionSpec v;
+        v.peak_bytes = kVisionLoan;
+        v.tokens_per_picture = kPictureTokens;
+        v.served = true;
+        v.on_card = true;
+        s.vision = v;
+        s.caps.images = true;
+    }
     return s;
 }
 

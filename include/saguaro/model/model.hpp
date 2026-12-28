@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -54,8 +55,11 @@ struct Status {
 enum class ParallelMode : uint8_t { layer_split, tp, ep, cpu_lane };
 
 // The drafter kinds a family implements (ARCH 3: mtp, dspark, dflash; lookup/suffix are runtime-provided,
-// never a family's declaration).
-enum class DraftKind : uint8_t { mtp, dspark, dflash };
+// never a family's declaration). `lookup` names the runtime's prompt-lookup / suffix drafter: a family may
+// wire one from the runtime's SuffixDrafter (include/saguaro/spec/suffix_drafter.hpp - CPU, no weights) and
+// its kind() says lookup, but a family never declares it in Caps::drafts: it is not a neural head that
+// lives with the model (ik2-draft-144's step 2 settled it this way - the enum had no honest member for it).
+enum class DraftKind : uint8_t { mtp, dspark, dflash, lookup };
 
 // The tiers a state part may live on (ARCH 3's StatePart.tiers: vram | host | both).
 enum class Tier : uint8_t { vram, host, both };
@@ -122,6 +126,10 @@ struct StatePart {
     // The region grows where it is, the runs at PartRegion::stride(), and its addresses serve the next conversation when
     // this one leaves: what a family captured over them stays valid.  (Where the memory cannot: it moves, as others'.)
     bool in_place = false;
+    // A fixed part that is a ring of `ring` rows a run (`blocks` runs of fixed_bytes / blocks bytes), position p's row at
+    // p % ring: of a conversation at position n only the last min(n, ring_live) rows count, and only they are copied for a
+    // checkpoint, a park or a file (run by run, the oldest first).  0: the part's bytes are kept whole.
+    int64_t ring = 0, ring_live = 0;
 };
 
 // ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from
@@ -221,6 +229,8 @@ struct VisionSpec {
     int tokens_per_picture = 1;
     bool served = false;    // Model::tower() encodes them; false: the pack only carries a tower
     bool on_card = false;   // the tower computes on a card: only then its peak is a loan of VRAM
+    bool in_pack = false;   // the tower is the pack's own (no mmproj file): the host serves it without one
+                            // (mm3's, mm3-pictures-144 unit 4 - picture_facts keeps the fact for it)
 };
 
 // ---- the step's shapes (ARCH 3's SeqView / Step / StepOut; section 3.1's window) ------------------------
@@ -671,6 +681,8 @@ public:
     // The RAM the experts' copies hold once bind() has returned, for a family whose copies stay as they are from then on
     // (-1: they may still grow, or are not counted: all of ModelConfig::expert_ram_bytes is theirs).
     virtual int64_t expert_ram_held() const { return -1; }
+    /// True: that store notes its bytes on BindInput::ram's ledger itself (the host does not add them again).
+    virtual bool expert_ram_noted() const { return false; }
     // ... and beside them the drive's read cache (the RAM ledger's line).
     virtual uint64_t expert_cache_held() const { return 0; }
 };
@@ -719,6 +731,10 @@ struct ModelConfig {
     bool wide_read = true;        // the wide read's buffers, where the family has one (DevicePlace::read_bytes)
     bool lookup = false;          // prompt-lookup drafting
     bool vision = true;           // the vision tower, when the pack has one
+    // A family's own settings, named by the family (docs/design/MM3-ON-HOST.md's item 2: mm3's "chunk",
+    // "staging", "profile" and "profile_out" - the settings the family reads at the load).  The host fills them
+    // from its config (the serve/ switch-over); empty: the family reads its own environment, as before.
+    std::map<std::string, std::string> settings;
 };
 
 using DescribeFn = ModelSpec (*)(const ModelConfig&);

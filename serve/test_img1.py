@@ -2,6 +2,7 @@
 
     python -m unittest serve.test_img1 -v
 """
+import shutil
 import struct
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ class Pic:
 class Blob(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def test_round_trip(self):
         a, b = Pic(2, 3, b"\x01" * 18), Pic(4, 1, b"\x02" * 12)

@@ -93,6 +93,8 @@ def _die_with_parent(parent: int, then=None):
 
 # ---------------------------------------------------------------------------------------- the portable watcher
 
+_Popen = subprocess.Popen   # (its own name: a test that puts a fake engine behind subprocess.Popen must not get the watcher too -
+                            # the fake never ends, and 146 of them were left on a Mac after three days of test runs)
 _WATCHER = r'''
 import os, signal, subprocess, sys, time
 pid, token = int(sys.argv[1]), sys.argv[2]
@@ -146,9 +148,9 @@ def _start_token(pid: int) -> str:
 
 def _watch(child: subprocess.Popen) -> None:
     try:
-        watcher = subprocess.Popen([sys.executable, "-S", "-c", _WATCHER, str(child.pid), _start_token(child.pid)],
-                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   close_fds=True, start_new_session=True)
+        watcher = _Popen([sys.executable, "-S", "-c", _WATCHER, str(child.pid), _start_token(child.pid)],
+                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, start_new_session=True)
     except OSError:
         return
     with _watchers_lock:

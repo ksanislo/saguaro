@@ -1205,7 +1205,13 @@ struct Model::Impl {
     std::vector<std::pair<uint8_t*, size_t>> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node, mapped + registered)
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
+    cudaEvent_t feed_ev = nullptr;   // (mm3-joined-144 step 1: the taps buffer is the engine's - recorded after each
+                                     //  draft feed, so the next forward's tap rows wait for the feed that reads them)
+    bool feed_pending = false;       // the last feed is still in flight (its event not yet waited on)
+    std::vector<int> tap_devs;       // the devices holding a tap layer (their streams write the taps buffer)
     double draft_plan = 0.0;         // plan_memory's room for it (bytes: the draft, its taps, a margin)
+    bool draft_failed_ = false;      // (Options::host_kv) the draft's context feed failed on this conversation: log once,
+                                     // decode without drafts from here on (a drafter error never ends an answer)
     int last_done = 0;               // the last forward's tokens in the cache
     int chunk_run = 0;               // (the prefill calibration: a forward's chunk, at most o.chunk - 0: o.chunk)
     int run_chunk() const { return chunk_run > 0 ? std::min(chunk_run, o.chunk) : o.chunk; }
@@ -1351,6 +1357,7 @@ struct Model::Impl {
                          st.help_experts, st.cpu_experts);
         graphs_clear();
         for (cudaEvent_t e : pf.ev) cudaEventDestroy(e);
+        if (feed_ev) cudaEventDestroy(feed_ev);
         for (Dev& d : D)
             for (vmm::Range& r : d.kgr)
                 if (r.base) {
@@ -2139,7 +2146,7 @@ struct Model::Impl {
         // 0.13 GB at --chunk 1024, 0.5 GB at 4096); a draft geometry the pack does not give: 3 GB
         draft_plan = 0.0;
         if (o.dspark) {
-            const size_t db = Draft::plan_bytes(pk, o.chunk);
+            const size_t db = Draft::plan_bytes(pk, o.chunk, o.host_kv);   // (host_kv returns above: the ring is on the device here)
             const size_t taps = pk.ints("dspark.dspark_target_layer_ids").size() * (size_t) o.chunk * (size_t) g.dim * 4;
             draft_plan = db > 0 ? (double) (db + taps) + 0.1 * GB : 3.0 * GB;
         }
@@ -2247,7 +2254,10 @@ struct Model::Impl {
         turbo_on.assign((size_t) o.seqs, 0);   // PLAN-turbo-live: every conversation starts exact (set_turbo moves it)
         if (o.seqs > 1) {   // (--parallel: one conversation's machinery left out, each with a NOTE)
             const std::string par = "--parallel " + std::to_string(o.seqs) + ": ";
-            if (o.dspark) {
+            // (the model host, Options::host_kv: each conversation carries its own ring as a state part and the
+            // draft binds it per call, so several conversations draft together - the old program's single shared
+            // ring is what this refusal was for)
+            if (o.dspark && !o.host_kv) {
                 o.dspark = false;
                 info.push_back("NOTE: " + par + "no DSpark draft - the conversations decode together without it");
             }
@@ -2274,8 +2284,10 @@ struct Model::Impl {
         }
         gguf = is_gguf(pk);
         if (o.host_kv) {
-            if (o.dspark || o.kv_resident > 0 || ic_rows() < o.max_ctx) {
-                err = "the model host's conversations: no DSpark draft, KV streaming or SAGUARO_MM3_IC_STREAM";
+            // (the DSpark draft rides here now: each conversation's ring is a state part the draft binds per call,
+            // so it is not the KV-streaming / IC_STREAM exclusion it was)
+            if (o.kv_resident > 0 || ic_rows() < o.max_ctx) {
+                err = "the model host's conversations: no KV streaming or SAGUARO_MM3_IC_STREAM";
                 return false;
             }
             info.push_back("conversations in the model host's memory");
@@ -2728,7 +2740,7 @@ struct Model::Impl {
                         dst[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // (round to nearest even)
                     }
                 });
-            if (!draftm->load(pk, hd.id, hd.s, hd.blas, &head, (const uint16_t*) pk.data(*et), o.chunk, err))
+            if (!draftm->load(pk, hd.id, hd.s, hd.blas, &head, (const uint16_t*) pk.data(*et), o.chunk, o.host_kv, err))
                 return false;
             const auto& tl = draftm->geo().taps;
             for (size_t j = 0; j < tl.size(); ++j) {
@@ -2738,6 +2750,13 @@ struct Model::Impl {
                 }
                 tap_of[(size_t) tl[j]] = (int) j;
             }
+            // (mm3-joined-144 step 1: the taps buffer's writers - every device holding a tap layer.  The next forward
+            // writes them while the previous forward's feed may still read them on the head's stream; the feed's event
+            // orders that, see feed_pending at the top of chunk_.)
+            CK(cudaEventCreateWithFlags(&feed_ev, cudaEventDisableTiming));
+            for (size_t li = 0; li < g.n_layers; ++li)
+                if (tap_of[li] >= 0 && std::find(tap_devs.begin(), tap_devs.end(), L[li].dev) == tap_devs.end())
+                    tap_devs.push_back(L[li].dev);
             acat = kADraft;
             const bool tok = dalloc(hd.id, taps, tl.size() * (size_t) o.chunk * g.dim, err);
             acat = kAAct;
@@ -2745,8 +2764,13 @@ struct Model::Impl {
             info.push_back("DSpark draft: " + std::to_string(draftm->bytes() >> 20) + " MB on CUDA" +
                            std::to_string(hd.id) + ", block " + std::to_string(draftm->geo().block) + ", taps " +
                            std::to_string(tl.size()));
+            if (o.host_kv)
+                info.push_back("DSpark ring: in each conversation's state part, bound per call (not on CUDA" +
+                               std::to_string(hd.id) + ")");
             const double held = (double) draftm->bytes() + (double) (tl.size() * (size_t) o.chunk * g.dim * 4);
-            if (held > draft_plan)   // (Draft::plan_bytes no longer what load() holds: the placement left too little)
+            // (the model host: plan_memory returned above - the family's placement books the draft's bytes on the head
+            // card, so this engine-side "over the placement planned" comparison does not apply here)
+            if (!o.host_kv && held > draft_plan)
                 info.push_back("DSpark draft: " + std::to_string((long long) held >> 20) + " MB with its taps, over the " +
                                std::to_string((long long) draft_plan >> 20) + " MB the placement planned");
         }
@@ -4584,9 +4608,9 @@ struct Model::Impl {
         return true;
     }
 
-    bool chunk(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
+    bool chunk(const int* ids, int T, int pos0, int want, float* logits, bool logits_dev, std::string& err) {
         const double tc = now();
-        const bool ok = chunk_(ids, T, pos0, want, logits, err);
+        const bool ok = chunk_(ids, T, pos0, want, logits, logits_dev, err);
         if (T == 1) st.t_token += now() - tc;
         if (pf.on) {
             if (ok) pcollect(T == 1 ? 0 : T <= kWin && o.fast_decode ? 1 : 2, T, now() - tc);
@@ -4781,11 +4805,20 @@ struct Model::Impl {
         return true;
     }
 
-    bool chunk_(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
+    bool chunk_(const int* ids, int T, int pos0, int want, float* logits, bool logits_dev, std::string& err) {
         ++fwd;
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
             refresh_slots(d);
+        }
+        if (feed_pending) {   // (mm3-joined-144 step 1: the taps buffer is the engine's - the rows this forward's tap
+                              // layers write wait for the previous forward's draft feed, which reads them on the head's
+                              // stream (recorded at the feed, fed here on each tap device's stream))
+            for (int di : tap_devs) {
+                CK(cudaSetDevice(D[(size_t) di].id));
+                CK(cudaStreamWaitEvent(D[(size_t) di].s, feed_ev, 0));
+            }
+            feed_pending = false;
         }
         const bool rows = !rseq.empty();   // (forward_rows: row t is sequence rseq[t]'s token at rpos[t])
         cur_pos = rows ? *std::max_element(rpos.begin(), rpos.end()) : pos0 + T - 1;
@@ -4888,20 +4921,30 @@ struct Model::Impl {
         if (want > 0) {
             Dev& hd = D[(size_t) head_dev];
             CK(cudaSetDevice(hd.id));
+            // (mm3-joined-144 step 4, unit 8: SAGUARO_MM3_DEV_LOGITS - the window is the head card's (the host puts
+            // it there and its picker runs there), so the copy stays card to card and the all-device sync below
+            // orders it before the call returns; host memory as before: the pinned staging buffer, a sync, the
+            // host's memcpy.  The same shape hy4's unit 2 gave its head_tail.)
+            const cudaMemcpyKind kind = logits_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
             if (fast_head) {
                 pmark(hd, kPHead);
-                CK(cudaMemcpyAsync(hd.lg_h, hd.lg, (size_t) want * g.vocab * 4, cudaMemcpyDeviceToHost, hd.s));
-                CK(cudaStreamSynchronize(hd.s));
-                std::memcpy(logits, hd.lg_h, (size_t) want * g.vocab * 4);
+                CK(cudaMemcpyAsync(logits_dev ? logits : (void*) hd.lg_h, hd.lg, (size_t) want * g.vocab * 4, kind, hd.s));
+                if (!logits_dev) {
+                    CK(cudaStreamSynchronize(hd.s));
+                    std::memcpy(logits, hd.lg_h, (size_t) want * g.vocab * 4);
+                }
                 want = 0;
             }
             // the head's output kHeadRows rows at a time
             for (int r0 = 0; r0 < want; r0 += kHeadRows) {
                 const int nr = std::min<int>(kHeadRows, want - r0);
                 x3::gemm_rows(head, hd.xn16 + (size_t) r0 * g.dim, g.dim, nr, hd.lg, g.vocab, 0.0f, hd.s);
-                CK(cudaMemcpyAsync(hd.lg_h, hd.lg, (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, hd.s));
-                CK(cudaStreamSynchronize(hd.s));
-                std::memcpy(logits + (size_t) r0 * g.vocab, hd.lg_h, (size_t) nr * g.vocab * 4);
+                CK(cudaMemcpyAsync(logits_dev ? logits + (size_t) r0 * g.vocab : (void*) hd.lg_h, hd.lg,
+                                   (size_t) nr * g.vocab * 4, kind, hd.s));
+                if (!logits_dev) {
+                    CK(cudaStreamSynchronize(hd.s));
+                    std::memcpy(logits + (size_t) r0 * g.vocab, hd.lg_h, (size_t) nr * g.vocab * 4);
+                }
             }
             if (want > 0) pmark(hd, kPHead);
         }
@@ -4921,7 +4964,24 @@ struct Model::Impl {
             }
         if (draftm && !rows) {
             CK(cudaSetDevice(D[(size_t) head_dev].id));
-            if (!draftm->context(taps, T, pos0, err)) return false;
+            const bool fed = draftm->context(taps, T, pos0, err);
+            // (mm3-joined-144 step 1: recorded whether the feed succeeded or not - it may have enqueued reads of the
+            // taps on the head's stream before failing, and those reads are what the next forward's tap rows wait for)
+            CK(cudaEventRecord(feed_ev, D[(size_t) head_dev].s));
+            feed_pending = true;
+            if (!fed) {
+                // (the model host, Options::host_kv: a drafter error never ends an answer - the target's own forward
+                // is done and valid, so log once and decode without drafts from here on; the next load turns it on)
+                if (o.host_kv) {
+                    if (!draft_failed_) {
+                        std::fprintf(stderr, "mm3: the DSpark draft's context feed failed (%s); decoding without drafts\n",
+                                     err.c_str());
+                        draft_failed_ = true;
+                    }
+                    return true;
+                }
+                return false;
+            }
             pmark(D[(size_t) head_dev], kPDraft);
         }
         return true;
@@ -5659,6 +5719,11 @@ const VisionGeo* Model::vision() const {
     return p->vis ? &p->vis->geo() : nullptr;
 }
 
+Vision* Model::vision_tower() {
+    if (tpe) return nullptr;   // (the tp path's tower: the host's seat does not use it - mm3-pictures-144 unit 4)
+    return p->vis.get();
+}
+
 bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err) {
     if (tpe) return tpe->encode_image(rgb, width, height, rows, err);
     if (!p->vis) {
@@ -5700,6 +5765,26 @@ bool Model::draft_sampled(int anchor, int pos, int n, const DraftSampling& ds, c
     return p->draftm->propose_sampled(anchor, pos, n, sa, u, drafts, conf, q, err);
 }
 
+bool Model::bind_draft_ring(void* base, size_t bytes, std::string& err) {
+    if (tpe) return false;   // (no elastic context on the tp path)
+    if (!p->draftm) {
+        err = "no DSpark draft loaded";
+        return false;
+    }
+    cudaSetDevice(p->D[(size_t) p->head_dev].id);
+    return p->draftm->bind_ring(base, bytes, err);
+}
+
+bool Model::draft_failed() const {
+    return tpe ? false : p->draft_failed_;
+}
+
+void Model::settle_draft() {
+    if (tpe || !p->draftm) return;
+    cudaSetDevice(p->D[(size_t) p->head_dev].id);
+    cudaStreamSynchronize(p->D[(size_t) p->head_dev].s);   // (the context feed is enqueued after the all-device sync)
+}
+
 bool Model::save_profile(const std::string& path, std::string& err) const {
     if (tpe) return tpe->save_profile(path, err);
     // (the host-free layers' routings were counted on their GPUs: added in)
@@ -5724,8 +5809,14 @@ bool Model::save_profile(const std::string& path, std::string& err) const {
     return true;
 }
 
-bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err) {
-    if (tpe) return tpe->forward(ids, n, pos0, want, logits_out, err);
+bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err, bool logits_dev) {
+    if (tpe) {
+        if (logits_dev) {   // (mm3-joined-144 step 4: the tensor-parallel path's copies go to the host, as they always did)
+            err = "mm3: a logits window on the card needs one GPU (tensor parallel copies to the host)";
+            return false;
+        }
+        return tpe->forward(ids, n, pos0, want, logits_out, err);
+    }
     p->last_done = 0;
     if (!p->ctx_ensure(p->bound, pos0 + n, true, err)) return false;
     want = std::min(want, n);
@@ -5742,7 +5833,7 @@ bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out
         }
         if (T > 16 && !p->kvg_ensure(pos0 + a + T - 1, err)) return false;
         if (!p->chunk(ids + a, T, pos0 + a, w, w > 0 ? logits_out + (size_t) (w0 - first) * p->g.vocab : nullptr,
-                      err))
+                      logits_dev, err))
             return false;
     }
     p->last_done = n;
@@ -5884,7 +5975,8 @@ void Model::set_turbo(int seq, int drop, int skip) {
     cudaSetDevice(dev0);
 }
 
-bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err) {
+bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err,
+                         bool logits_dev) {
     if (R <= 0) return true;
     if (pipe_busy() > 0) {
         err = "forward_rows: groups in the pipeline (pipe_take them first)";
@@ -5900,7 +5992,7 @@ bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, 
     if (tpe || R == 1 || R > kWin || !p->o.fast_decode) {
         for (int r = 0; r < R; ++r) {
             bind(seq[r]);
-            if (!forward(ids + r, 1, pos[r], 1, logits_out + (size_t) r * vocab(), err)) return false;
+            if (!forward(ids + r, 1, pos[r], 1, logits_out + (size_t) r * vocab(), err, logits_dev)) return false;
         }
         return true;
     }
@@ -5909,7 +6001,7 @@ bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, 
     p->rseq.assign(seq, seq + R);
     p->rpos.assign(pos, pos + R);
     p->last_done = 0;
-    const bool ok = p->chunk(ids, R, 0, R, logits_out, err);
+    const bool ok = p->chunk(ids, R, 0, R, logits_out, logits_dev, err);
     p->rseq.clear();
     p->rpos.clear();
     if (ok) p->last_done = R;

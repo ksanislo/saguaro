@@ -13,12 +13,14 @@
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
 
+#include "mm3_draft_ring.hpp"
 #include "mm3_geo.hpp"
 #include "mm3_gguf_host.hpp"
 #include "mm3_kv_fmt.hpp"
 #include "mm3_model.hpp"
 #include "mm3_pack.hpp"
 #include "mm3_sizes.hpp"
+#include "mm3_vision.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -54,14 +56,34 @@ inline std::shared_ptr<const Shape> read_shape(const std::string& dir, std::stri
     return s;
 }
 
-// What the family takes from the environment until the host has a setting for it: a prompt chunk's tokens
-// (saguaro-mm3's --chunk) and the staging slots a card (--staging).
-inline int env_int(const char* name, int def, int lo, int hi) {
-    const char* v = ::mm3::env(name);
-    return v == nullptr ? def : std::clamp(std::atoi(v), lo, hi);
+// The family's own settings (docs/design/MM3-ON-HOST.md's item 2): the host's config names them
+// (ModelConfig::settings - "chunk", "staging", "profile", "profile_out"); a setting absent or empty there falls
+// back to the family's environment (saguaro-mm3's switches), then the default.  (The serve/ switch-over fills
+// the config; until then the environment answers, as before.)
+inline std::string setting(const ModelConfig& cfg, const char* key, const char* env_name) {
+    const auto it = cfg.settings.find(key);
+    if (it != cfg.settings.end() && !it->second.empty()) return it->second;
+    const char* v = ::mm3::env(env_name);
+    return v == nullptr ? std::string() : std::string(v);
 }
-inline int chunk_tokens() { return env_int("MM3_CHUNK", 1024, 64, 16384); }
-inline int staging_slots() { return env_int("MM3_STAGING", 48, 16, 512); }
+inline int setting_int(const ModelConfig& cfg, const char* key, const char* env_name, int def, int lo, int hi) {
+    const std::string s = setting(cfg, key, env_name);
+    return s.empty() ? def : std::clamp(std::atoi(s.c_str()), lo, hi);
+}
+inline int chunk_tokens(const ModelConfig& cfg) { return setting_int(cfg, "chunk", "MM3_CHUNK", 1024, 64, 16384); }
+inline int staging_slots(const ModelConfig& cfg) { return setting_int(cfg, "staging", "MM3_STAGING", 48, 16, 512); }
+// The learned expert profile (src/mm3's --profile): the file the routings load from and, with "profile_out" set,
+// the file quiet()'s saves them to (atomically, when the routings moved since the last save).
+inline std::string profile_path(const ModelConfig& cfg) { return setting(cfg, "profile", "MM3_PROFILE"); }
+inline std::string profile_out_path(const ModelConfig& cfg) { return setting(cfg, "profile_out", "MM3_PROFILE_OUT"); }
+
+// The DSpark draft's switch (ref/RULES.md: a switch OFF until measured on a card): on only when the host's config asks
+// for drafts (--draft) and the pack carries a DSpark draft this covers, whose ring geometry fills `ring`.  describe()
+// declares the ring's state part and books the draft's bytes with it, bind() loads the engine's draft with it - one
+// gate, so the plan and the load agree.  A pack without the draft: false (the placement says why, by name).
+inline bool draft_switch(const ModelConfig& cfg, const ::mm3::Pack& pk, ::mm3::DraftRing& ring) {
+    return cfg.drafter && cfg.draft > 0 && ::mm3::draft_ring_geometry(pk, ring);
+}
 
 struct Stage {
     int dev = 0;
@@ -157,8 +179,9 @@ inline std::vector<Stage> stages_of(const Shape& s, const ModelConfig& cfg, int6
 inline std::string refusal_of(const ModelConfig& cfg) {
     if (cfg.parallel > kMaxRows)
         return "mm3: at most " + std::to_string(kMaxRows) + " conversations at once (--parallel " + std::to_string(cfg.parallel) + ")";
-    if (cfg.lookup || cfg.draft > 0)
-        return "mm3: drafts are not on the model host yet (" + (cfg.lookup ? std::string("prompt lookup") : "--draft " + std::to_string(cfg.draft)) + ")";
+    // (the DSpark draft is on the model host now - unit 5; prompt lookup is not, and stays refused here)
+    if (cfg.lookup)
+        return "mm3: prompt lookup is not on the model host yet";
     if (cfg.tp > 1) return "mm3: tensor parallel is not on the model host yet";
     if (!cfg.layout.empty() && cfg.layout != "layer-split") return "mm3: no layout '" + cfg.layout + "' (layer-split)";
     if (::mm3::env("MM3_IC_STREAM") != nullptr) return "mm3: SAGUARO_MM3_IC_STREAM is not on the model host";
@@ -173,6 +196,15 @@ inline ModelSpec empty_spec() {
     s.info.family = kFamily;
     s.info.architecture = "minimax-m3";
     return s;
+}
+
+// (mm3-joined-144 step 4, unit 8, SAGUARO_MM3_DEV_LOGITS=1) The logits window stays on the head's card: the
+// placement says so, the host puts its window (and its picker) there, and the engine's copy stays card to card
+// (mm3_model.cu's chunk_).  Off until measured on a card: the window in host memory, the picks on the host, as
+// the units before had it - models/hy4's unit 2 (SAGUARO_HY4_DEV_LOGITS), the same shape.
+inline bool dev_logits_on() {
+    const char* e = std::getenv("SAGUARO_MM3_DEV_LOGITS");
+    return e != nullptr && std::atoi(e) == 1;
 }
 
 inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
@@ -192,7 +224,8 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
     const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : sh.trained;
     Placement pl;
     pl.layout = "layer-split";
-    pl.logits_dev = -1;   // (the engine reads the head's rows back; the host picks)
+    pl.logits_dev = -1;   // (the engine reads the head's rows back; the host picks - SAGUARO_MM3_DEV_LOGITS=1 below
+                          //  moves the window to the head's card, mm3-joined-144 step 4)
     std::string why = refusal_of(cfg);
     const std::vector<Stage> st = why.empty() ? stages_of(sh, cfg, ctx, why) : std::vector<Stage>{};
     if (!why.empty()) {
@@ -200,7 +233,15 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         s.placement = pl;
         return s;
     }
-    const int T = chunk_tokens(), slots = staging_slots();
+    const int T = chunk_tokens(cfg), slots = staging_slots(cfg);
+    // (unit 5: the DSpark draft - its ring is a state part of its own and its weights and taps are booked on the
+    // head card, one gate (draft_switch) for the declaration here and the load in bind())
+    ::mm3::DraftRing ring;
+    const bool draft_asked = cfg.drafter && cfg.draft > 0;
+    const bool have_ring = draft_switch(cfg, sh.pk, ring);
+    if (draft_asked && !have_ring)
+        pl.notes.push_back("mm3: --draft " + std::to_string(cfg.draft) +
+                           " asked and the pack carries no DSpark draft - serving text only");
     for (size_t i = 0; i < st.size(); ++i) {
         const Stage& x = st[i];
         const bool last = i + 1 == st.size();
@@ -229,6 +270,10 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         }
         s.must.push_back({"dense", d.weight_bytes, sh.pk.str("gguf.dense", "EXL3"), {x.begin, x.end}});
         d.work_bytes = chunk_buffers(sh, T, ctx) + (moe ? (uint64_t) slots * blob : 0) + (last ? 32ull * g.vocab * 4 : 0);
+        // (unit 5: the draft's own bytes - its MXFP8 matrices and its taps buffer - live on the head card, so the
+        // plan books them here; the ring itself is the state part below, which the planner books per conversation)
+        if (last && have_ring)
+            d.work_bytes += ::mm3::draft_plan_bytes(sh.pk, T, true) + ::mm3::draft_taps_bytes(sh.pk, T);
         d.read_bytes = gather_bytes(g, gather_blocks(cfg, ctx, g.blk), ctx);
         d.work_bytes += d.read_bytes;
         d.scratch_bytes = sh.gguf ? ::mm3::gg::scratch_bytes() : (160ull << 20);   // (EXL3: x3::blas_enable's 160 MB)
@@ -258,10 +303,56 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         part("v_scale", (uint64_t) g.n_kv * ::mm3::k::kv_scale_bytes(kKvFmt));
         part("index", (uint64_t) g.ix_dim * 2, Tier::vram);
     }
+    // (mm3-joined-144 step 4, unit 8: SAGUARO_MM3_DEV_LOGITS=1 - the logits window stays on the head's card (the
+    // last stage's, where the head's rows and the draft are); the host puts its window and its picker there and
+    // the engine's copy stays card to card.  Off until measured: host memory, the picks on the host, as before.)
+    if (dev_logits_on() && !st.empty()) {
+        pl.logits_dev = st.back().dev;
+        pl.notes.push_back("the logits window stays on the card " + std::to_string(st.back().dev) +
+                           " (SAGUARO_MM3_DEV_LOGITS=1): the picks run there too");
+    }
+    // (unit 5: the DSpark ring - one fixed state part per conversation on the head card (the last stage), which the
+    // draft binds per call and the store moves whole; the planner books fixed_bytes x rows with it.  layers spans the
+    // model's layers as Hy4's rings do - a fixed part's layers are not read per cell - and blocks is 1: one run.)
+    if (have_ring) {
+        StatePart rp;
+        rp.name = "dspark_ring";
+        rp.tiers = Tier::vram;
+        rp.bytes_per_cell = 0;
+        rp.fixed_bytes = ring.bytes;
+        rp.layers = {0, g.n_layers};
+        rp.dev = st.back().dev;
+        rp.blocks = 1;
+        s.state.push_back(rp);
+        s.caps.drafts = {DraftKind::dspark};
+        pl.notes.push_back("DSpark draft: ring " + std::to_string(ring.bytes >> 20) +
+                           " MB a conversation on card " + std::to_string(st.back().dev) +
+                           ", the draft's weights and taps booked on that card");
+    }
     for (const auto& e : s.experts) pl.expert_ram_bytes += e.bytes_per_expert * (uint64_t) (e.layers.end - e.layers.begin) * (uint64_t) e.n;
     pl.expert_ram_pinned = true;
     pl.notes.push_back("experts past the cards' slots: a pinned pool in RAM and the CPU lane, then the model's files");
     pl.notes.push_back("prompt chunk " + std::to_string(T) + " tokens, " + std::to_string(slots) + " staging slots a card");
+    if (!profile_path(cfg).empty()) pl.notes.push_back("expert profile " + profile_path(cfg) + ": the most routed experts stay in VRAM");
+    // (unit 4: the tower in the pack itself - the host's picture fact: the loan of VRAM an encode takes (the
+    // engine's tower's room, mm3_vision.hpp's figures) and the tokens-per-picture rule the picture step counts.
+    // A pack whose tower's geometry is unexpected serves text only, saying why, by name.)
+    if (::mm3::vision_in_pack(sh.pk)) {
+        ::mm3::VisionGeo vg;
+        std::string verr;
+        if (::mm3::vision_geometry(sh.pk, vg, verr)) {
+            s.caps.images = true;
+            VisionSpec v;
+            v.peak_bytes = ::mm3::vision_room_max(vg);
+            v.tokens_per_picture = (int) ::mm3::vision_tokens_per_picture(vg);
+            v.served = true;   // (the engine's tower encodes: the family's Mm3Tower)
+            v.on_card = true;
+            v.in_pack = true;
+            s.vision = v;
+        } else {
+            pl.notes.push_back("mm3: the pack's vision tower is not served: " + verr);
+        }
+    }
     s.placement = pl;
     return s;
 }
@@ -292,6 +383,9 @@ inline bool layer_caches(const ModelSpec& s, const KvView& kv, int64_t pos, int6
     }
     for (size_t i = 0; i < s.state.size(); ++i) {
         const StatePart& p = s.state[i];
+        // (unit 5: a fixed part - the DSpark ring - is not a per-layer cache: it has no cells to position and the
+        // draft binds it apart, so it is not routed into the layers' caches here)
+        if (p.bytes_per_cell == 0) continue;
         const PartView& v = kv.parts[i];
         const int64_t sp = p.tiers == Tier::both ? split : 0;
         if (v.split != sp || v.vram.base == nullptr || sp + v.vram.cells < cells || v.vram.dev != p.dev ||

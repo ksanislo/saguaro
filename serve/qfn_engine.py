@@ -12,8 +12,10 @@ _TOOLS = str(_P(__file__).resolve().parents[1] / "tools")
 if _TOOLS not in _sys.path:
     _sys.path.append(_TOOLS)   # (calibrate_driver.profile: the machine tuning profile, CFG-6)
 
+import atexit
 import collections
 import base64
+import contextlib
 import hashlib
 import json
 import math
@@ -4141,12 +4143,23 @@ class Vision:
             except OSError:
                 continue                                       # not writable, or no such drive
             if " " not in str(d):
-                return d
+                return Vision._owned(d)
             try:
                 d.rmdir()                                      # just created, so still empty
             except OSError:
                 pass
-        return Path(tempfile.mkdtemp(prefix="saguaro-vision-"))
+        return Vision._owned(Path(tempfile.mkdtemp(prefix="saguaro-vision-")))
+
+    @staticmethod
+    def _owned(d: Path) -> Path:
+        """The folder marked as this engine's (server.py's PICTURE_DIR_PID, so the next server's
+        clean_stale_picture_dirs tells a killed engine's folder from a running one's), and removed when this
+        process ends any way but a signal - shutdown() takes it on the normal way out; a kill -9 leaves it for
+        that sweep (the picture folders' rule, #1180)."""
+        with contextlib.suppress(OSError):
+            (d / ".saguaro-pid").write_text(str(os.getpid()), encoding="ascii")
+        atexit.register(shutil.rmtree, str(d), True)
+        return d
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
         args = self.reader_args(cfg)

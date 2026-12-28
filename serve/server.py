@@ -88,7 +88,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import glimmer, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts)
+from serve.families import glimmer, ik2_vision, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's picture facts)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -219,6 +219,12 @@ import config_names  # noqa: E402  (tools/) the config name family: saguaro-<mod
 import config_values as CV  # noqa: E402  (tools/) where a config keeps its context, answers at once, cards and files
 from serve import host_copies  # noqa: E402  (several engines of one model behind this server)
 from serve import qfn_host  # noqa: E402  (a saguaro-qfn config over the model host)
+from serve.families import ik2 as ik2_host  # noqa: E402  (a saguaro-ik2 config over the model host, unit 9)
+from serve.families import ling as ling_host  # noqa: E402  (a saguaro-ling config over the model host)
+from serve.families import glm as glm_host  # noqa: E402  (a saguaro-glm config over the model host, PLAN-ports-server-144)
+from serve.families import ds4 as ds4_host  # noqa: E402  (a saguaro-ds4 config over the model host)
+from serve.families import hy4 as hy4_host  # noqa: E402  (a saguaro-hy4 config over the model host)
+from serve.families import mm3 as mm3_host  # noqa: E402  (a saguaro-mm3 config over the model host)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -5045,7 +5051,10 @@ class Service:
     def no_live_turbo(self) -> str | None:
         """The model's name when its engine has no live Turbo (NO_LIVE_TURBO by engine, or an engine whose INFO says
         turbo=0: Qwen4's Mac engine), else None."""
-        name = NO_LIVE_TURBO.get(getattr(self, "engine_kind", None))
+        kind = str(getattr(self, "engine_kind", None) or "")
+        name = NO_LIVE_TURBO.get(kind)
+        if name is None and kind.startswith("host:"):
+            name = NO_LIVE_TURBO.get(kind[len("host:"):])   # (a model host's family: Ling-3.2-air's engine has none)
         if name is None and (getattr(getattr(self, "engine", None), "info", None) or {}).get("turbo") == 0:
             name = getattr(self, "model_name_pretty", None) or "this model"
         return name
@@ -7083,8 +7092,12 @@ class Service:
             # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG] and
             # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
             # family's.
+            # (ik2-pictures-144: Inkling 2's pictures ride the same step - its tower is the external reader
+            #  vision-glm behind the host's seat (models/ik2/ik2_tower.hpp), and serve/families/ik2_vision.py
+            #  carries the family's facts: the marker pair, the mmproj's geometry, the span's rule)
             prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
-                    else glimmer if getattr(self.template, "glimmer", False) else nemochonk)
+                    else glimmer if getattr(self.template, "glimmer", False)
+                    else ik2_vision if getattr(self.engine, "family", None) == "ik2" else nemochonk)
             # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
             #  leaves during a decode stops it instead of paying it; prepare_videos checks it between its
             #  videos and inside the decode, and the branch's own check below covers the pictures)
@@ -11746,10 +11759,7 @@ def start_heap_trim() -> threading.Thread | None:
         _heap_trimmer = t
     th = threading.Thread(target=t.run, name="heap-trim", daemon=True)
     th.start()
-    print(f"[saguaro] heap trim is on: malloc_trim(0) every {HEAP_TRIM_EVERY_S:g} s on its own thread "
-          f"(QFN's heap_trim_beside, engines/qfn/include/saguaro_qfn/core/idle_host_ram.hpp:125, as the host "
-          f"ports it at app/model_host/host_ram.hpp:49; QFN's 256 MiB gate dropped - measured flat while RSS "
-          f"grew: the growth is arena tops, which fordblks does not count)", flush=True)
+    print(f"[saguaro] heap trim is on: the server gives freed memory back every {HEAP_TRIM_EVERY_S:g} s", flush=True)
     return th
 
 
@@ -12364,8 +12374,10 @@ def chat_template_path(tpath) -> Path:
 
 
 # A model-host config's "family" -> its MODEL_DEFAULTS row (review F5): one explicit map, no other family's
-# row by fallback.  NemoChonk's row is "mistral5"; a family absent here, or a row absent there, has none.
-HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5"}
+# row by fallback.  NemoChonk's row is "mistral5"; DeepSeek's and MiniMax's rows carry the engines' old names
+# ("deepseek", "minimax"); a family absent here, or a row absent there, has none.
+HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5", "ik2": "ik2", "ling": "ling",
+                     "glm": "glm", "ds4": "deepseek", "hy4": "hy4", "mm3": "minimax"}
 
 
 def host_sampling_defaults(cfg: dict) -> dict:
@@ -13383,6 +13395,28 @@ def main() -> int:
             if unused := cfg.pop("host_ignored"):
                 print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
             atexit.register(Path(cfg["env"][qfn_host.FILE]).unlink, True)
+    # (an old line engine's config over the shared model host: serve/families/host_port.py's Port - the blocks
+    #  were the same but for names, so one loop reads the families' modules (PLAN-ports-server-144).  Each stays
+    #  the default until its card tests pass (the family's DEFAULT_HOST flips it); a layout the host does not run
+    #  yet falls back to the old engine with one log line, unless the family's switch asks for the host.)
+    for host_fam in (ik2_host, ling_host, glm_host, ds4_host, hy4_host, mm3_host):
+        if kind == "line" and host_fam.wanted(cfg):
+            if a.gpu is not None:                           # (the cards of the host's layout, before it is made)
+                cfg["gpu"] = a.gpu
+            try:
+                cfg, why = host_fam.served(cfg, lambda: engine_args(cfg))
+            except ValueError as e:
+                ap.error(f"{e}.  {host_fam.WAY_BACK}")
+            kind = engine_kind(cfg)
+            if why:
+                print(f"[saguaro] {host_fam.PROGRAM} serves this config: {why}", flush=True)
+            else:
+                way_back = host_fam.WAY_BACK
+                print("[saguaro] the model host (saguaro-model) serves this "
+                      f"{host_fam.SHOWN} config; its own way: "
+                      + "; ".join(cfg.pop("host_notes")), flush=True)
+                if unused := cfg.pop("host_ignored"):
+                    print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")

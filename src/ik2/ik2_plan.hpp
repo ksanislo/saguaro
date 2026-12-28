@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 namespace ik2plan {
@@ -197,6 +198,113 @@ inline TakePlan take_plan(const std::vector<uint8_t>& freq, const std::vector<ui
         }
     }
     return tp;
+}
+
+// ---- ik2-give (docs/design/IK2-ON-HOST.md Unit 3, steps 3-5): the offload tier's pools give way to the
+// conversations.  On the hosted offload path every expert the card does not hold has its copy in the RAM store,
+// so a VRAM slot can be given up without a copy back - the next miss fetches the expert again.  Memory leaves
+// the card in whole units (the pool range's, 64 MiB), so a give takes whole units off the pools' ends and the
+// new slot count is the whole slots below the new end; a take commits them back to the pool's load size and the
+// new slots are free (the cache fills them by misses).  The driver calls live in ik2_main.cu's hosted_give /
+// hosted_take; the arithmetic - which pool, how many units, the new n, the floor - is here (step 5: tested on
+// the CPU, never under the floor, whole units, the sum of gives and takes back to the first size).
+
+// One pool as the give / take arithmetic sees it.
+struct GivePool {
+    int n = 0;                 // slots the pool holds now
+    size_t slot_bytes = 0;     // one slot's bytes
+    size_t unit = 0;           // the range's unit - the figure memory leaves in (0: not reclaimable)
+    size_t mapped = 0;         // what stands mapped now (a unit line)
+    size_t first_mapped = 0;   // what stood mapped at the load (a take comes back to it; 0: never reclaimable)
+    int n_first = 0;           // the slots at the load (a take comes back up to it)
+    int floor = 0;             // the slots the pool never drops under (the plan's cache_min_slots, a layer's E)
+};
+
+// One pool's decision: the pool's index, the whole units that move, the new slot count (whole slots below the
+// new end), the new mapped figure, and the bytes the move changes `mapped` by (a give: what falls; a take:
+// what rises - what the driver call really returns, the answer hosted_give / hosted_take give back).
+struct GiveStep {
+    int pool = -1;
+    size_t units = 0;
+    int n_new = 0;
+    size_t mapped_new = 0;
+    size_t delta = 0;
+};
+
+// The give: `want` bytes off the pools' ends.  The pool with the most slots over its floor goes first (the
+// design's "the pool with the most slots over a layer's E first"); a pool gives only while its slots stay at
+// or above its floor, in whole units, and a want above zero always takes at least one unit from the first pool
+// that can (the units are larger than a slot - "a request above zero gives one unit more", and the answer is
+// what was really given).  The steps come in give order; their deltas sum to the bytes returned.
+inline std::vector<GiveStep> tier_give_plan(const std::vector<GivePool>& pools, size_t want) {
+    std::vector<GiveStep> out;
+    if (want == 0) return out;
+    std::vector<int> order(pools.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        const long long sa = (long long) pools[(size_t) a].n - pools[(size_t) a].floor;
+        const long long sb = (long long) pools[(size_t) b].n - pools[(size_t) b].floor;
+        if (sa != sb) return sa > sb;
+        return a < b;
+    });
+    size_t left = want;
+    for (int i : order) {
+        if (left == 0) break;
+        const GivePool& P = pools[(size_t) i];
+        if (P.n <= P.floor || P.unit == 0 || P.slot_bytes == 0 || P.mapped == 0) continue;
+        // (the most units this pool can give and stay at its floor: the floor-th slot must lie wholly below
+        //  the new end, so mapped - k * unit >= floor * slot_bytes)
+        const size_t floor_b = (size_t) P.floor * P.slot_bytes;
+        if (P.mapped <= floor_b) continue;
+        const size_t k_max = (P.mapped - floor_b) / P.unit;
+        size_t k = (left + P.unit - 1) / P.unit;   // (whole units, the want rounded up: one unit more at least)
+        if (k > k_max) k = k_max;
+        if (k == 0) continue;
+        GiveStep st;
+        st.pool = i;
+        st.units = k;
+        st.mapped_new = P.mapped - k * P.unit;
+        st.n_new = (int) std::min<size_t>((size_t) P.n, st.mapped_new / P.slot_bytes);
+        st.delta = k * P.unit;
+        left -= st.delta;
+        out.push_back(st);
+    }
+    return out;
+}
+
+// The take: `want` bytes committed back, the same order, each pool up to its load's mapped size (first_mapped)
+// - never past it.  The new slots are free (the cache fills them by misses); the slots come back up to the
+// pool's load count (n_first).  A pool at or above its first size gives the take nothing.
+inline std::vector<GiveStep> tier_take_plan(const std::vector<GivePool>& pools, size_t want) {
+    std::vector<GiveStep> out;
+    if (want == 0) return out;
+    std::vector<int> order(pools.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        const long long sa = (long long) pools[(size_t) a].n - pools[(size_t) a].floor;
+        const long long sb = (long long) pools[(size_t) b].n - pools[(size_t) b].floor;
+        if (sa != sb) return sa > sb;
+        return a < b;
+    });
+    size_t left = want;
+    for (int i : order) {
+        if (left == 0) break;
+        const GivePool& P = pools[(size_t) i];
+        if (P.unit == 0 || P.slot_bytes == 0 || P.first_mapped == 0 || P.mapped >= P.first_mapped) continue;
+        const size_t k_max = (P.first_mapped - P.mapped) / P.unit;
+        size_t k = (left + P.unit - 1) / P.unit;
+        if (k > k_max) k = k_max;
+        if (k == 0) continue;
+        GiveStep st;
+        st.pool = i;
+        st.units = k;
+        st.mapped_new = P.mapped + k * P.unit;
+        st.n_new = (int) std::min<size_t>((size_t) P.n_first, st.mapped_new / P.slot_bytes);
+        st.delta = st.mapped_new - P.mapped;
+        left -= st.delta;
+        out.push_back(st);
+    }
+    return out;
 }
 
 }  // namespace ik2plan

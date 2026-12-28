@@ -552,6 +552,10 @@ EXC_TEXT = [
     ("models/qfn/tests/qfn_store_test.cpp", re.compile(r"strata::")),                              # the store test loads the QFN engine's real strata::core::qwen4_35b_a3b geometry
     ("tests/chain_load_test.cpp", re.compile(r"strata::")),                                        # pins the Metal engine's real strata::metal_engine chain symbols (ChainHcSrc / ModelFile / ModelTensor, chain_span / chain_moe_rebase / chain_chunk_of)
     ("tools/test_stdout_lint.py", re.compile(r"strata::")),                                        # the lint's fixture quotes the engine's real strata::platform::protocol_printf / protocol_write lines
+    # the Metal runtime's real namespace (engines/qfn/metal/include/saguaro_qfn/gpu/metal.hpp:19)
+    ("models/glimmer/tests/glm_draft_loop_test.cpp", re.compile(r"strata::gpu::metal")),
+    ("models/glimmer/tests/glm_model_test.cpp", re.compile(r"strata::gpu::metal")),
+    ("runtime/mem/src/part_memory_device.cpp", re.compile(r"strata::gpu::metal")),
     # ranks-docs-names-141 step 3 (PLAN-ranks-docs-names-141): models/qfn - OUR tree's QFN family seat - compiles
     # against the engine's real headers (models/qfn/CMakeLists.txt's -I engines/qfn/include; the engine keeps
     # namespace strata::, INTERNAL_SKIP_PATHS below), so every strata:: below IS the engine's real declaration
