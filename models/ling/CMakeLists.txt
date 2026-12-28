@@ -31,4 +31,9 @@ if(MAYA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(ling_spec_test PRIVATE Threads::Threads)
   add_test(NAME ling_spec_test COMMAND ling_spec_test)
+  # the drafter's and the window's rules with no card: what a decode window commits after the host has chosen, when
+  # the KDA states roll back, where the drafter's catch-up starts, and what LingDrafter hands the host
+  add_executable(ling_draft_test tests/ling_draft_test.cpp)
+  target_include_directories(ling_draft_test PRIVATE ${_ling_inc})
+  add_test(NAME ling_draft_test COMMAND ling_draft_test)
 endif()
