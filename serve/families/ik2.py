@@ -231,7 +231,7 @@ def to_host(cfg: dict, args: list) -> dict:
         if draft_path is not None:
             notes.append("--draft dropped: --drafting off clears the drafter's path, as the old program does")
             draft_path = None
-    else:
+    elif drafting or draft_path is not None:   # (neither named: off, as the old program starts)
         out["draft"] = DRAFT_WIDTH
         if drafting == "auto":
             notes.append("--drafting auto: the host does not measure the drafter; drafting is on at the window's width")
