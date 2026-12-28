@@ -108,17 +108,45 @@ class GlmHostTranslation(WithFolder):
     def test_what_the_host_does_not_do_is_refused_by_name(self):
         for extra, flag in ((["--dflash", "/m/d"], "--dflash"), (["--expert-profile", "/p"], "--expert-profile"),
                             (["--expert-profile-save", "/p"], "--expert-profile-save"),
-                            (["--kv-resident", "8"], "--kv-resident"),
                             (["--expert-cache", "200"], "--expert-cache"), (["--prefill", "32768"], "--prefill"),
                             (["--weird"], "--weird")):
             with self.subTest(flag=flag):
                 with self.assertRaises(ValueError) as cm:
                     self.convert(config(self), ARGS + extra)
                 self.assertIn(flag, str(cm.exception))
-        # the pictures' reader: the config's "vision" entry is refused by name too
-        with self.assertRaises(ValueError) as cm:
-            self.convert(config(self, vision={"exe": "/v/vision", "mmproj": "/m/mm.gguf"}))
-        self.assertIn("pictures", str(cm.exception))
+
+    def test_pictures_go_to_the_hosts_mmproj_and_vision_exe(self):
+        """(glm-pictures-144 unit 6: the host serves pictures by the config's mmproj / vision_exe keys, so the
+        config's "vision" entry and --vision-mmproj are translated, not refused - REPORT-glm-pictures-144.md.)"""
+        out = self.convert(config(self, vision={"exe": "/v/vision", "mmproj": "/m/mm.gguf"}))
+        self.assertEqual(out["mmproj"], "/m/mm.gguf")
+        self.assertEqual(out["vision_exe"], "/v/vision")
+        out = self.convert(config(self), ARGS + ["--vision", "--vision-mmproj", "/m/mm.gguf"])
+        self.assertEqual(out["mmproj"], "/m/mm.gguf")
+        notes = dict(n.split(": ", 1) for n in out["host_notes"] if ": " in n)
+        self.assertIn("--vision", notes)
+        self.assertTrue(any(n.startswith("--vision-mmproj") for n in out["host_notes"]))
+
+    def test_the_kv_resident_window_becomes_the_hosts_window(self):
+        """(glm-kvwindow-144 unit 5: the host's windowed K/V part is its streaming, so the old --kv-resident window
+        becomes the config's kv_window; the engine's own SAGUARO_GLM_KV_RESIDENT knob stays refused.)"""
+        out = self.convert(config(self), ARGS + ["--kv-resident", "8"])
+        self.assertEqual(out["kv_window"], 8)
+        self.assertIn("--kv-resident: ", " ".join(out["host_notes"]))
+        self.assertNotIn("kv_window", self.convert(config(self)))   # (absent: the host's own auto rule)
+        with self.assertRaises(ValueError):
+            self.convert(config(self), ARGS + ["--kv-resident", "x"])   # (a whole number is expected)
+
+    def test_mtp_drafts_go_to_the_hosts_drafter(self):
+        """(glm-draft unit 4: the host's drafter is the pack's MTP / NextN block.  --mtp names it; --spec caps the
+        verify window - the old --spec is the window's width in tokens, the host's draft the drafts it carries.)"""
+        out = self.convert(config(self), ARGS + ["--mtp", "/m/mtp.gguf"])
+        self.assertEqual(out["mtp_pack"], "/m/mtp.gguf")
+        out = self.convert(config(self), ARGS + ["--spec", "8"])
+        self.assertEqual(out["draft"], 7)                       # (the window's width 8 carries 7 drafts)
+        out = self.convert(config(self), ARGS + ["--spec", "1"])
+        self.assertNotIn("draft", out)                          # (a window below 2 tokens drafts nothing)
+        self.assertNotIn("mtp_pack", self.convert(config(self)))   # (absent: the host probes mtp-<pack> itself)
 
     def test_the_engine_environment_goes_along_and_the_old_loops_is_named(self):
         out = self.convert(config(self, env={"SAGUARO_GLM_RAM_GB": "24", "SAGUARO_GLM_SLOT_DIR": "/v/chats",

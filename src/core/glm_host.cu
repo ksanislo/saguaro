@@ -85,7 +85,11 @@ struct Glm5Model::HostConv {
     float* state = nullptr;
     int64_t pos = 0, cells = 0;
     std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool;
-    std::array<const void*, 3> caches{};   // what a captured graph depends on beside `state`
+    // the K/V window (unit 5): per DSA layer the host-tier latent run's base (absolute position; null with no
+    // window).  dsa_lat is offset by -split so a position p >= split lands at p - split in the card's window.
+    std::vector<uint16_t*> dsa_lat_host;
+    int64_t split = 0;
+    std::array<const void*, 6> caches{};   // what a captured graph depends on beside `state` (the window's shape too)
     // the verify window's record on this part (host_drafts() on): the recurrent states before the window (rec_bak,
     // one `run_floats` run per recurrent layer, in kin_of order) and the window rows' KDA inputs (rec_kin, one
     // `kin_layer` run per recurrent layer); on the part holding the NextN block, its two indexer rings (mtp_ik /
@@ -120,20 +124,32 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
               std::to_string(s.cells) + " cells)";
         return false;
     }
+    // the K/V window (unit 5): [0, split) in the host's pinned region, [split, split + lat_cells) in the card's -
+    // together they must cover the conversation's positions, within the indexer's whole-context cells
+    if (s.split > 0 && (s.lat_host == nullptr || s.host_cells < s.split || s.lat_cells <= 0 ||
+                        s.split + s.lat_cells > s.cells)) {
+        err = "glm host: CUDA" + std::to_string(dev_) + ": the K/V window does not fit the layout (split " +
+              std::to_string(s.split) + ", window " + std::to_string(s.lat_cells) + ", host " +
+              std::to_string(s.host_cells) + ", indexer " + std::to_string(s.cells) + " cells)";
+        return false;
+    }
     if (host_drafts_ > 0 && mtp_il_ >= 0 && s.drafter == nullptr) {
         err = "glm host: CUDA" + std::to_string(dev_) + ": the conversation carries no drafter part, the NextN block's";
         return false;
     }
     c.state = (float*) s.fixed;
     c.pos = pos;
-    c.cells = h.runs > 0 ? s.cells : max_ctx_;
-    c.caches = {s.lat, s.pool, (const void*) (intptr_t) s.cells};
+    c.split = s.split;
+    c.cells = h.runs > 0 ? (s.split > 0 ? s.split + s.lat_cells : s.cells) : max_ctx_;
+    c.caches = {s.lat, s.pool, s.lat_host, (const void*) (intptr_t) s.split, (const void*) (intptr_t) s.lat_cells,
+                (const void*) (intptr_t) s.cells};
     c.kda_S = kda_S_;   // (the sizes)
     c.kda_conv = kda_conv_;
     c.dsa_lat = dsa_lat_;
     c.dsa_ik = dsa_ik_;
     c.dsa_ig = dsa_ig_;
     c.dsa_pool = dsa_pool_;
+    c.dsa_lat_host.resize((size_t) g_.n_layers + 1);   // (the NextN block's index too - null: its rows are not windowed)
     int64_t at = (int64_t) 2 * g_.hc * g_.n_embd;
     int64_t run = 0;
     for (int il = l0_; il < l1_; ++il) {
@@ -148,7 +164,14 @@ bool Glm5Model::host_open(const HostState& s, int64_t pos, HostConv& c, std::str
             at += (int64_t) g_.idx_key * ik_ring_;
             c.dsa_ig[(size_t) il] = at;
             at += (int64_t) g_.idx_key * ik_ring_;
-            c.dsa_lat[(size_t) il] = floats_from(c.state, (const char*) s.lat + run * s.cells * (int64_t) h.lat_row);
+            // the card's run, offset by -split so a position p >= split lands at p - split; with no window
+            // (split 0, lat_cells == cells) this is the offset before the window
+            c.dsa_lat[(size_t) il] =
+                floats_from(c.state, (const char*) s.lat + run * s.lat_cells * (int64_t) h.lat_row -
+                                   s.split * (int64_t) h.lat_row);
+            c.dsa_lat_host[(size_t) il] = s.split > 0
+                                              ? (uint16_t*) ((const char*) s.lat_host + run * s.host_cells * (int64_t) h.lat_row)
+                                              : nullptr;
             c.dsa_pool[(size_t) il] = floats_from(c.state, (const char*) s.pool + run * s.cells * (int64_t) h.pool_row);
             ++run;
         }
@@ -190,6 +213,8 @@ void Glm5Model::host_use(const HostConv& c) {
     dsa_ik_ = c.dsa_ik;
     dsa_ig_ = c.dsa_ig;
     dsa_pool_ = c.dsa_pool;
+    dsa_lat_host_ = c.dsa_lat_host;   // the K/V window's host-tier runs (null with no window)
+    host_split_ = c.split;
     host_cells_ = c.cells;
     mtp_hx_pos_ = -1;
     // a captured layer graph holds the caches' addresses and is found again by the residual's alone (LayerGraphs::Key):

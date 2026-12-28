@@ -45,14 +45,15 @@ HOST_WAY = {
     "--verbose": "the host's own log lines",
 }
 
-# refused by name: the host has no part of it, or running it would change what a request does
+# refused by name: the host has no part of it, or running it would change what a request does.  Drafts, the K/V
+# window and pictures are NOT here since glm-joined-144 - the host does them (units 4, 5, 6) and GlmPort.translate
+# turns their old settings into the host's keys; DFlash stays refused (docs/design/GLM-ON-HOST.md's unit 4).
 REFUSED = {
-    "--dflash": "the model host serves no GLM drafts yet (a later unit)",
+    "--dflash": "the model host serves no DFlash drafts - DFlash stays open (docs/design/GLM-ON-HOST.md unit 4); "
+                "the host's drafts are the pack's MTP / NextN block, which --mtp names",
     "--expert-profile": "the model host reads no GLM expert profile yet (a later unit)",
     "--expert-profile-save": "the model host saves no GLM expert profile yet (a later unit)",
     "--expert-profile-save-every": "the model host saves no GLM expert profile yet (a later unit)",
-    "--kv-resident": "the model host keeps a chat's K/V in its own state parts; --kv-resident is the engine's "
-                     "streaming window",
 }
 
 # the engine switches the family refuses at its bind (models/glm/glm_pack.hpp's refused_switch): the host path does
@@ -69,8 +70,28 @@ class GlmPort(host_port.Port):
     reads from its environment, and the pack the family serves (the GGUF packs of this model only)."""
 
     def translate(self, cfg: dict, opts: dict, env: dict, var, way: list) -> tuple[dict, list]:
-        if isinstance(cfg.get("vision"), dict) and cfg["vision"]:
-            self.refuse("the model host serves no GLM pictures yet (a later unit)")
+        # pictures (unit 6): the host serves them by the config's mmproj (the tower) and vision_exe (the vision
+        # program) keys - GlmTower over the external vision-glm program (glm_tower.hpp).  The old program's picture
+        # switch and tower name become those keys; the picture keys a request carries are the host's own plumbing.
+        vision = cfg.get("vision")
+        mmproj = self.take(opts, "--vision-mmproj")
+        vision_exe = None
+        if isinstance(vision, dict) and vision:
+            mmproj = vision.get("mmproj") or mmproj
+            vision_exe = vision.get("exe") or vision_exe
+        if opts.pop("--vision", None) is not None:
+            way.append("--vision: the host's pictures are the config's mmproj (the tower) and vision_exe (the "
+                       "vision program); --vision alone names neither")
+        # the K/V window (unit 5): the host's windowed K/V part is its streaming - the old engine's --kv-resident
+        # window becomes the config's kv_window (the cells kept on the cards, the rest in the host tier).  The
+        # engine's own streaming knob SAGUARO_GLM_KV_RESIDENT stays refused (REFUSED_ENV; the family refuses it at
+        # its bind, glm_pack.hpp's refused_switch) - the host does not run the engine's ring.
+        kvr = self.take(opts, "--kv-resident")
+        # MTP drafts (unit 4): the host's drafter is the pack's MTP / NextN block.  --mtp names it; --spec caps the
+        # verify window - the old --spec is the window's width in tokens, the host's draft is the drafts a window
+        # carries (its width is 1 + draft), so --spec N (N >= 2) becomes draft N - 1.
+        mtp = self.take(opts, "--mtp")
+        spec = self.take(opts, "--spec")
         # the value-dependent ones: the host runs the "auto" reading, refuses the rest by name
         ec = self.take(opts, "--expert-cache")
         if ec is not None:
@@ -105,6 +126,26 @@ class GlmPort(host_port.Port):
         updates = self.base(cfg, opts, way)
         if layout is not None:
             updates["layout"] = layout
+        if mmproj:
+            updates["mmproj"] = str(mmproj)
+            way.append("--vision-mmproj / the config's vision entry: the host's picture tower is the config's "
+                       "mmproj key (the external vision-glm program's tower over it)")
+        if vision_exe:
+            updates["vision_exe"] = str(vision_exe)
+        if kvr is not None:
+            updates["kv_window"] = host_port.whole("--kv-resident", kvr)
+            way.append("--kv-resident: the model host's K/V window is the config's kv_window (the cells kept on "
+                       "the cards, the rest in the host tier); the engine's streaming ring is not run here")
+        if mtp is not None:
+            updates["mtp_pack"] = str(mtp)
+            way.append("--mtp: the host's MTP drafts are the pack's MTP / NextN block; --mtp names it (the host "
+                       "also probes mtp-<pack> beside the pack on its own)")
+        if spec is not None:
+            n = host_port.whole("--spec", spec)
+            if n >= 2:
+                updates["draft"] = n - 1
+                way.append(f"--spec {n}: the host's draft is the drafts a verify window carries (its width is "
+                           f"1 + draft); --spec {n} caps the window at {n} tokens, so the drafts are {n - 1}")
         pack = Path(updates["pack"])             # (the family serves the GGUF packs of this model only: an EXL3
         if (pack / "exl3.txt").exists() or (pack / "pack" / "exl3.txt").exists():   #  pack is refused by name,
             self.refuse("the model host serves the GGUF packs of this model only; this pack is EXL3")
