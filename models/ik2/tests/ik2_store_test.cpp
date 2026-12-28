@@ -32,6 +32,7 @@ static bool touch(const fam::Geometry& g, int tp, const Record& r, int64_t used,
     const auto st = fam::visit_states(g, tp, kCtx, KvView{r.views}, used, err);
     if (st.empty()) return expect(false, err), false;
     const size_t KD = (size_t) (g.c.KV / tp) * g.c.D, row = KD * (size_t) fam::kv_value_bytes();
+    const size_t cc[4] = {KD, KD, (size_t) g.c.C, (size_t) g.c.C};
     bool same = true;
     auto piece = [&](void* p, size_t n, size_t key) {
         uint8_t* b = (uint8_t*) p;
@@ -52,6 +53,12 @@ static bool touch(const fam::Geometry& g, int tp, const Record& r, int64_t used,
         size_t h = 0;
         for (float* q : {x.h_k, x.h_v}) piece(q, 12 * KD, 777 + i * 10 + h++);
         for (float* q : {x.h_attn, x.h_mlp}) piece(q, 12 * (size_t) g.c.C, 777 + i * 10 + h++);
+        // the verify window's records (ik2_host.hpp's VisitState): they follow the conversation through a park or a
+        // save (docs/design/IK2-ON-HOST.md unit 2), so they are written and compared like the histories
+        for (int ci = 0; ci < 4; ++ci) {
+            piece(x.rec_old[ci], fam::kDraftRecOld * cc[ci] * 4, 555000 + i * 1000 + (size_t) ci * 10);
+            piece(x.rec_x[ci], fam::kDraftRecX * cc[ci] * 4, 555000 + i * 1000 + (size_t) ci * 10 + 5);
+        }
     }
     return same;
 }
@@ -64,6 +71,10 @@ static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, co
     sc.initial_cells = 16, sc.max_cells = kCtx, sc.dir = dir.string();
     sc.identity = saguaro::conv::spec_identity(spec, "pack");
     std::string err;
+    // the window's position (the draft_meta part) is written with a mark and looked for again after the park and the
+    // save: a chat parked in mid-answer comes back to its window (docs/design/IK2-ON-HOST.md unit 2)
+    auto meta = [](const Record& rr) { return (fam::DraftMeta*) rr.views[fam::kPartsPerMember - 1].host.base; };
+    const int64_t kMarkBase = 4242, kMarkN = 5;
     {
         auto mem = saguaro::mem::make_host_part_memory();
         Store store(spec, *mem, sc);
@@ -75,6 +86,7 @@ static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, co
         const int64_t before = r->views[0].vram.cells;
         expect(store.ensure_cells(*r, 100, err) && r->views[0].vram.cells > before, name + "grown " + err);
         expect(touch(g, tp, *r, 16, 1, false), name + "the growth keeps every visit's rows");
+        meta(*r)->win_base = kMarkBase, meta(*r)->win_n = kMarkN;
         touch(g, tp, *r, 100, 2, true);
         r->fed.assign(100, 7);
         expect(store.checkpoint(*r, std::vector<int32_t>(100, 7), err), name + "checkpoint " + err);
@@ -83,6 +95,8 @@ static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, co
         expect(store.restore_checkpoint(*r, err) && touch(g, tp, *r, 100, 2, false), name + "back at the checkpoint " + err);
         expect(store.park(*r, err), name + "parked " + err);
         expect(store.make_resident(*r, err) && touch(g, tp, *r, 100, 2, false), name + "back from host memory " + err);
+        // (park frees the views until make_resident: the window's position is looked for once it is back)
+        expect(meta(*r)->win_base == kMarkBase && meta(*r)->win_n == kMarkN, name + "the window's position survived the park");
         expect(store.save(*r, err), name + "saved " + err);
     }
     auto mem = saguaro::mem::make_host_part_memory();
@@ -91,6 +105,7 @@ static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, co
     for (Record* r : again.records()) {
         expect(again.make_resident(*r, err) && r->fed.size() == 100, name + "loaded " + err);
         expect(touch(g, tp, *r, 100, 2, false), name + "every visit's state is the saved one");
+        expect(meta(*r)->win_base == kMarkBase && meta(*r)->win_n == kMarkN, name + "the window's position is the saved one");
     }
     fs::remove_all(dir);
 }
