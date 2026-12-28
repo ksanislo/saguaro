@@ -15,7 +15,7 @@ kernel exists once. `saguaro-ik2` stays the default program for this model until
 | saved conversations and checkpoints | the host's saves over the declared parts |
 | the memory fit | the host's plan (ik2_spec.hpp); the engine's own check stays as a second refusal |
 | `forward`, `fast_token`, `tp_forward`, `tp_token` | the engine, called by `prefill` and `decode` |
-| `spec_step`, `fast_block`, ik2_draft.cu (drafting) | `hosted_window` runs a window over `fast_block(kLogits)` under the engine's own gate for the block path (`g_fast || g_off_dynamic`, ik2_main.cu:10359/:17837), and over the token path where it does not - drive ON forces the cache path (g_off_want false, ik2_main.cu:13002), so a window there runs through the token path (ik2-joined-144); ik2_draft.cu as `spec::ModelDrafter` (`hosted_draft`; unit 2, done) |
+| `spec_step`, `fast_block`, ik2_draft.cu (drafting) | `hosted_window` runs a window over `fast_block(kLogits)` under the engine's own gate for the block path (`g_fast || g_off_dynamic`, ik2_main.cu:10448/:17943), and over the token path where it does not - drive ON forces the cache path (g_off_want false, ik2_main.cu:13094), so a window there runs through the token path (ik2-joined-144); ik2_draft.cu as `spec::ModelDrafter` (`hosted_draft`; unit 2, done) |
 | `par_step` (several chats in a step) | the engine, called by `decode` with several rows (`hosted_par`) |
 | experts in RAM behind a VRAM cache (one card) | the engine's dynamic offload path over runtime/experts' RAM store |
 | the CPU lane, expert pairs | not yet |
@@ -151,7 +151,7 @@ Each is at most about 2,000 moved lines and builds alone.
 
 ## The card tests, in order (one T4 first)
 
-The verify window's kernels exist on Turing and newer (the sm_70-class refusal, ik2_main.cu:12680, does not fire on a
+The verify window's kernels exist on Turing and newer (the sm_70-class refusal, ik2_main.cu:12836, does not fire on a
 T4), so one T4 runs first and the pair after. Every step's answers are compared with the no-switch run's: the host
 verifies every token, so a switch or a drafter can only change speed - a flip is a finding, not noise. Built from
 REPORT-ik2-give-144.md, REPORT-ik2-drive-144.md, REPORT-ik2-draft-144.md and unit 9's commits (its report was never
@@ -200,7 +200,7 @@ Build (one T4, sm_75; the host path, the old program and the family's card tests
    picks found in VRAM.
 5. **The drive** (`SAGUARO_IK2_HOST_DRIVE`; what the granted RAM does not hold is read from the pack file). This is
    also the first exercise of ik2-joined-144's window fallback: drive ON forces the cache path (g_off_want false,
-   ik2_main.cu:13002), so every verify window runs through the token path:
+   ik2_main.cu:13094), so every verify window runs through the token path:
 
        SAGUARO_IK2_HOST_DRIVE=1 build-t4/saguaro-model --pack <ik2-IQ3_XXS.gguf> --family ik2 --devices 0 \
            --parallel 2 --max-context 65536 --cells 2048 --serve

@@ -18525,7 +18525,7 @@ void hosted_taps(const ik2::host::Row& R, int64_t p0, int64_t n) {
 
 // A conversation's convs rolled back to n of its last window's tokens (ik2_host.hpp's Row contract): the records are
 // the conversation's own - its draft_rec part's rec_old / rec_x, the same bytes the block path's rollback_block reads
-// (ik2_main.cu's host_recs) - one visit's four convs at a time.  The engine's rollback() (ik2_main.cu:11315) reads
+// (ik2_main.cu's host_recs) - one visit's four convs at a time.  The engine's rollback() (ik2_main.cu:11404) reads
 // the bound visits' instead; this reads the VisitStates directly, so a call that runs before the block path is bound
 // (hosted_row, hosted_par) rolls back too.  NemoChonk's begin rolls its window back the same way (nc_model.cpp:1170).
 void hosted_rollback(Model& M, const std::vector<ik2::host::VisitState>& st, int n) {
@@ -18543,9 +18543,9 @@ void hosted_rollback(Model& M, const std::vector<ik2::host::VisitState>& st, int
 }
 
 // (ik2-pictures-144) the call's pictures seated for the engine's g_img (ik2_host.hpp's Row::pics): each
-// picture's rows copied into g_img.rows - the GENI path's own shape (ik2_main.cu:2399's Pictures) - and
-// row_at over the positions they cover, so place_pictures (:2446) and the single-token guards (:10168,
-// :10348, :10363) read them as they read the GENI path's.  Positions outside the seated spans read -1 (a
+// picture's rows copied into g_img.rows - the GENI path's own shape (ik2_main.cu:2415's Pictures) - and
+// row_at over the positions they cover, so place_pictures (:2462) and the single-token guards (:10257,
+// :10437, :10452) read them as they read the GENI path's.  Positions outside the seated spans read -1 (a
 // token), as row_at does past the GENI prompt.  The rows are the host's (the encoded file outlives the read,
 // model.hpp:320) and the call runs to the end before the family lets them go: the copy is the call's own.
 void hosted_seat(Model& M, const ik2::host::Row& R) {
@@ -18682,14 +18682,14 @@ void host_recs(Model& M) {
 // undone. The block path's graph bakes one conversation's addresses and the rows are several conversations, so the
 // window runs its launches one by one (g_graph off for the call; a per-slot block graph is a later unit).
 // (ik2-joined, item 1: the block path runs where the engine itself runs it - every expert resident (g_fast) or the
-//  dynamic cache (g_off_dynamic), the use_block gate of the spec and prompt paths (ik2_main.cu:10359, :17837). Where
+//  dynamic cache (g_off_dynamic), the use_block gate of the spec and prompt paths (ik2_main.cu:10448, :17943). Where
 //  it does not run - the cache path with experts the card does not all hold, which SAGUARO_IK2_HOST_DRIVE forces (its
 //  load registers no page of the store: the offload path's GPU fetch reads registered memory only) - the window runs
 //  through the token path instead: one forward pass over the row's tokens with every cell's logits, the convs recorded
-//  (g_rec) for the next call's rollback, as the engine's own fallback runs a window (ik2_main.cu:17837, :17864).
+//  (g_rec) for the next call's rollback, as the engine's own fallback runs a window (ik2_main.cu:17943, :17968).
 //  Neither branch reads a page a give-way may have returned: the block branch's misses are the dynamic cache's own
 //  (off_cache_plan over g_offs.host), the fallback's the ExpertCache's (copy_in - the drive's miss branch under
-//  SAGUARO_IK2_HOST_DRIVE, ik2_main.cu:2057).)
+//  SAGUARO_IK2_HOST_DRIVE, ik2_main.cu:2073).)
 void hosted_window(Model& M, HostedCall& c) {
     g_img.clear();   // (ik2-pictures-144) a verify window is a decode's: its token-path fallback runs forward(),
                      // which reads g_img - the last read's rows must not be there for it (hosted_row seats a

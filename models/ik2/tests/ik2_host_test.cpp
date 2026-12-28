@@ -458,7 +458,7 @@ int main() {
         wide.kv_window = 4096;
         expect(fam::describe(g, wide).state[0].tiers == Tier::vram, "a window at the context: no window, all in VRAM");
         // the pair: the window is one card's - a pair runs tensor parallel, where the old engine refuses --tp with
-        // --kv-streaming on (ik2_main.cu:12394)
+        // --kv-streaming on (ik2_main.cu:12486)
         ModelConfig pc = cfg;
         pc.devices = {0, 1}, pc.kv_window = 1024;
         fam::Geometry g2 = g;
