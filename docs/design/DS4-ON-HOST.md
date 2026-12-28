@@ -4,6 +4,14 @@ Today `saguaro-ds4` (target `maya-ds4`, `src/ds4/`) is a whole program: engine, 
 On the host the engine keeps the model and its experts; the host keeps the conversations, the queue, the sampler and
 the protocol. This file says who does what, what the host lacks for this model, and the units left.
 
+State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-ds4` config runs on the model host with
+`SAGUARO_DS4_HOST=1` (`serve/families/ds4.py`; the shared machinery is `serve/families/host_port.py`): every old setting
+is translated to the host's own way or refused BY NAME (this file's open units are refused by name - tensor parallel,
+several cards, drafters, pictures, the RAM/SSD expert store, ERNIE); a layout the host does not run yet falls back to
+`saguaro-ds4` with one log line. `saguaro-ds4` stays the default (`DEFAULT_HOST` in `serve/families/ds4.py`, flipped
+after the card tests). Setup pairs the DS4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS`
+in `saguaro.py`). No card has run any of this.
+
 ## Who does what
 
 | today in `src/ds4/` | on the host |

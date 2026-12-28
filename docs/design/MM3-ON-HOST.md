@@ -4,6 +4,14 @@ State 2026-12-27: units 1 to 4 are written, not run on a card (see REPORT-mm3-ho
 `mm3` (`saguaro-model --family mm3 --pack <the pack folder>`: a pack is `mm3.txt` + `tensors.txt` beside the model's files, so
 the family is named, not read from a GGUF header).
 
+State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-mm3` config runs on the model host with
+`SAGUARO_MM3_HOST=1` (`serve/families/mm3.py`; the shared machinery is `serve/families/host_port.py`): every old setting
+is translated to the host's own way or refused BY NAME (this file's open units are refused by name - tensor parallel,
+drafters, BF16 K/V, the bench flags); a layout the host does not run yet falls back to `saguaro-mm3` with one log line.
+`saguaro-mm3` stays the default (`DEFAULT_HOST` in `serve/families/mm3.py`, flipped after the card tests). Setup pairs
+the MM3 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in `saguaro.py`). No card has run
+any of this.
+
 ## What today's files do, and who does it on the host
 
 | Today | Lines | On the host |
