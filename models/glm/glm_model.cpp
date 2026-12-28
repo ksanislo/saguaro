@@ -60,15 +60,42 @@ Status row_regions(const ModelSpec& spec, const std::vector<Card>& cards, const 
         s.fixed = f.base;
         s.fixed_bytes = f.bytes;
         if (c.part_kv >= 0) {
-            const PartRegion &k = v[(size_t) c.part_kv].vram, &x = v[(size_t) c.part_index].vram;
-            if (k.cells != x.cells)
-                return Status::fail("glm: card " + std::to_string(c.dev) + "'s two caches hold " +
-                                    std::to_string(k.cells) + " and " + std::to_string(x.cells) + " positions");
-            s.lat = k.base;
+            // the kv part is the windowed one (Tier::both): [0, split) in the host's pinned region, [split,
+            // split + k.cells) in the card's window; the indexer's pooled keys are VRAM whole (s.cells).  Without a
+            // window (split 0) every cell is in the card's region and the two caches hold the same positions, as before.
+            const PartView& kv = v[(size_t) c.part_kv];
+            const PartRegion &k = kv.vram, &x = v[(size_t) c.part_index].vram;
+            const int64_t split = kv.split;
+            if (split < 0)
+                return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window has a negative split");
+            if (split > 0) {
+                if (spec.state[(size_t) c.part_kv].tiers != Tier::both)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V part is windowed but not declared Tier::both");
+                if (kv.host.base == nullptr || kv.host.cells < split)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window holds " +
+                                        std::to_string(split) + " positions in the host tier, its region " +
+                                        std::to_string(kv.host.cells));
+                if (k.base == nullptr || k.cells <= 0)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window has no VRAM window");
+                if (split + k.cells > x.cells)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window reaches past the indexer's " +
+                                        std::to_string(x.cells) + " positions");
+                s.lat = k.base;
+                s.lat_cells = k.cells;
+                s.lat_host = kv.host.base;
+                s.split = split;
+                s.host_cells = kv.host.cells;
+            } else {
+                if (k.cells != x.cells)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s two caches hold " +
+                                        std::to_string(k.cells) + " and " + std::to_string(x.cells) + " positions");
+                s.lat = k.base;
+                s.lat_cells = k.cells;
+            }
             s.pool = x.base;
-            s.cells = k.cells;
+            s.cells = x.cells;
         }
-        if (c.part_drafter >= 0) {   // the NextN block's own latent rows, one a position
+        if (c.part_drafter >= 0) {   // the NextN block's own latent rows, one a position (VRAM whole, like the indexer's)
             const PartRegion& d = v[(size_t) c.part_drafter].vram;
             if (c.part_kv >= 0 && d.cells != s.cells)
                 return Status::fail("glm: card " + std::to_string(c.dev) + "'s drafter part holds " +
@@ -277,12 +304,18 @@ Status GlmModel::bind(const BindInput& in) {
         m.drafts > 0 ? std::to_string(m.drafts) + " drafts a row" : std::string("drafts off");
     // (unit 6) the one load line names the pictures too (ref/RULES.md: a new buffer says what it booked)
     const std::string vision_word = m.tower
-        ? "pictures: vision-glm over " + m.cfg.mmproj + " (" + std::to_string(m.tower->peak_bytes() >> 20) +
+        ? ", pictures: vision-glm over " + m.cfg.mmproj + " (" + std::to_string(m.tower->peak_bytes() >> 20) +
               " MiB loan, " + std::to_string(m.tower->tokens_per_picture()) + " tokens a picture)"
         : std::string("pictures off");
-    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, %s, reads of %d tokens, %d step(s) under way at once, %s\n",
+    // (the K/V window, unit 5: the host settled it in the config - the spec's kv part is Tier::both and the Store
+    // slides it; 0: every cell in VRAM, the path before the window)
+    const std::string window_word =
+        m.cfg.kv_window > 0 && m.cfg.kv_window < ctx
+            ? ", K/V window " + std::to_string(m.cfg.kv_window) + " (the older positions in the host's RAM)"
+            : std::string();
+    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, %s, reads of %d tokens, %d step(s) under way at once%s, %s\n",
                  m.cards.size(), (long long) ctx, draft_word.c_str(), m.engine->prefill_chunk(), m.engine->host_lanes(),
-                 vision_word.c_str());
+                 window_word.c_str(), vision_word.c_str());
     return {};
 }
 

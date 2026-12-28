@@ -40,6 +40,18 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_draft_test PRIVATE glm_model maya_warnings)
   add_test(NAME glm_draft_test COMMAND glm_draft_test)
 
+  # the K/V window's declaration and plan (unit 5): the placed spec's kv part is the windowed one (Tier::both,
+  # caps.kv_host_tier) while the indexer's pooled keys, the drafter's rows and the rings stay in VRAM, and the
+  # host's plan (app/model_host's card_demand) books a windowed part as its window of cells on the card with the
+  # rest of its K/V in the host tier - the made-up pack's shape, CPU only (no GPU, no engine)
+  add_executable(glm_kvwindow_test tests/glm_kvwindow_test.cpp)
+  target_include_directories(glm_kvwindow_test PRIVATE ${PROJECT_SOURCE_DIR}/models
+                           ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/runtime/mem/include
+                           ${PROJECT_SOURCE_DIR}/runtime/exec/include ${PROJECT_SOURCE_DIR}/runtime/sample/include
+                           ${PROJECT_SOURCE_DIR}/runtime/conv/include ${PROJECT_SOURCE_DIR}/runtime/sched/include)
+  target_link_libraries(glm_kvwindow_test PRIVATE glm_model maya_warnings)
+  add_test(NAME glm_kvwindow_test COMMAND glm_kvwindow_test)
+
   # the Ledger route (src/core/glm_mem_route.hpp): the record/un-record pairing against the Ledger
   # (the owner rows, the per-slot backed bytes, the ambient scope's tag) - no GPU, no engine (the fake
   # is the route's own refusing backend; the pointers are integers, never touched)
