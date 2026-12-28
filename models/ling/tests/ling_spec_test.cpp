@@ -1,5 +1,6 @@
 // models/ling/tests/ling_spec_test.cpp - the Ling family's declaration over a made-up GGUF (6 blocks, 8 experts, a few
-// KB), and its state parts through the conversation store.  No GPU, no engine.
+// KB), its picture tower's facts over a made-up mmproj (ling-pictures-144 unit 5), and its state parts through the
+// conversation store.  No GPU, no engine.
 #include "ling/ling_host.hpp"
 #include "ling/ling_spec.hpp"
 #include "saguaro/conv/store.hpp"
@@ -115,6 +116,66 @@ static Gguf model(const std::string& arch = "bailingmoe3", bool experts = true, 
 }
 
 static bool has(const std::string& s, const char* w) { return s.find(w) != std::string::npos; }
+
+// ---- the picture tower's facts (ling-pictures-144 unit 5) ----
+// A made-up mmproj in tools/ling/convert_mmproj.py's shape (its clip.vision.* keys, Ling-3.2-air's numbers).
+static Gguf mmproj(int min_px = 4096, int max_px = 4194304) {
+    Gguf g;
+    g.u32("clip.vision.block_count", 27), g.u32("clip.vision.embedding_length", 1152);
+    g.u32("clip.vision.feed_forward_length", 4304), g.u32("clip.vision.attention.head_count", 16);
+    g.u32("clip.vision.patch_size", 16), g.u32("clip.vision.spatial_merge_size", 2);
+    g.u32("clip.vision.temporal_patch_size", 2), g.u32("clip.vision.num_position_embeddings", 2304);
+    g.u32("clip.vision.projection_dim", 2560), g.f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+    g.f32("clip.vision.rope_theta", 10000.0f), g.u32("clip.vision.min_pixels", (uint32_t) min_px);
+    g.u32("clip.vision.max_pixels", (uint32_t) max_px), g.u32("clip.vision.image_token_id", 157157);
+    g.u32("clip.vision.vision_start_token_id", 157158), g.u32("clip.vision.vision_end_token_id", 157159);
+    return g;
+}
+
+// The facts describe()'s vision spec carries, and the refusal of a file that is not a Ling mmproj.
+static void vision(const std::string& pack, const fs::path& dir) {
+    const std::string mm = (dir / "tiny-mmproj.gguf").string();
+    mmproj().write(mm);
+
+    // Ling's rule: (max_side / factor)^2 = (2048/32)^2 = 4096 tokens at the tower's maximum input, and the loan
+    // the engine's own room arithmetic prices for that picture.  The test reads the keys itself (its own geo):
+    // a key vision_geometry misreads moves the loan and this check fails.
+    uint64_t peak = 0;
+    int tokens = 0;
+    std::string err;
+    CHECK(lg::vision_facts(mm, peak, tokens, err) && err.empty());
+    ::ling::VisionGeo geo;
+    geo.layers = 27, geo.dim = 1152, geo.heads = 16, geo.hd = 72, geo.ff = 4304;
+    geo.patch = 16, geo.merge = 2, geo.grid = 48, geo.out_dim = 2560;
+    geo.min_pixels = 4096, geo.max_pixels = 4194304;
+    CHECK(geo.max_side() == 2048 && tokens == 4096 && tokens == geo.tokens(geo.max_side(), geo.max_side()));
+    CHECK(peak > 0 && peak == (uint64_t) ::ling::vision_max_room_bytes(geo));
+
+    // describe(): the config names the mmproj -> the family serves pictures, the loan a card's
+    // (this is the check that fails without the change: the family declared no vision fact before unit 5)
+    sm::ModelConfig cfg;
+    cfg.pack = pack, cfg.devices = {0}, cfg.mmproj = mm;
+    const sm::ModelSpec s = lg::describe_config(cfg);
+    CHECK(s.caps.images && s.vision && s.vision->served && s.vision->on_card);
+    CHECK(s.vision->peak_bytes == peak && s.vision->tokens_per_picture == tokens);
+
+    // a file that is not a Ling mmproj (the model pack carries no clip.vision.* keys): refused by name, off
+    CHECK(!lg::vision_facts(pack, peak, tokens, err) && has(err, "not a Ling mmproj"));
+    sm::ModelConfig bad = cfg;
+    bad.mmproj = pack;
+    CHECK(!lg::describe_config(bad).caps.images);
+
+    // a geometry the tower could not read (max below min): refused by name, off
+    const std::string bm = (dir / "broken-mmproj.gguf").string();
+    mmproj(100000, 4096).write(bm);
+    CHECK(!lg::vision_facts(bm, peak, tokens, err) && has(err, "not a Ling mmproj"));
+    sm::ModelConfig bc = cfg;
+    bc.mmproj = bm;
+    CHECK(!lg::describe_config(bc).caps.images);
+
+    // a missing file: refused, not thrown
+    CHECK(!lg::vision_facts((dir / "nowhere.gguf").string(), peak, tokens, err) && !err.empty());
+}
 
 static const sm::StatePart* find_part(const sm::ModelSpec& s, const char* name) {
     for (const sm::StatePart& p : s.state)
@@ -328,7 +389,10 @@ static void store_round(const std::string& pack, const fs::path& dir, bool q8, i
             }
         }
         auto& m = *(lg::StateMeta*) r.views[(size_t) ix.meta].host.base;
-        write ? (void) (m.len = to) : (void) (same &= m.len == to);
+        // the conversation's M-RoPE delta rides in the state (ling-pictures-144 unit 5): a picture's chunk
+        // leaves it there, and the region's move, the park, the save and the checkpoint carry it with the part
+        write ? (void) (m.len = to, m.reserved[0] = -to)
+              : (void) (same &= m.len == to && m.reserved[0] == -to);
         if (drafter) {   // (the drafter's three parts: its K/V's two rows and its ring of hidden rows)
             lg::DrafterState ds;
             const std::string dwhy =
@@ -390,6 +454,7 @@ int main() {
     const std::string pack = (dir / "tiny-ling.gguf").string();
     model().write(pack);
     declaration(pack);
+    vision(pack, dir);
     store_round(pack, dir / "saves", false, 4096);
     fs::create_directories(dir / "saves-1");
     store_round(pack, dir / "saves-1", true, 16384);

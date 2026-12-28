@@ -88,7 +88,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import glimmer, ik2_vision, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's picture facts)
+from serve.families import glimmer, ik2_vision, ling_pictures, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's and Ling's picture facts)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -7096,6 +7096,7 @@ class Service:
             #  vision-glm behind the host's seat (models/ik2/ik2_tower.hpp), and serve/families/ik2_vision.py
             #  carries the family's facts: the marker pair, the mmproj's geometry, the span's rule)
             prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
+                    else ling_pictures if getattr(self.engine, "family", None) == "ling"
                     else glimmer if getattr(self.template, "glimmer", False)
                     else ik2_vision if getattr(self.engine, "family", None) == "ik2" else nemochonk)
             # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
