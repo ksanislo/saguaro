@@ -141,6 +141,13 @@ class LingHostTranslation(unittest.TestCase):
         with self.assertRaises(ValueError):
             ling.to_host(config(), ["--gguf"])            # (no value: the engine's parse would not have one either)
 
+    def test_a_repeated_flag_takes_its_last_value_wherever_it_stood(self):
+        """(REVIEW-RESULT-ling-joined-144 N2: take() reads the flags in the args' order, so a repeated flag must
+        ride at its last position with its last value - the engine's sequential parse ends there.)"""
+        out = ling.to_host(config(), ["--gguf", "/m/first.gguf", "--ctx", "8192", "--gguf", "/m/last.gguf"])
+        self.assertEqual(out["pack"], "/m/last.gguf")
+        self.assertEqual(out["max_context"], 8192)
+
 
 class LingHostDrafting(unittest.TestCase):
     """(unit 4 / PLAN-ling-joined-144 question 4: the engine's MTP drafter is on the model host now, so the old
@@ -207,6 +214,14 @@ class LingHostDrafting(unittest.TestCase):
     def test_the_last_of_drafting_and_spec_k_wins_as_the_engine_parse_takes_the_last(self):
         self.assertEqual(self.convert(["--spec-k", "2", "--drafting", "off"])["draft"], 0)
         self.assertEqual(self.convert(["--drafting", "off", "--spec-k", "2"])["draft"], 2)
+
+    def test_a_repeated_flag_takes_its_last_as_the_engine_parse_takes_the_last(self):
+        """(REVIEW-RESULT-ling-joined-144 N2: options() folded a repeated flag into a single entry at its FIRST
+        position, so --spec-k 2 --drafting off --spec-k 3 translated to draft 0 while the old engine's sequential
+        parse ends at 3 (src/ling/ling_main.cu).  A repeat now rides at its last position with its last value.)"""
+        self.assertEqual(self.convert(["--spec-k", "2", "--drafting", "off", "--spec-k", "3"])["draft"], 3)
+        self.assertEqual(self.convert(["--drafting", "off", "--drafting", "on"])["draft"], ling.DRAFT_MAX)
+        self.assertEqual(self.convert(["--drafting", "on", "--drafting", "off"])["draft"], 0)
 
     def test_mtp_alone_keeps_the_hosts_default_the_old_program_s_own_default(self):
         # (the old program with --mtp alone leaves spec-k at 0 - it loads the block, it drafts nothing; the host
