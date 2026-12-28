@@ -2900,10 +2900,19 @@ __device__ __forceinline__ float lat8_f(const uint8_t* rec, int kv_lora, int c) 
     // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
     return (float) ((const int8_t*) rec)[c] * (isfinite(d) ? d : 0.0f);
 }
+// the K/V window (unit 5): the latent rows of positions [0, split) live in the host's pinned region
+// (lat_host), the rest in the card's VRAM window (lat, whose base was moved up by split rows so an
+// ABSOLUTE position indexes both the same way).  Both bases are indexed by absolute cell, so a cell's
+// record base is just a pointer choice.  split == 0: no window - every position is in lat (the path
+// before the window), and every helper below reduces to the byte-identical expression it was.
+__device__ __forceinline__ const uint16_t* lat_base(const uint16_t* lat, const uint16_t* lat_host, long long split, int cell) {
+    return (split > 0 && lat_host != nullptr && cell < split) ? lat_host : lat;
+}
 // latent value c of cell: FP16 rows or INT8 records
-__device__ __forceinline__ float lat_any(const uint16_t* lat, bool q8, int kv_lora, int cell, int c) {
-    return q8 ? lat8_f((const uint8_t*) lat + (size_t) lat8_rec_bytes(kv_lora) * cell, kv_lora, c)
-              : lat_f(lat[(size_t) kv_lora * cell + c]);
+__device__ __forceinline__ float lat_any(const uint16_t* lat, const uint16_t* lat_host, long long split, bool q8, int kv_lora, int cell, int c) {
+    const uint16_t* b = lat_base(lat, lat_host, split, cell);
+    return q8 ? lat8_f((const uint8_t*) b + (size_t) lat8_rec_bytes(kv_lora) * cell, kv_lora, c)
+              : lat_f(b[(size_t) kv_lora * cell + c]);
 }
 // one latent row into its INT8 record: lane l of the warp holding values [32 w, 32 w + 32) stores value c.
 // The value is held to the finite half range and the scale/cap run the shared finite quantization (basalt PR 1999):
@@ -3123,6 +3132,7 @@ __device__ __forceinline__ void dsa_select_block(const float* __restrict__ score
 // softmax, ctx, out = wv_b_h . ctx (v_head rows of kv_lora), q8_1 of out.
 __global__ void __launch_bounds__(256) mla_kernel(const float* __restrict__ q, const uint16_t* __restrict__ wk_b,
                                                   const uint16_t* __restrict__ wv_b, const uint16_t* __restrict__ lat,
+                                                  const uint16_t* __restrict__ lat_host, long long split,
                                                   const int* __restrict__ cells, int n_sel, int qk_nope, int kv_lora,
                                                   int v_head, block_q8_1* __restrict__ out, bool q8) {
     extern __shared__ float smem[];
@@ -3150,7 +3160,7 @@ __global__ void __launch_bounds__(256) mla_kernel(const float* __restrict__ q, c
         float dot = -INFINITY;
         if (cell >= 0) {
             float acc = 0.0f;
-            for (int e = lane; e < kv_lora; e += 32) acc += s_qa[e] * lat_any(lat, q8, kv_lora, cell, e);
+            for (int e = lane; e < kv_lora; e += 32) acc += s_qa[e] * lat_any(lat, lat_host, split, q8, kv_lora, cell, e);
             dot = warp_sum(acc) * scale;
         }
         if (lane == 0) s_p[s] = dot;
@@ -3171,7 +3181,7 @@ __global__ void __launch_bounds__(256) mla_kernel(const float* __restrict__ q, c
         float acc = 0.0f;
         for (int s = 0; s < n_sel; ++s) {
             const int cell = cells[s];
-            if (cell >= 0) acc += (s_p[s] * invd) * lat_any(lat, q8, kv_lora, cell, c);
+            if (cell >= 0) acc += (s_p[s] * invd) * lat_any(lat, lat_host, split, q8, kv_lora, cell, c);
         }
         s_ctx[c] = acc;
     }
@@ -3262,6 +3272,7 @@ __global__ void __launch_bounds__(256) headwise_gemv_cols_kernel(const uint16_t*
 }
 
 __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
+                                                       const uint16_t* __restrict__ lat_host, long long split,
                                                        const int* __restrict__ cells, int n_sel, int qk_nope,
                                                        int kv_lora, float* __restrict__ ctx, bool q8) {
     extern __shared__ float smem[];
@@ -3277,7 +3288,7 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
         float dot = -INFINITY;
         if (cell >= 0) {
             float acc = 0.0f;
-            for (int e = lane; e < kv_lora; e += 32) acc += s_qa[e] * lat_any(lat, q8, kv_lora, cell, e);
+            for (int e = lane; e < kv_lora; e += 32) acc += s_qa[e] * lat_any(lat, lat_host, split, q8, kv_lora, cell, e);
             dot = warp_sum(acc) * scale;
         }
         if (lane == 0) s_p[s] = dot;
@@ -3298,7 +3309,7 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
         float acc = 0.0f;
         for (int s = 0; s < n_sel; ++s) {
             const int cell = cells[s];
-            if (cell >= 0) acc += (s_p[s] * invd) * lat_any(lat, q8, kv_lora, cell, c);
+            if (cell >= 0) acc += (s_p[s] * invd) * lat_any(lat, lat_host, split, q8, kv_lora, cell, c);
         }
         ctx[(size_t) kv_lora * h + c] = acc;
     }
@@ -3314,6 +3325,7 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
 constexpr int MLA_CHUNK = 32;
 constexpr int MLA_HPB = 16;
 __global__ void __launch_bounds__(256) mla_split_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
+                                                        const uint16_t* __restrict__ lat_host, long long split,
                                                         const int* __restrict__ cells, int n_sel, int n_head, int qk_nope,
                                                         int kv_lora, float* __restrict__ part, bool q8) {
     extern __shared__ float smem[];
@@ -3329,7 +3341,7 @@ __global__ void __launch_bounds__(256) mla_split_kernel(const float* __restrict_
     for (int i = tid; i < MLA_CHUNK * kv_lora; i += blockDim.x) {
         const int s = i / kv_lora, c = i - s * kv_lora;
         const int cell = s_cell[s];
-        sL[i] = cell < 0 ? (uint16_t) 0 : q8 ? lat_h(lat_any(lat, true, kv_lora, cell, c)) : lat[(size_t) kv_lora * cell + c];
+        sL[i] = cell < 0 ? (uint16_t) 0 : q8 ? lat_h(lat_any(lat, lat_host, split, true, kv_lora, cell, c)) : lat_base(lat, lat_host, split, cell)[(size_t) kv_lora * cell + c];
     }
     __syncthreads();
     const float scale = rsqrtf((float) qk_nope);
@@ -3403,6 +3415,7 @@ __global__ void mla_combine_kernel(const float* __restrict__ part, int n_chunks,
 // (mla_combine2_kernel) takes each chunk's exp factor once a block instead of once a column, 128 columns a block.
 template<int HPB, bool L, bool V>
 __global__ void __launch_bounds__(256) mla_split2_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
+                                                         const uint16_t* __restrict__ lat_host, long long split,
                                                          const int* __restrict__ cells, int n_sel, int n_head, int qk_nope,
                                                          int kv_lora, float* __restrict__ part, bool q8) {
     extern __shared__ float smem[];
@@ -3420,13 +3433,15 @@ __global__ void __launch_bounds__(256) mla_split2_kernel(const float* __restrict
         for (int i = tid; i < MLA_CHUNK * per; i += blockDim.x) {
             const int r = i / per, c8 = i - r * per;
             const int cell = s_cell[r];
-            ((uint4*) sL)[i] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u) : ((const uint4*) (lat + (size_t) kv_lora * cell))[c8];
+            ((uint4*) sL)[i] = cell < 0
+                                   ? make_uint4(0u, 0u, 0u, 0u)
+                                   : ((const uint4*) (lat_base(lat, lat_host, split, cell) + (size_t) kv_lora * cell))[c8];
         }
     } else {
         for (int i = tid; i < MLA_CHUNK * kv_lora; i += blockDim.x) {
             const int r = i / kv_lora, c = i - r * kv_lora;
             const int cell = s_cell[r];
-            sL[i] = cell < 0 ? (uint16_t) 0 : q8 ? lat_h(lat_any(lat, true, kv_lora, cell, c)) : lat[(size_t) kv_lora * cell + c];
+            sL[i] = cell < 0 ? (uint16_t) 0 : q8 ? lat_h(lat_any(lat, lat_host, split, true, kv_lora, cell, c)) : lat_base(lat, lat_host, split, cell)[(size_t) kv_lora * cell + c];
         }
     }
     __syncthreads();
@@ -3535,11 +3550,16 @@ struct MlaToks {
     int n_sel[kMlaTokMax];
     const uint16_t* lat[kMlaTokMax];
     const int* cells[kMlaTokMax];
+    // K/V window (unit 5): a token's host-tier latent base and split, used when lat[tk] is set (mla_attend_rows:
+    // tokens of different sequences, each carrying its own window).  Null / 0 with no window.
+    const uint16_t* lat_host[kMlaTokMax];
+    long long split[kMlaTokMax];
 };
 // a block: 16 heads of one token over its cells [blockIdx.x * cblk, + cblk), MLA_CHUNK at a time with a running max
 // and sum per head (the context rows rescaled when the max grows), so a block's partial covers cblk cells
 __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restrict__ q_abs, int64_t q_stride,
                                                             const uint16_t* __restrict__ lat,
+                                                            const uint16_t* __restrict__ lat_host, long long split,
                                                             const int* __restrict__ cells, int64_t c_stride, MlaToks nt,
                                                             int n_head, int qk_nope, float* __restrict__ part, bool q8) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
@@ -3556,6 +3576,8 @@ __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restr
     q_abs += tk * q_stride;
     if (nt.lat[tk] != nullptr) {
         lat = nt.lat[tk];
+        lat_host = nt.lat_host[tk];
+        split = nt.split[tk];
         cells = nt.cells[tk];
     } else {
         cells += tk * c_stride;
@@ -3580,7 +3602,8 @@ __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restr
             for (int j = 0; j < MLA_CHUNK * MLA_KV / 8 / 128; ++j) {
                 const int i = tid + 128 * j, s = i / (MLA_KV / 8), c8 = i % (MLA_KV / 8);
                 const int cell = s_cell[s];
-                v[j] = cell < 0 ? make_uint4(0, 0, 0, 0) : ((const uint4*) (lat + (size_t) MLA_KV * cell))[c8];
+                v[j] = cell < 0 ? make_uint4(0, 0, 0, 0)
+                               : ((const uint4*) (lat_base(lat, lat_host, split, cell) + (size_t) MLA_KV * cell))[c8];
             }
 #pragma unroll
             for (int j = 0; j < MLA_CHUNK * MLA_KV / 8 / 128; ++j) {
@@ -3600,7 +3623,8 @@ __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restr
             for (int j = 0; j < NL; ++j) {
                 const int i = tid + 128 * j, s = i / (MLA_KV / 16), c16 = i % (MLA_KV / 16);
                 const int cell = s_cell[s];
-                const uint8_t* rec = (const uint8_t*) lat + (size_t) lat8_rec_bytes(MLA_KV) * (cell < 0 ? 0 : cell);
+                const uint8_t* rec = (const uint8_t*) lat_base(lat, lat_host, split, cell) +
+                                     (size_t) lat8_rec_bytes(MLA_KV) * (cell < 0 ? 0 : cell);
                 v[j] = cell < 0 ? make_uint4(0, 0, 0, 0) : *(const uint4*) (rec + 16 * c16);
                 // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
                 const float s0 = cell < 0 ? 0.0f : __half2float(((const __half*) (rec + MLA_KV))[c16 >> 1]);
@@ -3621,7 +3645,8 @@ __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restr
         } else {
             for (int i = tid; i < MLA_CHUNK * MLA_KV; i += 128) {
                 const int s = i / MLA_KV, c = i - s * MLA_KV, cell = s_cell[s];
-                sL[s * MLA_ROW + c] = cell < 0 ? (uint16_t) 0 : lat_h(lat_any(lat, true, MLA_KV, cell, c));
+                sL[s * MLA_ROW + c] =
+                    cell < 0 ? (uint16_t) 0 : lat_h(lat_any(lat, lat_host, split, true, MLA_KV, cell, c));
             }
         }
         __syncthreads();
@@ -6486,8 +6511,9 @@ void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaSt
 
 // the split attention of one token: q_abs (n_head x kv_lora) over its selected cells -> ctx; false when the split
 // kernels are not available on this device (mla() then runs its one-kernel form)
-static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head,
-                             int qk_nope, int kv_lora, float* ctx, cudaStream_t s, bool lat_q8, bool token = false);
+static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const uint16_t* lat_host, long long split,
+                             const int* cells, int n_sel, int n_head, int qk_nope, int kv_lora, float* ctx,
+                             cudaStream_t s, bool lat_q8, bool token = false);
 
 #if defined(MAYA_USE_HIP)
 namespace {
@@ -6554,9 +6580,9 @@ void mla_q_abs(const float* q, int64_t q_stride, const uint16_t* wk_b, int n_hea
 }
 
 bool mla_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int qk_nope,
-                int kv_lora, float* ctx, cudaStream_t s, bool lat_q8) {
+                int kv_lora, float* ctx, cudaStream_t s, bool lat_q8, const uint16_t* lat_host, long long split) {
     if (kv_lora % 32 != 0 || getenv("SAGUARO_GLM_MLA1") != nullptr) return false;
-    return mla_split_attend(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, ctx, s, lat_q8);
+    return mla_split_attend(q_abs, lat, lat_host, split, cells, n_sel, n_head, qk_nope, kv_lora, ctx, s, lat_q8);
 }
 
 void mla_out(const float* ctx, int64_t ctx_stride, const uint16_t* wv_b, int n_head, int kv_lora, int v_head, int ncol,
@@ -6609,7 +6635,7 @@ static bool mla_mma_on(int dev) {
 
 bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat, const int* cells, int64_t c_stride,
                       const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
-                      cudaStream_t s, bool lat_q8) {
+                      cudaStream_t s, bool lat_q8, const uint16_t* lat_host, long long split) {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 16 || kv_lora != MLA_KV || T < 1 || getenv("SAGUARO_GLM_MLA1") != nullptr ||
@@ -6625,7 +6651,8 @@ bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat,
         MlaToks tk{};
         for (int i = 0; i < nt; ++i) tk.n_sel[i] = n_sel[t0 + i];
         mla_split_mma_kernel<<<dim3(MLA_NC, (n_head + 15) / 16, nt), 128, MLA_MMA_SMEM, s>>>(
-            q_abs + t0 * q_stride, q_stride, lat, cells + t0 * c_stride, c_stride, tk, n_head, qk_nope, part, lat_q8);
+            q_abs + t0 * q_stride, q_stride, lat, lat_host, split, cells + t0 * c_stride, c_stride, tk, n_head, qk_nope,
+            part, lat_q8);
         mla_combine_wide_kernel<<<dim3(n_head, (kv_lora + 127) / 128, nt), 128, 0, s>>>(part, tk, n_head, kv_lora,
                                                                                          ctx + t0 * ctx_stride, ctx_stride);
     }
@@ -6643,7 +6670,8 @@ bool mla_rows_ok(int kv_lora) {
 
 bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
                      const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
-                     float* part, int part_tokens, cudaStream_t s, bool lat_q8) {
+                     float* part, int part_tokens, cudaStream_t s, bool lat_q8, const uint16_t* const* lat_host,
+                     const long long* split) {
     if (T < 1 || part == nullptr || part_tokens < 1 || !mla_rows_ok(kv_lora)) return false;
     const int G = std::min(part_tokens, kMlaTokMax);
     for (int t0 = 0; t0 < T; t0 += G) {
@@ -6653,9 +6681,12 @@ bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const
             tk.n_sel[i] = n_sel[t0 + i];
             tk.lat[i] = lat[t0 + i];
             tk.cells[i] = cells[t0 + i];
+            tk.lat_host[i] = lat_host != nullptr ? lat_host[t0 + i] : nullptr;
+            tk.split[i] = split != nullptr ? split[t0 + i] : 0;
         }
         mla_split_mma_kernel<<<dim3(MLA_NC, (n_head + 15) / 16, nt), 128, MLA_MMA_SMEM, s>>>(
-            q_abs + t0 * q_stride, q_stride, lat[t0], cells[t0], 0, tk, n_head, qk_nope, part, lat_q8);
+            q_abs + t0 * q_stride, q_stride, lat[t0], lat_host != nullptr ? lat_host[t0] : nullptr,
+            split != nullptr ? split[t0] : 0, cells[t0], 0, tk, n_head, qk_nope, part, lat_q8);
         mla_combine_wide_kernel<<<dim3(n_head, (kv_lora + 127) / 128, nt), 128, 0, s>>>(part, tk, n_head, kv_lora,
                                                                                          ctx + t0 * ctx_stride, ctx_stride);
     }
@@ -6663,14 +6694,18 @@ bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const
     return true;
 }
 
-static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head,
-                             int qk_nope, int kv_lora, float* ctx, cudaStream_t s, bool lat_q8, bool token) {
+static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const uint16_t* lat_host, long long split,
+                             const int* cells, int n_sel, int n_head, int qk_nope, int kv_lora, float* ctx,
+                             cudaStream_t s, bool lat_q8, bool token) {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 16) return false;
-    if (mla_attend_batch(q_abs, 0, lat, cells, 0, &n_sel, 1, n_head, qk_nope, kv_lora, ctx, 0, s, lat_q8)) return true;
-    // Volta: the prompt's one-pass tensor-core kernel in cell splits (SAGUARO_GLM_MLA_V70=0: the F32 chunks below)
-    if (kv_lora == 512 && getenv("SAGUARO_GLM_MLA_ATTN1") == nullptr) {
+    if (mla_attend_batch(q_abs, 0, lat, cells, 0, &n_sel, 1, n_head, qk_nope, kv_lora, ctx, 0, s, lat_q8, lat_host,
+                         split))
+        return true;
+    // Volta: the prompt's one-pass tensor-core kernel in cell splits (SAGUARO_GLM_MLA_V70=0: the F32 chunks below).
+    // Not under the K/V window: v70 reads the card's cache only - the split kernels below read the host tier in place.
+    if (kv_lora == 512 && split == 0 && getenv("SAGUARO_GLM_MLA_ATTN1") == nullptr) {
         int vcap = 0;
         float* vpart = mla_part(dev, n_head, kv_lora, 64, &vcap);
         if (vpart != nullptr && maya::kernels::glmb::mla_decode_v70(q_abs, lat, cells, n_sel, n_head, kv_lora,
@@ -6703,7 +6738,7 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
     if (part != nullptr && cap >= n_chunks && t2.on) {
         const size_t smem2 = (size_t) MLA_CHUNK * kv_lora * sizeof(uint16_t) + (size_t) t2.hpb * MLA_CHUNK * sizeof(float);
         const dim3 grid(n_chunks, (n_head + t2.hpb - 1) / t2.hpb);
-#define MLA2(H, L, V) mla_split2_kernel<H, L, V><<<grid, 256, smem2, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part, lat_q8)
+#define MLA2(H, L, V) mla_split2_kernel<H, L, V><<<grid, 256, smem2, s>>>(q_abs, lat, lat_host, split, cells, n_sel, n_head, qk_nope, kv_lora, part, lat_q8)
 #define MLA2_HPB(H) do { if (t2.lanes) { if (t2.vec) MLA2(H, true, true); else MLA2(H, true, false); } \
                          else { if (t2.vec) MLA2(H, false, true); else MLA2(H, false, false); } } while (0)
         if (t2.hpb == 64) MLA2_HPB(64);
@@ -6717,11 +6752,12 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
             mla_combine_kernel<<<n_head, 256, 0, s>>>(part, n_chunks, n_head, kv_lora, ctx);
     } else if (part != nullptr && cap >= n_chunks) {
         mla_split_kernel<<<dim3(n_chunks, (n_head + MLA_HPB - 1) / MLA_HPB), 256, smem, s>>>(
-            q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part, lat_q8);
+            q_abs, lat, lat_host, split, cells, n_sel, n_head, qk_nope, kv_lora, part, lat_q8);
         mla_combine_kernel<<<n_head, 256, 0, s>>>(part, n_chunks, n_head, kv_lora, ctx);
     } else {
-        mla_attn_kernel<<<n_head, 256, ((size_t) kv_lora + n_sel) * sizeof(float), s>>>(q_abs, lat, cells, n_sel,
-                                                                                        qk_nope, kv_lora, ctx, lat_q8);
+        mla_attn_kernel<<<n_head, 256, ((size_t) kv_lora + n_sel) * sizeof(float), s>>>(q_abs, lat, lat_host, split,
+                                                                                        cells, n_sel, qk_nope, kv_lora,
+                                                                                        ctx, lat_q8);
     }
     launch_check("mla_attend");
     return true;
@@ -6729,7 +6765,7 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
 
 void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint16_t* lat, const int* cells, int n_sel,
          int n_head, int qk_nope, int kv_lora, int v_head, void* out_q8_1, cudaStream_t s, bool lat_q8,
-         const MlaMarks* marks, bool token) {
+         const MlaMarks* marks, bool token, const uint16_t* lat_host, long long split) {
     const auto mark = [marks](const char* nm) {
         if (marks) marks->fn(marks->ctx, nm);
     };
@@ -6739,8 +6775,8 @@ void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint1
     cudaGetDevice(&dev);
     if (getenv("SAGUARO_GLM_MLA1") != nullptr || dev >= 16 || kv_lora % 32 || v_head % 32) {
         const size_t smem = ((size_t) qk_nope + 2 * kv_lora + v_head + n_sel) * sizeof(float);
-        mla_kernel<<<n_head, 256, smem, s>>>(q, wk_b, wv_b, lat, cells, n_sel, qk_nope, kv_lora, v_head,
-                                             (block_q8_1*) out_q8_1, lat_q8);
+        mla_kernel<<<n_head, 256, smem, s>>>(q, wk_b, wv_b, lat, lat_host, split, cells, n_sel, qk_nope, kv_lora,
+                                             v_head, (block_q8_1*) out_q8_1, lat_q8);
         launch_check("mla");
         mark("mla");
         return;
@@ -6749,8 +6785,8 @@ void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint1
         scratch[dev] = nullptr;
         cudaGetLastError();
         const size_t smem = ((size_t) qk_nope + 2 * kv_lora + v_head + n_sel) * sizeof(float);
-        mla_kernel<<<n_head, 256, smem, s>>>(q, wk_b, wv_b, lat, cells, n_sel, qk_nope, kv_lora, v_head,
-                                             (block_q8_1*) out_q8_1, lat_q8);
+        mla_kernel<<<n_head, 256, smem, s>>>(q, wk_b, wv_b, lat, lat_host, split, cells, n_sel, qk_nope, kv_lora,
+                                             v_head, (block_q8_1*) out_q8_1, lat_q8);
         launch_check("mla");
         mark("mla");
         return;
@@ -6760,7 +6796,7 @@ void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint1
     headwise_gemv_kernel<<<n_head * kv_lora / 32, 256, 0, s>>>(wk_b, q, kv_lora, qk_nope, q_abs, nullptr);
     mark("mla_q_abs");
     // the split attention: chunks of MLA_CHUNK cells, partials per (chunk, head), then the merge (mla_split_attend)
-    mla_split_attend(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, ctx, s, lat_q8, token);
+    mla_split_attend(q_abs, lat, lat_host, split, cells, n_sel, n_head, qk_nope, kv_lora, ctx, s, lat_q8, token);
     mark("mla_attend");
     headwise_gemv_kernel<<<n_head * v_head / 32, 256, 0, s>>>(wv_b, ctx, v_head, kv_lora, nullptr,
                                                               (block_q8_1*) out_q8_1);
