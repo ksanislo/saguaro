@@ -9,9 +9,14 @@
 // leaked (the seat's live bytes equal what the records hold, a release of memory that is not live fails), and no record
 // nobody can free (the seed ends with every record dropped and the seat whole).
 // The suite runs a fixed set of seeds under 20 s; off the suite: --seeds N [--start K] runs N seeds from K and prints
-// the seed on a failure.  CPU only: a counting malloc-backed PartMemory, no GPU, no engine.
+// the seed on a failure.  CPU only: no GPU, no engine.
+// store-hunt2-144: half the seeds (the even ones) run on the device seat over gpu::fake - the real mem::DevicePartMemory
+// and backend_cuda.cpp behind src/gpu/fake/compat, as host_stress_test does - with the card's room a fake foreign process
+// grabs and gives back (it rises and falls); the other half keep the counting malloc seat.  The fake's device memory is
+// host memory underneath, so this is still a CPU test.
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
+#include "gpu_fake.hpp"   // (store-hunt2-144) the fake device backend behind the device seat
 
 #include <algorithm>
 #include <atomic>
@@ -64,7 +69,11 @@ namespace {
 
 // The seat: every region with its size, what is live counted.  dev_cap: the card room (dev >= 0) - a limit that
 // rises and falls; past it an allocation is refused, as a full card refuses one.
+// store-hunt2-144: `under` - when set (a device seed), every call goes to the real device seat over gpu::fake
+// (mem::DevicePartMemory), so the store runs against the seat a card uses, not a counting malloc; the wrapper still
+// counts what is live for the accounting checks.
 struct Seat : mem::PartMemory {
+    std::unique_ptr<mem::PartMemory> under;
     std::map<void*, std::pair<size_t, int>> live;
     int64_t live_bytes = 0, dev_bytes = 0;
     int64_t dev_cap = INT64_MAX;
@@ -72,14 +81,45 @@ struct Seat : mem::PartMemory {
 
     void* alloc(int dev, size_t bytes) override {
         if (dev >= 0 && dev_bytes + (int64_t) bytes > dev_cap) return nullptr;
-        void* p = std::calloc(bytes ? bytes : 1, 1);
+        void* p = under ? under->alloc(dev, bytes) : std::calloc(bytes ? bytes : 1, 1);
         if (!p) return nullptr;
         live[p] = {bytes, dev};
         live_bytes += (int64_t) bytes;
         if (dev >= 0) dev_bytes += (int64_t) bytes;
         return p;
     }
-    void release(void* p, int /*dev*/) override {
+    void* alloc_pinned(size_t bytes) override {
+        void* p = under ? under->alloc_pinned(bytes) : std::calloc(bytes ? bytes : 1, 1);
+        if (!p) return nullptr;
+        live[p] = {bytes, -1};
+        live_bytes += (int64_t) bytes;
+        return p;
+    }
+    void release(void* p, int dev) override {
+        counted(p);
+        if (under) under->release(p, dev);
+    }
+    void release_pinned(void* p) override {
+        counted(p);
+        if (under) under->release_pinned(p);
+    }
+    bool copy(void* d, int dd, const void* s, int sd, size_t n) override {
+        if (under) return under->copy(d, dd, s, sd, n);
+        std::memcpy(d, s, n);
+        return true;
+    }
+    bool device_backed() const override { return under && under->device_backed(); }
+    void mem_info(int dev, size_t* f, size_t* t) override {
+        if (under) under->mem_info(dev, f, t);
+        else {
+            *f = 0;
+            *t = 0;
+        }
+    }
+    const char* name() const override { return under ? under->name() : "stress seat"; }
+
+private:
+    void counted(void* p) {
         const auto it = live.find(p);
         if (it == live.end()) {
             ++double_free;
@@ -91,13 +131,6 @@ struct Seat : mem::PartMemory {
         if (it->second.second >= 0) dev_bytes -= (int64_t) it->second.first;
         live.erase(it);
     }
-    bool copy(void* d, int, const void* s, int, size_t n) override {
-        std::memcpy(d, s, n);
-        return true;
-    }
-    bool device_backed() const override { return false; }
-    void mem_info(int, size_t* f, size_t* t) override { *f = 0; *t = 0; }
-    const char* name() const override { return "stress seat"; }
 };
 
 // ---- the toy model: a fixed part, a windowed K/V, a host-only part, and (some variants) a pinned host part
@@ -209,6 +242,8 @@ struct Run {
     Seat seat;
     Toy toy;
     fs::path dir;
+    bool device = false;        // (store-hunt2-144) the seat is the device seat over gpu::fake (even seeds)
+    uint64_t grabbed = 0;       // ... the card's room a fake foreign process holds (rises and falls with it)
 
     std::atomic<bool> disk_fail{false}, disk_slow{false}, hold_disk{false};   // (hold_disk: a write waits until it is over)
     std::atomic<uint64_t> tap_n{0};
@@ -231,6 +266,23 @@ struct Run {
         std::error_code ec;
         fs::remove_all(dir, ec);
         fs::create_directories(dir, ec);
+        // (store-hunt2-144 area 1) half the seeds run on the device seat over gpu::fake: the real mem::DevicePartMemory
+        // and backend_cuda.cpp behind the compat shim, the card's room a fake foreign process grabs and gives back.
+        if (seed % 2 == 0) {
+            maya::gpu::fake::configure({});
+            seat.under = mem::make_device_part_memory();
+            device = true;
+        }
+    }
+
+    // The card's room is unbounded again: the wrapper's cap lifted and (device seat) the fake foreign process's
+    // grab given back - a restart, the twins and the finish all need the whole card to bring chats back.
+    void card_full_clear() {
+        seat.dev_cap = INT64_MAX;
+        if (device && grabbed) {
+            maya::gpu::fake::release_vram(grabbed);
+            grabbed = 0;
+        }
     }
 
     // ---- the config: the toy's limits, some of them moving with the seed (and again at a new start)
@@ -517,8 +569,21 @@ struct Run {
         const int pick = (int) (rng() % 7);
         if (pick == 0)
             ram_free = (rng() % 2) ? (1ull << 40) : (1ull << 14);   // the RAM free rises and falls
-        else if (pick == 1)
-            seat.dev_cap = (rng() % 2) ? INT64_MAX : (int64_t) (ram_bound() + rng() % ram_bound());   // the card room
+        else if (pick == 1) {
+            // the card room rises and falls: on the device seat a fake foreign process grabs the card's VRAM (the
+            // card fills, the seat refuses) and gives it back; on the host seat the wrapper's own cap moves.
+            if (device) {
+                if (grabbed) {
+                    maya::gpu::fake::release_vram(grabbed);
+                    grabbed = 0;
+                } else {
+                    const size_t vram = maya::gpu::fake::config().vram_bytes;
+                    grabbed = vram > (1ull << 20) ? vram - (1ull << 20) : 0;   // (leave ~1 MiB: the small parts still fit)
+                    if (grabbed) maya::gpu::fake::grab_vram(grabbed);
+                }
+            } else
+                seat.dev_cap = (rng() % 2) ? INT64_MAX : (int64_t) (ram_bound() + rng() % ram_bound());
+        }
         else if (pick == 2)
             (void) st->give_card();   // the longest idle chat leaves the cards for a read or a step
         else if (pick == 3 && cfg.window_cells) {
@@ -642,7 +707,7 @@ struct Run {
     void op_restart() {   // a stop and a new start on the same folder
         disk_fail.store(false);
         disk_slow.store(false);
-        seat.dev_cap = INT64_MAX;   // (the round trip is about the folder, not about a short card)
+        card_full_clear();   // (the round trip is about the folder, not about a short card)
         ram_free = 1ull << 40;
         st->wait_io();
         for (Chat& c : chats)
@@ -840,7 +905,7 @@ struct Run {
         g_op_name = "twins, restart";
         disk_fail.store(false);
         disk_slow.store(false);
-        seat.dev_cap = INT64_MAX;
+        card_full_clear();
         ram_free = 1ull << 40;
         while (!chats.empty()) {
             if (conv::Record* r = find(chats.front().hint)) st->drop(*r);
