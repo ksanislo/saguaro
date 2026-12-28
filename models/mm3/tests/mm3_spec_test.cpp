@@ -595,6 +595,69 @@ static void test_dspark(const std::string& pack) {
         CHECK(p.name != "dspark_ring");
 }
 
+// (mm3-joined-144 step 2) the draft ring is never rebuilt: park carries it whole (part_to_host over the fixed
+// part, store.cpp's park), restore carries it back whole (fill_views over the parked bytes), and the checkpoint
+// and the undo keep its bytes whole too (each_fixed covers every fixed part, the ring included).  A chat parked,
+// restored or rolled back with drafts on finds its ring exactly as it left it - no rebuild, and no window where
+// drafts are off for one.  Pinned here on the runtime's own store: the ring's bytes after every move.
+static void test_ring_moves(const std::string& pack) {
+    const std::filesystem::path dir = std::filesystem::path(pack).parent_path();
+    const std::string dpack = write_pack(dir / "ring_moves", false, 16, 0, 1);
+    sm::ModelConfig c = config(dpack, {0, 1});
+    c.draft = 3;
+    c.max_context = 2048;
+    const sm::ModelSpec s = fam::describe_family(c);
+    int ring = -1;
+    for (size_t i = 0; i < s.state.size(); ++i)
+        if (s.state[i].name == "dspark_ring") ring = (int) i;
+    CHECK(ring >= 0 && s.state[(size_t) ring].fixed_bytes > 0);
+    if (ring < 0) return;
+    const uint64_t fixed = s.state[(size_t) ring].fixed_bytes;
+    const auto mem = saguaro::mem::make_host_part_memory();
+    saguaro::conv::StoreConfig sc;
+    sc.initial_cells = 64;
+    sc.max_cells = 2048;
+    for (const sm::StatePart& p : s.state) sc.part_dev.push_back(p.dev);
+    saguaro::conv::Store store(s, *mem, sc);
+    std::string err;
+    saguaro::conv::Record* rec = store.create(0, err);
+    CHECK(rec != nullptr);
+    if (!rec) return;
+    auto ring_at = [&]() -> uint8_t* {
+        const sm::PartRegion& v = store.kv(*rec).parts[(size_t) ring].vram;
+        CHECK(v.base != nullptr && v.bytes >= fixed && v.cells == 0);
+        return (uint8_t*) v.base;
+    };
+    auto fill = [&](int turn) {
+        uint8_t* at = ring_at();
+        if (!at) return;
+        for (uint64_t b = 0; b < fixed; ++b) at[b] = (uint8_t) (turn * 37 + b % 251);
+    };
+    auto holds = [&](int turn) {
+        const uint8_t* at = ring_at();
+        if (!at) return false;
+        for (uint64_t b = 0; b < fixed; ++b)
+            if (at[b] != (uint8_t) (turn * 37 + b % 251)) return false;
+        return true;
+    };
+    fill(1);
+    CHECK(holds(1));
+    CHECK(store.park(*rec, err) && store.make_resident(*rec, err) && holds(1));   // (parked and back: the ring whole)
+    fill(2);
+    const std::vector<int32_t> prompt = {1, 2, 3};
+    CHECK(store.checkpoint(*rec, prompt, err));
+    fill(3);
+    CHECK(store.restore_checkpoint(*rec, err) && holds(2));   // (rolled back to the reply start: the ring as it stood there)
+    CHECK(rec->fed == prompt);
+    rec->fed = {1, 2, 3, 4, 5};   // (the tokens decoded past the checkpoint)
+    fill(4);
+    CHECK(store.keep_undo(*rec));
+    fill(5);
+    store.go_back(*rec);   // (the device fault's way back: the ring as the undo kept it)
+    CHECK(holds(4) && rec->fed.size() == 5);
+    CHECK(store.stats().parks == 1 && store.stats().restores == 1);
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -624,6 +687,7 @@ int main() {
     test_settings(pack);
     test_vision(pack);
     test_dspark(pack);
+    test_ring_moves(pack);
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);
