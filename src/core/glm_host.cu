@@ -343,6 +343,8 @@ bool Glm5Model::host_issue(HostLane& L, const std::vector<HostRow>& rows, int at
             r.kda_S = &c.kda_S;
             r.kda_conv = &c.kda_conv;
             r.dsa_lat = &c.dsa_lat;
+            r.dsa_lat_host = &c.dsa_lat_host;
+            r.lat_split = c.split;
             r.dsa_ik = &c.dsa_ik;
             r.dsa_ig = &c.dsa_ig;
             r.dsa_pool = &c.dsa_pool;
@@ -840,6 +842,8 @@ bool Glm5Model::host_win_issue(HostWin& W, const std::vector<HostRow>& rows, boo
                 q.kda_S = &cc.kda_S;
                 q.kda_conv = &cc.kda_conv;
                 q.dsa_lat = &cc.dsa_lat;
+                q.dsa_lat_host = &cc.dsa_lat_host;
+                q.lat_split = cc.split;
                 q.dsa_ik = &cc.dsa_ik;
                 q.dsa_ig = &cc.dsa_ig;
                 q.dsa_pool = &cc.dsa_pool;
@@ -1138,6 +1142,8 @@ bool Glm5Model::host_draft_run(const std::vector<HostDraftReq>& reqs, HostDraftO
         rb.state = c.state;
         rb.ring = L->ik_ring_;
         rb.dsa_lat = &c.dsa_lat;
+        rb.dsa_lat_host = &c.dsa_lat_host;
+        rb.lat_split = c.split;
         rb.dsa_ik = &c.dsa_ik;
         rb.dsa_ig = &c.dsa_ig;
         rb.dsa_pool = &c.dsa_pool;
@@ -1166,6 +1172,8 @@ bool Glm5Model::host_draft_run(const std::vector<HostDraftReq>& reqs, HostDraftO
         rr.kda_S = &c.kda_S;
         rr.kda_conv = &c.kda_conv;
         rr.dsa_lat = &c.dsa_lat;
+        rr.dsa_lat_host = &c.dsa_lat_host;
+        rr.lat_split = c.split;
         rr.dsa_ik = &c.dsa_ik;
         rr.dsa_ig = &c.dsa_ig;
         rr.dsa_pool = &c.dsa_pool;
