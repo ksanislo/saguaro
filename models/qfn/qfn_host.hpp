@@ -63,6 +63,7 @@ public:
     virtual int64_t lone_read() const { return 0; }
     virtual bool reads_beside() const { return false; }
     virtual double read_turn_ms() const { return 0; }
+    virtual int64_t read_turn_least() const { return 1024; }
     virtual Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
         (void) row, (void) chunk, (void) ctx;
         return Status::fail("qfn: this engine reads no prompts");

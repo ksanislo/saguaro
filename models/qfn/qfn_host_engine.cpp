@@ -258,6 +258,10 @@ public:
     int64_t lone_read() const override { return read_ ? read_->lone_read() : 0; }
     bool reads_beside() const override { return read_ && read_->beside(); }
     double read_turn_ms() const override { return read_ ? read_->turn_ms() : 0; }
+#if defined(SAGUARO_GPU_METAL)
+    // a whole chunk: each turn is a pass over the streamed experts, whatever its size
+    int64_t read_turn_least() const override { return read_ ? std::max<int64_t>(1024, read_->prompt.sp.chunk()) : 1024; }
+#endif
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         const strata::core::OnDevice on_main(main_);
         on_host();
