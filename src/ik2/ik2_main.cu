@@ -14369,11 +14369,18 @@ int main(int argc, char** argv) {
     //  the load's cells (keep_now) instead of the full context's - a load at 1M starts with as many experts on
     //  the card as one at 32K, and the chats' growth takes the rest back (hosted_give, asked by the host's
     //  CardBudget).  The fits decision above used `keep` (the full context), as the plan says; where every
-    //  expert fits beside the full context nothing changes - that load has no RAM copies and no give-way.)
+    //  expert fits beside the full context nothing changes - that load has no RAM copies and no give-way.
+    //  (REVIEW-RESULT finding 4: the sizing follows the wiring - where every expert fits the host's plan books
+    //  the cache full (gives_way() false, no give-way wired), so keep_now is not applied there either: the
+    //  forced-offload corner, SAGUARO_IK2_OFF=1, would otherwise start a cache below what `keep` allows with
+    //  nothing to give it back or take it back.)
     size_t keep_use = g_hosted_keep;
-    if (g_host_give && g_off_want && d == 0 && g_off_dynamic && g_hosted_keep_now > 0 &&
-        g_hosted_keep_now < g_hosted_keep)
+    const bool give_sizing = g_host_give && g_off_want && d == 0 && g_off_dynamic &&
+                             g_hosted_keep_now > 0 && g_hosted_keep_now < g_hosted_keep;
+    if (give_sizing && !fits)
         keep_use = g_hosted_keep_now;
+    else if (give_sizing)
+        maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_GIVE is on, but every expert fits beside the full context - the cache keeps the full context's size and gives no way (the host's plan books it full)\n");
     fr -= std::min(fr, keep_use);
 #endif
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0),
