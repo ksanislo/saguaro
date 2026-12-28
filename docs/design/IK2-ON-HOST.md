@@ -54,6 +54,32 @@ gain. A full visit's rows are found at `position % cells`, so chats of different
 A verify window (drafting), pictures, a pair that cannot hold every expert, too little RAM for the experts, q4 K/V, cards
 not numbered from 0, more than two cards, two cards without tensor parallelism, builds without CUDA or HIP.
 
+## Feature, by where it runs (unit 9: serve/families/ik2.py)
+
+A saguaro-ik2 config runs over the host with `SAGUARO_IK2_HOST=1` (one constant, `HOST_DEFAULT`, flips the default once
+the card tests pass; until then saguaro-ik2 is the default and the host path is opt-in).  "Job" points at the units left
+below, or says what is done.
+
+| Feature | saguaro-ik2 | the host (family ik2) | Job |
+|---|---|---|---|
+| Chat template, tool calls, thinking, stop words | the server's frontend (tools/ik2/chat_template.jinja) + the engine's EOS | the same frontend; the same token ids in the bgen; the server closes the thinking, cuts at the stop ids, and sends the stop ids too | done - server code, engine-blind |
+| Sampling | the GEN line's keys (temperature, top_p, top_k, min_p, seed, penalties); the engine samples | the bgen's sampling kv; the host samples; no temperature = greedy on both | done |
+| Usage figures | the DONE line (generated, prompt_tokens, prompt_ms, decode_ms, finish, hits, lookups) | the bdone (the same keys but hits/lookups) | done; the Monitor's expert panel stays empty (no hits/lookups) |
+| One card / a pair | `--gpus 1` / `--gpus 2` (the engine's own split) | layout `single` / `tp2`; `--tp 1` on a pair, `--tp 2` on one card, >2 cards: refused by name | done |
+| The chunk | `--chunk 1024/2048/8192` | fixed at 2048 (kChunk, ik2_spec.hpp:29); a config's other chunk runs at 2048, said at the start | none yet |
+| Experts in RAM behind a VRAM cache | the engine's dynamic offload path | `HostExperts` over runtime/experts' RAM store, the cache's slots from the plan (ik2_model.cpp:33) | done |
+| Several chats in a step | `par_step` | `decode` with several rows (`hosted_par`, ik2_model.cpp:93) | done |
+| Saved conversations | `SAGUARO_IK2_SLOT_DIR` | the host's `--session-dir`: a `host` folder beside the old engine's, its files never read by the other | done |
+| Drafting (`--drafting`, `--draft`) | `spec_step`, `fast_block`, ik2_draft.cu | refused by name | unit 2 |
+| K/V formats | f16, fp8 (and q4 through the engine) | f16, fp8 only; q4 refused (kv_value_bytes, ik2_spec.hpp:112) | a later unit |
+| K/V streaming | `--kv-streaming on` | refused | unit 5 |
+| The CPU lane | `--threads` (the engine's lane) | refused - the host's path has no CPU lane | unit 4 |
+| Expert pairs, four cards | the engine's pair path | refused (>2 cards) | unit 6 |
+| Pictures | GENI + the vision tower | refused | unit 7 |
+| Strata packs | the engine reads them | refused by the pack's magic (read_geometry, ik2_spec.hpp:58) | unit 7 |
+| Cards not numbered from 0 | the engine's own `--peer-device` | refused: the engine numbers its cards from 0 (ik2_spec.hpp:133) - use CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES | none |
+| Mac (Metal) | saguaro-ik2-metal (src/ik2/metal) | not there yet; the Mac keeps saguaro-ik2 | unit 8 |
+
 ## What the host lacks for this model
 
 - **RAM for experts in the plan.** `host_bytes` carries it only when the card's size is known and too small; the
@@ -83,7 +109,9 @@ Each is at most about 2,000 moved lines and builds alone.
 6. Expert pairs and four cards.
 7. Pictures through the host's picture input; Strata packs.
 8. Metal: src/ik2/metal behind the same `ik2_host.hpp` calls.
-9. families/ik2.py starts `saguaro-model` for the layouts that passed on cards; then `main`'s serve half is deleted.
+9. serve/families/ik2.py is in (unit 9, REPORT-ik2-server-144.md): a saguaro-ik2 config translates to the host behind
+   `SAGUARO_IK2_HOST=1`, and setup builds the family into saguaro-model.  Left: the card tests (unit 1), then flipping
+   `HOST_DEFAULT`; then `main`'s serve half is deleted.
 
 ## Unit 3: experts give way to chats (plan)
 

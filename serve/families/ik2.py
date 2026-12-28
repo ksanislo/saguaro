@@ -1,0 +1,214 @@
+"""serve/families/ik2.py - a saguaro-ik2 config served by the shared model host (saguaro-model) instead.
+
+One switch, SAGUARO_IK2_HOST (in the config's "env", or in the shell): not set, saguaro-ik2 serves an Inkling 2 config
+until the card tests pass (HOST_DEFAULT below - one constant flips it, docs/design/IK2-ON-HOST.md unit 9); 0: saguaro-ik2;
+1: the model host or no start.  On a Mac and on Windows always saguaro-ik2.  to_host() gives the model-host config that
+serve/model_host.py starts, from the same file saguaro-ik2 is started from: every engine option the config makes is
+either the load's (the host reads the GGUF itself), the host's (a key of the model-host config), the host's own way
+(a note beside it), or refused by name - never dropped in silence (serve/qfn_host.py is the pattern).  A layout the
+host does not run yet (docs/design/IK2-ON-HOST.md's "What is refused, by name") falls back to saguaro-ik2 with one
+log line, unless SAGUARO_IK2_HOST=1 asks for the host: then the refusal stands.
+
+CPU only; no GPU, no engine, no card.
+"""
+from __future__ import annotations
+
+import mmap
+import os
+import sys
+from pathlib import Path
+
+from serve import qfn_host
+
+SWITCH = "SAGUARO_IK2_HOST"
+HOST_DEFAULT = False            # (the plan's one constant: saguaro-ik2 stays the default until the card tests pass -
+                                #  docs/design/IK2-ON-HOST.md unit 9; True flips an Inkling 2 config to the host)
+
+# the build stamp: app/model_host/families.hpp's ik2 row ({"ik2", ..., {"inkling2", "inkling2_loop"}}) compiles the
+# literal into saguaro-model only with -DSAGUARO_HOST_IK2=ON; serve/qfn_host.py reads the QFN line the same way
+CARRIES = b"inkling2_loop"
+WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on saguaro-ik2 instead'
+_carries: dict = {}
+
+# the host does these in its own way: option -> what stands there instead (a note at the start, never a silent drop)
+HOST_WAY = {
+    "--serve": "the host serves", "--serve-ik2": "the host serves",
+    "--chunk": "the host reads 2048 tokens a pass (models/ik2/ik2_spec.hpp's kChunk)",
+    "--threads": "the host's path has no CPU lane yet - its threads do nothing there",
+    "--cache-gb": "the host's plan sizes the expert cache (ik2_spec.hpp's placement)",
+    "--eos": "the tokenizer's", "--image-token": "the tokenizer's", "--user-token": "the tokenizer's",
+    "--kv-streaming": "nothing streams on the host path yet (a later unit); auto stays off there",
+}
+
+# read by saguaro-ik2's own serve loop / saved conversations alone: nothing here acts on them, so the start names
+# the ones that are set (the host keeps its own conversations over the declared parts)
+IGNORED_ENV = frozenset("SAGUARO_IK2_" + k for k in """SLOT_DAYS SLOT_GB SLOT_MIN SLOT_BG
+ DRAFT_ADAPT DRAFT_ATTN DRAFT_BACKOFF DRAFT_BF16_COLS DRAFT_CONF DRAFT_COUPLE DRAFT_COUPLE_T DRAFT_CTX DRAFT_DECAY
+ DRAFT_FILE DRAFT_FOLD DRAFT_FORCE DRAFT_GATE DRAFT_GPU DRAFT_GRAPH DRAFT_HEAD_TILES DRAFT_IDS DRAFT_KV DRAFT_LEARN
+ DRAFT_MEASURE DRAFT_POLICY DRAFT_POS_DECAY DRAFT_PROBE DRAFT_PROBE_W DRAFT_Q8COLS DRAFT_REST DRAFT_SHORTLIST
+ DRAFT_SNAP DRAFT_SNAP_RINGS DRAFT_START DRAFT_TIE DRAFT_TOKENS DRAFT_TRUST DRAFT_WIDTH
+ KV_START SNAP_MSG SNAP SNAPSHOT_COPY_THREADS""".split())
+
+# answers or the layout would come out different without them: refused, never dropped (the older two-GPU modes and
+# the CPU lane are outside what the host runs - docs/design/IK2-ON-HOST.md's "What is refused, by name")
+REFUSED_ENV = ("SAGUARO_IK2_EP", "SAGUARO_IK2_TP", "SAGUARO_IK2_CPU",
+               "SAGUARO_IK2_LANE", "SAGUARO_IK2_LANE_THREADS", "SAGUARO_IK2_LANE_ROWS", "SAGUARO_IK2_LANE_NUMA",
+               "SAGUARO_IK2_LANE_TUNE")
+
+KV_OK = ("", "f16", "fp16", "fp8", "e4m3")     # models/ik2/ik2_spec.hpp's kv_value_bytes: q4 is not on the host
+
+
+def is_ik2(cfg: dict) -> bool:
+    """Whether this config is an Inkling 2 one (the installer record's family, or the engine's own name)."""
+    inst = cfg.get("installer") or {}
+    if inst.get("family") == "ik2":
+        return True
+    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return exe.startswith(("saguaro-ik2", "maya-ik2")) and not exe.startswith("saguaro-ik2-metal")
+
+
+def switch(cfg: dict) -> str:
+    """The switch as set: "1", "0", or "" (not set)."""
+    v = str((cfg.get("env") or {}).get(SWITCH, os.environ.get(SWITCH, ""))).strip()
+    return v if v in ("", "1") else "0"
+
+
+def carries_ik2(exe) -> bool:
+    """Whether this saguaro-model was built with the Inkling 2 family (read from the file, nothing is started)."""
+    try:
+        st = os.stat(exe)
+        key = (str(exe), st.st_mtime_ns, st.st_size)
+        if key not in _carries:
+            with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                _carries[key] = m.find(CARRIES) >= 0
+        return _carries[key]
+    except (OSError, ValueError):
+        return False
+
+
+def wanted(cfg: dict) -> bool:
+    """Whether the model host serves this Inkling 2 config."""
+    if not is_ik2(cfg) or sys.platform == "darwin" or cfg.get("backend") in ("metal", "intel"):
+        return False
+    v = switch(cfg)
+    if v:
+        return v == "1"
+    if not HOST_DEFAULT:                                  # (the default stays saguaro-ik2 until the card tests pass)
+        return False
+    if sys.platform == "win32" or cfg.get("backend", "cuda") not in ("cuda", "hip"):
+        return False
+    try:
+        return carries_ik2(host_exe(cfg))
+    except ValueError:                                    # (no saguaro-model here)
+        return False
+
+
+def served(cfg: dict, args) -> tuple[dict, str]:
+    """(the config the server starts, why saguaro-ik2 serves it although the model host would - or "").  `args`:
+    the engine options, or a function giving them.  A config the host does not serve goes to saguaro-ik2, unless
+    SAGUARO_IK2_HOST=1 asks for the host: then ValueError."""
+    if not wanted(cfg):
+        return cfg, ""
+    try:
+        return to_host(cfg, args() if callable(args) else args), ""
+    except ValueError as e:
+        if switch(cfg) == "1":
+            raise
+        return cfg, str(e)
+
+
+def host_exe(cfg: dict) -> str:
+    """saguaro-model of the same install: build/saguaro-model beside build/saguaro-ik2 ("host_exe" names another)."""
+    if cfg.get("host_exe"):
+        return str(cfg["host_exe"])
+    exe = Path(str(cfg["exe"]))
+    name = "saguaro-model.exe" if exe.suffix == ".exe" else "saguaro-model"
+    for d in (exe.parent.parent, exe.parent):
+        if (d / name).is_file():
+            return str(d / name)
+    raise ValueError(f"{SWITCH}=1 needs {name} in {exe.parent.parent} (run setup again, or name it as \"host_exe\")")
+
+
+def _whole(opts: dict, key: str):
+    v = opts.pop(key, None)
+    if v is None or v == "auto":
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} {v}: a whole number is expected") from None
+
+
+def _is_strata(path) -> bool:
+    """Whether the GGUF is a Strata pack (its magic; read_geometry refuses those on the host path)."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(6) == b"STRATA"
+    except OSError:
+        return False
+
+
+def to_host(cfg: dict, args: list) -> dict:
+    """The model-host config for a saguaro-ik2 config whose engine options are `args`.  ValueError names what the
+    host does not do (serve/served's fallback then says so in one line)."""
+    opts = qfn_host.options(args)
+    env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
+    var = lambda k: env.get(k, os.environ.get(k, "")).strip()  # noqa: E731
+    on = lambda k: var(k) not in ("", "0")  # noqa: E731
+    for k in REFUSED_ENV:
+        if on(k):
+            raise ValueError(f"{k} is not served by the model host yet: start with {SWITCH}=0")
+    kv = var("SAGUARO_IK2_KV").lower()
+    if kv not in KV_OK:
+        raise ValueError(f"the model host keeps Inkling 2's K/V as f16 or fp8, this config asks for {kv} "
+                         f"(SAGUARO_IK2_KV)")
+    if isinstance(cfg.get("vision"), dict) and cfg["vision"]:
+        raise ValueError("pictures are not on the host path yet (docs/design/IK2-ON-HOST.md): start with "
+                         f"{SWITCH}=0")
+    model = opts.pop("--model", None)
+    if not isinstance(model, str) or not model:
+        raise ValueError("the config's args have no --model: the model host reads the GGUF")
+    if _is_strata(model):
+        raise ValueError(f"{model} is a Strata pack: the host path reads Inkling 2 from a GGUF so far")
+    if "--draft" in opts:
+        raise ValueError("--draft (the drafter) is not on the host path yet: start with " + SWITCH + "=0")
+    drafting = opts.pop("--drafting", None)
+    if isinstance(drafting, str) and drafting != "off":
+        raise ValueError(f"the model host does not draft yet (--drafting {drafting}): start with {SWITCH}=0")
+    for k in ("--dump", "--tokens", "--gen", "--check-sampling", "--kv-resident"):
+        if k in opts:
+            raise ValueError(f"{k} is not served by the model host yet: start with {SWITCH}=0")
+    if opts.get("--kv-streaming") == "on":
+        raise ValueError("--kv-streaming on is not served by the model host yet: start with " + SWITCH + "=0")
+    out = {k: v for k, v in cfg.items() if k != "args"}
+    gpus, tp = _whole(opts, "--gpus"), _whole(opts, "--tp")
+    if tp is not None and tp != 2:
+        raise ValueError(f"--tp {tp}: the model host runs a pair as tensor parallel over two cards, and one card alone")
+    n = gpus if gpus is not None else len(qfn_host.cards(cfg))
+    if n > 2:
+        raise ValueError(f"--gpus {n}: the model host runs Inkling 2 on one or two cards")
+    if tp == 1 and n == 2:
+        raise ValueError("--tp 1 with two cards: the model host runs a pair as tensor parallel only")
+    if tp == 2 and n == 1:
+        raise ValueError("--tp 2 with one card: the model host's tensor parallel runs on a pair")
+    notes = [f"{k}: {HOST_WAY[k]}" for k in sorted(opts) if k in HOST_WAY]
+    if gpus == 2 or tp == 2:
+        out["layout"] = "tp2"
+        notes.append("--gpus 2 / --tp 2: the host runs a pair as tensor parallel (tp2), not the old engine's split")
+    ctx = _whole(opts, "--max-context") or _whole(opts, "--ctx")
+    par = _whole(opts, "--parallel")
+    left = [k for k in opts if k not in HOST_WAY and k not in ("--gpus", "--tp", "--max-context", "--ctx", "--parallel")]
+    if left:
+        raise ValueError(f"not served by the model host yet: {', '.join(sorted(left))} - start with {SWITCH}=0")
+    out.update(engine="model-host", exe=host_exe(cfg), family="ik2", pack=model, devices=list(range(n)))
+    if ctx:
+        out["max_context"] = ctx
+    out["parallel"] = int(par or cfg.get("parallel") or 1)
+    slot_dir = env.get("SAGUARO_IK2_SLOT_DIR") or os.environ.get("SAGUARO_IK2_SLOT_DIR")
+    if slot_dir:
+        out["session_dir"] = str(Path(str(slot_dir)) / "host")   # (the host's own files: the old engine's stay, unread)
+        notes.append("SAGUARO_IK2_SLOT_DIR: the host keeps its conversations in a folder of its own beside them")
+    out["env"] = env | {SWITCH: "1"}
+    out["host_notes"] = notes or ["nothing: every setting went as it was"]
+    out["host_ignored"] = sorted(k for k in IGNORED_ENV if var(k))
+    return out

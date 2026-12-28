@@ -6,6 +6,7 @@
 
 #if defined(SAGUARO_GLM_ENGINE)
 #include "saguaro/core/glm_model.hpp"
+#include "saguaro/platform/env_switch.hpp"
 #endif
 
 #include <cstdio>
@@ -30,6 +31,8 @@ int GlmModel::lanes() const { return 1; }
 Status GlmModel::begin(int, const Step&, StepOut&) { return Status::fail("glm: not bound"); }
 bool GlmModel::landed(int) { return true; }
 Status GlmModel::finish(int) { return {}; }
+Status GlmModel::keep(int, std::span<const int>) { return {}; }
+spec::ModelDrafter* GlmModel::drafter() { return nullptr; }
 int64_t GlmModel::expert_ram_held() const { return -1; }
 uint64_t GlmModel::give_way(int, uint64_t) { return 0; }
 uint64_t GlmModel::take_back(int, uint64_t) { return 0; }
@@ -37,37 +40,96 @@ int GlmModel::read_chunk() const { return 0; }
 
 #else
 
+namespace {
+
+// One row's regions on every card, as the engine's HostState per part.
+Status row_regions(const ModelSpec& spec, const std::vector<Card>& cards, const SeqView& row,
+                   std::vector<maya::core::Glm5Model::HostState>& parts) {
+    const std::span<const PartView> v = row.kv.parts;
+    if (v.size() != spec.state.size())
+        return Status::fail("glm: the call carries " + std::to_string(v.size()) + " state parts, the model has " +
+                            std::to_string(spec.state.size()));
+    parts.clear();
+    for (const Card& c : cards) {
+        maya::core::Glm5Model::HostState s;
+        const PartRegion& f = v[(size_t) c.part_rings].vram;
+        s.fixed = f.base;
+        s.fixed_bytes = f.bytes;
+        if (c.part_kv >= 0) {
+            const PartRegion &k = v[(size_t) c.part_kv].vram, &x = v[(size_t) c.part_index].vram;
+            if (k.cells != x.cells)
+                return Status::fail("glm: card " + std::to_string(c.dev) + "'s two caches hold " +
+                                    std::to_string(k.cells) + " and " + std::to_string(x.cells) + " positions");
+            s.lat = k.base;
+            s.pool = x.base;
+            s.cells = k.cells;
+        }
+        if (c.part_drafter >= 0) {   // the NextN block's own latent rows, one a position
+            const PartRegion& d = v[(size_t) c.part_drafter].vram;
+            if (c.part_kv >= 0 && d.cells != s.cells)
+                return Status::fail("glm: card " + std::to_string(c.dev) + "'s drafter part holds " +
+                                    std::to_string(d.cells) + " positions, its caches " + std::to_string(s.cells));
+            s.drafter = d.base;
+            s.drafter_bytes = d.bytes;
+        }
+        parts.push_back(s);
+    }
+    return {};
+}
+
+}  // namespace
+
+// The NextN block's drafts: the engine's host_draft_run over the conversations' window records (docs/design/
+// GLM-ON-HOST.md unit 4; as nemochonk's NcDrafter and glimmer's GlimmerDrafter over their heads).  The request's
+// anchor is the anchor's POSITION - the record's p0 + keep, the engine's convention - not the token.  The engine's
+// window is one width for every row: a row the loop can only draft short of it drafts nothing this step, and the
+// step goes width 1 - the greedy path, which ends no answer.  A failure is the host's to carry: the loop decodes
+// without drafts ("the drafter refused this step", host_loop.cpp).
+class GlmDrafter final : public spec::ModelDrafter {
+public:
+    GlmDrafter(const ModelSpec& spec, const std::vector<Card>& cards, maya::core::Glm5Model* engine, int drafts)
+        : spec_(&spec), cards_(&cards), engine_(engine), drafts_(drafts) {}
+    DraftKind kind() const override { return DraftKind::mtp; }
+    int max_drafts() const override { return engine_->host_drafts(); }
+    Status propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) override {
+        std::vector<maya::core::Glm5Model::HostDraftReq> rq;
+        rq.reserve(reqs.size());
+        for (const spec::DraftReq& r : reqs) {
+            std::vector<maya::core::Glm5Model::HostState> parts;
+            if (Status st = row_regions(*spec_, *cards_, r.row, parts); !st.ok) return st;
+            maya::core::Glm5Model::HostDraftReq q;
+            q.conv = r.row.conv;
+            q.state = parts.back();   // the part holding the NextN block (the last card)
+            q.text = r.text;
+            q.anchor = r.row.pos;
+            q.max_drafts = r.max_drafts >= drafts_ ? r.max_drafts : 0;
+            rq.push_back(q);
+        }
+        maya::core::Glm5Model::HostDraftOut o{out.tokens, out.n, out.stride};
+        std::string err;
+        if (!engine_->host_draft_run(rq, o, err)) return Status::fail("glm: " + err);
+        return {};
+    }
+
+private:
+    const ModelSpec* spec_;
+    const std::vector<Card>* cards_;
+    maya::core::Glm5Model* engine_;
+    int drafts_;
+};
+
 struct GlmModel::Impl {
     ModelConfig cfg;
     Pack pack;
     std::vector<Card> cards;
     ModelSpec spec;
     std::unique_ptr<maya::core::Glm5Model> engine;   // null: not bound
+    int drafts = 0;                                  // the drafts a row a step the engine serves (0: off)
+    std::unique_ptr<GlmDrafter> drafter;             // ... and its drafter (null with drafts off)
 
     // The row's regions on every card.
     Status regions(const SeqView& row, std::vector<maya::core::Glm5Model::HostState>& parts) const {
-        const std::span<const PartView> v = row.kv.parts;
-        if (v.size() != spec.state.size())
-            return Status::fail("glm: the call carries " + std::to_string(v.size()) + " state parts, the model has " +
-                                std::to_string(spec.state.size()));
-        parts.clear();
-        for (const Card& c : cards) {
-            maya::core::Glm5Model::HostState s;
-            const PartRegion& f = v[(size_t) c.part_rings].vram;
-            s.fixed = f.base;
-            s.fixed_bytes = f.bytes;
-            if (c.part_kv >= 0) {
-                const PartRegion &k = v[(size_t) c.part_kv].vram, &x = v[(size_t) c.part_index].vram;
-                if (k.cells != x.cells)
-                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s two caches hold " +
-                                        std::to_string(k.cells) + " and " + std::to_string(x.cells) + " positions");
-                s.lat = k.base;
-                s.pool = x.base;
-                s.cells = k.cells;
-            }
-            parts.push_back(s);
-        }
-        return {};
+        return row_regions(spec, cards, row, parts);
     }
     Status enter(const SeqView& row) {
         std::vector<maya::core::Glm5Model::HostState> parts;
@@ -109,11 +171,18 @@ Status GlmModel::bind(const BindInput& in) {
     if (!read_pack(m.cfg.pack, m.pack, err)) return Status::fail(err);
     if (err = place(m.cfg, m.pack, m.cards); !err.empty()) return Status::fail("glm: " + err);
     if (const std::string no = refused_switch(); !no.empty()) return Status::fail("glm: " + no);
+    // the drafts the host asked for (0: off - the NextN block is not loaded, as before)
+    m.drafts = draft_width_of(m.cfg, m.pack.geometry);
+    if (m.drafts == 0) {
 #if defined(_WIN32)
-    _putenv_s("SAGUARO_GLM_NO_MTP", "1");
+        _putenv_s("SAGUARO_GLM_NO_MTP", "1");
 #else
-    setenv("SAGUARO_GLM_NO_MTP", "1", 1);   // (the draft block comes with the drafter's unit)
+        setenv("SAGUARO_GLM_NO_MTP", "1", 1);   // (the draft block comes with the host's verify windows: m.drafts > 0)
 #endif
+    } else if (maya::platform::env_switch("SAGUARO_GLM_NO_MTP")) {
+        // (the engine would skip the block and every window would refuse - refuse now, at the load, instead)
+        return Status::fail("glm: SAGUARO_GLM_NO_MTP is set, but the host asked for the NextN block's drafts");
+    }
     const int64_t ctx = context_of(m.pack.geometry, m.cfg.max_context);
     if (ctx % m.pack.geometry.idx_kpool != 0)
         return Status::fail("glm: a context of " + std::to_string(ctx) + " tokens is not a multiple of the indexer's group (" +
@@ -140,9 +209,10 @@ Status GlmModel::bind(const BindInput& in) {
                                                                     : ram_tier_bytes(m.pack, m.cards, ctx, free_ram), m.cfg.cache_slots);
         for (const Card& c : m.cards) ram.push_back(c.ram);
     }
-    m.spec = describe_placed(m.pack, m.cards);
+    m.spec = describe_placed(m.pack, m.cards, m.drafts);
     if (!free_now.known) m.spec.placement->notes.push_back(kRamUnknownNote);
     engine->host_mode(pool, full, ram, m.cfg.parallel);
+    engine->host_drafts(m.drafts);   // (before the load: it sizes the window's records and the working buffers)
     const bool ok = devs.size() == 1 ? engine->load_pack(m.pack.dir, ctx, err, devs[0])
                                      : engine->load_pack_split(m.pack.dir, ctx, bounds, devs, err);
     if (!ok) return Status::fail("glm: " + err);
@@ -158,8 +228,11 @@ Status GlmModel::bind(const BindInput& in) {
     }
     if (!same) return Status::fail("glm: the engine's state layout is not the one the family declares");
     m.engine = std::move(engine);
-    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, drafts off, reads of %d tokens, %d step(s) under way at once\n",
-                 m.cards.size(), (long long) ctx, m.engine->prefill_chunk(), m.engine->host_lanes());
+    if (m.drafts > 0) m.drafter = std::make_unique<GlmDrafter>(m.spec, m.cards, m.engine.get(), m.drafts);
+    const std::string draft_word =
+        m.drafts > 0 ? std::to_string(m.drafts) + " drafts a row" : std::string("drafts off");
+    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, %s, reads of %d tokens, %d step(s) under way at once\n",
+                 m.cards.size(), (long long) ctx, draft_word.c_str(), m.engine->prefill_chunk(), m.engine->host_lanes());
     return {};
 }
 
@@ -186,7 +259,11 @@ Status GlmModel::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
         if (!tokens.empty()) st = m.read(tokens, last);
         if (st.ok) st = m.run({last}, dst, ctx.logits->where);
     }
-    return m.leave(std::move(st));
+    st = m.leave(std::move(st));
+    // the read ended: a window's record of this conversation is stale (the prompt stands elsewhere now); its next
+    // proposal drafts nothing until a window records again
+    if (m.drafts > 0) m.engine->host_draft_forget(row.conv);
+    return st;
 }
 
 int GlmModel::lanes() const { return p_->engine ? p_->engine->host_lanes() : 1; }
@@ -195,21 +272,38 @@ Status GlmModel::begin(int lane, const Step& step, StepOut& out) {
     Impl& m = *p_;
     if (m.engine == nullptr) return Status::fail("glm: not bound");
     const size_t n = step.rows.size();
-    if (step.shape.width != 1) return Status::fail("glm: verify windows are not served on the model host yet");
-    if (n == 0 || step.tokens.size() < n) return Status::fail("glm: a step without a token for each row");
+    const int W = step.shape.width;
+    if (W < 1) return Status::fail("glm: an empty step shape");
+    if (n == 0 || step.tokens.size() < n * (size_t) W)
+        return Status::fail("glm: a step without a token for each row's cell");
     const size_t V = (size_t) m.pack.geometry.vocab;
-    if (out.logits.rows == nullptr || out.logits.vocab != (int) V || out.logits.width != 1 || out.logits.n_rows < (int) n)
+    if (out.logits.rows == nullptr || out.logits.vocab != (int) V || out.logits.width != W ||
+        out.logits.n_rows < (int) n)
         return Status::fail("glm: the step's logits window does not hold " + std::to_string(n) + " rows of " +
-                            std::to_string(V));
+                            std::to_string(V) + " x " + std::to_string(W));
     std::vector<maya::core::Glm5Model::HostRow> rows(n);
     for (size_t i = 0; i < n; ++i) {
         if (Status st = m.regions(step.rows[i], rows[i].parts); !st.ok) return st;
         rows[i].pos = step.rows[i].pos;
-        rows[i].token = step.tokens[i];
-        rows[i].logits = const_cast<float*>(out.logits.rows) + i * V;
+        rows[i].token = step.tokens[i * (size_t) W];
+        rows[i].conv = step.rows[i].conv;
+        rows[i].logits = const_cast<float*>(out.logits.rows) + i * (size_t) W * V;
+        if (W > 1) {
+            rows[i].width = W;
+            rows[i].toks = step.tokens.data() + i * (size_t) W;
+        }
     }
     std::string err;
-    return m.engine->host_begin(lane, rows, out.logits.where == sample::Where::kDevice, err) ? Status{} : Status::fail(err);
+    const bool on_device = out.logits.where == sample::Where::kDevice;
+    if (W > 1) {   // the verify window (host_drafts() on): the engine runs exactly its own width
+        if (m.drafts == 0)
+            return Status::fail("glm: verify windows are not served on the model host (the config asks for no drafts)");
+        if (W != 1 + m.drafts)
+            return Status::fail("glm: a step " + std::to_string(W) + " tokens wide; the verify window holds " +
+                                std::to_string(1 + m.drafts));
+        return m.engine->host_window(lane, rows, on_device, err) ? Status{} : Status::fail(err);
+    }
+    return m.engine->host_begin(lane, rows, on_device, err) ? Status{} : Status::fail(err);
 }
 
 bool GlmModel::landed(int lane) { return p_->engine == nullptr || p_->engine->host_landed(lane); }
@@ -219,9 +313,24 @@ Status GlmModel::finish(int lane) {
     return p_->engine == nullptr || p_->engine->host_finish(lane, err) ? Status{} : Status::fail(err);
 }
 
+Status GlmModel::keep(int lane, std::span<const int> cells) {
+    Impl& m = *p_;
+    if (m.engine == nullptr) return {};
+    std::string err;
+    // a width-1 step has no window under way: host_commit takes it as none (the kept cells are the step's own)
+    return m.engine->host_commit(lane, cells, err) ? Status{} : Status::fail(err);
+}
+
+spec::ModelDrafter* GlmModel::drafter() { return p_->drafter.get(); }
+
 Status GlmModel::decode(const Step& step, StepOut& out) {
     Status st = begin(0, step, out);
-    return st.ok ? finish(0) : st;
+    if (!st.ok) return st;
+    // (no picks here: a verify window rolls back to its anchor - the next call re-steps what was accepted; a
+    // width-1 step has no window and host_commit takes it as none)
+    std::vector<int> kept(step.rows.size(), 1);
+    if (Status ks = keep(0, kept); !ks.ok) return ks;
+    return finish(0);
 }
 
 int64_t GlmModel::expert_ram_held() const {   // (the RAM tier's size, set at the load)
