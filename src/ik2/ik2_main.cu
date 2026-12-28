@@ -981,8 +981,10 @@ bool g_kv_streaming = false;               // any visit streamed (the token and 
 // its pinned host tier.  The engine's own --kv-streaming is never used here (the hosted load passes it "off"): the
 // host rows are read through the staging pair (stage_visit below), and the one-token and window graphs are skipped
 // for a conversation that has host rows (the copies follow the position - g_hhost, hosted_bind sets it).
+#ifdef SAGUARO_IK2_HOSTED
 bool g_host_kv = false;                    // the load took the family's window (Config::kv_window > 0)
-int64_t g_kv_window_req = 0;               // (ik2-kvstream-144) --kv-window: the hosted load's ask (hosted builds only)
+int64_t g_kv_window_req = 0;               // (ik2-kvstream-144) --kv-window: the hosted load's ask
+#endif
 size_t g_host_kv_rows = 0;                 // the staging pair's rows (the context's worth)
 bool g_hhost = false;                      // the bound conversation has host rows (its graphs are skipped)
 int g_depth = 0;            // SAGUARO_IK2_DEPTH=N (CLI tests): the prompt placed at position N, the cache before it zeros
