@@ -360,6 +360,77 @@ int main() {
         check(pool3.audit().empty(), "the books agree after the grant refusal");
     }
 
+    // ---- DS4_HOST_GIVE_WAY step 1: give_out / refill - the granules the driver holds (out[]) and the books that
+    // follow them.  give_out releases idle granules to the driver (their handles are gone; the driver's memory
+    // stands for the host's own allocations); refill makes the given ones again, at most what the driver holds.
+    {
+        gf::configure(c);
+        el::Pool pool;
+        check(pool.init({0}, 1, real.get()), "init");
+        check(pool.fill(0, 8 * M), "fill makes 4 granules");
+        check(pool.give_out(0, 2) == 2, "give_out releases 2 to the driver");
+        check(pool.out[0] == 2 && pool.idle[0].size() == 2 && pool.made[0] == 4, "the books follow: 2 with the driver");
+        check(pool.held_dev(0) == 2, "held_dev counts what the driver holds");
+        check(pool.audit().empty(), "the books agree");
+        // a conversation may still grow out of the free list while 2 stand with the driver
+        check(pool.add(0, 0, 4096, 1, 1024) != nullptr, "add");
+        size_t added = 0;
+        check(pool.grow(0, 1024, added), "grow backs the 2 free granules");
+        check(pool.held(0) == 4 * M && pool.held_dev(0) == 4, "held_dev: the conversation's 2 and the driver's 2");
+        check(pool.audit().empty(), "the books agree");
+        check(pool.release(0) == 4 * M, "release");
+        // refill makes the given granules again - at most what the driver holds
+        check(pool.refill(0, 4) == 2, "refill makes back the 2 it gave (not the 4 asked)");
+        check(pool.out[0] == 0 && pool.idle[0].size() == 4 && pool.made[0] == 4, "the books follow back");
+        check(pool.held_dev(0) == 0, "nothing with the driver now");
+        check(pool.audit().empty(), "the books agree");
+        // give_out of more than the free list gives only what stands; refill follows
+        check(pool.give_out(0, 8) == 4 && pool.out[0] == 4, "give_out gives the whole free list");
+        check(pool.refill(0, 2) == 2 && pool.out[0] == 2, "refill 2 of them back");
+        check(pool.audit().empty(), "the books agree");
+    }
+
+    // ---- DS4_HOST_GIVE_WAY step 1: a create that fails half way through a refill - the handles made stand in
+    // the free list, the rest stay with the driver, and the books agree throughout (the FlakyBackend's counter
+    // counts every create: fill's 4 are calls 1-4, so the refill's third granule is call 7)
+    {
+        gf::configure(c);
+        std::unique_ptr<FlakyBackend> flaky(new FlakyBackend(real.get()));
+        el::Pool pool;
+        check(pool.init({0}, 1, flaky.get()), "init");
+        check(pool.fill(0, 8 * M), "fill makes 4 granules (creates 1-4)");
+        check(pool.give_out(0, 4) == 4, "give_out 4");
+        flaky->fail_create = 7;   // (the refill's third create refuses)
+        check(pool.refill(0, 4) == 2, "refill stops at the failing create");
+        check(pool.out[0] == 2 && pool.idle[0].size() == 2 && pool.made[0] == 4, "2 made again, 2 left with the driver");
+        check(pool.audit().empty(), "the books agree");
+        flaky->fail_create = 0;
+        check(pool.refill(0, 4) == 2, "the next refill completes what is left");
+        check(pool.out[0] == 0 && pool.idle[0].size() == 4 && pool.audit().empty(), "the driver holds nothing now");
+    }
+
+    // ---- DS4_HOST_GIVE_WAY step 1: the host's cycle through a tail - take, give to the driver, make again, map
+    // back into the tail; the books whole at every step (the bytes themselves ride the engine's stash on a card -
+    // DS4_CHECK_ELASTIC's card test; the fake's remap stands in for it here)
+    {
+        gf::configure(c);
+        el::Pool pool;
+        check(pool.init({0}, 1, real.get()), "init");
+        check(pool.fill(0, 2 * M), "fill one granule for the take-back");
+        uint8_t* tail = pool.tail_alloc(0, 6 * M);
+        check(tail != nullptr, "tail_alloc backs the 3-granule tail");
+        check(pool.tail_give(0, 2) && pool.tail_give(0, 1), "two tail granules given to the pool");
+        check(pool.taken_in[0] == 2 && pool.idle[0].size() == 3, "the books follow");
+        check(pool.give_out(0, 2) == 2, "the host takes 2 of them to the driver");
+        check(pool.out[0] == 2 && pool.idle[0].size() == 1 && pool.audit().empty(), "the books follow");
+        check(pool.refill(0, 2) == 2, "the take-back refills them");
+        check(pool.out[0] == 0 && pool.idle[0].size() == 3, "the handles stand in the free list");
+        check(pool.tail_take_back(0, 2) && pool.tail_take_back(0, 1), "and they map into the tail again");
+        check(pool.taken_in[0] == 0 && pool.out[0] == 0 && pool.idle[0].size() == 1 && pool.audit().empty(),
+              "the books whole");
+        check(host_of(tail + 4 * M) != nullptr && host_of(tail + 2 * M) != nullptr, "the tail's VAs resolve again");
+    }
+
     // ---- audit names a disagreement (a granule counted in two places)
     {
         gf::configure(c);
@@ -372,6 +443,19 @@ int main() {
         pool.idle[0].push_back(held_handle);   // (the same granule now in the free list and a buffer)
         check(!pool.audit().empty(), "audit names the granule in two places");
         pool.idle[0].pop_back();   // (the books whole again for the destructor)
+        check(pool.audit().empty(), "the books agree once it is out");
+    }
+
+    // ---- audit names a disagreement through out[] too (the driver's count out of agreement with the free list)
+    {
+        gf::configure(c);
+        el::Pool pool;
+        check(pool.init({0}, 1, real.get()), "init");
+        check(pool.fill(0, 4 * M), "fill 2 granules");
+        check(pool.give_out(0, 1) == 1, "give_out 1");
+        pool.idle[0].push_back(12345);   // (a released handle counted back into the free list as well)
+        check(!pool.audit().empty(), "audit names the count out of agreement");
+        pool.idle[0].pop_back();
         check(pool.audit().empty(), "the books agree once it is out");
     }
 
