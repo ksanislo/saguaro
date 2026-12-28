@@ -18,7 +18,7 @@ Status words: done = in the tree and built; card = needs a card test; open = not
 | prompt path (chunks, streamed experts, read help) | src/core/glm_prefill.cu | family, unchanged |
 | layer split | glm_auto_bounds, glm_search_bounds | family: `--layout K1,K2,..`, else shared out by the cards' memory |
 | MTP / DFlash drafts | glm_mtp*.cu, glm_dflash*.cu, src/spec | MTP: card (unit 4); DFlash: open |
-| pictures | tools/vision, generate.cpp's image rows | host: the external vision-glm program behind vision::Tower (unit 6: glm_pictures.hpp's loan, glm_tower.hpp's GlmTower over the config's mmproj); the rows seated at the image tokens' places by prefill (seat_image_rows); the overflow rule open |
+| pictures | tools/vision, generate.cpp's image rows | host: the external vision-glm program behind vision::Tower (unit 6: glm_pictures.hpp's loan, glm_tower.hpp's GlmTower over the config's mmproj); the rows seated at the image tokens' places by prefill (seat_image_rows); a picture that does not fit ends that request alone (a card's refusal falls back to the CPU inside the tower's encode; refused on both, encode answers false and the host's fail() ends the request - pinned in glm_pic_tower_test, tower reusable after) |
 
 ## How a call works
 

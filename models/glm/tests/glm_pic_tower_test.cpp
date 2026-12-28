@@ -362,6 +362,44 @@ int main() {
         CHECK(t.on_gpu(), "on the card again (the refusal was this request's alone)");
     }
 
+    // ---- step 3: a picture that does not fit ends that request alone ---------------------------------------
+    // A picture refused on either backend: the tower answers false with the program's words (it does not throw,
+    // does not hang), and the SAME tower stays usable for the next picture - "a picture the room will not hold
+    // is refused, and that request alone ends" (mm3_tower.cpp:102), on the CPU road GLM has: place chooses the
+    // CPU, or the card's refusal falls back, and when neither gets the picture through the request ends and the
+    // next one encodes (the host's fail() ends the request; this is the tower's half of it).
+    {
+        const std::string reject_all = "glm-fake-reject-all";
+        g_paths.push_back(reject_all);
+        write_file(reject_all, "1", 1);
+        gs::GlmTower t(base_cfg(mmproj));
+        t.set_gpu(true);
+        std::string err;
+        // told the card: the card refuses, the CPU fallback refuses too - the request ends, without a throw
+        bool threw = false, ok = true;
+        try {
+            ok = t.encode(make_blob(1, 4, 4, 31), tmp_path("out-nofit"), err);
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw, "a picture that does not fit does not throw - the tower answers false");
+        CHECK(!ok, "the encode of a picture refused on both backends fails");
+        CHECK(err.find("does not fit") != std::string::npos, "and carries the program's words: %s", err.c_str());
+        // told the CPU (place chose it): a refusal there ends the request too (no card retry - it was told CPU)
+        t.set_gpu(false);
+        CHECK(!t.encode(make_blob(1, 4, 4, 33), tmp_path("out-nofit-cpu"), err), "a picture refused on the CPU fails");
+        CHECK(err.find("does not fit") != std::string::npos, "with the program's words: %s", err.c_str());
+        // the same tower stays usable: the refusal lifted, the next picture encodes on the card it is told
+        std::remove(reject_all.c_str());
+        t.set_gpu(true);
+        const std::string out = tmp_path("out-nofit2");
+        CHECK(t.encode(make_blob(1, 4, 4, 32), out, err), "the next picture encodes once the refusal is lifted: %s",
+              err.c_str());
+        CHECK(t.on_gpu(), "on the card (the refusal was that request's alone)");
+        std::vector<sched::Sve1Record> recs;
+        CHECK(sched::sve1_read(out, recs, err) && recs.size() == 1, "and its answer is whole");
+    }
+
     // ---- an abandoned encode ends at once, not with the program's answer; the next one runs ------------------
     {
         gs::GlmTower t(base_cfg(mmproj));
