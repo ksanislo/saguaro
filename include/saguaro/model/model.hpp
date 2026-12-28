@@ -54,8 +54,11 @@ struct Status {
 enum class ParallelMode : uint8_t { layer_split, tp, ep, cpu_lane };
 
 // The drafter kinds a family implements (ARCH 3: mtp, dspark, dflash; lookup/suffix are runtime-provided,
-// never a family's declaration).
-enum class DraftKind : uint8_t { mtp, dspark, dflash };
+// never a family's declaration). `lookup` names the runtime's prompt-lookup / suffix drafter: a family may
+// wire one from the runtime's SuffixDrafter (include/saguaro/spec/suffix_drafter.hpp - CPU, no weights) and
+// its kind() says lookup, but a family never declares it in Caps::drafts: it is not a neural head that
+// lives with the model (ik2-draft-144's step 2 settled it this way - the enum had no honest member for it).
+enum class DraftKind : uint8_t { mtp, dspark, dflash, lookup };
 
 // The tiers a state part may live on (ARCH 3's StatePart.tiers: vram | host | both).
 enum class Tier : uint8_t { vram, host, both };

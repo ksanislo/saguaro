@@ -4,6 +4,8 @@
 
 #include "saguaro/mem/host_book.hpp"
 
+#include "ik2_lookup.hpp"
+
 #include <algorithm>
 
 namespace saguaro::model::ik2 {
@@ -14,6 +16,9 @@ Ik2Model::Ik2Model(const ModelConfig& cfg) : cfg_(cfg) {
     } catch (const std::exception& e) {
         why_ = std::string("reading ") + cfg.pack + ": " + e.what();
     }
+    // The prompt-lookup drafter (docs/design/IK2-ON-HOST.md unit 2, step 2): the host asks it only with --draft
+    // above 0 (off by default - off until measured), and its width is the verify window's: kWindowMax - 1 drafts.
+    if (cfg.drafter) drafter_ = std::make_unique<LookupDrafter>(::ik2::host::kWindowMax - 1, (size_t) std::max<int64_t>(1, ctx_));
 }
 
 Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
@@ -162,6 +167,8 @@ Status Ik2Model::run_window(const Step& step, StepOut& out) {
 
 std::unique_ptr<Model> make_model(const ModelConfig& cfg) { return std::make_unique<Ik2Model>(cfg); }
 void register_ik2() { register_family(kFamily, &describe_config, &make_model); }
+
+spec::ModelDrafter* Ik2Model::drafter() { return drafter_.get(); }
 
 bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
                      const std::function<uint64_t()>& available) {
