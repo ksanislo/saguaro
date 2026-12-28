@@ -320,5 +320,5 @@ figure, no refusal - then speed).
 | ... with pictures and the DSpark drafter on | 38-41 tok/s | 36-42 tok/s |
 | a pair (`--tp 2`), 131K | 70 tok/s, first word 0.1-0.5 s | 72 tok/s, 0.3-0.5 s |
 | a pair, a 78K read, chunk 8192 (80K context) / 4096 (131K: what fits) | 58.2 / 63.4 s | 59.0 s |
-| a pair, two chats at once (65K) | 35 + 35 tok/s | not served |
+| a pair, two chats at once (65K, `--parallel 2`) | 35 + 35 tok/s | not measured with `--parallel` (one after the other without) |
 | a picture (shapes, colours, text) | right; the next turn 2.0 s | right; 1.7 s |
