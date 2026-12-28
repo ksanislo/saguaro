@@ -37,6 +37,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 import saguaro as SG  # noqa: E402
 
 HAVE_GIT = shutil.which("git") is not None
+try:
+    import jinja2  # noqa: F401  (the plan check's child_env comes from serve.server, whose import needs it: in a
+    HAVE_SERVER = True           #  Python without it the check silently answers "cannot read the config's cards"
+except ImportError:              #  and every refusal test here would fail for the wrong reason - it skips instead)
+    HAVE_SERVER = False
 
 INVALID = {"valid": False, "need": "30.87 GiB", "have": "25.00 GiB", "shortfall": "5.87 GiB",
            "largest": "unified K/V", "suggestions": {"max_context": 262144}}
@@ -164,6 +169,8 @@ class FakeInstall:
 
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")
+@unittest.skipUnless(HAVE_SERVER, "this Python has no jinja2 (serve.server's child_env, which the plan check "
+                                 "runs in, needs it - run under the install's venv)")
 class UpdateWalk(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
