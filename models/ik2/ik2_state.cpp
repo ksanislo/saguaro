@@ -19,16 +19,19 @@ std::vector<::ik2::host::VisitState> visit_states(const Geometry& g, int tp, int
         const PartView& kg = kv.parts[(size_t) (m * kPartsPerMember)];
         const PartView& kr = kv.parts[(size_t) (m * kPartsPerMember + 1)];
         const PartView& ch = kv.parts[(size_t) (m * kPartsPerMember + 2)];
+        const PartView& dr = kv.parts[(size_t) (m * kPartsPerMember + 3)];
         if (kg.split != 0) return fail("K/V rows in host memory are not read on the host path yet");
-        for (const PartView* p : {&kg, &kr, &ch})
+        for (const PartView* p : {&kg, &kr, &ch, &dr})
             if (p->vram.dev != m) return fail("a state part of member " + std::to_string(m) + " is not on its card");
         if (need > kg.vram.cells || kg.vram.bytes < 2 * (uint64_t) g.n_full * (uint64_t) kg.vram.cells * row)
             return fail("the K/V holds " + std::to_string(kg.vram.cells) + " positions, " + std::to_string(need) + " needed");
         if (kr.vram.bytes < 2 * (uint64_t) g.n_slide * (uint64_t) ring * row || ch.vram.bytes < (uint64_t) c.n_visit * 24 * (KD + C))
             return fail("a fixed state part is smaller than declared");
+        if (dr.vram.bytes < draft_rec_bytes(g, tp)) return fail("the verify window's records are smaller than declared");
         uint8_t* full = (uint8_t*) kg.vram.base;
         uint8_t* slide = (uint8_t*) kr.vram.base;
         float* hist = (float*) ch.vram.base;
+        float* rec = (float*) dr.vram.base;
         for (int v = 0; v < c.n_visit; ++v) {
             ::ik2::host::VisitState s;
             uint8_t*& at = g.sliding(v) ? slide : full;
@@ -39,6 +42,13 @@ std::vector<::ik2::host::VisitState> visit_states(const Geometry& g, int tp, int
             s.h_v = hist, hist += 3 * KD;
             s.h_attn = hist, hist += 3 * C;
             s.h_mlp = hist, hist += 3 * C;
+            // the verify window's four convs' records (ik2_host.hpp's VisitState): rec_old ([3][C']) then rec_x
+            // ([kBlock][C']) a conv, the engine's block path writing and block_rollback reading them
+            const uint64_t cc[4] = {KD, KD, C, C};
+            for (int i = 0; i < 4; ++i) {
+                s.rec_old[i] = rec, rec += kDraftRecOld * cc[i];
+                s.rec_x[i] = rec, rec += kDraftRecX * cc[i];
+            }
             out.push_back(s);
         }
     }

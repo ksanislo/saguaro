@@ -17871,6 +17871,9 @@ struct HostedCall {
     const std::atomic<bool>* stop = nullptr;
     int64_t done = 0;
     std::string err;
+    bool window = false;   // (ik2_host.hpp's window()) the rows' verify windows through the block path: logits
+                           // [rows][n][n_vocab], each row's n tokens one window, its convs rolled back to a pos
+                           // inside its last window first
 };
 ik2::host::CallGate<HostedCall> g_hgate;
 int g_hchunk = 0;
@@ -17936,6 +17939,9 @@ void hosted_bind(Model& M, int s) {
         if (g_kv_fp8) V.kc8 = (uint8_t*) x.k, V.vc8 = (uint8_t*) x.v;
         else V.kc = (uint16_t*) x.k, V.vc = (uint16_t*) x.v;
         V.h_k = x.h_k, V.h_v = x.h_v, V.h_attn = x.h_attn, V.h_mlp = x.h_mlp, V.kv_cap = x.cap;
+        // the verify window's conv records (ik2_host.hpp's VisitState): the conversation's own (its draft_rec state
+        // part), null where it has none - the one-token path never reads them, the block path's window() does
+        for (int i = 0; i < 4; ++i) V.rec_old[i] = x.rec_old[i], V.rec_x[i] = x.rec_x[i];
     };
     const int nv = M.c.n_visit;
     for (int m = 0; m < g_tpn; ++m)
@@ -18025,12 +18031,71 @@ void hosted_par(Model& M, HostedCall& c) {
     CU(cudaStreamSynchronize(g_s));
 }
 
+// The block path's conv records (g_blk.recs) point at the bound conversation's own: hosted_bind set M.V's rec_old /
+// rec_x from its VisitState (the conversation's draft_rec part, ik2_host.hpp), so wherever the conversation changes
+// the array block_rollback reads is laid over it again (docs/design/IK2-ON-HOST.md unit 2).
+void host_recs(Model& M) {
+    if (!g_blk.ready) block_init(M);
+    const Config& c = M.c;
+    const int KD = c.KV * c.D, C = c.C;
+    std::vector<k::ConvRec> recs;
+    recs.reserve((size_t) g_blk.n_recs);
+    for (auto& Vi : M.V) {
+        float* hist[4] = {Vi.h_k, Vi.h_v, Vi.h_attn, Vi.h_mlp};
+        const int cc[4] = {KD, KD, C, C};
+        for (int i = 0; i < 4; ++i) {
+            if (!Vi.rec_old[i] || !Vi.rec_x[i]) die("the block path: the convs' records are not allocated");
+            recs.push_back({Vi.rec_old[i], Vi.rec_x[i], hist[i], cc[i]});
+        }
+    }
+    CU(cudaMemcpy(g_blk.recs, recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
+}
+
+// The rows' verify windows through the block path, one row at a time (ik2_host.hpp's window()): each row's n tokens at
+// pos are one window, every cell's logits to c.logits [rows][n][n_vocab]. A row whose pos falls inside its last window
+// (win_base / win_n, the conversation's draft_meta) has its convs rolled back to it first (block_rollback), so a partly
+// accepted window's conv tail is undone. The block path's graph bakes one conversation's addresses and the rows are
+// several conversations, so the window runs its launches one by one (g_graph off for the call; a per-slot block graph
+// is a later unit).
+void hosted_window(Model& M, HostedCall& c) {
+    const int V = M.c.n_vocab;
+    std::vector<float> lo;
+    const bool graph = g_graph;
+    g_graph = false;
+    for (size_t r = 0; r < c.rows.size(); ++r) {
+        const auto& R = c.rows[r];
+        if (R.n < 1 || R.n > kBlockMax) {
+            c.err = "ik2: a verify window of " + std::to_string(R.n) + " tokens, the block path takes 1 .. " +
+                    std::to_string(kBlockMax);
+            g_graph = graph;
+            return;
+        }
+        hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
+        host_recs(M);   // (the block path's records point at this conversation's)
+        if (R.win_base >= 0 && R.win_n > 0 && R.pos >= R.win_base && R.pos < R.win_base + R.win_n)
+            block_rollback((int) (R.pos - R.win_base));   // (undo the last window's conv tail to here)
+        lo.clear();
+        fast_block(M, R.tokens, R.n, (int) R.pos, OutMode::kLogits, lo, nullptr);
+        c.done += R.n;
+        if (!c.logits) continue;
+        float* to = c.logits + r * (size_t) R.n * V;
+        if (c.dev < 0) std::memcpy(to, lo.data(), (size_t) R.n * V * 4);
+        else {
+            use_dev(c.dev);
+            CU(cudaMemcpy(to, lo.data(), (size_t) R.n * V * 4, cudaMemcpyHostToDevice));
+            use_dev(0);
+        }
+    }
+    g_graph = graph;
+}
+
 void hosted_run(Model& M, HostedCall& c) {
     for (const auto& R : c.rows)
         if (R.st->size() != (size_t) M.c.n_visit * g_tpn) {
             c.err = "the state has " + std::to_string(R.st->size()) + " visits, not " + std::to_string(M.c.n_visit * g_tpn);
             return;
         }
+    if (c.window) return hosted_window(M, c);
     bool one = g_fast && g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
     for (const auto& R : c.rows) one = one && R.n == 1 && R.pos > 0;
     static_assert(kParMax == ik2::host::kMaxRows);
@@ -18088,6 +18153,14 @@ bool load(const Config& cfg, std::string& err) {
 bool forward(std::span<const Row> rows, float* logits, int dev, const std::atomic<bool>* stop, int64_t& done, std::string& err) {
     HostedCall c;
     c.rows = rows, c.logits = logits, c.dev = dev, c.stop = stop;
+    const bool ok = g_hgate.call(c, err);
+    done = c.done;
+    return ok;
+}
+
+bool window(std::span<const Row> rows, float* logits, int dev, int64_t& done, std::string& err) {
+    HostedCall c;
+    c.rows = rows, c.logits = logits, c.dev = dev, c.window = true;
     const bool ok = g_hgate.call(c, err);
     done = c.done;
     return ok;

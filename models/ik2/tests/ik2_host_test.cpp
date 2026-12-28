@@ -22,7 +22,7 @@ static void expect(bool ok, const char* what) {
 }
 static bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
 
-// every visit's rows and histories inside its part, none overlapping, all of the part used
+// every visit's rows, histories and verify-window records inside their parts, none overlapping, all of the parts used
 static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int64_t ctx, int64_t cells) {
     std::vector<std::vector<uint8_t>> mem;
     std::vector<PartView> pv;
@@ -38,11 +38,13 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
     expect(st.size() == (size_t) g.c.n_visit * tp, "a visit state per member and visit");
     if (st.size() != (size_t) g.c.n_visit * tp) return;
     const size_t KD = (size_t) (g.c.KV / tp) * g.c.D, row = KD * (size_t) fam::kv_value_bytes();
+    const size_t cc[4] = {KD, KD, (size_t) g.c.C, (size_t) g.c.C};
     for (int m = 0; m < tp; ++m) {
         std::set<std::pair<uint8_t*, size_t>> spans;
         size_t total = 0, part_bytes = 0;
         int full = 0;
-        for (int i = 0; i < fam::kPartsPerMember; ++i) part_bytes += mem[(size_t) (m * fam::kPartsPerMember + i)].size();
+        // the four parts the visits' state is laid into (draft_meta is the family's, not the visits')
+        for (int i = 0; i < fam::kPartsPerMember - 1; ++i) part_bytes += mem[(size_t) (m * fam::kPartsPerMember + i)].size();
         const StatePart& kp = s.state[(size_t) (m * fam::kPartsPerMember)];
         uint8_t* base = mem[(size_t) (m * fam::kPartsPerMember)].data();
         for (int v = 0; v < g.c.n_visit; ++v) {
@@ -56,8 +58,17 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
             const std::pair<void*, size_t> a[] = {{x.k, x.cap * row}, {x.v, x.cap * row}, {x.h_k, 12 * KD}, {x.h_v, 12 * KD},
                                                   {x.h_attn, 12 * (size_t) g.c.C}, {x.h_mlp, 12 * (size_t) g.c.C}};
             for (const auto& [p, n] : a) spans.insert({(uint8_t*) p, n}), total += n;
+            // the verify window's records (ik2_host.hpp's VisitState): rec_old ([3][C']) then rec_x ([kBlock][C']) a conv
+            for (int i = 0; i < 4; ++i) {
+                const std::pair<void*, size_t> rc[] = {{x.rec_old[i], fam::kDraftRecOld * cc[i] * 4},
+                                                       {x.rec_x[i], fam::kDraftRecX * cc[i] * 4}};
+                for (const auto& [p, n] : rc) {
+                    expect(p != nullptr, "the verify window's records are laid out");
+                    spans.insert({(uint8_t*) p, n}), total += n;
+                }
+            }
         }
-        expect(spans.size() == (size_t) g.c.n_visit * 6 && total == part_bytes, "the visits use every byte of the parts");
+        expect(spans.size() == (size_t) g.c.n_visit * 14 && total == part_bytes, "the visits use every byte of the parts");
         bool apart = true;
         const uint8_t* end = nullptr;
         for (const auto& [p, n] : spans) apart = apart && (!end || p >= end), end = p + n;
@@ -66,8 +77,9 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
     expect(fam::visit_states(g, tp, ctx, kv, cells + 1, err).empty() && has(err, "positions"), "a call past the region is refused");
     pv[0].split = 1;
     expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "host memory"), "host rows are refused");
-    pv[0].split = 0, pv.back().vram.dev = 7;
+    pv[0].split = 0, pv[3].vram.dev = 7;   // (draft_rec: a part the visits' records live in, on another card)
     expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "card"), "a part on another card is refused");
+    pv[3].vram.dev = 0;
 }
 
 static uint64_t plenty() { return uint64_t(1) << 40; }   // (not the machine's own: it may be busy)
@@ -211,10 +223,15 @@ int main() {
     expect(f != nullptr, "registered");
     ModelSpec s = f->describe(cfg);
     expect(s.info.family == "ik2" && s.info.vocab == 64 && s.info.layers == 4, "the identity");
-    expect(s.state.size() == 3 && s.placement && s.placement->devices.size() == 1, "one card: three parts");
+    expect(s.state.size() == 5 && s.placement && s.placement->devices.size() == 1, "one card: five parts");
     expect(s.state[0].bytes_per_cell == 2 * 3 * 32 * 2 && s.state[0].blocks == 6, "kv_global: FP16 K and V of 3 visits");
     expect(s.state[1].fixed_bytes == 2ull * 3 * (16 + 2048) * 32 * 2, "kv_ring: window + chunk rows of 3 visits");
     expect(s.state[2].fixed_bytes == 6ull * 3 * (2 * 32 + 2 * 64) * 4, "conv_hist: every visit's four histories");
+    // the verify window's records and position (docs/design/IK2-ON-HOST.md unit 2)
+    expect(s.state[3].fixed_bytes == 6ull * (3 + 8) * (2 * 32 + 2 * 64) * 4 && s.state[3].tiers == Tier::vram && s.state[3].dev == 0,
+           "draft_rec: every visit's four convs' records, on the card");
+    expect(s.state[4].fixed_bytes == 16 && s.state[4].tiers == Tier::host && s.state[4].dev == -1, "draft_meta: the window's position, host memory");
+    expect(fam::draft_rec_bytes(g, 1) == s.state[3].fixed_bytes, "draft_rec_bytes agrees with the part");
     const DevicePlace& d0 = s.placement->devices[0];
     expect(d0.weight_bytes == g.dense_bytes && d0.cache_slots == 4 * 3, "one card: the dense weights, the experts as a cache");
     expect((uint64_t) d0.cache_slots * d0.cache_slot_bytes >= g.expert_bytes && d0.host_bytes == fam::pinned_bytes(g), "the slots hold them all");
@@ -237,8 +254,10 @@ int main() {
     fam::Geometry g2 = g;
     g2.c.H = 16;
     s2 = fam::describe(g2, cfg);
-    expect(s2.placement->layout == "tp2" && s2.placement->devices.size() == 2 && s2.state.size() == 6, "the pair: three parts a card");
-    expect(s2.state[3].dev == 1 && s2.state[3].bytes_per_cell * 2 == s.state[0].bytes_per_cell, "half the K/V heads a card");
+    expect(s2.placement->layout == "tp2" && s2.placement->devices.size() == 2 && s2.state.size() == 10, "the pair: five parts a card");
+    expect(s2.state[5].dev == 1 && s2.state[5].bytes_per_cell * 2 == s.state[0].bytes_per_cell, "half the K/V heads a card");
+    expect(s2.state[8].fixed_bytes == fam::draft_rec_bytes(g2, 2) && s2.state[8].dev == 1, "the pair: a card's own records");
+    expect(s2.state[9].fixed_bytes == 16 && s2.state[9].tiers == Tier::host && s2.state[9].dev == -1, "the pair: the window's position, host memory");
     expect(s2.placement->devices[1].weight_bytes == g.dense_bytes + g.expert_bytes / 2, "half the experts a card");
     check_views(g2, s2, 2, 4096, 100);
     cfg.layout = "layer-split";
