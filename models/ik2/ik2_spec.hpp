@@ -27,7 +27,10 @@ namespace saguaro::model::ik2 {
 
 inline constexpr const char* kFamily = "ik2";
 inline constexpr int kChunk = 2048;          // the engine's --chunk default
-inline constexpr int kPartsPerMember = 3;    // kv_global, kv_ring, conv_hist
+inline constexpr int kPartsPerMember = 5;    // kv_global, kv_ring, conv_hist, draft_rec, draft_meta
+inline constexpr int kDraftRecConvs = 4;     // the verify window's records: every visit's k, v, attn and mlp convs
+inline constexpr int kDraftRecOld = 3;       // rec_old: the conv history's rows before the window
+inline constexpr int kDraftRecX = 8;         // rec_x: the window's inputs (the block path's kBlock, ik2_draft.hpp)
 inline constexpr uint64_t kRamHeadroom = 2ull << 30;   // the RAM left to the system beside the experts
 inline constexpr uint64_t kReserve = 3ull << 29;   // the room the engine keeps beside weights at load (ik2_main.cu)
 
@@ -147,6 +150,27 @@ inline int64_t ring_rows(const Geometry& g, int64_t ctx) {
     return std::min<int64_t>(ctx, g.c.window + kChunk);
 }
 
+// The verify window's conv records' bytes, a member's (docs/design/IK2-ON-HOST.md unit 2): every visit's four convs'
+// rec_old ([kDraftRecOld][C']) and rec_x ([kDraftRecX][C']) - the engine's block path (ik2_main.cu's conv_block)
+// writes them and block_rollback reads them to undo a partly accepted window. Two convs of KD (k, v) and two of C
+// (attn, mlp) a visit, the engine's cc = {KD, KD, C, C}.
+inline uint64_t draft_rec_bytes(const Geometry& g, int tp) {
+    const uint64_t KD = (uint64_t) (g.c.KV / tp) * g.c.D, C = g.c.C;
+    return (uint64_t) g.c.n_visit * (uint64_t) (kDraftRecOld + kDraftRecX) * (2 * KD + 2 * C) * 4;
+}
+
+// The conversation's verify-window position: the draft_meta part's bytes, host memory the family reads and writes
+// directly (NemoChonk keeps its window's base and count the same way, nc_state.hpp's Meta). win_base the last window's
+// first position (-1: no window), win_n its width; a call whose position falls inside the window continues it and the
+// engine rolls the convs back through it (ik2_host.hpp's window()).
+struct DraftMeta {
+    int64_t win_base = -1;
+    int32_t win_n = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(DraftMeta) == 16, "draft_meta is 16 bytes");
+inline constexpr uint64_t kDraftMetaBytes = sizeof(DraftMeta);
+
 // The cards: one, or a pair as tensor parallel. Empty `why`: `tp` is the width.
 inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp) {
     const int n = std::max<int>(1, (int) cfg.devices.size());
@@ -248,6 +272,10 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     // What the host path does today; the engine's own modes not here yet are in docs/design/IK2-ON-HOST.md.
     s.caps.layer_pause = false;
     s.caps.parallel = {ParallelMode::tp};
+    // The DSpark drafter the family can serve (ik2_spark.hpp), where the config names a drafter pack; the engine's
+    // own fit is a second refusal (it leaves the drafter out where it does not fit, and says so). The prompt lookup
+    // is never declared here: model.hpp's DraftKind note (runtime-provided, not a family's declaration).
+    if (!cfg.mtp_pack.empty()) s.caps.drafts = {DraftKind::dspark};
     s.det = DeterminismClass::E1;
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
         if (row.family == std::string_view(kFamily)) s.answer_reserve = row.cells;
@@ -279,6 +307,22 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
         part("kv_global", 2 * (uint64_t) g.n_full * KD * el, 0, 2 * g.n_full);
         part("kv_ring", 0, 2 * (uint64_t) g.n_slide * (uint64_t) ring_rows(g, ctx) * KD * el, 1);
         part("conv_hist", 0, (uint64_t) c.n_visit * 3 * (2 * KD + 2 * (uint64_t) c.C) * 4, 1);
+        // the verify window's records and position (docs/design/IK2-ON-HOST.md unit 2): draft_rec the block path's
+        // conv records (VRAM, the engine reads and writes them), draft_meta the window's position (host memory, the
+        // family reads and writes it). Declared either way (DRAFT-3: the drafter's parts are in the layout); a
+        // conversation that never drafts leaves them at their start.
+        part("draft_rec", 0, draft_rec_bytes(g, tp), 1);
+        {
+            StatePart q;
+            q.name = "draft_meta" + at;
+            q.tiers = Tier::host;
+            q.bytes_per_cell = 0;
+            q.fixed_bytes = kDraftMetaBytes;
+            q.blocks = 1;
+            q.layers = LayerRange{0, c.n_layer};
+            q.dev = -1;   // host memory
+            s.state.push_back(q);
+        }
         if (!why.empty()) continue;
         DevicePlace d;
         d.dev = m;

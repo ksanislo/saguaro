@@ -32,6 +32,12 @@ public:
     Status bind(const BindInput& in) override;
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override;
     Status decode(const Step& step, StepOut& out) override;
+    // The family's drafter (ARCH 8's spec::Drafter for the model host): the DSpark head's wrapper
+    // (ik2_spark.hpp) where a drafter pack was named (ModelConfig::mtp_pack) and the engine's load took one,
+    // else the prompt-lookup drafter over the runtime's SuffixDrafter (ik2_lookup.hpp); nullptr where
+    // ModelConfig::drafter is off.  The host asks it only with --draft above 0, and a refusal decodes without
+    // drafts - a drafter error never ends an answer.
+    spec::ModelDrafter* drafter() override;
     int read_chunk() const override { return kChunk; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
     // (ik2-give, unit 3 step 6: the host's CardBudget rounds to slots and asks; the engine's units are larger,
@@ -50,6 +56,11 @@ private:
     Status run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w, const std::atomic<bool>* stop);
     // (ik2-drive) the engine's drive source: the store's table, its miss path and its give (step 1-2)
     bool drive_source(::ik2::host::DriveSource& ds, std::string& why, mem::Ledger* ledger);
+    // A decode step of width > 1 (a verify window: docs/design/IK2-ON-HOST.md unit 2): each row's tokens through the
+    // engine's block path (ik2_host.hpp's window()), every cell's logits to the step's window, the conversation's
+    // draft_meta read for its last window and written with this one's, so a partly accepted window's conv tail is
+    // rolled back by the next call.
+    Status run_window(const Step& step, StepOut& out);
 
     ModelConfig cfg_;
     Geometry geo_;
@@ -59,6 +70,8 @@ private:
     bool bound_ = false;
     bool drive_ = false;   // (ik2-drive) SAGUARO_IK2_HOST_DRIVE at the bind
     HostExperts experts_;   // filled only when the card does not hold them all; outlives the engine's thread's use of it
+    std::unique_ptr<spec::ModelDrafter> lookup_;   // the prompt lookup (ik2_lookup.hpp), where cfg wants one
+    std::unique_ptr<spec::ModelDrafter> spark_;    // the DSpark head's wrapper (ik2_spark.hpp), where a pack was named
     const std::atomic<bool>* stop_ = nullptr;
 };
 
