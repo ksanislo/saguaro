@@ -64,4 +64,16 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_pic_tower_test PRIVATE glm_model maya_warnings)
   add_test(NAME glm_pic_tower_test COMMAND glm_pic_tower_test)
   set_tests_properties(glm_pic_tower_test PROPERTIES TIMEOUT 300)
+
+  # the family's picture helpers (glm-pictures-144 unit 6, step 2): seat_image_rows - the read's pictures as the
+  # engine's image rows (one absolute position a row, the rows contiguous in prompt order, the two refusals by
+  # name) - and the loan / cap figures and the tuning's roads, pinned.  Pure (glm_pictures.hpp - no device, no
+  # engine, no pack); the prefill splice that hands it to the engine needs the engine and is the manager's card
+  # check (the REPORT names it).
+  add_executable(glm_pictures_test tests/glm_pictures_test.cpp)
+  target_include_directories(glm_pictures_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                           ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                           ${PROJECT_SOURCE_DIR}/runtime/sample/include)
+  target_link_libraries(glm_pictures_test PRIVATE maya_warnings)
+  add_test(NAME glm_pictures_test COMMAND glm_pictures_test)
 endif()

@@ -166,6 +166,22 @@ struct GlmModel::Impl {
         if (!err.empty()) return Status::fail("glm: " + err);
         return run(tokens, nullptr, sample::Where::kHost);
     }
+    // (unit 6, glm-pictures-144) the read's pictures as the engine's image rows (glm_pictures.hpp's
+    // seat_image_rows): one absolute position a row, the rows contiguous in prompt order - the engine's
+    // set_image_rows' contract, read by the prefill View where a token is embedded (glm_prefill.cu:4690).
+    // An empty set seats nothing and clears the last prompt's, as the old engine does between requests
+    // (generate.cpp:5842); every prefill call seats them anew, so a read's chunks - and another row's
+    // reads between them - carry the right picture's rows, whichever way the loop interleaves
+    // (mm3_runtime.cpp's seat_images).  A read it refuses (rows not the model's width, or a picture with
+    // none) ends that request alone (the host's rule, host_loop.cpp's fail()).
+    Status seat_images(std::span<const PictureRows> pics) {
+        std::vector<int64_t> pos;
+        std::vector<float> rows;
+        std::string err;
+        if (!seat_image_rows(pics, pack.geometry.n_embd, pos, rows, err)) return Status::fail("glm: " + err);
+        engine->set_image_rows(std::move(pos), std::move(rows));
+        return {};
+    }
 };
 
 GlmModel::GlmModel(const ModelConfig& cfg) : p_(std::make_unique<Impl>()) { p_->cfg = cfg; }
@@ -274,7 +290,9 @@ Status GlmModel::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
     Impl& m = *p_;
     if (m.engine == nullptr) return Status::fail("glm: not bound");
     if (chunk.empty()) return Status::fail("glm: an empty chunk");
-    if (!ctx.pictures.empty()) return Status::fail("glm: pictures are not served on the model host yet");
+    // (unit 6) the read's pictures seated at the prompt's place before anything is embedded (mm3's prefill
+    // seats them first too); a read they refuse ends here, before the conversation is bound
+    if (Status s = m.seat_images(ctx.pictures); !s.ok) return s;
     float* dst = nullptr;
     if (ctx.logits != nullptr && ctx.logits->rows != nullptr) {
         if (ctx.logits->vocab != m.pack.geometry.vocab || ctx.logits->n_rows < 1)
