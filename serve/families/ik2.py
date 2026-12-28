@@ -35,7 +35,6 @@ _carries: dict = {}
 # the host does these in its own way: option -> what stands there instead (a note at the start, never a silent drop)
 HOST_WAY = {
     "--serve": "the host serves", "--serve-ik2": "the host serves",
-    "--chunk": "the host reads 2048 tokens a pass (models/ik2/ik2_spec.hpp's kChunk)",
     "--threads": "the host's path has no CPU lane yet - its threads do nothing there",
     "--cache-gb": "the host's plan sizes the expert cache (ik2_spec.hpp's placement)",
     "--eos": "the tokenizer's", "--image-token": "the tokenizer's", "--user-token": "the tokenizer's",
@@ -262,12 +261,15 @@ def to_host(cfg: dict, args: list) -> dict:
                          "dies on it too)")
     ctx = _whole(opts, "--max-context") or _whole(opts, "--ctx")
     par = _whole(opts, "--parallel")
+    chunk = _whole(opts, "--chunk")   # (auto, or none: the host's 2048)
     left = [k for k in opts if k not in HOST_WAY and k not in ("--gpus", "--tp", "--max-context", "--ctx", "--parallel")]
     if left:
         raise ValueError(f"not served by the model host yet: {', '.join(sorted(left))} - start with {SWITCH}=0")
     out.update(engine="model-host", exe=host_exe(cfg), family="ik2", pack=model, devices=list(range(n)))
     if ctx:
         out["max_context"] = ctx
+    if chunk:
+        out["chunk"] = max(256, min(8192, chunk))
     out["parallel"] = int(par or cfg.get("parallel") or 1)
     if out["parallel"] > 1 and "draft" in out:
         # (the old program turns drafting off with --parallel - a drafter's state is one conversation's; the host

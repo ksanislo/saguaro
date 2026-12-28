@@ -28,7 +28,7 @@ Every state belongs to a layer visit (the looped core visits its layers several 
 are per visit. Three parts a card, declared in models/ik2/ik2_spec.hpp:
 
 - `kv_global`: the full-attention visits' K and V, per position. FP16 as today, or FP8 with `SAGUARO_IK2_KV=fp8`.
-- `kv_ring`: the sliding visits' rings, `window + 2048` rows, fixed.
+- `kv_ring`: the sliding visits' rings, `window + chunk` rows, fixed.
 - `conv_hist`: the short convolutions' last three inputs, fixed and recurrent. A chat therefore continues only at its
   own length or at a checkpoint.
 
@@ -74,7 +74,7 @@ below, or says what is done.
 | Sampling | the GEN line's keys (temperature, top_p, top_k, min_p, seed, penalties); the engine samples | the bgen's sampling kv; the host samples; no temperature = greedy on both | done |
 | Usage figures | the DONE line (generated, prompt_tokens, prompt_ms, decode_ms, finish, hits, lookups) | the bdone (the same keys but hits/lookups) | done; the Monitor's expert panel stays empty (no hits/lookups) |
 | One card / a pair | `--gpus 1` / `--gpus 2` (the engine's own split) | layout `single` / `tp2`; `--tp 1` on a pair, `--tp 2` on one card, >2 cards: refused by name | done |
-| The chunk | `--chunk 1024/2048/8192` | fixed at 2048 (kChunk, ik2_spec.hpp:29); a config's other chunk runs at 2048, said at the start | none yet |
+| The chunk | `--chunk 1024/2048/8192`, auto on Pascal | `--chunk N` up to 8192 (ModelConfig::read_chunk: buffers and rings are booked at it); auto is 2048 | auto on Pascal |
 | Experts in RAM behind a VRAM cache | the engine's dynamic offload path | `HostExperts` over runtime/experts' RAM store, the cache's slots from the plan (ik2_model.cpp:33) | done |
 | Several chats in a step | `par_step` | `decode` with several rows (`hosted_par`, ik2_model.cpp:93) | done |
 | Saved conversations | `SAGUARO_IK2_SLOT_DIR` | the host's `--session-dir`: a `host` folder beside the old engine's, its files never read by the other | done |

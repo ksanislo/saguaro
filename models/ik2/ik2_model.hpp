@@ -47,7 +47,7 @@ public:
     // ModelConfig::drafter is off.  The host asks it only with --draft above 0, and a refusal decodes without
     // drafts - a drafter error never ends an answer.
     spec::ModelDrafter* drafter() override;
-    int read_chunk() const override { return kChunk; }
+    int read_chunk() const override { return geo_.chunk; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
     // (ik2-give, unit 3 step 6: the host's CardBudget rounds to slots and asks; the engine's units are larger,
     // so a request above zero gives one unit more and the answer is what was really given - the bytes mapped

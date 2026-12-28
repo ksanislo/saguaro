@@ -15,7 +15,7 @@ namespace saguaro::model::ik2 {
 
 Ik2Model::Ik2Model(const ModelConfig& cfg) : cfg_(cfg) {
     try {
-        if (read_geometry(cfg.pack, geo_, why_)) why_ = layout_of(cfg, geo_, tp_), ctx_ = context_of(cfg, geo_);
+        if (read_geometry(cfg.pack, geo_, why_)) geo_.set_chunk(cfg.read_chunk), why_ = layout_of(cfg, geo_, tp_), ctx_ = context_of(cfg, geo_);
     } catch (const std::exception& e) {
         why_ = std::string("reading ") + cfg.pack + ": " + e.what();
     }
@@ -33,7 +33,7 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     drive_ = host_drive();   // (ik2-drive: SAGUARO_IK2_HOST_DRIVE, OFF until measured - read here and by the engine alike)
 #ifdef IK2_MODEL_ENGINE
     ::ik2::host::Config c;
-    c.model = cfg_.pack, c.ctx = (int) ctx_, c.chunk = kChunk, c.tp = tp_;
+    c.model = cfg_.pack, c.ctx = (int) ctx_, c.chunk = geo_.chunk, c.tp = tp_;
     // The DSpark drafter (ik2_spark.hpp): named by mtp_pack, loaded with the engine (Config::draft). Not on a
     // pair: the engine's --draft is one GPU only ("a drafter's state is one conversation's" - the load's own rule,
     // which it dies on past one GPU), so the family does not name one there and the prompt lookup serves.

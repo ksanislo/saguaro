@@ -853,6 +853,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     cfg.devices = a.devices;
     cfg.parallel = a.parallel;
     cfg.draft = a.draft;
+    cfg.read_chunk = std::max(0, a.chunk);
     cfg.step_shapes = [rows = a.parallel](int lanes, int width) {
         sched::HostConfig h;
         h.rows = rows;
@@ -949,6 +950,28 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         }
     }
     const int64_t ctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
+    // (a family that sizes its buffers by --chunk: the largest of it, its half, .. 2048 the cards hold with this context)
+    const auto need_at = [&](int chunk, bool& ok) {
+        sm::ModelConfig c = cfg;
+        c.read_chunk = chunk;
+        sm::ModelSpec s = described(*fam, c);
+        Args trial = a;   // (the plan writes what it settles into its arguments)
+        const HostPlan hp = fit_plan(trial, *fam, c, s, ctx, *memory);
+        ok = hp.why.empty() && hp.ok();
+        uint64_t need = 0;
+        for (const mem::DeviceLine& l : hp.plan.devices) need += l.need;
+        return need;
+    };
+    if (bool ok = true; cfg.read_chunk > 2048 && memory->device_backed()) {
+        const uint64_t need = need_at(cfg.read_chunk, ok);
+        for (int half = cfg.read_chunk / 2; !ok && half >= 2048; half /= 2) {
+            if (need_at(half, ok) >= need) break;
+            if (!ok) continue;
+            std::fprintf(stderr, "[host] read chunk %d -> %d: the cards do not hold the larger one's buffers beside this context\n", cfg.read_chunk, half);
+            cfg.read_chunk = a.chunk = half;
+            spec = described(*fam, cfg);
+        }
+    }
     std::fprintf(stderr, "[host] %s (%s): vocab %lld, context %lld, %zu state parts, %d rows, draft %d\n",
                  fam_name.c_str(), spec.info.name.c_str(), (long long) spec.info.vocab, (long long) ctx,
                  spec.state.size(), a.parallel, a.draft);

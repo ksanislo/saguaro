@@ -724,6 +724,7 @@ struct ModelConfig {
     int64_t host_units = 0;       // the weight units kept in pinned host memory (Placement::host_units)
     int64_t host_units_loaded = 0;   // ... of them on the card from the load until the conversations need the room (give_way)
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)
+    int read_chunk = 0;           // the most tokens a read pass takes, where the family sizes its buffers by it (0: its own)
     int draft = -1;               // the most drafts a row a step (-1: the drafter's own most)
     // The steps the host will ask for over this many lanes and up to this width (empty: parallel x width): reserve()'s and
     // warm()'s, for the plan.

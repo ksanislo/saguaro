@@ -26,7 +26,7 @@
 namespace saguaro::model::ik2 {
 
 inline constexpr const char* kFamily = "ik2";
-inline constexpr int kChunk = 2048;          // the engine's --chunk default
+inline constexpr int kChunk = 2048;          // the engine's --chunk default (Geometry::chunk: the config's)
 inline constexpr int kPartsPerMember = 5;    // kv_global, kv_ring, conv_hist, draft_rec, draft_meta
 inline constexpr int kDraftRecConvs = 4;     // the verify window's records: every visit's k, v, attn and mlp convs
 inline constexpr int kDraftRecOld = 3;       // rec_old: the conv history's rows before the window
@@ -70,6 +70,8 @@ struct Geometry {
     std::string dense_quant, expert_quant;
     std::vector<int> visit_layer;            // [n_visit]: the layer a visit runs
     int n_full = 0, n_slide = 0;             // the visits by kind
+    int chunk = kChunk;                      // the tokens a read pass takes at most: the work buffers, the sliding rings
+    void set_chunk(int asked) { chunk = asked > 0 ? std::clamp(asked, 256, 8192) : kChunk; }
 
     bool sliding(int visit) const { return c.sliding[(size_t) visit_layer[(size_t) visit]] != 0; }
 };
@@ -165,7 +167,7 @@ inline int64_t load_cells(int64_t ctx) {
     return std::min<int64_t>(ctx > 0 ? ctx : 0, 4096);
 }
 inline int64_t ring_rows(const Geometry& g, int64_t ctx) {
-    return std::min<int64_t>(ctx, g.c.window + kChunk);
+    return std::min<int64_t>(ctx, g.c.window + g.chunk);
 }
 
 // The verify window's conv records' bytes, a member's (docs/design/IK2-ON-HOST.md unit 2): every visit's four convs'
@@ -211,7 +213,7 @@ inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp)
 // (ik2_main.cu:3180's comment); the pair holds one visit's K and V over the whole context.
 inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volta = false, int64_t window = 0) {
     const auto& c = g.c;
-    const uint64_t T = kChunk, C = c.C, H = c.H / tp, KV = c.KV / tp, HD = H * c.D, KD = KV * c.D, F = c.F / tp, S = T * c.K, E = c.E;
+    const uint64_t T = (uint64_t) g.chunk, C = c.C, H = c.H / tp, KV = c.KV / tp, HD = H * c.D, KD = KV * c.D, F = c.F / tp, S = T * c.K, E = c.E;
     const uint64_t R = H * (uint64_t) c.d_rel, dense16 = (2 * HD + 2 * KD + R) * C;
     const uint64_t lg = std::max<uint64_t>(8 * H * (uint64_t) ctx + 8 * H * 128 * 130, 64ull << 20);
     uint64_t f = 7 * T * C + 3 * T * HD + 4 * T * KD + T * R + T * H + 8 * T * KV;      // the streams, the projections
@@ -238,7 +240,7 @@ inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volt
 // The pinned host memory of a member's work buffers.
 inline uint64_t pinned_bytes(const Geometry& g) {
     const auto& c = g.c;
-    const uint64_t T = kChunk, S = T * c.K, rg = std::min<uint64_t>(96 * (uint64_t) c.K, T);
+    const uint64_t T = (uint64_t) g.chunk, S = T * c.K, rg = std::min<uint64_t>(96 * (uint64_t) c.K, T);
     return 56 * S + 8 * T + (T + 8) * c.C * 4 + 4ull * c.n_rows + 4 * 8192 + 4 * (2 + 2 * 4096) + 76 * ((uint64_t) c.E + rg / 8) + 16 * rg;
 }
 
@@ -416,6 +418,7 @@ inline ModelSpec describe_config(const ModelConfig& cfg) {
     std::string err;
     try {
         if (!read_geometry(cfg.pack, g, err)) return empty_spec();
+        g.set_chunk(cfg.read_chunk);
     } catch (const std::exception&) {
         return empty_spec();
     }
