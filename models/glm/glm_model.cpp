@@ -56,15 +56,42 @@ Status row_regions(const ModelSpec& spec, const std::vector<Card>& cards, const 
         s.fixed = f.base;
         s.fixed_bytes = f.bytes;
         if (c.part_kv >= 0) {
-            const PartRegion &k = v[(size_t) c.part_kv].vram, &x = v[(size_t) c.part_index].vram;
-            if (k.cells != x.cells)
-                return Status::fail("glm: card " + std::to_string(c.dev) + "'s two caches hold " +
-                                    std::to_string(k.cells) + " and " + std::to_string(x.cells) + " positions");
-            s.lat = k.base;
+            // the kv part is the windowed one (Tier::both): [0, split) in the host's pinned region, [split,
+            // split + k.cells) in the card's window; the indexer's pooled keys are VRAM whole (s.cells).  Without a
+            // window (split 0) every cell is in the card's region and the two caches hold the same positions, as before.
+            const PartView& kv = v[(size_t) c.part_kv];
+            const PartRegion &k = kv.vram, &x = v[(size_t) c.part_index].vram;
+            const int64_t split = kv.split;
+            if (split < 0)
+                return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window has a negative split");
+            if (split > 0) {
+                if (spec.state[(size_t) c.part_kv].tiers != Tier::both)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V part is windowed but not declared Tier::both");
+                if (kv.host.base == nullptr || kv.host.cells < split)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window holds " +
+                                        std::to_string(split) + " positions in the host tier, its region " +
+                                        std::to_string(kv.host.cells));
+                if (k.base == nullptr || k.cells <= 0)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window has no VRAM window");
+                if (split + k.cells > x.cells)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s K/V window reaches past the indexer's " +
+                                        std::to_string(x.cells) + " positions");
+                s.lat = k.base;
+                s.lat_cells = k.cells;
+                s.lat_host = kv.host.base;
+                s.split = split;
+                s.host_cells = kv.host.cells;
+            } else {
+                if (k.cells != x.cells)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s two caches hold " +
+                                        std::to_string(k.cells) + " and " + std::to_string(x.cells) + " positions");
+                s.lat = k.base;
+                s.lat_cells = k.cells;
+            }
             s.pool = x.base;
-            s.cells = k.cells;
+            s.cells = x.cells;
         }
-        if (c.part_drafter >= 0) {   // the NextN block's own latent rows, one a position
+        if (c.part_drafter >= 0) {   // the NextN block's own latent rows, one a position (VRAM whole, like the indexer's)
             const PartRegion& d = v[(size_t) c.part_drafter].vram;
             if (c.part_kv >= 0 && d.cells != s.cells)
                 return Status::fail("glm: card " + std::to_string(c.dev) + "'s drafter part holds " +
