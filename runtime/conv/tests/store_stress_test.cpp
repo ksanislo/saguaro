@@ -8,12 +8,16 @@
 // After every step: a restored state equals a fresh read of the same tokens (state_of), no cell is counted twice or
 // leaked (the seat's live bytes equal what the records hold, a release of memory that is not live fails), and no record
 // nobody can free (the seed ends with every record dropped and the seat whole).
-// The suite runs a fixed set of seeds to a 20 s budget (the plan keeps it under 25 s); off the suite: --seeds N [--start K] runs N seeds from K and prints
+// The suite runs a fixed set of seeds to a 17.5 s budget (the plan keeps it under 25 s, and the seed begun while time
+// remains runs to its end, so the budget leaves room for one seed's few seconds); off the suite: --seeds N [--start K] runs N seeds from K and prints
 // the seed on a failure.  CPU only: no GPU, no engine.
 // store-hunt2-144: half the seeds (the even ones) run on the device seat over gpu::fake - the real mem::DevicePartMemory
 // and backend_cuda.cpp behind src/gpu/fake/compat, as host_stress_test does - with the card's room a fake foreign process
 // grabs and gives back (it rises and falls); the other half keep the counting malloc seat.  The fake's device memory is
-// host memory underneath, so this is still a CPU test.
+// host memory underneath, so this is still a CPU test.  Further: copies that will not go through at a park, a restore
+// or a checkpoint (the store says no and changes nothing it cannot finish), and a crash in the middle of a write - the
+// chat's file cut short or one byte garbled at any place, a new store on the folder: the chat comes back whole, older
+// or refused, never wrong.
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "gpu_fake.hpp"   // (store-hunt2-144) the fake device backend behind the device seat
@@ -639,6 +643,107 @@ struct Run {
         sync_chats();
     }
 
+    // (store-hunt2-144 area 3) a crash in the middle of a write: a chat saved twice so its file has a newer save
+    // over an older one, then the file damaged at any byte - cut short in the header, the data or a commit slot, or
+    // one byte garbled where a write did not land - and a new store on the folder.  The chat is whole (the last
+    // save), older (the one before) or refused; the state a store brings back is always a fresh read of its tokens,
+    // never a torn one.
+    void op_crash() {
+        if (chats.empty()) return;
+        std::vector<Chat*> cand;
+        for (Chat& c : chats) {
+            conv::Record* x = find(c.hint);
+            if (x && c.in_sync && !x->busy && !x->root && (int64_t) x->fed.size() + 4 < cfg.max_cells) cand.push_back(&c);
+        }
+        if (cand.empty()) return;
+        Chat* cut = cand[rng() % cand.size()];
+        conv::Record* r = find(cut->hint);
+        if (!r) return;
+        disk_fail.store(false);
+        disk_slow.store(false);
+        card_full_clear();
+        ram_free = 1ull << 40;
+        st->wait_io();
+        std::string err;
+        for (Chat& c : chats)   // every chat on disk, so the restart below loses none of them but the one being cut
+            if (conv::Record* x = find(c.hint)) (void) st->save(*x, err);
+        st->save_all(false);
+        st->wait_io();
+        settle_dir();
+        if (!bring(r)) return;
+        {
+            const Busy at_work(r);
+            if (!grow_to(*r, *cut, (int64_t) r->fed.size() + 2)) return;
+            r->dirty = true;
+            if (!st->save(*r, err)) return;
+        }
+        st->wait_io();
+        settle_dir();
+        const std::string file = r->file;
+        std::error_code ec;
+        const uintmax_t full = fs::file_size(file, ec);
+        st.reset();
+        CHECK(seat.live_bytes == 0, "the store that ended leaks no memory (%lld bytes live)", (long long) seat.live_bytes);
+        CHECK(seat.double_free == 0, "the store that ended frees no cell twice");
+        // the damage: cut short at any byte (a write that did not finish), or one byte garbled in place (a write
+        // that did not land) - either at any place: the header, the data or a commit slot
+        size_t at = 0;
+        int mode = 0;   // 0: nothing to damage, 1: cut, 2: garbled
+        const bool can_cut = !ec && full > 1;
+        if (can_cut) {
+            mode = 1 + (int) (rng() % 2);
+            at = 1 + (size_t) (rng() % (full - 1));
+            if (mode == 1) {
+                std::error_code ec2;
+                fs::resize_file(file, at, ec2);   // (a cut that does not take leaves the file whole, which is whole again)
+            } else {
+                std::FILE* f = std::fopen(file.c_str(), "r+b");
+                if (f) {
+                    if (std::fseek(f, (long) (at - 1), SEEK_SET) == 0) {
+                        unsigned char b = 0;
+                        if (std::fread(&b, 1, 1, f) == 1) {
+                            b ^= (unsigned char) (1 + rng() % 255);   // (any change but none: a garbled byte differs)
+                            std::fseek(f, (long) (at - 1), SEEK_SET);
+                            (void) std::fwrite(&b, 1, 1, f);
+                        }
+                    }
+                    std::fclose(f);
+                }
+            }
+        }
+        st = std::make_unique<conv::Store>(toy.spec, seat, cfg);
+        st->load_dir();
+        conv::Record* q = nullptr;
+        for (conv::Record* x : st->records())
+            if (!x->root && x->hint == cut->hint) q = x;
+        const char* outcome = "refused (not indexed)";
+        if (q) {
+            std::string e2;
+            if (st->make_resident(*q, e2)) {
+                outcome = "brought back";
+                CHECK(state_of(toy, *q, 0, false),
+                      "the cut chat a new store brings back is never wrong: its state is a fresh read of its %zu tokens",
+                      q->fed.size());
+                cut->fed = q->fed;
+                cut->in_sync = true;
+            } else {
+                outcome = "refused (would not come back)";
+                // (make_resident lets go of a file that will not read - D-013; an older or unallocatable save stays.
+                //  Find the one that stays and let it go with the chat; the one make_resident already dropped is not
+                //  here to drop, and dropping it again would free its record twice.)
+                conv::Record* gone = nullptr;
+                for (conv::Record* x : st->records())
+                    if (!x->root && x->hint == cut->hint) { gone = x; break; }
+                if (gone) st->drop(*gone);
+            }
+        }
+        if (getenv("STRESS_DEBUG"))
+            std::fprintf(stderr, "[dbg] crash: %s (%s file, %llu bytes) %s at %zu: the chat is %s\n",
+                         fs::path(file).filename().string().c_str(), cfg.append ? "grown" : "whole",
+                         (unsigned long long) full, mode == 1 ? "cut" : (mode == 2 ? "garbled" : "left"), at, outcome);
+        sync_chats();   // (a chat whose file was refused is not in the folder; sync_chats takes it out)
+    }
+
     void op_limits() {
         std::string err;
         const int pick = (int) (rng() % 7);
@@ -931,39 +1036,42 @@ struct Run {
             if (x < 13) {
                 g_op_name = "open";
                 op_open();
-            } else if (x < 40) {
+            } else if (x < 38) {
                 g_op_name = "extend";
                 op_extend();
-            } else if (x < 52) {
+            } else if (x < 50) {
                 g_op_name = "edit";
                 op_edit();
-            } else if (x < 59) {
+            } else if (x < 57) {
                 g_op_name = "park";
                 op_park();
-            } else if (x < 66) {
+            } else if (x < 64) {
                 g_op_name = "restore";
                 op_restore();
-            } else if (x < 72) {
+            } else if (x < 70) {
                 g_op_name = "save";
                 op_save();
-            } else if (x < 79) {
+            } else if (x < 77) {
                 g_op_name = "limits";
                 op_limits();
-            } else if (x < 83) {
+            } else if (x < 81) {
                 g_op_name = "disk";
                 op_disk();
-            } else if (x < 88) {
+            } else if (x < 86) {
                 g_op_name = "match";
                 op_match();
-            } else if (x < 91) {
+            } else if (x < 89) {
                 g_op_name = "drop";
                 op_drop();
-            } else if (x < 93) {
+            } else if (x < 91) {
                 g_op_name = "drop_unsafe";
                 op_drop_unsafe();
-            } else if (x < 97) {
+            } else if (x < 95) {
                 g_op_name = "copy_fail";
                 op_copy_fail();
+            } else if (x < 97) {
+                g_op_name = "crash";
+                op_crash();
             } else {
                 g_op_name = "restart";
                 op_restart();
@@ -1060,7 +1168,8 @@ int main(int argc, char** argv) {
     for (const uint64_t s : seeds) {
         if (!off_suite) {
             const double elapsed = std::chrono::duration<double>(Clock::now() - t0).count();
-            if (elapsed > 20.0) {
+            if (elapsed > 17.5) {   // (the seed begun while the budget still had time runs to its end: the budget
+                                    //  leaves room for one seed's few seconds, keeping the suite under the plan's 25)
                 std::printf("store_stress_test: the suite's budget met after %d seeds (%.1f s)\n", run, elapsed);
                 break;
             }
