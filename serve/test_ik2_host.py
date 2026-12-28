@@ -59,6 +59,9 @@ class Ik2Host(unittest.TestCase):
             self.assertEqual(out["env"][ik2.SWITCH], "1")
             self.assertNotIn("args", out)
             self.assertEqual(out["installer"], {"family": "ik2"})          # (the family's own server branches still read it)
+            self.assertNotIn("draft", out)                                 # (--drafting off: the host's default is no
+            self.assertNotIn("mtp_pack", out)                              #  drafting, as the old program's default is)
+            self.assertNotIn("--draft", model_host.host_args(out))
 
     def test_a_pair_goes_as_tensor_parallel(self):
         with tempfile.TemporaryDirectory() as d:
@@ -77,12 +80,57 @@ class Ik2Host(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.convert(one, ARGS[:2] + ["--tp", "2"])
 
+    def test_drafting_goes_as_the_host_asks_it(self):
+        # (ik2-joined item 4: the host does drafting, so --drafting / --draft are translated, not refused; the
+        #  old program's default for this model - --drafting off - stays the default: no keys, no --draft flag)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d)
+            for v in ("on", "auto"):
+                out = self.convert(cfg, ARGS + ["--drafting", v])
+                self.assertEqual(out["draft"], ik2.DRAFT_WIDTH)
+                line = model_host.host_args(out)
+                self.assertEqual(line[line.index("--draft") + 1], str(ik2.DRAFT_WIDTH))
+                self.assertTrue(any("drafting" in n for n in out["host_notes"]))
+            # (--draft alone: as the engine has it (ik2_main.cu's load), drafting on with the named pack)
+            out = self.convert(cfg, ARGS[:10] + ["--draft", "/m/mtp-Inkling-2-Mini.gguf"])
+            self.assertEqual((out["draft"], out["mtp_pack"]), (ik2.DRAFT_WIDTH, "/m/mtp-Inkling-2-Mini.gguf"))
+            line = model_host.host_args(out)
+            self.assertEqual(line[line.index("--mtp") + 1], "/m/mtp-Inkling-2-Mini.gguf")
+            self.assertTrue(any("mtp_pack" in n for n in out["host_notes"]))
+            # (--drafting off + --draft: the old program clears the path - so does the translation)
+            out = self.convert(cfg, ARGS + ["--draft", "/m/mtp.gguf"])
+            self.assertNotIn("draft", out)
+            self.assertNotIn("mtp_pack", out)
+            self.assertTrue(any("--draft dropped" in n for n in out["host_notes"]))
+            # (a pair serves the prompt lookup only: no pack is named there, the width still goes)
+            pair = {**cfg, "gpu": [0, 1]}
+            pair_args = ARGS[:1] + ARGS[1:2] + ["--gpus", "2", "--chunk", "8192", "--threads", "8"]
+            out = self.convert(pair, pair_args + ["--drafting", "on"])
+            self.assertEqual((out["layout"], out["draft"]), ("tp2", ik2.DRAFT_WIDTH))
+            self.assertNotIn("mtp_pack", out)
+            out = self.convert(pair, pair_args + ["--draft", "/m/mtp.gguf"])
+            self.assertNotIn("mtp_pack", out)
+            self.assertTrue(any("prompt lookup only" in n for n in out["host_notes"]))
+            # (the old program turns drafting off with --parallel; the host drafts across its rows - noted)
+            out = self.convert(cfg, ARGS + ["--drafting", "on", "--parallel", "2"])
+            self.assertEqual(out["parallel"], 2)
+            self.assertTrue(any("--parallel" in n for n in out["host_notes"]))
+            # (a value the old program dies on, QFN's --spec, and a valueless --draft are refused by name)
+            for args, word in ((ARGS + ["--drafting", "maybe"], "--drafting"),
+                               (ARGS + ["--spec", "/m/spec.gguf"], "--spec is QFN"),
+                               (ARGS[:10] + ["--draft"], "GGUF path")):
+                with self.assertRaisesRegex(ValueError, word):
+                    self.convert(cfg, args)
+            # (the old program's lookup knobs do nothing on the host, whose lookup is its own - named, not dropped)
+            out = self.convert({**cfg, "env": {"SAGUARO_IK2_LOOKUP": "0"}}, ARGS + ["--drafting", "on"])
+            self.assertIn("SAGUARO_IK2_LOOKUP", out["host_ignored"])
+
     def test_what_the_host_does_not_run_is_named(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ik2, "HOST_DEFAULT", True):
             cfg = toy_host(d)
             for args, env, word in (
-                    (ARGS + ["--drafting", "auto"], {}, "--drafting"),
-                    (ARGS + ["--draft", "/m/drafter.gguf"], {}, "--draft"),
+                    (ARGS + ["--drafting", "maybe"], {}, "--drafting"),
+                    (ARGS + ["--spec", "/m/spec.gguf"], {}, "--spec"),
                     (ARGS + ["--kv-streaming", "on"], {}, "--kv-streaming"),
                     (ARGS + ["--kv-resident", "8"], {}, "--kv-resident"),
                     (ARGS, {"SAGUARO_IK2_KV": "q4"}, "SAGUARO_IK2_KV"),
