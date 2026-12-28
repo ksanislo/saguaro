@@ -173,6 +173,15 @@ struct FakeEngine {
         if (!settle_ok) e = "settle";
         return settle_ok;
     }
+    // (unit 4's give-way: what the family's templates ask of the engine)
+    int give_calls = 0, take_calls = 0, answered_calls = 0, idle_calls = 0;
+    int give_dev = -1, take_dev = -1;
+    int64_t answered_end = -99;
+    uint64_t give_bytes = 0, take_bytes = 0;
+    uint64_t give_vram(int dev, uint64_t b) { ++give_calls; give_dev = dev; give_bytes = b; return b; }
+    uint64_t take_vram(int dev, uint64_t b) { ++take_calls; take_dev = dev; take_bytes = b; return b; }
+    void answered(int64_t e) { ++answered_calls; answered_end = e; }
+    void idle() { ++idle_calls; }
 };
 
 static bool refuses(const sm::ModelConfig& cfg, const char* word) {
@@ -465,6 +474,29 @@ int main() {
         CHECK(en.positions == std::vector<int64_t>({0, 3, 6}));
         CHECK(tails[0][0] == 7 && tails[1][3] == 8 && tails[2][6] == 9);
         CHECK(hf::run_rows(en, sh, rows, toks, lg.data(), true).ok && en.dev_seen);
+    }
+
+    // ---- unit 4's give-way (SAGUARO_HY4_GIVE_WAY): the switch off by default; the family's half asks the engine
+    //  for the one card only and only with it on - another card's ask is 0 and the engine untouched - and the
+    //  loop's idle counts the routes (answered(-1): every row fed, no drafts on this path) and moves the experts
+    {
+        CHECK(!hf::give_way_on());
+        ::setenv("SAGUARO_HY4_GIVE_WAY", "1", 1);
+        CHECK(hf::give_way_on());
+        ::setenv("SAGUARO_HY4_GIVE_WAY", "0", 1);
+        CHECK(!hf::give_way_on());
+        ::unsetenv("SAGUARO_HY4_GIVE_WAY");
+        FakeEngine en;
+        CHECK(hf::give_way_to(en, 0, 0, 100, false) == 0 && en.give_calls == 0);   // (the switch off: 0)
+        CHECK(hf::take_back_to(en, 0, 0, 100, false) == 0 && en.take_calls == 0);
+        CHECK(hf::give_way_to(en, 0, 0, 100, true) == 100 && en.give_calls == 1);   // (the one card: the ask, the bytes)
+        CHECK(en.give_dev == 0 && en.give_bytes == 100);
+        CHECK(hf::take_back_to(en, 0, 0, 60, true) == 60 && en.take_calls == 1);
+        CHECK(en.take_dev == 0 && en.take_bytes == 60);
+        CHECK(hf::give_way_to(en, 0, 1, 100, true) == 0 && en.give_calls == 1);   // (another card: 0, untouched)
+        CHECK(hf::take_back_to(en, 0, 1, 100, true) == 0 && en.take_calls == 1);
+        hf::quiet_to(en);
+        CHECK(en.answered_calls == 1 && en.answered_end == -1 && en.idle_calls == 1);
     }
 
     // ---- the parts in the Store: a row written at one size is found at the next, by the engine's own addressing
