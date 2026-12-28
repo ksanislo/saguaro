@@ -103,7 +103,9 @@ class OlderHostTest(unittest.TestCase):
     """--update kept 1.4.0's engine: the server starts it without the flags it does not know."""
 
     def host(self, usage):
-        p = Path(tempfile.mkdtemp()) / "saguaro-model"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        p = root / "saguaro-model"
         p.write_text(f"#!/bin/sh\necho '{usage}' >&2\nexit 2\n")
         p.chmod(0o755)
         return str(p)
@@ -155,6 +157,7 @@ class HostEngineTest(unittest.TestCase):
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 2, "draft": 3}
         cfg.update(kw)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
+        self.addCleanup(shutil.rmtree, self.log.parent, ignore_errors=True)
         e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), turn_token=turn_token,
                                        root_token=root_token)
         self.addCleanup(e.close)
@@ -238,6 +241,7 @@ class HostEngineTest(unittest.TestCase):
 
     def test_park_restore_and_session_dir(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         e = self.engine(parallel=1, resident=1, session_dir=d)
         h = [list(range(1, 20)), list(range(50, 81))]
         for turn in range(3):
@@ -263,6 +267,7 @@ class HostEngineTest(unittest.TestCase):
         import signal
         for how in ("term", "kill"):
             d = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
             e = self.engine(parallel=1, session_dir=d, save_delay=(0 if how == "kill" else 600))
             p1 = list(range(3, 40))
             reply = run(e, p1, 8)
@@ -283,6 +288,7 @@ class HostEngineTest(unittest.TestCase):
 
     def test_exit_save_says_its_time(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         e = self.engine(parallel=1, session_dir=d, session_keep_free_gb=0)
         self.assertIn("--session-keep-free-gb", e.args)
         run(e, list(range(3, 40)), 8)
@@ -324,6 +330,7 @@ class HostEngineTest(unittest.TestCase):
         class Died(RuntimeError):
             pass
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 1, "session_dir": d}
         e = model_host.ModelHostEngine(cfg, stop_ids=(), died=Died)
         self.addCleanup(e.close)
@@ -547,6 +554,7 @@ class FakeHostTest(unittest.TestCase):
 
     def engine(self, mode):
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         script = d / "fake_host"
         script.write_text(FAKE_HOST.replace("@PY@", sys.executable).replace("@ROOT@", str(ROOT)).replace("@MODE@", mode))
         script.chmod(0o755)
@@ -598,6 +606,7 @@ class HostPicturesTest(unittest.TestCase):
                "parallel": 2, "draft": 0}
         cfg.update(kw)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
+        self.addCleanup(shutil.rmtree, self.log.parent, ignore_errors=True)
         e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log))
         self.addCleanup(e.close)
         return e
@@ -616,6 +625,7 @@ class HostPicturesTest(unittest.TestCase):
         e = self.engine()
         self.assertTrue(e.images, "the host did not announce its pictures (caps images)")
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         blob = d / "pic.img1"
         self.write_img1(blob, [(10, 2, 2, bytes([77]) * 12)])
         prompt = list(range(10, 20)) + [250] * 4 + list(range(30, 35))   # the picture's span at 10..13
@@ -636,6 +646,7 @@ class HostPicturesTest(unittest.TestCase):
     def test_two_picture_requests_at_once(self):
         e = self.engine()
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         b1, b2 = d / "a.img1", d / "b.img1"
         self.write_img1(b1, [(10, 2, 2, bytes([11]) * 12)])
         self.write_img1(b2, [(10, 2, 2, bytes([22]) * 12)])
@@ -657,6 +668,7 @@ class HostPicturesTest(unittest.TestCase):
     def test_a_host_that_ends_before_its_hello_says_why(self):
         # (its own line from the log, of this start and no earlier one; without one its exit code and last lines)
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         log, exe = d / "host.log", d / "host"
         log.write_text("saguaro-model: an earlier start's reason\n")
         for says, code, want in (("saguaro-model: no such card", 1, "did not start: no such card"),
@@ -672,6 +684,7 @@ class HostPicturesTest(unittest.TestCase):
         e = self.engine(pack="toy")
         self.assertFalse(e.images, "a family without a tower announced pictures")
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         blob = d / "pic.img1"
         self.write_img1(blob, [(2, 2, 2, bytes([9]) * 12)])
         with self.assertRaises(ValueError) as cm:
@@ -689,6 +702,7 @@ class HostPicturesTest(unittest.TestCase):
         # one over the whole prompt (its rows change no token it mixes)
         e = self.engine()
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         blob = d / "pic.img1"
         self.write_img1(blob, [(10, 2, 2, bytes([77]) * 12)])
         prompt = list(range(10, 20)) + [250] * 4 + list(range(30, 35))   # the picture's span at 10..13
@@ -1009,6 +1023,7 @@ def stress_round(seed, deadline_s=STRESS_DEADLINE_S, plan=None):
     if plan is None:
         plan = _stress_leak_plan() if seed == STRESS_LEAK_SEED else draw_plan(rng, seed)
     d = Path(tempfile.mkdtemp(prefix="host-stress-"))
+    self.addCleanup(shutil.rmtree, d, ignore_errors=True)
     failures = []
     e = None
     threads = []
@@ -1176,6 +1191,7 @@ class HostServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.dir, ignore_errors=True)
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 2, "draft": 2,
                "tokenizer": "bytes", "model_name": "toy-64", "max_context": 8192,
                "log": str(cls.dir / "engine.log")}
@@ -1216,6 +1232,7 @@ class HostServerTest(unittest.TestCase):
         # F16: a host config that does not say "tokenizer": "bytes" needs the pack's tokenizer (vocab.json) - never
         # a silent fall back to bytes
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "model_name": "toy-64",
                "tokenizer": str(d / "no-tokenizer"), "log": str(d / "engine.log")}
         (d / "cfg.json").write_text(json.dumps(cfg))
@@ -1424,6 +1441,7 @@ class HostNemoChonkTest(unittest.TestCase):
         cfg = {"engine": "model-host", "exe": HOST, "pack": NC_PACK, "devices": [0], "parallel": 2, "draft": 0}
         cfg.update(kw)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
+        self.addCleanup(shutil.rmtree, self.log.parent, ignore_errors=True)
         e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log))
         self.addCleanup(e.close)
         return e
@@ -1462,6 +1480,7 @@ class HostNemoChonkTest(unittest.TestCase):
 
     def test_continue_park_restore_save(self):
         sdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, sdir, ignore_errors=True)
         e = self.engine(parallel=1, resident=1, session_dir=sdir)
         h = [list(self.P1), list(self.P2)]
         for turn in range(2):
@@ -1514,6 +1533,7 @@ class HostFakeCardsTest(unittest.TestCase):
                "max_context": 4096}
         cfg.update(kw)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
+        self.addCleanup(shutil.rmtree, self.log.parent, ignore_errors=True)
         env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS=str(max(cards, 1)), MODEL_HOST_TEST_FAKE_MIB=str(mib))
         e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), env=env)
         self.addCleanup(e.close)
@@ -1547,6 +1567,7 @@ class HostFakeCardsTest(unittest.TestCase):
 
     def test_split_park_restore_save(self):
         sdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, sdir, ignore_errors=True)
         e = self.engine(cards=2, parallel=1, resident=1, session_dir=sdir)
         h = [list(self.P1), list(self.P2)]
         for turn in range(2):
@@ -1610,6 +1631,7 @@ class HostFakeCardsTest(unittest.TestCase):
         ref = fake_reference(self.P1, 32)
         env_kib = kib(0.5)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
+        self.addCleanup(shutil.rmtree, self.log.parent, ignore_errors=True)
         cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": [0, 1], "numa": [0, 0],
                "p2p": [[0, 1]], "parallel": 2, "draft": 0, "max_context": 4096}
         env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_KIB=env_kib)
@@ -1680,6 +1702,7 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertTrue(m, err)
         self.assertGreater(int(m.group(2)), 0)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
+        self.addCleanup(shutil.rmtree, self.log.parent, ignore_errors=True)
         cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": [0, 1], "numa": [0, 0],
                "p2p": [[0, 1]], "parallel": 2, "draft": 0, **flags}
         env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_KIB=str(hi))
@@ -1694,6 +1717,7 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertNotIn("PAST THE PLAN", log)
         # the room back: one conversation kept (the grown one dropped for the next), the quiet point takes it back
         self.log = Path(tempfile.mkdtemp()) / "host.log"
+        self.addCleanup(shutil.rmtree, self.log.parent, ignore_errors=True)
         h = model_host.ModelHostEngine(dict(cfg, keep=1), stop_ids=(), log_path=str(self.log), env=env)
         self.addCleanup(h.close)
         self.assertEqual(run(h, long, 8), fake_reference(long, 8))
@@ -1714,6 +1738,7 @@ class HostFakeCardsTest(unittest.TestCase):
         margin = (1024 << 20) - plan["devices"][0]["have_bytes"]
         kib = max(margin + d["need_bytes"] + d["expert_vram_bytes"] for d in plan["devices"]) // 1024 + 1
         self.log = Path(tempfile.mkdtemp()) / "host.log"
+        self.addCleanup(shutil.rmtree, self.log.parent, ignore_errors=True)
         cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": [0, 1], "numa": [0, 0],
                "p2p": [[0, 1]], "parallel": 2, "draft": 0, "resident": 12, "keep": 32, **flags}
         env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_KIB=str(kib))
@@ -1743,7 +1768,9 @@ class HostFakeCardsTest(unittest.TestCase):
     def chats(self, prompts, root_token, **kw):
         cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": [0], "parallel": 2,
                "draft": 0, "max_context": 2048, **kw}
-        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"),
+        log_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(log_dir / "host.log"),
                                        root_token=root_token,
                                        env=dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="1"))
         try:
@@ -1877,7 +1904,9 @@ class HostFakeCardsTest(unittest.TestCase):
                    "parallel": 2, "max_context": 4096, "devices": [0, 1], "numa": [0, 0],
                    "p2p": [[0, 1]], "installer": {"family": "mistral5"}}
             cfg.update(over)
-            p = Path(tempfile.mkdtemp()) / "cfg.json"
+            root = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+            p = root / "cfg.json"
             p.write_text(json.dumps(cfg))
             return p
 
@@ -1936,7 +1965,9 @@ class HostGlimmerCardsTest(unittest.TestCase):
     def answer(self, **kw):
         cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": GLM_PACK, "parallel": 2, "draft": 0,
                "max_context": 2048, **kw}
-        log = Path(tempfile.mkdtemp()) / "host.log"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        log = root / "host.log"
         e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(log))
         try:
             return run(e, self.P, 24), log.read_text()
@@ -1971,8 +2002,10 @@ class HostGlimmerCardsTest(unittest.TestCase):
         for devs in ([0], [0, 1, 2, 3]):
             extra = {"numa": [0, 0, 1, 1], "p2p": [[0, 1], [2, 3]]} if len(devs) == 4 else {}
             cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": GLM_PACK, "parallel": 1, "draft": 0,
-                   "max_context": 2048, "devices": devs, "cells": 16, "kv_window": 32, **extra}
-            e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"))
+                    "max_context": 2048, "devices": devs, "cells": 16, "kv_window": 32, **extra}
+            log_dir = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
+            e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(log_dir / "host.log"))
             try:
                 first = run(e, self.P, 40)
                 again = run(e, self.P, 40)
@@ -1992,6 +2025,7 @@ class HostGlimmerConfigTest(unittest.TestCase):
 
     def alone(self) -> Path:
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         shutil.copy(GLM_PACK, d / "tiny-glimmer.gguf")     # (no dflash-* beside it: only the config names one)
         return d / "tiny-glimmer.gguf"
 
@@ -2001,8 +2035,10 @@ class HostGlimmerConfigTest(unittest.TestCase):
         got = {}
         for name, extra in (("alone", {}), ("named", {"mtp_pack": drafter})):
             cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": str(pack), "family": "glimmer", "parallel": 1,
-                   "draft": 2, "max_context": 2048, **extra}
-            e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"))
+                    "draft": 2, "max_context": 2048, **extra}
+            log_dir = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
+            e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(log_dir / "host.log"))
             try:
                 got[name] = (e.info.get("draft"), run(e, self.P, 16), e.last.get("drafts_accepted") or 0)
             finally:
@@ -2026,7 +2062,9 @@ class HostGlimmerConfigTest(unittest.TestCase):
     def chats(self, prompts, root_token, **kw):
         cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": GLM_PACK, "family": "glimmer", "parallel": 2,
                "draft": 0, "max_context": 2048, **kw}
-        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"),
+        log_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(log_dir / "host.log"),
                                        root_token=root_token)
         try:
             return [(run(e, p, 24), e.last["reused"]) for p in prompts]
@@ -2040,7 +2078,9 @@ class HostGlimmerConfigTest(unittest.TestCase):
         shutil.copy(Path(GLM_PACK).with_name("tiny-dflash.gguf"), pack.with_name("mtp-" + pack.name))
         cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": str(pack), "family": "glimmer", "parallel": 1,
                "draft": 2, "max_context": 2048}
-        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"))
+        log_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(log_dir / "host.log"))
         try:
             self.assertEqual(e.info.get("draft"), 0, "a stray mtp-<name> is not Glimmer's drafter")
         finally:
@@ -2051,6 +2091,7 @@ class HostGlimmerConfigTest(unittest.TestCase):
         # drafter: the host plans it, loads it with the drafter as its second file, and answers
         from tools.glimmer import setup as GL
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         shutil.copy(GLM_PACK, d / "tiny-glimmer.gguf")
         shutil.copy(Path(GLM_PACK).with_name("tiny-dflash.gguf"), d / "tiny-dflash.gguf")
         cfg = GL.host_config(d, GLM_BIN, files={"model": "tiny-glimmer.gguf", "drafter": "tiny-dflash.gguf"},
@@ -2078,6 +2119,7 @@ class HostGlimmerConfigTest(unittest.TestCase):
     @unittest.skipUnless(HAVE_SERVER, "this Python has no jinja2")
     def test_the_server_on_a_glimmer_config(self):
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": GLM_PACK, "family": "glimmer", "parallel": 1,
                "draft": 0, "max_context": 2048, "tokenizer": "bytes", "model_name": "glimmer-tiny",
                "log": str(d / "engine.log")}

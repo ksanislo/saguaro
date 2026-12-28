@@ -170,6 +170,11 @@ INSTALL_LOCK = ".saguaro-install.lock"             # ... the one lock for --upda
 #                                                  #  inheritable, so os.execv keeps it): the new image reads it
 #                                                  #  and goes on with the lock instead of taking it a second time
 INSTALL_LOCK_ENV = "SAGUARO_INSTALL_LOCK"
+INSTALL_LOCK_PATH_ENV = "SAGUARO_INSTALL_LOCK_PATH"  # the lock file's folder (tests; an unusual box): the same
+#                                                  #  role SAGUARO_HOLD_DIR plays for the hold folder
+#                                                  #  (tools/card_hold.py) - a test runs the CLI against a fake
+#                                                  #  install and gives the lock a folder of its own, so the
+#                                                  #  checkout's lock file is never the test's
 ROOT = S.ROOT
 BUILD = ROOT / "build"
 EXE = BUILD / ("saguaro-glm.exe" if WIN else "saguaro-glm")
@@ -5694,7 +5699,11 @@ def graft_qwen4_models(paths: list) -> None:
 
 def install_lock_path() -> Path:
     """The folder's one lock file (INSTALL_LOCK, beside this file's folder): the file's INODE is the lock - it is
-    never removed, so a concurrent take cannot slip onto a fresh inode while the holder's fd is still open."""
+    never removed, so a concurrent take cannot slip onto a fresh inode while the holder's fd is still open.
+    SAGUARO_INSTALL_LOCK_PATH, set, is that file instead (a test's own folder - see the constant's note)."""
+    env = os.environ.get("SAGUARO_INSTALL_LOCK_PATH")  # (INSTALL_LOCK_PATH_ENV)
+    if env:
+        return Path(env)
     return ROOT / INSTALL_LOCK
 
 

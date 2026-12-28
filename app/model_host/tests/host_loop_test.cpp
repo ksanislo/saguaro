@@ -45,6 +45,8 @@
 #else
 #include <unistd.h>   // the temp names' getpid; the draft-line case's stderr capture (pipe / dup2) is
                       // POSIX-only and guarded below - the Windows build does not compile the tests
+#include <csignal>    // kill: the stale-folder sweep's pid answer
+#include <cctype>     // isdigit: the sweep's pid parse
 #define TEST_GETPID() ::getpid()
 #endif
 
@@ -819,6 +821,33 @@ std::string temp_dir(const char* what, bool device) {
     std::filesystem::remove_all(d);
     return d.string();
 }
+
+#ifndef _WIN32
+// A run killed before it removed its own folders (kill -9, a power cut): the next run removes this test's old
+// ones - the same prefix, the pid in the name gone (kill(pid, 0)'s answer, as engines/qfn/metal's window.cpp
+// asks) - and never another's (a running twin's pid is alive).  The pid sits at a different field in each of
+// the test's name shapes (host_loop_test-<what>-<pid>-d, host_loop_test-<pid>-h, host_loop_test-pack-<pid>.gguf,
+// host_loop_move_<pid>d), so the sweep takes the first digit run after the prefix: every <what> is letters, and
+// no other program's names carry this prefix.  Files too (the pack's .gguf), not only folders.
+void sweep_stale_temp_dirs() {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("host_loop_", 0) != 0) continue;
+        size_t i = strlen("host_loop_");
+        while (i < name.size() && !std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
+        if (i == name.size()) continue;                         // no pid in the name: not this test's - leave it
+        size_t j = i;
+        while (j < name.size() && std::isdigit(static_cast<unsigned char>(name[j]))) ++j;
+        const long pid = std::strtol(name.substr(i, j - i).c_str(), nullptr, 10);
+        if (pid <= 0) continue;
+        if (pid != (long) TEST_GETPID() && (kill((pid_t) pid, 0) == 0 || errno == EPERM)) continue;
+        std::filesystem::remove_all(e.path(), ec);
+    }
+}
+#else
+inline void sweep_stale_temp_dirs() {}   // (no cheap pid answer here: a killed run's folders stay)
+#endif
 
 // The card too small for what runs: the chats wait for each other, every answer comes out whole.
 void memory_cases(bool device) {
@@ -2810,6 +2839,7 @@ void window_points_case(bool device) {
         CHECK(r.ev.s[1].error.empty());
         CHECK(r.ev.s[1].toks == toy::toy_greedy(p, 5));
         CHECK(r.ev.s[1].reused > 0 && r.ev.s[1].reused <= 225);
+        std::filesystem::remove_all(dir);
     }
 }
 
@@ -3619,6 +3649,7 @@ void giveway_table_cases(bool device) {
         CHECK((fam.order == GWOrder{{1, 300}}));                     // (rank 1 asked once)
         stuck = false;
         r.store->wait_io();
+        std::filesystem::remove_all(dir);
     }
 }
 
@@ -3955,6 +3986,7 @@ void read_join_fault_cases(bool device) {
 }
 
 int main() {
+    sweep_stale_temp_dirs();
 #ifndef _WIN32
     reader_ends_with_the_loop();
 #endif

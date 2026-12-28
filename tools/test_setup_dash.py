@@ -7,6 +7,7 @@ from pathlib import Path
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -501,7 +502,9 @@ class Loading(unittest.TestCase):
     GPUs not started yet count as the mean), from where the log stood when the start began."""
 
     def watch(self, lines, gpus=(3, 0, 1), vram=None):
-        log = Path(tempfile.mkdtemp()) / "maya-maya-l.log"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        log = root / "maya-maya-l.log"
         log.write_text("glm fast: CUDA0 warming the expert tiers 100% (25.0 of 25.0 GB, 50 s)\n")   # an earlier start's
         w = D.LoadWatch(str(log), list(gpus), vram)
         with open(log, "a", encoding="utf-8") as f:
@@ -589,6 +592,7 @@ class Start(unittest.IsolatedAsyncioTestCase):
     async def test_the_loading_box_until_ready_and_a_failure_on_the_log_page(self):
         # (each step of the stand-in waits for a flag file the test writes: no sleeps to race a loaded box)
         flags = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, flags, ignore_errors=True)
         server = ("import os, sys, time\nw = lambda f: [time.sleep(0.02) for _ in iter(lambda: os.path.exists(f), True)]\n"
                   f"w({str(flags / 'ready')!r})\nprint('ready: http://127.0.0.1:9/v1')\n"
                   f"w({str(flags / 'end')!r})\nsys.exit(3)")
