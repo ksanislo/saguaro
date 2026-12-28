@@ -291,6 +291,7 @@ public:
     // `kv`: the drafter whose round this is (MtpDrafter::kv_state) - the slot its K/V and its rows belong to
     bool mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err);
     const float* rows_now() const { return (mpsrc_ ? mpsrc_ : mtp_src_ ? mtp_src_ : &R_)->as<float>(); }   // the last layer's, of what ran last
+    const float* batch_rows() const { return R_.as<float>(); }   // a batch window's, wherever a prompt chunk before it left its own
     const float* chunk_rows() const { return s_->hosted ? rows_now() : nullptr; }   // (on_chunk's: the model host keeps some)
     // rows: the model host's (its slots' drafters); else read where the window left them
     bool mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
@@ -4796,7 +4797,7 @@ bool mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
     return g_window->mtp_point(kv, cells, err);
 }
-const float* window_rows(void* w) { return ((Window*) w)->rows_now(); }
+const float* window_rows(void* w) { return ((Window*) w)->batch_rows(); }
 bool mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                  std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
