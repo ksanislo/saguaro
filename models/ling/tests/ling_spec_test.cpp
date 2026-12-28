@@ -122,8 +122,8 @@ static const sm::StatePart* find_part(const sm::ModelSpec& s, const char* name) 
     return nullptr;
 }
 
-// The same file with the MTP block: the drafter's two parts and the block's bytes on the head card, the switch off,
-// and the room rule (ling-draft-144 step 1).
+// The same file with the MTP block: the drafter's three parts and the block's bytes on the head card, the switch
+// off, and the room rule (ling-draft-144 step 1; the K/V as two parts is REVIEW-RESULT finding 2).
 static void declaration_mtp(const std::string& pack) {
     const lg::Facts f = lg::read_facts(pack);
     const uint64_t expert = lg::align256(lg::align256(lg::align256(E * FE / 32 * 34) + E * FE / 32 * 34) + E * FE / 32 * 34);
@@ -135,12 +135,15 @@ static void declaration_mtp(const std::string& pack) {
     cfg.pack = pack, cfg.devices = {0};
     sm::ModelSpec s = lg::describe_config(cfg);
     CHECK(s.caps.drafts.size() == 1 && s.caps.drafts[0] == sm::DraftKind::mtp);
-    CHECK(s.state.size() == 7);   // the trunk's five and the drafter's two
-    const sm::StatePart* kv = find_part(s, "mtp_kv"), *h = find_part(s, "mtp_h");
-    CHECK(kv != nullptr && h != nullptr);
-    if (kv && h) {
-        CHECK(kv->bytes_per_cell == KL * 2 + R * 2 && kv->blocks == 1 && kv->fixed_bytes == 0);
-        CHECK(kv->tiers == sm::Tier::vram && kv->dev == 0 && kv->layers.begin == L && kv->layers.end == L + 1);
+    CHECK(s.state.size() == 8);   // the trunk's five and the drafter's three
+    const sm::StatePart* lat = find_part(s, "mtp_lat"), *kpe = find_part(s, "mtp_kpe"), *h = find_part(s, "mtp_h");
+    CHECK(lat != nullptr && kpe != nullptr && h != nullptr);
+    if (lat && kpe && h) {
+        // the engine strides each as its own contiguous array by absolute position (ling_kernels.cu's kv write)
+        CHECK(lat->bytes_per_cell == KL * 2 && lat->blocks == 1 && lat->fixed_bytes == 0);
+        CHECK(kpe->bytes_per_cell == R * 2 && kpe->blocks == 1 && kpe->fixed_bytes == 0);
+        CHECK(lat->tiers == sm::Tier::vram && lat->dev == 0 && lat->layers.begin == L && lat->layers.end == L + 1);
+        CHECK(kpe->tiers == sm::Tier::vram && kpe->dev == 0 && kpe->layers.begin == L && kpe->layers.end == L + 1);
         CHECK(h->fixed_bytes == (uint64_t) lg::kMtpRing * E * 4 && h->bytes_per_cell == 0);
         CHECK(h->tiers == sm::Tier::vram && h->dev == 0 && h->layers.begin == L && h->layers.end == L + 1);
     }
@@ -151,7 +154,8 @@ static void declaration_mtp(const std::string& pack) {
     sm::ModelConfig off = cfg;
     off.drafter = false;
     const sm::ModelSpec no = lg::describe_config(off);
-    CHECK(no.caps.drafts.empty() && no.state.size() == 5 && find_part(no, "mtp_kv") == nullptr && find_part(no, "mtp_h") == nullptr);
+    CHECK(no.caps.drafts.empty() && no.state.size() == 5 && find_part(no, "mtp_lat") == nullptr &&
+          find_part(no, "mtp_kpe") == nullptr && find_part(no, "mtp_h") == nullptr);
     CHECK(has(no.placement->notes[0], "no drafter"));
     lg::Shape shp;
     CHECK(lg::make_shape(f, cfg, &shp).empty());
@@ -165,8 +169,8 @@ static void declaration_mtp(const std::string& pack) {
     // the head card, as the split's last: two cards put the block's parts on the second
     cfg.devices = {2, 5};
     s = lg::describe_config(cfg);
-    CHECK(s.caps.drafts.size() == 1 && s.state.size() == 9);
-    CHECK(find_part(s, "mtp_kv")->dev == 5 && find_part(s, "mtp_h")->dev == 5);
+    CHECK(s.caps.drafts.size() == 1 && s.state.size() == 10);
+    CHECK(find_part(s, "mtp_lat")->dev == 5 && find_part(s, "mtp_kpe")->dev == 5 && find_part(s, "mtp_h")->dev == 5);
     CHECK(s.placement->devices[1].weight_bytes > s.placement->devices[0].weight_bytes);
 
     // no room on the head card: the drafter is off, and the note says the block is not loaded
@@ -323,16 +327,18 @@ static void store_round(const std::string& pack, const fs::path& dir, bool q8, i
         }
         auto& m = *(lg::StateMeta*) r.views[(size_t) ix.meta].host.base;
         write ? (void) (m.len = to) : (void) (same &= m.len == to);
-        if (drafter) {   // (the drafter's two parts: its K/V's rows and its ring of hidden rows)
+        if (drafter) {   // (the drafter's three parts: its K/V's two rows and its ring of hidden rows)
             lg::DrafterState ds;
-            const std::string dwhy = lg::drafter_states(ix, sm::KvView{r.views}, to, lg::mtp_row_bytes(f.c, q8),
-                                                         lg::mtp_ring_bytes(f.c), &ds);
+            const std::string dwhy =
+                lg::drafter_states(ix, sm::KvView{r.views}, to, lg::mtp_ring_bytes(f.c), &ds);
             CHECK(dwhy.empty());
             if (dwhy.empty()) {
-                const uint64_t lr = lg::lat_row_bytes(f.c, q8), cell = lr + R * 2;
+                // each K/V part is the engine's own contiguous array, strided by absolute position
+                // (ling_kernels.cu's kv write: lat + p * lat_row_bytes, k_pe + p * n_rot)
+                const uint64_t lr = lg::lat_row_bytes(f.c, q8);
                 for (int64_t p = from; p < to; ++p) {
-                    for (int k = 0; k < (int) lr; ++k) at(ds.lat + p * cell + k, mark(L, p, k));
-                    for (int k = 0; k < R * 2; ++k) at(ds.lat + p * cell + lr + k, mark(L, p, k + 3));
+                    for (int k = 0; k < (int) lr; ++k) at(ds.lat + p * lr + k, mark(L, p, k));
+                    for (int k = 0; k < R * 2; ++k) at((uint8_t*) ds.k_pe + p * (uint64_t) (R * 2) + k, mark(L, p, k + 3));
                 }
                 for (size_t k = 0; k < lg::mtp_ring_bytes(f.c); ++k) at((uint8_t*) ds.hring + k, mark(L, 9, (int) k));
             }

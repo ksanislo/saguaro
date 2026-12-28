@@ -12,9 +12,13 @@
 //                          for the context, as the YaRN factor is context / trained context
 //   meta        fixed      host: the positions the recurrent state stands at (StateMeta)
 //
-// With a drafter (the pack carries the MTP block, the config wants one and the head card has room for it) two more
+// With a drafter (the pack carries the MTP block, the config wants one and the head card has room for it) three more
 // parts, on the block's card - the last of the split, where the engine loads it (ling-draft-144 step 1):
-//   mtp_kv      per cell   the MTP block's own K/V: its lat rows then its k_pe rows, one run a cell
+//   mtp_lat     per cell   the MTP block's own lat rows - one run a cell, strided by absolute position as the
+//                          engine writes them (src/ling/ling_kernels.cu: lat + p * lat_row_bytes)
+//   mtp_kpe     per cell   the MTP block's own k_pe rows - one run a cell, strided by absolute position the same
+//                          way (k_pe + p * n_rot); the block's K/V is two parts, not one interleaved cell, because
+//                          the engine indexes each as its own contiguous array (REVIEW-RESULT finding 2)
 //   mtp_h       fixed      the ring of hidden rows its step reads (kMtpRing rows of n_embd floats), a chat's own
 #pragma once
 
@@ -223,8 +227,6 @@ inline uint64_t mtp_work_bytes(const ::ling::Config& c) {
     return E * 4 + 2 * E + (2 * E / 32) * 4 + E * 4 + (256 << 10);
 }
 
-// The MTP block's K/V: its lat rows then its k_pe rows, one part of two runs (StatePart::blocks 2).
-inline uint64_t mtp_row_bytes(const ::ling::Config& c, bool q8) { return lat_row_bytes(c, q8) + (uint64_t) c.n_rot * 2; }
 inline uint64_t mtp_ring_bytes(const ::ling::Config& c) { return (uint64_t) kMtpRing * c.n_embd * 4; }
 
 // What the block's prompt catch-up holds while it reads (src/ling/ling_model.cu's mtp_prefill_prompt: the embedding
@@ -242,7 +244,7 @@ struct PartIndex {
     std::vector<Card> cards;
     std::vector<int> lat;   // per layer
     int rope = -1, meta = -1;
-    int mtp_kv = -1, mtp_h = -1;   // the drafter's two parts (-1: no drafter)
+    int mtp_lat = -1, mtp_kpe = -1, mtp_h = -1;   // the drafter's three parts (-1: no drafter)
 };
 
 inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::vector<LayerRange>& split,
@@ -284,17 +286,25 @@ inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::ve
         ix.cards.push_back(at);
     }
     if (drafter) {
-        // The drafter's two parts, on the block's card: the last of the split, where the engine loads the block.
-        // Its K/V is one run a cell - the lat rows then the k_pe rows (the store moves a region run by run, and the
-        // two rows are not of one size, so they are not two runs).
+        // The drafter's parts, on the block's card: the last of the split, where the engine loads the block.  Its
+        // K/V is two per-cell parts - the lat rows and the k_pe rows - because the engine strides each as its own
+        // contiguous array by absolute position (src/ling/ling_kernels.cu's kv write: lat + p * lat_row_bytes,
+        // k_pe + p * n_rot); one interleaved cell would overlap itself from position 1 (REVIEW-RESULT finding 2).
         const int dev = devices.empty() ? kAnyDevice : devices.back();
-        StatePart kv;
-        kv.name = "mtp_kv";
-        kv.tiers = Tier::vram;
-        kv.layers = {c.n_layers, c.n_layers + 1};
-        kv.dev = dev;
-        kv.bytes_per_cell = mtp_row_bytes(c, q8);
-        ix.mtp_kv = (int) out.size(), out.push_back(kv);
+        StatePart lat;
+        lat.name = "mtp_lat";
+        lat.tiers = Tier::vram;
+        lat.layers = {c.n_layers, c.n_layers + 1};
+        lat.dev = dev;
+        lat.bytes_per_cell = lat_row_bytes(c, q8);
+        ix.mtp_lat = (int) out.size(), out.push_back(lat);
+        StatePart kpe;
+        kpe.name = "mtp_kpe";
+        kpe.tiers = Tier::vram;
+        kpe.layers = {c.n_layers, c.n_layers + 1};
+        kpe.dev = dev;
+        kpe.bytes_per_cell = (uint64_t) c.n_rot * 2;
+        ix.mtp_kpe = (int) out.size(), out.push_back(kpe);
         StatePart h;
         h.name = "mtp_h";
         h.tiers = Tier::vram;
@@ -353,28 +363,31 @@ inline std::string layer_states(const ::ling::Config& c, const std::vector<Layer
     return {};
 }
 
-// The drafter's two regions of one conversation: the MTP block's K/V (its lat rows then its k_pe rows, one run a
-// cell) and its ring of hidden rows.  `end`: the positions the call writes; `lat_row` / `ring`: the sizes the
-// family declared.  Empty: the family declared no drafter, or a region is short.
+// The drafter's three regions of one conversation: the MTP block's lat rows, its k_pe rows and its ring of hidden
+// rows.  `end`: the positions the call writes; `ring`: the size the family declared.  Each K/V part is the engine's
+// own contiguous array, strided by absolute position.  Empty: the family declared no drafter, or a region is short.
 struct DrafterState {
     uint8_t* lat = nullptr;
     uint16_t* k_pe = nullptr;
     float* hring = nullptr;
 };
 
-inline std::string drafter_states(const PartIndex& ix, const KvView& kv, int64_t end, uint64_t lat_row, uint64_t ring,
-                                  DrafterState* out) {
+inline std::string drafter_states(const PartIndex& ix, const KvView& kv, int64_t end, uint64_t ring, DrafterState* out) {
     *out = {};
-    if (ix.mtp_kv < 0 || ix.mtp_h < 0) return "ling: this conversation has no drafter's parts";
+    if (ix.mtp_lat < 0 || ix.mtp_kpe < 0 || ix.mtp_h < 0) return "ling: this conversation has no drafter's parts";
     if ((int) kv.parts.size() != ix.meta + 1) return "ling: the conversation's parts are not this family's";
-    const PartView& a = kv.parts[(size_t) ix.mtp_kv];
+    const PartRegion& a = kv.parts[(size_t) ix.mtp_lat].vram;
+    const PartRegion& k = kv.parts[(size_t) ix.mtp_kpe].vram;
     const PartRegion& r = kv.parts[(size_t) ix.mtp_h].vram;
-    if (!a.vram.base || a.vram.cells < end)
-        return "ling: the drafter's K/V region holds " + std::to_string(a.vram.cells) + " cells, the call needs " +
+    if (!a.base || a.cells < end)
+        return "ling: the drafter's lat rows region holds " + std::to_string(a.cells) + " cells, the call needs " +
+               std::to_string(end);
+    if (!k.base || k.cells < end)
+        return "ling: the drafter's k_pe rows region holds " + std::to_string(k.cells) + " cells, the call needs " +
                std::to_string(end);
     if (!r.base || r.bytes < ring) return "ling: the drafter's ring of hidden rows is short";
-    out->lat = (uint8_t*) a.vram.base;
-    out->k_pe = (uint16_t*) ((uint8_t*) a.vram.base + lat_row);
+    out->lat = (uint8_t*) a.base;
+    out->k_pe = (uint16_t*) k.base;
     out->hring = (float*) r.base;
     return {};
 }
