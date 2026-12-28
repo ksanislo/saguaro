@@ -307,4 +307,29 @@ inline std::vector<GiveStep> tier_take_plan(const std::vector<GivePool>& pools, 
     return out;
 }
 
+// ---- ik2-chats (docs/design/IK2-ON-HOST.md item 4): the joined step's expert plan over several chats' rows.
+// With the experts in RAM the rows of one pass share the offload path's plan: every row's picks are planned once
+// a layer (the window's plan, fast_block's off_cache_plan, over rows of several chats), the missing ones fetched
+// once - the union - and the batched products run on the resolved blobs.  The plan's fetch list (k::OffFetch)
+// holds k::kOffMaxK (64) entries and off_cache_plan's own pick array is k::kOffMaxK too, so a round plans at
+// most kOffMaxK picks - whole rows of them, at least one row a round.  More picks than that (K x T past the cap)
+// are cut into rounds, never written past the buffer.  The driver call lives in ik2_main.cu's par_launches (its
+// offload branch); the arithmetic - how many rows a round takes, how many rounds the step cuts into - is here,
+// tested on the CPU (tests/ik2_plan_test.cpp).
+
+// The rows one plan round takes: the most whole rows whose K picks stay within `cap` (the fetch list's entries),
+// at least one; min(T, cap / K).  0 where even one row's K picks are past the cap (cap < K) or a figure is not
+// positive - the geometry cannot run the joined path and the rows run one after another, as before.
+inline int par_join_rows_per_round(int T, int K, int cap) {
+    if (T <= 0 || K <= 0 || cap <= 0 || K > cap) return 0;
+    return std::min(T, cap / K);
+}
+
+// The rounds par_join_rows_per_round's figure cuts T rows into: 0 where the figure is 0 (the joined path is not
+// taken); else ceil(T / rows_per) - every row in some round, no round's picks past the cap.
+inline int par_join_rounds(int T, int K, int cap) {
+    const int r = par_join_rows_per_round(T, K, cap);
+    return r <= 0 ? 0 : (T + r - 1) / r;
+}
+
 }  // namespace ik2plan
