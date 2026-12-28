@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ds4/ds4_spec.hpp"
+#include "../../src/ds4/ds4_vision.cuh"
 #include "../../src/ds4/ds4_work_mem.hpp"
 
 #include <algorithm>
@@ -54,6 +55,7 @@ struct Pack {
     uint64_t host_bytes = 0;          // the token embedding and the Engram tables: never on the card
     int64_t experts = 0;              // the routed experts counted
     maya::ds4::WorkGeo work;          // what the engine's own buffers are sized by (ctx: describe_host's)
+    maya::ds4::VisionGeo vision;      // (unit 6) the tower's geometry as load_vision reads it (valid: g.vision)
 };
 
 // "layers.<il>.ffn.experts.<e>.<role>" -> il, e
@@ -117,6 +119,7 @@ inline bool read_pack(const std::string& dir, Pack& p, std::string& err) {
     std::vector<uint64_t> eb((size_t) std::max(0, p.g.layers) * (size_t) std::max(0, p.g.n_experts), 0);
     std::string line;
     int no = 0;
+    bool has_vw = false;   // (unit 6) the tower's defining tensor, vision.patch_embed.proj.weight (load_vision's own)
     while (std::getline(f, line)) {
         ++no;
         std::istringstream ss(line);
@@ -129,7 +132,8 @@ inline bool read_pack(const std::string& dir, Pack& p, std::string& err) {
             return false;
         }
         int il = 0, e = 0;
-        if (name.rfind("mtp.", 0) == 0) {
+        if (name == "vision.patch_embed.proj.weight") has_vw = true;
+        else if (name.rfind("mtp.", 0) == 0) {
             p.mtp_bytes += bytes;
             p.mtp_blocks = std::max(p.mtp_blocks, std::atoi(name.c_str() + 4) + 1);
         } else if (expert_name(name, il, e)) {
@@ -158,6 +162,44 @@ inline bool read_pack(const std::string& dir, Pack& p, std::string& err) {
     if (p.dense_bytes == 0) {
         err = dir + "/tensors.txt: no weights";
         return false;
+    }
+    // (ds4-pictures-144 unit 6) the pack's vision tower's facts, under the engine's own condition for having one
+    // (load_vision, ds4_model.cu:13685-13690: the layers, the image token, the patch embedding's tensor) and its
+    // geometry's keys and defaults (the same lines: the tower's dim / heads / inter / patch / merge / theta /
+    // max_tokens, the aligner's out the text model's width).  The room one encode lays itself out in
+    // (vision_room_max, ds4_vision.cuh - the engine's load's carve re-derived) is the plan's loan; the pinned
+    // weights (vision_host_bytes) book as host bytes.  A pack whose tower's keys are broken serves text only,
+    // as the engine reads it (load_vision's "none" or its refusal).
+    if (p.g.vision) {
+        // (the engine's Pack::num reads ds4.txt's numbers with atof, ds4_model.cu:542 - a float key like
+        // rope_theta's 10000.0 reads the same here)
+        const auto num = [&](const char* k, double def) {
+            const std::string v = get_str(kv, k);
+            return v.empty() ? def : std::atof(v.c_str());
+        };
+        const int64_t vl = (int64_t) num("vision.num_hidden_layers", 0);
+        const int64_t tok = (int64_t) num("image_token_id", -1);
+        const int64_t vd = (int64_t) num("vision.hidden_size", 1024);
+        const int64_t vh = (int64_t) num("vision.num_attention_heads", 16);
+        p.vision.layers = (int) vl;
+        p.vision.dim = (int) vd;
+        p.vision.heads = (int) vh;
+        p.vision.inter = (int) (int64_t) num("vision.intermediate_size", 2816);
+        p.vision.patch = (int) (int64_t) num("vision.patch_size", 14);
+        p.vision.merge = (int) (int64_t) num("vision.downsample_ratio", 3);
+        p.vision.theta = (float) num("vision.rope_theta", 10000.0);
+        p.vision.max_tokens = (int) (int64_t) num("vision.max_image_tokens", 1024);
+        p.vision.out = (int) p.work.dim;   // (load_vision: vg.out = g.dim - the text model's width)
+        const int64_t hd = vh > 0 ? vd / vh : 0;
+        const bool covered = vl > 0 && tok >= 0 && has_vw && hd * vh == vd && hd % 4 == 0 && p.vision.patch > 0 &&
+                             p.vision.merge > 0 && p.vision.max_tokens >= 5;
+        if (covered) {
+            p.g.vision_peak_bytes = (int64_t) maya::ds4::vision_room_max(p.vision);
+            p.g.vision_host_bytes = (int64_t) maya::ds4::vision_host_bytes(p.vision);
+            p.g.vision_tokens_per_picture = p.vision.max_tokens;
+        } else {
+            p.g.vision = false;   // (the engine reads the pack as text: no tower, no fact)
+        }
     }
     p.g.has_drafter = p.g.has_drafter && p.mtp_blocks > 0;
     p.g.weights_bytes_per_layer = p.g.layers > 0 ? (int64_t) (p.dense_bytes / (uint64_t) p.g.layers) : 0;
@@ -276,10 +318,12 @@ struct Work {
     uint64_t lane = 0;      // the pulls' slots, only on a card that does not hold every expert
     uint64_t pinned = 0;    // host: the embedding as BF16 rows, a prompt chunk's rows, the stages
     uint64_t engram = 0;    // host: the Engram rows' cache (plain RAM)
+    uint64_t vision = 0;    // (ds4-pictures-144 unit 6) host: the vision tower's pinned weights (0: no tower)
     uint64_t spec = 0;      // (DS4_HOST_DRAFT, unit 4) card: the verify windows' backups, with the drafter on
     size_t rows = 0;        // the prompt chunk planned: the engine takes no longer one (Options::host_chunk)
     bool lends = false;     // its rows lie in expert slots
     uint64_t card() const { return window + chunk + ring + multi + own_kv + spec; }
+    uint64_t host() const { return pinned + engram + vision; }
 };
 inline constexpr int64_t kOwnKvPositions = 4096;     // (ds4_model.cu's kHostScratch)
 
@@ -338,6 +382,10 @@ inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t v
                maya::ds4::staging_pinned_bytes(g, (size_t) s.ckv_row, (size_t) s.ik_row, s.sources.size(), w.rows,
                                                (size_t) p.expert_max, files);
     w.engram = maya::ds4::engram_cache_bytes(g);
+    // (ds4-pictures-144 unit 6) the vision tower's pinned weights (read_pack sized them from the engine's own
+    // carve, vision_host_bytes): host RAM the load's cudaHostAlloc takes, booked as the plan's host bytes
+    // (ref/RULES.md's "book every new buffer").  0 without a tower.
+    w.vision = (uint64_t) std::max<int64_t>(0, p.g.vision_host_bytes);
     return w;
 }
 
@@ -360,12 +408,18 @@ inline ModelSpec describe_host(const ModelConfig& cfg) {
     Geometry g = p.g;
     // (DS4_HOST_DRAFT, unit 4) the drafter is offered only with the switch on and the pack's DSpark blocks;
     // state_layout() has already sized the blocks' rings into lay (the same gate), so host_state() emits the
-    // drafter_rings part with it.  Unit 6's pictures stay unoffered until they run.
+    // drafter_rings part with it.  (ds4-pictures-144 unit 6) the pictures ride with the pack's own tower: read_pack
+    // has sized the vision facts (the loan of VRAM an encode takes, the tokens-per-picture rule, the tower's pinned
+    // weights) under the engine's own condition for having one, so g.vision stands as the pack declared it.
     const bool draft = ok && host_draft_on() && g.has_drafter;
-    g.has_drafter = draft, g.vision = false;
+    g.has_drafter = draft;
     ModelSpec s = describe(g);
     s.caps = Caps{};
     s.caps.keep_read = true;
+    // (ds4-pictures-144 unit 6) the host serves the pack's own tower's pictures: the announcement's images cap
+    // (host_main.cpp's caps["images"], read off spec.vision) follows the fact, and this follows with it so the
+    // --describe JSON says the same (GLM's and IK2's host declarations set it the same way).  False without a tower.
+    s.caps.images = g.vision;
     if (draft) s.caps.drafts = {DraftKind::dspark};
     s.state.clear();
     Placement pl;
@@ -394,7 +448,7 @@ inline ModelSpec describe_host(const ModelConfig& cfg) {
     const Work w = work_of(p, lay, cfg.max_context > 0 ? cfg.max_context : p.g.trained_context, vram_of(cfg),
                            cfg.parallel);
     d.work_bytes = w.card();
-    d.host_bytes = w.pinned + w.engram;
+    d.host_bytes = w.host();   // (unit 6) the embedding, the stages, the Engram cache - and the tower's pinned weights
     d.cache_stream_bytes = w.lane;
     d.cache_slot_bytes = p.expert_max;
     d.cache_slots = p.experts;

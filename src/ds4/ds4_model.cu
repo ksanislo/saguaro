@@ -30225,6 +30225,8 @@ void Model::set_images(std::vector<Image> images) {
     std::sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.start < b.start; });
     p_->imgs = std::move(images);
 }
+size_t Model::vision_room() const { return p_->vt.loaded() ? p_->vt.room_bytes() : 0; }
+int Model::vision_device() const { return p_->vt.loaded() ? p_->vt.device() : -1; }
 int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n) {
