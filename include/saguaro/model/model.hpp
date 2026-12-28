@@ -707,6 +707,11 @@ struct ModelConfig {
     // (-1: every slot the card reports); empty: the family's default (every expert on its card)
     std::vector<int64_t> cache_slots;
     std::vector<int64_t> stream_width;   // per cfg.devices entry: the stream stage's width the host booked (-1: the family's)
+    // (DS4_HOST_GIVE_WAY, unit 2) the expert cache bytes the plan's cache gives way between the load and the full
+    // context - CacheFit's (slots - full) x slot_bytes, one entry per `devices` entry (0: the card gives way
+    // nothing).  The family passes its engine the take room sized to it; the DS4 engine reads it as
+    // maya::ds4::Options::host_take_bytes under its own switch.
+    std::vector<int64_t> cache_take_bytes;
     std::string kv;               // the K/V format, one of Caps::kv_formats (empty: the family's default)
     int64_t kv_window = -1;       // the K/V window's cells a chat (0: none; -1: not settled yet, one may be used)
     int64_t expert_ram_bytes = -1;   // what the plan granted of Placement::expert_ram_bytes (-1: none asked for, no plan)

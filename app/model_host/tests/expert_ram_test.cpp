@@ -138,6 +138,82 @@ int main() {
                      (double) r.asked / G, r.whole ? " (whole)" : "", r.pinned ? " (pinned)" : "", (double) out / G, (double) all / G,
                      (double) part.plan.expert_ram / G, (double) tiny.plan.expert_ram / G);
     }
+    // ---- DS4_HOST_GIVE_WAY unit 2 step 6: the take's pinned RAM against the plan's pinned headroom.  A taken
+    // expert keeps its bytes twice in pinned RAM (its granule's page and a copy-tier slot), so the take's 2 x
+    // bytes must stand within the plan's pinned capacity past the whole K/V; cache_take_fits cuts the take to
+    // fit - proportionally, whole slots - so the take that reaches the engine books the take's pinned RAM in
+    // the plan by construction (ref/RULES.md:8).
+    {
+        const Row r{"ds4", 1, 15360, 11335680, 6675329984, 0, 0, false, false};
+        const uint64_t all = (uint64_t) r.slots * r.slot_bytes;
+        const uint64_t vram = r.dense + 4 * G + all / 3;   // a card that holds a part: the cache gives way
+        auto built = [&](uint64_t ttm) {
+            sm::ModelSpec s;
+            s.info.vocab = 1;
+            s.placement.emplace();
+            std::vector<int> devs;
+            mem::MachineFacts f;
+            sm::DevicePlace d;
+            d.dev = 0;
+            d.weight_bytes = r.dense;
+            d.cache_slots = r.slots;
+            d.cache_slot_bytes = r.slot_bytes;
+            s.placement->devices.push_back(d);
+            devs.push_back(0);
+            mem::DeviceFact df;
+            df.vram_bytes = vram;
+            f.devices.push_back(df);
+            sm::StatePart kv;
+            kv.name = "kv.0";
+            kv.tiers = sm::Tier::vram;
+            kv.bytes_per_cell = 4096;
+            kv.dev = 0;
+            s.state.push_back(kv);
+            f.ram_bytes = 1024 * G;
+            app::ttm_facts(f, ttm);
+            mem::PlanConfig pc;
+            pc.max_context = 32768;
+            pc.parallel = 2;
+            mem::ModelDemand dm;
+            const std::string why = app::card_demand(s, devs, 2, 1, &dm, 32768);
+            CHECK(why.empty(), "step 6: %s", why.c_str());
+            Out o;
+            o.plan = mem::plan(f, dm, pc);
+            // the conversations start at the Store's first size (the host's own call): the cache at load is sized
+            // past that, the ones at the full context are not - the slots between are the take's
+            const std::vector<uint64_t> load_state = app::load_state_bytes(s, devs, 2, 4096);
+            o.cache = app::cache_fit(s, devs, o.plan, load_state);
+            return o;
+        };
+        const Out big = built(0);
+        CHECK(big.plan.valid && big.cache.slots[0] > big.cache.full[0], "step 6: the cache gives way");
+        const uint64_t take = (uint64_t) (big.cache.slots[0] - big.cache.full[0]) * big.cache.slot_bytes[0];
+        CHECK(take > 0, "step 6: the take is non-zero");
+        // plenty of pinned headroom (no limit): the take stands whole
+        const auto fit = app::cache_take_fits(big.cache, big.plan, r.pinned);
+        CHECK(fit.size() == 1 && fit[0] == (int64_t) take, "step 6: the headroom holds the take - it stands whole");
+        // a limit that leaves the K/V plus half the take pinned: the headroom is half the take - less than
+        // 2 x the take - so the cut binds, to the headroom's half in whole slots
+        const uint64_t kv = big.plan.kv_pinned;
+        const Out lim = built(2 * G + kv + take / 2);
+        CHECK(lim.plan.valid, "step 6: the limited plan is valid");
+        const uint64_t head = lim.plan.host_pinned_capacity > lim.plan.kv_pinned
+                                   ? lim.plan.host_pinned_capacity - lim.plan.kv_pinned
+                                   : 0;
+        CHECK(head == take / 2, "step 6: the limit leaves half the take of headroom");
+        const auto fit2 = app::cache_take_fits(lim.cache, lim.plan, r.pinned);
+        const uint64_t want_cut = (head / 2) / r.slot_bytes * r.slot_bytes;
+        CHECK(fit2.size() == 1 && (uint64_t) fit2[0] == want_cut, "step 6: the cut is the headroom's half, whole slots");
+        CHECK(2 * (uint64_t) fit2[0] <= head, "step 6: the cut's pinned RAM fits the headroom");
+        CHECK(fit2[0] < (int64_t) take, "step 6: the headroom binds - the take is cut");
+        // no headroom at all (the limit leaves the K/V nothing past): the take does not stand
+        const Out none = built(2 * G + kv);
+        const uint64_t head0 = none.plan.host_pinned_capacity > none.plan.kv_pinned
+                                    ? none.plan.host_pinned_capacity - none.plan.kv_pinned
+                                    : 0;
+        const auto fit0 = app::cache_take_fits(none.cache, none.plan, r.pinned);
+        CHECK(none.plan.valid && head0 == 0 && fit0[0] == 0, "step 6: no headroom - no take");
+    }
     std::fprintf(stderr, "expert_ram_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -59,6 +59,11 @@ struct Pool {
     std::vector<std::vector<uint64_t>> idle;  // [device index] granules no buffer holds
     std::vector<size_t> made;                                    // [device index] granules made at load
     std::vector<size_t> taken_in;                                // [device index] tail granules given to it (DS4_ELASTIC_TAKE)
+    // (DS4_HOST_GIVE_WAY: the granules given to the driver - give_out released them (their handles are gone; the
+    // driver's memory stands for the host's own allocations) and refill made their handles again.  A count of the
+    // pool's books: audit() and held_dev() include it, so a granule is in one place only - the free list, a
+    // conversation's buffer, or the driver's hands)
+    std::vector<size_t> out;                                     // [device index] granules given to the driver
     std::vector<Seq> seqs;                                       // [conversation] (0: none - its own memory)
     size_t gran = 0;
     saguaro::mem::Backend* be = nullptr;   // the runtime's backend: the VMM family (init refuses without one)
@@ -100,6 +105,7 @@ struct Pool {
         idle.assign(ids.size(), {});
         made.assign(ids.size(), 0);
         taken_in.assign(ids.size(), 0);
+        out.assign(ids.size(), 0);
         seqs.assign((size_t) n_seqs, Seq{});
         return gran > 0;
     }
@@ -135,6 +141,37 @@ struct Pool {
             ++made[(size_t) di];
         }
         return true;
+    }
+    // (DS4_HOST_GIVE_WAY) device di gives up to n of its free granules to the driver: each is released (its handle
+    // is gone - the driver's memory stands for the caller's own allocations, as the model host's conversation
+    // regions are).  out[di] counts what the driver holds; the books (audit, held_dev) follow.  The granules given:
+    // fewer than asked where the free list is shorter.
+    size_t give_out(int di, size_t n) {
+        auto& pool = idle[(size_t) di];
+        const size_t k = std::min(n, pool.size());
+        for (size_t i = 0; i < k; ++i) {
+            be->vmm_release(pool.back());
+            pool.pop_back();
+        }
+        out[(size_t) di] += k;
+        return k;
+    }
+    // (DS4_HOST_GIVE_WAY) device di makes its given-out granules again: up to n of them, at most what the driver
+    // holds (out[di] - a granule the driver does not hold has no handle to make again).  Each created handle stands
+    // in the free list for one given granule; out[di] follows down.  A create that fails stops the rest (the
+    // handles made stand in the free list, as fill's refusal leaves its own); the granules made.
+    size_t refill(int di, size_t n) {
+        size_t& o = out[(size_t) di];
+        const size_t k = std::min(n, o);
+        size_t made_n = 0;
+        for (size_t i = 0; i < k; ++i) {
+            uint64_t h = 0;
+            if (be->vmm_create(ids[(size_t) di], gran, &h) != saguaro::mem::BackendError::ok || h == 0) break;
+            idle[(size_t) di].push_back(h);
+            ++made_n;
+        }
+        o -= made_n;
+        return made_n;
     }
     // granules device di still lacks for conversation s to back `tokens`
     size_t lack(int s, int di, int64_t tokens) const {
@@ -243,11 +280,14 @@ struct Pool {
         for (size_t m : taken_in) n += m * gran;
         return n;
     }
+    // the granules di's side holds: what its conversations' buffers hold, and what the driver holds for it
+    // (give_out's - DS4_HOST_GIVE_WAY: a given granule is the conversations' through the host's own allocations)
     size_t held_dev(int di) const {
         size_t n = 0;
         for (const Seq& q : seqs)
             for (const Buf& b : q.b)
                 if (b.di == di) n += b.h.size();
+        if (di >= 0 && di < (int) out.size()) n += out[(size_t) di];
         return n;
     }
     // the books against the granules (empty: they agree): per device, owned = idle + held by the conversations; and
@@ -282,6 +322,25 @@ struct Pool {
         std::vector<uint64_t> h;
     };
     std::vector<Tail> tails;   // [device index] (va 0: a plain allocation, nothing taken)
+    // (DS4_HOST_GIVE_WAY unit 2 step 4) the tail goes whole: its granules unmapped and released, its
+    // reservation freed, the record reset - the device's free memory follows back.  tail_alloc's second call
+    // for one device (the retry re-places after a cleared take) drops the tail it replaces first, or the
+    // second call overwrites the first's books (t.bytes, t.va, t.h.assign) and leaks both; the retry's undo
+    // drops the attempt's tails so the re-placement runs against the memory it started from.  (Granules
+    // already given to the free list - t.h[i] == 0, counted in taken_in - stand: they are the pool's now and
+    // the books follow them; the retry clears the take before re-placing, so at load's tail_alloc none has
+    // been given.)
+    void tail_drop(int di) {
+        if (di < 0 || (size_t) di >= tails.size()) return;
+        Tail& t = tails[(size_t) di];
+        for (size_t i = 0; i < t.h.size(); ++i)
+            if (t.h[i] != 0) {
+                be->vmm_unmap(ids[(size_t) di], (void*) (t.va + i * gran), gran);
+                be->vmm_release(t.h[i]);
+            }
+        if (t.va != 0) be->vmm_addr_free((void*) t.va, t.bytes);
+        t = Tail{};
+    }
     // device di's tail: `bytes` of address space, every granule backed and zeroed (null: no memory / no address
     // space).  ONE grant over the whole tail - every granule stands mapped and the run starts at the reservation's
     // own base (the backend's vmm_set_access: CUDA the whole span, HIP hy4's G16 from the base) - then the whole
@@ -289,6 +348,7 @@ struct Pool {
     // cudaDeviceSynchronize added).
     uint8_t* tail_alloc(int di, size_t bytes) {
         if (tails.size() < ids.size()) tails.resize(ids.size());
+        tail_drop(di);
         Tail& t = tails[(size_t) di];
         t.bytes = up(bytes);
         void* va = nullptr;

@@ -2094,22 +2094,30 @@ struct Model::Impl {
         if (el_tried) return el.get();
         el_tried = true;
         const int asked = el_env();
-        if (asked == 0 || o.seqs < 1 || o.host_state) return nullptr;   // (host_state: the caller's regions grow)
-        if (asked < 0 && !el_layers_ok()) {
-            // (PLAN-bl21: an EXL3 pack on a host whose CPU lane has no EXL3 kernels cannot take - the whole context
-            // stays.  Say why once; a TP or mixed layer's refusal is as silent as it always was, and DS4_ELASTIC_TAKE=0
-            // is the user's own off, not a reason to print)
-            if (el_take_env()) {
-                for (const Layer& l : L) {
-                    if (l.mtp || l.n_exp == 0 || l.nm != 1 || l.n_cls != 1) continue;
-                    if (l.lay.fmt != gg::kFmtMXFP4 && !kc::exl3_cpu_available()) {
-                        std::fprintf(stderr, "saguaro ds4: elastic KV: an EXL3 layer's experts have no CPU-lane reader "
-                                             "on this host (a non-x86 build) - every conversation's KV allocated whole\n");
-                        break;
+        // (DS4_HOST_GIVE_WAY, unit 2 step 3: under the model host's take the pool stands under host_state too -
+        // with no conversation buffers (the host's regions are its own allocations); it carries the expert tail's
+        // granules as they go to the driver (give_out) and come back (refill).  Without the switch, host_state
+        // keeps its refusal: the caller's regions grow.)
+        const bool host_give = o.host_state && host_give_way_env() && o.host_take_bytes > 0;
+        if (o.seqs < 1 || (o.host_state && !host_give)) return nullptr;
+        if (!o.host_state) {
+            if (asked == 0) return nullptr;
+            if (asked < 0 && !el_layers_ok()) {
+                // (PLAN-bl21: an EXL3 pack on a host whose CPU lane has no EXL3 kernels cannot take - the whole context
+                // stays.  Say why once; a TP or mixed layer's refusal is as silent as it always was, and DS4_ELASTIC_TAKE=0
+                // is the user's own off, not a reason to print)
+                if (el_take_env()) {
+                    for (const Layer& l : L) {
+                        if (l.mtp || l.n_exp == 0 || l.nm != 1 || l.n_cls != 1) continue;
+                        if (l.lay.fmt != gg::kFmtMXFP4 && !kc::exl3_cpu_available()) {
+                            std::fprintf(stderr, "saguaro ds4: elastic KV: an EXL3 layer's experts have no CPU-lane reader "
+                                                 "on this host (a non-x86 build) - every conversation's KV allocated whole\n");
+                            break;
+                        }
                     }
                 }
+                return nullptr;
             }
-            return nullptr;
         }
         std::vector<int> ids;
         for (const Dev& d : devs) ids.push_back(d.id);
@@ -2121,6 +2129,13 @@ struct Model::Impl {
             el.reset();
             std::fprintf(stderr, "saguaro ds4: elastic KV: no virtual memory on these GPUs - every conversation's KV "
                                  "allocated whole, as without it%s\n", asked > 0 ? " (DS4_ELASTIC_CONV=1)" : "");
+        }
+        if (el != nullptr && host_give) {
+            // (DS4_HOST_GIVE_WAY unit 2 step 3: no conversation buffers - the host's regions are its own
+            // allocations - and every sequence stands at the context, so seq_backed, el_cover and seq_reserve are
+            // no-ops and the engine grows nothing of its own; the pool carries the tail's granules only)
+            for (elastic::Pool::Seq& q : el->seqs) q.tokens = o.max_context;
+            host_take_on = true;
         }
         return el.get();
     }
@@ -5523,7 +5538,10 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
-                if (el_open() != nullptr) {   // (elastic KV: conversation 0's too, backed as it is used)
+                // (DS4_HOST_GIVE_WAY unit 2 step 3: under the host's take the pool stands but carries no
+                // conversation buffers - the load's own scratch KV keeps its plain allocation, as the window
+                // buffers' do)
+                if (el_open() != nullptr && !o.host_state) {   // (elastic KV: conversation 0's too, backed as it is used)
                     if ((s.ckv[di] != nullptr && (s.ckv[di] = el->add(0, (int) di, ckv_rb(), s.ratio, s.cap)) == nullptr) ||
                         (s.ik[di] != nullptr && (s.ik[di] = el->add(0, (int) di, ik_rb(), s.ratio, s.cap)) == nullptr)) {
                         err = "elastic KV: no address space for conversation 0's KV";
@@ -5883,7 +5901,11 @@ struct Model::Impl {
                     (chunks[di]->x3_lend || !chunks[di]->tp_lend ||
                      el_group_take_refusal(di, false).empty()))
                     can_take = true;
-            if (!can_take && el_env() < 0) {
+            // (DS4_HOST_GIVE_WAY unit 2 step 3: under the host's take the pool stands but carries no conversation
+            // buffers - the load's scratch K/V is plain already (the srcs loop's guard) and the host's regions are
+            // its own allocations; there is nothing here to fall back to whole.  A card that lends no tail is
+            // place_experts's to clear the take over (step 4), not this fallback's to undo.)
+            if (!can_take && el_env() < 0 && !o.host_state) {
                 std::fprintf(stderr, "saguaro ds4: elastic KV: no card's expert tail can give the pool granules (no "
                                      "prompt-path tail, or only a tensor-parallel one): every conversation's "
                                      "caches allocated whole\n");
@@ -5981,7 +6003,13 @@ struct Model::Impl {
                                  "gate's guesses; the same experts are computed, only fetched / staged earlier or on another lane\n",
                          pf_recent, pf_recent);
         if (!ep_reserve(err)) return false;   // (DS4_EP: the partners' pools out of the expert room)
-        if (!place_experts(err)) return false;
+        // (DS4_HOST_GIVE_WAY unit 2 step 4) the take's retry: a card the take cannot stand on clears it and
+        // the placement runs again - with the take back in the keep (keep_b), so no expert sits in room that
+        // cannot be given back.  place_experts sets take_redo when it cleared the take; it places at most
+        // twice (the second run finds the take gone).
+        do {
+            if (!place_experts(err)) return false;
+        } while (take_redo);
         if (ep_on && !ep_select(err)) return false;
         lend_shadow_pin();   // (DS4_LEND_SHADOW: the tails' shadows, pinned in parallel)
         el_report();         // (DS4_ELASTIC_CONV: what the pool left the experts)
@@ -8963,6 +8991,8 @@ struct Model::Impl {
     bool place_experts(std::string& err) {
         // (the Ledger's owner scope: every allocation this phase makes is the experts' - unit 1's route, MEM-1)
         const mem_route::Scope owner_scope(saguaro::mem::Owner::experts);
+        take_redo = false;   // (DS4_HOST_GIVE_WAY unit 2 step 4: a fresh attempt - the load's call re-places once when this sets it)
+        commit_kept = 0, pagefile_hint = 0;   // (the retry's re-placement says its own commit figure, not the attempt before's)
         // a mixed-precision quant (layers with experts in several layouts): every expert of those layers
         // in VRAM, in its class's arena - one GPU, no lending of the experts' room (the prompt path keeps its own)
         bool mixed = false;
@@ -9272,6 +9302,21 @@ struct Model::Impl {
                 std::fprintf(stderr, "saguaro ds4: %s keeps an expert of its %d off the GPU: the cache's slots to lend (DS4_EXL3_LEND)\n",
                              l.name.c_str(), l.n_exp);
         }
+        // (DS4_HOST_GIVE_WAY unit 2 step 4) the take's retry, before any tail is allocated: a card that lends
+        // no tail gives no band - the take does not stand; clear it and place again.  Nothing stands allocated
+        // but the engine's own rows above (the prompt path's room, the tower's), which are taken once and stand
+        // across the re-placement.
+        if (host_take_on) {
+            bool lends = false;
+            for (size_t di = 0; di < devs.size() && chunk > 0; ++di)
+                if (di < chunks.size() && chunks[di] != nullptr && chunks[di]->borrow) lends = true;
+            if (!lends) {
+                host_take_clear(chunk > 0 ? "no card lends a tail to give" : "no prompt path lends its room");
+                take_redo_undo();
+                take_redo = true;
+                return true;
+            }
+        }
         // the prompt path's borrowed room (Chunk::borrow): such a device's layers keep their last tail_k slots in one
         // region, slot-major - the room a run of chunks lays its buffers out in (its chunk size's bytes, at the region's
         // end), the experts' slots the rest of the time
@@ -9314,13 +9359,31 @@ struct Model::Impl {
             // (DS4_ELASTIC_TAKE: the tail as much larger as the conversations may take below the prompt path's room)
             std::string el_no = el != nullptr && di < el_rmax.size() && el_rmax[di] > 0 ? el_take_refusal(di, c) : "-";
             const size_t take_room = el_no.empty() ? el_rmax[di] : 0;
+            // (DS4_HOST_GIVE_WAY unit 2 step 4) before the tail is allocated: the card refuses the take -
+            // clear it and place again (the placement without it keeps the room the plan's cache leaves).
+            if (host_take_on && !el_no.empty()) {
+                host_take_clear(el_no.c_str());
+                take_redo_undo();
+                take_redo = true;
+                return true;
+            }
             const int k =
                 (int) std::min<size_t>((std::max(need, vneed) + take_room + step - 1) / step, (size_t) std::max(0, kmax));
             const size_t cap = (size_t) k * step;
-            if (vneed > cap)
+            if (vneed > cap) {
                 std::fprintf(stderr, "saguaro ds4: CUDA%d keeps too few experts in VRAM (%d a layer) to lend a picture its room: "
                                      "a picture takes %.0f MiB of free memory while it is read\n",
                              d.id, min_slots, (double) vt.room_bytes() / (1 << 20));
+            }
+            // (DS4_HOST_GIVE_WAY unit 2 step 4) before the tail is allocated: a tail too small for the prompt
+            // path's room and the take's band together cannot hold the band - clear the take and place again
+            // (the placement without it lends the chunk its tail does hold).
+            if (host_take_on && take_room > 0 && cap < need + take_room) {
+                host_take_clear("its tail holds neither the prompt path's room nor the take's");
+                take_redo_undo();
+                take_redo = true;
+                return true;
+            }
             if (cap < need) {   // (a device with few VRAM slots a layer: chunks as large as its tail holds)
                 d.help_bytes = 0;   // (DS4_READ_HELP: no tail room for its buffers - read_help_setup allocates them)
                 int c2 = chunk;
@@ -9340,6 +9403,13 @@ struct Model::Impl {
             if (take_room > 0 && (t = el->tail_alloc((int) di, cap)) == nullptr) {
                 cudaGetLastError();
                 el_no = "its tail could not be made in granules";
+                // (DS4_HOST_GIVE_WAY unit 2 step 4) the card cannot give: clear the take and place again.
+                if (host_take_on) {
+                    host_take_clear("its tail could not be made in granules");
+                    take_redo_undo();
+                    take_redo = true;
+                    return true;
+                }
             }
             if (t == nullptr && !dalloc(d, t, cap, err)) return false;
             d.tail = t;
@@ -9386,6 +9456,14 @@ struct Model::Impl {
             // (bl20: DS4_ELASTIC_TAKE - the group's tail as much larger as the conversations may take below the
             // prompt path's room; every member's tail in granules of its own, the group giving the same count at once)
             std::string el_no = el != nullptr ? el_take_refusal((size_t) mems[0], *chunks[(size_t) mems[0]]) : "-";
+            // (DS4_HOST_GIVE_WAY unit 2 step 4) before the tails are allocated: the group refuses the take -
+            // clear it and place again.
+            if (host_take_on && !el_no.empty()) {
+                host_take_clear(el_no.c_str());
+                take_redo_undo();
+                take_redo = true;
+                return true;
+            }
             size_t take_room = 0;
             if (el_no.empty())
                 for (int m : mems) take_room = std::max(take_room, el_rmax[(size_t) m]);
@@ -9405,6 +9483,14 @@ struct Model::Impl {
             for (size_t i = 0; i < mems.size(); ++i) need_r[i] = need[i] + take_room;
             const bool gx3 = chunks[(size_t) mems[0]]->x3_lend;   // (an EXL3 group: the cache's slots alone)
             const int k = tp_tail_k(need_r, step, gx3 ? std::min(min_slots - 1, recent_n) : min_slots - 1);
+            // (DS4_HOST_GIVE_WAY unit 2 step 4) before the tails are allocated: a tail too small for the prompt
+            // path's room and the take's band together cannot hold the band - clear the take and place again.
+            if (host_take_on && take_room > 0 && (k <= 0 || !tp_tail_fits(need_r, step, k))) {
+                host_take_clear("its tail holds neither the prompt path's room nor the take's");
+                take_redo_undo();
+                take_redo = true;
+                return true;
+            }
             if (k > 0 && !tp_tail_fits(need, step, k)) {   // (few VRAM slots a layer: chunks the tails hold)
                 int c2 = chunk;
                 while (c2 > 256 && !tp_tail_fits(need, step, k)) {
@@ -9440,6 +9526,13 @@ struct Model::Impl {
                 if (!ok) {
                     cudaGetLastError();
                     el_no = "its tail could not be made in granules";
+                    // (DS4_HOST_GIVE_WAY unit 2 step 4) the group cannot give: clear the take and place again.
+                    if (host_take_on) {
+                        host_take_clear("its tail could not be made in granules");
+                        take_redo_undo();
+                        take_redo = true;
+                        return true;
+                    }
                 }
             }
             for (size_t i = 0; i < mems.size(); ++i) {
@@ -10434,8 +10527,15 @@ struct Model::Impl {
     // short says so, with what the next start keeps free.  SAGUARO_DS4_LATE_MB=<n>: n MiB a GPU instead of the
     // measured figure (0: the reserve alone, v1.1.72's plan).
     size_t keep_b(const Dev& d) const {
-        return ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late +
-               (o.host_state ? (size_t) std::max<int64_t>(0, o.host_state_bytes) : 0);
+        size_t k = ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late +
+                   (o.host_state ? (size_t) std::max<int64_t>(0, o.host_state_bytes) : 0);
+        // (DS4_HOST_GIVE_WAY unit 2 step 4: while the take stands, the bytes the experts may give away are
+        // not kept - the placement gives them to the experts (the tail's band below the prompt path's room is
+        // what gives).  A card the take cannot stand on clears it (place_experts' retry) and places again
+        // with the take back in the keep, so no expert sits in room that cannot be given back.)
+        if (host_take_on && o.host_state && o.host_take_bytes > 0 && k > (size_t) o.host_take_bytes)
+            k -= (size_t) o.host_take_bytes;
+        return k;
     }
     // what device d has for experts of `fr` free bytes: past keep_b, within the caller's plan (Options::host_cache_bytes)
     double expert_room_b(const Dev& d, double fr) const {
@@ -11457,6 +11557,52 @@ struct Model::Impl {
     };
     std::vector<ElTake> elt;      // [device]
     std::vector<size_t> el_rmax;  // [device] the take room asked for
+    // (DS4_HOST_GIVE_WAY, unit 2: the model host's give-way - the experts give their tail's granules to the
+    // growing conversations through the driver (elastic::Pool's give_out) and take them back at a quiet point
+    // (refill + el_give_back).  The switch is the env's, off until measured; the mode stands where the host asked
+    // for take room (Options::host_take_bytes) under host_state - el_open sets host_take_on, el_fill's host
+    // branch reads it, place_experts clears it where a tail cannot give, and one load line says the bytes that
+    // can move.)
+    static bool host_give_way_env() {
+        const char* v = saguaro_env("DS4_HOST_GIVE_WAY");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    bool host_take_on = false;   // the take stands (el_open's host mode; place_experts clears it)
+    // (DS4_HOST_GIVE_WAY unit 2 step 4) the take's retry: place_experts clears the take where a card cannot
+    // stand it - a refusal, a card that lends no tail, a tail too small for the prompt path's room and the
+    // take's band, a tail that could not be made in granules - and sets this; the load's call places again.
+    // The re-placement runs with the take back in the keep (keep_b), so no expert sits in room that cannot
+    // be given back.  place_experts places at most twice: the second run finds the take gone.
+    bool take_redo = false;
+    // (DS4_HOST_GIVE_WAY unit 2 step 4) clear the take: host_give / host_take answer 0, the tail's band goes
+    // (el_rmax, elt), and keep_b takes its bytes back.  One line says why.
+    void host_take_clear(const char* why) {
+        if (!host_take_on) return;
+        host_take_on = false;
+        el_rmax.assign(devs.size(), 0);
+        elt.assign(devs.size(), ElTake{});
+        std::fprintf(stderr, "saguaro ds4: DS4_HOST_GIVE_WAY: the take does not stand (%s) - the experts place "
+                             "without it, the conversations' room stays the plan's cache\n", why);
+    }
+    // (DS4_HOST_GIVE_WAY unit 2 step 4) the retry's undo: every tail this attempt set up comes fully down -
+    // the pool's granule tails released whole (tail_drop), the devices' figures following - so the
+    // re-placement runs against the free memory the attempt started from.  (Under the take every tail is the
+    // pool's granule tail - the plain allocation stands only where the take does not, and there is no retry;
+    // a tail_alloc that refused half way leaves its partial tail for tail_drop to clear too.)
+    void take_redo_undo() {
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            if (d.tail != nullptr) {
+                d.experts -= d.tail_bytes;
+                d.tail = nullptr;
+                d.tail_bytes = 0;
+                d.tail_step = 0;
+                d.tail_k = 0;
+            }
+            if (el != nullptr) el->tail_drop((int) di);
+        }
+    }
+    bool el_take_line = false;   // the load line said once (el_fill runs twice at load: alloc_seqs's, then the re-settle's)
     std::vector<size_t> el_hold_g;   // [device] DS4_DBG_TAKE_HOLD: the forced take's granules, never given back
     std::vector<std::vector<uint8_t>> el_mark;   // [layer][expert] taken
     static bool el_budget_mode() {
@@ -11516,7 +11662,10 @@ struct Model::Impl {
         //  every member's shape and take room)
         if (c.tp_lend && !c.x3_lend) return el_group_take_refusal(di);
         if (el_rmax.size() <= di || el_rmax[di] == 0) return "no take room asked";
-        if (recent_n > 0 && !c.x3_lend) return "DS4_RECENT's slots";
+        // (DS4_HOST_GIVE_WAY unit 2 step 2: under the host's take a GGUF card's recent slots give too -
+        //  el_take_solo takes the cache's copy out as the EXL3 branch does and the slot comes back empty; the
+        //  refusal stands wherever the take does not, as it always did)
+        if (recent_n > 0 && !c.x3_lend && !host_take_on) return "DS4_RECENT's slots";
         if (copy_swap) return "DS4_COPY_SWAP";
         for (const Layer& l : L)
             if (l.dev == (int) di && !l.mtp && l.n_exp > 0 &&
@@ -11841,17 +11990,31 @@ struct Model::Impl {
                         ++nram;   // (hh is its RAM copy: it counts as "from RAM" in the take's line)
                         continue;
                     }
+                    // (DS4_HOST_GIVE_WAY unit 2 step 2: a GGUF layer's recent slot under the host's take - the
+                    //  cache's copy of a CPU-lane expert.  The granule's giving takes the copy out as the EXL3
+                    //  branch does (rc_exp / rc_fill / rc_land cleared, no fill may stream into the slot while it
+                    //  is gone - el_slot_given), but with no RAM slot and no file readahead: the expert's bytes
+                    //  never left the CPU lane's path (its file mapping / RAM tier), and on the way back the slot
+                    //  comes back empty, to be filled again)
+                    const int ri = l.rc_n > 0 && sl >= l.rc_base ? sl - l.rc_base : -1;
+                    const bool rc_slot = host_take_on && ri >= 0 && ri < l.rc_n;
                     XpEdit xe(xp_v(l.il, e));   // (DS4_PREFETCH: out of VRAM, into a RAM slot)
-                    const int rs = el_to_ram(di, l, e, sl, blob);   // (its bytes still mapped: this granule is not given yet)
+                    int rs = -1;
+                    if (!rc_slot) rs = el_to_ram(di, l, e, sl, blob);   // (its bytes still mapped: this granule is not given yet)
                     nram += rs >= 0;
+                    if (rc_slot) {
+                        if (l.rc_exp[(size_t) ri] == e) l.rc_exp[(size_t) ri] = -1;
+                        if (l.rc_fill[(size_t) ri] == e) l.rc_fill[(size_t) ri] = -1;
+                        if (l.rc_land[(size_t) ri] == e) l.rc_land[(size_t) ri] = -1;
+                    }
                     l.slot[(size_t) e] = -1;
-                    l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
+                    if (!rc_slot) l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
                     --l.n_vram;
                     if (el_mark.size() < L.size()) el_mark.resize(L.size());
                     if (el_mark[(size_t) l.il].empty()) el_mark[(size_t) l.il].assign((size_t) l.n_exp, 0);
                     el_mark[(size_t) l.il][(size_t) e] = 1;
                     if (!tab_entry(l, e)) lend_broken = true;
-                    if (l.ram.empty() || l.ram[(size_t) e] < 0)   // (its pages read ahead: the CPU lane reads them now)
+                    if (!rc_slot && (l.ram.empty() || l.ram[(size_t) e] < 0))   // (its pages read ahead: the CPU lane reads them now)
                         for (int r = 0; r < 3; ++r)
                             if (l.mx_file[r] >= 0)
                                 os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
@@ -12068,15 +12231,21 @@ struct Model::Impl {
             if (bad_in(r.off, align256(unit(l)))) {   // (its bytes not back: it stays on the CPU lane, its slot unused)
                 ++kept;
             } else if (l.slot[(size_t) r.e] < 0) {
+                // (DS4_HOST_GIVE_WAY unit 2 step 2: a GGUF recent slot's record under the host's take - the slot
+                //  comes back empty: the expert stays on the CPU lane (its bytes never left the CPU lane's path),
+                //  its table entry stays out, and the slot is for the next fill.  The books' n_vram follows the
+                //  take's count, as everywhere here.)
+                const bool rc_out = host_take_on && l.rc_n > 0 && l.lay.fmt == gg::kFmtMXFP4 &&
+                                    r.slot >= l.rc_base && r.slot < l.rc_base + l.rc_n;
                 XpEdit xe(xp_v(l.il, r.e));   // (DS4_PREFETCH: its RAM slot released)
                 if (r.ram >= 0 && !l.ram.empty() && l.ram[(size_t) r.e] == r.ram) {   // (its RAM slot free again)
                     l.ram[(size_t) r.e] = -1;
                     t.ram_free.push_back(r.ram);
                 }
-                l.slot[(size_t) r.e] = r.slot;
+                if (!rc_out) l.slot[(size_t) r.e] = r.slot;
                 // (PLAN-bl21: an MXFP4 expert's file mapping is dropped; an EXL3 expert's host is its hh copy, left as
                 // the take found it - the CPU lane reads hh, not host)
-                if (l.lay.fmt == gg::kFmtMXFP4) l.host[(size_t) r.e] = nullptr;
+                if (l.lay.fmt == gg::kFmtMXFP4 && !rc_out) l.host[(size_t) r.e] = nullptr;
                 ++l.n_vram;
                 // (PLAN-bl21: an EXL3 lender's recent slot - the cache's copy of the expert goes back with it, if the
                 // slot has not been taken by the cache meanwhile)
@@ -12084,7 +12253,7 @@ struct Model::Impl {
                     const int ri = r.slot - l.rc_base;
                     if (ri >= 0 && ri < l.rc_n && l.rc_exp[(size_t) ri] < 0) l.rc_exp[(size_t) ri] = r.e;
                 }
-                if (!tab_entry(l, r.e)) lend_broken = true;
+                if (!rc_out && !tab_entry(l, r.e)) lend_broken = true;
                 ++nexp;
             }
             el_mark[(size_t) r.il][(size_t) r.e] = bad_in(r.off, align256(unit(l))) ? 1 : 0;
@@ -12270,6 +12439,35 @@ struct Model::Impl {
         const size_t got = el_take((size_t) di, bytes / el->gran, why);
         return got * el->gran;
     }
+    // (DS4_HOST_GIVE_WAY unit 2 step 5) the model host's give-way over the expert tail, for Ds4Model::give_way /
+    // take_back.  host_give(di, bytes): el_take_n takes the tail's granules on di into the pool (their bytes stashed,
+    // the experts fall to the CPU lane) and give_out hands the granules to the driver - the driver's memory stands for
+    // the host's own conversation regions.  The bytes given (whole granules).  host_take(di, bytes) is the reverse:
+    // refill makes the given granules again, el_give_back_n gives `bytes` of them back to the expert tail (their bytes
+    // restored from the stash, the experts back in VRAM), and what was not used goes back to the driver (give_out).
+    // The bytes taken.  Both restore the current device, and answer 0 where the take does not stand (no pool, or the
+    // DS4_HOST_GIVE_WAY switch off: el_take_n / el_give_back_n refuse there, as they do for the Broker's reads).
+    uint64_t host_give(int di, uint64_t bytes) {
+        if (el == nullptr || bytes == 0 || di < 0 || (size_t) di >= devs.size() || !host_take_on) return 0;
+        int prev = 0;
+        cudaGetDevice(&prev);
+        const size_t G = el->gran;
+        const size_t taken = el_take_n((size_t) di, bytes, "the host's give-way");
+        const size_t given = el->give_out((size_t) di, taken / G) * G;
+        cudaSetDevice(prev);
+        return given;
+    }
+    uint64_t host_take(int di, uint64_t bytes) {
+        if (el == nullptr || bytes == 0 || di < 0 || (size_t) di >= devs.size() || !host_take_on) return 0;
+        int prev = 0;
+        cudaGetDevice(&prev);
+        const size_t G = el->gran;
+        const size_t made = el->refill((size_t) di, bytes / G);
+        const size_t back = el_give_back_n((size_t) di, bytes, "the host's take-back");
+        if (made > back / G) el->give_out((size_t) di, made - back / G);   // (what was not used goes back to the driver)
+        cudaSetDevice(prev);
+        return back;
+    }
     // the expert tail's takeable bytes on card di (above its floor - el_take's reach; [lo, top) is given)
     size_t el_take_releasable(int di) const {
         if (el == nullptr || di < 0 || (size_t) di >= elt.size() || !elt[(size_t) di].on) return 0;
@@ -12301,6 +12499,24 @@ struct Model::Impl {
         return v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 1048576;
     }
     bool el_fill(int n, std::string& err) {
+        // (DS4_HOST_GIVE_WAY unit 2 step 3: under the host's take the pool makes no granules - the host's regions
+        // are its own allocations - and the take room is what the host asked for, plus two granules of slack.  One
+        // load line says the bytes that can move (and the pinned RAM the take can hold: a granule's page and a
+        // copy-tier slot, unit 2 step 6).
+        if (host_take_on) {
+            el_rmax.assign(devs.size(), 0);
+            elt.assign(devs.size(), ElTake{});
+            for (size_t di = 0; di < devs.size(); ++di) el_rmax[di] = el->up((size_t) o.host_take_bytes) + 2 * el->gran;
+            if (!el_take_line) {   // (el_fill runs twice at load - alloc_seqs's, then the re-settle's - and the
+                                   // bytes that can move are said once)
+                el_take_line = true;
+                std::fprintf(stderr, "saguaro ds4: DS4_HOST_GIVE_WAY: the experts may give up to %.0f MB to the growing "
+                                     "conversations (the tail's band below the prompt path's room); the take's pinned RAM "
+                                     "at most %.0f MB (the granules' pages and the copy-tier slots)\n",
+                             (double) o.host_take_bytes / 1e6, 2.0 * (double) o.host_take_bytes / 1e6);
+            }
+            return true;
+        }
         // (the Ledger's owner scope: the elastic pool's granules are the conversations' K/V - unit 1's
         // route, MEM-1; the claim-spanning growth is unit 2's)
         const mem_route::Scope owner_scope(saguaro::mem::Owner::kv);
@@ -30014,6 +30230,8 @@ size_t Model::el_grow_lack(int s, int di, int64_t tokens) const { return p_->el_
 size_t Model::el_surplus(int di, size_t band_bytes) const { return p_->el_surplus(di, band_bytes); }
 size_t Model::el_give_back_n(int di, size_t bytes, const char* why) { return p_->el_give_back_n(di, bytes, why); }
 size_t Model::el_take_n(int di, size_t bytes, const char* why) { return p_->el_take_n(di, bytes, why); }
+uint64_t Model::host_give(int dev, uint64_t bytes) { return p_->host_give(dev, bytes); }
+uint64_t Model::host_take(int dev, uint64_t bytes) { return p_->host_take(dev, bytes); }
 size_t Model::el_take_releasable(int di) const { return p_->el_take_releasable(di); }
 void Model::el_claim_geometry(int64_t& pool_cells, int64_t& bytes_per_cell) const {
     p_->el_claim_geometry(pool_cells, bytes_per_cell);
