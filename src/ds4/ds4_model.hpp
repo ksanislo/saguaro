@@ -100,6 +100,8 @@ struct Options {
 /// What a conversation's state is made of, as the caller of Options::host_state allocates it (one GPU): each trunk
 /// layer's window ring and - a KV source of ratio > 1 - its compressor's partial group (kv, then score: comp_bytes
 /// each), and each KV source's compressed rows and index keys, a row a completed group of `ratio` positions.
+/// With the DSpark drafter loaded (Options::dspark, unit 4) each block's window ring rides along too:
+/// drafter_rings of them, drafter_ring_bytes each (HostState::dwin).
 struct HostLayout {
     size_t win_bytes = 0;
     std::vector<size_t> comp_bytes;   // [layer], 0: none
@@ -110,12 +112,15 @@ struct HostLayout {
     };
     std::vector<Source> sources;
     int tail = 0;                     // the tokens before a position the Engram rows look back at
+    int drafter_rings = 0;            // (unit 4) the DSpark blocks' rings: one window ring a block, 0 without them
+    size_t drafter_ring_bytes = 0;    // ... each (g.win x win_rb(), as a trunk layer's ring)
 };
 /// One conversation's regions (HostLayout's order; device pointers, null where the layout has none)
 struct HostState {
     std::vector<uint8_t*> win;        // [layer]
     std::vector<float*> c_kv, c_score;
     std::vector<uint8_t*> ckv, ik;    // [source]
+    std::vector<uint8_t*> dwin;       // (unit 4) [block] the DSpark blocks' window rings (empty without them)
 };
 
 /// A picture in the prompt: its span's rows (every position of the span carries the image token), BF16 [span][dim]
@@ -447,6 +452,11 @@ public:
     /// its conversation's tokens; the conversation keeps y and the accepted drafts, and its drafter rings are seeded
     /// with them.  The bound conversation stays bound.
     bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    /// (DS4_HOST_DRAFT, unit 4) Commit the verify window step_multi_spec ran for window i with the host's own
+    /// verdict: `kept` (1 .. the window's rows) are the conversation's state, the rest undone, and the DSpark
+    /// blocks' rings seeded with the kept rows - verify_multi's rollback and seeding, without its verdict (the
+    /// host sampled and accepted from the window's logits itself).  One window at a time, as verify_multi is.
+    bool spec_commit(int i, int kept, std::string& err);
     /// Pipelined decode (SAGUARO_DS4_PIPE=1) on a layer split: two of step_multi's steps in flight, each GPU taking them in
     /// turn, so the split's GPUs run at once.  pipe_ready(): the setting is on, the model is split across GPUs and every
     /// trunk layer is whole on one GPU, the CPU-lane layers all on one of them.  pipe_submit(slot, ...): one token into
