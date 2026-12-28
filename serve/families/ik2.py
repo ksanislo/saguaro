@@ -193,7 +193,7 @@ def to_host(cfg: dict, args: list) -> dict:
         raise ValueError("--tp 2 with one card: the model host's tensor parallel runs on a pair")
     # (ik2-kvstream-144 unit 5: --kv-streaming is translated, not refused - the host slides its own K/V window
     # (HOST_WAY's note; the family's kv_global is Tier::both, the engine reads the host rows through its staging
-    # pair).  The window is one card's: the engine refuses --tp with --kv-streaming on (src/ik2/ik2_main.cu:12484)
+    # pair).  The window is one card's: the engine refuses --tp with --kv-streaming on (src/ik2/ik2_main.cu:12486)
     # and the hosted load refuses a window with a pair (ik2_host.hpp's load), so a pair runs without it.  More
     # than one socket pair (mangonel's four cards) never streams in lockstep: the card count above refuses it.)
     if opts.get("--kv-streaming") == "on" and (tp == 2 or n == 2):

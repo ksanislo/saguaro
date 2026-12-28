@@ -153,7 +153,7 @@ inline int64_t context_of(const ModelConfig& cfg, const Geometry& g) {
 // is never used here (the hosted load passes it "off", ik2_main.cu's ik2::host::load): the family reads the host rows
 // through the split (ik2_state.cpp's visit_states). 0: no window - every cell in VRAM and the plan byte-identical to
 // before this unit. The window is one card's: a pair runs tensor parallel, where the old engine refuses --tp with
-// --kv-streaming on (ik2_main.cu:12394), so kv_global stays Tier::vram under tp2.)
+// --kv-streaming on (ik2_main.cu:12486), so kv_global stays Tier::vram under tp2.)
 inline int64_t window_cells(const ModelConfig& cfg, int64_t ctx) {
     return cfg.kv_window > 0 && cfg.kv_window < ctx ? cfg.kv_window : 0;
 }
@@ -206,9 +206,9 @@ inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp)
 // The VRAM one member allocates at load beside the weights: ik2_main.cu's "the work buffers" in its order, at the hosted
 // chunk and with no layer-major pass (T_sup 0). Where a path takes less (the offload path's compact buffers), the larger.
 // `window` > 0 (ik2-kvstream-144): the K/V window is on - the engine's staging pair is booked too (its own --kv-streaming
-// books the same figure as the swing visit's VRAM, ik2_main.cu:12836's vis_b): a prompt chunk's attention over a host
+// books the same figure as the swing visit's VRAM, ik2_main.cu:12927's vis_b): a prompt chunk's attention over a host
 // visit reads every row many times, so the rows so far go to one VRAM staging pair first and the kernels read those
-// (ik2_main.cu:3113's comment); the pair holds one visit's K and V over the whole context.
+// (ik2_main.cu:3180's comment); the pair holds one visit's K and V over the whole context.
 inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volta = false, int64_t window = 0) {
     const auto& c = g.c;
     const uint64_t T = kChunk, C = c.C, H = c.H / tp, KV = c.KV / tp, HD = H * c.D, KD = KV * c.D, F = c.F / tp, S = T * c.K, E = c.E;

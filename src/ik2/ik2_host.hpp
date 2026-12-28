@@ -42,7 +42,7 @@ struct Config {
     // (ik2-kvstream-144, docs/design/IK2-ON-HOST.md unit 5) the family's K/V window: the host's Store keeps the
     // newest cells of kv_global on the card and the older ones in its pinned host tier (Tier::both), and the calls'
     // VisitStates carry the split (below).  > 0: the engine allocates the staging pair its reads go through and the
-    // family must be one card's (the old engine refuses --tp with --kv-streaming on, ik2_main.cu:12394).  0: no
+    // family must be one card's (the old engine refuses --tp with --kv-streaming on, ik2_main.cu:12486).  0: no
     // window - every cell in VRAM, as before this unit.  The engine's own --kv-streaming ring is never used here
     // (the hosted load passes it "off"): the window's reads are the engine's staging pair read through the split.
     int64_t kv_window = 0;
@@ -96,7 +96,7 @@ struct VisitState {
 // family's prefill intersects them with its chunk (model.hpp:318: a chunk may hold part of a span; the
 // positions never move) and seats them for the call - hosted_row fills the engine's g_img from them, and the
 // engine's place_pictures copies the rows over the embeddings at their positions as the GENI path's own
-// pictures are copied (ik2_main.cu:2446).  The rows live as long as the call (the host's encoded file outlives
+// pictures are copied (ik2_main.cu:2462).  The rows live as long as the call (the host's encoded file outlives
 // the read, model.hpp:320); a call without them seats none - an earlier call's rows are that call's no more.)
 struct Picture {
     int64_t pos = 0;
@@ -104,7 +104,7 @@ struct Picture {
     int n = 0;
 };
 // The template's picture placeholder - <|unused_200054|> (tools/ik2/chat_template.jinja:87), the token the
-// engine's own picture intake matches rows to (ik2_main.cu:12256's load_pictures, --image-token's default).
+// engine's own picture intake matches rows to (ik2_main.cu:12345's load_pictures, --image-token's default).
 // The family's prefill checks the prompt's picture positions carry it, as the GENI path's matching does.
 inline constexpr int kImageToken = 200054;
 
