@@ -40,6 +40,15 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_draft_test PRIVATE glm_model maya_warnings)
   add_test(NAME glm_draft_test COMMAND glm_draft_test)
 
+  # the batched drafts' rule (src/core/glm_draft_batch.hpp, PLAN-glm-draft-batch-144 item 1): which of a step's
+  # conversations the host drafts together, the group and slot of the NextN block's draft buffers each takes, and
+  # why each one left out sits out - the rule the engine's host_draft_batch_run runs, pure host C++ (no GPU, no
+  # engine, no pack)
+  add_executable(glm_draft_batch_test tests/glm_draft_batch_test.cpp)
+  target_include_directories(glm_draft_batch_test PRIVATE ${PROJECT_SOURCE_DIR}/src/core)
+  target_link_libraries(glm_draft_batch_test PRIVATE maya_warnings)
+  add_test(NAME glm_draft_batch_test COMMAND glm_draft_batch_test)
+
   # the K/V window's declaration and plan (unit 5): the placed spec's kv part is the windowed one (Tier::both,
   # caps.kv_host_tier) while the indexer's pooled keys, the drafter's rows and the rings stay in VRAM, and the
   # host's plan (app/model_host's card_demand) books a windowed part as its window of cells on the card with the
