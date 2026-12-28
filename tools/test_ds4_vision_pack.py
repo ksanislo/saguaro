@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -123,6 +124,7 @@ class Server:
 class Marks(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.v, self.s2, self.man, self.s1, self.marks = make_model(self.root)
 
     def test_range_requests_only(self):
@@ -165,6 +167,7 @@ class Marks(unittest.TestCase):
 class Pack(unittest.TestCase):
     def test_vision_bin_equals_the_checkpoint_and_the_pack_points_at_it(self):
         root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         v, s2, man, s1, marks = make_model(root)
         info = VP.pack(v, man, str(s2))
         self.assertEqual(info["config"], {"vision.num_hidden_layers": 1, "vision.hidden_size": 4,
@@ -214,6 +217,7 @@ class EngramSet(unittest.TestCase):
         import pack_gguf
         self.pg = pack_gguf
         self.base = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
         self.model = self.base / "Maya-S"
         self.model.mkdir()
 
@@ -266,7 +270,9 @@ class Shards(unittest.TestCase):
     def test_a_folder_with_an_earlier_layout_too(self):
         """A folder that holds two layouts of a model (an earlier one beside the one in use): a clear error, and
         --shards names the files to pack."""
-        q = pathlib.Path(tempfile.mkdtemp()) / "Q"
+        q_root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, q_root, ignore_errors=True)
+        q = q_root / "Q"
         q.mkdir()
         gguf(q / "m-00001-of-00001.gguf")
         gguf(q / "m-00001-of-00002.gguf")
@@ -286,6 +292,7 @@ class Drafter(unittest.TestCase):
         """#500: a drafter beside a GGUF with no DSpark geometry (and not DeepSeek-V4.1-Flash's trunk, whose own values
         the pack would take): left out of the pack, loudly - it would load and never draft."""
         root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         q = root / "Q"
         q.mkdir()
         gguf(q / "m-00001-of-00001.gguf")

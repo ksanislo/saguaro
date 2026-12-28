@@ -17,6 +17,7 @@ plan check all run for real.  No GPU, no network: every command that would reach
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import atexit
 import contextlib
 import io
 import json
@@ -37,6 +38,7 @@ from tools.test_setup_plan import fake_engine, FAKE_PLAN  # noqa: E402  (the fak
 
 # (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
 _real_state, _scratch = maya.install_state, tempfile.mkdtemp()
+atexit.register(shutil.rmtree, _scratch, ignore_errors=True)   # (the module's scratch folder: gone when the run ends)
 
 
 def _scratch_state(model_dir, old=None):
@@ -298,6 +300,7 @@ class DisksAndDownloads(Matrix):
         """A shard on disk at the wrong size: not taken as done - offered again (resumable), and with --yes the
         setup stops plainly saying nothing was downloaded and what to run."""
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self.addCleanup(shutil.rmtree, tmp, True)
         models = tmp / "models"
         d = models / maya.qfn_entry("ud-q4_k_xl")["name"]
@@ -314,6 +317,7 @@ class DisksAndDownloads(Matrix):
         """The file whole by size but not by content (a download finished by an older setup): the published
         sha256 says so in one plain line."""
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self.addCleanup(shutil.rmtree, tmp, True)
         models = tmp / "models"
         entry = maya.qfn_entry("ud-q4_k_xl")
@@ -366,6 +370,7 @@ class DownloadCut(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self.addCleanup(shutil.rmtree, tmp, True)
         said = []
 
@@ -406,6 +411,7 @@ class FoldersAndToolchains(Matrix):
 
     def test_a_user_without_a_home_folder_still_gets_a_config(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self.addCleanup(shutil.rmtree, tmp, True)
         cfg, text, code = self.run_setup(cards=[nv(0, *RTX4060)], home=tmp / "no-such-home")
         self.assertIsNone(code, text[-2000:])
@@ -426,6 +432,7 @@ class FoldersAndToolchains(Matrix):
 
     def test_an_nvcc_that_does_not_say_its_version_stops_with_one_plain_sentence(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self.addCleanup(shutil.rmtree, tmp, True)
         nvcc = tmp / "nvcc"
         nvcc.write_text("#!/bin/sh\nexit 0\n")
@@ -453,6 +460,7 @@ class FoldersAndToolchains(Matrix):
         """saguaro.sh's gate: a Python that is not 3.10+ (the check its ok_py runs) is refused with the install
         commands, before any venv is made - never a traceback from saguaro.py on 3.9 syntax."""
         bindir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, bindir, ignore_errors=True)
         self.addCleanup(shutil.rmtree, bindir, True)
         for name in ("python3", "python"):
             fake = bindir / name

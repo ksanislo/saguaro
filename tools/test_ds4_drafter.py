@@ -42,6 +42,7 @@ class Conversion(unittest.TestCase):
     def test_values_kept_and_experts_laid_out(self):
         rng = np.random.default_rng(1)
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         w8 = rng.integers(0, 126, (64, 64), dtype=np.uint8)            # E4M3 codes (no NaN)
         s8 = np.array([[120, 127], [130, 125]], np.uint8)             # E8M0, a 32 x 32 block each
         tensors = {"mtp.0.attn.wq_a.weight": ("F8_E4M3", [64, 64], w8.tobytes()),
@@ -147,6 +148,7 @@ class Geometry(unittest.TestCase):
 
     def test_drafter_pack_records_the_checkpoints(self):
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         safetensors(d / DP.SHARDS[0], {"mtp.0.attn_norm.weight": ("BF16", [4], np.arange(4, dtype=np.uint16).tobytes())})
         for name in DP.SHARDS[1:]:
             safetensors(d / name, {})
@@ -177,6 +179,7 @@ class RequantLib(unittest.TestCase):
 
     def test_main_wires_the_default(self):
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         got = {}
 
@@ -222,6 +225,7 @@ class Calibration(unittest.TestCase):
         self.assertEqual(CDS.with_dspark(cfg, "none")["args"], ["--pack", "p", "--max-context", "1", "--dspark", "none"])
         self.assertEqual(cfg["args"][3], "on")                            # (a copy)
         p = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, p, ignore_errors=True)
         (p / "tensors.txt").write_text("file 0 a.gguf\nt layers.0.x BF16 0 0 2 1\n")
         self.assertFalse(CDS.has_drafter({"args": ["--pack", str(p)]}))
         (p / "tensors.txt").write_text("file 0 a.gguf\nt mtp.0.attn.wq_a.weight BF16 0 0 2 1\n")
