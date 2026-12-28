@@ -68,20 +68,29 @@ bool HostExperts::fits(const experts::ExpertLayout& x, std::string& err, const s
 }
 
 bool HostExperts::open(const std::string& pack, const Geometry& g, std::string& err, std::function<uint64_t()> available,
-                       mem::Ledger* ledger) {
+                       mem::Ledger* ledger, bool drive, uint64_t budget) {
     layers_.clear();
     src_.reset();
     mem_.reset();
+    table_.clear();
+    hold_.reset();
+    refill_.reset();
+    note_.clear();
     experts::ExpertLayout x;
-    if (!expert_layout(pack, g, x, err) || !fits(x, err, available)) return false;
-    if (take(std::move(x), err, std::move(available), ledger)) return true;
+    if (!expert_layout(pack, g, x, err)) return false;
+    // (ik2-drive: no refusal for a RAM that cannot hold them all - the store takes what it can and the rest stays
+    // on the drive, read through miss())
+    if (!drive && !fits(x, err, available)) return false;
+    if (take(std::move(x), err, std::move(available), ledger, drive, budget)) return true;
     layers_.clear();
     src_.reset();
     mem_.reset();
+    table_.clear();
     return false;
 }
 
-bool HostExperts::take(experts::ExpertLayout x, std::string& err, std::function<uint64_t()> available, mem::Ledger* ledger) {
+bool HostExperts::take(experts::ExpertLayout x, std::string& err, std::function<uint64_t()> available, mem::Ledger* ledger,
+                       bool drive, uint64_t budget) {
     std::vector<experts::RamStore::Pair> order;   // (layer by layer: the engine finds an expert by its layer's stride)
     for (int32_t l = 0; l < (int32_t) x.n_layers(); ++l)
         for (int32_t e = 0; e < (int32_t) x.n_expert; ++e) order.push_back({l, e});
@@ -90,10 +99,30 @@ bool HostExperts::take(experts::ExpertLayout x, std::string& err, std::function<
     src_ = std::make_unique<experts::TieredSource>(std::move(x), *mem_);
     experts::RamOptions ro;
     ro.budget = ram_need(src_->layout());
+    // (ik2-drive: the plan's grant bounds the store - it never takes past what was granted, the rest stays on the
+    // drive (RamStore::load's own shrinking takes it down to what the RAM and the grant hold))
+    if (drive && budget > 0 && budget < ro.budget) ro.budget = budget;
     experts::FileOptions fo;
-    fo.cache_bytes = experts::file_slot_bytes(src_->layout());   // (the least it takes: nothing is read through it here)
+    // (ik2-drive: the staging the drive's reads land in - whole slots of the largest expert, what the plan books
+    // beside the store; the store itself takes what the RAM holds and no more, RamStore::load's own shrinking)
+    fo.cache_bytes = drive ? drive_slots() * experts::file_slot_bytes(src_->layout())
+                           : experts::file_slot_bytes(src_->layout());   // (otherwise the least it takes: nothing reads through it here)
     if (!src_->open(order, fo, ro, err)) return false;
     const experts::ExpertLayout& y = src_->layout();
+    if (drive) {
+        note_ = src_->ram().note();
+        build_table();
+        // (ik2-drive) what the RAM and the grant could not hold stays on the drive, read through miss(); the store's own
+        // note (a RAM that could not hold them all) says it already, so this is for the budget's share alone)
+        const int64_t gone = (int64_t) (y.n_layers() * y.n_expert) - src_->ram().count();
+        if (gone > 0 && note_.empty())
+            note_ = std::to_string(gone) + " of " + std::to_string(y.n_layers() * y.n_expert) +
+                    " experts stay on the drive, read through the host";
+        // (ik2-drive step 2: what a give-way took is read in again at a quiet point, as QFN's repin thread does
+        // (qfn_expert_host.cpp:191) and NemoChonk's ram_refill_ does - full: what the load held, never past it)
+        refill_ = std::make_unique<experts::RamRefill>(*src_, src_->ram().bytes());
+        return true;
+    }
     if (src_->ram().count() != (int64_t) order.size()) {
         err = "the experts in RAM: " + src_->ram().note();
         return false;
@@ -111,6 +140,54 @@ bool HostExperts::take(experts::ExpertLayout x, std::string& err, std::function<
         layers_.push_back(h);
     }
     return true;
+}
+
+// (ik2-drive) The miss path (NcExperts::put's tier_->acquire, nc_experts.cpp:185-193): a standing copy is answered
+// by its place, a gone one is read from the pack file into a staging slot.  The hold covers the answer until the
+// next call - the engine's copy of it has landed by then (it waits for the copy's event before asking again).
+bool HostExperts::miss(int layer, int expert, const uint8_t** out, std::string& err) {
+    *out = nullptr;
+    if (!src_) { err = "the experts' store is not open"; return false; }
+    if (!src_->layout().holds(layer, expert)) { err = "there is no expert " + std::to_string(expert) + " in layer " + std::to_string(layer); return false; }
+    hold_.reset();   // (the last answer's slot goes back: its copy landed)
+    hold_ = std::make_unique<experts::Batch>();
+    const int32_t es[1] = {(int32_t) expert};
+    if (!src_->acquire(layer, es, 1, *hold_, err)) { hold_.reset(); return false; }
+    *out = hold_->blobs[0].p;
+    return true;
+}
+
+// (ik2-drive step 2) The store gives its RAM back, coldest first (RamStore::give_way, ram_store.cpp:248); an expert
+// a reader holds is not given - the fence waits for it (NcExperts::give_ram's ram_refill_->giving() first,
+// nc_experts.cpp:870-877).
+uint64_t HostExperts::give_ram(uint64_t want) {
+    if (!src_ || want == 0) return 0;
+    if (refill_) refill_->giving();
+    const uint64_t got = src_->give_way(want);
+    build_table();   // (a given expert's place is gone: the table says null from here on, never a discarded page)
+    return got;
+}
+
+uint64_t HostExperts::take_back_ram(uint64_t room, std::string& err) {
+    if (!src_) return 0;
+    const uint64_t got = src_->take_back(room, err);
+    if (got) build_table();   // (a restored expert stands again)
+    return got;
+}
+
+void HostExperts::quiet(uint64_t held, uint64_t room) {
+    if (refill_) (void) refill_->quiet(held, room);
+}
+
+// (ik2-drive) table() again from the store: find() is null for a place that is gone or leaving, so a give-way's given
+// experts read null here on and a take-back's restored ones stand.  The refill thread restores without this - the
+// engine's miss() answers a stale null from the store (a RAM hit), so a stale null is a wasted miss, never a wrong byte.
+void HostExperts::build_table() {
+    if (!src_) return;
+    const experts::ExpertLayout& y = src_->layout();
+    table_.assign((size_t) (y.n_layers() * y.n_expert), nullptr);
+    for (int64_t l = 0; l < y.n_layers(); ++l)
+        for (int64_t e = 0; e < y.n_expert; ++e) table_[(size_t) (l * y.n_expert + e)] = src_->ram().find(l, e);
 }
 
 }  // namespace saguaro::model::ik2

@@ -31,6 +31,24 @@ inline constexpr int kPartsPerMember = 3;    // kv_global, kv_ring, conv_hist
 inline constexpr uint64_t kRamHeadroom = 2ull << 30;   // the RAM left to the system beside the experts
 inline constexpr uint64_t kReserve = 3ull << 29;   // the room the engine keeps beside weights at load (ik2_main.cu)
 
+// (ik2-drive: SAGUARO_IK2_HOST_DRIVE, OFF until measured - the family and the engine read it alike: the experts the
+// RAM does not hold are read from the pack file, a give-way returns the store's RAM, and the cache path - every
+// expert copy issued by the host - serves them.  With it off everything is as before this unit.)
+inline bool host_drive() {
+    const char* v = std::getenv("SAGUARO_IK2_HOST_DRIVE");
+    return v && *v && std::atoi(v) != 0;
+}
+// The drive's read cache: whole slots of the largest expert's size (SAGUARO_IK2_DRIVE_SLOTS of them, 8 by default).
+// What the plan books beside the store (Placement::expert_file_bytes).
+inline constexpr uint64_t kDriveSlotsDefault = 8;
+inline uint64_t drive_slots() {
+    const char* v = std::getenv("SAGUARO_IK2_DRIVE_SLOTS");
+    const long long n = v && *v ? std::atoll(v) : 0;
+    return n > 0 ? (uint64_t) n : kDriveSlotsDefault;
+}
+// The staging's bytes the plan books: the slots x the largest expert in whole pages (file_slot_bytes' own rounding).
+inline uint64_t drive_cache_bytes(uint64_t expert_max) { return drive_slots() * ((expert_max + 4095) / 4096 * 4096); }
+
 struct Geometry {
     ::ik2::metal::Ik2Config c;
     std::string architecture, name;
@@ -281,7 +299,11 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     if (why.empty() && tp == 1) {   // (a card that cannot hold them all reads the others from RAM, which then holds every one)
         p.expert_ram_bytes = g.expert_bytes + (uint64_t) (c.n_layer * c.E) * 4096;   // (each in whole pages)
         p.expert_ram_whole = true;
-        p.expert_ram_must = true;   // (nothing here reads the drive)
+        // (ik2-drive: with SAGUARO_IK2_HOST_DRIVE on a smaller grant is a plan - the store takes what the RAM and the
+        // grant hold and the rest stays on the drive, read through miss(); the staging the drive's reads land in is
+        // booked beside the store (expert_file_bytes), as NemoChonk's read cache is, nc_spec.hpp:208)
+        p.expert_ram_must = !host_drive();
+        if (host_drive()) p.expert_file_bytes = drive_cache_bytes(g.expert_max);
     }
     s.placement = p;
     for (DevicePlace& d : s.placement->devices) d.host_bytes += pinned_bytes(g);
