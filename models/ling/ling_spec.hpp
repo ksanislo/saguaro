@@ -47,6 +47,20 @@ struct StateMeta {
     int64_t reserved[7] = {};
 };
 
+// The in-call hold on a conversation's meta part: bind_row() sets the sentinel (len = -1) while a call runs, and
+// every exit of the call puts the conversation's own length back.  A call that writes no new trunk rows - a draft -
+// puts back where the conversation stood (REVIEW-RESULT-ling-draft-144 finding 1: a sentinel left behind makes the
+// same step's decode refuse the chat, and the chat dies).  The guard makes the put-back unmissable: it runs on
+// every exit, a failure included.  (run() and keep() restore by hand: a call that fails half way leaves the
+// sentinel standing on purpose - only a call at 0 is taken after it.)
+struct MetaGuard {
+    StateMeta* meta = nullptr;
+    int64_t len = 0;
+    ~MetaGuard() {
+        if (meta) meta->len = len;
+    }
+};
+
 struct LayerFacts {
     uint64_t dense = 0;   // bytes on the card, as the loader keeps them (float matrices become Q8_0)
     uint64_t slack = 0;   // the allocations' rounding

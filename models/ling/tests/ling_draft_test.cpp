@@ -4,10 +4,12 @@
 // drafts and their probabilities at the stride, and a row that fails drafting nothing while the answer goes on.
 // The engine's own step_window / commit_window / mtp_draft need a card; the card runs are in the report.
 #include "ling/ling_draft.hpp"
+#include "ling/ling_spec.hpp"
 #include "ling/ling_window.hpp"
 #include "saguaro/model/model.hpp"
 
 #include <cstdio>
+#include <stdexcept>
 #include <vector>
 
 namespace sm = saguaro::model;
@@ -120,10 +122,38 @@ static void drafter() {
     CHECK(empty.max_drafts() == 0);
 }
 
+// ---- the draft's hold on the conversation's meta part ------------------------------------------------------------------
+
+// REVIEW-RESULT-ling-draft-144 finding 1: bind_row() sets the in-call sentinel (meta.len = -1) while a call runs,
+// and draft_row() never put the conversation's length back - the same step's decode was refused (its position is
+// neither 0 nor -1) and the chat died on the first drafted step.  The guard is the put-back: draft_row() holds it
+// from a successful bind_row() to every exit, a failure included, and the conversation stands where it stood (the
+// draft writes no new trunk rows).  The engine's own draft_row() needs a card; this pins the contract around it.
+static void meta_guard() {
+    lg::StateMeta m;
+    m.len = 42;
+    {
+        lg::MetaGuard g{&m, m.len};
+        m.len = -1;   // (the in-call sentinel, as bind_row() sets it)
+        CHECK(m.len == -1);
+    }
+    CHECK(m.len == 42);   // (the exit puts the conversation's length back: the step's decode is not refused)
+    try {
+        lg::MetaGuard g{&m, m.len};
+        m.len = -1;
+        throw std::runtime_error("the draft failed");
+    } catch (...) {
+    }
+    CHECK(m.len == 42);   // (a failed draft puts it back too: the answer goes on without drafts)
+    lg::MetaGuard none{nullptr, 0};   // (a conversation with no meta part: nothing to put back)
+    (void) none;
+}
+
 int main() {
     window_rules();
     window_log();
     drafter();
+    meta_guard();
     std::printf("ling_draft_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
