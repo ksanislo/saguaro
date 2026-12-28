@@ -6,7 +6,10 @@ Branch `q1-glm-kvwindow-144`, base `q1-glm-draft-144`. No card, no model start: 
 
 ## Done
 
-Three commits, each compiling and CPU-tested, feature-OFF byte-identical everywhere.
+Steps 1-3 (the original estimate's unit 5) plus the fix round (the review's FF-1, FF-2, M-1, L-2 — four commits,
+labelled steps 4-7) — eight commits in all, each compiling and CPU-tested, feature-OFF byte-identical everywhere.
+The review's two FIX-FIRST findings are both written: the prompt path crosses the split (step 4) and unit 7 reads
+beside answers (step 5).
 
 ### Step 1 — the declaration (`5934d1d59b`)
 
@@ -53,34 +56,77 @@ offset the card's run by `-split` so one base choice per cell serves both.
   The null guard is what makes the NextN block safe: its `dsa_lat_host[mtp_il_]` is null (its latent run is not
   `-split`-offset), so it keeps reading its full cache.
 
+### Step 4 — the prompt path (the fix round; review FF-1)
+
+`prefill_begin` captured the windowed `V.dsa_lat` into the prompt path's View with no host tier beside it, so a
+prompt position below the split read (and wrote) before the layer's window region. The View now carries the host
+tier's per-layer run (`dsa_lat_host`) and the split; `glm_batch.cu`'s `lat_base` picks the base per cell exactly as
+`glm_fast.cu`'s does, and every latent site goes through it: the ten prompt attention kernels (the F32 16-head, the
+tiled F32, the tensor-core tc / tc2 / tc_reg / mma / v70 ones and the HIP wmma / wmma2 / mfma twins) read a cell's
+row from either tier, and `dsa_prep` writes a position below the split to the host's pinned region
+(`win_host` / `win_split` on `DsaPrepArgs`). The write below the split is a device write to the host tier — the
+same device-reachability assumption as step 3's in-place read (card invariant 4, reads and writes alike).
+`mla_attn` / `mla_attn_f16q` / `mla_attn_wmma2` take the pair as trailing arguments defaulted to null / 0, so
+every pre-window caller compiles to the bits it did; the NextN block's caches are the drafter part's (VRAM whole,
+never windowed) and stay untouched.
+
+### Step 5 — unit 7, reads beside answers (the fix round; review FF-2)
+
+`Model::reads_beside` / `read_begin` / `read_landed` / `read_finish` (models/glm/glm_model.cpp): the read runs
+through `prefill_begin`'s background on a thread of its own while the steps go on — the View keeps the read's
+layout apart and the plan lock the pool's staging, as the old program's Reader has always done. `read_finish`
+joins the read, settles the steps under way (`host_quiet` — the lent tail goes back with nothing in flight),
+finishes the prompt path (`prefill_finish`), and writes the row's position mark to the read's own regions — the
+engine's new `host_read_end` (src/core/glm_host.cu): the read ran beside steps, so the bound row (`state_`) may be
+another conversation's by the read's end, and the mark goes to the regions the read was bound with, at the position
+`prefill_finish` left (a failed read's states stand anywhere, `-1`, as `host_unbind` does). The chunk's last token —
+whose logits the prompt path leaves — then goes through the step with the row re-bound at the position the read left
+it at. A chunk the prompt path takes not (a few tokens) is read here and now, as `prefill()` reads it, and ends no
+answer.
+
+### Step 6 — the window's layout under a CPU test (the fix round; review M-1)
+
+The arithmetic the change turns on — `row_regions`' bounds, `host_open`'s `-split` offsets, the two-tier reads'
+base choice — was exercised by nothing in-tree and compile-checked only. It now lives in one place,
+`include/saguaro/core/glm_kv_window.hpp`: `window_why` (the bounds `row_regions` and `host_open` check, the reason
+with the numbers), `window_card_run` / `window_host_run` (the per-layer offsets), `window_tier` / `window_cell`
+(where a position's row lives), `window_base` (`lat_base`'s base choice — both `lat_base`s delegate to it).
+`glm_kvwindow_test` checks all of it on the CPU (219 checks): a windowed view per validation branch, the `-split`
+offsets re-derived per layer and per position, the base choice at the split's edges.
+
+### Step 7 — the family's tests take their `/tmp` folders down on every way out (the fix round; review L-2)
+
+`glm_host_pack_test` and `glm_draft_test` removed their made-up pack folder only on the normal path (`ref/RULES.md`
+12-28 asks for every folder and file a test makes in `/tmp` to be removed, also when the test fails); a CHECK
+failure does not abort, so the removal ran there, but an exception would skip it. Both now take the folder down on
+every way out — an RAII guard whose destructor runs on a throw too — as `glm_kvwindow_test`'s does.
+
 ### Verification done here
 
-- CUDA: the five changed objects compile clean (nvcc 13.1, arch 90, `-j6`); `glm_kv_stream_parity.cpp` (which
-  calls `gf::mla` with the defaults) compiles clean.
+- CUDA: every changed target compiles clean (nvcc 13.1, arch 90, `-j6`): `maya_kernels`, `maya_engine`,
+  `maya_prefill`, `glm_model`, `glm_kv_stream_parity` (which calls `gf::mla` / `gb::mla_attn*` at the defaults);
+  `saguaro-model` and the old program's `saguaro-glm` link clean on top (the link gap below closes for this
+  configuration).
 - HIP: `scratch/hip_check_changed.py` — one `tools/hip_syntax_check.py` configure (rocm-7.1-syntax +
-  llama.cpp-3cf03257, gfx1201), then `-fsyntax-only` on exactly the changed files: **5 of 5 clean**.
-- CPU: `glm_model.cpp` recompiled against the `RowSeq` change; the five modules pass one at a time:
-  `glm_kvwindow_test 24/0`, `glm_host_pack_test 78/0`, `glm_spec_test ok`, `glm_draft_test 38/0`,
-  `glm_mem_route_test ok`.
-- Fail-without-change proven for step 1: reverting `glm_pack.hpp` → `glm_kvwindow_test: 22 checks, 8 failed`,
-  exit 1; restored, 24/0. (Steps 2-3 are engine reads; their fail-without-change is the card's KL test below —
-  on CPU there is no kernel to run.)
+  llama.cpp-3cf03257, gfx1201), then `-fsyntax-only` on exactly the changed files: **8 of 8 clean** (the seven
+  `.cu` plus `glm_model.cpp`; the new header has no HIP part of its own and rides along in the `.cu` entries).
+- CPU: the five modules pass one at a time: `glm_kvwindow_test 219/0` (the declaration's 24 plus the window's
+  layout section), `glm_host_pack_test 78/0`, `glm_spec_test ok`, `glm_draft_test 38/0`, `glm_mem_route_test ok`.
+- Fail-without-change proven for step 1: reverting `glm_pack.hpp` → `glm_kvwindow_test`'s declaration section
+  fails (8 of its checks, exit 1); restored, pass. (The engine's reads and the kernels' two-tier bases are
+  card-side; their fail-without-change is the card tests below — on CPU there is no kernel to run.)
 
 ## Not done (honest)
 
-1. **The prompt path (step 4 of the original estimate).** `prefill_begin` sets `v.dsa_lat = m->dsa_lat_`
-   (src/core/glm_prefill.cu:4686, the windowed run) and `v.kv = m->kv_` (:4683). With the window on,
-   `refused_switch()` rejects `SAGUARO_GLM_KV_RESIDENT`, so `kv_ == nullptr` and the prompt path takes
-   `lat = V.state + V.dsa_lat[il]` (glm_prefill.cu:2836) through `glm_batch.cu`'s kernels with no two-tier read.
-   A prompt **within** the window (split stays 0 through prefill) works end-to-end; a prompt **past** the window
-   size would read host-tier positions wrong with the window on. The fix is large (~280 lines: two-base reads at
-   ~12 latent sites in `glm_batch.cu`, shared with the old program, or a two-region `kv_stage` copy) and can
-   only be checked on a card; it was left out rather than half-done.
-2. **Unit 7 — read-beside-decode.** `reads_beside()` / `read_begin()` over the prompt path's View: ~500 lines
-   across `glm_model.cpp`, `glm_prefill.cu` and the host loop's driver, entangled with the kv_stream mechanism
-   that unit 5 replaces. Not started.
-3. **No full link.** Only the touched objects were built (a full `ninja glm_model` exceeds a 600 s budget);
-   every known caller of the changed signatures was recompiled, so link failure is unlikely but unproven.
+1. **The prompt path's two-tier reads and writes are compile- and CPU-checked only** — the kernels' arithmetic
+   (`window_base`, `window_tier`, `window_cell`) is unit-tested on the CPU (step 6), but no card has run a prompt
+   past the window size across the split. The card invariant below (item 2 extended) is the manager's.
+2. **Unit 7's read-beside flow is compile-checked only** — the thread dance, `host_read_end`'s mark placement and
+   the last-token step have no card run; the invariants (a read beside steps lands the same tokens alone, a
+   cancelled read ends at its end) are the manager's.
+3. **The Store's host tier is unproven device-reachable** — `alloc_pinned` uses `cudaHostAllocDefault`
+   (unmapped); whether a kernel can read **and write** those rows device-side (zero-copy) is the manager's first
+   check. If it cannot, step 3's and step 4's in-place reads become copies into VRAM.
 
 ## Card memory booked in the plan
 
@@ -115,7 +161,7 @@ windowed part already reserves — unit 5 reads it in place.
 Build (CUDA, from a configured tree; HIP via `tools/hip_syntax_check.py --rocm /data/llm/toolchains/rocm-7.1-syntax
 --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201`):
 
-    ninja -C <cuda-build> maya_kernels maya_engine glm_kv_stream_parity
+    ninja -C <cuda-build> maya_kernels maya_engine maya_prefill glm_model glm_kv_stream_parity saguaro-model saguaro-glm
 
 CPU tests (no card):
 
@@ -130,19 +176,28 @@ Card invariants (all of them are the manager's — none can run here):
    the usual greedy-KL discipline.
 3. **A slide / grow drops the captured graphs**: a chat parked mid-answer across a window slide resumes without
    a graph replay error (step 2 put `lat_host`/`split`/`lat_cells` in the fingerprint).
-4. **Store's host tier is device-readable**: `Store::pinned()` returns false for `Tier::both` and
-   `runtime/conv/src/store.cpp` allocates the host tier with `alloc_pinned` — whether a kernel can read those
-   rows device-side (zero-copy, as mm3 does) is unconfirmed without a card. If it cannot, step 3's in-place
-   read must become a copy into VRAM; this is the first thing to check.
+4. **Store's host tier is device-reachable for reads and writes**: `Store::pinned()` returns false for
+   `Tier::both` and `runtime/conv/src/store.cpp` allocates the host tier with `alloc_pinned`
+   (`cudaHostAllocDefault`, unmapped) — whether a kernel can read those rows device-side (zero-copy, as mm3
+   does) **and write them** (step 4's `dsa_prep` writes a position below the split there) is unconfirmed without
+   a card. If it cannot, the in-place reads and writes of steps 3-4 must become copies into VRAM; this is the
+   first thing to check.
 5. The prompt path within the window (a prompt ≤ window − span cells) with the window on, end to end.
+6. **A prompt past the window size** (step 4): same greedy-KL discipline as item 2 but the prompt itself longer
+   than the window, so positions below the split are read from the host tier and written there by `dsa_prep` —
+   identical token streams against `saguaro-glm` at the same seed.
+7. **A read beside answers** (step 5): a chunk read while steps go on lands the same tokens as the same read
+   with no steps beside it, and a cancelled read ends at its end (`read_finish`'s join leaves nothing in flight,
+   `host_quiet` settled).
 
 ## Known gaps
 
-- Prompt past the window size reads host-tier positions wrong with the window on (step 4 above); the fix is
-  scoped but card-only.
-- Unit 7 not started.
-- Window-ON reads are compile-checked only; every runtime invariant above is the manager's.
+- The window-ON reads, writes and the read-beside flow are compile- and CPU-checked only; every runtime
+  invariant above is the manager's.
 - v70 one-pass (`mla_split_attend`) refuses `split > 0` and falls through to the split kernels — correct, but
   slower on Volta-class cards; the fast path can be threaded later if measured.
-- The Store's host-tier device-readability question (item 4 above) is the one design assumption of step 3 not
-  yet proven on hardware.
+- The Store's host-tier device-reachability question (item 4 above) is the one design assumption of steps 3-4
+  not yet proven on hardware.
+- The MTP block's drafter part stays unwindowed (VRAM whole, as before): its latent caches are the drafter's,
+  not the conversation's window, and `dsa_lat_host[mtp_il_]` is null by design — a future windowing of the
+  drafter would need its own two-tier handling.

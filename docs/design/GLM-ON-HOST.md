@@ -62,8 +62,10 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    SAGUARO_GLM_RAM_GB, else the free RAM less the headroom and one whole chat, and the engine then takes that size. The free
    RAM leaves ZFS's cache out, so name the size on such a machine. The planner's own "experts in RAM" line comes on top of
    it and reads too low; it decides nothing.
-2. K/V in host RAM: a part may be `Tier::both`, but the engine's streaming (SAGUARO_GLM_KV_RESIDENT) keeps its own ring and
-   page maps. Until unit 5 a chat's K/V stays on the cards.
+2. K/V in host RAM: unit 5 - a chat's K/V window is the Store's `Tier::both` part; the engine reads and writes the host
+   tier's rows in place (below the split, the card's window at or above it), its own streaming (SAGUARO_GLM_KV_RESIDENT)
+   untouched and refused on this path. The one assumption no card has proven: the Store's pinned host tier is
+   device-reachable for those in-place reads and writes (the manager's first check).
 3. The fixed part is about 250 MB a chat (93 MB indexer rings, 153 MB KDA states). Each reply-start checkpoint copies it.
    The engine's own snapshots keep only the open group's ring rows and the KDA states.
 4. Layout search: the host passes cards and memory; glm_search_bounds' cost model still needs a loaded engine.
@@ -90,20 +92,33 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    from HostConv rather than the sequences. Widths, sampling and acceptance are the host's; a drafter error hands back no
    drafts and ends no answer. The card invariants (greedy drafts on == off, one seed one text, two chats, a chat parked
    mid-answer) are the manager's. DFlash stays open (the host refuses SAGUARO_GLM_DFLASH).
-5. K/V streaming on the host's windowed parts. Decode path written; CPU-tested, CUDA + HIP clean; card. About 700 lines
-   was the estimate; the decode half is here. `describe_placed` declares the kv part `Tier::both` with `caps.kv_host_tier`
+5. K/V streaming on the host's windowed parts. Written, decode and prompt paths; CPU-tested, CUDA + HIP clean; card.
+   About 700 lines was the estimate. `describe_placed` declares the kv part `Tier::both` with `caps.kv_host_tier`
    (glm_pack.hpp), as `describe()` and glimmer / mm3 have it; `row_regions` validates the windowed PartView and `host_open`
    offsets each DSA layer's latent run by `-split` and records the host-tier run's base per layer (glm_host.cu,
    glm_model.cpp); the two-tier read - a cell's latent row from the host's pinned region below the split, else from the
    card's window, both by absolute position - threads `lat_host` + `split` through the five mla kernels and MlaToks (per
    token for the rows), the mla / mla_attend / mla_attend_batch / mla_attend_rows entry points as trailing args defaulted
    null / 0, and fast_dsa / rows_dsa / fast_dsa_window via RowSeq.dsa_lat_host / lat_split; mla_split_attend refuses the
-   window's v70 one-pass. Feature-OFF (split 0) is byte-identical and the old program is unchanged. Not done: the prompt
-   path - glm_prefill.cu reads the windowed `V.dsa_lat` (prefill_begin:4686) through glm_batch.cu with no two-tier read,
-   so a prompt past the window size would read host-tier positions wrong with the window on - and unit 7. The card
-   invariants (greedy KL against saguaro-glm across the split, a slide / grow dropping the graphs) are the manager's.
+   window's v70 one-pass. The prompt path crosses the split the same way: prefill_begin captures the host tier's run and
+   the split into the View, and glm_batch.cu's ten prompt attention kernels read a cell's row from either tier while
+   dsa_prep writes a position below the split to the host's pinned region (win_host / win_split; mla_attn /
+   mla_attn_f16q / mla_attn_wmma2 take the pair defaulted null / 0). The layout's arithmetic - the bounds, the `-split`
+   offsets, the base choice - lives in one place, include/saguaro/core/glm_kv_window.hpp, which row_regions, host_open and
+   both lat_bases hold to and glm_kvwindow_test checks on the CPU (219 checks). Feature-OFF (split 0) is byte-identical
+   and the old program is unchanged (saguaro-glm links at the defaults). The card invariants (greedy KL against
+   saguaro-glm across the split, a slide / grow dropping the graphs, the host tier's device-reachability for the reads
+   and the writes below the split) are the manager's.
 6. Pictures: the tower's room lent from the expert pool, rows injected at image positions. About 500 lines.
-7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. About 500 lines.
+7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. Written; CPU
+   compile-checked, CUDA + HIP clean; card. Model::reads_beside / read_begin / read_landed / read_finish (glm_model.cpp):
+   the read runs through prefill_begin's background on a thread of its own while the steps go on - the View keeps the
+   read's layout apart and the plan lock the pool's staging, as the old program's Reader has always done; read_finish
+   joins it, settles the steps under way (host_quiet - the lent tail goes back with nothing in flight), finishes the
+   prompt path, and writes the row's position mark to the read's own regions (the engine's host_read_end: the bound row
+   may be another conversation's by then), then takes the chunk's last token - whose logits the prompt path leaves -
+   through the step. A chunk the prompt path takes not (a few tokens) is read here and now, as prefill() reads it. The
+   card invariants (a read beside steps lands the same tokens alone, a cancelled read ends at its end) are the manager's.
 8. Smaller: the expert profile and usage file as host settings, a small checkpoint, EXL3 packs,
    the split search from the pack alone.
 9. Card gates against saguaro-glm, then the default, then generate.cpp's loops go.
