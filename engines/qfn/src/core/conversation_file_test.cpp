@@ -5,10 +5,8 @@
 
 #include <array>
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,12 +19,18 @@
 #include <new>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#if defined(_WIN32)
+#include <process.h>   // _getpid: the unique temp-folder names (the CRT's own)
+#define TEST_GETPID() _getpid()
+#else
+#include <cctype>
+#include <csignal>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#include <unistd.h>   // the temp names' getpid; the sweep below is POSIX-only
+#define TEST_GETPID() ::getpid()
 #endif
 
 using namespace strata::core;
@@ -171,6 +175,7 @@ fs::path make_temp_dir(const std::string& name) {
     g_temp_dirs.push_back(d);
     return d;
 }
+#ifndef _WIN32
 // A run killed before its guard ran (kill -9, a power cut): the next run removes this test's own old folders -
 // the same prefix, the pid in the name gone (kill(pid, 0)'s answer, as engines/qfn/metal's window.cpp asks) -
 // and never another's (a running twin's pid is alive, and a pid a living process has taken over is left be).
@@ -189,6 +194,9 @@ void sweep_stale_temp_dirs(const std::string& prefix) {
         fs::remove_all(e.path(), ec);
     }
 }
+#else
+inline void sweep_stale_temp_dirs(const std::string&) {}   // (no cheap pid answer here: a killed run's folder stays)
+#endif
 
 } // namespace
 
@@ -198,7 +206,7 @@ int main() {
     // for the assertions below (before the knob's first read, so the static takes it); the spread rule's pick is
     // checked through the explicit-spacing overload, and the rule itself in conversation_cache_test.
     set_env("SAGUARO_CKPT_SPREAD", "0");
-    const fs::path dir = make_temp_dir("strata-session-test-" + std::to_string((long) ::getpid()) + "-" +
+    const fs::path dir = make_temp_dir("strata-session-test-" + std::to_string((long) TEST_GETPID()) + "-" +
                                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const SessionFileIdentity id{0x1111222233334444ull, 0x5555666677778888ull};
     const SavedConversation original = sample();
