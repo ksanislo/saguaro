@@ -80,11 +80,14 @@ bool load(const Config& c, std::string& err);
 // n tokens at pos .. pos + n - 1 of the conversation whose state is *st ([member x visits + visit]). pos 0 starts it: the
 // convs' histories are zeroed.
 //
-// win_base / win_n (a window row, ik2_host.hpp's window()): the first position and the width of the conversation's
-// LAST verify window, win_base -1 for none. A call whose pos falls inside that window continues it: the engine rolls
-// the convs back to it (block_rollback, pos - win_base tokens) before it runs this row's window, so a partly accepted
-// window's conv tail is undone (docs/design/IK2-ON-HOST.md unit 2). The family reads them from the conversation's
-// draft_meta part and writes the new window's back after the call.
+// win_base / win_n (a window row, ik2_host.hpp's window(); read by every row, window_open below): the first position
+// and the width of the conversation's LAST verify window, win_base -1 for none. A call whose pos falls inside that
+// window continues it: the engine rolls the convs back to it (pos - win_base tokens) before it runs - on every path
+// the call runs, the block path's window(), the one-token path's forward() (hosted_row) and a shared step's par_step
+// (hosted_par) alike - so a partly accepted window's conv tail is undone (docs/design/IK2-ON-HOST.md unit 2). A call
+// that was not the window disarms it after (the family clears draft_meta, ik2_model.cpp's run), so the next window
+// never rolls back through a stale record (NemoChonk clears its window at every begin, nc_model.cpp:1215-1216). The
+// family reads them from the conversation's draft_meta part and writes the new window's back after the call.
 struct Row {
     const std::vector<VisitState>* st = nullptr;
     const int32_t* tokens = nullptr;
@@ -97,6 +100,12 @@ struct Row {
 };
 inline constexpr int kMaxRows = 8;   // the rows one pass takes (the engine's kParMax)
 inline constexpr int kWindowMax = 8; // the block path's most tokens in a verify window (ik2_main.cu's kBlockMax)
+
+// A call whose pos falls inside the conversation's last verify window continues it: the engine rolls the convs back
+// to pos first (the Row contract above), on whatever path the call runs.  win_base -1 or win_n 0: no window.
+inline bool window_open(int64_t win_base, int win_n, int64_t pos) {
+    return win_base >= 0 && win_n > 0 && pos >= win_base && pos < win_base + win_n;
+}
 
 // The rows' tokens through the model. Rows of one token each go through one pass where one GPU holds every expert, else
 // one after another. logits: each row's last token's, [rows][n_vocab] floats, in device memory (dev >= 0), host memory
