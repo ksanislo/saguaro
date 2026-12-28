@@ -30,7 +30,7 @@ namespace {
 class LingModel final : public Model {
 public:
     // (one lane: lanes() is 1 - a step runs its rows in one forward, or a row at a time when they cannot share)
-    explicit LingModel(ModelConfig cfg) : cfg_(std::move(cfg)), log_(1) {}
+    explicit LingModel(ModelConfig cfg) : cfg_(std::move(cfg)), log_(1) { read_turn_ms_ = read_turn_ms_env(); }
 
     Status bind(const BindInput& in) override {
         try {
@@ -94,6 +94,11 @@ public:
                              "[ling] the shared step is on (SAGUARO_LING_SHARED_STEP): a step of several rows runs "
                              "in one forward, up to %d rows x %d tokens a row\n",
                              o.host_step_rows, kWindow);
+            if (read_turn_ms_ > 0)
+                std::fprintf(stderr,
+                             "[ling] reads beside answers by the host's turn rules (SAGUARO_LING_READ_TURN_MS): a "
+                             "read call of about %g ms' tokens, then decoding of its own time\n",
+                             read_turn_ms_);
             vocab_ = engine_->cfg().vocab;
             if (shape_.drafter) drafter_ = std::make_unique<LingDrafter>(
                 [this](std::span<const spec::DraftReq> reqs, int max, std::vector<std::vector<int>>& tokens,
@@ -303,6 +308,12 @@ public:
     // Two or more cards take turns on a chunk's blocks: enough of them that the later cards are not idle.
     int read_chunk() const override { return shape_.devices.size() > 1 ? shape_.chunk * 2 * (int) shape_.devices.size() : shape_.chunk; }
 
+    // (ling-batch-144 step 3) Reads beside answers by the host's turn rules: the engine binds one state a call,
+    // so a read and a step cannot run at once - reads_beside() stays false and the family gives the host its
+    // turn figure (host_main's rule: a read call of about this many milliseconds' tokens, then decoding of its
+    // own time).  0: the host's own share.
+    double read_turn_ms() const override { return read_turn_ms_; }
+
     uint64_t give_way(int dev, uint64_t bytes) override {
         try {
             return engine_ ? engine_->host_give_way(dev, (size_t) bytes) : 0;
@@ -503,9 +514,11 @@ private:
     WindowLog log_;
     std::vector<SeqView> views_;
     std::unordered_map<uint64_t, ::ling::Model::MtpBook> books_;
-    // (ling-batch-144) The shared step's switch (SAGUARO_LING_SHARED_STEP, OFF until measured) and whether the
-    // last decode ran shared (its rows commit from their own scratch: keep()'s commit_window slot).
+    // (ling-batch-144) The shared step's switch (SAGUARO_LING_SHARED_STEP, OFF until measured), the host's turn
+    // figure for reads beside answers (SAGUARO_LING_READ_TURN_MS), and whether the last decode ran shared (its
+    // rows commit from their own scratch: keep()'s commit_window slot).
     bool shared_step_ = false;
+    double read_turn_ms_ = 0;
     bool last_shared_ = false;
 };
 
