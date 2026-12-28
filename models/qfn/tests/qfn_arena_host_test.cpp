@@ -56,6 +56,8 @@ int main() {
         check(a.short_of((uint64_t) (4 * GB)) == (uint64_t) (1 * GB), "the next chat's part");
         check(a.short_of((uint64_t) (90 * GB)) == (uint64_t) (9 * GB), "never more than the arena holds");
         check(a.give_way((uint64_t) (90 * GB)) == (uint64_t) (6 * GB) && a.give_way(1) == 0, "it stops at its least");
+        m.other = 27 * GB, m.arena = 6 * GB, m.now += 5000, m.see();
+        check(a.short_of((uint64_t) (0.04 * GB)) == (uint64_t) (0.04 * GB), "macOS short by far more: a small chat asks for its own bytes alone");
         m.known = false;
         check(a.short_of((uint64_t) (90 * GB)) == 0, "no figure from macOS: nothing asked");
     }
@@ -81,7 +83,7 @@ int main() {
         check(m.arena == 10 * GB, "the pressure thread only posts");
         m.now += 1000, m.gpu += 1, a.tick();
         check(m.arena < 10 * GB, "the next quiet moment gives");
-        check(a.short_of((uint64_t) (1 * GB)) == (uint64_t) (3 * GB - (10 * GB - m.arena)), "a chat right after: what macOS's ask freed counts, though macOS does not show it yet");
+        check(a.short_of((uint64_t) (2.5 * GB)) == (uint64_t) (4.5 * GB - (10 * GB - m.arena)), "a chat right after: what macOS's ask freed counts, though macOS does not show it yet");
         const double at = m.arena;
         for (int i = 0; i < 30; ++i) m.now += 1000, m.gpu += 1, m.see(), a.tick();
         check(m.arena == at, "nothing comes back while the warning stands");
