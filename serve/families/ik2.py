@@ -39,7 +39,11 @@ HOST_WAY = {
     "--threads": "the host's path has no CPU lane yet - its threads do nothing there",
     "--cache-gb": "the host's plan sizes the expert cache (ik2_spec.hpp's placement)",
     "--eos": "the tokenizer's", "--image-token": "the tokenizer's", "--user-token": "the tokenizer's",
-    "--kv-streaming": "nothing streams on the host path yet (a later unit); auto stays off there",
+    "--kv-streaming": "the model host slides its own K/V window - the family's kv_global is the host's windowed part "
+                      "(models/ik2/ik2_spec.hpp's Tier::both: the newest cells on the card, the older ones in pinned "
+                      "RAM, the engine reading them through its staging pair, src/ik2/ik2_main.cu's stage_visit); the "
+                      "engine's streaming ring is not run here, and the host's own rule sizes the window "
+                      "(app/model_host/host_main.cpp's resolve_window) - this flag does not",
 }
 
 # read by saguaro-ik2's own serve loop / saved conversations alone: nothing here acts on them, so the start names
@@ -176,8 +180,6 @@ def to_host(cfg: dict, args: list) -> dict:
     for k in ("--dump", "--tokens", "--gen", "--check-sampling", "--kv-resident"):
         if k in opts:
             raise ValueError(f"{k} is not served by the model host yet: start with {SWITCH}=0")
-    if opts.get("--kv-streaming") == "on":
-        raise ValueError("--kv-streaming on is not served by the model host yet: start with " + SWITCH + "=0")
     out = {k: v for k, v in cfg.items() if k != "args"}
     gpus, tp = _whole(opts, "--gpus"), _whole(opts, "--tp")
     if tp is not None and tp != 2:
@@ -189,6 +191,15 @@ def to_host(cfg: dict, args: list) -> dict:
         raise ValueError("--tp 1 with two cards: the model host runs a pair as tensor parallel only")
     if tp == 2 and n == 1:
         raise ValueError("--tp 2 with one card: the model host's tensor parallel runs on a pair")
+    # (ik2-kvstream-144 unit 5: --kv-streaming is translated, not refused - the host slides its own K/V window
+    # (HOST_WAY's note; the family's kv_global is Tier::both, the engine reads the host rows through its staging
+    # pair).  The window is one card's: the engine refuses --tp with --kv-streaming on (src/ik2/ik2_main.cu:12484)
+    # and the hosted load refuses a window with a pair (ik2_host.hpp's load), so a pair runs without it.  More
+    # than one socket pair (mangonel's four cards) never streams in lockstep: the card count above refuses it.)
+    if opts.get("--kv-streaming") == "on" and (tp == 2 or n == 2):
+        raise ValueError("--kv-streaming on is one card's: the model host's K/V window is one card's, and a pair "
+                         "runs tensor parallel (the engine refuses --tp with --kv-streaming on); start with "
+                         + SWITCH + "=0")
     notes = [f"{k}: {HOST_WAY[k]}" for k in sorted(opts) if k in HOST_WAY]
     # (ik2-pictures-144 item 3: pictures - the config's "vision" entry becomes the host's tower, as QFN's does
     # (serve/qfn_host.py:319): mmproj + vision_exe are the host's --mmproj / --vision-exe (app/model_host/
