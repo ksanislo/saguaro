@@ -163,6 +163,9 @@ thread_local bool g_hosted_load = false;   // (the engine's thread while it load
 //  is on.  Declared beyond the HOSTED guard because the pool planning reads it on every build; only the hosted
 //  load ever sets it.)
 bool g_host_give = false;
+// (ik2-give, REVIEW-RESULT finding 4: the load's fits decision - every expert beside the full context - kept
+//  beyond the block that makes it: the offload cache's sizing checks it there, where a give-way is not wired)
+bool g_experts_all_fit = false;
 // (ik2-give, unit 3 step 1: the state at the load's cells (Config::keep_now) - what the offload path's cache is
 //  sized with when SAGUARO_IK2_HOST_GIVE is on; the chats' growth takes the rest back through hosted_give)
 size_t g_hosted_keep_now = 0;
@@ -12967,6 +12970,9 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        // (REVIEW-RESULT finding 4: the fits decision, kept for the cache sizing beyond this block - it is final
+        //  here: nothing below reads or changes it again)
+        g_experts_all_fit = fits;
 #ifdef MAYA_USE_HIP   // (AMD: the offload path where the experts do not fit - checked on an RX 9070 XT, gfx1201)
         if (g_off_want && off_set != 1)
             maya::platform::protocol_printf("NOTE saguaro ik2: AMD - the offload path (checked on RDNA 4, gfx1201; SAGUARO_IK2_OFF=0: the "
@@ -14377,7 +14383,7 @@ int main(int argc, char** argv) {
     size_t keep_use = g_hosted_keep;
     const bool give_sizing = g_host_give && g_off_want && d == 0 && g_off_dynamic &&
                              g_hosted_keep_now > 0 && g_hosted_keep_now < g_hosted_keep;
-    if (give_sizing && !fits)
+    if (give_sizing && !g_experts_all_fit)
         keep_use = g_hosted_keep_now;
     else if (give_sizing)
         maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_GIVE is on, but every expert fits beside the full context - the cache keeps the full context's size and gives no way (the host's plan books it full)\n");
