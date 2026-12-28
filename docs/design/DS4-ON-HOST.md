@@ -4,13 +4,25 @@ Today `saguaro-ds4` (target `maya-ds4`, `src/ds4/`) is a whole program: engine, 
 On the host the engine keeps the model and its experts; the host keeps the conversations, the queue, the sampler and
 the protocol. This file says who does what, what the host lacks for this model, and the units left.
 
-State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-ds4` config runs on the model host with
+State 2026-12-28 (ds4-joined-144): the serve side is ported - a `saguaro-ds4` config runs on the model host with
 `SAGUARO_DS4_HOST=1` (`serve/families/ds4.py`; the shared machinery is `serve/families/host_port.py`): every old setting
 is translated to the host's own way or refused BY NAME (this file's open units are refused by name - tensor parallel,
-several cards, drafters, pictures, the RAM/SSD expert store, ERNIE); a layout the host does not run yet falls back to
-`saguaro-ds4` with one log line. `saguaro-ds4` stays the default (`DEFAULT_HOST` in `serve/families/ds4.py`, flipped
-after the card tests). Setup pairs the DS4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS`
+several cards, pictures, the RAM/SSD expert store, ERNIE; the drafters are the host's now - `--dspark on/off/none`
+maps onto `SAGUARO_DS4_HOST_DRAFT` and the config's `draft` width one to one, `--dspark-conf` is refused with a note
+that the host has no confidence floor to set); a layout the host does not run yet falls back to `saguaro-ds4` with one
+log line. `saguaro-ds4` stays the default (`DEFAULT_HOST` in `serve/families/ds4.py`, flipped after the card tests
+below). Setup pairs the DS4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS`
 in `saguaro.py`). No card has run any of this.
+
+ds4-joined-144's review read the four jobs together and answered with file:line, in `REPORT-ds4-joined-144.md`: the
+give-way is safe while a drafted step runs - it moves expert granules only, never a conversation's state or a draft ring
+(`el_layers_ok` skips the drafter's layers and the take pool carries only the expert tail's granules,
+`src/ds4/ds4_model.cu:2071-2102`; the take stands before the step begins, `runtime/sched/src/host_loop.cpp:1814/1945`);
+the plan books the drafter, the rings and the take's slots each exactly once, drafting on and off - the blocks' rings
+are two allocations, the engine's own `l.win` at the load (`src/ds4/ds4_model.cu:8630`, booked in `Work::spec`) and the
+host's per-conversation `drafter_rings` part, each booked once and pinned by `ds4_pack_test.cpp:145-203`; a width-1
+step after a partly refused window reads committed state only (`keep()` commits the kept rows, undoes the rest and
+seeds the blocks' rings with them, `models/ds4/ds4_runtime.cpp:343-361`). The card tests are the one ordered list below.
 
 ## Who does what
 
@@ -58,9 +70,11 @@ largest part's copy while it grows, logits window, 128 MiB) free of experts.
    the conversations it parks all of that RAM too. Now the family asks for the experts' own sizes (`Placement::expert_ram_bytes`),
    the plan grants, the chats get the rest; with less than all of them granted the engine reads them from the files.
    Still different: the engine copies only with 16 GiB to spare (its margin and the auto rule), the planner does not know that.
-2. **Experts do not leave the card.** The engine now takes at most the plan's slots (`Options::host_cache_bytes`), and keeps
-   the whole context free from the start. What it holds less than the plan's figure at the load is handed to the growing
-   conversations by `give_way` and taken back (`ds4_room.hpp`): bookkeeping, no expert moves. Unit 2 makes them move.
+2. **Experts leaving the card: done for one card** (unit 2 below - `Model::host_give` / `host_take` behind
+   `DS4_HOST_GIVE_WAY`, off until measured). The engine takes at most the plan's slots (`Options::host_cache_bytes`) and
+   keeps the whole context free from the start; what it holds less than the plan's figure at the load gives way to the
+   growing conversations and comes back. What is left: the pair - the give-way answers the engine's device 0 only
+   (unit 5).
 3. **CPU lane.** The host has no line for its threads; the engine picks them itself.
 4. **Pairs of cards (EP).** `DevicePlace` cannot say "this expert is served by the other card of the pair".
 5. **Reads beside decode.** The engine's reader works on its own streams and wants a conversation of its own for the
@@ -103,9 +117,11 @@ are a second copy of the engine's, so `bind()` prints planned against loaded and
 
 Each is at most about 2,000 moved lines and builds alone. Every new behaviour behind its own switch, off.
 
-1. **1a. Card check of this step** (no code): the test in `REPORT-ds4-host-143.md`.
+1. **1a. Card check of this step** (no code): the list below's first test. (`REPORT-ds4-host-143.md`, which this line
+   once named, was removed from the root; its text lives in git, 6673babe12.)
    **1b. Setup parity: done**, not run on a card. bind() still never writes `<pack>/expert-profile.bin`.
-2. **Experts give way**, planned below.
+2. **Experts give way**: done on the host branch (the state and the plan below), behind `DS4_HOST_GIVE_WAY` (off), not
+   run on a card - the list below's third and fourth tests.
 3. **Read beside decode.** `reads_beside()` over the engine's reader; needs lacking item 5.
 4. **DSpark drafter: done** on the host branch, behind `SAGUARO_DS4_HOST_DRAFT` (off), not run on a card - the state below.
    **Lookup windows are still left** (`Options::lookup`'s prompt lookup: the same `drafter_rings` part is not needed, but
@@ -119,6 +135,89 @@ Each is at most about 2,000 moved lines and builds alone. Every new behaviour be
    elastic pool from `src/ds4/`. Only after equal text and equal speed on every card type.
 ERNIE-5.5 shares the engine but has MLA caches of another shape: refused by name until it has its own parts.
 
+## The card tests, in order
+
+ONE list, the smallest machine that holds a test first. Every test below fits one 16 GB card; a 24 GB card runs them
+all, with its own higher free-VRAM figure. None has run - no card in any of these worktrees. Run them in this order:
+each test's answers are the one before it's compared against. Clocks locked as for every measurement (`ref/RULES.md`).
+The commands were gathered from this file's unit sections and the task reports the root no longer carries
+(`REPORT-ds4-host-143.md` at 6673babe12, `REPORT-ds4-give-144.md` at e73f84601e); `REPORT-ds4-draft-144.md` was never
+committed.
+
+The pack for every test: `/data/llm/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/pack-maya` - the smallest, served in
+production before, and the one `tools/card_tests/dspark1214_arms.py` ran DSpark on (that program's own, at
+`SAGUARO_DS4_DRAFT_VRAM=32` / `SAGUARO_DS4_DRAFT_COST=1`), so its DSpark blocks (block 5, markov rank 256, target
+layers 37-39) are what the host's drafter reads. A pack without the blocks offers no drafter (`caps.drafts` empty):
+tests 2's arms 2-4 and tests 4-5 would then have nothing to draft - the load's `[ds4]` line says which ran ("the DSpark
+drafter is on" / "no drafter").
+
+Build once (the arch the box's card wants; 75 is the T4's, 61 the P40's):
+
+    cmake -S . -B build-host -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc \
+          -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_HOST_DS4=ON
+    cmake --build build-host --target maya-ds4 saguaro-model -j6
+
+**1. The serve parity (unit 1a; one card, no drafter).** `bench/ds4_host_check.py` runs both programs over the same
+prompts:
+
+    python3 bench/ds4_host_check.py --old build-host/saguaro-ds4 --host build-host/saguaro-model \
+          --pack /data/llm/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/pack-maya --ids prompt.ids --device 0 --n 128 --out <dir>
+
+A prompt of about 300 ids, then one of about 9,000 (past the read chunk and the engine's own scratch rows); the script
+starts the host at two chats and 32K context (its own defaults: `parallel: 2`, `--max-context 32768`). **Expected:** exit 0. Every host answer (alone, after another chat, next turn, two at
+once, after a restart) matches `saguaro-ds4` for at least as many tokens as two `saguaro-ds4` runs match each other
+(answers are not bit-equal from run to run - an expert's sums depend on where it runs; if the two old runs part early,
+compare KL against the old-against-old spread). In the host's log: no "PAST THE PLAN" beyond the expert cache, no
+error, and the `[ds4] planned / loaded` line never says "MORE than planned" (that would mean `src/ds4/ds4_work_mem.hpp`
+misses a buffer).
+
+**2. The four drafting arms (unit 4; two chats, temperature 0, one seed).** The same prompts over four loads, each a
+fresh server (`P` is the pack above):
+
+    saguaro-model --pack P --family ds4 --parallel 2 --serve                                    # (no drafter)
+    SAGUARO_DS4_HOST_DRAFT=1 saguaro-model --pack P --family ds4 --parallel 2 --serve --draft 0    # (loaded, offers nothing)
+    SAGUARO_DS4_HOST_DRAFT=1 saguaro-model --pack P --family ds4 --parallel 2 --serve --draft 15   # (the drafter's own width)
+    SAGUARO_DS4_HOST_DRAFT=1 saguaro-model --pack P --family ds4 --parallel 2 --serve --draft 15 --draft-fixed
+
+`--draft 15` is the cap `serve/families/ds4.py` now translates `--dspark on` to; the host clamps it to the drafter's
+own width (`max_drafts()` - block 5, two chats: an even share of the 16-row verify window, the way `draft_width()`
+takes it). **Expected:** the same tokens with drafts on and off (greedy); one seed one text over two runs of one arm;
+two chats answering at once; a chat parked in mid-answer resuming to the text it would have reached. The parked and the
+ending chats are ds4-joined-144's item 3 on a card: a width-1 step after a partly refused window must read committed
+state only (`keep()` undoes the rejected tail and seeds the blocks' rings with the kept rows,
+`models/ds4/ds4_runtime.cpp:343-361`) - one divergent token after a park or an ending is that item's fault, by name.
+
+**3. The experts give way (unit 2; two chats).**
+
+    DS4_HOST_GIVE_WAY=1 DS4_CHECK_ELASTIC=1 saguaro-model --pack P --family ds4 --parallel 2 --serve
+
+`DS4_CHECK_ELASTIC=1` compares the bytes of every granule and RAM copy as they are given and taken
+(`src/ds4/ds4_model.cu:11705`, the message at :12284). Grow one chat past the load's state (the experts give way), end
+it, let the host go idle (the experts come back), repeat three times. **Expected:** "every byte as given" (no
+mismatch), no "PAST THE PLAN" (`app/model_host/host_plan.hpp:835`), free VRAM back at its first figure after each
+idle, answers like the switch-off run's.
+
+**4. Both switches at once (ds4-joined-144's item 1: the give-way while a drafted step runs).**
+
+    SAGUARO_DS4_HOST_DRAFT=1 DS4_HOST_GIVE_WAY=1 DS4_CHECK_ELASTIC=1 \
+      saguaro-model --pack P --family ds4 --parallel 2 --serve --draft 15
+
+Test 3's procedure with the two chats drafting throughout. **Expected:** test 3's, and the answers identical to test
+2's third arm's. The give-way moves expert granules only - never a conversation's state, never a draft ring
+(`el_layers_ok` skips the drafter's layers and the take pool carries the expert tail's granules,
+`src/ds4/ds4_model.cu:2071-2102`; the take stands before the step begins, `runtime/sched/src/host_loop.cpp:1814/1945`)
+- so a byte not as given, or an answer apart from arm 3's, is item 1's fault, by name.
+
+**5. The measurement (last; it needs the runs above stable).**
+
+    ./tools/card_tests/draft_measure.py CONFIG --port 8099 --out scratch/draft_measure --max-tokens 256
+
+`CONFIG`: the DeepSeek config as `serve/families/ds4.py` now translates `--dspark on` to (`SAGUARO_DS4_HOST=1`, the env
+`SAGUARO_DS4_HOST_DRAFT=1`, `"draft": 15`), or the model-host config itself; the arms are off / shipped / depth sweep.
+**Expected:** the acceptance and the verify cost per depth, read off the engine's own per-request lines. Then the speed
+runs: short chats with the drafting switch on against off, and with `DS4_HOST_GIVE_WAY` on against off - each switch's
+worth against its own off.
+
 ## Unit 2: experts give way (plan)
 
 **State.** Steps 1-6 are in on the host branch: the pool's `out` / `give_out` / `refill`, the GGUF recent-slot take and
@@ -128,8 +227,9 @@ names, all checked before any tail is allocated, `tail_alloc` / `tail_drop` rele
 `Model::host_give` / `host_take` wired into `Ds4Model`, and the post-`CacheFit` pinned-capacity re-check (`cache_take_fits`,
 host_plan.hpp) that cuts the take to the plan's pinned headroom, booking the take's pinned RAM in the plan by construction.
 Each step built alone; CUDA and HIP clean, the CPU tests green, and `ds4_elastic_pool_test` fails when `give_out`'s `out[]`
-accounting is broken or when `tail_alloc`'s second call for one device leaks the tail it replaces. The card test below has
-not run - no card - its commands are in `REPORT-ds4-give-144.md`; the review's fixes are in `FIX-REPORT.md`.
+accounting is broken or when `tail_alloc`'s second call for one device leaks the tail it replaces. The card test has not
+run - no card - its commands are in the one list above; the review's fixes and the full record were removed from the
+root (`FIX-REPORT.md` and `REPORT-ds4-give-144.md`; the latter's text at e73f84601e).
 
 **Gain.** Today the room of the whole context stands empty while the chats are short. For GSQ-RCO at 1M that is 170 experts with 2
 chats (813 instead of 643 on 16 GB, 1,595 instead of 1,425 on 24 GB) and 678 with 8 chats (24 GB). No answer depends on it.
@@ -163,9 +263,8 @@ chats (813 instead of 643 on 16 GB, 1,595 instead of 1,425 on 24 GB) and 678 wit
 6. Plan: a taken expert keeps its bytes twice in pinned RAM (its granule's page and a copy-tier slot); book 2 x `host_take_bytes`
    in `host_bytes`, or drop the page where the copy tier has the expert.
 
-**Card test.** 16 GB, 2 chats, `DS4_CHECK_ELASTIC=1` (compares the bytes of every granule and RAM copy): grow one chat past
-the load's state, end it, let the host go idle, repeat three times. Pass: "every byte as given", no "PAST THE PLAN", free VRAM
-back at its first figure, answers like the switch-off run's. Then speed: short chats with the switch on against off.
+**Card test.** In the one list above - its third test alone, and its fourth with the drafting switch on too: the
+procedure and the pass criteria are there.
 
 ## Unit 4: DSpark drafts (state)
 
@@ -177,8 +276,8 @@ without its verdict); `Ds4Drafter` over the engine's `draft()`; `decode()` runni
 one `step_multi_spec`; `keep()` committing the host's own verdict; and `draft_width()` - the host's draft width, an even share
 of the engine's verify window per conversation, the way `saguaro-ds4`'s own round takes it. Each step built alone; CUDA and
 HIP clean, the family's CPU tests green, and `ds4_pack_test` fails when `draft_width`'s even share (108 FAILs) or
-`work_of`'s booking of the verify backups (3 FAILs) is taken out. The card test below has not run - no card - its commands
-are in `REPORT-ds4-draft-144.md`.
+`work_of`'s booking of the verify backups (3 FAILs) is taken out. The card test has not run - no card - its commands are
+in the one list above (the `REPORT-ds4-draft-144.md` this line once named was never committed).
 
 **What moved, and what did not.** `drafter_rings` / `drafter_ring_bytes` in `StateLayout` and `HostLayout`, `dwin` in
 `HostState`, `spec_commit` in the engine; `Ds4Drafter`, the window branch of `decode()`, `keep()`, `drafter()` in
@@ -201,9 +300,5 @@ than run, and `max_drafts()` keeps the host's widths inside it.
 **A drafter error never ends an answer.** `propose()` returns a `Status` the host logs and carries on from
 (`runtime/sched/src/host_loop.cpp`); only a `decode()` failure ends a chat, as before.
 
-**Card test.** 16 GB, the DS4 pack, two chats. Four arms, the same prompts and the same temperature 0:
-`SAGUARO_DS4_HOST_DRAFT` unset (no drafter), set with `--draft 0` (the drafter loaded, no drafts offered), set with the
-drafter's own width, and set with `--draft-fixed`. Pass, as the plan names: the same tokens with drafts on and off (greedy),
-one seed one text over two runs of one arm, two chats answering at once, and a chat parked in mid-answer resuming to the
-text it would have reached. Then `tools/card_tests/draft_measure.py` for the acceptance and the verify cost per depth, and
-short chats with the switch on against off for the speed.
+**Card test.** In the one list above - its second test's four arms (the same prompts, the same temperature 0), and its
+fifth for the acceptance and the verify cost per depth and the speed.
