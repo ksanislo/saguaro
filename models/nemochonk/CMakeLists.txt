@@ -31,7 +31,7 @@ else()
                             kernels/dsa.cpp kernels/mqa.cpp)
 endif()
 add_library(nemochonk_kernels STATIC ${NEMOCHONK_KERNELS_SRC})
-target_include_directories(nemochonk_kernels PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_include_directories(nemochonk_kernels PUBLIC ${PROJECT_SOURCE_DIR}/models PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemochonk_kernels PRIVATE maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)   # cudart, or HIP's runtime + hip_compat's cuda_runtime.h
   target_link_libraries(nemochonk_kernels PRIVATE ${_maya_gpu_runtime_target})
@@ -91,7 +91,7 @@ endif()
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_compile_definitions(nemochonk_moe PUBLIC NEMOCHONK_MOE_GPU=1)
   target_sources(nemochonk_moe PRIVATE moe/moe_gpu.cu)
-  target_include_directories(nemochonk_moe PRIVATE ${_maya_gpu_include_directories})
+  target_include_directories(nemochonk_moe PRIVATE ${PROJECT_SOURCE_DIR}/include ${_maya_gpu_include_directories})
   target_link_libraries(nemochonk_moe PRIVATE ${_maya_gpu_runtime_target})
   if(MAYA_ENABLE_HIP)   # (the root's HIP GLOB covers src/ bench/ tests/ only)
     set_source_files_properties(moe/moe_gpu.cu PROPERTIES LANGUAGE HIP)
@@ -354,6 +354,10 @@ if(MAYA_BUILD_TESTS)
              COMMAND ${MAYA_PYTHON3} ${PROJECT_SOURCE_DIR}/tools/nemochonk/test_loader.py
                      --describe-bin $<TARGET_FILE:nemochonk_describe>)
     set_tests_properties(nemochonk_loader_py PROPERTIES LABELS nemochonk)
+    add_test(NAME nemochonk_split_py
+             COMMAND ${MAYA_PYTHON3} ${PROJECT_SOURCE_DIR}/tools/nemochonk/test_split.py
+                     --run-bin $<TARGET_FILE:nemochonk_model_run> --fixtures ${PROJECT_BINARY_DIR}/nemochonk-fixtures)
+    set_tests_properties(nemochonk_split_py PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
 
     add_executable(nemochonk_gdp_fixture_test tests/gdp_fixture_test.cpp)
     target_link_libraries(nemochonk_gdp_fixture_test PRIVATE nemochonk_ref nemochonk_kernels)

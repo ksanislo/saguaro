@@ -191,10 +191,14 @@ Fixed:
   to Maro-Valenday)
 - The tests that start a fake engine script start it through the Python interpreter instead of as a program, which
   Windows will not run (#73, thanks to Maro-Valenday; the whole suite has not been run on Windows here).
-- **NemoChonk's setup no longer offers UD-Q8_K_XL, which comes in two parts.** The engine's loader reads one shard
-  only, so the two-part file downloaded whole (58 GB) and then failed to start; the setup leaves split files off
-  this family's menu and refuses one before the download, in words. The single-file packs are as before.
-  (#67, thanks to Bg983HjPD992)
+- **NemoChonk reads model files that come in several parts.** The engine took one file only, so unsloth's UD-Q8_K_XL
+  (two parts, 58 GB) downloaded whole and then failed to start; it now takes every part of a set, from any part's
+  name, and says which one is missing. (#67, thanks to Bg983HjPD992)
+- **NemoChonk's first word is picked from its own prompt.** With normal sampling (or `logprobs`), 1.4.3 could pick an
+  answer's first token from numbers the cards had not finished: a stray token or an empty answer right after a load, and
+  the previous request's choice later on.
+- NemoChonk runs the parts of a file that are BF16 or F32 (UD-Q8_K_XL's dense layers) many times faster on graphics
+  cards. They were computed in double precision before.
 - **Inkling 2's setup checks for zstd before it offers a Strata pack.** A build without `zstd.h` + `libzstd` reads
   `.strata` packs only by refusing them at load, and the setup built such an engine and recommended SQ-20 anyway;
   now it checks the same two things CMake does, recommends the unsloth GGUF without them and names the package
@@ -206,7 +210,7 @@ Fixed:
   sentence and drafts with the MTP block; existing configs with `--draft dmtp` keep starting with the MTP drafts;
   the engine's code stays. (#72, thanks to Maro-Valenday)
 - **A downloaded model file is read before the config is written.** The setup reads the file's header with the
-  family's own check - NemoChonk's loader's own refusals (a split file, another architecture) and Inkling 2's
+  family's own check - NemoChonk's loader's own refusals (a part missing or out of place, another architecture) and Inkling 2's
   `.strata` pack header - so a file that cannot start is reported in words, with the setup's exit code not 0,
   instead of after a 20-60 GB download and a failed start. (#67, #70; thanks to Bg983HjPD992)
 

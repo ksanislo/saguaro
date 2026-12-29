@@ -21,6 +21,9 @@
 
 #include "saguaro/artifact/gguf_reader.hpp"
 
+#include <filesystem>
+#include <functional>
+#include <regex>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -978,8 +981,21 @@ inline std::string to_json(const ModelSpec& s, const std::string& file, bool met
 struct Loaded {
     Geometry geo;
     std::string path;
-    std::unique_ptr<maya::GgufFile> file;
-    std::map<std::string, const maya::TensorInfo*> tensors;   // blk name -> tensor (into file->tensors())
+    std::unique_ptr<maya::GgufFile> file;                     // the file, or a split set's first shard (the metadata)
+    std::vector<std::unique_ptr<maya::GgufFile>> more;        // a split set's other shards, in order
+    std::vector<std::string> paths;                           // every shard's path, in order
+    std::map<std::string, const maya::TensorInfo*> tensors;   // blk name -> tensor (into its shard's tensors())
+    const maya::GgufFile& shard(int i) const { return i == 0 ? *file : *more[(size_t) i - 1]; }
+    // the shard that holds a tensor (a pointer into its tensors())
+    int shard_of(const maya::TensorInfo& t) const {
+        for (int i = 0; i <= (int) more.size(); ++i) {
+            const auto& v = shard(i).tensors();
+            if (!v.empty() && !std::less<const maya::TensorInfo*>()(&t, v.data()) &&
+                std::less<const maya::TensorInfo*>()(&t, v.data() + v.size()))
+                return i;
+        }
+        throw std::runtime_error("tensor " + t.name + " is in no shard of " + path);
+    }
     std::map<std::string, std::string> tensor_types;          // blk name -> type name (real files only)
     Quant expert, dense;
     std::string layout, names_map = "blk";
@@ -995,14 +1011,41 @@ struct Loaded {
     std::set<std::string> unresolved_blk;
 };
 
+// The files of a GGUF: itself, or every part of a split set by any part's name (NAME-00001-of-00003.gguf ...).
+inline std::vector<std::string> shard_paths(const std::string& path) {
+    static const std::regex re(R"(^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf$)");
+    std::smatch m;
+    if (!std::regex_match(path, m, re)) return {path};
+    const int no = std::stoi(m[2].str()), n = std::stoi(m[3].str());
+    if (n < 1 || no < 1 || no > n) throw std::runtime_error("no such part of a split GGUF: " + path);
+    std::vector<std::string> out;
+    for (int i = 1; i <= n; ++i) {
+        char tail[32];
+        std::snprintf(tail, sizeof tail, "-%05d-of-%05d.gguf", i, n);
+        out.push_back(m[1].str() + tail);
+        if (!std::filesystem::exists(out.back()))
+            throw std::runtime_error("part " + std::to_string(i) + " of " + std::to_string(n) + " is missing: " + out.back());
+    }
+    return out;
+}
+
 inline Loaded load(const std::string& path, const std::string& params_path, const std::string& expert_override,
                    const std::string& dense_override) {
     Loaded L;
     L.path = path;
-    L.file = std::make_unique<maya::GgufFile>(path);
+    L.paths = shard_paths(path);
+    for (size_t i = 0; i < L.paths.size(); ++i) {
+        auto g = std::make_unique<maya::GgufFile>(L.paths[i]);
+        const auto *sc = g->get("split.count"), *sn = g->get("split.no");
+        const uint64_t count = sc && sc->is_num() ? sc->u : 1, no = sn && sn->is_num() ? sn->u : 0;
+        if (count != L.paths.size() || no != i)
+            throw std::runtime_error(L.paths[i] + " says it is part " + std::to_string(no + 1) + " of " + std::to_string(count) +
+                                     ", its name part " + std::to_string(i + 1) + " of " + std::to_string(L.paths.size()) +
+                                     (L.paths.size() == 1 ? " (a split file keeps its -NNNNN-of-NNNNN.gguf name)" : ""));
+        if (i == 0) L.file = std::move(g);
+        else L.more.push_back(std::move(g));
+    }
     const maya::GgufFile& f = *L.file;
-    if (const auto* sc = f.get("split.count"); sc && sc->u > 1)
-        throw std::runtime_error("a split GGUF of " + std::to_string(sc->u) + " shards: N0.2 reads a single shard");
     L.geo = geometry_from_meta(f.metadata(), "nemochonk");
     if (!params_path.empty()) read_params_json(params_path, L.geo);
     validate_geometry(L.geo);
@@ -1018,9 +1061,16 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
 
     // the name map: every tensor is blk.* (or a blk-only global) or a release name (or an orig-only
     // global); "output.weight" is a valid name in both maps and sets neither flag; mixed is refused
-    const auto& ts = f.tensors();
+    std::vector<const maya::TensorInfo*> ts;
+    for (int i = 0; i <= (int) L.more.size(); ++i)
+        for (const auto& t : L.shard(i).tensors()) ts.push_back(&t);
+    for (int i = 0; !L.more.empty() && i <= (int) L.more.size(); ++i)
+        if (const auto* tc = L.shard(i).get("split.tensors.count"); tc && tc->is_num() && tc->u != ts.size())
+            throw std::runtime_error("the parts of " + path + " hold " + std::to_string(ts.size()) + " tensors, " + L.paths[i] +
+                                     " says " + std::to_string(tc->u));
     bool any_orig = false, any_blk = false;
-    for (const auto& t : ts) {
+    for (const auto* tp : ts) {
+        const maya::TensorInfo& t = *tp;
         const bool is_blk = t.name.starts_with("blk.") || t.name == "token_embd.weight" ||
                             t.name == "output_norm.weight" || t.name == "hc_head_read.weight";
         const bool is_orig = t.name.starts_with("layers.") || t.name.starts_with("mtp_") ||
@@ -1033,7 +1083,8 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
     }
     if (any_orig && any_blk) throw std::runtime_error("mixed blk / release tensor names in " + path);
     L.names_map = any_orig ? "orig" : "blk";
-    for (const auto& t : ts) {
+    for (const auto* tp : ts) {
+        const maya::TensorInfo& t = *tp;
         const std::string bn = L.names_map == "orig" ? blk_from_orig(L.geo, t.name) : t.name;
         if (!L.tensors.emplace(bn, &t).second) throw std::runtime_error("two tensors map to " + bn);
     }
@@ -1162,6 +1213,7 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
 // mtp_norm_e / _h, mtp_norm, mtp_layers.0.*). ffn_pre_exp_norm.weight is optional, as the Model reads it.
 // Throws with the tensor that is missing, unknown, doubled or misshapen.
 struct MtpLoaded {
+    std::string path;
     std::unique_ptr<maya::GgufFile> file;
     std::map<std::string, const maya::TensorInfo*> tensors;   // blk.<K>.<kind> -> tensor (into file->tensors())
     std::map<std::string, std::string> tensor_types;          // blk name -> type name
@@ -1183,10 +1235,11 @@ inline Geometry with_mtp_block(const Geometry& trunk) {
 
 inline MtpLoaded load_mtp(const std::string& path, const Geometry& trunk) {
     MtpLoaded M;
+    M.path = path;
     M.file = std::make_unique<maya::GgufFile>(path);
     const maya::GgufFile& f = *M.file;
     if (const auto* sc = f.get("split.count"); sc && sc->u > 1)
-        throw std::runtime_error("a split GGUF of " + std::to_string(sc->u) + " shards: N0.2 reads a single shard");
+        throw std::runtime_error("the MTP file is a split GGUF of " + std::to_string(sc->u) + " shards: one file expected");
     // the expected tensors: the trunk's geometry with the block the second file fills appended
     const Geometry mg = with_mtp_block(trunk);
     const std::string pre = "blk." + std::to_string(mg.blocks.back().index) + ".";
@@ -1282,6 +1335,7 @@ struct ExpertIndex {
 };
 
 inline ExpertIndex build_expert_index(const Loaded& L) {
+    if (!L.more.empty()) throw std::runtime_error("the expert index is one file's; " + L.path + " is split");
     if (L.metadata_only) throw std::runtime_error("a metadata-only file has no tensors to index");
     ExpertIndex ix;
     ix.model = L.path;

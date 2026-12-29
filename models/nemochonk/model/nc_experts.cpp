@@ -113,7 +113,7 @@ struct NcExperts::Gw {
 
 NcExperts::NcExperts() : gw_(std::make_unique<Gw>(this)) {}
 NcExperts::~NcExperts() {
-    if (fd_ >= 0) close_expert_file(fd_);
+    close_files();
 }
 
 std::vector<mem::Evictable*> NcExperts::evictables() { return {&gw_->ram, &gw_->vram}; }
@@ -244,9 +244,15 @@ void NcExperts::read_ep_share() {
     }
 }
 
-void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
+void NcExperts::close_files() {
+    for (int fd : fds_)
+        if (fd >= 0) close_expert_file(fd);
+    fds_.clear();
+}
+
+void NcExperts::build(const ResidencyOpts& o, const std::vector<std::string>& files) {
     o_ = o;
-    path_ = path;
+    files_ = files;
     // SAGUARO_NC_EP_PER_LAYER (ELASTIC-HOST-PLAN §4, step 5): off/on per layer instead of per pair - a chunk
     // given for one layer's room no longer turns EP off for every layer on both cards. OFF until measured.
     ep_per_layer_ = [&] {
@@ -390,7 +396,7 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
             if (slot_of_[li][e] < 0) rest.push_back({use_[li][e], (int) e, (int) li});
     order(rest);
     const size_t keep = o.ram_experts < 0 ? rest.size() : std::min<size_t>((size_t) o.ram_experts, rest.size());
-    const bool tier = expert_tier_on() && nl > 0 && !path.empty();   // (no file to read: experts made in memory, a test's)
+    const bool tier = expert_tier_on() && nl > 0 && !files.empty();   // (no file to read: experts made in memory, a test's)
     if (tier) {
         std::vector<experts::RamStore::Pair> ranked;
         for (size_t i = 0; i < keep; ++i) ranked.emplace_back(rest[i].li, rest[i].e);
@@ -406,21 +412,21 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     if (!tier && o_.ram_bytes >= 0 && ram_bytes() > (uint64_t) o_.ram_bytes)   // (SAGUARO_NC_EXPERT_TIER keeps to it)
         std::fprintf(stderr, "[nemochonk] the experts' RAM copies take %zu MiB, the plan has %llu MiB for them\n",
                      ram_bytes() >> 20, (unsigned long long) o_.ram_bytes >> 20);
-    if (fd_ >= 0) close_expert_file(fd_);
-    fd_ = path.empty() ? -1 : open_expert_file(path);
+    close_files();
+    for (const std::string& f : files) fds_.push_back(open_expert_file(f));
     for (size_t li = 0; li < nl; ++li) publish((int) li);
 }
 
 // The shared tiers over the pack: an expert is its up rows and its down rows.
 void NcExperts::open_tier(const std::vector<experts::RamStore::Pair>& ranked) {
     experts::ExpertLayout x;
-    x.files = {path_};
+    x.files = files_;
     x.n_expert = (int64_t) L_[0].n;
     x.align = kExpertAlign;
     experts::RamOptions r;
     for (const Layer& L : L_) {
         if (L.n != L_[0].n) throw std::runtime_error("nemochonk experts: SAGUARO_NC_EXPERT_TIER needs as many experts in every block");
-        x.layers.push_back({{0, L.off_up, L.up_e, L.up_e}, {0, L.off_down, L.down_e, L.down_e}});
+        x.layers.push_back({{L.file_up, L.off_up, L.up_e, L.up_e}, {L.file_down, L.off_down, L.down_e, L.down_e}});
         r.layer_node.push_back(L.node);
     }
     r.budget = o_.ram_bytes < 0 ? x.total_bytes() + (uint64_t) (x.n_layers() * x.n_expert) * experts::kPage : (uint64_t) o_.ram_bytes;
@@ -500,8 +506,9 @@ void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint
         ++st_.lane_file;
     }
     stage.resize(L.up_e + L.down_e);
-    if (fd_ >= 0 && pread_all(fd_, stage.data(), L.up_e, L.off_up + (uint64_t) e * L.up_e) &&
-        pread_all(fd_, stage.data() + L.up_e, L.down_e, L.off_down + (uint64_t) e * L.down_e)) {
+    const auto fd = [&](int f) { return (size_t) f < fds_.size() ? fds_[(size_t) f] : -1; };
+    if (fd(L.file_up) >= 0 && fd(L.file_down) >= 0 && pread_all(fd(L.file_up), stage.data(), L.up_e, L.off_up + (uint64_t) e * L.up_e) &&
+        pread_all(fd(L.file_down), stage.data() + L.up_e, L.down_e, L.off_down + (uint64_t) e * L.down_e)) {
         *up = stage.data();
         *down = stage.data() + L.up_e;
         return;
