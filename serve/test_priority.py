@@ -45,6 +45,7 @@ import re
 import shutil
 import socket
 import string
+import subprocess
 import sys
 import tempfile
 import threading
@@ -64,6 +65,16 @@ from serve.test_fair import ROOT, ResumingEngine, PausingEngine  # noqa: E402
 
 LONG = "".join(random.Random(600).choices(string.ascii_letters, k=400))     # (no loop: the guard stays out)
 SHORT = "s" * 20
+
+
+def start(script, args, cls=StrataEngine, **kw):
+    """The engine class over a Python script: Windows will not run a script as a program (WinError 193, #73), so the
+    interpreter this suite runs under starts it - the same argv a shebang start gives it on POSIX.  The engine
+    driver itself does not change for this."""
+    real = subprocess.Popen
+    with unittest.mock.patch.object(subprocess, "Popen",
+                                    lambda cmd, **k: real([sys.executable, str(script), *cmd[1:]], **k)):
+        return cls(str(script), args, **kw)
 
 
 def ask(svc, user: str, max_new: int, out: dict, prio: int | None = None, cancel=None, stop_after=None,
@@ -1499,7 +1510,7 @@ class QuietReadsPreempt(Env):
         path = root / "saguaro-quiet-line.py"
         path.write_text(QUIET_READ_ENGINE)
         path.chmod(0o755)
-        engine = StrataEngine(str(path), [str(par)] + (["keepread"] if keep else []))
+        engine = start(path, [str(par)] + (["keepread"] if keep else []))
         try:
             svc = Service(engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
             if engine.multi:
@@ -1599,7 +1610,7 @@ class TheReadKeepDriver(Env):
         path.write_text(INFO_KIND_ENGINE)
         path.chmod(0o755)
         try:
-            return StrataEngine(str(path), [kind, ready])
+            return start(path, [kind, ready])
         finally:
             shutil.rmtree(path.parent, ignore_errors=True)
 
@@ -1869,7 +1880,7 @@ class TheResumeLine(Env):
 
     def test_the_solo_driver_keeps_its_resume_figure(self):
         from serve.server import StrataEngine
-        eng = StrataEngine(str(ROOT / "serve/fake_solo_parity_engine.py"), [])
+        eng = start(ROOT / "serve/fake_solo_parity_engine.py", [])
         try:
             self.assertIsNone(eng.reused)                    # (nothing heard yet: the numberless wording stands)
             [t for t in eng.generate(list(range(30)), 3, {}, threading.Event()) if t is not None]
@@ -1881,8 +1892,8 @@ class TheResumeLine(Env):
 
     def test_the_multi_driver_keeps_its_own_resume_figure(self):
         from serve.server import StrataEngine
-        eng = StrataEngine(str(ROOT / "serve/fake_multi_engine.py"), ["3"],
-                           env=dict(os.environ, FAKE_PARITY_LINES="1"))
+        eng = start(ROOT / "serve/fake_multi_engine.py", ["3"],
+                    env=dict(os.environ, FAKE_PARITY_LINES="1"))
         try:
             self.assertIsNone(eng.reused)                    # (no RESUME heard yet for this thread's request)
             [t for t in eng.generate(list(range(20)), 5, {}, threading.Event()) if t is not None]
@@ -1896,7 +1907,7 @@ class TheResumeLine(Env):
             path = Path(d) / "fake_batch_resume_engine.py"  #  RESUME, BQ) and on the slot's own lines (RHB, BRA,
             path.write_text(BATCH_RESUME_ENGINE)            #  BT/BDONE - PLAN-takeover-dead-code item 2)
             path.chmod(0o755)
-            eng = _qfn_engine_class()(str(path), [], env=dict(os.environ, FAKE_RESUME="42240"))
+            eng = start(path, [], cls=_qfn_engine_class(), env=dict(os.environ, FAKE_RESUME="42240"))
             try:
                 self.assertEqual(eng.reused, 0)              # (the batch driver's per-request reset: 0, not None)
                 seen, said = [], False

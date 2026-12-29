@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import queue
+import subprocess
 import sys
 import threading
 import unittest
@@ -17,6 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -132,7 +134,12 @@ class SeveralConversations(unittest.TestCase):
     not ask gets plain tokens (serve/fake_multi_engine.py writes LP lines only for a GEN with logprobs=)."""
 
     def setUp(self):
-        self.engine = StrataEngine(str(ROOT / "serve/fake_multi_engine.py"), ["2"])
+        # (#73: Windows will not run the script as a program - the interpreter starts it, as the other
+        #  fake-engine tests do; the engine driver does not change for this)
+        real, script = subprocess.Popen, str(ROOT / "serve/fake_multi_engine.py")
+        with mock.patch.object(subprocess, "Popen",
+                               lambda cmd, **k: real([sys.executable, script, *cmd[1:]], **k)):
+            self.engine = StrataEngine(script, ["2"])
 
     def tearDown(self):
         self.engine.close()
