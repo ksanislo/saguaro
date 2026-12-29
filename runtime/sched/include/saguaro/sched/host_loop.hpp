@@ -124,6 +124,9 @@ struct HostConfig {
     // PLAN-session-cap-start-144: the session folder's size limit holds from the start, not from the next save.
     // run()'s first turn runs Store::start_room - the check a write runs (dir_room), once with nothing to write -
     // so files over the limit leave before the first request, in the write's own order and never a chat in use.
+    // PLAN-adopt-room-144: the check waits for the adoptions the server queued at the start (in_moves_), so it
+    // never sheds a file a start-up hand-over is bringing back; the server hands over nothing (or a hand-over
+    // fails) and the check runs at the first turn, as before.
     // host_main sets it; the loops of the tests leave it off (a Rig's folder is its own business).
     bool start_room = false;
 };
@@ -502,7 +505,8 @@ private:
     uint64_t lone_seq_ = 0;
     bool ended_ = false;   // an answer ended since on_ended
     Clock::time_point t_ended_{};
-    bool room_done_ = false;   // run()'s first turn ran the session folder's start check (cfg_.start_room)
+    bool room_done_ = false;   // the session folder's start check ran (cfg_.start_room; run(), once the queued
+                              // adoptions - in_moves_ - are taken in, PLAN-adopt-room-144)
     int64_t starved_part_ = 0;   // > 0: starved rows go before others, for this much each (read_rows)
     bool starved(const Row& r, Clock::time_point now) const { return std::chrono::duration<double>(now - r.t_read).count() >= cfg_.read_starve_s; }
     static bool goes_before(size_t left, size_t lone) { return left * 2 <= lone; }

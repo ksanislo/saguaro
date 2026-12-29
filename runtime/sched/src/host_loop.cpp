@@ -331,11 +331,25 @@ void HostLoop::run() {
     // PLAN-session-cap-start-144: the session folder's size limit holds from the start, not from the next save -
     // the check a write runs, once with nothing to write, on the loop's first turn: after the host said ready,
     // before any request, and never a chat in use (dir_room leaves a busy, a reading or a saving record alone).
-    if (cfg_.start_room && !room_done_) {
-        room_done_ = true;
+    // PLAN-adopt-room-144 (ref/REPORT-int-review4-144 L2): the check waits for the adoptions the server queued
+    // at the start (in_moves_ - the conv_in of serve/host_copies.py's adopt_strays, handed over by
+    // serve/model_host.py's take_in).  Every hand-over in flight is taken in - or fails - before the check
+    // runs, so the check that brings an over-limit folder under its cap never sheds the file a start-up
+    // adoption is bringing back (its adoption then fails with "take in: ..." and the chat is lost).  The
+    // server hands over nothing, or a hand-over fails: the queue is empty and the check runs at the first
+    // turn, as before - an over-limit folder is under its cap soon after the start either way.  A chat taken
+    // in follows the normal rule (oldest first, by its stamp - the adoption marks it used), never a special one.
+    auto start_check = [&] {
+        if (!cfg_.start_room || room_done_) return;
+        {
+            std::unique_lock lk(mu_);
+            if (!in_moves_.empty()) return;   // (a hand-over the server queued is still to be taken in: the check waits)
+            room_done_ = true;
+        }
         std::string why;
         if (!store_.start_room(why)) std::fprintf(stderr, "[host] the session folder at the start: %s\n", why.c_str());
-    }
+    };
+    start_check();
     if (cfg_.watchdog_ms > 0)
         dog = std::make_unique<Watchdog>(Watchdog::Config{
             cfg_.watchdog_ms, cfg_.watchdog_io_ms,
@@ -346,6 +360,7 @@ void HostLoop::run() {
         if (under_way_.empty() && reading_.empty()) beats_.fetch_add(1);   // (else only what finishes counts)
         busy_.store(true);
         const bool worked = step();
+        start_check();   // (PLAN-adopt-room-144: once the last queued hand-over is taken in, the folder's start check runs)
         busy_.store(!under_way_.empty() || !reading_.empty());
         quiet_due = quiet_due || worked;
         std::unique_lock lk(mu_);
