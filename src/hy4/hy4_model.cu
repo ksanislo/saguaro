@@ -6240,7 +6240,14 @@ struct Model::Impl {
             const char* es = std::getenv("SAGUARO_HY4_ENGRAM_SCALES");
             if (pk.has("engram_scales") && !(es && std::atoi(es) == 0)) {
                 const std::string sp0 = pk.str("engram_scales");
-                const std::string sp = !sp0.empty() && sp0[0] == '/' ? sp0 : pk.model_dir + "/" + sp0;
+                // (PLAN-ds4-pack-path-144 step 2: the same fallback as the pack's shards - the model's folder moved,
+                // and hy4.txt's model_dir is stale; the scales file is whole by the table's rows or it is not this
+                // table's.  Nowhere whole: the map's error below names the path the load tried first.)
+                std::string sp = !sp0.empty() && sp0[0] == '/'
+                                     ? sp0
+                                     : maya::core::pack_weights_file(pk.dir, pk.model_dir, sp0,
+                                                                     (uint64_t) tt->n(1) * 2, nullptr);
+                if (sp.empty()) sp = pk.model_dir + "/" + sp0;
                 size_t sz = 0;
                 eg_scale = mm3::os::map_file(sp, sz);
                 if (eg_scale == nullptr || sz < (size_t) tt->n(1) * 2) {

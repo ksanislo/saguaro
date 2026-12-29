@@ -26,28 +26,27 @@ inline std::string pack_parent_folder(const std::string& pack_dir) {
     return d.substr(0, cut);
 }
 
-// Where a pack's file is taken from: model_dir + "/" + file where the named folder holds it whole - `need` bytes at
-// least, the file's last tensor's end in tensors.txt; a short file is no shard, as find_model_on_disk's whole check
-// says (saguaro.py:2719) - else the pack's parent folder's copy by the same rule.  `from` (when given) gets the
-// folder the file was taken from when the named folder lacked it, so the caller says one line which folder was taken.
-// Empty when neither folder holds the file whole; the caller's own error then names the path it tried first.
-// `file` is taken as tensors.txt lists it (a sub-folder path included); an absolute entry is the caller's to keep.
+// Where a pack's file is taken from: model_dir + "/" + file where the named folder has it (a file there is taken
+// as it is - a short one is the load's own to refuse, "outside its file" as mm3's and hy4's say).  Where the named
+// folder has no such file, the pack's parent folder's copy by name and size: `need` bytes at least, the file's last
+// tensor's end in tensors.txt - a short copy is no shard, as find_model_on_disk's whole check says (saguaro.py:2719).
+// `from` (when given) gets the folder the file was taken from when the named folder lacked it, so the caller says
+// one line which folder was taken.  Empty when neither holds the file: the caller's own error then names the path
+// it tried first.  `file` is taken as tensors.txt lists it (a sub-folder path included); an absolute entry is the
+// caller's to keep.
 inline std::string pack_weights_file(const std::string& pack_dir, const std::string& model_dir,
                                      const std::string& file, uint64_t need, std::string* from) {
-    const auto whole = [&](const std::string& dir, std::string& p) {
-        p = dir + "/" + file;
-        std::error_code ec;
-        const uint64_t sz = std::filesystem::file_size(p, ec);
-        return !ec && sz >= need;
-    };
-    std::string p;
-    if (!model_dir.empty() && whole(model_dir, p)) return p;
+    std::error_code ec;
+    const std::string named = model_dir + "/" + file;
+    if (!model_dir.empty() && std::filesystem::is_regular_file(named, ec)) return named;
     const std::string parent = pack_parent_folder(pack_dir);
-    if (!parent.empty() && whole(parent, p)) {
-        if (from != nullptr) *from = parent;
-        return p;
-    }
-    return {};
+    if (parent.empty()) return {};
+    const std::string p = parent + "/" + file;
+    if (!std::filesystem::is_regular_file(p, ec)) return {};
+    const uint64_t sz = std::filesystem::file_size(p, ec);
+    if (ec || sz < need) return {};
+    if (from != nullptr) *from = parent;
+    return p;
 }
 
 }  // namespace maya::core
