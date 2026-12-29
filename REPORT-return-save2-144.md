@@ -170,7 +170,13 @@ authorship are untouched.
   allowed to write on. The rule is as tight as the file's record allows; tightening it would need the file to carry
   the exact reply-start position (a format change). The host's own match/restore semantics carry the same window (a
   tail-gone chat on such a record restores to the point, not the exact reply start) — pre-existing, not changed here.
-  The QFN side has no such window (the file records the checkpoint set the save made).
+  The QFN side's like window existed after all — this line was wrong, corrected in return-save3-144 (F1): a file saved
+  from a pin=N conversation records the pin as its deepest checkpoint (session_deepest_checkpoint's pin rule,
+  conversation_file.cpp:1418-1439), the follow rule read that as the reply's start, and a chat sharing only the pinned
+  opening could take the file over - the cut is indistinguishable from an ordinary recorded pair at read time.  The
+  fix: the appending file records the true reply start in its header's own figure place (reserved[0]), and both
+  session_file_followable and the writer's extension gates read the figure; a file without it (v1/v2, or a v3 written
+  before the fix) is not followed on a part taken.
 - **The fork-failure course changed.** The old "no room for one: the history gives way" (continue in the record,
   write on its file) is now "reads anew" (`take_over`/`create`; the prompt read from 0) — the only course left that
   keeps the record's file untouched. Under sustained memory pressure a not-followable chat now holds and retries like
