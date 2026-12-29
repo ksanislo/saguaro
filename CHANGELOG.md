@@ -194,6 +194,9 @@ Fixed:
 - **NemoChonk reads model files that come in several parts.** The engine took one file only, so unsloth's UD-Q8_K_XL
   (two parts, 58 GB) downloaded whole and then failed to start; it now takes every part of a set, from any part's
   name, and says which one is missing. (#67, thanks to Bg983HjPD992)
+- NemoChonk loads faster when its experts live in RAM: the copies are read in file order on eight threads, and a file
+  too big to stay cached beside them no longer pushes them into swap. A model larger than the cards is split by the part
+  of its experts each card can hold, so the draft layer and the head no longer leave the last card short.
 - **NemoChonk's first word is picked from its own prompt.** With normal sampling (or `logprobs`), 1.4.3 could pick an
   answer's first token from numbers the cards had not finished: a stray token or an empty answer right after a load, and
   the previous request's choice later on.
