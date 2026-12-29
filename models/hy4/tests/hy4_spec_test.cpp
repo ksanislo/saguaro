@@ -897,6 +897,109 @@ int main() {
         CHECK(hf::run_rows(en, sh, rows, toks, lg.data(), true).ok && en.dev_seen);
     }
 
+    // ---- hy4-joined-144: the family's joined pass (SAGUARO_HY4_HOST_JOIN): the switch reads =1 only, and the
+    //  pass runs the step's rows - 1, 2 and 4 chats' - in ONE engine call at their own positions.  A chat that
+    //  leaves mid-answer and a chat that reads beside the joined steps keep their own history: nothing of a joined
+    //  step reaches a conversation that is not in it, and a read's chunks (run_row, one conversation at a time)
+    //  leave the reader's tail and position for the next joined step to build on
+    {
+        CHECK(!hf::join_on());
+        ::setenv("SAGUARO_HY4_HOST_JOIN", "1", 1);
+        CHECK(hf::join_on());
+        ::setenv("SAGUARO_HY4_HOST_JOIN", "0", 1);
+        CHECK(!hf::join_on());
+        ::unsetenv("SAGUARO_HY4_HOST_JOIN");
+        CHECK(!hf::join_on());
+
+        const ::hy4::StateShape sh = [&] {
+            hf::Geometry geo;
+            std::string err;
+            CHECK(hf::read_geometry(cfg.pack, geo, err));
+            return hf::state_shape(geo.pack.g, cfg.max_context);
+        }();
+        const int64_t cells = 64;
+        std::vector<uint8_t> lat(2 * 64 * sh.latent_cell()), pool(2 * 64 * sh.pool_cell()), rings(sh.rings_bytes());
+        std::vector<int32_t> tails[5] = {std::vector<int32_t>(8, -1), std::vector<int32_t>(8, -1),
+                                         std::vector<int32_t>(8, -1), std::vector<int32_t>(8, -1),
+                                         std::vector<int32_t>(8, -1)};
+        std::vector<sm::PartView> base_parts((size_t) hf::kParts);
+        base_parts[hf::kLatent].vram = {lat.data(), lat.size(), cells};
+        base_parts[hf::kPool].vram = {pool.data(), pool.size(), cells};
+        base_parts[hf::kRings].vram = {rings.data(), rings.size(), 0};
+        std::vector<std::vector<sm::PartView>> row_parts(5);   // (kept alive: the rows' views are spans over them)
+        std::vector<sm::SeqView> rows(5);
+        for (int r = 0; r < 5; ++r) {
+            row_parts[r] = base_parts;
+            row_parts[r][hf::kTail].host = {tails[r].data(), 32, 0};
+            rows[r].kv.parts = row_parts[r];
+            rows[r].pos = (int64_t) r * 5;   // (0, 5, 10, 15, 20: each chat's own history length)
+        }
+        FakeEngine en;
+        std::vector<float> lg(5 * 1000);
+        // (4 rows: the step's chats in ONE call, each at its own position, its tail written once)
+        {
+            std::vector<sm::SeqView> step(rows.begin(), rows.begin() + 4);
+            const int32_t toks[4] = {21, 22, 23, 24};
+            CHECK(hf::run_rows(en, sh, step, toks, lg.data()).ok);
+            CHECK(en.row_calls == 1 && en.rows_seen == 4 && en.want_seen == 4);
+            CHECK(en.positions == std::vector<int64_t>({0, 5, 10, 15}));
+            CHECK(tails[0][0] == 21 && tails[1][5] == 22 && tails[2][2] == 23 && tails[3][7] == 24);
+        }
+        // (1 row: a chat alone takes the joined pass too - the window the single-conversation path runs)
+        {
+            rows[0].pos = 1;
+            std::vector<sm::SeqView> step(rows.begin(), rows.begin() + 1);
+            const int32_t toks1[1] = {31};
+            CHECK(hf::run_rows(en, sh, step, toks1, lg.data()).ok);
+            CHECK(en.row_calls == 2 && en.rows_seen == 1 && en.want_seen == 1);
+            CHECK(en.positions == std::vector<int64_t>({1}));
+            CHECK(tails[0][1] == 31);
+        }
+        // (2 rows: two of the four chats step together)
+        {
+            rows[1].pos = 6, rows[3].pos = 16;
+            std::vector<sm::SeqView> step{rows[1], rows[3]};
+            const int32_t toks[2] = {41, 42};
+            CHECK(hf::run_rows(en, sh, step, toks, lg.data()).ok);
+            CHECK(en.row_calls == 3 && en.rows_seen == 2 && en.want_seen == 2);
+            CHECK(en.positions == std::vector<int64_t>({6, 16}));
+            CHECK(tails[1][6] == 41 && tails[3][0] == 42);
+        }
+        // (one leaves in the middle: chat 3's answer ends - the next joined step names the three that go on, and
+        //  nothing of it reaches the one that left: its tail keeps the token it last had and no slot moves)
+        {
+            rows[0].pos = 2, rows[1].pos = 7, rows[2].pos = 11;
+            std::vector<sm::SeqView> step{rows[0], rows[1], rows[2]};
+            const int32_t toks[3] = {51, 52, 53};
+            CHECK(hf::run_rows(en, sh, step, toks, lg.data()).ok);
+            CHECK(en.row_calls == 4 && en.rows_seen == 3 && en.want_seen == 3);
+            CHECK(en.positions == std::vector<int64_t>({2, 7, 11}));
+            CHECK(tails[0][2] == 51 && tails[1][7] == 52 && tails[2][3] == 53);
+            CHECK(tails[3][7] == 24 && tails[3][0] == 42 && tails[3][4] == -1);   // (the left chat's history stands)
+        }
+        // (one in a read: chat 4 reads its prompt in two chunks - run_row, one conversation at a time - between
+        //  the joined steps; its tail holds the read's last 8 tokens, and the next joined step takes it at the
+        //  prompt's end without moving another chat's history)
+        {
+            const std::vector<int32_t> prompt = {200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214};
+            rows[4].pos = 0;
+            CHECK(hf::run_row(en, sh, rows[4], std::span<const int32_t>(prompt).subspan(0, 10), nullptr).ok);
+            CHECK(tails[4][0] == 208 && tails[4][1] == 209 && tails[4][2] == 202 && tails[4][7] == 207);
+            rows[4].pos = 10;
+            CHECK(hf::run_row(en, sh, rows[4], std::span<const int32_t>(prompt).subspan(10, 5), nullptr).ok);
+            CHECK(tails[4][2] == 210 && tails[4][6] == 214 && tails[4][7] == 207);   // (the read's last 8 stand)
+            // (the joined step beside the read: the reader joins at its prompt's end, the three go on)
+            rows[0].pos = 3, rows[1].pos = 8, rows[2].pos = 12, rows[4].pos = 15;
+            std::vector<sm::SeqView> step{rows[0], rows[1], rows[2], rows[4]};
+            const int32_t toks[4] = {61, 62, 63, 64};
+            CHECK(hf::run_rows(en, sh, step, toks, lg.data()).ok);
+            CHECK(en.row_calls == 5 && en.rows_seen == 4 && en.want_seen == 4);
+            CHECK(en.positions == std::vector<int64_t>({3, 8, 12, 15}));
+            CHECK(tails[0][3] == 61 && tails[1][0] == 62 && tails[2][4] == 63 && tails[4][7] == 64);
+            CHECK(tails[3][7] == 24 && tails[3][0] == 42);   // (the left chat: still standing)
+        }
+    }
+
     // ---- unit 4's give-way (SAGUARO_HY4_GIVE_WAY): the switch off by default; the family's half asks the engine
     //  for the one card only and only with it on - another card's ask is 0 and the engine untouched - and the
     //  loop's idle counts the routes (answered(-1): every row fed, no drafts on this path) and moves the experts
