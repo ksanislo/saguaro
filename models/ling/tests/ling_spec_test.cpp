@@ -249,6 +249,18 @@ static void declaration_mtp(const std::string& pack) {
     few_ram.topology.devices[0].vram_bytes = dense + need;
     CHECK(lg::describe_config(few_ram).caps.drafts.size() == 1);
 
+    // (ling-plan-figures-144 step 3) the head card's room is the measured free room too: a card with the room
+    // in its total but not free gets no drafter, and one with it free does
+    sm::ModelConfig free_tight = cfg;
+    free_tight.topology.devices.push_back({});
+    free_tight.topology.devices[0].id = 0;
+    free_tight.topology.devices[0].vram_bytes = 24ull << 30;
+    free_tight.topology.devices[0].vram_free_bytes = dense + need - 1;
+    const sm::ModelSpec tight_free = lg::describe_config(free_tight);
+    CHECK(tight_free.caps.drafts.empty() && has(tight_free.placement->notes[0], "no room for the MTP block"));
+    free_tight.topology.devices[0].vram_free_bytes = dense + need;
+    CHECK(lg::describe_config(free_tight).caps.drafts.size() == 1);
+
     // a pack with no MTP block never drafts, whatever the config asks
     lg::register_ling();
     CHECK(sm::find_family("ling") != nullptr);
@@ -282,10 +294,27 @@ static void declaration(const std::string& pack) {
     uint64_t dense = f.emb + f.head;
     for (const lg::LayerFacts& l : f.layers) dense += l.dense;
     CHECK(d.weight_bytes == dense && d.work_bytes > 0 && d.cache_slots == 5 * NE && d.cache_slot_bytes == expert);
-    CHECK(s.placement->expert_ram_bytes == 5 * NE * expert && s.placement->expert_ram_whole);
+    // (ling-plan-figures-144 step 2) the ask is every expert at its real size - the ceiling; the store's grant
+    // is the experts off the card (grant_expert_ram's out path, whole=false), not the whole ask
+    CHECK(s.placement->expert_ram_bytes == 5 * NE * expert && !s.placement->expert_ram_whole);
     // (unit 3 step 4: the drive's read cache booked as the one figure - the bytes the engine's tier opens with)
     CHECK(s.placement->expert_file_bytes > 0 && s.placement->expert_file_bytes == ::ling::expert_file_bytes(f.max_blob));
     CHECK(d.cache_min_slots == 5 * 4);   // two picks and two more a layer
+
+    // (ling-plan-figures-144 step 1) a slot is the card's average expert, not the largest: the plan books the
+    // slots at avg_slot_bytes and the engine's pool budget is priced with the one figure (ling_host.cu's bind)
+    {
+        lg::Facts ff;
+        ff.c.n_layers = 3, ff.c.n_dense_lead = 1, ff.c.n_expert = 4;
+        ff.layers.resize(3);
+        ff.layers[1].blob = 100, ff.layers[2].blob = 300;   // (the two MoE layers; block 0 is the dense lead)
+        ff.mtp.blob = 200, ff.mtp.present = true;
+        CHECK(lg::avg_slot_bytes(ff, {1, 3}, false) == 200);   // ((100 + 300) x 4) / 8
+        CHECK(lg::avg_slot_bytes(ff, {1, 3}, true) == 200);    // ((100 + 300 + 200) x 4) / 12 (the block's experts ride too)
+        ff.layers[2].blob = 301;
+        CHECK(lg::avg_slot_bytes(ff, {1, 3}, false) == 201);   // (1604 / 8, rounded up)
+        CHECK(lg::avg_slot_bytes(ff, {0, 3}, false) == 201);   // (the dense lead's layer has no experts to price)
+    }
 
     cfg.devices = {2, 5};
     s = lg::describe_config(cfg);
@@ -347,6 +376,14 @@ static void declaration(const std::string& pack) {
     t.topology.devices[0].id = 0, t.topology.devices[0].vram_bytes = 4ull << 30;
     CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 256);
     t.topology.devices[0].vram_bytes = 24ull << 30;
+    CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 2048);
+    // (ling-plan-figures-144 step 3) the measured free room prices the chunk, not the total: a card that is
+    // 24 GiB but has 5 free books a 5 GiB card's chunk - the desktop's room is not the family's to book
+    t.topology.devices[0].vram_free_bytes = 5ull << 30;
+    CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 256);
+    t.topology.devices[0].vram_free_bytes = 12ull << 30;
+    CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 1024);
+    t.topology.devices[0].vram_free_bytes = 0;   // (not known: the total stands, as before)
     CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 2048);
 
     lg::register_ling();

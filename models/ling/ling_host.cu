@@ -174,7 +174,12 @@ public:
             for (const LayerRange& r : shape_.split) o.layer_split.push_back(r.end - r.begin);
             for (size_t i = 0; i < shape_.devices.size(); ++i) {
                 const int64_t slots = i < cfg_.cache_slots.size() ? cfg_.cache_slots[i] : -1;
-                o.host_pool_bytes.push_back(slots < 0 ? -1.0 : (double) slots * (double) f.max_blob);
+                // (ling-plan-figures-144 step 1: the pool's budget is priced at the plan's one slot figure -
+                //  the card's average expert, avg_slot_bytes - not at the largest: the plan booked the slots at
+                //  the average and the engine used to convert them at the largest, taking more slots than the
+                //  plan booked - "12680 of 20480" against the plan's "5825 of 20480")
+                const uint64_t slot = avg_slot_bytes(f, shape_.split[i], shape_.drafter && i + 1 == shape_.devices.size());
+                o.host_pool_bytes.push_back(slots < 0 ? -1.0 : (double) slots * (double) slot);
             }
             if (shape_.drafter) {
                 // (the block's experts are booked in the head card's cache slots: the engine keeps that many of them
