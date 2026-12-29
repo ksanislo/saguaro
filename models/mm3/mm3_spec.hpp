@@ -39,6 +39,10 @@ inline constexpr int kKvFmt = ::mm3::k::kKvI8;
 inline constexpr int64_t kGatherFrom = 32768;   // a context past this may be windowed: gather slots are booked
 inline constexpr int64_t kGatherMost = 2048;    // ... at most this many blocks (the rest read over PCIe)
 inline constexpr uint64_t kPage = 2ull << 20;   // a device allocation's rounding, a shrinking region's granule
+// (mm3-index-elastic-145) The index's cells at the load with the elastic index on (SAGUARO_MM3_INDEX_GROWS): the
+// Store's initial_cells default, min(ctx, this).  The layer split prices the index at these cells, as the old engine's
+// split prices it at el_pos (src/mm3/mm3_model.cu:2380); the region then grows past them with the conversation.
+inline constexpr int64_t kIndexElasticCells = 4096;
 
 // The pack as the engine reads it (its files mapped, not read).
 struct Shape {
@@ -142,15 +146,35 @@ inline uint64_t card_vram(const ModelConfig& cfg, int dev) {
     return 0;
 }
 
+// (mm3-index-elastic-145, SAGUARO_MM3_INDEX_GROWS=1) The sparse attention's index keys grow with the conversation
+// instead of being kept for the whole context: the plan books the index part's card share at the load's cells only
+// (StatePart::grows, host_plan.hpp's card_demand leaves it out of the whole-context guarantee), the experts give way
+// as the region grows (Model::give_way, already wired for this family), and the layer split prices the index at
+// kIndexElasticCells as the old engine's split prices it at el_pos.  Off until measured on a card (ref/RULES.md:7):
+// the index kept for the whole context (Tier::vram, the 1.82 GiB at 131072 of the room audit's section 3) as before.
+inline bool index_grows_on() {
+    const char* e = std::getenv("SAGUARO_MM3_INDEX_GROWS");
+    return e != nullptr && std::atoi(e) == 1;
+}
+
 // The layers over the cards by what each needs against each card's memory (the engine's split_layers); empty + why.
 inline std::vector<Stage> stages_of(const Shape& s, const ModelConfig& cfg, int64_t ctx, std::string& why) {
     const ::mm3::Geo& g = s.g;
     const std::vector<int> devs = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
+    // (mm3-index-elastic-145) with the elastic index on the split prices the index at the load's cells (the old engine's
+    // min(ctx, el_pos), mm3_model.cu:2380), the K/V at the whole context as before; off, the state term below is the
+    // whole-context expression it always was, byte for byte.
+    const bool grows = index_grows_on();
+    const double par = (double) std::max(1, cfg.parallel);
     std::vector<double> w, cap;
-    for (int li = 0; li < g.n_layers; ++li)
+    for (int li = 0; li < g.n_layers; ++li) {
+        const double state = grows
+                                 ? par * ((double) ::mm3::k::kv_bytes(kKvFmt, kKvFmt, (size_t) g.n_kv) * (double) ctx +
+                                          (double) g.ix_dim * 2.0 * (double) std::min<int64_t>(ctx, kIndexElasticCells))
+                                 : par * (double) ctx * (double) kv_layer_bytes(g);
         w.push_back((double) ::mm3::dense_bytes(s.pk, g, li) +
-                    (g.moe[(size_t) li] ? (double) g.n_exp * (double) expert_bytes(s, li) : 0.0) +
-                    (double) std::max(1, cfg.parallel) * (double) ctx * (double) kv_layer_bytes(g));
+                    (g.moe[(size_t) li] ? (double) g.n_exp * (double) expert_bytes(s, li) : 0.0) + state);
+    }
     bool known = true;
     for (int d : devs) known = known && card_vram(cfg, d) > 0;
     for (size_t i = 0; i < devs.size(); ++i) {
@@ -301,7 +325,7 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         pl.devices.push_back(d);
 
         const uint64_t n = (uint64_t) (x.end - x.begin);
-        auto part = [&](const char* name, uint64_t row, Tier tiers = Tier::both) {
+        auto part = [&](const char* name, uint64_t row, Tier tiers = Tier::both, bool grows_part = false) {
             StatePart p;
             p.name = std::string(name) + "." + std::to_string(i);
             p.tiers = tiers;
@@ -309,14 +333,22 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
             p.layers = {x.begin, x.end};
             p.dev = x.dev;
             p.blocks = (int) n;
+            p.grows = grows_part;
             s.state.push_back(p);
         };
         part("k", (uint64_t) g.n_kv * ::mm3::k::kv_code_bytes(kKvFmt));
         part("k_scale", (uint64_t) g.n_kv * ::mm3::k::kv_scale_bytes(kKvFmt));
         part("v", (uint64_t) g.n_kv * ::mm3::k::kv_code_bytes(kKvFmt));
         part("v_scale", (uint64_t) g.n_kv * ::mm3::k::kv_scale_bytes(kKvFmt));
-        part("index", (uint64_t) g.ix_dim * 2, Tier::vram);
+        // (mm3-index-elastic-145) the index keys: with SAGUARO_MM3_INDEX_GROWS=1 a growing part (StatePart::grows) the
+        // plan books at the load's cells only; off, Tier::vram at the whole context as every unit before had it.
+        part("index", (uint64_t) g.ix_dim * 2, Tier::vram, index_grows_on());
     }
+    // (mm3-index-elastic-145: SAGUARO_MM3_INDEX_GROWS=1 - the index keys grow with the conversation; the load's one
+    // line names it, as the dev-logits and DSpark notes do)
+    if (index_grows_on())
+        pl.notes.push_back("the index keys grow with the conversation (SAGUARO_MM3_INDEX_GROWS=1): the plan books the "
+                           "index at the load's cells, not the whole context, and the experts give way as the region grows");
     // (mm3-joined-144 step 4, unit 8: SAGUARO_MM3_DEV_LOGITS=1 - the logits window stays on the head's card (the
     // last stage's, where the head's rows and the draft are); the host puts its window and its picker there and
     // the engine's copy stays card to card.  Off until measured: host memory, the picks on the host, as before.)

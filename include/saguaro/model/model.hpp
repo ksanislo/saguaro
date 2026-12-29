@@ -126,6 +126,12 @@ struct StatePart {
     // The region grows where it is, the runs at PartRegion::stride(), and its addresses serve the next conversation when
     // this one leaves: what a family captured over them stays valid.  (Where the memory cannot: it moves, as others'.)
     bool in_place = false;
+    // A per-cell Tier::vram part that grows with the conversation instead of being kept for the whole context: the plan
+    // does not book its whole-context footprint into the card's guarantee (context not in use costs nothing at the load),
+    // only the growth's transient, and the family's give-way (Model::give_way) lends the room as the region grows - the
+    // full context stays reachable while the card holds the part at the context beside the expert cache's floor.  The
+    // Store already grows such a region (ensure_cells); this only moves the plan's booking off the load's back.
+    bool grows = false;
     // A fixed part that is a ring of `ring` rows a run (`blocks` runs of fixed_bytes / blocks bytes), position p's row at
     // p % ring: of a conversation at position n only the last min(n, ring_live) rows count, and only they are copied for a
     // checkpoint, a park or a file (run by run, the oldest first).  0: the part's bytes are kept whole.

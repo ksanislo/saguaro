@@ -171,7 +171,11 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
             d.kv_bytes_per_token += p.bytes_per_cell;
             full = (uint64_t) window * p.bytes_per_cell;
         } else if (p.bytes_per_cell > 0) {
-            d.device_kv_bytes_per_token[(size_t) i] += p.bytes_per_cell;
+            // (mm3-index-elastic-145) a growing part is not kept for the whole context on the card's back: its
+            // whole-context footprint stays out of the guarantee (context not in use costs nothing at the load), and
+            // only the growth's transient below is booked - the family's give-way lends the room as the region grows.
+            // full is still the context's size, so the transient and the rounding are the ones a growing region needs.
+            if (!p.grows) d.device_kv_bytes_per_token[(size_t) i] += p.bytes_per_cell;
             full = cells * p.bytes_per_cell;
         }
         d.device_must_bytes[(size_t) i] += p.fixed_bytes * R + alloc_slack(full) * R;
