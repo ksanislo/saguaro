@@ -195,7 +195,7 @@ class ExpandIdsTest(unittest.TestCase):
         self.assertEqual(starts, [3, 9])
 
     def test_a_placeholder_outside_its_markers_stays_plain_text(self):
-        # (the legacy path's rule, serve/server.py:7253-7261: the same text inside a message is plain text,
+        # (the legacy path's rule, serve/server.py:7277-7286: the same text inside a message is plain text,
         #  or it took an image's place and the counts no longer matched)
         tok = GlmPictureTok()
         pad, start = tok.special_tokens["<|image|>"], tok.special_tokens["<|begin_of_image|>"]

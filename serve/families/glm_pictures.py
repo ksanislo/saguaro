@@ -38,11 +38,11 @@ this module's budget would leave the tower resizing pictures the server believes
 for whatever job forwards the knob.
 
 The marker: the template writes <|begin_of_image|><|image|><|end_of_image|> (serve/glm5_chat_template.
-jinja:51; the legacy path's pair, serve/server.py:7164-7166) - a picture's span is its placeholder token
+jinja:51; the legacy path's pair, serve/server.py:7187-7189) - a picture's span is its placeholder token
 <|image|>, repeated once per row the tower's answer will carry, between the template's own start and end
-markers (the legacy path's rule, serve/server.py:7253-7261).  Only the placeholder the start marker names is
+markers (the legacy path's rule, serve/server.py:7277-7286).  Only the placeholder the start marker names is
 a picture's: the same text inside a message stays plain text.  Videos: the family reads pictures, not videos
-(serve/server.py's model-host branch refuses one before it gets here, :7090-7091).
+(serve/server.py's model-host branch refuses one before it gets here, :7105-7106).
 
 CPU only; no GPU, no engine, no card.
 """
@@ -55,7 +55,7 @@ from pathlib import Path
 from serve import img1
 from serve.preprocess import Family, Picture, Preprocessor
 
-# the template's markers (serve/glm5_chat_template.jinja:51; serve/server.py:7164-7166's legacy pair)
+# the template's markers (serve/glm5_chat_template.jinja:51; serve/server.py:7187-7189's legacy pair)
 IMAGE_MARK = "<|image|>"
 IMAGE_START = "<|begin_of_image|>"
 
@@ -168,7 +168,7 @@ def expand_ids(svc, ids: list[int], pics: list[Picture],
     every placeholder the start marker names replaced by the picture's span, and each picture's `start` - the
     position of the first image token of its span (IMG1's record; the host splices the tower's rows there).
 
-    The legacy path's rule (serve/server.py:7253-7261): a placeholder is a picture's only where the template
+    The legacy path's rule (serve/server.py:7277-7286): a placeholder is a picture's only where the template
     writes it for one (right after <|begin_of_image|>); the same token inside a message stays plain text (its
     literal spelling), or it took an image's place and the counts no longer matched.  A placeholder the request
     carries no picture for, or more pictures than placeholders: the legacy wording ("the prompt and its images
