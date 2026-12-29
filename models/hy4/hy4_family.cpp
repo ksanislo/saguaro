@@ -44,7 +44,13 @@ ModelSpec describe_config(const ModelConfig& cfg) {
     std::string err;
     if (!read_geometry(cfg.pack, geo, err)) {
         std::fprintf(stderr, "hy4: %s\n", err.c_str());
-        return empty_spec();
+        // the load's own words as the placement's note, so the host reports the error and not
+        // "reports no placement" (card_demand reads the note when no card is named)
+        ModelSpec s = empty_spec();
+        s.placement = Placement{};
+        s.placement->layout = "none";
+        s.placement->notes.push_back("hy4: " + err);
+        return s;
     }
     return describe(geo, cfg);
 }

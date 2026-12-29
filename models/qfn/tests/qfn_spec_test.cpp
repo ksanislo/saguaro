@@ -173,8 +173,9 @@ int main() {
     //   gdn 36 * (128*48*128 + 10240*3) * 4 = 117,669,888; ple_hist 9 * 4*2560*4 = 368,640; indexer_tail 12 * 2048 = 24,576
     check_shape(strata::core::ModelGeometry{}, "Flash-Next", 12288, 384, 1536, 117669888ull, 368640ull, 24576ull);
 
-    // describe() is total: a pack that will not read lands the empty spec (the family's identity, zeros),
-    // and bind() names the error (ARCH 3)
+    // describe() is total: a pack that will not read lands the empty spec (the family's identity, zeros) with
+    // the load's own words as the placement's note, so the host reports the error and not "reports no
+    // placement" (issue #65, #67); bind() still names it
     {
         const sm::ModelSpec e = empty_spec();
         check(e.info.family == kFamily && e.info.architecture == "qwen4exp", "the empty spec carries the identity");
@@ -183,6 +184,9 @@ int main() {
         cfg.pack = "models/qfn/tests/no-such-pack.gguf";
         const sm::ModelSpec s = describe_config(cfg);
         check(s.info.family == kFamily && s.state.empty(), "describe_config lands the empty spec on a bad pack");
+        check(s.placement.has_value() && s.placement->layout == "none" && !s.placement->notes.empty() &&
+                  s.placement->notes[0].find("qfn:") != std::string::npos,
+              "the load's error rides the placement's note, so the host says it and not 'reports no placement'");
         Geometry geo;
         std::string err;
         bool threw = false;

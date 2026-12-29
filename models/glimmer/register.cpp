@@ -11,7 +11,8 @@
 namespace saguaro::model::glimmer {
 
 // describe() is total (ARCH 3: pure, no failure path of its own): a pack that will not load declares
-// the family's shape with zeros (the empty spec); bind() names the error.
+// the family's shape with zeros (the empty spec) and the load's own words as the placement's note, so the
+// host reports the error and not "reports no placement" (card_demand reads the note when no card is named).
 ModelSpec describe_config(const ModelConfig& cfg) {
     try {
         ::glimmer::loader::Pack p = ::glimmer::loader::load_pack(cfg.pack, cfg.mtp_pack, "");   // (the drafter: the config's second file, else dflash-* beside the pack)
@@ -39,8 +40,18 @@ ModelSpec describe_config(const ModelConfig& cfg) {
         const std::vector<GlmMemberBytes> bytes = bind_bytes(cfg, std::move(p), pl, &window_rows);
         s.placement = placement_report(pl, bytes, unit, window_rows);
         return s;
+    } catch (const std::exception& e) {
+        ModelSpec s = empty_spec();
+        s.placement = Placement{};
+        s.placement->layout = "none";
+        s.placement->notes.push_back("glimmer: " + std::string(e.what()));
+        return s;
     } catch (...) {
-        return empty_spec();
+        ModelSpec s = empty_spec();
+        s.placement = Placement{};
+        s.placement->layout = "none";
+        s.placement->notes.push_back("glimmer: the pack could not be read");
+        return s;
     }
 }
 
