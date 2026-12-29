@@ -14,7 +14,7 @@ static void check(bool ok, const char* what) {
 constexpr double GB = 1e9;
 
 struct Mac {
-    double phys = 32 * GB, arena = 10 * GB, full = 10 * GB, other = 16 * GB, least = 3 * GB, now = 0, gpu = 0, counted = 0;
+    double phys = 32 * GB, arena = 10 * GB, full = 10 * GB, other = 16 * GB, least = 3 * GB, now = 0, gpu = 0, counted = 0, chats = 0;
     int level = 0;
     bool known = true;
     double free() const { return phys - other - counted; }   // (counted: the arena as macOS sees it, behind by a second)
@@ -30,6 +30,7 @@ struct Mac {
         o.now_ms = [this] { return now; };
         o.level = [this] { return level; };
         o.gpu_at = [this] { return gpu; };
+        o.chats = [this] { return (uint64_t) chats; };
         o.phys = (uint64_t) phys;
         o.log = [](std::string_view) {};
         return o;
@@ -56,33 +57,43 @@ int main() {
         check(a.short_of((uint64_t) (4 * GB)) == (uint64_t) (1 * GB), "the next chat's part");
         check(a.short_of((uint64_t) (90 * GB)) == (uint64_t) (9 * GB), "never more than the arena holds");
         check(a.give_way((uint64_t) (90 * GB)) == (uint64_t) (6 * GB) && a.give_way(1) == 0, "it stops at its least");
-        m.other = 27 * GB, m.arena = 6 * GB, m.now += 5000, m.see();
+        m.other = 27 * GB, m.arena = 6 * GB, m.chats = 3 * GB, m.now += 5000, m.see();
         check(a.short_of((uint64_t) (0.04 * GB)) == (uint64_t) (0.04 * GB), "macOS short by far more: a small chat asks for its own bytes alone");
         m.known = false;
         check(a.short_of((uint64_t) (90 * GB)) == 0, "no figure from macOS: nothing asked");
     }
-    {   // a new chat's parts, macOS short: one give for all of them, each byte of it once
+    {   // a new chat's parts, macOS short: one give for all of them; a chat that went pays for the next one
         Mac m;
         m.other = 27 * GB, m.arena = 6 * GB, m.see();
         ArenaHost a(m.ops());
         int gives = 0;
-        uint64_t given = 0, parts = 0;
+        const double parts[] = {40.0, 1.25, 5.0, 62.81, 0.28, 0.02, 4.0, 0.12};
+        double one = 0;
+        for (const double mib : parts) one += (double) (uint64_t) (mib * 1048576);
         const auto chat = [&] {
-            for (const double mib : {40.0, 1.25, 5.0, 62.81, 0.28, 0.02, 4.0, 0.12}) {
+            for (const double mib : parts) {
                 const uint64_t n = (uint64_t) (mib * 1048576);
-                parts += n;
-                if (const uint64_t want = a.short_of(n)) ++gives, given += a.give_way(want);
+                if (const uint64_t want = a.short_of(n)) ++gives, (void) a.give_way(want);
+                m.chats += (double) n;
             }
         };
         chat();
-        check(gives == 1 && given == ArenaHost::kGiveLeast && given >= parts, "a new chat's eight parts take one give");
+        check(gives == 1 && 6 * GB - m.arena == (double) ArenaHost::kGiveLeast, "a new chat's eight parts take one give");
         chat();
-        check(gives == 2 && given >= parts, "the next chat right after: its own, nothing counted twice");
-        m.now += ArenaHost::kSeenMs;
-        check(a.short_of(1 << 20) == 1 << 20, "what was left over is not kept for later");
-        const double at = m.arena;
-        m.level = 1, a.post(ask(8e6)), m.now += 1000, m.gpu += 1, a.tick();
-        check(m.arena < at && a.short_of(1 << 20) == 1 << 20, "what macOS asked for is macOS's");
+        check(gives == 1 && 6 * GB - m.arena >= 2 * one, "a second one beside it fits what was given");
+        for (int i = 0; i < 10; ++i) m.now += 5000, m.chats -= one, chat();
+        check(gives == 1, "one goes, one comes: nothing more is asked");
+        for (int i = 0; i < 3; ++i) chat();
+        check(gives == 2, "chats past it: the arena gives again");
+        m.chats -= 3 * one;
+        m.chats -= one, m.other = 8 * GB;
+        for (int i = 0; i < 60; ++i) m.now += 1000, m.gpu += 1, m.see(), a.tick();
+        m.other = 27 * GB, m.see(), m.now += 5000;
+        gives = 0, chat();
+        check(gives == 0 && m.arena == m.full - (double) ArenaHost::kGiveLeast, "the arena grew back, but for the chats' part: nothing is asked");
+        m.now += 5000, m.chats -= one, m.level = 1, a.post(ask(8e6)), m.gpu += 1, a.tick();
+        gives = 0, chat();
+        check(gives == 1, "macOS asked meanwhile: what the chat left is macOS's");
     }
     {   // the chat went: the arena comes back while answers run, and the host's budget books just that
         Mac m;

@@ -429,6 +429,8 @@ void alloc_log(const char* what, size_t n) {
     if (on && n >= (16u << 20)) std::fprintf(stderr, "strata metal runtime: %s %.1f MB (total %.2f GB)\n", what, n / 1e6, t / 1e9);
 }
 
+std::atomic<uint64_t> g_device_bytes{0};
+
 Error new_alloc(void** p, size_t bytes, bool host) {
     Runtime& r = rt();
     const size_t n = bytes ? bytes : 1;
@@ -436,6 +438,7 @@ Error new_alloc(void** p, size_t bytes, bool host) {
     if (!b) return fail(kErrorMemoryAllocation);
     Alloc a{b, b->gpuAddress(), (uint8_t*) b->contents(), n, host};
     alloc_log(host ? "host alloc" : "device alloc", n);
+    if (!host) g_device_bytes += n;
     {
         std::lock_guard<std::mutex> lk(r.mu);
         r.by_gpu[a.gpu] = a;
@@ -457,6 +460,7 @@ Error free_alloc(void* p) {
     std::lock_guard<std::mutex> lk(r.mu);
     MTL::Buffer* b = a->buf;
     const uint64_t g = a->gpu;
+    if (!a->host) g_device_bytes -= a->bytes;
     r.by_cpu.erase((uintptr_t) a->cpu);
     r.by_gpu.erase(g);
     r.rs->removeAllocation(b);
@@ -538,6 +542,7 @@ Error mem_get_info(size_t* free_b, size_t* total_b) {
     return kSuccess;
 }
 uint64_t allocated_bytes() { return rt().dev->currentAllocatedSize(); }
+uint64_t device_alloc_bytes() { return g_device_bytes; }
 uint64_t purged_bytes() {
     Runtime& r = rt();
     std::lock_guard<std::mutex> lk(r.mu);

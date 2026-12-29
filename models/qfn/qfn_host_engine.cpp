@@ -47,6 +47,7 @@
 #include <thread>
 
 #if defined(SAGUARO_GPU_METAL)
+namespace strata::gpu { uint64_t device_alloc_bytes(); }   // (metal/src/gpu/runtime.cpp)
 namespace strata::metal_engine {   // (metal/src/engine/window.cpp)
 bool window_room(double* available, double* keep);
 uint64_t window_arena_given();
@@ -633,6 +634,7 @@ private:
         o.level = [] { const int l = saguaro::mem::mac_pressure_state().level; return l >= 4 ? 2 : l >= 2 ? 1 : 0; };
         o.now_ms = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
         o.gpu_at = [] { return me::window_gpu_at(); };
+        o.chats = [] { return strata::gpu::device_alloc_bytes(); };
         o.held = [](uint64_t) { return (uint64_t) strata::core::give_idle_host_ram().total(); };
         o.phys = saguaro::mem::mac_phys_bytes();
         arena_ = std::make_unique<ArenaHost>(std::move(o), drain);
