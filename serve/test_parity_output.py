@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.server import StrataEngine  # noqa: E402
@@ -22,10 +24,20 @@ from serve.server import StrataEngine  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def start(script, args, **kw):
+    """StrataEngine over a Python script: Windows will not run a script as a program (WinError 193, #73), so the
+    interpreter this suite runs under starts it - the same argv a shebang start gives it on POSIX.  The engine
+    driver itself does not change for this."""
+    real = subprocess.Popen
+    with mock.patch.object(subprocess, "Popen",
+                           lambda cmd, **k: real([sys.executable, str(script), *cmd[1:]], **k)):
+        return StrataEngine(str(script), args, **kw)
+
+
 class MultiLineRouting(unittest.TestCase):
     def setUp(self):
-        self.engine = StrataEngine(str(ROOT / "serve/fake_multi_engine.py"), ["3"],
-                                   env=dict(os.environ, FAKE_PARITY_LINES="1"))
+        self.engine = start(ROOT / "serve/fake_multi_engine.py", ["3"],
+                            env=dict(os.environ, FAKE_PARITY_LINES="1"))
 
     def tearDown(self):
         self.engine.close()
@@ -65,7 +77,7 @@ class MultiLineRouting(unittest.TestCase):
 
 class SoloReader(unittest.TestCase):
     def setUp(self):
-        self.engine = StrataEngine(str(ROOT / "serve/fake_solo_parity_engine.py"), [])
+        self.engine = start(ROOT / "serve/fake_solo_parity_engine.py", [])
 
     def tearDown(self):
         self.engine.close()

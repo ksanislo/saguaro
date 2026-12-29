@@ -30,6 +30,15 @@ from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs
 from serve.test_starting import real_wait_s, req, wait_gone  # noqa: E402
 
 
+def start(script, args, **kw):
+    """StrataEngine over a Python script: Windows will not run a script as a program (WinError 193, #73), so the
+    interpreter this suite runs under starts it - the same argv a shebang start gives it on POSIX.  The engine
+    driver itself does not change for this."""
+    real = subprocess.Popen
+    with mock.patch.object(subprocess, "Popen",
+                           lambda cmd, **k: real([sys.executable, str(script), *cmd[1:]], **k)):
+        return StrataEngine(str(script), args, **kw)
+
 
 def dying_engine(d: Path, code: int, lines) -> Path:
     """An executable that writes `lines` to its log and exits `code` before saying READY (StrataEngine starts it as
@@ -59,7 +68,7 @@ class StrataEngineCrash(unittest.TestCase):
                                         "saguaro fake: experts pinned, cards ready",
                                         "saguaro fake: FATAL: could not allocate 61 GB"])
         with self.assertRaises(EngineStartFailed) as c:
-            StrataEngine(str(eng), [], log=str(self.log))
+            start(eng, [], log=str(self.log))
         self.assertEqual(c.exception.exit_code, 43)
         self.assertIn("exited before it was ready", str(c.exception))
         self.assertEqual(c.exception.lines[-1], "saguaro fake: FATAL: could not allocate 61 GB")
@@ -70,7 +79,7 @@ class StrataEngineCrash(unittest.TestCase):
         script.write_text(f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n", encoding="utf-8")
         script.chmod(0o755)
         with self.assertRaises(EngineStartFailed) as c:
-            StrataEngine(str(script), [], log=str(self.log))
+            start(script, [], log=str(self.log))
         self.assertEqual(c.exception.exit_code, -9)
         self.assertIn("SIGKILL", engine_exit_words(c.exception.exit_code))
 

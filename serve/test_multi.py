@@ -6,12 +6,14 @@ scripted engine (serve/fake_multi_engine.py), and the service's FIFO with n plac
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.server import FairLock, StrataEngine  # noqa: E402
@@ -19,9 +21,19 @@ from serve.server import FairLock, StrataEngine  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def start(script, args, **kw):
+    """StrataEngine over a Python script: Windows will not run a script as a program (WinError 193, #73), so the
+    interpreter this suite runs under starts it - the same argv a shebang start gives it on POSIX.  The engine
+    driver itself does not change for this."""
+    real = subprocess.Popen
+    with mock.patch.object(subprocess, "Popen",
+                           lambda cmd, **k: real([sys.executable, str(script), *cmd[1:]], **k)):
+        return StrataEngine(str(script), args, **kw)
+
+
 class Engine(unittest.TestCase):
     def setUp(self):
-        self.engine = StrataEngine(str(ROOT / "serve/fake_multi_engine.py"), ["3"])
+        self.engine = start(ROOT / "serve/fake_multi_engine.py", ["3"])
 
     def tearDown(self):
         self.engine.close()
@@ -116,7 +128,7 @@ class Interleaved(unittest.TestCase):
         import os
         os.environ["FAKE_MULTI_INTERLEAVE"] = "20"
         try:
-            self.engine = StrataEngine(str(ROOT / "serve/fake_multi_engine.py"), ["3"])
+            self.engine = start(ROOT / "serve/fake_multi_engine.py", ["3"])
         finally:
             del os.environ["FAKE_MULTI_INTERLEAVE"]
 
@@ -271,7 +283,7 @@ class AWedgedRequest(unittest.TestCase):
         self.path = Path(tempfile.mkdtemp()) / "silent-engine.py"
         self.path.write_text(SILENT_ENGINE)
         self.path.chmod(0o755)
-        self.engine = StrataEngine(str(self.path), [])
+        self.engine = start(self.path, [])
 
     def tearDown(self):
         self.srv.REQUEST_QUIET_S, self.srv.DRAIN_S = self.old
@@ -345,7 +357,7 @@ class AStoppedLongPrompt(unittest.TestCase):
         self.path = Path(tempfile.mkdtemp()) / "slow-stop-engine.py"
         self.path.write_text(SLOW_STOP_ENGINE)
         self.path.chmod(0o755)
-        self.engine = StrataEngine(str(self.path), [])
+        self.engine = start(self.path, [])
 
     def tearDown(self):
         self.srv.DRAIN_S = self.old
@@ -368,7 +380,7 @@ class AStoppedLongPrompt(unittest.TestCase):
         self.engine.close()
         self.path.write_text(SLOW_STOP_ENGINE.replace(
             "time.sleep(1.5)", "for _ in range(15):\n        out('PP 1 %d' % len(ids)); time.sleep(0.1)"))
-        self.engine = StrataEngine(str(self.path), [])
+        self.engine = start(self.path, [])
         self.srv.DRAIN_S = 0.3
         said = io.StringIO()
         gen = self.engine.generate([7, 8, 9], 3, {}, threading.Event())
