@@ -40,9 +40,12 @@ public:
     // engine's load_vision failed): the host serves text only.
     vision::Tower* tower() override;
     int read_chunk() const override;
-    // (host-late-prompt-144) the engine's feed() ends at a chunk every device reaches when another request came
-    // (ReadCtx::yield), the chunks read kept; prefill() hands the host's yield flag to the engine's set_yield and
-    // reports the tokens read (Model::fed()), so the host goes on with the read that has the least left.
+    // (host-late-prompt-144) a read gives way to a request that came while it was under way - the host's own
+    // ordering only (reads_yield): the engine's feed() ends at a chunk on the stop flag alone (set_yield, wired
+    // to it at bind); wiring ReadCtx::yield into it was left out on purpose, because the engine's yield can
+    // report fed()=0 when the flag is seen before the first chunk (no Ling ReadFeed "blk > 0" guard) and the
+    // host reads a stopped call with done 0 and no parts as a cancel - the engine's first-chunk guard is the
+    // follow-up that would let a read also end inside a chunk (ds4_runtime.cpp's reads_yield says it all).
     bool reads_yield() const override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
