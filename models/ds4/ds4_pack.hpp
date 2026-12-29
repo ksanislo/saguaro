@@ -341,11 +341,13 @@ inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t v
     return w;
 }
 
-// The card's memory, as the host said it (0: it did not)
+// The card's memory, as the host said it (0: it did not): the measured free room when the host measured it
+// (topology_of's vram_free_bytes - the figure the plan's capacity is, ling-plan-figures-144 step 4; the prompt
+// chunk's buffers are priced off it, the way Ling's are), else the total
 inline uint64_t vram_of(const ModelConfig& cfg) {
     const int dev = cfg.devices.empty() ? 0 : cfg.devices[0];
     for (const auto& f : cfg.topology.devices)
-        if (f.id == dev) return f.vram_bytes;
+        if (f.id == dev) return f.vram_free_bytes ? f.vram_free_bytes : f.vram_bytes;
     return 0;
 }
 
