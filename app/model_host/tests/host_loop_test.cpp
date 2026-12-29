@@ -2743,6 +2743,36 @@ void lone_read_case(bool device) {
     }
 }
 
+// (host-late-prompt-144) A short prompt that arrives while a long read is under way goes ahead of that read's
+// rest: the family says its read ends at a chunk boundary for a waiting request (Model::reads_yield), the host
+// takes the read with the least left first, and the long one carries on from where it stood - it is never read
+// again from the start.  This is the late-prompt ordering the seven families' reads_yield enable.
+void late_prompt_case(bool device) {
+    g_seat = device ? "device seat, a late short prompt" : "host seat, a late short prompt";
+    constexpr int64_t kChunk = 100;
+    Rig r(device, 4, 0, 8, 64, "", (int) kChunk, -1, toy::kContext, nullptr, 2048,
+          [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
+    LanedModel& m = static_cast<LanedModel&>(*r.model);
+    m.yields = true;   // (host-late-prompt-144) the read ends at a chunk boundary for a waiting request
+    const auto long_p = prompt_of(1, 600);
+    r.submit(0, long_p, 5);
+    for (int g = 0; g < 100000 && (int64_t) r.ev.s[0].read.size() < 2; ++g)   // two of the long read's chunks, 200 of 600
+        if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    CHECK(r.ev.s[0].read.size() == 2);
+    r.ev.reads.clear();
+    const auto short_p = prompt_of(2, 50);
+    r.submit(1, short_p, 5);
+    r.run();
+    std::vector<int> order;   // the read calls (not the steps) in the order they landed
+    for (int s : r.ev.reads) if (s >= 0) order.push_back(s);
+    CHECK(!order.empty() && order[0] == 1);   // the short one's read is the next call: it went ahead of the long one's rest
+    CHECK(std::is_sorted(r.ev.s[0].read.begin(), r.ev.s[0].read.end()));   // the long one never starts again
+    CHECK(!r.ev.s[0].read.empty() && r.ev.s[0].read.back() == 600);   // ... and it ends whole
+    CHECK(m.wrong == 0);
+    CHECK(r.ev.s[0].toks == toy::toy_greedy(long_p, 5));
+    CHECK(r.ev.s[1].toks == toy::toy_greedy(short_p, 5));
+}
+
 // A read that is the only work goes on in one long call; with another chat about, the calls are short ones.
 void lone_call_case(bool device) {
     g_seat = device ? "device seat, a lone read's call" : "host seat, a lone read's call";
@@ -4152,6 +4182,8 @@ int main() {
     quit_beside_read_case(true);
     watchdog_rule_case();
     lone_read_case(false);
+    late_prompt_case(false);
+    late_prompt_case(true);
     lone_call_case(false);
     lone_points_case();
     window_points_case(false);

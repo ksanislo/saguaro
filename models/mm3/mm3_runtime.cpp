@@ -237,6 +237,13 @@ public:
     // (the pool is pinned at the load and stays)
     int64_t expert_ram_held() const override { return engine_ ? (int64_t) (engine_->stats().pinned_gb * (double) (1u << 30)) : -1; }
     int read_chunk() const override { return engine_ ? engine_->chunk() : 0; }
+    // (host-late-prompt-144) a read gives way to a request that came while it was under way: the host goes on with
+    // the read that has the least left, so a short late prompt is answered after this chunk instead of waiting for the
+    // whole read.  prefill()'s and the read-beside seat's loops end at an engine-chunk boundary on ReadCtx::yield as
+    // they do on the stop flag (at least one chunk has run by there, so done is never 0).  The engine's chunk is the
+    // family's read_chunk, so a call is usually one forward - the boundary then is the call's end and the host's
+    // ordering carries the fix; a call spanning several chunks (a larger host chunk, or chunk_run set) ends inside it.
+    bool reads_yield() const override { return engine_ != nullptr; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
 
     Status prefill(const SeqView& row, std::span<const int32_t> ids, ReadCtx& ctx) override {
@@ -263,7 +270,9 @@ public:
         std::string err;
         const size_t n = ids.size(), step = (size_t) std::max(1, engine_->chunk());
         for (size_t a = 0; a < n; a += step) {
-            if (a > 0 && stop_ != nullptr && stop_->load()) {
+            // (host-late-prompt-144) the stop flag quits, ReadCtx::yield (another request came) gives way - at an
+            // engine-chunk boundary, the chunks done standing (a > 0: at least one has run, so done is never 0).
+            if (a > 0 && ((stop_ != nullptr && stop_->load()) || (ctx.yield && ctx.yield->load(std::memory_order_relaxed)))) {
                 Status s;
                 s.stopped = true;
                 s.done = (int64_t) a;
@@ -640,7 +649,10 @@ private:
             }
         const size_t n = rd_ids_.size(), step = (size_t) std::max(1, engine_->chunk());
         for (size_t a = 0; a < n; a += step) {
-            if (a > 0 && stop_ != nullptr && stop_->load()) {
+            // (host-late-prompt-144) the stop flag quits, ReadCtx::yield (another request came) gives way - at an
+            // engine-chunk boundary, the chunks done standing (a > 0: at least one has run, so done is never 0).
+            if (a > 0 && ((stop_ != nullptr && stop_->load()) ||
+                          (rd_ctx_->yield && rd_ctx_->yield->load(std::memory_order_relaxed)))) {
                 Status s;
                 s.stopped = true;
                 s.done = (int64_t) a;

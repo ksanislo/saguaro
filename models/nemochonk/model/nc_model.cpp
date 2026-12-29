@@ -2618,8 +2618,13 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
             ++passes_;
             if (done + (size_t) n == chunk.size() && ctx.logits && ctx.logits->rows)
                 head_into(f(S_H, 0) + (size_t) (n - 1) * geo_.E, const_cast<float*>(ctx.logits->rows), 1);
-            if (stop_flag_ && stop_flag_->load() && done + (size_t) n < chunk.size())
-                return sm::Status{true, "", true, (int64_t) (done + (size_t) n)};   // (quit between passes: the passes done stand)
+            // (host-late-prompt-144) the stop flag quits between passes; ReadCtx::yield (another request came, the
+            // family's reads_yield) ends the call here too, the passes done standing - the host goes on with the read
+            // that has the least left.  A pass is the smallest block (a whole pass over the streamed experts), so the
+            // call ends at a pass's end, never inside one; at least one pass has run by here, so done is never 0.
+            if (done + (size_t) n < chunk.size() &&
+                ((stop_flag_ && stop_flag_->load()) || (ctx.yield && ctx.yield->load(std::memory_order_relaxed))))
+                return sm::Status{true, "", true, (int64_t) (done + (size_t) n)};
         }
         // beside chats that decode the host sizes the next chunk by this call's time: the passes end within it
         if (std::exchange(stepped_, false)) dev::event_host_wait(pass_ev_[(passes_ - 1) % kReadPasses]);

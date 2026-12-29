@@ -43,6 +43,13 @@ public:
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
     int read_chunk() const override;
+    // (host-late-prompt-144) a read gives way to a request that came while it was under way: the host goes on with
+    // the read that has the least left, so a short late prompt is answered after this chunk instead of waiting for the
+    // whole read.  Only the host's ordering: a chunk's prompt-path kernels are not interrupted (glm_prefill.cu:4654,
+    // "a running kernel is not interrupted"), so the chunk - the engine's smallest block, a whole pass over the
+    // experts it streams - runs to its end and the read ends at the call's end; ReadCtx::yield has no block inside the
+    // chunk to end at.  Cutting the chunk smaller is the engine's (the plan's "do not cut it smaller").
+    bool reads_yield() const override { return true; }
 
 private:
     struct Impl;
