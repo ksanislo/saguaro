@@ -1976,7 +1976,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             l.n_res = nr;
             tp_placed_so_far[(size_t) il] += nr;
             budget -= (double) nr * (double) l.blob;
-            total_experts += (size_t) c.n_expert;
+            // (total_experts stands at its init above - the MoE layers' experts, counted once.  It used to grow
+            // by n_expert per layer here too, so the start-plan line double-counted them - "12680 of 40960"
+            // where the plan said 20480 - and the CPU lane / offload reading of it below saw experts off the
+            // card that were not (ling-plan-figures-144 step 1))
             if (elastic_kv_) continue;   // (the pool regions are laid out granule-aligned just below)
             l.vram_pool_off = gpu_vram_used[(size_t) gi];
             gpu_vram_used[(size_t) gi] += (size_t) nr * l.blob;

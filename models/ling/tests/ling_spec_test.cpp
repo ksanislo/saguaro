@@ -287,6 +287,21 @@ static void declaration(const std::string& pack) {
     CHECK(s.placement->expert_file_bytes > 0 && s.placement->expert_file_bytes == ::ling::expert_file_bytes(f.max_blob));
     CHECK(d.cache_min_slots == 5 * 4);   // two picks and two more a layer
 
+    // (ling-plan-figures-144 step 1) a slot is the card's average expert, not the largest: the plan books the
+    // slots at avg_slot_bytes and the engine's pool budget is priced with the one figure (ling_host.cu's bind)
+    {
+        lg::Facts ff;
+        ff.c.n_layers = 3, ff.c.n_dense_lead = 1, ff.c.n_expert = 4;
+        ff.layers.resize(3);
+        ff.layers[1].blob = 100, ff.layers[2].blob = 300;   // (the two MoE layers; block 0 is the dense lead)
+        ff.mtp.blob = 200, ff.mtp.present = true;
+        CHECK(lg::avg_slot_bytes(ff, {1, 3}, false) == 200);   // ((100 + 300) x 4) / 8
+        CHECK(lg::avg_slot_bytes(ff, {1, 3}, true) == 200);    // ((100 + 300 + 200) x 4) / 12 (the block's experts ride too)
+        ff.layers[2].blob = 301;
+        CHECK(lg::avg_slot_bytes(ff, {1, 3}, false) == 201);   // (1604 / 8, rounded up)
+        CHECK(lg::avg_slot_bytes(ff, {0, 3}, false) == 201);   // (the dense lead's layer has no experts to price)
+    }
+
     cfg.devices = {2, 5};
     s = lg::describe_config(cfg);
     CHECK(s.placement->layout == "layer-split" && s.placement->devices.size() == 2 && s.placement->logits_dev == 5);
