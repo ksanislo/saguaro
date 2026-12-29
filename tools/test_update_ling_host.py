@@ -218,6 +218,12 @@ class UpdateBuildsTheLingHost(unittest.TestCase):
         self.assertEqual(inst.calls[0][1], ["saguaro-ling", "saguaro-model"])
         self.assertTrue(inst.host.is_file() and LING.carries_ling(inst.host))
         self.assertTrue(any("engine rebuilt" in x for x in oks), oks)
+        # (the line names THIS install's family: the host is rebuilt because Ling's config rides with it - the
+        #  Qwen wording is Qwen's alone)
+        line = [x for x in says if "rebuilding it from a clean build dir" in x]
+        self.assertEqual(len(line), 1, says)
+        self.assertIn("the model host this family's engine rides with", line[0])
+        self.assertNotIn("Qwen", line[0])
 
     def test_a_failed_build_leaves_ling_on_saguaro_ling_not_a_server_that_cannot_start(self):
         """(step 2, second half: a failed build of the host.  The update ends non-zero with the engine and the
