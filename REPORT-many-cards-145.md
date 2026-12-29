@@ -52,7 +52,7 @@ never mapped to card 0 (step 2).
 - 8 = 2 kinds x 4: proportional_split weights by VRAM (families/qfn.py:535); equal_group groups by rounded
   GB and takes the larger count's kind, ties keeping the PC's (larger-first) order (families/qfn.py:448-457).
 - The words today, 5-16 cards: the refusal above. Step 4 lifts the cap to 16 with "more than four cards are
-  planned but not measured by us" beside it.
+  planned but not measured by us" beside it (section 4).
 
 **GLM (glm)** - engine saguaro-glm (families/glm.py:15).
 - The setup: the generic picker (saguaro.py:2074-2151): `--gpus` 1..16, each number once, every number a card
@@ -269,9 +269,40 @@ New module tools/test_many_cards.py (fake PCs only - no GPU, no engine, no netwo
 Not covered here, they need a GPU (listed for the volunteers in section 5): the engines' own C++ split_search
 timing and the hosts' placements (the P7 planners - glm, DS4, MM3, NemoChonk have no Python-side planner to ask;
 MM3's tp group shapes are the engine's own, mm3_tp.cu:608-655, cited in section 1).  The two Qwens' setup cap of
-four is step 4's business; today's capped answers stay pinned in tools/test_setup_qwen4.py (Qwen4Gpus) and
-tools/test_setup_qfn.py (QfnGpus), which this module does not touch.
+four was step 4's business: this module's QwenCap class pins the lifted answers (below), and the capped answers
+that tools/test_setup_qwen4.py (Qwen4Gpus) and tools/test_setup_qfn.py (QfnGpus) used to pin are updated with it.
 
-## 4. Step 4 - the two Qwens' cap (pending)
+## 4. Step 4 - the two Qwens' cap of four, lifted to what the engine takes
+
+Step 3 showed nothing against it (every planner lays out 6, 8 and 16 cards, the searches are quick), so the
+setup's cap of four is lifted to the engine's reach - 16, the one figure above all (saguaro.py:188 MAX_GPUS,
+glm_model.hpp:136 kMaxParts, the two workspace tables step 2 raised):
+
+- families/qfn.py:113-116 - new MAX_SPLIT = 16 (the cards the engine's layer split runs on in one process);
+  MAX_GROUP stays 4, the measured equal-group size (the live configs: MEASURED_SPLITS, families/qfn.py:136).
+  best_gpus takes up to MAX_SPLIT equal cards now (families/qfn.py:637); plan()'s "no cards were named" line
+  names the new reach and says more than four are planned but not measured by us (families/qfn.py:688-690).
+- families/qwen4.py:63-64 - MAX_SPLIT = QF.MAX_SPLIT; max_cards returns it (families/qwen4.py:289-292), so
+  fit's and default_context's card slices (families/qwen4.py:272, 356) price every card up to the reach; the
+  docs table's dense fallback follows (families/qwen4.py:692 - no output change: no HARDWARE entry lists more
+  than four cards).
+- saguaro.py:2086-2092 - the --gpus refusal for qfn and qwen4 names up to 16 and lists the cards past it
+  ("GPU 16 are past the 16 the split runs on"), saying more than four are planned but not measured by us;
+  choose_qfn_gpus (saguaro.py:2179-2196) and choose_qwen4_gpus (saguaro.py:2198-2218) take every suitable card
+  up to MAX_SPLIT, best first, and their intro lines carry the same words; the stale "up to four" docstrings at
+  saguaro.py:600-602, 14760-14764 and 15577-15579 say the new reach.
+- Kept at exactly four, on purpose: MEASURED_SPLITS (families/qfn.py:136) and layer_split's measured gate
+  (families/qfn.py:524-532 - four "16 GB" sm_75 cards take the live configs' own splits; every other count,
+  five and seven included, takes proportional_split, whose invariants step 3 tests over 2..16).
+- Uneven counts: five and seven equal cards now go through both Qwens' pickers and take every card (the QwenCap
+  tests below); the pair/group models' uneven layouts were checked in step 3 (Hy4 5 and 7: the engine's own
+  split, fits; MM3's and DS4's group shapes are the engines'/setup's own, cited in section 1).
+
+Tests (one at a time, CPU-only): tools.test_many_cards 35 OK - the five new QwenCap tests: both Qwens' pickers
+take 5, 6, 7, 8 and 16 equal cards, --gpus 0,1,2,3,4 is accepted now, 17 cards refused naming GPU 16 and the
+"planned but not measured by us" words; best_gpus/max_cards reach 16 while MAX_GROUP stays 4.  tools.test_setup_qwen4
+133 OK (its three pins updated: max_cards == MAX_SPLIT, six cards all taken, five named cards accepted and 17
+refused).  tools.test_setup_qfn 241 OK (the "up to 4 GPUs" pin is now "up to 16 GPUs" with the not-measured
+words; five cards accepted).  tools.test_setup_all_gpus 4 OK (the 4-card boxes' answers unchanged).
 
 ## 5. Step 5 - what only a real machine can answer (pending)

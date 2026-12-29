@@ -60,6 +60,8 @@ RESERVE_GIB = QF.RESERVE_GIB
 RAM_SPARE_GB = QF.RAM_SPARE_GB
 RAM_SYSTEM_GIB = QF.RAM_SYSTEM_GIB
 MAX_GROUP = QF.MAX_GROUP
+MAX_SPLIT = QF.MAX_SPLIT                         # the engine's layer-split reach (many-cards-145): more than
+                                                 # MAX_GROUP are planned but not measured by us
 # The least RAM the engine runs in (--resident-budget-gib 0.01: every expert read from the disk), measured on mortar
 # (RX 9070 XT, 12-06; tools/card_tests/lowmem_sim.sh, logs plans/q1/shared-mode-134/LOWMEM-SIM.md ROUND 3): a memory limit of N
 # GiB for the whole engine, a context FILLED to ~62K / ~250K tokens (a needle read back), a 200-token answer, then a 1 GiB
@@ -285,8 +287,9 @@ def default_context(key: str, cards: list, quant: str | None = None,
 
 
 def max_cards(key: str) -> int:
-    """The compiled engine splits its layers across up to MAX_GROUP cards (the layer split)."""
-    return MAX_GROUP
+    """The compiled engine splits its layers across up to MAX_SPLIT cards (the layer split's reach: the engines'
+    16 - many-cards-145; more than MAX_GROUP are planned but not measured by us)."""
+    return MAX_SPLIT
 
 
 def print_path(exe, gguf, env=None) -> dict:
@@ -340,7 +343,7 @@ def peer_group(cards: list, numa_of) -> list:
 
 def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int | None = None,
         gguf: Path | None = None, vision: bool = False, grow: bool = True) -> dict:
-    """Where `key`'s `quant` runs on these cards (VRAM in GB each, up to MAX_GROUP of them, layers split) and RAM:
+    """Where `key`'s `quant` runs on these cards (VRAM in GB each, up to MAX_SPLIT of them, layers split) and RAM:
     {"runs": bool, "where": "vram" | "ram" | "ssd" | None, "why": one plain line, "weights_gib", "per_card_gib"}.
     "vram": everything on the cards; "ram": the experts that do not fit in a pinned RAM tier; "ssd": some read from
     the SSD as they route (slow); None: it cannot run here (the line says why)."""
@@ -686,7 +689,7 @@ def table() -> str:
             cells = []
             for h in cols:
                 hw = HARDWARE[h]
-                cards = hw["cards"][:hw.get("peer", MAX_GROUP)] if m["kind"] != "moe" else hw["cards"]
+                cards = hw["cards"][:hw.get("peer", MAX_SPLIT)] if m["kind"] != "moe" else hw["cards"]
                 f = fit(key, q, cards, hw["ram"], hw["backend"])
                 cells.append(mark[f["where"]] if f["runs"] else ("no engine" if hw["backend"] == "metal" else "-"))
             eg = engram_gib(key, q) * GIB / 1e9
