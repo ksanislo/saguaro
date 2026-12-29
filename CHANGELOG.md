@@ -191,6 +191,10 @@ Fixed:
   drafts alone on a Tesla P40 - 38.9 against 74.6 tokens/s (Maro-Valenday). `--setup --draft dmtp` says so in one
   sentence and drafts with the MTP block; existing configs with `--draft dmtp` keep starting with the MTP drafts;
   the engine's code stays. (#72, thanks to Maro-Valenday)
+- **A downloaded model file is read before the config is written.** The setup reads the file's header with the
+  family's own check - NemoChonk's loader's own refusals (a split file, another architecture) and Inkling 2's
+  `.strata` pack header - so a file that cannot start is reported in words, with the setup's exit code not 0,
+  instead of after a 20-60 GB download and a failed start. (#67, #70; thanks to Bg983HjPD992)
 
 The model host's saved chats:
 
