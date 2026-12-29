@@ -54,6 +54,8 @@ struct HostConfig {
     bool fixed_draft = false;   // verify every draft; else the step's width follows acceptance and cost (draft_width.hpp)
     sample::WindowPicker* picker = nullptr;   // picks on the head's card (the caller's; null: every row on the host)
     bool check_picks = false;   // tests: the host picks every row too, a difference is logged and counted
+    bool profile_steps = false;   // (ling-step-144 step 2) one line per step: the loop's verify / picks / keep /
+                              // loop / every ms, beside the engine's and the family's (SAGUARO_LING_STEP_PROFILE)
     int lanes = 0;           // steps under way at once, at most the model's lanes() (0: those)
     int group_min = 4;       // ... each with this many chats at least: on two T4 pairs one step over 6 chats beats two over 3
                              // (103 against 95 tok/s); at 4 and at 8 chats both ways are level
