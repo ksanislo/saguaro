@@ -18463,10 +18463,10 @@ def nemochonk_header_check(files: list, models: list) -> None:
         except Exception as e:                             # noqa: BLE001 - a cut or foreign file raises anything
             fail(f"{f.name}: not a whole GGUF file the engine's loader could read ({e})",
                  f"let the download finish, or delete the file and run {ME} --setup again")
-        count, no = g.metadata.get("split.count", 1), g.metadata.get("split.no", 0)
+        count, no = (v if isinstance(v, int) else -1 for v in (g.metadata.get("split.count", 1), g.metadata.get("split.no", 0)))
         want = (len(models), models.index(f.name)) if f.name in models else (1, 0)
-        if (max(count, 1), no) != want:
-            fail(f"{f.name}: the file says it is part {no + 1} of {max(count, 1)}, the engine expects part "
+        if (count, no) != want:
+            fail(f"{f.name}: the file says it is part {no + 1} of {count}, the engine expects part "
                  f"{want[1] + 1} of {want[0]} here",
                  f"delete the file and run {ME} --setup again")
         if f.name in models and no == 0:

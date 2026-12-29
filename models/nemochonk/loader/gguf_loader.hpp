@@ -1064,9 +1064,10 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
     std::vector<const maya::TensorInfo*> ts;
     for (int i = 0; i <= (int) L.more.size(); ++i)
         for (const auto& t : L.shard(i).tensors()) ts.push_back(&t);
-    if (const auto* tc = f.get("split.tensors.count"); !L.more.empty() && tc && tc->is_num() && tc->u != ts.size())
-        throw std::runtime_error("the parts of " + path + " hold " + std::to_string(ts.size()) + " tensors, the first says " +
-                                 std::to_string(tc->u));
+    for (int i = 0; !L.more.empty() && i <= (int) L.more.size(); ++i)
+        if (const auto* tc = L.shard(i).get("split.tensors.count"); tc && tc->is_num() && tc->u != ts.size())
+            throw std::runtime_error("the parts of " + path + " hold " + std::to_string(ts.size()) + " tensors, " + L.paths[i] +
+                                     " says " + std::to_string(tc->u));
     bool any_orig = false, any_blk = false;
     for (const auto* tp : ts) {
         const maya::TensorInfo& t = *tp;

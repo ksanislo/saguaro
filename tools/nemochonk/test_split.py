@@ -15,8 +15,9 @@ from tools.nemochonk.gguf import Reader, Writer  # noqa: E402
 RUN = FIXTURES = None
 
 
-def cut(src: pathlib.Path, out: pathlib.Path, names: list) -> list:
-    """src's tensors over len(names) parts in `out`; names[i]: part i's tensor names."""
+def cut(src: pathlib.Path, out: pathlib.Path, names: list, count_in_2=None) -> list:
+    """src's tensors over len(names) parts in `out`; names[i]: part i's tensor names (count_in_2: the tensor count
+    part 2 names, when it is another model's)."""
     r = Reader(src)
     paths = []
     for i, part in enumerate(names):
@@ -26,7 +27,7 @@ def cut(src: pathlib.Path, out: pathlib.Path, names: list) -> list:
                 w.add(k, v, tn)
         w.add("split.no", i, "u16")
         w.add("split.count", len(names), "u16")
-        w.add("split.tensors.count", len(r.tensors), "i32")
+        w.add("split.tensors.count", count_in_2 if i == 1 and count_in_2 else len(r.tensors), "i32")
         for n in part:
             t = r.tensors[n]
             w.add_tensor(n, t.shape, t.type_name, r.loader(n))
@@ -68,6 +69,24 @@ class Split(unittest.TestCase):
         r, _ = self.run_pack(self.parts[0])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("part 3 of 3 is missing", r.stderr)
+
+    def test_the_drafter_in_a_file_of_its_own(self):          # (UD-Q8_K_XL as published: the parts + an MTP file)
+        trunk, mtp = FIXTURES / "tiny-mx.trunk.gguf", FIXTURES / "tiny-mx.mtp.blk.gguf"
+        names = list(Reader(trunk).tensors)
+        parts = cut(trunk, self.dir, [[], names[::2], names[1::2]])
+        r, want = self.run_pack(trunk, "--mtp", str(mtp))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r, got = self.run_pack(parts[1], "--mtp", str(mtp))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(want)
+        self.assertEqual(got, want)
+
+    def test_another_models_part(self):
+        names = list(Reader(self.single).tensors)
+        parts = cut(self.single, self.dir, [[], names[::2], names[1::2]], count_in_2=7)
+        r, _ = self.run_pack(parts[0])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("-00002-of-00003.gguf says 7", r.stderr)
 
     def test_a_part_in_anothers_place(self):
         self.parts[1].write_bytes(self.parts[2].read_bytes())
