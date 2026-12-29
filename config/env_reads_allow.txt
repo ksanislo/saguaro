@@ -2218,6 +2218,7 @@ src/kernels/cuda/glmd_dec.cu	SAGUARO_GLMD_MLA_DEC_RDNA
 src/kernels/cuda/shared_expert.cu	SAGUARO_DEC_BATCH
 src/ling/ling_main.cu	SAGUARO_LING_READ_PIECE
 src/ling/ling_main.cu	SAGUARO_LING_RESTORE_BG
+src/ling/ling_model.cu	SAGUARO_HOST_EXPERT_PAGES
 src/ling/ling_model.cu	SAGUARO_HY4_CREW_SPIN_MS
 src/ling/ling_model.cu	SAGUARO_LING_GIVE_BACK
 src/ling/ling_model.cu	SAGUARO_LING_STEP_PROFILE

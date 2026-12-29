@@ -19,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ling {
@@ -75,6 +76,56 @@ inline uint64_t expert_file_bytes(uint64_t max_blob) {
     return (uint64_t) kExpertCacheSlots * ((max_blob + experts::kPage - 1) / experts::kPage * experts::kPage);
 }
 
+// Serving a layer whose cold experts outnumber the drive cache's slots, in parts: `entries` split so that each
+// part's COLD experts - those `is_cold` marks, i.e. the ones not in the RAM store that TieredSource::begin must hold in the cache - number at most `slots`, and every token's entries stay
+// in ONE part.  Keeping a token whole is what makes the parts bit-identical to a single call with every expert in
+// memory: hy4::cpu_experts (and par::cpu_experts_parity) zero the output and add each token's weighted rows in
+// their entries' order, so a token summed within one part sees exactly the entries, and the order, it would have
+// seen in one call.  Returns each part's entry indices into `entries`, parts in order, every index exactly once.
+// A token whose own cold experts exceed `slots` forms a part on its own (it cannot be served any smaller).
+// Pure - the caller reads, computes and releases part by part; tests/ling_expert_tier_test drives it without a card.
+template <class Entry>
+inline std::vector<std::vector<size_t>> split_cold_parts(
+        const std::vector<Entry>& entries, const std::function<bool(int)>& is_cold, int64_t slots) {
+    std::vector<std::vector<size_t>> parts;
+    if (entries.empty()) return parts;
+    // The tokens in first-appearance order, each with its entry indices in order.
+    std::vector<std::vector<size_t>> by_token;
+    std::unordered_map<int, size_t> tok_of;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const int t = entries[i].t;
+        const auto it = tok_of.find(t);
+        if (it == tok_of.end()) {
+            tok_of[t] = by_token.size();
+            by_token.push_back({i});
+        } else {
+            by_token[it->second].push_back(i);
+        }
+    }
+    std::vector<int> part_cold;   // the part being built: its cold experts, deduplicated, in first-seen order
+    std::vector<size_t> cur;      // the part's entry indices
+    for (const auto& grp : by_token) {
+        std::vector<int> grp_cold;   // the token group's cold experts, deduplicated
+        for (size_t idx : grp) {
+            const int e = entries[idx].e;
+            if (is_cold(e) && std::find(grp_cold.begin(), grp_cold.end(), e) == grp_cold.end()) grp_cold.push_back(e);
+        }
+        int64_t union_size = (int64_t) part_cold.size();
+        for (int e : grp_cold)
+            if (std::find(part_cold.begin(), part_cold.end(), e) == part_cold.end()) ++union_size;
+        if (!cur.empty() && union_size > slots) {   // the group does not fit: the part is full, start the next
+            parts.push_back(std::move(cur));
+            cur.clear();
+            part_cold.clear();
+        }
+        for (size_t idx : grp) cur.push_back(idx);
+        for (int e : grp_cold)
+            if (std::find(part_cold.begin(), part_cold.end(), e) == part_cold.end()) part_cold.push_back(e);
+    }
+    if (!cur.empty()) parts.push_back(std::move(cur));
+    return parts;
+}
+
 // The expert pool's slot mechanics, host side (unit 3 step 3): what a give-way and a take-back do to one
 // layer's tables (Layer::h_slot / Layer::h_owner / Layer::n_res) - the engine's PoolMover (ling_model.cu) and
 // tests/ling_expert_tier_test.cpp both ride on these, so the decision and the tables move together.
@@ -128,16 +179,17 @@ public:
     // conversations come first).  `free_ram`: the RAM that can still be taken (the host's book when it has one).
     // `ledger`: the host's ledger, for the bytes' note (null: nothing is noted).  `room`: what the store may
     // take now - the host's expert_room() when it has one (the conversations' promises less what they hold);
-    // ~0: no limit.  False with the reason; the tier is then closed and holds nothing.
+    // ~0: no limit.  `pages`: the drive is read through the page cache (keep_pages).  False with the reason; the tier is then closed and holds nothing.
     bool open(const experts::ExpertLayout& layout, const std::vector<experts::RamStore::Pair>& ranked,
               uint64_t ram_budget, uint64_t cache_bytes, const std::vector<int>& layer_node,
               const std::function<uint64_t()>& free_ram, int lane_threads, std::string& err,
               saguaro::mem::Ledger* ledger = nullptr, uint64_t room = ~uint64_t{0},
-              saguaro::mem::Backend* pins = nullptr) {
+              saguaro::mem::Backend* pins = nullptr, bool pages = false) {
         close();
         experts::FileOptions f;
         f.cache_bytes = cache_bytes;
         f.threads = std::max(2, lane_threads);
+        f.keep_pages = pages;
         f.wait_ms = 10000;
         experts::RamOptions r;
         r.budget = ram_budget;
@@ -181,6 +233,13 @@ public:
         std::memcpy(dst, b.blobs[0].p, (size_t) b.blobs[0].bytes);
         if (ram != nullptr) *ram = b.blobs[0].from == experts::Tier::Ram;
         return true;
+    }
+
+    // Many experts of one layer at once, each into its own place: the store's copies copied, the drive's in one bulk
+    // read past the cache (a prompt read's staging: one after the other the drive serves a fraction of its rate).
+    bool read_many(int64_t layer, const int32_t* ids, uint8_t* const* dst, size_t n, std::string& err) {
+        const std::vector<int32_t> layers(n, (int32_t) layer);
+        return src_->copy_many(layers.data(), ids, dst, n, err);
     }
 
     // The lane's way: n experts of one layer held in one Batch - their places stay until the Batch is released,

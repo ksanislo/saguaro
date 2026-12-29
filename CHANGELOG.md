@@ -117,6 +117,8 @@ Fixed:
 - **A chat that comes back without its last answer's thinking saves only what is new.** The first save after a restart or
   a parked chat's return wrote the whole conversation again (hundreds of MB on a long chat). A chat that only shares
   the opening with a saved one still gets a file of its own; on the model host only while the memory has room for a copy.
+- Ling on a PC whose RAM does not hold the model: no more "needs N experts from the drive at once" errors, and what stays on
+  the drive is read through the system's file cache while free RAM holds it (a 30K prompt 19-20 s, was 40-53 s, with 14 GB on an RX 9070 XT).
 - A cancelled chat ends before the next part of another chat's long read, not after it (up to 21 s on a Tesla P40).
 - **Inkling 2 on a 16 GB AMD card no longer runs out of GPU memory when the first question is a long one**: the read asks
   for its work memory first, and the least used experts make room. 1.4.3 has the same fault.
