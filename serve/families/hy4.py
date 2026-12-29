@@ -9,8 +9,11 @@ module is Hy4's own tables and reading of them.  to_host() gives the model-host 
 starts: every engine option the config makes is either the host's (a key of the model-host config), the engine's
 own (an environment variable the Hy4 engine reads wherever it runs), the host's own way (a note beside it), or
 refused by name - never dropped in silence.  The Hy4 family's host side is models/hy4 over src/hy4's engine
-(docs/design/HY4-ON-HOST.md, unit 1): one card, one conversation at a time - several cards, the drafters, the
-pictures and K/V streaming are refused by name until their units land.
+(docs/design/HY4-ON-HOST.md, unit 1): one card, one conversation at a time - several cards, the drafters and K/V
+streaming are refused by name until their units land.  The pack's own vision tower serves pictures (unit 7,
+hy4-pictures-144): --vision is the host's way (a note - the tower loads when the pack has one), and a request's
+pictures ride the server's picture step (serve/families/hy4_pictures.py) to the host's seat over the engine's
+tower (models/hy4/hy4_tower.cpp).
 
 CPU only; no GPU, no engine, no card.
 """
@@ -61,10 +64,10 @@ REFUSED = {
     "--draft-trial": "a drafter's trial; the model host serves no Hy4 drafters yet",
     "--cpu-threads": "the host's engine takes the PC's cores for its lane",
     "--room-report": "a bench flag; the host serves requests",
-    "--images": "a one-shot flag; the model host serves no Hy4 pictures yet",
-    "--encode-image": "a one-shot flag; the model host serves no Hy4 pictures yet",
-    "--size": "a one-shot flag; the model host serves no Hy4 pictures yet",
-    "--dump-image": "a one-shot flag; the model host serves no Hy4 pictures yet",
+    "--images": "a one-shot flag; the model host's requests carry their own pictures",
+    "--encode-image": "a one-shot flag; the model host's requests carry their own pictures",
+    "--size": "a one-shot flag; the model host's requests carry their own pictures",
+    "--dump-image": "a one-shot flag; the model host's requests carry their own pictures",
     "--ids": "a one-shot flag; the server's requests carry their own prompts",
     "--gen": "a one-shot flag; the server's requests carry their own max_new",
     "--chunks": "a bench flag; the host serves requests",
@@ -88,15 +91,18 @@ IGNORED_ENV = frozenset({"SAGUARO_HY4_VISION_F16", "SAGUARO_HY4_SLOT_DIR", "SAGU
 
 class Hy4Port(host_port.Port):
     """Hy4's reading of the shared shape (host_port.Port): one card and one conversation at a time (the family's
-    bind() refuses more), no drafters, no pictures, and the packed folder the family reads (not the GGUF)."""
+    bind() refuses more), no drafters, the pack's own vision tower serving pictures (unit 7), and the packed folder
+    the family reads (not the GGUF)."""
 
     def translate(self, cfg: dict, opts: dict, env: dict, var, way: list) -> tuple[dict, list]:
         vis = self.take(opts, "--vision")
         if vis is not None:
-            if str(vis).lower() == "off":
-                way.append("--vision off: the model host serves no Hy4 pictures yet")
+            if str(vis).lower() == "on":
+                way.append("--vision on: the model host serves the pack's own vision tower")
             else:
-                self.refuse("--vision on is not served by the model host: its pictures are a later unit (unit 7)")
+                way.append("--vision off: the model host loads the pack's vision tower when the pack has one "
+                           "(a picture's room is lent from the prompt buffers while one is read); --vision off is "
+                           "not a host key - placement only, the answers the same")
         tp = self.take(opts, "--tp")
         if tp is not None:
             if str(tp) == "1" or str(tp).lower() == "auto":

@@ -847,38 +847,9 @@ struct Vision::Impl {
 Vision::Vision() : p(new Impl) {}
 Vision::~Vision() = default;
 
-bool Vision::in_pack(const Pack& pk) { return pk.has("vision.dim") && pk.get("v.patch_embd.weight") != nullptr; }
+bool Vision::in_pack(const Pack& pk) { return vision_in_pack(pk); }
 
-bool Vision::geometry(const Pack& pk, VisionGeo& g, std::string& err) {
-    g.dim = (int) pk.num("vision.dim", 1152);
-    g.heads = (int) pk.num("vision.heads", 16);
-    g.hd = g.heads > 0 ? g.dim / g.heads : 0;
-    g.ff = (int) pk.num("vision.ff", 4304);
-    g.layers = (int) pk.num("vision.layers", 27);
-    g.patch = (int) pk.num("vision.patch", 16);
-    g.merge = (int) pk.num("vision.merge", 2);
-    g.grid = (int) pk.num("vision.grid", 128);
-    g.out_dim = (int) pk.num("vision.out_dim", 3072);
-    g.eps = (float) pk.num("vision.eps", 1e-5);
-    g.min_pixels = (int) pk.num("vision.min_pixels", 4096);
-    g.max_pixels = (int) pk.num("vision.max_pixels", 4194304);
-    g.image_token = (int) pk.num("vision.image_token", -1);
-    g.image_start = (int) pk.num("vision.image_start", -1);
-    g.image_end = (int) pk.num("vision.image_end", -1);
-    for (const char* k : {"vision.mean", "vision.std"}) {
-        std::stringstream ss(pk.str(k, "0.5,0.5,0.5"));
-        float* dst = std::strcmp(k, "vision.mean") == 0 ? g.mean : g.stdv;
-        std::string x;
-        for (int i = 0; i < 3 && std::getline(ss, x, ','); ++i) dst[i] = std::strtof(x.c_str(), nullptr);
-    }
-    if (g.heads < 1 || g.dim % g.heads || g.merge != 2 || g.patch < 1 || g.grid < 2 || g.out_dim != pk.g.n_embd ||
-        g.image_token < 0 || g.image_start < 0 || g.image_end < 0 || g.max_pixels < g.factor() * g.factor() ||
-        g.stdv[0] == 0 || g.stdv[1] == 0 || g.stdv[2] == 0) {
-        err = "vision: a geometry in hy4.txt saguaro-hy4 does not run";
-        return false;
-    }
-    return true;
-}
+bool Vision::geometry(const Pack& pk, VisionGeo& g, std::string& err) { return vision_geometry(pk, g, err); }
 
 size_t Vision::room_for(const VisionGeo& g) {
     const size_t N = Impl::max_patches(g);

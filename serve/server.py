@@ -88,7 +88,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import ds4_pictures, glimmer, glm_pictures, ik2_vision, ling_pictures, mistral5, mm3_pictures, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's, Ling's and GLM's picture facts)
+from serve.families import ds4_pictures, glimmer, glm_pictures, hy4_pictures, ik2_vision, ling_pictures, mistral5, mm3_pictures, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's, Ling's and GLM's picture facts)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -102,14 +102,14 @@ HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loa
 # name (Service.prompt's host-pictures-141 branch): a family that is not here is refused with its own name,
 # never served by another family's module - the MiniMax-M3.1 fall-through that mm3-pictures-144 fixed.  Glimmer
 # keeps its template's step (its videos ride the family's own prepare_videos); an engine that names no family
-# at all keeps NemoChonk's, as before.  DeepSeek (ds4-pictures-144) and Hy4 (hy4-pictures-144) are other jobs':
-# when their modules land, their family names ("ds4", "hy4") go here.
+# at all keeps NemoChonk's, as before.  DeepSeek's and Hy4's towers are the pack's own, in the host.
 FAMILY_PICTURES = {
     "qfn": qwen4,
     "ling": ling_pictures,
     "mm3": mm3_pictures,
     "glm": glm_pictures,
     "ds4": ds4_pictures,
+    "hy4": hy4_pictures,
     "ik2": ik2_vision,
     "nemochonk": nemochonk,
     "glimmer": glimmer,
