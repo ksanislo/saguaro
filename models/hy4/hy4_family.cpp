@@ -171,6 +171,10 @@ Status Hy4Family::bind(const BindInput&) {
     if (rows_on())
         std::fprintf(stderr, "hy4: the decode step's rows run in one window over the conversations' memory each "
                              "(SAGUARO_HY4_ROWS=1)\n");
+    if (join_on())
+        std::fprintf(stderr, "hy4: the joined pass is on (SAGUARO_HY4_HOST_JOIN=1): a step's rows - several chats' - "
+                             "run in one window over the conversations' memory each, a chat alone the same path at its "
+                             "full speed\n");
     // (unit 6) the drafter: the engine's draft behind the host's seat, when the gate passed (mm3's Mm3Drafter's
     // shape, mm3_runtime.cpp:41).  The mark rides SeqView::mark - the Store keeps it through parks and saves (QFN's
     // RoPE level rides the same slot, qfn_host_engine.cpp) - and the book carries the conversation's tokens for the
@@ -181,7 +185,7 @@ Status Hy4Family::bind(const BindInput&) {
         std::fprintf(stderr, "hy4: the MTP block drafts: up to %d drafts a row (--draft %d asked), hring and the block's "
                              "rows a conversation's parts on card %d\n",
                      x.engine->draft_default(), x.cfg.draft, x.cfg.devices[0]);
-        if (rows_on())
+        if (rows_on() || join_on())
             std::fprintf(stderr, "hy4: with the drafter on the step's rows run one after the other (the batched window's "
                                  "store would write several conversations' states into one hring)\n");
     }
@@ -276,13 +280,14 @@ Status Hy4Family::decode(const Step& step, StepOut& out) {
     }
     if (W != 1)
         return Status::fail("hy4: a step of width " + std::to_string(W) + " needs the drafter (none here)");
-    if (rows_on()) {
-        // (unit 3: the step's rows in one window over the conversations' memory each - the engine's forward_rows.
-        //  One chat alone keeps its full speed: one row is the window the single-conversation path runs, the same
-        //  kernels in the same order.)
+    if (rows_on() || join_on()) {
+        // (unit 3 + hy4-joined-144: the step's rows in one window over the conversations' memory each - the engine's
+        //  forward_rows, the family's joined pass as the other host families run it.  One chat alone keeps its full
+        //  speed: one row is the window the single-conversation path runs, the same kernels in the same order.)
         return run_rows(*p_->engine, p_->shape, step.rows, step.tokens, lg, dev);
     }
-    // (the rows one after the other: the same answers as alone, no gain from the company - SAGUARO_HY4_ROWS=1)
+    // (the rows one after the other: the same answers as alone, no gain from the company - the joined pass off,
+    //  SAGUARO_HY4_ROWS=1 and SAGUARO_HY4_HOST_JOIN=1 both unset)
     for (size_t r = 0; r < step.rows.size(); ++r) {
         const Status rs = run_row(*p_->engine, p_->shape, step.rows[r], step.tokens.subspan(r, 1),
                                   lg + r * (size_t) p_->geo.pack.g.n_vocab, dev);
