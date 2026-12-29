@@ -1324,15 +1324,27 @@ struct Ws {
     }
 };
 
-Ws& ws() {
-    static thread_local Ws w[8];   // [device]: the cards a layer split can run on in one process
+// The current device's workspace, or nullptr when the device is past the table: the caller fails clean
+// (many-cards-145 item 2 - the table is 16, the cards a layer split can run on in one process, as saguaro.py's
+// MAX_GPUS and the engine's other per-device tables; a device past it is refused by name, once per thread,
+// never mapped to card 0's workspace).
+Ws* ws() {
+    static thread_local Ws w[16];   // [device]: the cards a layer split can run on in one process
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();
         dev = 0;
     }
-    if (dev < 0 || dev >= 8) dev = 0;
-    return w[dev];
+    if (dev < 0 || dev >= 16) {
+        static thread_local bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "saguaro-model: CUDA%d is past the 16-device workspace table - the run is refused "
+                                 "(name at most 16 cards, --devices)\n", dev);
+        }
+        return nullptr;
+    }
+    return &w[dev];
 }
 
 #if !defined(__HIPCC__)
@@ -1420,7 +1432,9 @@ bool gdp_chunk_prefill(float* state, const float* q, const float* k, const float
 #if !defined(__HIPCC__)
     if (tier == GdpChunkTier::Wmma && !wmma_optin(dev)) return false;   // the card refuses the opt-in: no-op
 #endif
-    Ws& w = ws();
+    Ws* wp = ws();
+    if (!wp) return false;   // the device is past the workspace table: refused by name (ws() said), no launch
+    Ws& w = *wp;
     const size_t chunks_total = (size_t) ((T + kGdpChunkCH - 1) / kGdpChunkCH);
     const size_t seg_chunks = chunks_total < (size_t) shape.seg ? chunks_total : (size_t) shape.seg;
     if (!w.ensure(seg_chunks * (size_t) rh_total, tier)) return false;
@@ -1510,7 +1524,9 @@ size_t gdp_chunk_ws_bytes(int64_t T, int64_t rows_h, GdpChunkTier tier) {
 }
 bool gdp_chunk_ws_reserve(int64_t T, int64_t rows_h, GdpChunkTier tier) {
     const size_t n = ws_slots(T, rows_h);
-    return n == 0 || gdp_chunk_tile_max(tier) == 0 || ws().ensure(n, tier);
+    if (n == 0 || gdp_chunk_tile_max(tier) == 0) return true;
+    Ws* w = ws();   // (the device past the table: ws() refused it by name - the reserve fails, the launch does too)
+    return w != nullptr && w->ensure(n, tier);
 }
 
 }  // namespace nemochonk::kernels
