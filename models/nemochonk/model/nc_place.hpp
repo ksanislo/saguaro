@@ -422,7 +422,8 @@ inline std::vector<int> cut_by_bytes(const NcCosts& c, const std::vector<uint64_
 // Expert parallel over a pair: the first card's part of the pair's expert bytes E that leaves both cards the same
 // room (over_* = a card's other bytes less its room), within limits that keep both cards computing.
 inline double ep_part(double over_a, double over_b, double E) {
-    return E > 0 ? std::min(0.65, std::max(0.35, 0.5 + (over_b - over_a) / (2 * E))) : 0.5;
+    const double held = std::min(E, -(over_a + over_b));   // (experts that do not all fit: each card's share by its room)
+    return held > 0 ? std::min(0.65, std::max(0.35, 0.5 + (over_b - over_a) / (2 * held))) : 0.5;
 }
 
 // The cut by each card's WHOLE need (the host's route: `balance` carries each block's state at the serving
@@ -480,6 +481,9 @@ inline std::vector<int> cut_by_need(const NcCosts& c, const std::vector<uint64_t
     auto FS = [&](int f, int e) { return far_sl[(size_t) e] - far_sl[(size_t) f]; };
     auto X = [&](int f, int e) { return ex_acc[(size_t) e] - ex_acc[(size_t) f]; };
     auto tail_on = [&](int card) { return card == n - 1 ? tail : 0.0; };
+    // Experts past the room are served from RAM: a card short of room counts by the part of its experts it cannot hold
+    // (1e12 = all of them), not by bytes - else what must stay on a card (the draft layer, the head) hardly weighs.
+    auto short_of = [](double need, double experts) { return need > 0 ? 1e12 * (need / experts) : need; };
     auto extra_on = [&](int card) { return card < (int) extra.size() ? (double) extra[(size_t) card] : 0.0; };
     // the units the DP fills: a split pair's two cards priced together (each books the other's far rows), else
     // one card on its own
@@ -525,8 +529,8 @@ inline std::vector<int> cut_by_need(const NcCosts& c, const std::vector<uint64_t
                         const double E = X(f, e);
                         if (!(E > 0)) return 0.0;
                         const double o0 = *n0 - X(f, m), o1 = *n1 - X(m, e), pa = ep_part(o0, o1, E);
-                        *n0 = o0 + pa * E;
-                        *n1 = o1 + (1 - pa) * E;
+                        *n0 = short_of(o0 + pa * E, pa * E);
+                        *n1 = short_of(o1 + (1 - pa) * E, (1 - pa) * E);
                         return std::abs(o0 - o1);
                     };
                     if (X(f, e) > 0) {
@@ -585,6 +589,10 @@ inline void lane_plan(NcPlacement& p, const std::vector<int>& cpus_per_node) {
         ln->stages.push_back(s);
     }
 }
+
+// What a card holds beside its blocks, state and experts, roughly: the walk's buffers and kernel scratch (~2 GiB) and
+// the stream stage (~1.1 GiB). placement_report prices them exactly; the cut and a pair's shares only weigh them.
+constexpr uint64_t kCardFixed = 3300ull << 20;
 
 struct NcPlaceOpts {
     std::vector<uint64_t> rooms;       // per card of the plan (exec's order), the bytes it may hold; empty: VRAM
@@ -914,6 +922,7 @@ inline std::string place_config(const saguaro::model::ModelConfig& cfg, const Nc
     else return "no NemoChonk layout '" + lay + "' (single, layer-split, tp, tp-stages, exec)";
     NcPlaceOpts o;
     o.balance = balance;
+    if (c.ep && !balance.empty()) o.extra.assign(devs.size(), kCardFixed);
     std::string why = place(c, plan, topo, o, out);
     if (why.empty()) ep_parts(c, topo, balance, out);
     return why;
@@ -1000,7 +1009,7 @@ inline void ep_parts(const NcCosts& c, const ex::TopologyFacts& topo, const std:
     if (!c.ep || balance.empty()) return;
     auto over = [&](int s) {
         const NcStage& st = p->stages[(size_t) s];
-        double o = (double) stage_need(*p, c, s).dense;
+        double o = (double) (stage_need(*p, c, s).dense + kCardFixed);
         for (const NcBlockCost& b : c.blocks) {
             const int at = b.mtp ? p->n_trunk : b.block;
             if (p->stage_of_block(at) != s) continue;
