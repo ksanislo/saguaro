@@ -5,7 +5,7 @@
 // compile error, not a silent one.  The API's contracts live in mm.hpp.  The host-side scratch lives
 // here too (the Q8_0 codes + scales and the pre-rounded activations, per card per host thread):
 // mm.cu carries no runtime calls, so the off-card device test compiles the kernels without them.
-// The kernels only the launchers call - the tiled F32 / BF16 form and the decode GEMVs' row
+// The kernels only the launchers call - the decode GEMVs' row
 // templates (PLAN-nc-speed-mmvq) - are defined here too (the dsa_launch.cu shape): a __global__
 // template the launcher instantiates must have its definition in the launching translation unit.
 #include "nemochonk/kernels/mm.hpp"
@@ -16,6 +16,8 @@
 #include "nemochonk/kernels/scratch_moves.hpp"
 
 #include "mm_body.inc"
+
+#include "saguaro/kernels/wide_gemv.cuh"
 
 #include <cuda_runtime.h>
 
@@ -103,37 +105,6 @@ Q8Scratch* q8_scratch(size_t n) {
         s.n = n;
     }
     return &s;
-}
-
-// the pre-rounded activations, a grow-only buffer per (thread, card) - mm's calls on one stream are ordered
-float* round_scratch(size_t n) {
-    struct Buf {
-        float* p = nullptr;
-        size_t n = 0;
-        ~Buf() {
-            if (p) cudaFree(p);
-        }
-    };
-    static thread_local Buf b[16];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    Buf& s = b[dev];
-    if (s.n < n) {
-        ++scratch_moves();
-        if (s.p) cudaFree(s.p);
-        s.p = nullptr;
-        s.n = 0;
-        if (cudaMalloc(reinterpret_cast<void**>(&s.p), n * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
-            s.p = nullptr;
-            return nullptr;
-        }
-        s.n = n;
-    }
-    return s.p;
 }
 
 // ---- the kernels only these launchers call (the dsa_launch.cu shape: defined in the launching TU -
@@ -242,50 +213,6 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
 #pragma unroll
     for (int r = 0; r < kQR; ++r)
         if (r < nr) y[(r0 + r) * out_dim + o] = acc[r];
-}
-
-constexpr int kTileO = 128, kTileK = 32;
-
-/// The tiled form of mm_kernel, the same numbers: a block owns 128 outputs x TR rows, stages a 32-wide k slab
-/// of the W rows (dequantised exactly as mm_deq does) and of the pre-rounded activations in shared - the W
-/// reads coalesced, each W element used for TR rows - and each thread keeps one output's TR double sums,
-/// accumulated over k in ascending order: mm_dot's op order, so the result is bit-identical to mm_kernel's.
-template <int TR>
-__global__ void __launch_bounds__(kTileO) mm_tiled_kernel(const char* W, int wtype, const float* xr, float* y,
-                                                          int64_t rows, int64_t out_dim, int64_t in_dim, int64_t rb) {
-    __shared__ double ws[kTileO][kTileK + 1];   // staged as doubles: one double FMA a product in the loop
-    __shared__ double xs[TR][kTileK];
-    const int tid = threadIdx.x;
-    const int64_t o0 = (int64_t) blockIdx.x * kTileO, r0 = (int64_t) blockIdx.y * TR;
-    const int64_t o = o0 + tid;
-    double acc[TR];
-#pragma unroll
-    for (int r = 0; r < TR; ++r) acc[r] = 0.0;
-    const MmWeight wt = (MmWeight) wtype;
-    for (int64_t k0 = 0; k0 < in_dim; k0 += kTileK) {
-        const int kn = in_dim - k0 < kTileK ? (int) (in_dim - k0) : kTileK;
-        __syncthreads();
-        for (int e = tid; e < kTileO * kTileK; e += kTileO) {   // k fastest: a W row's slab is contiguous
-            const int oo = e / kTileK, kk = e % kTileK;
-            float w = 0.0f;
-            if (o0 + oo < out_dim && kk < kn) w = mm_deq(W + (o0 + oo) * rb, wt, (size_t) (k0 + kk));
-            ws[oo][kk] = (double) w;
-        }
-        for (int e = tid; e < TR * kTileK; e += kTileO) {
-            const int rr = e / kTileK, kk = e % kTileK;
-            xs[rr][kk] = (r0 + rr < rows && kk < kn) ? (double) xr[(r0 + rr) * in_dim + k0 + kk] : 0.0;
-        }
-        __syncthreads();
-        for (int kk = 0; kk < kn; ++kk) {
-            const double w = ws[tid][kk];
-#pragma unroll
-            for (int r = 0; r < TR; ++r) acc[r] += w * xs[r][kk];
-        }
-    }
-    if (o >= out_dim) return;
-#pragma unroll
-    for (int r = 0; r < TR; ++r)
-        if (r0 + r < rows) y[(r0 + r) * out_dim + o] = (float) acc[r];
 }
 
 // the decode GEMV (QFN's MMVQ shape): a warp an output row, 4 lanes a 32-block, dp4a on the activations' Q8_0
@@ -461,8 +388,8 @@ void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t
     }
     const int64_t n = (int64_t) rows * (int64_t) out_dim;
     const int64_t rb = (int64_t) mm_row_bytes(w, in_dim);
-    // the activations rounded once (mm_act_at's values: the rounding is per element / per 32-block), then the
-    // tiled dot; without the scratch the per-thread form (the same bits, ~20x slower)
+    // Q8_0: the activations rounded once (per 32-block), then the tiled dot; without the scratch the per-thread
+    // form (~20x slower)
     if (w == MmWeight::Q8_0) {
         // fused: the GEMV rounds x itself (kernels/nc_fuse.hpp)
         if (rows <= (size_t) kGvRows && (rb & 1) == 0 && ((uintptr_t) W & 1) == 0 && fuse_quant_on()) {
@@ -524,30 +451,16 @@ void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t
             return;
         }
     }
-    const float* xr = x;
-    if (act != MmAct::None) {
-        float* sc = round_scratch(rows * in_dim);
-        if (sc) {
-            mm_round_act(x, sc, rows, in_dim, act, stream);
-            xr = sc;
-        }
+    // F32 / BF16: the shared wide product.  BF16's rounding of x is left out - it only loses bits here.
+    if ((w == MmWeight::BF16 || w == MmWeight::F32) &&
+        maya::kernels::wide_gemv(w == MmWeight::BF16, W, x, y, (int64_t) in_dim, (int64_t) out_dim, (int64_t) rows,
+                                 (cudaStream_t) stream)) {
+        check("mm");
+        sync("mm", stream);
+        return;
     }
-    if (xr != x || act == MmAct::None) {
-        const unsigned gx = (unsigned) ((out_dim + kTileO - 1) / kTileO);
-        cudaStream_t cs = (cudaStream_t) stream;
-        if (rows >= 16)
-            mm_tiled_kernel<16><<<dim3(gx, (unsigned) ((rows + 15) / 16)), kTileO, 0, cs>>>(
-                (const char*) W, (int) w, xr, y, (int64_t) rows, (int64_t) out_dim, (int64_t) in_dim, rb);
-        else if (rows >= 4)
-            mm_tiled_kernel<4><<<dim3(gx, (unsigned) ((rows + 3) / 4)), kTileO, 0, cs>>>(
-                (const char*) W, (int) w, xr, y, (int64_t) rows, (int64_t) out_dim, (int64_t) in_dim, rb);
-        else
-            mm_tiled_kernel<1><<<dim3(gx, (unsigned) rows), kTileO, 0, cs>>>(
-                (const char*) W, (int) w, xr, y, (int64_t) rows, (int64_t) out_dim, (int64_t) in_dim, rb);
-    } else {
-        mm_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
-            (const char*) W, (int) w, x, y, n, (int64_t) out_dim, (int64_t) in_dim, rb, (int) act);
-    }
+    mm_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
+        (const char*) W, (int) w, x, y, n, (int64_t) out_dim, (int64_t) in_dim, rb, (int) act);
     check("mm");
     sync("mm", stream);
 }
@@ -606,7 +519,7 @@ void ffn_dense(const void* Wup, MmWeight wup, const void* Wdown, MmWeight wdown,
     mm(Wdown, wdown, scratch, y, rows, E, H, stream);
 }
 
-size_t mm_scratch_bytes(size_t n) { return n + n / 32 * sizeof(float) + n * sizeof(float); }
-bool mm_scratch_reserve(size_t n) { return n == 0 || (q8_scratch(n) && round_scratch(n)); }
+size_t mm_scratch_bytes(size_t n) { return n + n / 32 * sizeof(float); }
+bool mm_scratch_reserve(size_t n) { return n == 0 || q8_scratch(n) != nullptr; }
 
 }  // namespace nemochonk::kernels

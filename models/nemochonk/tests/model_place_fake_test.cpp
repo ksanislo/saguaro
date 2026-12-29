@@ -821,7 +821,7 @@ int main() {
             }
             ResidencyOpts ro;
             ro.vram_experts = -1, ro.ram_experts = 0;
-            X.build(ro, "");
+            X.build(ro, {});
             auto n_ep = [&] {
                 int n = 0;
                 for (size_t li = 0; li < X.n_layers(); ++li) n += X.ep((int) li);
