@@ -26,7 +26,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 import saguaro as maya  # noqa: E402  (the menu's home)
 
-SMALL = {"gpus": [{"index": 0, "vram_gb": 4.0}]}    # (4 GiB VRAM + 40 GiB RAM = 44 GiB: UD-Q8_K_XL is over)
+SMALL = {"gpus": [{"index": 0, "vram_gb": 4.0}]}    # (4 GiB VRAM + 40 GiB RAM = 44 GiB: MXFP4 is over)
 BIG = {"gpus": [{"index": 0, "vram_gb": 64.0}]}
 
 
@@ -149,15 +149,27 @@ class TestGeometryHold(MenuCase):
 class TestNemochonkMenu(MenuCase):
     """choose_nemochonk_pack: the first screen, \"more published files\", the fit warn + confirm."""
 
-    def test_first_screen_more_and_the_fit_confirm(self):
-        self.script("more published files", "UD-Q8_K_XL")
-        got = maya.choose_nemochonk_pack(fake_args(), {}, "nano", SMALL)
-        self.assertEqual(got, "ud_q8_k_xl")
+    def test_first_screen_more_and_the_rows(self):
+        # (issue #67: UD-Q8_K_XL is off the menu - its two shards cannot start on the one-shard loader - so the
+        #  "more published files" screen carries the two single-file UD packs only)
+        self.script("more published files", "UD-Q2_K_XL")
+        got = maya.choose_nemochonk_pack(fake_args(), {}, "nano", BIG)
+        self.assertEqual(got, "ud_q2_k_xl")
         self.assertEqual(self.screens[0], ["Q2_K", "MXFP4", "more published files", "all files"])
-        self.assertEqual(self.screens[1], ["UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q8_K_XL", "all files"])
-        self.assertTrue(any("bigger than this PC's memory" in w for w in self.warns), self.warns)
-        self.assertTrue(self.asks)
-        self.assertEqual(self.asks[0][1], "n")                          # (the confirm's default is "n": back to the menu)
+        self.assertEqual(self.screens[1], ["UD-Q2_K_XL", "UD-Q3_K_XL", "all files"])
+        self.assertEqual(self.warns, [])
+        self.assertEqual(self.asks, [])
+
+    def test_a_split_pack_is_off_the_menu_and_refused_before_a_download(self):
+        # (issue #67: the menu never shows UD-Q8_K_XL, and naming it past the menu stops with the refusal's
+        #  words - not after a 58 GB download that cannot start)
+        self.script()
+        maya.choose_nemochonk_pack(fake_args(), {}, "nano", BIG)
+        self.assertNotIn("UD-Q8_K_XL", [lab for screen in self.screens for lab in screen])
+        with self.assertRaises(SystemExit):
+            maya.nemochonk_entry("nano", "ud_q8_k_xl")
+        self.assertIn("2 parts", self.refusals[-1][0])
+        self.assertIn("reads one shard", self.refusals[-1][0])
 
     def test_all_files_opens_the_tree_for_the_covered_geometry(self):
         # (REVIEW-RESULT F1 / manager decision 3: the tree goes under the packs as "all files" - the curated
@@ -168,13 +180,13 @@ class TestNemochonkMenu(MenuCase):
         self.assertEqual(got, "q2_k")                            # (the tree's rec - the first screen's default)
         self.assertTrue(self.screens[1][0].endswith(" *"), self.screens[1])   # (the recommendation, marked)
 
-    def test_flash_keeps_the_flat_menu(self):
-        # (the tree's catalog is Nano's - its files' names carry the geometry; Flash must never show Nano's
-        #  files under it, offered or not)
-        self.script("q2_k")
-        got = maya.choose_nemochonk_pack(fake_args(), {}, "flash", BIG)
-        self.assertEqual(got, "q2_k")
-        self.assertNotIn("all files", self.screens[0])
+    def test_flash_is_all_split_so_nothing_is_offered(self):
+        # (issue #67: Flash's packs each come in three shards - with the split filter the menu has nothing left
+        #  to offer and refuses with the split's words.  Flash is not offered in this release anyway: the
+        #  geometry hold (choose_nemochonk_geometry) stops it first)
+        with self.assertRaises(SystemExit):
+            maya.choose_nemochonk_pack(fake_args(), {}, "flash", BIG)
+        self.assertIn("several parts", self.refusals[-1][0])
 
     def test_a_pack_that_fits_takes_no_confirm(self):
         self.script("MXFP4")
@@ -185,10 +197,12 @@ class TestNemochonkMenu(MenuCase):
 
     def test_the_confirm_no_returns_to_the_menu(self):
         self.answer = "n"
-        self.script("more published files", "UD-Q8_K_XL", "UD-Q2_K_XL")
+        self.script("MXFP4", "Q2_K")                       # (MXFP4's 53.4 GB is over the small PC's 44 GiB)
         got = maya.choose_nemochonk_pack(fake_args(), {}, "nano", SMALL)
-        self.assertEqual(got, "ud_q2_k_xl")
+        self.assertEqual(got, "q2_k")
         self.assertEqual(len(self.warns), 1)                             # (the refused pick warned once; the next fits)
+        self.assertTrue(self.asks)
+        self.assertEqual(self.asks[0][1], "n")                           # (the confirm's default is "n")
 
     def test_the_setup_before_s_pack_is_the_menu_s_default(self):
         self.script()

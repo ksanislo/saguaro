@@ -233,7 +233,8 @@ MODELS_BY_HAND = ("EXL3-sc_4.10bpw",)
 # made for GLM-5.3-Flash (any of the quants above), pinned to the revision it was measured with and verified -
 # the family descriptor's own (families/glm.py's DRAFTER).
 DFLASH = families.describe("glm").DRAFTER["dflash2"]
-DRAFTS = ("mtp", "dflash2", "dmtp")                # the setup's drafting choices; MTP the default (dmtp: Qwen4-35B-A3B only)
+DRAFTS = ("mtp", "dflash2", "dmtp")                # the setup's drafting choices; MTP the default (dmtp: no longer
+#  offered - #72: the server does not use it and it measured slower; --draft dmtp says so and drafts with the MTP)
 # DeepSeek-V4.1-Flash-1017: its own engine (src/ds4, build/saguaro-ds4) reads LibertAIDAI's EXL3 quant at 2.9 bits in
 # place from its safetensors; its two Engram tables come from DeepSeek's base repo.  Every file is pinned and checked
 # (tools/ds4/download.json).  Linux and NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 on again since 1.2.8 (P3):
@@ -3502,6 +3503,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     same = old.get("src") == src and old.get("archs") == archs and old.get("nvcc") == nvcc
     meta = {"src": src, "archs": archs, "gpu_ids": list(gpu_ids), "nvcc": nvcc, "host_compiler": host_compiler,
             "llama": str(llama), "lib_dirs": cuda_lib_dirs(nvcc), "date": time.strftime("%Y-%m-%d %H:%M"),
+            "zstd": zstd_available(),   # (issue #70: whether this build found zstd - the Strata packs' codec)
             "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     for t in targets:                                  # (item 1: build/<target>.stamp, + .clean)
@@ -3860,6 +3862,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     meta = {"backend": "hip", "src": src, "archs": pc["archs"], "rocm": str(root),
             "gpu_ids": [g["index"] for g in pc["gpus"]], "llama": str(llama),
             "lib_dirs": [str(bindir if WIN else root / "lib")], "date": time.strftime("%Y-%m-%d %H:%M"),
+            "zstd": zstd_available(),   # (issue #70: whether this build found zstd - the Strata packs' codec)
             "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     for t in targets:                                  # (item 1: build/<target>.stamp, + .clean)
@@ -4071,16 +4074,22 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
         if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
                 and meta.get("archs") == pc["archs"] and meta.get("rocm") == pc["rocm"]
                 and set(engine_targets(target, "hip", pc["archs"])) <= set(meta.get("targets") or ["maya"])):
-            ok(f"HIP engine already compiled: {exe}")
-            return meta
+            # (built without zstd and the headers are installed now: once more, to read Strata packs - #70)
+            if not (target == IK2_TARGET and meta.get("zstd") is False and zstd_available()):
+                ok(f"HIP engine already compiled: {exe}")
+                return meta
+            say("  the zstd headers are installed now: the engine is compiled once more to read Strata packs")
         return compile_with_migration(bcfg, setup_build_meta(a, pc, meta), backend, src, llama, target,
                                       lambda: compile_engine_hip(pc, llama, src, target=target, clean=clean))
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(pc["archs"]) <= set(meta.get("archs", []))
             and set(engine_targets(target, "cuda", meta.get("archs"))) <= set(meta.get("targets") or ["maya"])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
             and (not a.host_compiler or a.host_compiler == meta.get("host_compiler"))):
-        ok(f"engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
-        return meta
+        # (built without zstd and the headers are installed now: once more, to read Strata packs - #70)
+        if not (target == IK2_TARGET and meta.get("zstd") is False and zstd_available()):
+            ok(f"engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
+            return meta
+        say("  the zstd headers are installed now: the engine is compiled once more to read Strata packs")
     nvcc, hc = toolchain_for(pc["archs"], a.nvcc, a.host_compiler)
     pc["nvcc"] = nvcc or pc["nvcc"]
     return compile_with_migration(bcfg, setup_build_meta(a, pc, meta, hc), backend, src, llama, target,
@@ -15661,9 +15670,11 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
             drafter = got[0] if got else None
     dmtp = None
     if drafter is not None and getattr(a, "draft", None) == "dmtp" and e.get("dmtp"):
-        # (opt-in: Piggy12/Qwen4-35B-A3B-dmtp continues the MTP's first draft; pinned, sha256-checked, 0.7 GB)
-        got = qwen4_part_files(a, d, qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter")
-        dmtp = got[0].parent if got else None
+        # (#72: the DMTP drafter is no longer offered - the API server does not use it (the engine falls back to
+        #  the MTP drafts) and it measured slower than the MTP drafts alone: 38.9 against 74.6 tokens/s on a
+        #  Tesla P40 (Maro-Valenday).  One sentence, then the MTP drafts as always; the engine's code stays.)
+        say("the DMTP drafter is not offered any more: the server does not use it (the MTP drafts instead) and "
+            "it measured slower - 38.9 against 74.6 tokens/s on a Tesla P40 (Maro-Valenday)")
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, mmproj=mmproj, vexe=vexe,
                               exe=exe, drafter=drafter, dmtp=dmtp)   # 9
 
@@ -16701,6 +16712,38 @@ def clock_note(cards: list) -> None:
         "keep the driver's)")
 
 
+# (issue #70: CMake's strata_fmt block looks for zstd.h + libzstd (CMakeLists.txt's find_path/find_library);
+#  without them the engine builds without SF_HAVE_ZSTD and refuses a .strata pack at load - "this build reads
+#  .strata packs without zstd: rebuild with libzstd", src/strata_fmt/strata_pack.cpp:135.  The setup checks the
+#  same two before it recommends or accepts a Strata pack, and --check lists the package that fills the gap.)
+ZSTD_INCLUDE_DIRS = ("/usr/include", "/usr/local/include", "/opt/homebrew/include")
+ZSTD_LIB_DIRS = ("/usr/lib", "/usr/lib64", "/usr/local/lib", "/lib", "/lib64", "/opt/homebrew/lib")
+ZSTD_PACKAGES = "libzstd-dev (Debian/Ubuntu), libzstd-devel (Fedora) or zstd (Arch)"
+
+
+def zstd_available(inc_dirs=None, lib_dirs=None) -> bool:
+    """Whether a build on this PC would find zstd - CMake's find_path(zstd.h) + find_library(zstd): the header in
+    a standard include dir and the library in a standard lib dir (libzstd.so / .a / .dylib; the runtime's
+    libzstd.so.1 alone is not what CMake's find_library takes, as the reporter's libzstd1 showed).  False: the
+    setup recommends the unsloth GGUF instead of a Strata pack and names the package that fills the gap."""
+    import glob
+    inc_dirs = ZSTD_INCLUDE_DIRS if inc_dirs is None else inc_dirs
+    lib_dirs = ZSTD_LIB_DIRS if lib_dirs is None else lib_dirs
+    if not any(os.path.isfile(os.path.join(d, "zstd.h")) for d in inc_dirs):
+        return False
+    names = ("libzstd.so", "libzstd.a", "libzstd.dylib")
+    return any(glob.glob(os.path.join(d, n)) for d in lib_dirs for n in names)
+
+
+def ik2_strata_refusal(quant: str) -> str:
+    """The refusal's words for a Strata pack this PC cannot build or read (issue #70): what is missing, the
+    package that fills it, and the unsloth GGUF the setup offers instead."""
+    return (f"{Q.shown('ik2', quant)} is a .strata pack and this PC has no zstd.h + libzstd: an engine built "
+            f"here reads .strata packs without zstd only by refusing them at load.  Install the development "
+            f"package - {ZSTD_PACKAGES} - and run the setup again; meanwhile the unsloth GGUF "
+            f"({Q.shown('ik2', Q.IK2_QUANT)}) is the same model without zstd.")
+
+
 def ik2_entry(quant: str | None = None) -> dict:
     """Inkling 2 Mini's download as offer_download reads it (tools/ik2/download.json): unsloth's UD-Q4_K_XL, or one of
     Strata's packs (quant strata-sq-*: the pack, the repo's tokenizer.json, config.json and special_tokens_map.json).
@@ -16752,8 +16795,10 @@ def ik2_recommend(cards: list, amd: bool) -> str:
     """The files for these cards: the closest to the original weights among those whose experts all stay in VRAM at
     32K (and within IK2_KL_FAST of the original); else, on the offload path, unsloth's UD-Q4_K_XL (measured: KL 0.004
     from the original against SQ-15's 0.017, the same speed on a T4 and an RX 9070 XT); a card under 13 GB the
-    smallest file.  Two NVIDIA cards count together where the split holds every expert."""
-    keys = [k for k in Q.IK2_QUANTS if ik2_published(k)]
+    smallest file.  Two NVIDIA cards count together where the split holds every expert.  Without zstd.h + libzstd a
+    Strata pack is never recommended (issue #70): an engine built here would refuse it at load, so the unsloth GGUF
+    takes its place."""
+    keys = [k for k in Q.IK2_QUANTS if ik2_published(k) and (not k.startswith("strata-") or zstd_available())]
     gib = {k: ik2_entry(k)["experts_gib"] for k in keys}
     kl = {k: (ik2_entry(k)["kl"] if ik2_entry(k)["kl"] is not None else 1.0) for k in keys}
     vr = sorted((float(g.get("vram_gb") or 0) for g in cards), reverse=True)
@@ -16776,17 +16821,23 @@ def ik2_recommend(cards: list, amd: bool) -> str:
 
 def choose_ik2_quant(a, prev: dict, cards: list, amd: bool) -> str:
     """--ik2-quant (or --model inkling-2-mini-sq-15 ...), a Strata pack in --model-dir, else asked among the files
-    published - the one for these cards recommended (ik2_recommend)."""
+    published - the one for these cards recommended (ik2_recommend).  Without zstd.h + libzstd a Strata pack is
+    never accepted (issue #70): named or found, it is refused with the package that fills the gap, and the menu
+    offers the unsloth GGUF alone."""
     if getattr(a, "ik2_quant", None):
+        if a.ik2_quant.startswith("strata-") and not zstd_available():
+            fail(ik2_strata_refusal(a.ik2_quant), f"or set up the unsloth GGUF: {ME} --setup --model {IK2}")
         return a.ik2_quant
     if a.model_dir:
         md = Path(a.model_dir).expanduser()
         k = ik2_pack_in(md)
         if k:
+            if k.startswith("strata-") and not zstd_available():
+                fail(ik2_strata_refusal(k), f"or set up the unsloth GGUF: {ME} --setup --model {IK2}")
             return k
         if md.is_dir() and any(not f.name.startswith("mmproj") for f in md.glob("*.gguf")):
             return Q.IK2_QUANT                         # (a GGUF there: UD-Q4_K_XL, or one of your own)
-    keys = [k for k in Q.IK2_QUANTS if ik2_published(k)]
+    keys = [k for k in Q.IK2_QUANTS if ik2_published(k) and (not k.startswith("strata-") or zstd_available())]
     before = (prev.get("installer") or {}).get("ik2_quant")
     # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
     # recommendation for this PC first and marked (tree_rec: ik2_recommend over the cards handed here, this
@@ -16796,12 +16847,19 @@ def choose_ik2_quant(a, prev: dict, cards: list, amd: bool) -> str:
     # open-item note (tree_route).  No tree (no catalog): the menu below stands.
     model_id = tree_model_id(a, "ik2")
     backend = "hip" if amd else "cuda"
+    def ik2_gate(l):
+        if not tree_leaf_is_flow(model_id, l):
+            return None
+        if not ik2_published(l):
+            return f"{Q.shown('ik2', l)} is not published yet"
+        if l.startswith("strata-") and not zstd_available():   # (issue #70: the refusal names the package)
+            return ik2_strata_refusal(l)
+        return None
     leaf = tree_choose(a, model_id, before,
                        pc={"vram_gb": sum(float(g.get("vram_gb") or 0) for g in cards),
                            "ram_gb": mem_gb()[0], "backend": backend},
                        backend=backend, cards=cards,
-                       gate=lambda l: f"{Q.shown('ik2', l)} is not published yet"
-                       if tree_leaf_is_flow(model_id, l) and not ik2_published(l) else None)
+                       gate=ik2_gate)
     if leaf is not None:
         return tree_route(a, model_id, leaf)
     rec = ik2_recommend(cards, amd)   # (the menu's recommendation - the tree's mark reads the same rule, tree_rec)
@@ -16894,6 +16952,44 @@ def ik2_local_gguf(a, d: Path) -> Path | None:
     return found[0] if len(found) == 1 else None
 
 
+STRATA_MAGIC = b"STRATA\x00\x01"   # src/strata_fmt/strata_pack.cpp's kMagic (:29)
+
+
+def ik2_header_check(path: Path) -> None:
+    """PLAN-setup-start-144 step 4: the downloaded file's header, read with the family's own check before the
+    config is written.  A .strata pack: Pack::open()'s own checks mirrored (src/strata_fmt/strata_pack.cpp:107-
+    118) - the file at least a page, the magic, six section entries, each section on a page boundary inside the
+    file ("a cut download?").  A GGUF: a whole, readable GGUF v3 header.  A file that cannot start is reported
+    here in words (fail(): the exit code is not 0), not after the download and a failed start."""
+    import struct
+    size = path.stat().st_size
+    if path.suffix == ".strata":
+        if size < 4096:
+            fail(f"{path.name}: not a .strata pack (a page is the least the format needs)",
+                 f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+        with path.open("rb") as fh:
+            head = fh.read(0x10 + 6 * 64)
+        if head[:8] != STRATA_MAGIC:
+            fail(f"{path.name}: not a .strata pack",
+                 f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+        (nsec,) = struct.unpack("<H", head[14:16])
+        if nsec != 6:
+            fail(f"{path.name}: {nsec} sections (6 expected)",
+                 f"the file is damaged - delete it and run {ME} --setup --download-model again")
+        for i in range(6):
+            off, ln = struct.unpack("<QQ", head[0x10 + 64 * i: 0x10 + 64 * i + 16])
+            if ln and (off % 4096 or off + ln > size):
+                fail(f"{path.name}: section {i} out of place (a cut download?)",
+                     f"delete the file and run {ME} --setup --download-model again")
+    else:
+        from gguf_reader import GGUFFile
+        try:
+            GGUFFile(path)
+        except Exception as e:                             # noqa: BLE001 - a cut or foreign file raises anything
+            fail(f"{path.name}: not a whole GGUF file the engine's loader could read ({e})",
+                 f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+
+
 def ik2_model_step(a, d: Path, quant: str = Q.IK2_QUANT) -> Path | None:
     """The model's file in d (UD-Q4_K_XL's GGUF, or a Strata pack with the repo's tokenizer files), downloaded when it
     is not there (resumable, a large file in byte ranges at once), then checked against its published sha256; None
@@ -16914,6 +17010,9 @@ def ik2_model_step(a, d: Path, quant: str = Q.IK2_QUANT) -> Path | None:
         if not sha256_checked(f, m["sha256"][f.name]):
             fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+    # (step 4: the header through the family's own check before the config is written - a file that cannot start
+    #  is said here, not after a failed start)
+    ik2_header_check(files[0])
     ok(f"{name}: {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
     if rotational(d):
         warn(f"{d} is on a spinning hard disk: every start reads the whole model from it - an NVMe SSD starts it in "
@@ -18088,8 +18187,13 @@ def nemochonk_entry(geometry: str, pack_name: str) -> dict:
     """A geometry's pack as offer_download reads it (tools/nemochonk/setup.py entry()): the pack's model file(s)
     and the MTP head, every file pinned by revision and sha256 - no mmproj (the model host serves no pictures in
     this release, text only).  The catalog's gate holds a pack whose pins are not filled - the refusal names what
-    to fill, from where (Q2/Q11)."""
+    to fill, from where (Q2/Q11).  A split pack is refused here too, before any download (issue #67: the engine's
+    loader reads one shard only; choose_nemochonk_pack leaves such packs off the menu, and a pack named past it -
+    --quant, a tree leaf - stops here with the refusal's words, not after a 58 GB download that cannot start)."""
     from tools.nemochonk import setup as NC
+    if pack_name in NC.packs(geometry) and NC.pack_is_split(geometry, pack_name):
+        fail(NC.split_refusal(geometry, pack_name),
+             f"set up a single-file pack instead: {ME} --setup --model nemochonk-nano")
     try:
         return NC.entry(geometry, pack_name)
     except ValueError as e:
@@ -18204,10 +18308,19 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
     before this one (choose_nemochonk_geometry), and the tree's catalog is Nano's, so Flash keeps the flat menu
     (its files are pinned and return as published); a pack the tree offers goes through this menu's own size
     warning and confirm, a catalog file the setup does not pack is taken with its companions and the setup ends
-    with the open-item note (tree_route)."""
+    with the open-item note (tree_route).  A split pack is off this menu (issue #67: the engine's loader reads one
+    shard only - UD-Q8_K_XL's two parts are refused by nemochonk_entry before a download, and the tree's gate
+    names the same refusal)."""
     from tools.nemochonk import setup as NC
-    offered = [p for p in NC.packs(geometry) if not NC.unpinned(NC.pack_files(geometry, p))]
+    # (a split pack is off the menu too - issue #67: the engine's loader reads one shard only, so UD-Q8_K_XL's two
+    #  parts would download whole and then fail to start; nemochonk_entry refuses one named past this menu)
+    offered = [p for p in NC.packs(geometry)
+               if not NC.unpinned(NC.pack_files(geometry, p)) and not NC.pack_is_split(geometry, p)]
     if not offered:
+        if NC.packs(geometry) and all(NC.pack_is_split(geometry, p) for p in NC.packs(geometry)):
+            fail(f"NemoChonk {geometry}'s packs all come in several parts and the engine's loader reads one "
+                 "shard only (issue #67), so none is offered",
+                 f"set up NemoChonk Nano's single-file packs: {ME} --setup --model nemochonk-nano")
         fail(f"NemoChonk {geometry}'s packs are not pinned yet - {NC.CATALOG.name}'s gate holds them",
              f"fill {NC.CATALOG.name}'s pins from the repos' trees, or set up another model: {ME} --setup")
     pre = getattr(a, "_tree_pack", None)               # (--quant named one of the tree's packs: take it, no menu)
@@ -18224,6 +18337,12 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
     shown = {p: NC.pack(geometry, p).get("shown") or p for p in offered}
     blurb = {p: NC.pack(geometry, p).get("blurb") or "" for p in offered}
     screen, more = first, [p for p in offered if p not in first]
+    def nc_gate(l):                                   # (the tree's gate: a pack this menu does not offer - an
+        if not tree_leaf_is_flow(model_id, l) or l in offered:   #  unpinned one, or a split one (#67) - is
+            return None                               #  refused here with its own reason, before any download)
+        if l in NC.packs(geometry) and NC.pack_is_split(geometry, l):
+            return NC.split_refusal(geometry, l)
+        return f"{l} is not a pinned pack of NemoChonk {NC.model(geometry)['name']}"
     while True:
         options, keys, default = _menu_screen(screen, more, budget, before, shown, blurb,
                                               lambda p: NC.main_gb(geometry, p),
@@ -18242,9 +18361,7 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
         if pick == "all files":
             leaf = tree_choose(a, model_id, before, pc=pc,
                                backend=(pc or {}).get("backend"), cards=(pc or {}).get("gpus"),
-                               gate=lambda l: None
-                               if not tree_leaf_is_flow(model_id, l) or l in offered
-                               else f"{l} is not a pinned pack of NemoChonk {NC.model(geometry)['name']}")
+                               gate=nc_gate)
             if leaf is None:
                 continue                                        # (backed out of the tree: the pack menu again)
             if not tree_leaf_is_flow(model_id, leaf):
@@ -18352,6 +18469,34 @@ def glimmer_dir(a, models: Path, prev: dict, pack_name: str) -> Path:
     return found if found is not None else models / GLIMMER
 
 
+def nemochonk_header_check(files: list, models: list) -> None:
+    """PLAN-setup-start-144 step 4: the downloaded files' headers, read with the family's own check before the
+    config is written - the loader's own refusals mirrored (models/nemochonk/loader/gguf_loader.hpp): load() refuses
+    a split file ("a split GGUF of N shards: N0.2 reads a single shard", :1004, and load_mtp()'s :1188) and
+    geometry_from_meta refuses any architecture but "nemochonk" ("this loader requires 'nemochonk'", :220).  A file
+    that cannot start is reported here in words (fail(): the exit code is not 0), not after the download and a
+    failed start.  `models`: the pack's model file names - theirs carry the geometry's architecture; the rest (the
+    MTP head, further shards) are read for the split check alone, as load_mtp() reads them."""
+    from gguf_reader import GGUFFile
+    for f in files:
+        try:
+            g = GGUFFile(f)
+        except Exception as e:                             # noqa: BLE001 - a cut or foreign file raises anything
+            fail(f"{f.name}: not a whole GGUF file the engine's loader could read ({e})",
+                 f"let the download finish, or delete the file and run {ME} --setup again")
+        sc = g.metadata.get("split.count", 1)
+        if isinstance(sc, int) and sc > 1:
+            fail(f"{f.name}: a split GGUF of {sc} shards: N0.2 reads a single shard "
+                 "(models/nemochonk/loader/gguf_loader.hpp)",
+                 f"set up a single-file pack instead: {ME} --setup --model nemochonk-nano")
+        if f.name in models:
+            arch = g.metadata.get("general.architecture", "")
+            if arch != "nemochonk":
+                fail(f"{f.name}: architecture is {arch!r}, the engine's NemoChonk loader requires 'nemochonk' "
+                     "(models/nemochonk/loader/gguf_loader.hpp)",
+                     f"this is not a NemoChonk file - set up another model: {ME} --setup")
+
+
 def nemochonk_model_step(a, d: Path, geometry: str, pack_name: str) -> dict | None:
     """The pack's files in d - {"model": the first shard, "model_files", "mmproj" (None: text only in this release),
     "mtp"} as paths - or None when nothing was downloaded.  The files are offered through the catalog's gate
@@ -18371,6 +18516,10 @@ def nemochonk_model_step(a, d: Path, geometry: str, pack_name: str) -> dict | No
         if not sha256_checked(f, m["sha256"][f.name]):
             fail(f"{f}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+    # (step 4: the header through the family's own check before the config is written - a file that cannot start
+    #  is said here, not after a failed start)
+    nemochonk_header_check(files, [e["name"] for e in NC.pack_files(geometry, pack_name)
+                                   if e["role"] == "model"])
     installed = NC.install_licenses(d)
     ok(f"{name}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}" +
        (f"; {', '.join(installed)} next to the model" if installed else ""))
@@ -19135,8 +19284,9 @@ def main() -> int:
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
-                         "and one AMD Ryzen AI Max APU), dmtp = Qwen4-35B-A3B's DMTP block drafter after its MTP "
-                         "(Piggy12/Qwen4-35B-A3B-dmtp, Apache-2.0, 0.7 GB; one card, opt-in)")
+                         "and one AMD Ryzen AI Max APU), dmtp = Qwen4-35B-A3B's DMTP block drafter - not offered "
+                         "any more (#72: the server does not use it and it measured slower than the MTP drafts); "
+                         "the setup says so and drafts with the MTP block")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its 1.1 GB of files)")
     ap.add_argument("--vision-gpu", type=int, metavar="N",
@@ -19532,6 +19682,11 @@ def main() -> int:
                 say(f"{IK2_SHOWN}: the first card chosen holds every expert alone - it runs on that one card (one "
                     "card is faster there); the second is not used")
             say(f"{IK2_SHOWN} on these cards - {lay['said']}" + (f": {IK2F.speeds(lay)}" if IK2F.speeds(lay) else "") + ".")
+            if not zstd_available():                   # (issue #70: --check lists the package that fills the gap)
+                say(f"{IK2_SHOWN}'s Strata packs are not offered here: this PC has no zstd.h + libzstd, and an "
+                    f"engine built without them reads .strata packs only by refusing them at load.  Install the "
+                    f"development package - {ZSTD_PACKAGES} - and the setup recommends the Strata packs again; "
+                    f"meanwhile {Q.shown('ik2', Q.IK2_QUANT)} is offered")
         elif fam == "hy4":
             quant = getattr(a, "hy4_quant", None) or HY4_DEFAULT_QUANT
             lay = HY4F.layout(pc["gpus"], hy4_quant_table(quant).get("plan") or {}, quant)

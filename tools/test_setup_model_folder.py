@@ -143,8 +143,11 @@ class Ik2DefaultFolder(FolderBase):
 
     def test_the_model_step_finds_it_there_with_no_download(self):
         """The whole point: with the folder picked, step 5 reads the file where it is - offer_download is never
-        reached."""
+        reached.  (The file carries a whole v3 header: step 4's header check reads it before the config - the
+        check's own tests are tools.test_setup_ik2's StrataHeader.)"""
+        import struct
         d = self.put(f"{maya.IK2}-UD-Q4_K_XL", [self.GGUF])
+        (d / self.GGUF).write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 0))
         got = maya.ik2_dir(args(), self.models, {}, Q.IK2_QUANT)
         with patch.object(maya, "file_incomplete", lambda *x: None), \
                 patch.object(maya, "sha256_checked", lambda *x: True), \

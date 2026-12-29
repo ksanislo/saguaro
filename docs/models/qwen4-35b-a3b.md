@@ -57,8 +57,11 @@ The sizes are model plus table: the table is 11.5 GB with the IQ and Q4 rows, 15
 with UD-Q6_K and above. Every other quant of unsloth's repo is taken by its name too (`--qwen4-quant UD-Q5_K_XL`).
 Q8_0 is ggml-org's, in three files, and carries no MTP block - for it the setup downloads the drafter's own file
 (2 GB). Q8_0 is the most accurate: KLD 0.036, 94.0% same top token (ggml-org). The picture tower (0.9 GB) comes with
-every row. Drafting with DMTP - the MTP block proposing the first draft and a 5-layer drafter the next six - is
-opt-in: `--draft dmtp` (0.7 GB). Its own reference on greedy answers of this quant: 3.99 tokens per verify step
+every row. Drafting with DMTP - the MTP block proposing the first draft and a 5-layer drafter the next six - is not
+offered any more: the setup and the Models page no longer offer the drafter or its download, the server does not use
+it (the MTP drafts instead - the engine falls back to that anyway) and it measured slower on a Tesla P40, 38.9 against
+74.6 tokens/s (Maro-Valenday, #72). The engine's code stays for the one-shot CLI (`--draft dmtp`, 0.7 GB); its own
+reference on greedy answers of this quant: 3.99 tokens per verify step
 on code, 2.74 on prose, where the MTP's first draft alone gives 1.93 / 1.82 (the model card: HumanEval 3.82,
 Alpaca 2.62). The repo's `engram/` folder holds the same table at other precisions (BF16 41 GB, Q8_0 21.8 GB, ...)
 to swap in by hand; no quant needs them.

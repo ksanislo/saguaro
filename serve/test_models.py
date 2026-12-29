@@ -465,6 +465,33 @@ class Settings(unittest.TestCase):
         on = M.apply(off, {"draft": "mtp"})
         self.assertEqual((M.flag(on["args"], "--mtp"), M.flag(on["args"], "--mtp-max-t")), ("3", None))
 
+    def test_qwen4_dmtp_is_not_offered_any_more(self):
+        """#72: the Models page offers no DMTP drafter.  A config that names it (--draft dmtp --draft-model DIR,
+        the folder's files on this PC) reads as "mtp" - the server drafts with the MTP block, the engine falls back
+        to that anyway - the choices are mtp / none, a payload naming "dmtp" is refused, and saving the config
+        drops the DMTP flags (--spec 3, the MTP's window).  The engine's code stays; the page's does not."""
+        dm = self.d / "DMTP"
+        dm.mkdir()
+        (dm / "config.json").write_text("{}")
+        (dm / "model.safetensors").write_bytes(b"")
+        p = self.d / "saguaro-qwen4-35b-a3b-ud-q4_k_xl.json"
+        p.write_text(json.dumps({"exe": "/b/saguaro-qfn",
+                                 "args": ["--native", "/m/q.gguf", "--max-context", "65536", "--mtp", "3",
+                                          "--draft", "dmtp", "--draft-model", str(dm), "--spec", "8"],
+                                 "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL", "gpu": [0], "port": 8080,
+                                 "log": str(self.d / "q4.log"), "arch": "qwen4exp",
+                                 "installer": {"family": "qfn", "engine": "saguaro-qfn"}}))
+        cfg = M.read(p)
+        self.assertEqual(M.choices(cfg)["draft"], ["mtp", "none"])
+        self.assertEqual(M.settings_of(cfg)["draft"], "mtp")
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"draft": "dmtp"})
+        new = M.apply(cfg, {"draft": "mtp"})
+        a = new["args"]
+        self.assertIsNone(M.flag(a, "--draft"))
+        self.assertIsNone(M.flag(a, "--draft-model"))
+        self.assertEqual(M.flag(a, "--spec"), "3")
+
     def test_qfn_written_back(self):
         cfg = M.read(qfn_cfg(self.d))
         new = M.apply(cfg, {"kv_resident": 16384, "ram_gib": 48, "parallel": 4, "expert_cache": 6000,
