@@ -250,6 +250,20 @@ class RotatingLog:
                 self._f.flush()
                 self._f.close()
 
+    def reopen(self) -> None:
+        """The file (or its folder) was deleted since the last open (#2334: a start or a restart recreates a log
+        folder that is gone): recreate both and go on with THIS handle - the registry's one handle per path outlives
+        the deletion, the cap is still counted once, and the writers that hold this object write the new file's
+        lines (a descriptor inherited by a child never sees them - the pump writes here)."""
+        with self._lock:
+            if not self._f.closed:
+                try:
+                    self._f.close()
+                except OSError:
+                    pass
+            self._size = 0
+            self._open()
+
     def fileno(self) -> int:
         return self._f.fileno()
 
@@ -273,6 +287,11 @@ def open_log(path: str, max_bytes: int | None = None) -> RotatingLog:
     with _REGISTRY_LOCK:
         cur = _ROTATING.get(key)
         if cur is not None and cur.max_bytes == max_bytes:
+            # (#2334: a start or a restart recreates a log folder that was deleted from under it - the registry's
+            # one handle outlives that, so when the file on disk is gone the handle recreates it rather than hand
+            # back a descriptor to a deleted inode, which is what made the restart's getsize(log) fail)
+            if not os.path.exists(key):
+                cur.reopen()
             return cur
         rl = RotatingLog(key, max_bytes)
         _ROTATING[key] = rl
