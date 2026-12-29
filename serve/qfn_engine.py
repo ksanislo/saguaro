@@ -1122,9 +1122,13 @@ def _split_calls(text: str) -> tuple[str, list[str]]:
     marks = re.compile(r"\[TOOL_CALLS\]")          # NemoChonk: one per call, the JSON object after [ARGS]
     pos = marks.search(text)
     if pos:
+        # (REVIEW-RESULT N2: family-blind - this branch fires on any text holding the literal [TOOL_CALLS], a qfn
+        #  reply where the model merely wrote that string included; the failure mode is a safe miss - this branch's
+        #  said then disagrees with the client's content, so the reply is not carried and never spliced)
         said, spans, i = text[:pos.start()], [], pos.start()
-        while i != -1:
-            j = text.find("[TOOL_CALLS]", i + 1)
+        after = 0                                  # (REVIEW-RESULT F1: the last block's end - the text after it is
+        while i != -1:                             #  another reply and must reach the word comparison, as the tag
+            j = text.find("[TOOL_CALLS]", i + 1)   #  path's text[last_close:] does)
             end = len(text) if j == -1 else j
             args = re.compile(r"\[ARGS\]\s*").search(text, i)
             if args and args.end() <= end:
@@ -1133,9 +1137,11 @@ def _split_calls(text: str) -> tuple[str, list[str]]:
                 except ValueError:
                     pass
             spans.append(text[i:end])
+            after = end
             i = j
-        return said, spans
-    blocks, first, last_close = [], None, 0
+        return said + " " + text[after:], spans   # (the space where the block was: its removal must not join two
+        #  words into one - _fold_words folds on whitespace, so a clean reply's fold is unchanged)
+    blocks, first, last_close, after = [], None, 0, 0
     for m in re.finditer(r"<[^<>]*>", text):
         inner = re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower()
         if inner.startswith("/tool_call") and not inner.startswith("/tool_calls"):
@@ -1165,8 +1171,23 @@ def _split_calls(text: str) -> tuple[str, list[str]]:
                     or inner.startswith("/atem:invoke") or inner == "end_message":
                 end = start + m.start()
                 break
+        try:                       # (REVIEW-RESULT F1: Inkling 2's block is a JSON object followed by prose and its
+            _, jend = json.JSONDecoder().raw_decode(text, start)   # <|end_message|> - the object ends the call, and
+        except ValueError:         #  any prose after it belongs to the answer, not to the block (the nemochonk
+            pass                   #  branch's [ARGS] object and the tag path's closer do the same)
+        else:
+            end = min(end, jend)
         spans.append(text[start:end])
-    said = text[:first] + text[last_close:] if last_close > first else text[:first]
+        after = max(after, end)
+    if last_close > first:
+        said = text[:first] + text[last_close:]
+    elif after > first:
+        # (REVIEW-RESULT F1: Muse Glimmer's and Inkling 2's blocks have no /tool_call close to hand the text after
+        #  them, so keep the text after the last call block in said - an edited reply there is another reply.  The
+        #  space where the block was keeps two words from joining into one as the fold does.)
+        said = text[:first] + " " + text[after:]
+    else:
+        said = text[:first]
     return said, spans
 
 
