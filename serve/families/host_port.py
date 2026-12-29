@@ -219,7 +219,11 @@ class Port:
             n = len(cards(cfg)) or 1
         out["devices"] = list(range(int(n)))
         par = self.take(opts, "--parallel")
-        out["parallel"] = whole("--parallel", par) if isinstance(par, str) else 1
+        if isinstance(par, str):
+            out["parallel"] = whole("--parallel", par)
+        # (two-chats-default-144: neither the args nor the config's own "parallel" named one, the key is left as
+        # the config has it - absent or null - and the host's own default decides: two chats where the plan has
+        # room for two at the full context, else one, said in ONE start line.  A config's value always wins.)
         for k in self.host_way:
             if opts.pop(k, None) is not None:
                 way.append(f"{k}: {self.host_way[k]}")

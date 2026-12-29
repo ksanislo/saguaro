@@ -49,9 +49,13 @@ class Ik2Host(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out = self.convert(toy_host(d))
             line = model_host.host_args(out)
-            for flag, value in (("--family", "ik2"), ("--devices", "0"), ("--max-context", "32768"),
-                                ("--parallel", "1")):
+            for flag, value in (("--family", "ik2"), ("--devices", "0"), ("--max-context", "32768")):
                 self.assertEqual(line[line.index(flag) + 1], value, flag)
+            # (two-chats-default-144: the production shape names no --parallel and the config carries no "parallel"
+            #  key, so the port leaves the key out and the host's own default decides - two chats where the plan has
+            #  room for two at the full context, else one)
+            self.assertNotIn("parallel", out)
+            self.assertNotIn("--parallel", line)
             self.assertEqual(line[line.index("--pack") + 1], ARGS[1])
             self.assertTrue(model_host.is_model_host(out))
             self.assertEqual((out["engine"], out["family"], out["exe"]),

@@ -77,9 +77,14 @@ class GlmHostTranslation(WithFolder):
         out = self.convert(config(self))
         line = model_host.host_args(out)
         for flag, value in (("--family", "glm"), ("--pack", "/m/pack"), ("--devices", "0"),
-                            ("--parallel", "1"), ("--max-context", "131072"),
+                            ("--max-context", "131072"),
                             ("--session-dir", "/m/saguaro-glm/host")):
             self.assertEqual(line[line.index(flag) + 1], value, flag)
+        # (two-chats-default-144: the production shape names no --parallel and the config carries no "parallel"
+        #  key, so the port leaves the key out and the host's own default decides - two chats where the plan has
+        #  room for two at the full context, else one)
+        self.assertNotIn("parallel", out)
+        self.assertNotIn("--parallel", line)
         self.assertTrue(model_host.is_model_host(out))
         self.assertNotIn("args", out)                       # (the host's flags are the config's keys)
         self.assertEqual(out["env"][glm.SWITCH], "1")
