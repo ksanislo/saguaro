@@ -335,7 +335,8 @@ int main() {
         check(maya::gpu::fake::register_count() > before, "the DMA registration happened (off the step)");
 
         Completion out[4];
-        check(w.drain(out, 4) == 1, "the arena's ensure posted its completion back");
+        // (the worker posts it after the chunk shows)
+        check(wait_for([&] { return w.drain(out, 4) == 1; }), "the arena's ensure posted its completion back");
         check(out[0].kind == JobKind::arena_ensure && out[0].conv == 5 && out[0].ok,
               "the completion is the arena's and says what it did");
 
