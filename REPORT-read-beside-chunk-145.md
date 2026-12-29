@@ -5,7 +5,13 @@ Base `50c222fd6d` (branch `saguaro/q1-read-beside-chunk-145`). PLAN-read-beside-
 Measured 12-28 on a Tesla P40 (ref/p40-ling-parallel2.txt): a 29-token prompt sent 2 s into a 29565-token read got its
 first word after 3.94 s and wrote at 15.1 tok/s; the read itself took 95.45 s to its first word. The wait is one read
 chunk - Ling's 2048-token chunk at ~310 tok/s is 6.6 s of read, and the host hands the whole chunk to the read before
-the chat's first window. The same shape on Inkling (4096 at ~350 tok/s) waited 5.9 s (PLAN header).
+the chat's first window. The same shape on Inkling - the manager's 12-28 addendum (PLAN:16-19), measured on the
+ik2-room-144 merge state (4096-token chunks, 24.4K: 61.8 s, a chunk of about 10 s): a chat sent 2 s into that read
+waited **16.8 s** for its first word and wrote at **8.2 tok/s** (with 2048-token chunks: 5.9 s / 14.7 tok/s). The
+16.8 s is more than one ~10 s chunk - the addendum's "find out why", answered in step 3 ("Why 16.8 s is more than one
+chunk"): the measured build had no host ordering for ik2, so the chat's read went in behind the long read's next whole
+chunk - the prompt went in at the chunk AFTER next. This branch's base carries the ordering (host-late-prompt-144),
+and this plan's switch sizes the chunks after the arrival.
 
 ## Step 1 - the reference (saguaro-qfn) and what the host already has
 
@@ -219,7 +225,7 @@ The shared code does the sizing; the family only declares the sizes it can take:
   keeps `read_ready`'s `max(read_chunk(), lone_chunk)` (`:992`) - **a lone read does not lose a token of speed**.
   (`read_join`'s multi-row parts are sized by `read_turn`, not `read_chunk` - untouched; join is its own switch.)
 
-### The toy: the plan's four shapes, both seats (`host_loop_test.cpp:4176-4256`, `read_wait_cases`)
+### The toy: the plan's four shapes and the addendum's fifth, both seats (`host_loop_test.cpp:4177-4306`, `read_wait_cases`)
 
 The read ends are the chunk ends (`ev.s[slot].read`); the reply-start checkpoint splits the last token off every
 prompt, so a 1024-prompt read ends `.., 1023, 1024`. Chunk 1024, max_cells 2048, the switch the only difference:
@@ -230,6 +236,7 @@ prompt, so a 1024-prompt read ends `.., 1023, 1024`. Chunk 1024, max_cells 2048,
 | a running answer (a 20-token chat decoding 300; a 1024 read beside it) | `512 1023 1024` (the floor, as `beside_cases` pins) | `512 1023 1024` - the same: the switch keeps the guarantee, the answer goes on |
 | both gone (the lone read) | `1023 1024` | `1023 1024` - the whole chunk, the lone read's speed kept |
 | two long reads at once (rows=2, `faults().read_hold_ms = 600`) | `1023 1024` both | s0 `512 1023 1024`, s1 `768 1023 1024` - s1's chunk from s0's **measured** rate: a 512-token read took 600 ms -> 0.853 tok/ms -> 768, not the unmeasured default's 512 |
+| the short one arrives mid-read (the addendum's shape; fix pass, rows=2, max_cells 4096, a 2048 read, `read_hold_ms = 1200`) | `1024 2047 2048` - the read already under way keeps whole chunks while nothing decodes | `1024 1792 2047 2048` - the chunk that starts after the arrival is 768 (0.853 tok/ms x 1000 ms, rounded to 256): item 2's "also when the read has already begun". The short one's first read call follows two of the long read's chunk ends both ways - the row order (the plain toy declares no `reads_yield`, as the measured build's ik2 did): the 16.8 s shape, "find out why" below |
 
 `toy_family`'s new knob `Faults::read_hold_ms` (sleeps a prefill of >= 512 tokens - the host's measurement
 threshold - so the read's own measured rate is slow enough for the by-time sizing to bite; the `join_hold_ms`
@@ -249,7 +256,8 @@ precedent). `host_loop_test` OK on both seats - the whole suite, no regression.
 ## Step 3 - the answers beside it: the model with the P40's figures, and the card commands
 
 The switch stays **off until measured** (`read_wait_chunk = false`; the load line says so). The model below is the
-prediction the card run grades; every figure traces to `ref/p40-ling-parallel2.txt` or the PLAN header.
+prediction the card run grades; every figure traces to `ref/p40-ling-parallel2.txt`, the PLAN header, or the
+manager's 12-28 addendum (PLAN:15-19).
 
 ### The measured facts (P40, 12-28)
 
@@ -257,29 +265,82 @@ prediction the card run grades; every figure traces to `ref/p40-ling-parallel2.t
 - A 29-token chat sent 2 s into that read: first word **3.94 s**, then 120 tokens at **15.1 tok/s**; the read beside
   it: first word 95.45 s, 30 tokens at 23.2 tok/s.
 - A chat alone: 35.5-36.3 tok/s, first word 0.07-0.50 s. Two chats: 18.4/18.1 tok/s.
-- Inkling (ik2): 4096-token chunks at ~350 tok/s, the same chat waited **5.9 s**.
+- Inkling (ik2) - the manager's 12-28 addendum (PLAN:16-19), measured on the ik2-room-144 merge state: 4096-token
+  chunks (24.4K: 61.8 s -> ~395 tok/s whole, a chunk of about 10 s), the same chat sent 2 s into that read waited
+  **16.8 s** for its first word and wrote at **8.2 tok/s** (with 2048-token chunks: 5.9 s / 14.7 tok/s). The
+  addendum's own words: "the waiting prompt goes in at the next chunk's end, not the one after (16.8 s is more than
+  one chunk of about 10 s: find out why)" - answered in "Why 16.8 s is more than one chunk" below.
 
 ### How long the answers stand still between two chunks, and the wait for a new chat
 
 The slot gives a window only between chunks (the report's step 1 (a)): whatever waits - a running answer's next
-token, a chat's first word - waits for the **remainder of the current chunk**. Arrival uniform inside a chunk, the
-mean wait is half a chunk and the worst a whole one:
+token, a chat's first word - waits for the **remainder of the current chunk**, provided the host's ordering puts the
+waiting prompt ahead of the long read's rest (host-late-prompt-144's `reads_yield` sort, in the base; the measured
+build had none for ik2 - see below). Arrival uniform inside a chunk, the mean wait is half a chunk and the worst a
+whole one:
 
 | | chunk | chunk time | chat's first word (mean / worst) | a running answer's stall (mean / worst) |
 |---|---|---|---|---|
 | Ling, switch off | 2048 @ ~310 tok/s | 6.6 s | 3.3 / 6.6 s (measured 3.94) | 3.3 / 6.6 s |
-| Inkling, switch off | 4096 @ ~350 tok/s | 11.7 s | 5.9 / 11.7 s (measured 5.9) | 5.9 / 11.7 s |
+| Inkling, switch off - the measured build (no ordering for ik2) | 4096 @ ~395 tok/s | ~10.4 s | the remainder PLUS one whole chunk: measured **16.8 s** (sent 2 s in) | ~10.4 s |
+| Inkling, switch off - this branch (the ordering on) | 4096 @ ~395 tok/s | ~10.4 s | 5.2 / 10.4 s | 5.2 / 10.4 s |
 | Ling, switch on | 1024 (the floor: `read_turn_least`, wired) | 3.3 s | **1.7 / 3.3 s** | 1.7 / 3.3 s |
-| Inkling, switch on | 1024 (the floor) | 2.9 s | **1.5 / 2.9 s** | 1.5 / 2.9 s |
+| Inkling, switch on | 1024 (the floor) | 2.6 s | **1.3 / 2.6 s** | 1.3 / 2.6 s |
 | Qwen/QFN, switch on | 512 (the host's floor; the engine caps itself to ~1 s inside, `generate.cpp:16963`) | 1.6 s | ~1.7 s | ~1.7 s |
 
-The chunk a read takes with the switch on is `min(whole, max(floor, ~1 s of its own rate))`: at ~310 tok/s the
-by-time size is 310 -> 256 after the `kPass` rounding, **below both families' 1024 floors** - so Ling and Inkling
-read in 1024-token chunks (~3.3 / ~2.9 s), not a literal second. That is the plan's own bound ("never below the
+The chunk a read takes with the switch on is `min(whole, max(floor, ~1 s of its own rate))`: at ~310-395 tok/s the
+by-time size is 310-395 -> 256 after the `kPass` rounding, **below both families' 1024 floors** - so Ling and Inkling
+read in 1024-token chunks (~3.3 / ~2.6 s), not a literal second. That is the plan's own bound ("never below the
 family's smallest good chunk"): the floors exist because a smaller chunk pays the pass over the streamed experts too
 often (`read_turns.hpp:24`, `kChunkFloor` 1024; QFN's beside floor is 512, `batch_read.hpp:40`). The wait halves
-(Ling) to a quarter (Inkling); a Qwen read was already capped by its engine, the host's switch is the same rule on
-the outside.
+(Ling) to a quarter (Inkling) for every chunk that starts after the arrival; a Qwen read was already capped by its
+engine, the host's switch is the same rule on the outside.
+
+### Why 16.8 s is more than one chunk (the addendum's "find out why")
+
+The addendum measured 16.8 s on the ik2-room-144 merge state. That build had **no host ordering for ik2**: the
+`reads_yield` declaration that makes the host sort the reading rows so a late short prompt goes ahead of the long
+read's rest came from host-late-prompt-144 (`035354be0f`, 12-28 19:31), which is **not** an ancestor of the
+ik2-room-144 tip (`6ff8ee74e7`, 22:44 - its `ik2_model.hpp` carries no `reads_yield`; verified in git). This
+branch's base (`50c222fd6d`) does carry it. Without the ordering the 16.8 s follows step by step:
+
+1. A request that arrives mid-step is seen at the NEXT step's drain (`host_loop.cpp:507-508`): the chat, sent 2 s
+   into the read, is taken at the drain of the step that begins when the chunk under way returns.
+2. At that step `admit()` runs before `read_rows()` (`host_loop.cpp:394` vs `:399`), but the `read_order_` sort
+   (`host_loop.cpp:445-457`) runs only `if (decoding() || m_.reads_yield())` - neither holds for the measured
+   build - so the rows stay in ROW order: the long read (row 0) before the chat (row 1). And the loop does not
+   return between reading rows (`host_loop.cpp:496` needs `reads_yield`): the long read's next WHOLE 4096-token
+   chunk runs before the chat's read.
+3. The chat's first token is emitted at the end of its own read (`read_ended` - the first token comes from the
+   read's last logits; no extra window), so its first word lands at the end of the chunk AFTER next: the wait =
+   the remainder of the chunk under way PLUS one whole chunk = two chunk times minus the 2 s the chat was sent in.
+   At the addendum's "about 10 s" chunk that is ~18 s; the measured **16.8 s** puts the pure chunk at ~9.4 s - the
+   run's 24.4K/61.8 s average (~10.4 s a chunk) carries the read's own answer and per-chunk overhead beyond the
+   six chunks. "More than one chunk of about 10 s" precisely because the prompt went in at the chunk after next;
+   the card run's per-chunk timing lines (arm A) pin the chunk time and which chunk the first word lands at.
+4. The chunk under way cannot be cut short on Inkling: the engine reads only its stop flag between passes
+   (`ik2_hosted_call.hpp:103-114`), and `ReadCtx::yield` is deliberately NOT wired into ik2 - a call ended with
+   done 0 would be read as a cancel (`ik2_model.hpp:52-59`, host-late-prompt-144). Contrast Ling: its engine reads
+   the yield at block boundaries with a one-block guard (`ling_host_seam.hpp:47-51`), so a Ling read CAN be cut at
+   the next block when the request arrives - its measured wait (3.94 s) is under one 6.6 s chunk, Inkling's runs
+   the whole remainder.
+5. With the base's ordering the same case goes in at the next chunk's end - the addendum's requirement: the sort
+   puts the chat (least left / starved first) ahead of the long read's rest, the loop returns before the long
+   read's next chunk (`host_loop.cpp:496`), and the first word lands at the end of the chunk under way (the wait =
+   its remainder, at most one chunk). Pinned by `late_prompt_case` (the short one's read is the next call,
+   `order[0] == 1`).
+6. The toy reproduces the measured shape: `read_wait_cases`'s fifth case (added in the fix pass) submits the short
+   prompt AFTER the read has begun, on a family that declares no `reads_yield` - as the measured build's ik2 did:
+   the short one's first read call follows TWO of the long read's chunk ends (the one under way, then the one that
+   ran before its read), both switch states. With the switch on, the chunk that starts after the arrival is sized
+   by time - the long read's chunks `1024 1792 2047 2048` against the whole `1024 2047 2048` (768 = 0.853 tok/ms
+   x 1000 ms, rounded to 256) - item 2's "also when the read has already begun" (`host_loop.cpp:511`'s per-chunk
+   consult).
+7. What the switch adds on top of the ordering: from the moment somebody waits or answers, the read's NEXT chunk is
+   about a second of its own rate (floor: the family's 1024) - so the remainder itself shrinks for every chunk
+   that starts after the arrival. A chunk already under way keeps its size (the full chunk while nobody else is
+   there - the addendum's own rule): a chat sent 2 s into the read still waits the whole first chunk's remainder;
+   the switch's mark is on every chunk after that, and on the answers running beside them.
 
 ### The total read time
 
@@ -288,11 +349,11 @@ The tokens are fixed; only the chunk boundaries multiply. A 29565-token read: Li
 (the per-chunk overhead the P40 log does not separate - 91.68 s includes all of it), so the read grows by `14c` /
 `21c`:
 
-| c | Ling (91.7 s) | Inkling (~84.5 s) |
+| c | Ling (91.7 s) | Inkling (~75 s at the addendum's ~395 tok/s) |
 |---|---|---|
-| 20 ms | +0.3 s (+0.3%) | +0.4 s (+0.5%) |
-| 50 ms | +0.7 s (+0.8%) | +1.1 s (+1.2%) |
-| 100 ms | +1.4 s (+1.5%) | +2.1 s (+2.5%) |
+| 20 ms | +0.3 s (+0.3%) | +0.4 s (+0.6%) |
+| 50 ms | +0.7 s (+0.8%) | +1.1 s (+1.4%) |
+| 100 ms | +1.4 s (+1.5%) | +2.1 s (+2.8%) |
 
 The floors cap the boundary count at 29565/1024 ~ 29 - that is what keeps the growth bounded. A **lone read** (nobody
 waiting, nothing answering) takes the whole chunk as before - the CPU test pins it (`1023 1024` both ways) - so its
@@ -304,29 +365,56 @@ the wait saved (seconds) dwarfs the boundary cost (fractions of a second).
 Unchanged by construction: Ling's `decode_share = 1` (`host_main.cpp:1299`, turn family) owes the answers
 `decode_share * ms` of decode after each read chunk (`decode_due_ms_`, `host_loop.cpp:494`) - the read:answer time
 ratio is 1:1 whatever the chunk size; the switch changes the granularity (the answer's stalls), not the share. The
-measured 15.1 tok/s beside the read should stay ~15 (the two-chats 18.4 is the both-answers ceiling). The card run
-confirms no regression.
+measured 15.1 tok/s beside the read (Ling) should stay ~15 (the two-chats 18.4 is the both-answers ceiling); on
+Inkling the addendum's baseline is **8.2 tok/s** beside the 4096-chunk read (14.7 with 2048-token chunks - the drop
+tracks the chunk doubling, fewer windows per read-second, not this switch). The card run confirms no regression
+against those figures.
 
 ### The card commands (left to the manager; nothing here touches a GPU)
 
 Build the setup's own CUDA line for the P40 (sm_61 needs a CUDA 12.x toolkit - `tools/build.py` probes):
 `python3 tools/build.py --backend cuda --arch 61 <build dir>`, then the model host with the Ling pack over the
 `ref/p40-ling-parallel2.txt` schedule ("read" alone; "read again" with the chat sent 2 s in; "two" chats), once per
-arm:
+arm - and the same schedule with the ik2 (Inkling) pack, once per arm. The corrected baselines: the addendum's
+**16.8 s / 8.2 tok/s** on Inkling (PLAN:17-18 - the ik2-room-144 build, no ordering for ik2) and **5.9 s / 14.7
+tok/s** with 2048-token chunks; Ling's 3.94 s / 15.1 tok/s (ref log).
 
-- **Arm A (switch off - the reference):** reproduces the log: the read's first word ~91.7 s; the chat's first word
-  ~3.9 s; the chat ~15 tok/s beside it.
+- **Arm A (switch off - the reference):**
+  - Ling: reproduces the log: the read's first word ~91.7 s; the chat's first word ~3.9 s; the chat ~15 tok/s
+    beside it.
+  - Inkling: the addendum's case - a 24.4K read (4096-token chunks, ~10.4 s at the run's rate), a chat sent 2 s
+    into it. The addendum measured **16.8 s** on the pre-ordering build (the chunk after next - "find out why"
+    above). This branch's base carries host-late-prompt-144's ordering, so arm A's chat goes in at the END of the
+    chunk under way: first word ~ the remainder of that chunk (<= ~10.4 s; ~8.4 s at a 2 s-in send), the wait
+    inside one chunk; ~8.2 tok/s beside the read. If the run shows ~16.8 s, the build predates the ordering
+    (`reads_yield` in `ik2_model.hpp`) - rebuild before grading arm B. The per-chunk timing lines pin the chunk
+    time and which chunk the first word lands at.
 - **Arm B (`SAGUARO_HOST_READ_WAIT_CHUNK=1`):** the load line once - `[host] SAGUARO_HOST_READ_WAIT_CHUNK is on: a
-  read's next chunk is about a second of the read's own rate while somebody waits or answers ...`; then, against the
-  model above:
-  1. the chat's first word **~1.7-2.5 s** (mean 1.7 + its own 29-token read + the first window), against 3.94 s;
-  2. the read's first word ~91.7-93 s - the total read time inside the +1.5% bound (a lone-read run first: its first
-     word must not move at all - `c` is measured by the delta, or by the per-chunk timing lines);
-  3. the chat's tok/s beside the read ~15 - no regression;
-  4. a running answer's longest stall between two read chunks ~3.3 s, against ~6.6 s (the BRP/BRA line gaps);
-  5. the Inkling arm (ik2 pack): the chat's first word ~1.5 s, against 5.9 s.
-- **Keep/drop:** keep the switch on only if 1. holds (the wait drops by at least half) and 2./3. hold (the read's
-  total and the answer's throughput do not regress); otherwise it stays off - which is its default.
+  read's next chunk is about a second of the read's own rate while somebody waits or answers ...`; then, against
+  the model above:
+  1. a chat sent 2 s into the read still waits the WHOLE first chunk's remainder (the chunk under way started when
+     nobody waited - the addendum's own "the full chunk while nobody else is there"): Ling ~3.9 s as arm A, Inkling
+     ~8.4 s as arm A; the switch's first-word mark is on a chat sent during a SIZED chunk
+     (after the read has run a while): **~1.7-2.5 s** (Ling) / **~1.3-2 s** (Inkling), against up to one whole
+     chunk (6.6 / 10.4 s) in arm A;
+  2. the read's first word ~91.7-93 s (Ling) - the total read time inside the +1.5% bound (a lone-read run first:
+     its first word must not move at all - `c` is measured by the delta, or by the per-chunk timing lines);
+  3. the chat's tok/s beside the read ~15 (Ling) / ~8.2 (Inkling) - no regression against the corrected baselines;
+  4. a running answer's longest stall between two read chunks ~3.3 s (Ling) / ~2.6 s (Inkling), against ~6.6 /
+     ~10.4 s in arm A (the BRP/BRA line gaps);
+  5. **the RX 9070 XT (gfx1201) arm** - the addendum's own case (PLAN:19): a chat sent 2 s into a ~950 tok/s read
+     measured 2.9 s first word and 16 tok/s beside it. The switch is host code (`runtime/sched`), card-independent:
+     the same rule applies on gfx1201, and so does the ordering. Arm A: the chat goes in at the end of the chunk
+     under way (~2.3-2.9 s at a 2 s-in send, a 4096 chunk being ~4.3 s at ~950 tok/s), 16 tok/s beside it. Arm B:
+     the chunks after the arrival are 1024 (~1.1 s): a running answer's stall ~1.1 s, a chat during a sized chunk
+     ~0.5-1.1 s. Build: `python3 tools/build.py --backend hip --arch gfx1201 <build dir>` (the setup's HIP line).
+- **Keep/drop - graded against the corrected baselines** (Inkling 16.8 s / 8.2 tok/s; 9070 XT 2.9 s / 16 tok/s;
+  Ling 3.94 s / 15.1 tok/s): keep the switch on only if the wait drops by at least half against the baseline and
+  the read's total and the answer's throughput do not regress (items 2./3.); otherwise it stays off - which is its
+  default. Note for the grading: on this branch the ordering alone brings the first chat inside one chunk (Inkling
+  ~8.4 s against the pre-ordering 16.8 s) - the switch's own contribution is the sized chunks after the arrival
+  (items 1./4./5.: the running answer's stall and later arrivals), so grade the switch on those, with the
+  baseline-relative drop as the headline.
 
 Qwen's own cap (`generate.cpp:16963`, on by default with CUDA) is untouched by this switch; a Qwen card run with
 both on must show the same chunk sizes as arm A's engine cap alone (the host's outer cap is the same rule).
