@@ -35,6 +35,10 @@ public:
     Status keep(int lane, std::span<const int> cells) override;
     spec::ModelDrafter* drafter() override;   // (unit 4) the DSpark drafter; null without the switch or the blocks
     int read_chunk() const override;
+    // (host-late-prompt-144) the engine's feed() ends at a chunk every device reaches when another request came
+    // (ReadCtx::yield), the chunks read kept; prefill() hands the host's yield flag to the engine's set_yield and
+    // reports the tokens read (Model::fed()), so the host goes on with the read that has the least left.
+    bool reads_yield() const override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
     int64_t expert_ram_held() const override;   // (what the load copied: none when they did not all fit)
