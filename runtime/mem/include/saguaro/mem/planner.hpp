@@ -140,6 +140,11 @@ struct ModelDemand {
     // sized into the card's own room after its need (DeviceLine::expert_vram), never a validity term. Set, they
     // replace expert_bytes' even sizing. Empty: none.
     std::vector<uint64_t> device_expert_bytes;
+    // The per-card growth transient booked into device_must_bytes (host_plan.hpp's card_demand: the largest
+    // per-cell part's half at the context - the Store grows a part through a copy of it).  A family whose cache
+    // gives way as the conversations grow (DevicePlace::cache_gives_at_load) sizes its cache at load past the must
+    // less this: the give-way covers the growth (host_plan.hpp's cache_fit).  Empty: none.
+    std::vector<uint64_t> device_transient_bytes;
 };
 
 /// The config (ARCH 4's settings keys the planner reads; P2a's settings.toml validates them before this).
@@ -158,6 +163,7 @@ struct DeviceLine {
     int id = 0;
     uint64_t capacity = 0, must = 0, guarantee = 0, need = 0, have = 0;
     uint64_t expert_vram = 0;   // the card's expert cache: its room past the need, up to its experts (device_expert_bytes)
+    uint64_t transient = 0;     // the growth transient inside must (ModelDemand::device_transient_bytes), 0: none
     bool ok = false;
 };
 
@@ -464,6 +470,7 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
         dl.id = static_cast<int>(d);
         dl.capacity = sub_sat(sub_sat(df.vram_bytes, demand.overhead_device_bytes), cap_cut);
         dl.must = must_split[d] + (d == 0 ? demand.vision_loan_bytes : 0);
+        dl.transient = d < demand.device_transient_bytes.size() ? demand.device_transient_bytes[d] : 0;
         dl.guarantee = window_split[d];
         dl.need = dl.must + dl.guarantee;
         dl.have = dl.capacity;
