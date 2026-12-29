@@ -33,6 +33,53 @@ whole-context expression byte for byte, as every unit before had it.
 - The layer split prices the index at `min(ctx, el_pos)` and the K/V at `kv_resident`
   (`src/mm3/mm3_model.cu:2379-2384`).
 
+### QFN and Inkling on the host (the plan's item 1 references)
+
+The plan asks how QFN and Inkling do the same on the host - the state part's growth, the experts' give-way,
+what the plan books at the load. QFN has the answer; Inkling has the give-way but no elastic state. (The
+review of this branch - `REVIEW-RESULT.md`, finding F1 - is why this record is here.)
+
+- **QFN - the state's growth: the elastic K/V** (`models/qfn/qfn_kv_room.cpp`, driven from the engine's serve
+  program - `engines/qfn/src/program/generate.cpp:993-1000`, "the elastic K/V (--kv-grow):
+  models/qfn/qfn_kv_room.cpp"): the K/V pools "hold physical memory only for the cells the requests reach"
+  where before they were "Allocated for the whole --max-context up front" (`qfn_kv_room.cpp:15-17`).
+  `KvRoom::ensure` grows the K/V to the cells a request reaches (`:50-174`; the `kvg.grows` counter at `:163`),
+  `KvRoom::trim` gives the cells back when a request needs far fewer (`:178-264`).
+- **QFN - the experts' give-way**: when the K/V needs room, "slots just below the prompt path's loan give up
+  their experts (the CPU computes those from RAM, like any miss) and their whole chunks are mapped into the
+  K/V; a later short request hands them back and the slots are refilled with the profile's hottest experts"
+  (`:17-19`). The give loop walks the slots down from the prompt path's loan; an expert there hotter than the
+  coldest loan-region resident moves into that one's slot, "the cache then holds what a smaller cache would"
+  (`:66-69`, `:89-132`), and the trim remaps the chunks back and refills the slots from the profile
+  (`:226-244`). The host's give-way is QFN's shape: `give_way_rank` (`app/model_host/host_plan.hpp:549-553`)
+  is the host's copy of QFN's (`engines/qfn/src/program/evict_conversations.hpp:58-62`), and `CardBudget` is
+  "QFN's give-way against its resident budget" (`host_plan.hpp:555-561`, the struct at `:562+`): a growth past
+  the budget makes the family's cache give way - at most down to its floor - and a quiet point takes back what
+  the conversations no longer fill. This unit's index growth rides that give-way
+  (`models/mm3/mm3_runtime.cpp:445-460`, wired at `app/model_host/host_main.cpp:1240`).
+- **QFN - what the plan books at the load**: the conversations' state at the load's cells, booked as used
+  (`load_state_bytes`, `host_plan.hpp:374-387`); the growth's transient `(full + 1) / 2` and the allocator's
+  rounding in the must (`host_plan.hpp:179-182`); the K/V window booked at the window's cells, not the
+  context's - "QFN's `--kv-resident` planning" (`host_plan.hpp:107-109`, the engine's `plan_demand`:
+  `kv_resident_cells` + the pinned total).
+- **Inkling - no elastic K/V on the host, said so** (ref/RULES.md:5, "invent only where neither has an
+  answer, and say so"): `models/ik2`'s only "elastic" is the vision tower's `idle_s`
+  (`models/ik2/ik2_tower.hpp:42`, "elastic_idle_s" - the picture reader leaving the card this long after its
+  last picture; nothing to do with the K/V). Its state parts are fixed at the describe - `kv_global` (VRAM, or
+  the windowed `Tier::both` with the K/V window on, ik2-kvstream-144), `kv_ring`, `conv_hist`, `draft_rec`
+  (`models/ik2/ik2_spec.hpp:418-428`) - and none grows. What Inkling has is the give-way: `SAGUARO_IK2_HOST_GIVE`
+  sizes the offload path's cache with the state at the load's cells (`ik2_model.cpp:48-51`,
+  `c.keep_now = host_keep(s, 0, load_cells(ctx_), ...)`), "the chats' growth takes the rest back through
+  give_way / take_back" - `Ik2Model::give_way`/`take_back` over the engine's thread, the host's `CardBudget`
+  asking in whole slots (`ik2_model.cpp:306-323`). And Inkling's plan books the full context: `host_keep` is
+  "the VRAM card `dev` keeps for the host's own allocations: `rows` conversations' state at the full context,
+  the room its growth copies through, the logits and the host's margin" (`ik2_spec.hpp:342-357`).
+- **What this unit took from them**: nothing invented. The growing index part is the old mm3 engine's elastic
+  index (above: `mm3_model.cu:686-688`, `:702`, `:762-766`, `:884`), and the give-way is the host's QFN-shaped
+  `CardBudget` this family already wires. QFN's elastic K/V is the engine-level VMM analogue of the same idea -
+  physical memory only for the cells reached, the experts giving and coming back - and Inkling has no state
+  growth to reference.
+
 ### The model host (this unit)
 
 - **The growing part** - `include/saguaro/model/model.hpp:129-134`: `StatePart::grows`, "a per-cell `Tier::vram`
@@ -134,7 +181,8 @@ The cost: the plan-time check no longer verifies the whole-context index fits be
 The guarantee is carried by the give-way, and a chat that grows past what the card holds - the experts at their
 floor and the region still needing more - fails by name at growth time rather than the load being refused. This is
 the same trade the old engine's elastic index made (`el_pos` grew by taking the coldest resident experts,
-`src/mm3/mm3_model.cu:2366-2367`) and the one QFN's and Ling's elastic K/V make; Ken's rule - context not in use
+`src/mm3/mm3_model.cu:2366-2367`) and the one QFN's elastic K/V (`models/qfn/qfn_kv_room.cpp:15-21`) and
+Ling's elastic K/V (`src/ling/ling_elastic.hpp:1-8`) make; Ken's rule - context not in use
 costs nothing - is what it buys. Whether the full context is reachable on a given card - whether the experts at
 their floor plus the whole-context index fit - is exactly the room audit's open question 4, and card test 2 below
 measures it.
