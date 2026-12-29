@@ -50,6 +50,13 @@ public:
     int read_chunk() const override { return geo_.chunk; }
     // A read and the answers take turns of about a second (the engine binds one state a call).
     double read_turn_ms() const override { return 1000; }
+    // (host-late-prompt-144) a read gives way to a request that came while it was under way: the host goes on with
+    // the read that has the least left, so a short late prompt is answered after this chunk instead of waiting for the
+    // whole read.  Only the host's ordering: one prefill call is one g_hchunk pass (the engine's chunk is the family's
+    // read_chunk), and the engine's in_passes reads its stop flag before the first pass too (ik2_hosted_call.hpp:108),
+    // so a ReadCtx::yield wired into it could end a call with done 0 - which the host reads as a cancel.  Cutting the
+    // pass smaller is the engine's (the plan's "do not cut it smaller"); the host's ordering is this family's fix.
+    bool reads_yield() const override { return true; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
     // (ik2-give, unit 3 step 6: the host's CardBudget rounds to slots and asks; the engine's units are larger,
     // so a request above zero gives one unit more and the answer is what was really given - the bytes mapped

@@ -462,6 +462,16 @@ vision::Tower* Ds4Model::tower() { return p_->tower.get(); }
 
 int Ds4Model::read_chunk() const { return p_->bound ? p_->engine.prompt_chunk() : 0; }
 
+// (host-late-prompt-144) a read gives way to a request that came while it was under way: the host ends its turn and
+// goes on with the read that has the least left, so a short late prompt is answered after this chunk instead of
+// waiting for the whole read.  The engine's feed() yields at a chunk only on the stop flag (set_yield, bind): wiring
+// ReadCtx::yield into it too was left out because the engine's yield can report fed()=0 when the flag is seen before
+// the first chunk starts (it has no Ling ReadFeed's "blk > 0" guard, ling_host_seam.hpp:51), and the host reads a
+// stopped call with done 0 and no parts as a cancel (host_loop.cpp read_ended) - so a yield here could end a read the
+// plan meant to keep.  The host's own ordering (reads_yield) is the fix this family takes; the engine's first-chunk
+// guard is the follow-up that would let a read also end inside a chunk.
+bool Ds4Model::reads_yield() const { return p_->bound; }
+
 uint64_t Ds4Model::give_way(int dev, uint64_t bytes) {
     if (dev != p_->engine_dev()) return 0;
     // (DS4_HOST_GIVE_WAY unit 2 step 5) CacheRoom first - the room the plan left the conversations free from the

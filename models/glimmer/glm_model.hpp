@@ -74,6 +74,12 @@ public:
     saguaro::model::Status finish(int lane) override;
     saguaro::model::spec::ModelDrafter* drafter() override;
     int read_chunk() const override;
+    // (host-late-prompt-144) a read gives way to a request that came while it was under way: the host goes on with
+    // the read that has the least left, so a short late prompt is answered after this chunk instead of waiting for the
+    // whole read.  The plain read's walk (do_prefill) ends at a kReadSub walk on ReadCtx::yield as it does on the stop
+    // flag.  The wide read (reads_beside) ends at its call's end - its passes overlap across the stages and have no
+    // block to give way at - so for it the host's ordering carries the fix.
+    bool reads_yield() const override { return true; }
     void set_stop_flag(const std::atomic<bool>* flag) override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
