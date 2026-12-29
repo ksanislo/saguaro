@@ -177,10 +177,9 @@ Fixed:
 - Qwen on `saguaro-qfn`: a chat read back from its session file now saves only what is new; before, the first save
   after the read copied the whole conversation again on the serve thread - 4 s for 500K tokens, every slot stopped -
   though the file already held it. (#58, thanks to StrikeDeader)
-- **NemoChonk's setup no longer offers UD-Q8_K_XL, which comes in two parts.** The engine's loader reads one shard
-  only, so the two-part file downloaded whole (58 GB) and then failed to start; the setup leaves split files off
-  this family's menu and refuses one before the download, in words. The single-file packs are as before.
-  (#67, thanks to Bg983HjPD992)
+- **NemoChonk reads model files that come in several parts.** The engine took one file only, so unsloth's UD-Q8_K_XL
+  (two parts, 58 GB) downloaded whole and then failed to start; it now takes every part of a set, from any part's
+  name, and says which one is missing. (#67, thanks to Bg983HjPD992)
 - **Inkling 2's setup checks for zstd before it offers a Strata pack.** A build without `zstd.h` + `libzstd` reads
   `.strata` packs only by refusing them at load, and the setup built such an engine and recommended SQ-20 anyway;
   now it checks the same two things CMake does, recommends the unsloth GGUF without them and names the package
@@ -192,7 +191,7 @@ Fixed:
   sentence and drafts with the MTP block; existing configs with `--draft dmtp` keep starting with the MTP drafts;
   the engine's code stays. (#72, thanks to Maro-Valenday)
 - **A downloaded model file is read before the config is written.** The setup reads the file's header with the
-  family's own check - NemoChonk's loader's own refusals (a split file, another architecture) and Inkling 2's
+  family's own check - NemoChonk's loader's own refusals (a part missing or out of place, another architecture) and Inkling 2's
   `.strata` pack header - so a file that cannot start is reported in words, with the setup's exit code not 0,
   instead of after a 20-60 GB download and a failed start. (#67, #70; thanks to Bg983HjPD992)
 

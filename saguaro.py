@@ -18187,13 +18187,8 @@ def nemochonk_entry(geometry: str, pack_name: str) -> dict:
     """A geometry's pack as offer_download reads it (tools/nemochonk/setup.py entry()): the pack's model file(s)
     and the MTP head, every file pinned by revision and sha256 - no mmproj (the model host serves no pictures in
     this release, text only).  The catalog's gate holds a pack whose pins are not filled - the refusal names what
-    to fill, from where (Q2/Q11).  A split pack is refused here too, before any download (issue #67: the engine's
-    loader reads one shard only; choose_nemochonk_pack leaves such packs off the menu, and a pack named past it -
-    --quant, a tree leaf - stops here with the refusal's words, not after a 58 GB download that cannot start)."""
+    to fill, from where (Q2/Q11)."""
     from tools.nemochonk import setup as NC
-    if pack_name in NC.packs(geometry) and NC.pack_is_split(geometry, pack_name):
-        fail(NC.split_refusal(geometry, pack_name),
-             f"set up a single-file pack instead: {ME} --setup --model nemochonk-nano")
     try:
         return NC.entry(geometry, pack_name)
     except ValueError as e:
@@ -18308,19 +18303,10 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
     before this one (choose_nemochonk_geometry), and the tree's catalog is Nano's, so Flash keeps the flat menu
     (its files are pinned and return as published); a pack the tree offers goes through this menu's own size
     warning and confirm, a catalog file the setup does not pack is taken with its companions and the setup ends
-    with the open-item note (tree_route).  A split pack is off this menu (issue #67: the engine's loader reads one
-    shard only - UD-Q8_K_XL's two parts are refused by nemochonk_entry before a download, and the tree's gate
-    names the same refusal)."""
+    with the open-item note (tree_route)."""
     from tools.nemochonk import setup as NC
-    # (a split pack is off the menu too - issue #67: the engine's loader reads one shard only, so UD-Q8_K_XL's two
-    #  parts would download whole and then fail to start; nemochonk_entry refuses one named past this menu)
-    offered = [p for p in NC.packs(geometry)
-               if not NC.unpinned(NC.pack_files(geometry, p)) and not NC.pack_is_split(geometry, p)]
+    offered = [p for p in NC.packs(geometry) if not NC.unpinned(NC.pack_files(geometry, p))]
     if not offered:
-        if NC.packs(geometry) and all(NC.pack_is_split(geometry, p) for p in NC.packs(geometry)):
-            fail(f"NemoChonk {geometry}'s packs all come in several parts and the engine's loader reads one "
-                 "shard only (issue #67), so none is offered",
-                 f"set up NemoChonk Nano's single-file packs: {ME} --setup --model nemochonk-nano")
         fail(f"NemoChonk {geometry}'s packs are not pinned yet - {NC.CATALOG.name}'s gate holds them",
              f"fill {NC.CATALOG.name}'s pins from the repos' trees, or set up another model: {ME} --setup")
     pre = getattr(a, "_tree_pack", None)               # (--quant named one of the tree's packs: take it, no menu)
@@ -18337,12 +18323,6 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
     shown = {p: NC.pack(geometry, p).get("shown") or p for p in offered}
     blurb = {p: NC.pack(geometry, p).get("blurb") or "" for p in offered}
     screen, more = first, [p for p in offered if p not in first]
-    def nc_gate(l):                                   # (the tree's gate: a pack this menu does not offer - an
-        if not tree_leaf_is_flow(model_id, l) or l in offered:   #  unpinned one, or a split one (#67) - is
-            return None                               #  refused here with its own reason, before any download)
-        if l in NC.packs(geometry) and NC.pack_is_split(geometry, l):
-            return NC.split_refusal(geometry, l)
-        return f"{l} is not a pinned pack of NemoChonk {NC.model(geometry)['name']}"
     while True:
         options, keys, default = _menu_screen(screen, more, budget, before, shown, blurb,
                                               lambda p: NC.main_gb(geometry, p),
@@ -18361,7 +18341,9 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
         if pick == "all files":
             leaf = tree_choose(a, model_id, before, pc=pc,
                                backend=(pc or {}).get("backend"), cards=(pc or {}).get("gpus"),
-                               gate=nc_gate)
+                               gate=lambda l: None
+                               if not tree_leaf_is_flow(model_id, l) or l in offered
+                               else f"{l} is not a pinned pack of NemoChonk {NC.model(geometry)['name']}")
             if leaf is None:
                 continue                                        # (backed out of the tree: the pack menu again)
             if not tree_leaf_is_flow(model_id, leaf):
@@ -18470,13 +18452,10 @@ def glimmer_dir(a, models: Path, prev: dict, pack_name: str) -> Path:
 
 
 def nemochonk_header_check(files: list, models: list) -> None:
-    """PLAN-setup-start-144 step 4: the downloaded files' headers, read with the family's own check before the
-    config is written - the loader's own refusals mirrored (models/nemochonk/loader/gguf_loader.hpp): load() refuses
-    a split file ("a split GGUF of N shards: N0.2 reads a single shard", :1004, and load_mtp()'s :1188) and
-    geometry_from_meta refuses any architecture but "nemochonk" ("this loader requires 'nemochonk'", :220).  A file
-    that cannot start is reported here in words (fail(): the exit code is not 0), not after the download and a
-    failed start.  `models`: the pack's model file names - theirs carry the geometry's architecture; the rest (the
-    MTP head, further shards) are read for the split check alone, as load_mtp() reads them."""
+    """The downloaded files' headers, read as the engine's loader reads them (models/nemochonk/loader/gguf_loader.hpp,
+    load() and load_mtp()) before the config is written: the model's parts in order (split.count / split.no), its
+    architecture (a split set's first part names it), the MTP head one file.  `models`: the pack's model file names,
+    in order."""
     from gguf_reader import GGUFFile
     for f in files:
         try:
@@ -18484,12 +18463,13 @@ def nemochonk_header_check(files: list, models: list) -> None:
         except Exception as e:                             # noqa: BLE001 - a cut or foreign file raises anything
             fail(f"{f.name}: not a whole GGUF file the engine's loader could read ({e})",
                  f"let the download finish, or delete the file and run {ME} --setup again")
-        sc = g.metadata.get("split.count", 1)
-        if isinstance(sc, int) and sc > 1:
-            fail(f"{f.name}: a split GGUF of {sc} shards: N0.2 reads a single shard "
-                 "(models/nemochonk/loader/gguf_loader.hpp)",
-                 f"set up a single-file pack instead: {ME} --setup --model nemochonk-nano")
-        if f.name in models:
+        count, no = g.metadata.get("split.count", 1), g.metadata.get("split.no", 0)
+        want = (len(models), models.index(f.name)) if f.name in models else (1, 0)
+        if (max(count, 1), no) != want:
+            fail(f"{f.name}: the file says it is part {no + 1} of {max(count, 1)}, the engine expects part "
+                 f"{want[1] + 1} of {want[0]} here",
+                 f"delete the file and run {ME} --setup again")
+        if f.name in models and no == 0:
             arch = g.metadata.get("general.architecture", "")
             if arch != "nemochonk":
                 fail(f"{f.name}: architecture is {arch!r}, the engine's NemoChonk loader requires 'nemochonk' "
