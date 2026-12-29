@@ -1,7 +1,8 @@
 # REPORT-mm3-index-elastic-145: MiniMax's index takes card room as the chat grows, not for the whole context
 
 Unit `mm3-index-elastic-145`, on base `saguaro/q1-int-144` (branch `saguaro/q1-mm3-index-elastic-145`), per
-`PLAN-mm3-index-elastic-145.md`; `ref/RULES.md` binds. CPU only - no card, no engine, no `nvidia-smi`.
+`PLAN-mm3-index-elastic-145.md`; `ref/RULES.md` binds. CPU tests, a CUDA build and a HIP syntax pass only -
+no card, no engine, no `nvidia-smi`.
 
 ## What this is
 
@@ -187,21 +188,64 @@ costs nothing - is what it buys. Whether the full context is reachable on a give
 their floor plus the whole-context index fit - is exactly the room audit's open question 4, and card test 2 below
 measures it.
 
-## No CUDA, no HIP
+## The CUDA build and the HIP syntax pass (the plan's scope line - no card)
 
-None of the changed files is a `.cu`/`.cuh`: the unit touches three headers (`include/saguaro/model/model.hpp`,
-`models/mm3/mm3_spec.hpp`, `app/model_host/host_plan.hpp`) and one CPU-only test
-(`models/mm3/tests/mm3_spec_test.cpp`). No `.cu`/`.cuh` includes a changed header - verified by grep: no direct
-include of `model/model.hpp`, `mm3_spec.hpp` or `host_plan.hpp` in any `.cu`/`.cuh`; the old engines' own headers
-(`src/mm3/`, `src/ling/`, `src/ik2/`) do not include the model host's `model.hpp`; `model.hpp` is included only by
-the model host's family headers and tests, all CPU translation units. So no CUDA target is touched and no HIP
-translation unit includes a changed header - the changed headers have no CUDA/HIP part of their own. This machine
-has no CUDA/HIP toolchain (no `nvcc`, no `hipcc`); the unit is CPU-only. No CUDA build or HIP syntax check is owed
-(there is no changed CUDA/HIP translation unit to build or check) and none was run. The CPU tests verify the
-change: `mm3_spec_test` 360/0, and `store_test` and `host_place_test` - the two targets that construct
-`StatePart` positionally - compile and pass, so the new field's placement (before `ring`/`ring_live`) breaks no
-initializer; every positional `StatePart` init in the tree sets eight fields (through `blocks`), and the `ring`
-fields are set by assignment.
+The plan's scope line is "CPU + CUDA build + HIP syntax only: no card", and ref/RULES.md:4 binds: build only
+the targets the change touches (at most 6 jobs, `nice -n 10`), and for HIP compile only the changed files with
+the command from `compile_commands.json` - never the full `hip_syntax_check.py` sweep, which the integration
+runs once. (The branch's first record here said "no CUDA, no HIP" on two claims this worktree falsifies: a
+direct-include-only grep missed that the changed `model.hpp` rides a CUDA/HIP translation unit by inclusion,
+and a PATH probe missed the toolchains the plan names. The review - `REVIEW-RESULT.md`, finding F2 - is why
+this section is what it is now; the checks below were run to carry the plan's scope line out.)
+
+The changed files are three headers (`include/saguaro/model/model.hpp`, `models/mm3/mm3_spec.hpp`,
+`app/model_host/host_plan.hpp`) and one CPU-only test (`models/mm3/tests/mm3_spec_test.cpp`); none is a
+`.cu`/`.cuh`, but the exposure is not zero. The true exposure, traced over every `.cu`/`.cuh` in the tree
+(340 files; `scratch/trace_includes_fix.log`) and over every entry of the HIP database's compile_commands
+(`scratch/hip_exposure.py` -> `scratch/hip_exposure.log`):
+
+- **`models/ling/ling_host.cu` is the only CUDA/HIP translation unit that reaches a changed header**: it
+  includes `model/model.hpp` via `models/ling/ling_spec.hpp:31` (also `ling_host.hpp:4`, `ling_draft.hpp:18`,
+  `ling_vision_host.hpp:19`), and it is compiled by nvcc into `ling_model`
+  (`models/ling/CMakeLists.txt:8,12-13`) and as LANGUAGE HIP in the HIP build (same file, the
+  MAYA_ENABLE_HIP branch). No `.cu` reaches `mm3_spec.hpp` or `host_plan.hpp`.
+- The HIP database's `.cpp` entries reach the changed headers more widely: `host_plan.hpp` rides
+  `app/model_host/host_main.cpp` alone, `mm3_spec.hpp` rides `models/mm3/mm3_runtime.cpp` and
+  `models/mm3/register.cpp` alone, and `model.hpp` rides some 45 further `.cpp` TUs (the family hosts, the
+  store, the host app) - the pre-existing surface, the branch's one added field carrying no HIP-conditional,
+  the same sources the CPU build compiles (`saguaro_host` built in the CPU rebuild), and the integration's
+  one-time full sweep covers the rest.
+- `mm3_spec_test.cpp` is a CPU-only test, not in the database (the configure's tests are off) - no HIP part,
+  no check owed, said so.
+
+Both checks were run here - builds and syntax passes only: no GPU test binary, no engine, no
+`nvidia-smi`/`rocm-smi` load.
+
+- **CUDA** - the one target the change touches: `ling_model`, the target that compiles `ling_host.cu`
+  (`models/ling/CMakeLists.txt:12-13`). Configured `-DMAYA_ENABLE_CUDA=ON
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75` (the repo's default
+  arch, `tools/build.py:45`) `-DMAYA_GGML_DIR=/data/llm/toolchains/llama.cpp-3cf03257`, tests off
+  (`scratch/build-cuda`, its CMakeCache verified), then built with nvcc 13.1.115, -j6, `nice -n 10`, the
+  target's objects removed first so `ling_host.cu` and `register.cpp` compile fresh
+  (`scratch/cuda_build_fix.log`): **"Built target ling_model"**, `ling_host.cu.o` compiled, `libling_model.a`
+  linked, rc 0 - no warning in a changed file or in `ling_host.cu` (the target's build log carries none at
+  all).
+- **HIP** - through the one-time configure the brief names (`tools/hip_syntax_check.py --rocm
+  /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201`; its
+  758-entry database at `scratch/hip-syntax/configure/compile_commands.json`, its full sweep stopped at the
+  database write - the integration runs the sweep once), `-fsyntax-only` through the database's own recorded
+  commands (the tool's `entry_command`: the entry's flags, `-o`/`-c` dropped, `-fsyntax-only` appended) for
+  the changed headers' translation units: `models/ling/ling_host.cu` **rc 0, clean for gfx1201**
+  (`scratch/hip_fix_models_ling_ling_host.cu.log`; 4 warnings, every one pre-existing and outside the diff -
+  `ling_host.cu:682`'s `cudaSetDevice` nodiscard, disclosed in the prior review `eb1b4b0141`, and the ROCm
+  headers `amd_hip_runtime.h:206`, `amd_device_functions.h:82,149`), and the three `.cpp` TUs that directly
+  include the branch's new headers - `host_main.cpp`, `mm3_runtime.cpp`, `models/mm3/register.cpp` - **rc 0,
+  no warning** each (`scratch/hip_fix_*.log`).
+
+The CPU tests verify the change's C++ side: `mm3_spec_test` 360/0, and `store_test` and `host_place_test` -
+the two targets that construct `StatePart` positionally - compile and pass, so the new field's placement
+(before `ring`/`ring_live`) breaks no initializer; every positional `StatePart` init in the tree sets eight
+fields (through `blocks`), and the `ring` fields are set by assignment.
 
 ## The card commands (the manager's - none run here)
 
@@ -251,7 +295,7 @@ spread. The draft is orthogonal to the index; these runs carry no `--draft`.
    matched (`build-host/saguaro-mm3 --pack $P --gpus 0 --max-context 131072 --chunk 1024`, `SAGUARO_MM3_ELASTIC`
    on from 32768 by default, `docs/SETTINGS.md:2306`).
 
-## Checks run (CPU only)
+## Checks run (no card)
 
 - `mm3_spec_test`: 360 checks, 0 failed (`scratch/build/models/mm3/mm3_spec_test`).
 - `store_test`, `host_place_test`: built clean (the `StatePart` layout's positional-init consumers).
@@ -261,8 +305,11 @@ spread. The draft is orthogonal to the index; these runs carry no `--draft`.
 - `tools/gen_env_switch_table.py --check`: rc 0 (the generated `serve/env_switches.py` is unchanged - the scan
   takes `src/`, `engines/`, `models/qfn`, `runtime/mem`, not `models/mm3`).
 - `tools/test_settings_doc.py`: 5 OK (the switch is a family development switch, no `docs/SETTINGS.md` row owed).
-- No CUDA/HIP owed and none run: no changed file is a `.cu`/`.cuh`, no `.cu`/`.cuh` includes a changed header, and
-  no toolchain is on this machine (the section above).
+- The CUDA build and the HIP syntax pass: carried out and green - the section above (the one touched target
+  `ling_model` built with nvcc 13.1, -j6, `nice -n 10`, no warning in a changed file or in `ling_host.cu`;
+  `-fsyntax-only` clean for gfx1201 on `ling_host.cu` and on the three `.cpp` TUs that directly include the
+  branch's headers, through the one-time configure's database). No GPU test binary run, no engine, no
+  `nvidia-smi`/`rocm-smi` load: the card tests are the manager's, below.
 
 ## Commits
 
