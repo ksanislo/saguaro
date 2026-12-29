@@ -2878,13 +2878,20 @@ bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
     const bool ok = kv_relief(M, floor_b - fr, terr, false, &gave);
     size_t fr2 = 0;
     mem_info(&fr2, &tot);
-    // (the rows themselves must fit; the slack beside them is a margin - short of that alone the read runs, as before)
-    if ((!ok || fr2 < floor_b) && fr2 < (work_need > work_have ? work_need - work_have : 0)) {
+    // (the rows and the first-use buffers themselves must fit: the rows' shortfall plus the slack that stands for
+    //  the BLAS workspaces' and the attention's first-use buffers (ik2plan::kBlasFallbackSlack).  The room beside
+    //  them is a margin - short of that alone the read runs, as before.  The shortfall alone cannot be the test:
+    //  where work_need <= work_have (CUDA: no grouped rows at all; rdna once the rows are grown to the read's
+    //  chunk) the term is a size_t < 0, never true, and the refusal is dead - a starved read then runs into the
+    //  first-use cudaMallocs and cu_fail's _Exit(4) takes the whole engine, where :2843-2844 promises a message)
+    const size_t rows_short = work_need > work_have ? work_need - work_have : 0;
+    const size_t need_b = rows_short + ik2plan::kBlasFallbackSlack;
+    if ((!ok || fr2 < floor_b) && fr2 < need_b) {
         char b[320];
         std::snprintf(b, sizeof b,
             "the prompt read's work buffers need %.2f GiB free (the BLAS workspaces' slack and the AMD grouped"
             " experts' rows at the read's chunk) and the card had %.2f GiB",
-            floor_b / 1073741824.0, fr / 1073741824.0);
+            need_b / 1073741824.0, fr / 1073741824.0);
         err = b;
         if (!terr.empty()) err += " - " + terr;
         return false;
