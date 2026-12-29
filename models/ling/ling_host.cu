@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <span>
@@ -97,6 +98,11 @@ struct TowerFile {
         return ok;
     }
 };
+
+// (ling-step-144 step 2) The step profile's clock (SAGUARO_LING_STEP_PROFILE=1): milliseconds since an epoch.
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 }  // namespace
 
@@ -184,6 +190,7 @@ public:
             }
             engine_ = std::make_unique<::ling::Model>(cfg_.pack, o);
             engine_->host_stop(stop_);
+            prof_ = engine_->step_profile_on();   // (ling-step-144 step 2) the engine's switch, once at the load
             if (!cfg_.mmproj.empty()) {
                 // the tower the engine loaded is the one the seat adapter (tower()) and the reads' rows serve:
                 // its rows must be the model's width (convert_mmproj.py's projection_dim is the model's n_embd)
@@ -269,10 +276,15 @@ public:
             return Status::fail("ling: a step of more than " + std::to_string(kWindow) + " tokens a row");
         views_.assign(step.rows.begin(), step.rows.end());
         last_shared_ = false;
+        if (prof_) prof_bind_ = prof_step_ = prof_copy_ = prof_sync_ = 0.0;
         if (shared_step_ && step.rows.size() > 1) {
             std::vector<StepRow> plan;
             std::string why;
-            if (plan_shared(step, W, plan, why)) return run_shared(step, W, plan, out);
+            if (plan_shared(step, W, plan, why)) {
+                const Status s = run_shared(step, W, plan, out);
+                if (prof_ && s.ok) print_family_line((int) step.rows.size(), W);
+                return s;
+            }
         }
         std::vector<int64_t> pos;
         for (size_t r = 0; r < step.rows.size(); ++r) {
@@ -285,8 +297,17 @@ public:
             });
             if (!s.ok) return s;
         }
+        if (prof_) print_family_line((int) step.rows.size(), W);
         log_.began(0, W, pos, step.tokens.data());
         return {};
+    }
+
+    // (ling-step-144 step 2) The family's half of one token's cost, beside the engine's own line: bind_row's
+    // book, the engine call (step_window / step_rows), the logits copy's enqueue and the state sync.  keep()
+    // prints its own (prof_keep_).  Off: never called.
+    void print_family_line(int rows, int W) {
+        std::fprintf(stderr, "ling step-profile(family): bind=%.3f step=%.3f copy=%.3f sync=%.3f ms (%d rows x %d)\n",
+                     prof_bind_, prof_step_, prof_copy_, prof_sync_, rows, W);
     }
 
     // (ling-batch-144 step 1) The step's rows' places (ling_rows.hpp's StepRow) and whether the step shares one
@@ -334,6 +355,7 @@ public:
     // standing (the recurrent state is unusable past a half-run call: only a call at 0 is taken then, as
     // bind_row's refusal says).
     Status run_shared(const Step& step, int W, const std::vector<StepRow>& plan, StepOut& out) {
+        const double t0 = prof_ ? now_ms() : 0.0;   // (ling-step-144 step 2) the gather + bind is the family's bind
         const size_t R = step.rows.size();
         std::vector<::ling::Model::HostState> states(R);
         std::vector<int64_t> pos(R), end(R);
@@ -380,12 +402,20 @@ public:
             marks.put_back();   // (nothing ran: the rows stand where they stood)
             return Status::fail(std::string("ling: ") + e.what());
         }
+        if (prof_) prof_bind_ += now_ms() - t0;   // (ling-step-144 step 2) the gather + bind is the family's bind
         try {
+            const double t1 = prof_ ? now_ms() : 0.0;
             const float* lg = engine_->step_rows(step.tokens.data(), (int) R, W);
-            engine_->host_sync();
+            if (prof_) prof_step_ += now_ms() - t1;
+            // (ling-step-144 step 2) the copies first, then the one sync: host_sync() lands the logits copies
+            // (copy_logits no longer waits per cell) and the state's writes together - the host may move the state
+            // only past this point, as before.
             for (size_t r = 0; r < R; ++r)
                 for (int c = 0; c < W; ++c)
                     copy_logits(lg + ((size_t) r * W + (size_t) c) * (size_t) vocab_, out.logits, (int) r, c);
+            const double t2 = prof_ ? now_ms() : 0.0;
+            engine_->host_sync();
+            if (prof_) prof_sync_ += now_ms() - t2;
         } catch (const std::exception& e) {
             return Status::fail(std::string("ling: ") + e.what());   // (the marks stand: the state is unusable past it)
         }
@@ -406,7 +436,8 @@ public:
     // their own scratch (the engine's commit_window takes the row's slot; ling-batch-144 step 1).
     Status keep(int lane, std::span<const int> cells) override {
         const std::vector<WindowRow> rows = log_.keep(lane, cells.data(), (int) cells.size());
-        if (rows.empty()) return {};
+        if (rows.empty()) return {};   // (a width-1 step keeps nothing: WindowLog remembers it as such)
+        const double t0 = prof_ ? now_ms() : 0.0;   // (ling-step-144 step 2) the commit's cost, its own line
         const std::vector<int32_t>& tokens = log_.tokens(lane);
         const int W = rows.front().width;
         const bool shared = last_shared_;
@@ -436,6 +467,11 @@ public:
             return Status::fail(std::string("ling: ") + e.what());
         }
         unbind(b);
+        if (prof_) {
+            prof_keep_ = now_ms() - t0;
+            std::fprintf(stderr, "ling step-profile(family): keep=%.3f ms (%d rows x %d)\n", prof_keep_,
+                         (int) rows.size(), W);
+        }
         return {};
     }
 
@@ -584,10 +620,16 @@ private:
     template <class Fn>
     Status run(const SeqView& row, int64_t n, Fn&& fn) {
         Bound b;
+        const double t0 = prof_ ? now_ms() : 0.0;
         if (const Status s = bind_row(row, n, b); !s.ok) return s;
+        if (prof_) prof_bind_ += now_ms() - t0;
         try {
+            const double t1 = prof_ ? now_ms() : 0.0;
             const int64_t done = fn();
+            if (prof_) prof_step_ += now_ms() - t1;
+            const double t2 = prof_ ? now_ms() : 0.0;
             engine_->host_sync();
+            if (prof_) prof_sync_ += now_ms() - t2;
             set_row_level(index_, row.kv, b.turns ? 0 : row.pos, row.pos + done, engine_->rope_level() ? kYarn : kPlain);
             if (b.meta) b.meta->len = row.pos + done;
             if (b.meta) b.meta->reserved[0] = engine_->rope_delta();   // (the delta this call left: the next chunk and step continue from it)
@@ -669,16 +711,21 @@ private:
         }
     }
 
-    // The engine's logits row into the host's window, complete on return.
+    // The engine's logits row into the host's window.  The copy is enqueued on the output stream and NOT waited
+    // for here (ling-step-144 step 2: the per-cell cudaStreamSynchronize this replaces waited for the same stream
+    // every caller syncs right after - run()'s host_sync(), run_shared()'s engine_->host_sync() - so the step paid
+    // two full drains where one stands).  The enqueue's own error is checked here; a transfer fault surfaces at the
+    // caller's sync, as any CUDA error does.
     void copy_logits(const float* lg, const sample::LogitsWindow& w, int row, int cell) {
         if (!lg || !w.rows || row >= w.n_rows || cell >= w.width || w.vocab < vocab_)
             throw std::runtime_error("no logits row for the step");
+        const double t0 = prof_ ? now_ms() : 0.0;
         const cudaStream_t s = engine_->output_stream();
         cudaSetDevice(engine_->output_dev());
         cudaError_t e = cudaMemcpyAsync((void*) w.cell_at(row, cell), lg, (size_t) vocab_ * sizeof(float),
                                         cudaMemcpyDefault, s);
-        if (e == cudaSuccess) e = cudaStreamSynchronize(s);
         if (e != cudaSuccess) throw std::runtime_error(std::string("copying the logits: ") + cudaGetErrorString(e));
+        if (prof_) prof_copy_ += now_ms() - t0;
     }
 
     ModelConfig cfg_;
@@ -698,6 +745,12 @@ private:
     bool shared_step_ = false;
     double read_turn_ms_ = 0;
     bool last_shared_ = false;
+    // (ling-step-144 step 2) SAGUARO_LING_STEP_PROFILE=1 (the engine's switch, read at its load - prof_ follows
+    // it): the family's per-step ms - bind_row's book, the engine call, the logits copy, the state sync - printed
+    // beside the engine's own line, so one token's cost stands in two lines (engine: router / cpu_lane / fetch /
+    // wait / other; family: bind / copy / sync; keep() prints its own).  Off: no clock is read, nothing prints.
+    bool prof_ = false;
+    double prof_bind_ = 0, prof_step_ = 0, prof_copy_ = 0, prof_sync_ = 0, prof_keep_ = 0;
 };
 
 }  // namespace

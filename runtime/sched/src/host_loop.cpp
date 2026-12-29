@@ -2041,7 +2041,8 @@ void HostLoop::finish_group(int lane) {
         if (device_lost()) end_lost("the step's logits could not be read");
         return;
     }
-    times.pick_ms += ms_between(t_pick, Clock::now());
+    const double picks_ms = ms_between(t_pick, Clock::now());
+    times.pick_ms += picks_ms;
     for (int i = 0; i < L; ++i) {   // (as emit() will end it)
         const Row& r = *live[(size_t) i];
         const int32_t* out = picks[(size_t) i].out;
@@ -2054,12 +2055,14 @@ void HostLoop::finish_group(int lane) {
     }
     for (size_t i = 0; i < g.rows.size(); ++i)
         if (g.rows[i]->cancel && std::find(at.begin(), at.end(), (int) i) == at.end()) g.rows[i]->rec->fed.push_back(g.tokens[i * (size_t) W]);
+    const auto t_keep = Clock::now();
     if (const model::Status ks = m_.keep(lane, kept); !ks.ok) {
         if (go_on("decode: " + ks.message)) return;
         for (Row* r : g.rows) fail(*r, "decode: " + ks.message, true);
         if (device_lost()) end_lost("decode: " + ks.message);
         return;
     }
+    const double keep_ms = ms_between(t_keep, Clock::now());
     for (const int i : g.out.bad) fail(*g.rows[(size_t) i], "non-finite logits: none of this step's tokens is sent", true);
     if (!g.out.bad.empty()) store_.drop_unsafe();
     for (int i = 0; i < L; ++i) {
@@ -2132,6 +2135,12 @@ void HostLoop::finish_group(int lane) {
     const double every_ms = ms_between(std::max(g.t0, last_done_), now);
     last_done_ = now;
     times.every_ms += every_ms;
+    if (cfg_.profile_steps) {   // (ling-step-144 step 2) the loop's half of one token: the model's begin/finish,
+        // the picks, the family's keep, and the loop's own book (the rest of every).  Beside the engine's and the
+        // family's lines, one token's cost stands in three.  Off: nothing prints.
+        std::fprintf(stderr, "[host] step-profile: verify=%.3f picks=%.3f keep=%.3f loop=%.3f every=%.3f ms (%d rows x %d)\n",
+                     decode_ms, picks_ms, keep_ms, std::max(0.0, every_ms - decode_ms - picks_ms - keep_ms), every_ms, R, W);
+    }
     if (drafter_ && !g.beside_read) {
         if (g.draft_ms > 0) widths_.observe_cost(R, W, g.depth, every_ms, overlapped ? 0 : g.draft_ms);
         else widths_.observe_undrafted(R, g.depth, every_ms);

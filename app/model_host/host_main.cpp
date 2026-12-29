@@ -1331,6 +1331,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::fprintf(stderr, "[host] SAGUARO_HOST_READ_JOIN is on: a prompt that arrives while another is read joins "
                              "that read at the next chunk boundary (only with a family that reads prompts together; Qwen does with SAGUARO_BATCH_READS=1)\n");
     }
+    // (ling-step-144 step 2) the step profile's switch (Ling's, read by the engine at its load): the loop prints
+    // one line per step beside the engine's and the family's, so one token's cost stands in three lines
+    if (const char* v = std::getenv("SAGUARO_LING_STEP_PROFILE"); v && v[0] != '0') hc.profile_steps = true;
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);

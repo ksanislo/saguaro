@@ -131,6 +131,17 @@ struct TierStats {
     unsigned long long launches_per_tok = 0;
 };
 
+// (ling-step-144 step 2) SAGUARO_LING_STEP_PROFILE=1 (OFF until measured): the last step's ms per part, the
+// engine's half - router, the CPU lane, the expert machinery outside the lane (resolve, staging, VRAM-hit GEMMs,
+// promotions), the waits (the route pack's D2H, the fault check), and `other` (the wall less the four: attention,
+// dense layers, norms, the output head, launch overhead).  One line per step as it ends; step_profile() reads the
+// last step's parts, so a program can add its own (the old main's sample and emit, the host's bind, copy and sync)
+// to one figure per token.  Off: no clock is read and nothing prints.
+struct StepProfile {
+    double router = 0.0, cpu_lane = 0.0, fetch = 0.0, wait = 0.0, other = 0.0;
+    double parts() const { return router + cpu_lane + fetch + wait; }
+};
+
 class Model {
 public:
     Model(const std::string& path, const Options& opt);
@@ -342,6 +353,11 @@ public:
 
     int argmax_logits(const float* logits_dev);
     void argmax_rows(const float* logits_dev, int W, int* out_ids);
+
+    // (ling-step-144 step 2) The step profile's switch and the last step's engine-side parts (StepProfile).
+    bool step_profile_on() const { return prof_on_; }
+    const StepProfile& step_profile() const { return prof_; }
+    friend class StepProfiler;   // (ling_model.cu: the step's bracket - resets prof_, fills other, prints the line)
 
     double vram_res_frac() const { return vram_res_frac_; }
     TierStats stats() const;
@@ -685,6 +701,10 @@ private:
     unsigned long long graph_captures_ = 0;
     bool graphs_broken_ = false;   // a first capture failed once: direct launches for this engine's life (mm3 / glm)
     unsigned long long launches_per_tok_ = 0;
+    // (ling-step-144 step 2) SAGUARO_LING_STEP_PROFILE=1: the step's ms per part (StepProfile), read once at the
+    // load; prof_ is the last step's, reset and printed by the step guards (ling_model.cu's StepProfiler).
+    bool prof_on_ = false;
+    StepProfile prof_;
     int tok_promo_budget_ = 0;
     int promo_rr_ = 0;
     double last_warm_s_ = 0.0;
