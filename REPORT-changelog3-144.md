@@ -38,8 +38,10 @@ docs/design/*-ON-HOST.md; two places stood wrong or missing, both fixed:
 
 Checked and already standing, no change needed: IK2-ON-HOST.md (078611112f updated it - "on unless `0`" at :45, the
 Measured table at :294ff, the card-test commands name `=1` explicitly, harmless); HY4-ON-HOST.md (449b225fcf updated
-it - :20, :81, :101 match `join_on()`); no doc mentions the slow-read wait, the late prompt, the turn reuse or the
-moved-pack path, so none stands wrong on them. The env side: `SAGUARO_IK2_HOST_GIVE` is allowlisted
+it - :20, :81, :101 match `join_on()`); no doc mentions the slow-read wait, the late prompt or the turn reuse, so
+none stands wrong on them. The moved-pack path is mentioned once - SETTINGS.md's `--pack-info` row - and that row
+stood wrong (a moved folder's shards are taken beside the pack and the pack loads; only a cleaned-up pack is a
+`DEAD PACK`); split into the two cases per REVIEW-RESULT's finding 1. The env side: `SAGUARO_IK2_HOST_GIVE` is allowlisted
 (config/env_reads_allow.txt:2025) and in the generated serve/env_switches.py; `SAGUARO_HY4_HOST_JOIN`'s read is in
 models/hy4, outside the scanner's TREES (tools/gen_env_switch_table.py:23), so it carries no allowlist line and -
 not read by serve/ or saguaro.py - no SETTINGS.md row, per ref/RULES.md 12-28 and hy4-joined-144's own report.
