@@ -8,9 +8,10 @@ to_host() gives the model-host config that serve/model_host.py starts, from the 
 from: every engine option the config makes is either the host's (a key of the model-host config), the engine's
 own (an environment variable the DS4 engine reads wherever it runs), the host's own way (a note beside it), or
 refused by name - never dropped in silence.  The DeepSeek family's host side is models/ds4 over src/ds4's engine
-(docs/design/DS4-ON-HOST.md, unit 1b done): one card - tensor parallel, several cards, the pictures, the RAM/SSD
+(docs/design/DS4-ON-HOST.md, units 1b and 6 done): one card - tensor parallel, several cards, the RAM/SSD
 expert store and ERNIE's MLA caches are refused by name until their units land; the drafters are done (ds4-joined
-item 4: --dspark is translated, not refused).
+item 4: --dspark is translated, not refused) and the pictures are done (ds4-pictures-144 unit 6: the pack's own
+vision tower behind the host's seat, --vision translated, not refused).
 
 CPU only; no GPU, no engine, no card.
 """
@@ -35,7 +36,8 @@ DRAFT_WIDTH = 15             # (the host's drafting width: the verify window hol
 
 # the host does these in its own way, whatever their value: option -> what stands there instead (one note at the
 # start, never a silent drop).  The value-dependent ones (--dspark, --vision, --tp) are not here: Ds4Port.translate
-# reads their values - --dspark's are the host's now (translated), the ones the host does not run are refused.
+# reads their values - --dspark's and --vision's are the host's now (translated), the ones the host does not run
+# are refused.
 HOST_WAY = {
     "--serve": "the host serves",
     "--threads": "the model host does not run the engine's thread lane; its read path prices the prompt chunk at "
@@ -59,10 +61,10 @@ REFUSED = {
     "--ssd-policy": "the model host's plan sizes the experts' RAM/SSD store; --ssd-policy is a later unit",
     "--cpu-threads": "the host's engine takes the PC's cores for its lane",
     "--layer-split": "a hand layer split is not on the model host (its split is the family's even one)",
-    "--images": "a one-shot flag; the model host serves no DeepSeek pictures yet",
-    "--encode-image": "a one-shot flag; the model host serves no DeepSeek pictures yet",
-    "--dump-image": "a one-shot flag; the model host serves no DeepSeek pictures yet",
-    "--size": "a one-shot flag; the model host serves no DeepSeek pictures yet",
+    "--images": "a one-shot flag; the server's requests carry their own pictures",
+    "--encode-image": "a one-shot flag; the host serves picture requests",
+    "--dump-image": "a one-shot flag; the host serves picture requests",
+    "--size": "a one-shot flag; the host serves picture requests",
     "--ids": "a one-shot flag; the server's requests carry their own prompts",
     "--n": "a one-shot flag; the server's requests carry their own max_new",
     "--window": "a bench flag; the host serves requests",
@@ -95,7 +97,7 @@ IGNORED_ENV = frozenset({"SAGUARO_DS4_SLOT_DIR", "SAGUARO_DS4_SLOT_KEEP", "SAGUA
 
 class Ds4Port(host_port.Port):
     """DeepSeek's reading of the shared shape (host_port.Port): one card (the host's DeepSeek runs on one until
-    its several-cards unit), its drafters (translated), no pictures, no ERNIE."""
+    its several-cards unit), its drafters and its pictures (translated), no ERNIE."""
 
     def translate(self, cfg: dict, opts: dict, env: dict, var, way: list) -> tuple[dict, list]:
         inst = cfg.get("installer") or {}
@@ -107,10 +109,12 @@ class Ds4Port(host_port.Port):
                        "offers by the drafts' own probabilities and acceptance rates")
         vis = self.take(opts, "--vision")
         if vis is not None:
-            if str(vis).lower() == "off":
-                way.append("--vision off: the model host serves no DeepSeek pictures yet")
+            if str(vis).lower() == "on":
+                way.append("--vision on: the model host serves the pack's own vision tower")
             else:
-                self.refuse("--vision on is not served by the model host: its pictures are a later unit")
+                way.append("--vision off: the model host loads the pack's vision tower when the pack has one "
+                           "(its room is the engine's own vision loan, taken during an encode); --vision off is "
+                           "not a host key - placement only, the answers the same")
         tp = self.take(opts, "--tp")
         if tp is not None:
             if str(tp) == "1":

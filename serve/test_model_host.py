@@ -586,6 +586,39 @@ class FakeHostTest(unittest.TestCase):
         self.assertIn("did not write the logprobs", str(cm.exception))
         self.assertTrue(e.alive())               # (the refusal is this request's: the host goes on)
 
+    def test_qwen_s_finished_answers_are_remembered(self):
+        # (a client sends the reply back without its thinking: the next prompt takes the engine's own tokens, serve/qfn_engine.py's TurnReuse)
+        self.assertIsNone(getattr(self.engine("ok"), "turn_reuse", None))   # (other families: as before)
+        real = model_host.ModelHostEngine._start
+
+        def as_qwen(e):
+            real(e)
+            e.info["family"] = "qfn"
+            if e.family != "qfn":
+                from serve.qfn_engine import TurnReuse
+                e.family, e.turn_reuse = "qfn", TurnReuse()
+        with mock.patch.object(model_host.ModelHostEngine, "_start", as_qwen):
+            e = self.engine("ok")
+        turn = [{"role": "user", "content": "hi"}]
+        run(e, [5, 6, 7], 4, {})
+        self.assertFalse(e.turn_reuse.ready())              # (no messages with the request: nothing to compare later)
+        run(e, [5, 6, 7], 4, {"_turn": turn, "_gen_tail": 1})
+        rec = e.turn_reuse.ring[-1]
+        self.assertEqual((rec["ids"], rec["gen"], rec["history"]), ([5, 6, 7], [100, 101, 102, 103], [5, 6]))
+        e.stop_ids = [102]
+        it = e.generate([8, 9], 4, {"_turn": turn, "_gen_tail": 0}, threading.Event())
+        for t in it:
+            if t == 102:
+                break
+        it.close()                                          # (the server leaves at the stop token)
+        self.assertEqual(e.turn_reuse.ring[-1]["gen"], [100, 101, 102])
+        n, cancel = len(e.turn_reuse.ring), threading.Event()
+        it = e.generate([8, 9], 4, {"_turn": turn, "_gen_tail": 0}, cancel)
+        next(t for t in it if t is not None)
+        cancel.set()
+        it.close()
+        self.assertEqual(len(e.turn_reuse.ring), n)         # (a cancelled answer is none)
+
     def test_another_token_s_row_is_refused(self):
         e = self.engine("wrong")
         with self.assertRaises(ValueError) as cm:

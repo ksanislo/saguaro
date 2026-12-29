@@ -369,6 +369,11 @@ class ModelHostEngine:
                 raise RuntimeError(f"the model host refused to load: {fields.get('msg')}")
         self.multi = int(self.info.get("multi") or 1)
         self.family = self.info.get("family")
+        if self.family == "qfn":           # (as saguaro-qfn's driver: a reply that comes back without its thinking is not read again)
+            from serve.qfn_engine import TurnReuse
+            if getattr(self, "turn_reuse", None) is None:
+                self.turn_reuse = TurnReuse()
+            self.turn_reuse.forget()
         self.control: queue.Queue = queue.Queue()
         self._placed: queue.Queue = queue.Queue()
         self._intake = threading.Lock()
@@ -543,6 +548,15 @@ class ModelHostEngine:
             return self.Died(f"the model host failed a step: {msg}")
         return ValueError(f"the model host refused the request: {msg}")
 
+    def _remember_turn(self, ids, made, sampling, cancel) -> None:
+        """An answer that ended by itself, for the next turn's prompt (TurnReuse)."""
+        turn = (sampling or {}).get("_turn")
+        if getattr(self, "turn_reuse", None) is None or turn is None or cancel.is_set():
+            return
+        hist = sampling.get("_turn_hist")
+        hist = hist if isinstance(hist, int) and not isinstance(hist, bool) and 0 < hist <= len(ids) else None
+        self.turn_reuse.remember(ids, made, sampling.get("_gen_tail"), turn, hist)
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.reused = None
         self._tls.own_pp = None
@@ -607,6 +621,7 @@ class ModelHostEngine:
             raise self._gone("placed the request on a handle out of range")
         slot = int(placed["slot"])
         done, err, stopped, produced = False, None, False, 0
+        made: list[int] = []
         t0 = time.time()
         stats = {"prompt": len(ids), "prompt_tokens": len(ids), "mode": placed.get("mode")}
         # host-logprobs-142: what the request asks for (None: it does not ask - no logprobs key goes, no blp is
@@ -645,6 +660,7 @@ class ModelHostEngine:
                         produced += 1
                         if stopped:
                             continue
+                        made.append(int(t))
                         if n_top is None:
                             yield int(t)
                             continue
@@ -685,9 +701,12 @@ class ModelHostEngine:
                         self.last = {**self.last, "memory_end": MEMORY_END}
                     if f.get("finish") == "error":
                         raise self._refusal(err or "no reason given")
+                    self._remember_turn(ids, made, sampling, cancel)
                     return
         finally:
             if not done:
+                if made and made[-1] in self.stop_ids:   # (the server leaves at the stop token, before the bdone)
+                    self._remember_turn(ids, made, sampling, cancel)
                 if not stopped:
                     try:
                         self._stop(slot, q)
