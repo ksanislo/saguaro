@@ -558,14 +558,18 @@ class LingHostSamplingParity(unittest.TestCase):
 class LingHostWiring(unittest.TestCase):
     def test_the_server_moves_a_ling_config_onto_the_host(self):
         """SAGUARO_LING_HOST=1: the server translates the saguaro-ling config and starts the model host with it.
-        The toy host stands in for saguaro-model: it refuses the Ling family by name - and that refusal, in the
+        The toy host with the Ling marker appended stands in for saguaro-model: it refuses the Ling family by name - and that refusal, in the
         load's own words, is the proof the host (not saguaro-ling) was asked to serve.  Without serve/server.py's
         wiring this start would reach for the config's saguaro-ling instead and never say the host's line."""
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        host = d / "saguaro-model"
+        host.write_bytes(Path(TOY).read_bytes() + b" " + ling.CARRIES)   # (an ELF keeps running with bytes after it)
+        os.chmod(host, 0o755)
         cfg = {"exe": str(d / "saguaro-ling"), "backend": "cuda", "gpu": [0],
                "args": ["--serve", "--gguf", str(d / "ling.gguf"), "--max-context", "4096", "--kv", "fp16"],
                "installer": {"family": "ling"}, "tokenizer": "bytes", "model_name": "ling-tiny",
-               "log": str(d / "engine.log"), "host_exe": TOY}
+               "log": str(d / "engine.log"), "host_exe": str(host)}
         (d / "cfg.json").write_text(json.dumps(cfg))
         port = free_port()
         with open(d / "server.log", "wb") as lf:
