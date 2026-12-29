@@ -416,6 +416,7 @@ KEY_PINS = {
         "live_prices": K("live_prices"),
         "load_by_name": K("load_by_name"),
         "log": X(DESC),
+        "log_max_mb": X(DESC),          # (PLAN-log-size-145: the log's size cap, the descriptor's own key beside "log")
         "loop_guard": K("loop_guard"),
         "max_pixels": X("the vision reader's pixel budget (P3 item 10, MEM-13): the config's explicit "
                         "max_pixels, else its max_tokens on the tower's grid - the reader's own bound, "
