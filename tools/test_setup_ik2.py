@@ -480,8 +480,9 @@ class Steps(unittest.TestCase):
         d = self.root / "models" / maya.IK2
         d.mkdir(parents=True)
         gguf = d / "Inkling-2-Mini-UD-Q4_K_XL.gguf"
-        gguf.write_bytes(b"GGUF" + b"\0" * 60)
-        return d, gguf
+        import struct
+        gguf.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 0) + b"\0" * 40)   # (a whole v3 header: the
+        return d, gguf                                   #  step-4 header check reads it; the test is the sha256)
 
     def tok(self, d):
         tok = d / maya.IK2_DIR / "tokenizer"
@@ -1053,6 +1054,174 @@ class Steps(unittest.TestCase):
         self.assertEqual((seen["drafting"], seen["drafter"]), ("off", None))   # (two GPUs: the engine does not draft yet)
 
 
+class Zstd(unittest.TestCase):
+    """The setup's zstd check (issue #70): CMake's find_path(zstd.h) + find_library(zstd) mirrored - the header in
+    a standard include dir and the library in a standard lib dir; the runtime's libzstd.so.1 alone is not what
+    find_library takes.  Fake dirs only: no system read, no card, no network."""
+
+    def probe(self, tmp, header=True, lib=None):
+        root = Path(tempfile.mkdtemp(dir=tmp))          # (one probe's own dirs: the fakes never mix)
+        inc, libs = [], []
+        if header:
+            (root / "inc").mkdir(parents=True, exist_ok=True)
+            (root / "inc" / "zstd.h").write_text("/* fake */", encoding="utf-8")
+            inc = [str(root / "inc")]
+        if lib:
+            (root / "lib").mkdir(parents=True, exist_ok=True)
+            (root / "lib" / lib).write_bytes(b"")
+            libs = [str(root / "lib")]
+        return maya.zstd_available(inc_dirs=inc, lib_dirs=libs)
+
+    def test_the_probe_reads_the_fake_dirs(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertTrue(self.probe(t, header=True, lib="libzstd.so"))
+            self.assertTrue(self.probe(t, header=True, lib="libzstd.a"))
+            self.assertFalse(self.probe(t, header=False, lib="libzstd.so"))
+            self.assertFalse(self.probe(t, header=True, lib=None))
+            self.assertFalse(self.probe(t, header=False, lib=None))
+            # (the reporter's machine: libzstd1 and the zstd program, but no libzstd-dev - libzstd.so.1 alone is
+            #  not the library CMake's find_library takes)
+            self.assertFalse(self.probe(t, header=True, lib="libzstd.so.1"))
+
+    def test_the_refusal_names_the_packages_and_the_gguf(self):
+        why = maya.ik2_strata_refusal("strata-sq-20")
+        self.assertIn("Strata SQ-20", why)
+        for pkg in ("libzstd-dev", "libzstd-devel", "zstd (Arch)"):
+            self.assertIn(pkg, why)
+        self.assertIn("UD-Q4_K_XL", why)
+
+
+class ZstdRebuild(unittest.TestCase):
+    """The engine built without zstd is rebuilt once the headers are there (issue #70, the oneMKL precedent in
+    build_step): the build record names whether the build found zstd, and the skip reads it for the Inkling target
+    only.  Fakes only: no compile, no card."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.exe = self.dir / "saguaro-ik2"
+        self.exe.write_bytes(b"x")
+        self.stamp = self.dir / "MAYA-BUILD.json"
+        for name in ("step", "ok", "warn"):
+            p = patch.object(maya, name, lambda *a, **kw: None)
+            p.start()
+            self.addCleanup(p.stop)
+        self.said = []
+        p = patch.object(maya, "say", self.said.append)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(maya.S, "source_hash", lambda *a, **kw: "src")
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(maya, "STAMP", self.stamp)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(maya, "exe_for_target", lambda t: self.exe)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(maya, "engine_targets", lambda *a, **kw: ["saguaro-ik2"])
+        p.start()
+        self.addCleanup(p.stop)
+        self.compiled = []
+        p = patch.object(maya, "compile_with_migration",
+                         lambda bcfg, meta, backend, src, llama, target, fn: self.compiled.append(target) or {})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_build(self, zstd_recorded, zstd_now):
+        self.stamp.write_text(json.dumps({"src": "src", "archs": ["75"], "targets": ["saguaro-ik2"],
+                                          "zstd": zstd_recorded}), encoding="utf-8")
+        a = args(ik2_quant=None, host_compiler=None, rebuild=False)
+        a.nvcc = None
+        pc = {"backend": "cuda", "gpus": [{"index": 0}], "archs": ["75"], "nvcc": None}
+        with patch.object(maya, "zstd_available", lambda *x, **k: zstd_now), \
+                patch.object(maya, "toolchain_for", lambda *x, **k: (None, None)):
+            maya.build_step(a, pc, self.dir / "llama", target="saguaro-ik2")
+        return self.compiled
+
+    def test_built_without_zstd_and_now_there_is_rebuilt_once(self):
+        self.assertEqual(self.run_build(False, True), ["saguaro-ik2"])
+        self.assertTrue(any("zstd headers are installed now" in s for s in self.said), self.said)
+
+    def test_built_without_zstd_and_still_missing_stays(self):
+        self.assertEqual(self.run_build(False, False), [])
+
+    def test_built_with_zstd_stays(self):
+        self.assertEqual(self.run_build(True, True), [])
+
+    def test_an_older_record_without_the_key_is_left_alone(self):
+        # (a build record from before #70 carries no "zstd": the skip reads it as it reads oneMKL's - only an
+        #  explicit False rebuilds)
+        self.assertEqual(self.run_build(None, True), [])
+
+
+class StrataHeader(unittest.TestCase):
+    """PLAN-setup-start-144 step 4: after a download the setup reads the file's header with the family's own check
+    before it writes the config - a .strata pack's header through Pack::open()'s own checks mirrored
+    (src/strata_fmt/strata_pack.cpp:107-118), a GGUF through the GGUF v3 reader.  Fake files only: no download,
+    no card, no engine."""
+
+    def pack(self, path, size=8192, magic=b"STRATA\x00\x01", nsec=6, sections=None):
+        import struct
+        sections = sections if sections is not None else [(4096, 4096)] + [(0, 0)] * 5
+        head = bytearray(magic)
+        head += struct.pack("<I", 0)          # flags (bytes 8-11)
+        head += b"\0\0"                       # bytes 12-13
+        head += struct.pack("<H", nsec)       # the section count (bytes 14-15)
+        head += b"\0" * (0x10 - len(head))
+        for off, ln in sections:
+            head += struct.pack("<QQ", off, ln) + b"\0" * 48
+        head += b"\0" * (4096 - len(head))    # (the rest of the first page)
+        Path(path).write_bytes(bytes(head) + b"\0" * (size - 4096))
+        return Path(path)
+
+    def test_a_whole_pack_passes(self):
+        with tempfile.TemporaryDirectory() as t:
+            maya.ik2_header_check(self.pack(Path(t) / "m.strata"))   # (no SystemExit: the header is whole)
+
+    def test_a_cut_pack_is_refused_in_words(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "m.strata"
+            f.write_bytes(b"x" * 100)
+            self.assertIn("not a .strata pack", refusal(lambda: maya.ik2_header_check(f)))
+            f2 = self.pack(Path(t) / "m2.strata", size=8192, sections=[(4096, 8192)] + [(0, 0)] * 5)
+            self.assertIn("out of place", refusal(lambda: maya.ik2_header_check(f2)))
+
+    def test_a_foreign_pack_is_refused_in_words(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = self.pack(Path(t) / "m.strata", magic=b"ZZZZZZZZ")
+            self.assertIn("not a .strata pack", refusal(lambda: maya.ik2_header_check(f)))
+            f2 = self.pack(Path(t) / "m2.strata", nsec=5)
+            self.assertIn("5 sections (6 expected)", refusal(lambda: maya.ik2_header_check(f2)))
+
+    def test_a_gguf_is_read_as_a_gguf(self):
+        import struct
+        with tempfile.TemporaryDirectory() as t:
+            ok = Path(t) / "m.gguf"
+            ok.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 0))   # (a whole header: v3, no tensors, no kv)
+            maya.ik2_header_check(ok)                                    # (no SystemExit: the header is whole)
+            cut = Path(t) / "cut.gguf"
+            cut.write_bytes(b"not a GGUF file")
+            self.assertIn("not a whole GGUF file", refusal(lambda: maya.ik2_header_check(cut)))
+
+    def test_the_model_step_refuses_before_the_config(self):
+        # (the wiring: ik2_model_step reads the header after the sha256s and before the config - a pack that
+        #  cannot start stops the setup here, in words)
+        m = maya.ik2_entry("strata-sq-15")
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / "models"
+            d.mkdir()
+            for n in m["files"]:
+                (d / n).write_bytes(b"")
+            self.pack(d / m["gguf"], size=8192, magic=b"ZZZZZZZZ")
+            with patch.object(maya, "file_incomplete", lambda mm, f: None), \
+                    patch.object(maya, "sha256_checked", lambda f, want: True):
+                text = refusal(lambda: maya.ik2_model_step(args(model=maya.IK2, ik2_quant="strata-sq-15",
+                                                               model_dir=str(d)), d, "strata-sq-15"))
+        self.assertIn("not a .strata pack", text)
+
+
 class StrataPacks(unittest.TestCase):
     """Strata's packs of Inkling-2-Mini beside UD-Q4_K_XL: names, the table, the pick for the cards, a pack folder."""
 
@@ -1077,10 +1246,16 @@ class StrataPacks(unittest.TestCase):
 
     def test_recommended(self):
         rec = lambda v, n=1: maya.ik2_recommend([t4(i, v) for i in range(n)], False)   # noqa: E731
-        self.assertEqual(rec(11.0), "strata-sq-10")    # (12 GB: Strata's 12 GB pack)
-        self.assertEqual(rec(15.0), "ud-q4_k_xl")      # (a T4: the offload path either way; UD the closest there)
-        self.assertEqual(rec(23.5), "strata-sq-20")    # (24 GB: the original weights, every expert on the card)
-        self.assertEqual(rec(15.0, 2), "ud-q4_k_xl")    # (two T4s: UD-Q4_K_XL faster than SQ-20 there)
+        with patch.object(maya, "zstd_available", lambda *a, **k: True):   # (#70: the Strata offer needs zstd)
+            self.assertEqual(rec(11.0), "strata-sq-10")    # (12 GB: Strata's 12 GB pack)
+            self.assertEqual(rec(15.0), "ud-q4_k_xl")      # (a T4: the offload path either way; UD the closest there)
+            self.assertEqual(rec(23.5), "strata-sq-20")    # (24 GB: the original weights, every expert on the card)
+            self.assertEqual(rec(15.0, 2), "ud-q4_k_xl")    # (two T4s: UD-Q4_K_XL faster than SQ-20 there)
+        # (issue #70: without zstd the Strata packs are never recommended - the 24 GB card's SQ-20 becomes the
+        #  unsloth GGUF, the same model without zstd)
+        with patch.object(maya, "zstd_available", lambda *a, **k: False):
+            self.assertEqual(rec(23.5), "ud-q4_k_xl")
+            self.assertEqual(rec(11.0), "ud-q4_k_xl")
 
     def test_pack_folder(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1088,7 +1263,19 @@ class StrataPacks(unittest.TestCase):
             (d / "Inkling-2-Mini-SQ-15.strata").write_bytes(b"STRATA\x00\x01")
             a = args(model_dir=str(d))
             self.assertEqual(maya.ik2_pack_in(d), "strata-sq-15")
-            self.assertEqual(maya.choose_ik2_quant(a, {}, [t4()], False), "strata-sq-15")
+            with patch.object(maya, "zstd_available", lambda *a, **k: True):
+                self.assertEqual(maya.choose_ik2_quant(a, {}, [t4()], False), "strata-sq-15")
+            # (issue #70: a Strata pack already on disk is still refused without zstd - the engine built here
+            #  would refuse it at load; the refusal names the package)
+            ended = []
+            oc = maya.fail
+            maya.fail = lambda msg, hint=None, end=None: (ended.append(msg), sys.exit(1))
+            try:
+                with self.assertRaises(SystemExit):
+                    maya.choose_ik2_quant(a, {}, [t4()], False)
+            finally:
+                maya.fail = oc
+            self.assertTrue(ended and "libzstd-dev" in ended[0], ended)
             self.assertIsNone(maya.ik2_local_gguf(a, d))   # (not taken for a GGUF of your own, nor UD offered)
 
     def test_pieces(self):

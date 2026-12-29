@@ -15,7 +15,10 @@ models/nemochonk/moe/moe_types.hpp's type_supported(), and its six Q3_K tensors 
 path reads them on the card - so it is importable as published (the menu stays as it is).  UD-IQ2_XXS stays
 held: its two IQ4_XS tensors are dense, and the card build's dense path (kernels/mm.cu's MmWeight /
 nc_ops_gpu.cu) takes F32 / BF16 / Q8_0 only - wiring the GPU dense dispatcher to the MoE library is the
-manager's open decision (REPORT-nc-gl-quant-types.md section 5).  No mmproj downloads: the model
+manager's open decision (REPORT-nc-gl-quant-types.md section 5).  Split packs are held too (issue #67): a pack
+whose model file comes in several parts (UD-Q8_K_XL's two shards) is left off the menu and refused before a
+download - pack_is_split() / split_refusal() below - because the engine's loader reads one shard only.  No mmproj
+downloads: the model
 host serves no pictures in this release, text only.  The engine is Saguaro's model host (saguaro-model, the
 family's Model - models/nemochonk - registered in it, app/model_host/main.cpp); the fit is the host's
 `--plan --json` (ENGINE below), the figures here are the published files' own, read from the GGUF headers
@@ -51,6 +54,7 @@ LICENSE_FILE = "LICENSE.mistral5"                      # the repo's copy of the 
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 REV_RE = re.compile(r"^[0-9a-f]{40}$")
+SHARD_RE = re.compile(r"-[0-9]{5}-of-[0-9]{5}\.gguf$")
 
 
 def catalog() -> dict:
@@ -191,6 +195,30 @@ def unpinned(entries: list) -> list:
     return [e["role"] for e in entries if not pinned(e)]
 
 
+def pack_is_split(name: str, pack_name: str) -> bool:
+    """Whether the pack's model file comes in several parts (issue #67: unsloth's UD-Q8_K_XL is 58 GB over two
+    shards).  The engine's loader reads one shard only - models/nemochonk/loader/gguf_loader.hpp's load() and
+    load_mtp() refuse a file whose split.count is over 1 ("a split GGUF of N shards: N0.2 reads a single shard") -
+    so a split pack is left off the menu and refused before any download until the loader reads split files (the
+    other families read them through the shard reader, src/ling/ling_gguf.hpp's GgufSet; porting it here is not a
+    small change: the loader's sidecar expert index is one file's absolute offsets, gguf_loader.hpp's
+    build_expert_index).  True when the pack has more than one "model" file, or one whose name is a
+    -NNNNN-of-NNNNN shard name."""
+    models = [e for e in pack_files(name, pack_name) if e["role"] == "model"]
+    return len(models) > 1 or any(SHARD_RE.search(e.get("name") or "") for e in models)
+
+
+def split_refusal(name: str, pack_name: str) -> str:
+    """The refusal's words for a split pack (the menu leaves it off; nemochonk_entry refuses it before a download):
+    what the pack is, why the engine cannot read it, and what to pick instead."""
+    models = [e for e in pack_files(name, pack_name) if e["role"] == "model"]
+    shown = pack(name, pack_name).get("shown") or pack_name
+    single = ", ".join(p.get("shown") or q for q, p in packs(name).items() if not pack_is_split(name, q))
+    return (f"{shown} comes in {len(models)} parts and the engine's NemoChonk loader reads one shard only "
+            "(a split GGUF of 2 shards: N0.2 reads a single shard), so the setup does not offer it - the file "
+            "would download whole and then fail to start.  Single-file packs: " + single + ".")
+
+
 def downloadable(name: str, pack_name: str) -> list:
     """The files of `name`'s pack the gate lets through (pinned(); the license file always)."""
     return [e for e in pack_files(name, pack_name) if pinned(e)]
@@ -308,8 +336,10 @@ def about(name: str) -> str:
                 "attention layers, 28 latent MoE layers of 512 experts and a 1-layer MTP head, up to a 1M "
                 "context; text only in this release - the model host serves no pictures)")
         offer = ("the published GGUFs as offered - the first screen's small Q2_K file and ggml-org's MXFP4 "
-                 "primary, and beside them unsloth's UD-Q2_K_XL, UD-Q3_K_XL and UD-Q8_K_XL under \"more "
-                 "published files\" - each pinned by revision and sha256, never re-quantized (Q2/Q11)")
+                 "primary, and beside them unsloth's UD-Q2_K_XL and UD-Q3_K_XL under \"more published "
+                 "files\" - each pinned by revision and sha256, never re-quantized (Q2/Q11).  unsloth's "
+                 "UD-Q8_K_XL is not offered: it comes in two parts and the engine's loader reads one shard "
+                 "only (issue #67)")
     else:
         what = ("Mistral's NemoChonk Flash (a 422B-total / 24B-active MoE of the same family - 40 gated-delta "
                 "mixers, 12 sparse attention layers, 36 latent MoE layers, up to a 1M context; only the "
