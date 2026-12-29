@@ -820,6 +820,270 @@ class HostSlowReadTest(unittest.TestCase):
         self.assertEqual(res.get("b"), [100, 101])
 
 
+# place-wait-cancel-144 (L2): a client that leaves while its request waits for a place leaves nothing
+# behind.  A wire stand-in whose first request's read beats for a while (the sign of life the wait reads)
+# while a second request waits for its place: the stand-in answers a bplace, then holds the request the
+# way the host's queue holds one - a bstop for it drops it unread (bdone "cancel", the chat's record
+# standing), otherwise it reads and answers.  Every event is written to a mark file the test watches, so
+# a close "at the very moment the place comes" is deterministic: the close lands after the stand-in's
+# bplace and while the generator waits at its heartbeat.  CPU only: no card, no model.
+PLACE_WAIT_FAKE_HOST = r'''#!@PY@
+import queue, struct, sys, threading, time
+sys.path.insert(0, "@ROOT@")
+from serve import wire
+from serve.wire import handshake
+
+BLOCK_S = float("@BLOCK_S@")
+DROP_S = float("@DROP_S@")
+BEAT_S = 0.05
+MARK = "@MARK@"
+
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+wlock = threading.Lock()
+reqs, cancels = queue.Queue(), queue.Queue()
+record = {}
+
+
+def note(s):
+    with open(MARK, "a") as f:
+        f.write(s + "\n")
+
+
+def reader():
+    try:
+        while True:
+            head = inp.read(4)
+            if len(head) < 4:
+                break
+            (n,) = struct.unpack("<I", head)
+            data = inp.read(n)
+            if len(data) < n:
+                break
+            name, f = wire.decode_frame(head + data)
+            if name in ("bgen", "bgeni"):
+                reqs.put((name, f))
+            elif name == "bstop":
+                cancels.put(int(f.get("slot", 0)))
+            elif name == "quit":
+                reqs.put((None, None))
+    except (EOFError, OSError, ValueError):
+        pass
+    reqs.put((None, None))
+
+
+def say(name, **f):
+    with wlock:
+        out.write(wire.encode(name, f))
+        out.flush()
+
+
+def read_frame():
+    head = inp.read(4)
+    if len(head) < 4:
+        raise EOFError
+    (n,) = struct.unpack("<I", head)
+    data = inp.read(n)
+    if len(data) < n:
+        raise EOFError
+    return head + data
+
+
+out.write(handshake.engine_hello("toy", "0", "fake"))
+out.flush()
+read_frame()                                          # (the hello_ack)
+say("info", entries={"family": "toy", "multi": "2"})
+say("ready", max_context=1024, stop=True)
+threading.Thread(target=reader, daemon=True).start()
+
+
+def cancelled(slot):
+    try:
+        return cancels.get_nowait() == slot
+    except queue.Empty:
+        return False
+
+
+slot = 0
+while True:
+    name, f = reqs.get()
+    if name is None:
+        break
+    prompt = [int(t) for t in f.get("tokens") or ()]
+    chat = prompt[0] if prompt else -1
+    s = slot
+    slot += 1
+    if chat == 5:                                     # (the blocking read: it beats for BLOCK_S)
+        say("bplace", slot=s, mode="new", tier="none")
+        note("placed %d" % s)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < BLOCK_S and not cancelled(s):
+            el = (time.monotonic() - t0) * 1000.0
+            say("brp", slot=s, pos=int(el / 5), total=1024, mib=0.0, ms=el, new_read=64, read_ms=el)
+            time.sleep(BEAT_S)
+        say("batch_token", req=0, tokens=[100, 101], flags=s)
+        say("bdone", slot=s, produced=2, finish="length", ms=1.0)
+        record[chat] = prompt + [100, 101]
+        note("answered %d" % s)
+    else:                                             # (a waiting request: placed, then held the way the
+        say("bplace", slot=s, mode="new", tier="none")  #  host's queue holds one - DROP_S for its bstop,
+        note("placed %d" % s)                         #  which drops it unread; else it is read and answered)
+        end, hit = time.monotonic() + DROP_S, False
+        while time.monotonic() < end:
+            try:
+                if cancels.get(timeout=0.05) == s:
+                    hit = True
+                    break
+            except queue.Empty:
+                pass
+        if hit:
+            say("bdone", slot=s, produced=0, finish="cancel", ms=1.0)
+            note("dropped %d" % s)                    # (never read: the chat's record stands as before)
+        else:
+            kept = record.get(chat, [])
+            reused = 0
+            while reused < len(kept) and reused < len(prompt) and kept[reused] == prompt[reused]:
+                reused += 1
+            say("bra", slot=s, ok=True, prompt=len(prompt), reused=reused, read_ms=1.0, wait_ms=0.0)
+            say("batch_token", req=0, tokens=[200, 201], flags=s)
+            say("bdone", slot=s, produced=2, finish="length", ms=1.0)
+            record[chat] = prompt + [200, 201]
+            note("answered %d" % s)
+'''
+
+
+@unittest.skipIf(sys.platform == "win32", "a shell script as the host")
+class HostPlaceWaitCancelTest(unittest.TestCase):
+    """place-wait-cancel-144 (L2): a close or a cancel during the wait for a place stops the request at
+    the host through the main loop's own _stop path - dropped unread where it has no place yet, so the
+    slot is free again and the conversation's record stands as before the request; the next request of
+    the same chat reads only its own new tokens."""
+
+    def engine(self, block_s, drop_s=0.8):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.mark = d / "mark"
+        script = d / "fake_host"
+        script.write_text(PLACE_WAIT_FAKE_HOST.replace("@PY@", sys.executable).replace("@ROOT@", str(ROOT))
+                          .replace("@BLOCK_S@", str(block_s)).replace("@DROP_S@", str(drop_s))
+                          .replace("@MARK@", str(self.mark)))
+        script.chmod(0o755)
+        cfg = {"engine": "model-host", "exe": str(script), "pack": "toy", "family": "toy"}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(d / "host.log"))
+        self.addCleanup(e.close)
+        return e
+
+    def marks(self):
+        try:
+            return self.mark.read_text().splitlines()
+        except OSError:
+            return []
+
+    def wait_mark(self, line, timeout=30.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if line in self.marks():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_a_close_during_the_wait_stops_the_request_and_leaves_nothing_behind(self):
+        # the client closes the waiting generator while the blocking read runs: the wait runs to the
+        # place without yielding again, the request is stopped there, and the stand-in drops it unread -
+        # the next request of the same chat finds the record as before it (reused 0, its own tokens read).
+        e = self.engine(block_s=2.5)
+        res = {}
+        t1 = threading.Thread(target=lambda: res.__setitem__("a", run(e, [5, 6], 4)))
+        t1.start()
+        time.sleep(0.3)                                # (the read is under way)
+        it = e.generate([7, 8], 4, {}, threading.Event())
+        self.assertIsNone(next(it))                    # (the wait's first heartbeat: still waiting)
+        it.close()                                     # (the client leaves: the close lands in the wait)
+        t1.join(30)
+        self.assertEqual(res.get("a"), [100, 101])
+        self.assertTrue(self.wait_mark("dropped 1"), self.marks())
+        self.assertNotIn("answered 1", self.marks())
+        self.assertIsNone(e.proc.poll(), "the host ended")
+        self.assertEqual(run(e, [7, 8], 4), [200, 201])
+        self.assertEqual(e.last.get("reused"), 0, "the dropped request left tokens in the chat's record")
+
+    def test_a_cancel_during_the_wait_stops_the_request(self):
+        # a cancel during the wait ends the heartbeats and the main loop's first turn stops the request
+        # at its place; the stand-in drops it unread and the next request of the same chat reads only
+        # its own new tokens.
+        e = self.engine(block_s=2.0)
+        res, cancel = {}, threading.Event()
+
+        def take():
+            try:
+                res["b"] = [int(t) for t in e.generate([7, 8], 4, {}, cancel) if t is not None]
+                res["b_finish"] = e.last.get("finish")
+            except Exception as exc:                   # noqa: BLE001 - the test asserts on it
+                res["b"] = exc
+
+        t1 = threading.Thread(target=lambda: res.__setitem__("a", run(e, [5, 6], 4)))
+        t1.start()
+        time.sleep(0.3)                                # (the read is under way)
+        t2 = threading.Thread(target=take)
+        t2.start()                                     # (the second waits for its place beside the read)
+        time.sleep(0.3)
+        cancel.set()                                   # (the client leaves: a cancel during the wait)
+        t1.join(30)
+        t2.join(30)
+        self.assertIsNone(e.proc.poll(), "the host ended")
+        self.assertEqual(res.get("b"), [], "a cancelled waiting request answered tokens")
+        self.assertEqual(res.get("b_finish"), "cancel")
+        self.assertTrue(self.wait_mark("dropped 1"), self.marks())
+        self.assertNotIn("answered 1", self.marks())
+        self.assertEqual(run(e, [7, 8], 4), [200, 201])
+        self.assertEqual(e.last.get("reused"), 0, "the cancelled request left tokens in the chat's record")
+
+    def test_a_close_at_the_moment_the_place_comes(self):
+        # the close lands after the stand-in's bplace and while the generator waits at its heartbeat:
+        # the caught close stops the request through the same path, the stand-in drops it unread, and
+        # the next request of the same chat reads only its own new tokens.
+        e = self.engine(block_s=1.5)
+        res = {}
+        t1 = threading.Thread(target=lambda: res.__setitem__("a", run(e, [5, 6], 4)))
+        t1.start()
+        time.sleep(0.3)                                # (the read is under way)
+        it = e.generate([7, 8], 4, {}, threading.Event())
+        self.assertIsNone(next(it))                    # (the wait's first heartbeat: still waiting)
+        self.assertTrue(self.wait_mark("placed 1"), self.marks())   # (the place comes ...)
+        it.close()                                     # (... and the client leaves at that moment)
+        t1.join(30)
+        self.assertEqual(res.get("a"), [100, 101])
+        self.assertTrue(self.wait_mark("dropped 1"), self.marks())
+        self.assertNotIn("answered 1", self.marks())
+        self.assertIsNone(e.proc.poll(), "the host ended")
+        self.assertEqual(run(e, [7, 8], 4), [200, 201])
+        self.assertEqual(e.last.get("reused"), 0, "the dropped request left tokens in the chat's record")
+
+    def test_two_waiting_and_the_first_leaves(self):
+        # two requests wait behind the read (the second at the intake, the first in the wait); the
+        # first one's client leaves and its request is dropped unread - the second still waits, is
+        # placed and answered whole, and the first one's chat's record stands as before it.
+        e = self.engine(block_s=1.5)
+        res = {}
+        t1 = threading.Thread(target=lambda: res.__setitem__("a", run(e, [5, 6], 4)))
+        t1.start()
+        time.sleep(0.3)                                # (the read is under way)
+        it1 = e.generate([7, 8], 4, {}, threading.Event())
+        self.assertIsNone(next(it1))                   # (the first waits for its place)
+        t2 = threading.Thread(target=lambda: res.__setitem__("b2", run(e, [9, 10], 4)))
+        t2.start()                                     # (the second arrives: it waits at the intake)
+        time.sleep(0.2)
+        it1.close()                                    # (the first one's client leaves)
+        t1.join(30)
+        t2.join(30)
+        self.assertEqual(res.get("a"), [100, 101])
+        self.assertEqual(res.get("b2"), [200, 201], "the second waiting request lost its answer")
+        self.assertTrue(self.wait_mark("dropped 1"), self.marks())
+        self.assertTrue(self.wait_mark("answered 2"), self.marks())
+        self.assertIsNone(e.proc.poll(), "the host ended")
+        self.assertEqual(run(e, [7, 8], 4), [200, 201])
+        self.assertEqual(e.last.get("reused"), 0, "the dropped request left tokens in the chat's record")
+
+
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
 class HostPicturesTest(unittest.TestCase):
     """host-pictures-141 step 1, the driver's half: a picture request is the wire's bgeni - bgen's form
