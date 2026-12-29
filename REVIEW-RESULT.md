@@ -1,218 +1,195 @@
-# REVIEW-RESULT-mm3-index-elastic-145
+# REVIEW-RESULT-mm3-index-elastic-145 (re-review after the FIX-FIRST round)
 
-VERDICT: FIX-FIRST
+**Verdict: MERGE-WITH-NITS**
 
-The code is sound - I found no correctness bug, the off path is byte-identical, the tests really exercise the
-change, and every figure in the report re-derives - but the branch skips two things the plan and ref/RULES.md
-require, and one of those skips rests on claims that are false from this worktree. Per the binding
-plan-conformance rule (a required item missing or deferred by the coder is FIX-FIRST, whatever the reason
-given), the verdict is FIX-FIRST. Both grounds are ones the coder can fix here - no BLOCKED.md. The card tests
-are the manager's (listed below, unrun here per the plan's "no card"). Pushing is the manager's job; nothing
-in this review turns on the branch not being on the remote.
+Re-review of `git diff 9a6f58469333b447facad4c64a84668aa4c6f450..HEAD` (branch
+`saguaro/q1-mm3-index-elastic-145`) against `PLAN-mm3-index-elastic-145.md`,
+`REPORT-mm3-index-elastic-145.md` and `FIX-REPORT.md`; `ref/RULES.md` binds. The prior review
+(`a1f47a969c`, FIX-FIRST) found F1 (the plan's item 1 QFN/Inkling reference record missing) and F2 (the
+plan's scope line's CUDA build + HIP syntax skipped on two claims false from this worktree), plus nits N1
+(the plan's "the model's full context" read as only the trained 65536) and N2 (`kIndexElasticCells` drifts
+under a `--cells` override) and observation O1 (the coverage seam). The coder's fix round is
+`103aafb44d` (F1), `23a54951a3` (F2), `b142e95d54` (N1), `d9b9996722` (FIX-REPORT). Every fix is verified
+below; both F1 and F2 are fixed, N1 is fixed, N2 is recorded with reasons I accept (it is a heuristic
+under an advanced flag, not a correctness bug - the prior review graded it so, and the fix would reopen
+verified production code and the whole build battery for a non-blocking nit), O1 is recorded. No new
+correctness bug found; the off path is byte-identical; the verdict is MERGE-WITH-NITS on N2's recorded
+residue alone.
 
-Range reviewed: `git diff 9a6f58469333b447facad4c64a84668aa4c6f450..HEAD` - 3 commits (bc43007fab the port,
-e13676f040 the tests, 65752224c0 the report), 5 files: include/saguaro/model/model.hpp,
-app/model_host/host_plan.hpp, models/mm3/mm3_spec.hpp, models/mm3/tests/mm3_spec_test.cpp,
-REPORT-mm3-index-elastic-145.md. Against PLAN-mm3-index-elastic-145.md and REPORT-mm3-index-elastic-145.md;
-ref/RULES.md binds.
+## What I re-ran myself (this review, no GPU load)
+
+The brief requires the reviewer to run the CUDA build of the changed targets and the HIP check of the
+changed files when the change touches such code. The change touches `include/saguaro/model/model.hpp`,
+which reaches a CUDA/HIP translation unit by inclusion (`models/ling/ling_host.cu` via
+`models/ling/ling_spec.hpp:31` - the only `.cu` in the tree that directly includes any changed header;
+my direct-include grep over `models src engines runtime` confirms exactly one match, the coder's
+transitive trace agreeing), so both checks were owed and are run here:
+
+- **CUDA build** - the one target the change touches, `ling_model` (the target that compiles
+  `ling_host.cu`, `models/ling/CMakeLists.txt`). The existing configure
+  (`scratch/build-cuda`) verified to carry exactly the brief's flags: `-DMAYA_ENABLE_CUDA=ON`,
+  `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc` (nvcc 13.1.115 present),
+  `-DCMAKE_CUDA_ARCHITECTURES=75` (the repo's default arch, `tools/build.py:45`),
+  `-DMAYA_GGML_DIR=/data/llm/toolchains/llama.cpp-3cf03257`, tests off. The target's objects removed so
+  `ling_host.cu.o` and `register.cpp.o` compile fresh, built `-j6` `nice -n 10`
+  (`scratch/review_cuda_build.log`): **rc 0, "Built target ling_model"**, `ling_host.cu.o` compiled,
+  `libling_model.a` linked, and **zero warnings in the whole log** - none in a changed file, none in
+  `ling_host.cu`.
+- **HIP syntax** - through the one-time configure the brief names (its 758-entry database at
+  `scratch/hip-syntax/configure/compile_commands.json`; the full sweep is the integration's, stopped at
+  the database write as the record says), `-fsyntax-only` through each entry's own recorded command (the
+  tool's `entry_command` shape: `-o`/`-c` dropped, `-fsyntax-only` appended; my runner
+  `scratch/review_hip_run.py`) for every translation unit that reaches the branch's changed headers:
+  - `models/ling/ling_host.cu` (the only CUDA/HIP TU reaching a changed header): **rc 0, no error**,
+    4 unique warnings, every one pre-existing and outside the diff - `ling_host.cu:682`'s
+    `cudaSetDevice` nodiscard (disclosed in the prior review `eb1b4b0141`) and the ROCm headers
+    `amd_hip_runtime.h:206`, `amd_device_functions.h:82,149` (each warning printed twice, host + device
+    pass; log `scratch/review_hip_models_ling_ling_host.cu.log`).
+  - `app/model_host/host_main.cpp`, `models/mm3/mm3_runtime.cpp`, `models/mm3/register.cpp` (the `.cpp`
+    TUs that directly include the branch's new headers): **rc 0, no warning, no error** each
+    (`scratch/review_hip_app_model_host_host_main.cpp.log`, `scratch/review_hip_models_mm3_mm3_runtime.cpp.log`,
+    `scratch/review_hip_models_mm3_register.cpp.log`).
+  - `models/mm3/tests/mm3_spec_test.cpp` - a CPU-only test, not in the database (the configure's tests
+    are off); no HIP part, no check owed, said so (the report says the same).
+- **The plan's test module** - `mm3_spec_test` rebuilt fresh against the current tree and run
+  (`scratch/review_mm3_spec_test_build.log`, `scratch/review_mm3_spec_test.log`): **392 checks, 0
+  failed**, rc 0 - the report's figure, including the give/take-back lines (`mem.give owner=expert cache
+  ...` / `mem.take_back ...` in the log). The only test change since the prior review is the additive
+  `{131072, kTrained, 1048576}` context loop (`models/mm3/tests/mm3_spec_test.cpp:867`, commit
+  `b142e95d54`): no assertion weakened, no production code touched - verified by diffing
+  `a1f47a969c..HEAD` (the sole code-file delta is that one loop value plus its comment).
+- **Tools** - `tools/check_env_ban.py` rc 0, "3204 reads, all in the allowlist (2350 pairs)" (the
+  report's exact figure; the new switch is read in `models/mm3/`, which the check does not scan, as the
+  family's existing dev switches are not); `tools/gen_env_switch_table.py --check` rc 0 (the generated
+  `serve/env_switches.py` unchanged - no generated file and nothing under `serve/` is in the diff,
+  verified by `git diff --name-only`); `tools/test_settings_doc.py` rc 0 (the switch is a family
+  development switch, no `docs/SETTINGS.md` row owed, as the report states).
+
+## The fixes verified (the prior review's findings)
+
+- **F1 - fixed.** The report's "QFN and Inkling on the host (the plan's item 1 references)" section
+  (`REPORT-mm3-index-elastic-145.md:37-82`) now carries the record the plan's item 1 asks, every
+  citation re-verified in the tree by me: QFN's elastic K/V (`models/qfn/qfn_kv_room.cpp:15-19` - the
+  "Allocated for the whole --max-context up front" / "hold physical memory only for the cells the
+  requests reach" contrast, the give-way description; `:163` the `kvg.grows` counter; `:226-244` the
+  trim's remap/refill), driven from the engine (`engines/qfn/src/program/generate.cpp:993-1000`); the
+  host's give-way as QFN's shape (`app/model_host/host_plan.hpp:549-553` `give_way_rank` over
+  `engines/qfn/src/program/evict_conversations.hpp:58-62`, `CardBudget` at `:555-561`, the struct at
+  `:562+`, wired `models/mm3/mm3_runtime.cpp:445-460` -> `app/model_host/host_main.cpp:1240`); what the
+  plan books at the load (`load_state_bytes` `host_plan.hpp:374-387`, the transient/rounding
+  `:179-182`, the K/V window `:107-109`). Inkling: no elastic K/V on the host, said so per
+  `ref/RULES.md:5` - its only "elastic" is the vision tower's `idle_s`
+  (`models/ik2/ik2_tower.hpp:42`), its state parts are fixed at the describe
+  (`models/ik2/ik2_spec.hpp:418-428`), its give-way is `SAGUARO_IK2_HOST_GIVE`
+  (`models/ik2/ik2_model.cpp:48-51`, `:306-323`), and its plan books the full context (`host_keep`,
+  `models/ik2/ik2_spec.hpp:342-357`). The trade-off mention now quotes file:line for both references
+  (`REPORT:188-191`). The prior review's objection - a bare QFN mention, "Ling" where the plan asks
+  Inkling, and Inkling's non-answer unstated - is answered in every part.
+- **F2 - fixed.** The false "No CUDA, no HIP" section is replaced by "The CUDA build and the HIP syntax
+  pass" (`REPORT:195-247`), and the checks it records are the ones I re-ran green above - same targets,
+  same results (ling_model rc 0 no warning in a changed file or ling_host.cu; ling_host.cu rc 0 clean
+  for gfx1201 with the same 4 pre-existing warnings; the three `.cpp` TUs rc 0). The true-exposure trace
+  (`scratch/hip_exposure.log` over the database, `scratch/trace_includes_fix.log` over the `.cu`/`.cuh`)
+  matches my own direct-include grep: `models/ling/ling_host.cu` is the only CUDA/HIP TU reaching a
+  changed header; the one further grep hit (`src/ling/ling_model.cu:1751`) is a comment, not an include.
+- **N1 - fixed.** The test's context loop is now `{131072, kTrained, 1048576}`
+  (`models/mm3/tests/mm3_spec_test.cpp:867`), the menu's reach pinned too
+  (`docs/models/minimax-m3.1-flash.md:55` verified: "The menu runs from 32768 to 1048576 tokens, the
+  model's own reach"). The 392 figure is 360 + 32 (2 cards x 2 chats x 8 figure checks per added
+  context) and the run confirms it.
+- **N2 - recorded, not fixed; accepted.** `FIX-REPORT.md:100-117`: the split's `kIndexElasticCells=4096`
+  matches the host's default load cells (`app/model_host/host_main.cpp:1157` `min(ctx, 4096)`) but not a
+  `--cells` override; the fix means a new `ModelConfig` field and host plumbing through a file the branch
+  does not touch, reopening verified code for a placement heuristic under an advanced flag (plan validity
+  is `card_demand`'/the planner's, unaffected by the split's price). The prior review itself graded this
+  "heuristic drift under an advanced flag, not a correctness bug". Carried as a known nit.
+- **O1 - recorded, no action owed.** The growth path is switch-independent (`Store::ensure_cells`,
+  `runtime/conv/src/store.cpp:988`, reads no `grows`); the test's off-switch growth block and on-switch
+  `CardBudget` block are sound; end-to-end host growth under the switch is the manager's card test 1.
+
+## The code (re-verified, unchanged since the prior review's term-by-term pass)
+
+The only production-code delta since `a1f47a969c` is none - `git diff a1f47a969c..HEAD` over
+`include models app runtime src serve` shows `models/mm3/tests/mm3_spec_test.cpp` alone (+6/-3, the N1
+loop value). The prior review's findings stand and I re-checked their load-bearing parts:
+
+- **Off path byte-identical** (the brief's requirement): `card_demand`'s `if (!p.grows)` is a no-op where
+  `grows` defaults false (`app/model_host/host_plan.hpp:178`, `include/saguaro/model/model.hpp:129-134`);
+  `stages_of`'s off term `par * (double) ctx * (double) kv_layer_bytes(g)` keeps the old expression's
+  association order (`models/mm3/mm3_spec.hpp:167-176`); `describe` adds no note and the same `Tier::vram`
+  index part where the switch is off (`models/mm3/mm3_spec.hpp:340-351`); the Store reads no `grows`.
+- **On path coherent**: the index's whole-context share leaves `device_kv_bytes_per_token` while `must`
+  keeps the growth's transient `(full + 1) / 2` and the allocator rounding
+  (`app/model_host/host_plan.hpp:179-182`) - pinned identical off/on by the test; the split prices the
+  index at `min(ctx, 4096)` and the K/V at the whole context, consistent with the old engine's
+  `min(ctx, el_pos)` (`src/mm3/mm3_model.cu:2379-2384` verified); the give-way is pre-existing and ungated
+  (`models/mm3/mm3_runtime.cpp:445-460`, `app/model_host/host_main.cpp:1240`).
+- **The switch** reads `SAGUARO_MM3_INDEX_GROWS == 1`, off by default (`models/mm3/mm3_spec.hpp:155-158`),
+  per `ref/RULES.md:7`, and carries the load line via the existing note path
+  (`models/mm3/mm3_spec.hpp:347-351`).
+- **No lock/thread/stdout change**: the diff touches one planner expression, one declaration field, one
+  family spec and one test; no lock acquisition, no thread, no stdout write changes.
+- **`serve/qfn_engine.py` untouched; no generated file changed** (verified by `git diff --name-only`).
+- **No paths outside the repo, no secrets** in the code diff; the report's `/opt/llm/...` paths are the
+  manager's card commands on the card machine (mangonel), the branch's established pattern.
+- **The report's figures re-derived independently**: index = 128 ix_dim x 2 B x 60 layers = 15,360 B a
+  position; 131072 x 15,360 = 2,013,265,920 B = 1.875 GiB; (131072-4096) x 15,360 = 1,950,351,360 B =
+  1.82 GiB; 65536: 0.9375 / 0.879 GiB; 2 chats double each; 262144 -> 3.75, 1048576 -> 15 GiB; the
+  6-layer pack's ix = 1536 and the 16 GiB/1 chat/131072 guarantee drop 201,326,592 = 1 x 131072 x 1536 -
+  all match, and the test pins them through the planner itself (392/0).
+- **D-069 clean**: no decision by a card's product name anywhere in the code diff (grep over the diff for
+  T4/T40/P40/RTX/9070: no match); the report's card commands name the machine the manager holds, which is
+  not a product-name decision.
 
 ## Findings by severity
 
-### FIX-FIRST
+None blocking, none new. Carried from the prior review:
 
-**F1 - Plan item 1's QFN/Inkling reference record is missing (binding plan-conformance; ref/RULES.md:5 binds).**
-PLAN-mm3-index-elastic-145.md:6-7 requires, besides how saguaro-mm3 grows its index, "how QFN and Inkling do
-the same on the host (the reference): the state part's growth, the experts' give-way, what the plan books at
-the load". The report records the saguaro-mm3 half thoroughly (REPORT-mm3-index-elastic-145.md:26-34; its
-citations verify - src/mm3/mm3_model.cu:686-688 the elastic index and `el_pos`, :702 `ctx_ensure`, :762-766
-`ctx_take` "the coldest resident experts ... leave", :884 `ctx_give`, :2379-2384 the split at
-`min(ctx, el_pos)`). The QFN/Inkling half is absent: the report's only QFN mention is REPORT-...145.md:137,
-"the one QFN's and Ling's elastic K/V make" - no file:line, and Ling where the plan asks Inkling. Inkling
-(models/ik2) has no elastic K/V on the host (grep: nothing; its tower's `idle_s` at models/ik2/ik2_tower.hpp:42
-is the only "elastic" there), and the report does not say so - ref/RULES.md:5 requires "Invent only where
-neither has an answer, and say so", and requires the QFN reference quoted file:line. The material is in the
-tree to record: QFN's elastic K/V (models/qfn/qfn_kv_room.cpp, the `kvg.grows` counter at :163) and the host's
-own QFN-shaped give-way this unit reuses (host_plan.hpp:5-9 "QFN's shape", :548-553 `give_way_rank` over
-engines/qfn/src/program/evict_conversations.hpp, :562+ CardBudget). Fix: add the record (or the explicit
-"neither has an answer" statement) to the report; no code change is owed.
-
-**F2 - The plan's CUDA build + HIP syntax were skipped by the coder on two claims false from this worktree
-(REPORT-...145.md:142-156; PLAN-...145.md:2; ref/RULES.md:4 binds).**
-The plan's scope line (PLAN-mm3-index-elastic-145.md:2) is "CPU + CUDA build + HIP syntax only: no card", and
-ref/RULES.md:4 binds: "Build only the targets your change touches (at most 6 jobs, nice -n 10) ... HIP: compile
-only the files you changed with the command from compile_commands.json". The report's "No CUDA, no HIP" section
-skips both, on two claims that do not hold here:
-
-- (i) REPORT-...145.md:146-148: "No .cu/.cuh includes a changed header - verified by grep: no direct include
-  of model/model.hpp, mm3_spec.hpp or host_plan.hpp in any .cu/.cuh". The grep checked direct includes only.
-  Transitively, the changed `include/saguaro/model/model.hpp` is inside a CUDA/HIP translation unit:
-  models/ling/ling_host.cu includes it via models/ling/ling_spec.hpp:31 (also ling_host.hpp:4, ling_draft.hpp:18,
-  ling_vision_host.hpp:19), and ling_host.cu is compiled by nvcc into the `ling_model` target
-  (models/ling/CMakeLists.txt:12-13) and as LANGUAGE HIP in the HIP build (same CMakeLists, the MAYA_ENABLE_HIP
-  branch). I traced the include graph of all 273 .cu/.cuh (scratch/trace_includes.py): ling_host.cu is the only
-  TU reaching a changed header; no .cu reaches mm3_spec.hpp or host_plan.hpp; the old engines under src/ reach
-  none (their `ds4_store.hpp`/`ling_restore.hpp` matches are their own headers). So "no CUDA/HIP translation
-  unit includes a changed header" (REPORT-...145.md:149-150) is false - the changed header has a CUDA/HIP part
-  of its own by inclusion, exactly the case the check exists for.
-- (ii) REPORT-...145.md:150-151: "This machine has no CUDA/HIP toolchain (no `nvcc`, no `hipcc`)". False from
-  this worktree: /usr/local/cuda-13.1/bin/nvcc exists, and the plan's HIP syntax toolchain is at
-  /data/llm/toolchains/rocm-7.1-syntax with the ggml pin at /data/llm/toolchains/llama.cpp-3cf03257 (the review
-  brief names both; the repo's own tools do not trust PATH - tools/build.py:78-79 probes the installed
-  toolkits). The unit's scratch artifacts (scratch/build, dated with the commits) are in this worktree, so the
-  work was done here. A PATH-only probe missed them; the correct conclusion on any machine would have been
-  "CUDA/HIP owed (model.hpp rides ling_host.cu)" - "none owed" (REPORT-...145.md:151-152) is wrong either way.
-
-The reviewer ran both checks myself (commands and results under "Checks run"): the HIP -fsyntax-only of
-ling_host.cu is clean at gfx1201, and the CUDA build of the one touched target (`ling_model`, nvcc 13.1,
-arch 75, -j6, nice -n 10) built clean with no warning in a changed file or in ling_host.cu. So the code is
-verified sound and no code change is owed - but the branch's own record tells the manager "no CUDA/HIP owed"
-when the plan and RULES.md:4 owed a build and a syntax check, and the fix is to carry them out (reachable -
-the reviewer's commands and logs are named below) or correct the record around them, and to state the true
-exposure (ling_host.cu) in the report.
-
-### Nits (none blocking)
-
-**N1 - "the model's full context" is read as the trained 65536.** The plan's item 3 asks for the figures "at
-131072 and at the model's full context"; the test's loop is {131072, kTrained=65536}
-(models/mm3/tests/mm3_spec_test.cpp:36, :869-870), and REPORT-...145.md:99-102 documents the reading (the
-pack's `max_position_embeddings`, the setup's fallback). The model's menu reaches 1048576 with warnings past
-262144 (docs/models/minimax-m3.1-flash.md:55-57); the figures scale linearly in the context (rows x ctx x ix,
-pinned by the test), so a larger context adds no information - but if the manager meant a menu context, the
-loop is a one-value addition.
-
-**N2 - `kIndexElasticCells` matches the default load cells, not a `--cells` override.** mm3_spec.hpp:45
-(4096) equals the host's default `initial_cells` (app/model_host/host_main.cpp:1157, `min(ctx, 4096)`), so the
-default path prices the split exactly at the load's cells; with `--cells` set to something else and the switch
-on, the split still prices at 4096. The split is a placement heuristic (validity is card_demand/planner's; the
-old engine's split prices at `el_pos`, mm3_model.cu:2379-2384, and the off path prices at ctx), so this is
-heuristic drift under an advanced flag, not a correctness bug.
-
-### Observations
-
-**O1 - the coverage seam, stated so the manager sees it.** The unit's new code (the booking, the split, the
-note) is pinned by the declaration and figures blocks of `test_index_grows`
-(models/mm3/tests/mm3_spec_test.cpp:823-965). The Store's growth is switch-independent (`ensure_cells` reads no
-`StatePart::grows` - the switch moves only the plan's booking; the growth path, the give-way hook
-`dev_alloc -> cfg_.make_room` at runtime/conv/src/store.cpp:451-456 and its host wiring at
-app/model_host/host_main.cpp:1240 are pre-existing, covered by host_place_test's growth cases), so the test's
-growth block exercising it with the switch off and the give/take-back block exercising CardBudget over the
-family's CacheFit with the switch on is sound; the end-to-end host growth under the switch is the manager's
-card test 1. No test was changed from answered to refused and no assertion was weakened - the test diff is
-additive (one new function plus its call at :1042).
-
-## What verified sound (the code itself)
-
-- **The off path is byte-identical** (the brief's first check): `card_demand`'s `if (!p.grows)`
-  (host_plan.hpp:178) is a no-op when false, and `grows` defaults false (model.hpp:134) and is set false for
-  every part but the index when the switch is off (mm3_spec.hpp:345); `stages_of`' off term
-  `par * (double) ctx * (double) kv_layer_bytes(g)` (mm3_spec.hpp:174) keeps the old expression's association
-  order exactly (old: `(double) std::max(1, cfg.parallel) * (double) ctx * (double) kv_layer_bytes(g)`);
-  `describe` adds no note when off (mm3_spec.hpp:349-352); the Store reads no `grows`, so the runtime is
-  switch-independent. The on/off declaration is pinned by the test (mm3_spec_test.cpp:837-857).
-- **The on path's mechanism is coherent**: the index's whole-context share leaves the guarantee
-  (`device_kv_bytes_per_token`, host_plan.hpp:178 - the planner's guarantee is slots x cells x that,
-  runtime/mem/include/saguaro/mem/planner.hpp:129), while `must` keeps the growth's transient
-  (`(full + 1) / 2`, host_plan.hpp:182) and the allocator's rounding (`alloc_slack(full)`, :181) - must is
-  identical off and on, which the test pins (:880). The split prices the index at `min(ctx, 4096)` and the K/V
-  at the whole context (mm3_spec.hpp:171-174), consistent with the off expression at ctx <= 4096 and with the
-  old engine's `min(ctx, el_pos)` (mm3_model.cu:2379-2384). The load's 4096 cells stay booked
-  (`load_state_bytes`, host_plan.hpp:376-387, includes the index part). The give-way is pre-existing and
-  ungated - the report's claim verifies: mm3_runtime.cpp:445-460 `give_way`/`take_back` over the engine, wired
-  at host_main.cpp:1240; a growth past what the card holds fails by name at growth time
-  (store.cpp:1036 "conv: no memory to grow part ..."), the trade-off REPORT-...145.md:125-140 states plainly,
-  and room audit open question 4 (ref/REPORT-room-audit-144.md:196+, item 4) is what card test 2 measures.
-- **The switch carries RULES.md:7's log line**: the note (mm3_spec.hpp:349-352) prints at load through the
-  existing placement-note path (host_main.cpp:1069), naming SAGUARO_MM3_INDEX_GROWS=1; the report's card-test
-  pass criterion quotes it exactly. Off-until-measured holds (mm3_spec.hpp:155-158, `== 1` only).
-- **The `StatePart` layout change breaks no initializer**: `grows` is the 12th field, inserted before
-  `ring`/`ring_live` (model.hpp:129-134); every positional `StatePart` init in the tree sets eight fields
-  through `blocks` (store_test.cpp:1238-1239, host_place_test.cpp:650 etc.), the rest default. store_test and
-  host_place_test pass (below).
-- **No lock, thread or stdout change** in the diff; the only new output is the note vector (printed by the
-  existing path) and the test's pre-existing CardBudget lines.
-- **serve/qfn_engine.py untouched** across the range (the 5-file diff); no generated file changed
-  (gen_env_switch_table --check rc 0, serve/env_switches.py unchanged).
-- **No paths outside the repo and no secrets** in the changed code; the report's /opt/llm and mangonel mentions
-  are manager-facing card-command prose, the standing pattern.
-- **D-069 clean**: no decision by a card's product name anywhere in the diff (the T4/P40/9070 mentions are
-  report prose and the old engine's settings docs).
-- **The report's figures re-derive independently**: index 15,360 B a position (60 x 256); 1.875/1.82, 3.75/3.63,
-  0.9375/0.879 GiB at the four chat x context cells; 60 MiB at the load's 4096 cells; 262144 -> 3.75 GiB,
-  1048576 -> 15 GiB; the 6-layer pack's ix = 1536 and the guarantee drop 201,326,592 = 1 x 131072 x 1536, and
-  1,031,798,784 - 830,472,192 = 201,326,592. All match REPORT-...145.md:70-102, 120-123.
-- **The old-engine citations verify** (above), and the old engine's default the report quotes verifies too
-  (`SAGUARO_MM3_ELASTIC` on from 32768, docs/SETTINGS.md:2306).
-
-## Checks run (by the reviewer; CPU and builds only - no GPU test binary, no engine, no nvidia-smi/rocm-smi load)
-
-- **HIP** - the one-time configure the brief names: `tools/hip_syntax_check.py --rocm
-  /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201` (758-entry
-  database at scratch/hip-syntax/configure/compile_commands.json; its full sweep stopped at once when the
-  database was written - process group killed, no orphan compiles left, scratch/hip_syntax_run.log). Then
-  `-fsyntax-only` through the recorded command for the one HIP TU a changed header rides -
-  models/ling/ling_host.cu - with the tool's own -o/-c drop and -fsyntax-only append: **rc 0, clean for
-  gfx1201** (scratch/hip_ling_host_syntax.log); 4 warnings, every one pre-existing and outside the diff
-  (ling_host.cu:682 cudaSetDevice nodiscard - disclosed in the prior review eb1b4b0141; ROCm headers
-  amd_hip_runtime.h:206, amd_device_functions.h:82,149). mm3_spec.hpp and host_plan.hpp ride no HIP TU (no .cu
-  includes them, direct or transitive); mm3_spec_test.cpp is a CPU-only test, not in the database - no HIP part,
-  no check owed, said so.
-- **CUDA** - configure scratch/build-cuda (`-DMAYA_ENABLE_CUDA=ON
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75` - the repo's default arch,
-  tools/build.py:45 - `-DMAYA_GGML_DIR=/data/llm/toolchains/llama.cpp-3cf03257`, tests off; scratch/cuda_configure.log
-  rc 0), then the one target the change touches - `ling_model`, the target that compiles ling_host.cu
-  (models/ling/CMakeLists.txt:12-13) - built with nvcc 13.1, -j6, nice -n 10 (scratch/cuda_build.log):
-  **"Built target ling_model"**, ling_host.cu.o compiled (:332), libling_model.a linked; no error; 42 warnings,
-  all pre-existing and in unchanged files (src/kernels/cuda/exl3.cu, src/core/weights.cpp,
-  src/kernels/cuda/glm_fast.cu, src/hy4/hy4_kernels.cu, src/kernels/cuda/glm_ffn.cu), none in a changed file or
-  in ling_host.cu.
-- **mm3_spec_test** (the plan's test module): 360 checks, 0 failed - the report's figure, re-run here
-  (scratch/mm3_spec_test.log); the give/take-back lines appear in its log.
-- **store_test**: ok, rc 0 (scratch/store_test.log). **host_place_test**: ctest 3/3 passed, 8.4 s with its
-  nemochonk/glimmer fixtures (scratch/host_place_test.log). Both rebuilt fresh against the committed tree first
-  (scratch/cpu_rebuild.log rc 0; the tree is clean, so the binaries are HEAD's).
-- **tools/check_env_ban.py**: rc 0 - "3204 reads, all in the allowlist (2350 pairs)", the report's exact
-  figure. The new switch is read in models/mm3/, which the check does not scan (it scans src/ and engines/ and
-  every .py - check_env_ban.py:22,119), as the family's existing SAGUARO_MM3_STAGES / SAGUARO_MM3_DEV_LOGITS
-  reads are not (verified: config/env_reads_allow.txt carries no models/mm3 read; docs/SETTINGS.md carries no
-  row for any of the three) - the report's account is accurate.
-- **tools/gen_env_switch_table.py --check**: rc 0 (the generated serve/env_switches.py unchanged).
-- **tools/test_settings_doc.py**: 5 tests OK - the report's figure.
-- **Include-graph trace** over all 273 .cu/.cuh (scratch/trace_includes.py, scratch/ under the worktree): the
-  only TU reaching a changed header is models/ling/ling_host.cu -> model.hpp; no .cu reaches mm3_spec.hpp or
-  host_plan.hpp.
-- The report's figures re-derived independently (above); its RULES.md:7, room-audit (section 3's mm3 table and
-  open question 4) and old-engine-default citations all verify.
+- **N2 (nit, carried)**: `kIndexElasticCells` matches the default load cells, not a `--cells` override
+  (`models/mm3/mm3_spec.hpp:45` vs `app/model_host/host_main.cpp:1157`). Recorded in `FIX-REPORT.md:100-117`
+  with the reasons above; the split is a placement heuristic, plan validity unaffected, the switch off by
+  default. If the manager ever turns the switch on with `--cells` overrides in play, re-grade this then.
 
 ## Plan conformance
 
-| PLAN item | status |
+| Plan item | Status |
 |---|---|
-| 1 - the reference: how saguaro-mm3 grows its index (file:line); how QFN and Inkling do the same on the host (the state part's growth, the experts' give-way, what the plan books at the load) | saguaro-mm3 half done (REPORT-...145.md:26-34; citations verified). QFN/Inkling half **missing** - no file:line record of either; the one mention (REPORT-...145.md:137) names Ling without file:line and is silent on Inkling (F1; ref/RULES.md:5 binds). |
-| 2 - the port: the index as a growing part, the experts give and come back, the full context still guaranteed, behind a switch off until measured | done - bc43007fab (model.hpp:129-134, host_plan.hpp:173-182, mm3_spec.hpp:155-158,164-177,345-352; off byte-identical; give-way pre-existing mm3_runtime.cpp:445-460 + host_main.cpp:1240; the trade-off stated, REPORT-...145.md:125-140). |
-| 3 - CPU tests at the plan's figures (16/24 GB, 1/2 chats, 131072 and the model's full context), growth over the line, give and take back, a restored long chat; REPORT with before/after tables and the card commands | done - e13676f040 (test_index_grows pins all of it; 360/0 re-run here) and 65752224c0 (figures re-derive; the two card commands are the manager's). The "full context" reading is nit N1. |
-| (the plan's scope line, :2 - "CPU + CUDA build + HIP syntax only: no card") | CPU done; **CUDA build + HIP syntax missing from the coder** (skipped on the false claims at REPORT-...145.md:146-152; F2) - run by the reviewer, green (above). The fix is the report's record, not code. |
+| 1. The reference record: how saguaro-mm3 grows its index (file:line), how QFN and Inkling do the same on the host (the state part's growth, the experts' give-way, what the plan books at the load) | done - `103aafb44d` (the report's old-engine and QFN/Inkling sections, `REPORT:27-82`); every citation verified in the tree by this review; Inkling's non-answer said so per `ref/RULES.md:5` |
+| 2. Port it to models/mm3: the index as a growing part, the experts give and come back, the full context still guaranteed, behind a switch, off until measured | done - `bc43007fab` (`StatePart::grows`, `card_demand`, `stages_of`, the index part, the note, the give-way); off path byte-identical, on path coherent (verified above) |
+| 3. CPU tests: the plan's figures at 16 and 24 GB with 1 and 2 chats at 131072 and at the model's full context, growth over the line, give and take back, a restored long chat; REPORT with before/after tables and the card commands | done - `e13676f040` + `65752224c0` + `b142e95d54` (N1: the menu's 1048576 pinned too); `mm3_spec_test` re-run here 392/0; the report's tables and card commands carry the figures, re-derived above |
+| The plan's scope line (line 2): "CPU + CUDA build + HIP syntax only: no card" | done - `23a54951a3` (the record) and re-run by this review: CUDA `ling_model` rc 0, HIP `-fsyntax-only` rc 0 on `ling_host.cu` and the three `.cpp` TUs, no GPU load |
 
-No test changed from answered to refused; no weakened assertion (the test diff is additive). Nothing deferred
-by the coder that I would let stand; pushing is the manager's job and no finding turns on it.
+No required item missing or deferred. No test changed from "answered" to "refused/fails"; the test diff is
+additive.
 
-## Card tests for the manager (none run here, per the plan's "no card")
+## GPU tests left to the manager (none run here - the plan's "no card"; no GPU test binary, no engine, no
+## nvidia-smi/rocm-smi load in this review)
 
-The report's two, quoted from REPORT-...145.md:158-204 and unrun by me: (1) the elastic index on/off and the
-plan's figure - one card, `SAGUARO_MM3_INDEX_GROWS=1` vs the reference (off), `--plan` showing the card figure
-lower by the index's whole-context share (1.875 GiB at 1 chat / 131072) and the experts' room higher by it, a
-chat grown toward the context never meeting a full card, the greedy tokens matching the reference within its
-spread; (2) the full context beside the experts at the floor - two chats, measuring room audit open question 4,
-where the card cannot hold the whole-context index beside the experts at their floor the growth fails by name.
-The old engine's behaviour being matched is `SAGUARO_MM3_ELASTIC`, on from 32768 by default
-(docs/SETTINGS.md:2306 - verified). Hold the cards first (tools/card_hold.py); the engine is not
-bit-repeatable - run the reference twice where a step compares.
+1. **The elastic index on/off and the plan's figure** (one card, a long-context chat beside experts):
+   `SAGUARO_MM3_INDEX_GROWS=1` vs the reference (off), `build-host/saguaro-model --family mm3 --pack $P
+   --devices 0 --parallel 1 --max-context 131072 --chunk 1024 --serve` and `--plan` with the same flags
+   for each, `SAGUARO_MM3_PROFILE` as the report names (`REPORT:263-284`). Pass: the load line and
+   placement note name the switch; `--plan` shows the card figure lower by 1.875 GiB at 1 chat / 131072;
+   the grown chat never meets a full card (give-way lines, then take-back); greedy tokens match the
+   reference within its spread; no CUDA error on stderr.
+2. **The full context beside the experts at the floor** (room audit open question 4): the elastic run with
+   `--parallel 2` (`REPORT:286-300`). Pass: the plan valid with the index out of the guarantee; both chats
+   answer correctly as they grow; where the card cannot hold it, the growth fails by name rather than
+   hanging or corrupting. The old engine's behaviour being matched is `SAGUARO_MM3_ELASTIC`, on from 32768
+   by default (`docs/SETTINGS.md:2306`, verified).
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md 1.4.1 lines 4, 5
-and 7 and D-069 checked instead; review_lint OK.
+Hold the cards first (`tools/card_hold.py`); the engine is not bit-repeatable - run the reference twice
+where a step compares.
 
-Review process: worktree-contained (the brief's toolchain paths for the HIP configure and ggml, and the
-sanctioned venv python, excepted); scratch/ for every log and the two build dirs; relative paths only; no cd,
-no git stash, no pkill -f/pgrep -f; no sub-agents; test modules run one at a time; no GPU test binary run, no
-engine, no nvidia-smi/rocm-smi load; REVIEW-RESULT.md the only file written and committed (named-path add, -f
-past the shared git-dir exclude the way every prior review commits it); no code edited; no Co-Authored-By /
-Claude-Session / Assisted-by lines; no git add -A; nothing pushed (the manager's job).
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md lines 4, 5, 7
+and D-069 checked instead; tools/review_lint.py run on this file: OK.
+
+## Process (this review)
+
+REVIEW-RESULT.md the only file written and committed (named-path `-f` past the shared git-dir exclude the
+way every prior review commits it); no code edited, nothing else committed; worktree-contained (the
+brief's toolchain paths for nvcc/ggml/rocm excepted); `scratch/` for every log and script; relative paths
+only; no `cd`, no `git stash`, no `pkill -f`/`pgrep -f`; no sub-agents; test modules run one at a time;
+the CUDA build and HIP passes run by me here (builds and syntax passes only - no GPU test binary, no
+engine, no `nvidia-smi`/`rocm-smi` load); no Co-Authored-By / Claude-Session / Assisted-by lines;
+`git add -A` never; nothing pushed (the manager's job).
