@@ -4,6 +4,7 @@
 
 #include "hy4/hy4_run.hpp"
 #include "hy4/hy4_spec.hpp"
+#include "hy4/hy4_tower.hpp"
 
 #if defined(HY4_FAMILY_ENGINE)
 #include "hy4_model.hpp"
@@ -33,6 +34,8 @@ struct Hy4Family::Impl {
 #if defined(HY4_FAMILY_ENGINE)
     std::unique_ptr<::hy4::Model> engine;   // (null: not bound)
     std::unique_ptr<Hy4Drafter<::hy4::Model>> drafter;   // (unit 6: null where drafting is off)
+    std::unique_ptr<Hy4Tower> tower;   // (unit 7: the engine's vision tower behind the seat; null where the pack
+                                       //  carries no tower or it did not load - the host serves text only)
 #endif
 };
 
@@ -85,12 +88,23 @@ Status Hy4Family::bind(const BindInput&) {
     std::string mtp_why;
     const bool have_mtp = draft_on(x.cfg, x.geo.pack.g, mtp_why);
     (void) have_mtp;   // (the engine-less build refuses below; the gate is the same one describe() ran)
-    if (!x.cfg.mmproj.empty()) return Status::fail("hy4: no pictures on this path yet (unit 7): leave --mmproj out");
+    // (unit 7) Hy4's vision tower is the pack's own (hy4.txt's vision.* keys and the mmproj file's tensors, packed
+    // by tools/hy4/pack_gguf.py); --mmproj names a file beside the pack, which this path does not read
+    if (!x.cfg.mmproj.empty())
+        return Status::fail("hy4: the vision tower is the pack's own; --mmproj names a file beside the pack, which "
+                            "this path does not read - leave it out");
     if (std::string why; !env_fits(x.geo.pack.g, x.cfg.max_context, x.shape, why)) return Status::fail("hy4: " + why);
 #if !defined(HY4_FAMILY_ENGINE)
     return Status::fail("hy4: this build has no GPU engine for Hy4-Flash (a CUDA or HIP build with "
                         "-DSAGUARO_HOST_HY4=ON)");
 #else
+    // (unit 7) the vision gate - the same one describe() declared the picture fact by (vision_in_pack +
+    // vision_geometry): where the pack carries the tower and its geometry runs, the engine loads it (o.vision) and
+    // the family seats it (Hy4Tower below); where it does not, the start serves text only and the placement's note
+    // says why, by name.
+    ::hy4::VisionGeo vgeo;
+    std::string vis_why;
+    const bool have_vis = ::hy4::vision_in_pack(x.geo.pack) && ::hy4::vision_geometry(x.geo.pack, vgeo, vis_why);
     ::hy4::Options o;
     o.pack = x.cfg.pack;
     o.gpus = x.cfg.devices;
@@ -103,7 +117,8 @@ Status Hy4Family::bind(const BindInput&) {
     o.kv = 0;
     o.kv_streaming = 0;
     o.kv_spill = 0;
-    o.vision = false;
+    o.vision = have_vis;   // (unit 7: the pack's tower when the gate passed - the engine loads it on the head GPU,
+                           //  a picture's room lent by the prompt buffers while one is read; text only where not)
     o.gpu_fetch = "off";
     o.external_state = true;
     o.mtp = have_mtp;   // (unit 6: the MTP block's rows are a conversation's state - bind_state names them, the
@@ -189,6 +204,36 @@ Status Hy4Family::bind(const BindInput&) {
             std::fprintf(stderr, "hy4: with the drafter on the step's rows run one after the other (the batched window's "
                                  "store would write several conversations' states into one hring)\n");
     }
+    // (unit 7) the picture seat: the engine's vision tower behind the host's seat, when the gate passed and the
+    // tower loaded (mm3's Mm3Tower's shape, mm3_runtime.cpp:226).  The loan the plan booked (describe()'s
+    // VisionSpec::peak_bytes, vision_room_max) and the tower's room (Model::vision_room_bytes, Vision::room_for)
+    // are the same figures - a drift says so, by name (mm3's NOTE).  ref/RULES.md: one line at load that says it
+    // is on, and the loan it booked.
+    if (have_vis) {
+        if (const ::hy4::VisionGeo* vg = x.engine->vision()) {
+            TowerEngine te;
+            ::hy4::Model* eng = x.engine.get();
+            te.encode = [eng](const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err) {
+                return eng->encode_image(rgb, width, height, rows, err);
+            };
+            te.geo = vg;
+            te.room_bytes = x.engine->vision_room_bytes();
+            te.device = x.cfg.devices[0];
+            x.tower = std::make_unique<Hy4Tower>(std::move(te));
+            const uint64_t booked = ::hy4::vision_room_max(*vg);
+            if (te.room_bytes != booked)
+                std::fprintf(stderr, "hy4: NOTE: the vision loan planned (%llu MiB) differs from the tower's room "
+                                     "(%llu MiB)\n",
+                             (unsigned long long) (booked >> 20), (unsigned long long) (te.room_bytes >> 20));
+            std::fprintf(stderr, "hy4: the pack's vision tower serves pictures: a picture's room %llu MiB of VRAM "
+                                 "(the loan booked on card %d), up to %d pixels a picture (%d tokens for the largest)\n",
+                         (unsigned long long) (te.room_bytes >> 20), x.cfg.devices[0], vg->max_pixels,
+                         (int) ::hy4::vision_tokens_per_picture(*vg));
+        } else {
+            std::fprintf(stderr, "hy4: NOTE: the pack's vision tower did not load - serving text only (the line above "
+                                 "says why)\n");
+        }
+    }
     for (const std::string& l : x.engine->info_lines()) std::fprintf(stderr, "hy4: %s\n", l.c_str());
     return {};
 #endif
@@ -205,13 +250,42 @@ static Status host_window(const sample::LogitsWindow& w, int rows, int64_t vocab
                             std::to_string(vocab) + " values");
     return {};
 }
+
+// (unit 7) the read's pictures as the engine's images: the engine's forwards splice them at the image tokens'
+// positions (absolute, intersected with each chunk - hy4_model.cu's image_rows), an empty set clearing the last
+// read's.  Every prefill call seats them anew, so a read's chunks - and another row's reads between them - carry
+// the right picture's rows, whichever way the loop interleaves.  The seat ends with the read's call (SeatEnd): the
+// engine looks the rows up by position, whichever chat is bound (mm3's shape, mm3_runtime.cpp:498).
+struct SeatEnd {
+    ::hy4::Model* eng;
+    ~SeatEnd() { eng->set_images({}); }
+};
+static Status seat_images(::hy4::Model& engine, int64_t n_embd, std::span<const PictureRows> pics) {
+    std::vector<::hy4::Model::Image> imgs;
+    imgs.reserve(pics.size());
+    for (const PictureRows& p : pics) {
+        if (p.n_embd != n_embd)
+            return Status::fail("hy4: the picture rows are " + std::to_string(p.n_embd) +
+                                "-wide, the model's embedding is " + std::to_string(n_embd) + "-wide");
+        imgs.push_back({p.pos, std::vector<float>(p.rows, p.rows + (size_t) p.n * (size_t) p.n_embd)});
+    }
+    engine.set_images(std::move(imgs));
+    return {};
+}
 #endif
 
 Status Hy4Family::prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
 #if defined(HY4_FAMILY_ENGINE)
     if (!p_->engine) return Status::fail("hy4: not bound");
     if (chunk.empty()) return Status::fail("hy4: an empty chunk");
-    if (!ctx.pictures.empty()) return Status::fail("hy4: no pictures on this path yet (unit 7)");
+    // (unit 7) the read's pictures seated as the engine's images before the chunk runs, cleared after it (SeatEnd):
+    // the engine's forward splices each picture's rows at its image tokens' positions.  An empty set (a text read)
+    // clears the last read's - the seat is per call, so another row's reads between this read's chunks carry their
+    // own.  Without a tower the host sends no pictures (it refuses a picture request at admission), so this is the
+    // empty set on a text-only start: inert, the engine's state byte-identical (mtp_settle is a no-op with no MTP
+    // block loaded, and the images were already empty).
+    const SeatEnd seat_end{p_->engine.get()};
+    if (const Status s = seat_images(*p_->engine, p_->geo.pack.g.n_embd, ctx.pictures); !s.ok) return s;
     float* out = nullptr;
     bool dev = false;
     if (ctx.logits) {
@@ -347,6 +421,16 @@ Status Hy4Family::keep(int lane, std::span<const int> cells) {
 spec::ModelDrafter* Hy4Family::drafter() {
 #if defined(HY4_FAMILY_ENGINE)
     return p_->drafter ? p_->drafter.get() : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+// (unit 7) the picture seat: the engine's vision tower behind the runtime's vision::Tower (null where the pack
+// carries no tower or it did not load - the host serves text only).  Valid after bind(), owned by the model.
+saguaro::model::vision::Tower* Hy4Family::tower() {
+#if defined(HY4_FAMILY_ENGINE)
+    return p_->tower ? p_->tower.get() : nullptr;
 #else
     return nullptr;
 #endif

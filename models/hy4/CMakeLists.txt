@@ -1,6 +1,6 @@
 # models/hy4/CMakeLists.txt - Hy4-Flash on the model host (docs/design/HY4-ON-HOST.md): the declaration on every build,
 # the engine's own objects (target maya-hy4, without its main) on a GPU build with SAGUARO_HOST_HY4=ON.
-add_library(hy4_model STATIC hy4_family.cpp)
+add_library(hy4_model STATIC hy4_family.cpp hy4_tower.cpp)
 # (src/hy4 for the pack's reader and the state's shape, src/mm3 + src/ds4 for the OS helpers it includes)
 set(_hy4_family_inc ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src/hy4
                     ${PROJECT_SOURCE_DIR}/src/mm3 ${PROJECT_SOURCE_DIR}/src/ds4)
@@ -13,7 +13,8 @@ if(TARGET maya-hy4 AND SAGUARO_HOST_HY4)
 endif()
 
 if(MAYA_BUILD_TESTS)
-  add_executable(hy4_spec_test tests/hy4_spec_test.cpp hy4_family.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
+  add_executable(hy4_spec_test tests/hy4_spec_test.cpp hy4_family.cpp hy4_tower.cpp
+                               ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
                                ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
                                ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
   target_include_directories(hy4_spec_test PRIVATE ${_hy4_family_inc} ${PROJECT_SOURCE_DIR}/runtime/conv/include)
