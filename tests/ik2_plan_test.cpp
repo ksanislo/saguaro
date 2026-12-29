@@ -6,6 +6,7 @@
 // plan's victim order and whole-unit-rounded freed bytes for the grow short of VRAM (the card row 11-29, b4;
 // the batch 6: memory leaves in whole allocations - the 64 MiB unit, not the granule).
 #include "../src/ik2/ik2_plan.hpp"
+#include "../include/saguaro/program/prompt_chunks.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -324,6 +325,14 @@ int main() {
         // the load's work buffers' (booked at the load, ik2_main.cu's kv_k16 / kv_v16), not the read's first use
         expect(rdna == ik2plan::rdna_moe_bytes(rows, 128, 2304, 1024), "the rows' bytes carry no K / V dtype term");
         expect(2ull * 32768 * 1024 * 2 == 128 * MiB, "the FP8 rows' FP16 copies at 32K: 2 x 64 MiB, booked at the load");
+        // read_room prices the rows at the read's REAL chunk - the even_chunk the read loop cuts by: the crash
+        // row's read cuts at the chunk (the worst case above), a short first read prices its own 256-token
+        // tile, so a chat that does not read long borrows - and loses experts - only for what it runs
+        expect(maya::program::even_chunk(24417, 2048) == 2048, "the crash row's read cuts at the chunk");
+        expect(maya::program::even_chunk(100, 2048) == 256, "a short read's chunk: its 256-token tile");
+        const size_t rdna_short = ik2plan::rdna_moe_bytes(256 * 8, 128, 2304, 1024);
+        expect(rdna_short < rdna / 4, "the short read's rows are a fraction of the chunk's worst case");
+        expect(ik2plan::kv_grow_floor(0, rdna_short, 0) < read_most, "and so its floor");
     }
 
     {   // ik2-give (unit 3, step 5): the offload tier's give / take arithmetic - which pool, how many whole

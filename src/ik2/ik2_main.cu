@@ -2829,22 +2829,28 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
 }
 
 // (ik2-first-read-oom-144, ref/9070xt-oom.log: the prompt read's first-use buffers - hipBLASLt's handle and
-//  workspace, the BLAS fallback's and the attention's slack, the AMD grouped experts' rows at the read's chunk
-//  (rdna_moe) - are allocated on the read's first pass, not at the load: the load's room does not book them
-//  ("nothing more is allocated but a token's graph" is true of the answers, not of a read), and kv_grow's
-//  floor keeps them free only where the request's positions grow the commit.  A first request inside the
-//  committed start step therefore found the card's free - the cache's room, 0.18 GiB on the RX 9070 XT -
-//  short of the AMD grouped rows alone (~0.24 GiB at a 2048 chunk) and died in cudaMalloc (dalloc).  A short
-//  first request avoided it by its give-back: the chunks above the conversation went back to the driver, so
-//  the long read had to grow - and the grow's floor protected the read.  This is the read asking for its own
-//  room at the request's top - the same floor a grow keeps (kv_grow_floor: the room, the BLAS slack, the
-//  workspace not yet reserved and the rows not yet grown) - where the card's free cannot cover it the tier
-//  gives way (kv_relief: the coldest slots to host RAM, the pools' tails back to the driver) as the K/V's
-//  grow already does; an expert's bytes are the same wherever it sits, so the answers are unchanged.  What
-//  cannot be covered fails the request with a message, never a crash - a grow's short does the same.  A
-//  no-op where there is nothing to borrow from (no VMM-backed elastic start, or the pools not on reclaimable
-//  ranges): those layouts run as before this.)
-bool read_room(Model& M, std::string& err, bool note = false) {
+//  workspace, the BLAS fallback's and the attention's slack, the AMD grouped experts' rows (rdna_moe) - are
+//  allocated on the read's first pass, not at the load: the load's room does not book them ("nothing more is
+//  allocated but a token's graph" is true of the answers, not of a read), and kv_grow's floor keeps them
+//  free only where the request's positions grow the commit.  A first request inside the committed start step
+//  therefore found the card's free - the cache's room, 0.18 GiB on the RX 9070 XT - short of the AMD grouped
+//  rows alone (~0.24 GiB at a 2048 chunk) and died in cudaMalloc (dalloc).  A short first request avoided it
+//  by its give-back: the chunks above the conversation went back to the driver, so the long read had to grow
+//  - and the grow's floor protected the read.  This is the read asking for its own room at the request's top
+//  - the same floor a grow keeps (kv_grow_floor: the room, the BLAS slack, the workspace not yet reserved and
+//  the rows not yet grown) - where the card's free cannot cover it the tier gives way (kv_relief: the coldest
+//  slots to host RAM, the pools' tails back to the driver) as the K/V's grow already does; an expert's bytes
+//  are the same wherever it sits, so the answers are unchanged.  What cannot be covered fails the request
+//  with a message, never a crash - a grow's short does the same.  A no-op where there is nothing to borrow
+//  from (no VMM-backed elastic start, or the pools not on reclaimable ranges): those layouts run as before
+//  this.)
+// n_read: the tokens the request's read will run - ids.size() at the serve's top (a resumed conversation's
+// reused base only makes its read shorter, so the figure is the bound), the prompt's at the CLI's.  The rows
+// are priced at the read's REAL chunk - even_chunk of n_read at the engine's chunk, the very cut the read
+// loop makes - so a short read prices its own small rows and a chat that does not read long loses no experts
+// to a borrow it does not need; g_work_rows (the chunk's worst case) stays the grow's floor figure, a grow
+// protecting any chunk read that follows it.)
+bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
     err.clear();
     if (!g_kv_vmm) return true;
     if (!dev_cache(0).pools_vmm) return true;
@@ -2852,8 +2858,9 @@ bool read_room(Model& M, std::string& err, bool note = false) {
     if (maya::ds4::lt::available()) (void) maya::ds4::lt::prepare();   // (idempotent; its own line if refused - as in kv_grow, the workspace is reserved before the free figure is read)
     bool rdna = false;   // (any layer's experts on the grouped AMD path - the prompt passes take them layer by layer)
     for (const Layer& Ly : M.L) rdna = rdna || k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], M.c.C, M.c.F);
+    const size_t W_read = (size_t) std::max<int64_t>(1, maya::program::even_chunk((int64_t) n_read, g_dev[0].W.Tm));
     const size_t work_need =
-        g_work_rows > 0 && rdna ? ik2plan::rdna_moe_bytes((size_t) g_work_rows, M.c.E, M.c.C, M.c.F) : 0;
+        rdna ? ik2plan::rdna_moe_bytes(W_read * (size_t) M.c.K, M.c.E, M.c.C, M.c.F) : 0;
 #else
     const size_t work_need = 0;
 #endif
@@ -2871,7 +2878,7 @@ bool read_room(Model& M, std::string& err, bool note = false) {
         char b[320];
         std::snprintf(b, sizeof b,
             "the prompt read's work buffers need %.2f GiB free (the BLAS workspaces' slack and the AMD grouped"
-            " experts' rows at the chunk) and the card had %.2f GiB",
+            " experts' rows at the read's chunk) and the card had %.2f GiB",
             floor_b / 1073741824.0, fr / 1073741824.0);
         err = b;
         if (!terr.empty()) err += " - " + terr;
@@ -17221,7 +17228,7 @@ int main(int argc, char** argv) {
             //  clean short below fails it with the grow's shape, the engine and its state untouched)
             {
                 std::string rerr;
-                if (!read_room(M, rerr, serve_maya)) {
+                if (!read_room(M, (int) ids.size(), rerr, serve_maya)) {
                     if (serve_maya) {
                         maya::platform::protocol_printf("NOTE kv: the prompt read's work buffers have no room on this card: %s - the "
                                     "request fails (a smaller --chunk or max_tokens needs less)\n",
@@ -17908,7 +17915,7 @@ int main(int argc, char** argv) {
         //  serve requests' top asks (read_room); a CLI run's failure ends it with the load's exit code, as the
         //  grow's does)
         std::string rerr;
-        if (!read_room(M, rerr))
+        if (!read_room(M, (int) prompt.size(), rerr))
             die("the prompt read's work buffers have no room on this card: " + rerr +
                 " - a smaller --chunk or --tokens/--gen");
     }
