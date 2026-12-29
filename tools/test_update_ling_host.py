@@ -28,6 +28,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -169,7 +170,8 @@ class LingInstall:
 
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")
-class UpdateBuildsTheLingHost(unittest.TestCase):
+@mock.patch.object(sys, "platform", "linux")   # (the wanted()/served() rules are a Linux card's: the suite also
+class UpdateBuildsTheLingHost(unittest.TestCase):   #  runs on a Mac, where wanted() is false by its own rule)
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -259,6 +261,16 @@ class UpdateBuildsTheLingHost(unittest.TestCase):
         self.assertFalse(LING.wanted(cfg2))
         out2, why2 = LING.served(cfg2, cfg2["args"])
         self.assertEqual((out2, why2), (cfg2, ""))
+        # (the user's own ask against the host from before: =1 is refused in plain words before anything launches
+        #  (small-fixes2-144 item 5's rule) - never a host started that cannot serve the family)
+        asked = dict(cfg, env={LING.SWITCH: "1"})
+        with self.assertRaises(ValueError) as cm:
+            LING.served(asked, asked["args"])
+        self.assertIn("not built with the ling family", str(cm.exception))
+        asked2 = dict(cfg2, env={LING.SWITCH: "1"})
+        with self.assertRaises(ValueError) as cm2:
+            LING.served(asked2, asked2["args"])
+        self.assertIn(LING.SWITCH, str(cm2.exception))       # (no host at all: host_exe's own plain line)
 
     def test_the_plain_line_is_the_servers_when_the_host_cannot_serve_the_config(self):
         """(the other plain line: a host that IS there and carries Ling, but a config the host cannot translate

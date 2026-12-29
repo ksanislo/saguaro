@@ -367,6 +367,33 @@ class LingHostSwitch(unittest.TestCase):
         with self.assertRaises(ValueError):
             ling.served(cfg, cfg["args"])
 
+    def test_the_asked_host_without_the_family_is_refused_before_anything_launches(self):
+        """(small-fixes2-144 item 5's rule, Ling's own served(): SAGUARO_LING_HOST=1 where the installed
+        saguaro-model does not carry the family - a 1.4.3 host, or one built without -DSAGUARO_HOST_LING=ON - is
+        refused here in plain words, with the way back beside it (serve/server.py's ap.error), rather than started
+        to fail inside the engine ("no family 'ling' is registered").  update-from-143-144 step 2: a failed update
+        build leaves the host from before in place, and this is the line that install then gets.)"""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        (d / "saguaro-ling").write_bytes(b"x")
+        (d / "saguaro-model").write_bytes(b"ELF not carrying the family")
+        cfg = {"exe": str(d / "saguaro-ling"), "backend": "cuda", "gpu": [0], "args": list(ARGS),
+               "installer": {"family": "ling"}, "env": {ling.SWITCH: "1"}}
+        with mock.patch.object(sys, "platform", "linux"):
+            with self.assertRaises(ValueError) as cm:
+                ling.served(cfg, cfg["args"])
+        self.assertIn(ling.SWITCH, str(cm.exception))
+        self.assertIn("not built with the ling family", str(cm.exception))
+        self.assertIn(str(d / "saguaro-model"), str(cm.exception))
+        # (and the way back the server's ap.error puts beside it)
+        self.assertIn(ling.SWITCH + "=0", ling.WAY_BACK)
+        # (no host at all: host_exe's own plain ValueError, the switch named and the way to repair)
+        (d / "saguaro-model").unlink()
+        with mock.patch.object(sys, "platform", "linux"):
+            with self.assertRaises(ValueError) as cm2:
+                ling.served(cfg, cfg["args"])
+        self.assertIn(ling.SWITCH, str(cm2.exception))
+
     def test_served_says_why_when_the_host_cannot(self):
         cfg = config(args=list(ARGS) + ["--tp", "2"])   # (DEFAULT_HOST below: wanted where carried)
         with mock.patch.object(ling, "DEFAULT_HOST", True):
