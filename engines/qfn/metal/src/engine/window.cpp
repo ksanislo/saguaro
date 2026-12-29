@@ -3893,7 +3893,6 @@ bool Window::hosted_fits(int64_t cells, std::string& err) const {
 bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err) {
     Slot* const x = slot_of(&ss);
     if (x == nullptr || !x->hosted) return err = "metal window: no slot for this seat", false;
-    if (!fresh && !clear && cells == x->cap) return true;
     const HostSlotSizes z{gst_bytes(HV), hist_bytes(CCH)};
     if (ss.qsa_alloc != (int64_t) x->kq.size() || ss.gdn_alloc != (int64_t) x->gst.size() || cells < 4 || cells % 4 != 0 || cells > max_cells_ + 4096)
         return err = "metal window: the seat's session is not this model's", false;
@@ -3904,25 +3903,29 @@ bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fres
         x->cap = 0, x->gdn = nullptr, x->ahead = false;   // (an error on the way leaves the slot without memory)
         x->pend_fold = 0, x->pend_fold_hp = -1, x->fold_row0 = 0, x->hp = 0;
         last_T_ = 0;
-        const auto& view = host_mem_view;
-        mtl::Buffer gdn;
-        bool ok = view(gdn, ss.gdn_state, x->gst.size() * (z.gst + z.hist)) && view(x->pleHist, ss.ple_hist, 4 * 9 * (size_t) HCD);
-        for (size_t i = 0; ok && i < x->gst.size(); ++i) {
-            x->gst[i] = gdn;
-            x->gst[i].ptr = (uint8_t*) gdn.ptr + z.gst_at(i), x->gst[i].at += z.gst_at(i), x->gst[i].bytes = z.gst;
-        }
-        x->ptail.assign(x->tail.size(), nullptr), x->pdead = x->ptail;
-        const size_t C = (size_t) cells;
-        for (size_t j = 0; ok && j < x->kq.size(); ++j) {
-            const strata::core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + (int64_t) j];
-            mtl::Buffer t, d;
-            ok = view(x->kq[j], q.k_q, C * 512) && view(x->vq[j], q.v_q, C * 512) && view(x->ksc[j], q.k_scale, C * 16) &&
-                 view(x->vsc[j], q.v_scale, C * 16) && view(x->pooled[j], q.idx_pooled, C / 4 * 512) &&
-                 view(t, q.idx_tail, HostSlotSizes::kTailKept) && view(d, q.idx_dead, HostSlotSizes::kTailRow);
-            x->ptail[j] = (uint8_t*) t.ptr, x->pdead[j] = (uint8_t*) d.ptr;
-        }
-        if (!ok) return err = "metal window: a part of the conversation's memory is not the GPU's, or too short", false;
-        x->gdn = (uint8_t*) gdn.ptr;
+    }
+    // The views are looked up at every call: memory freed and allocated again often has the old address and another buffer,
+    // so an address that did not change does not say that the slot's buffers are still the conversation's.
+    const auto& view = host_mem_view;
+    mtl::Buffer gdn;
+    bool ok = view(gdn, ss.gdn_state, x->gst.size() * (z.gst + z.hist)) && view(x->pleHist, ss.ple_hist, 4 * 9 * (size_t) HCD);
+    for (size_t i = 0; ok && i < x->gst.size(); ++i) {
+        x->gst[i] = gdn;
+        x->gst[i].ptr = (uint8_t*) gdn.ptr + z.gst_at(i), x->gst[i].at += z.gst_at(i), x->gst[i].bytes = z.gst;
+    }
+    x->ptail.assign(x->tail.size(), nullptr), x->pdead = x->ptail;
+    const size_t C = (size_t) cells;
+    for (size_t j = 0; ok && j < x->kq.size(); ++j) {
+        const strata::core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + (int64_t) j];
+        mtl::Buffer t, d;
+        ok = view(x->kq[j], q.k_q, C * 512) && view(x->vq[j], q.v_q, C * 512) && view(x->ksc[j], q.k_scale, C * 16) &&
+             view(x->vsc[j], q.v_scale, C * 16) && view(x->pooled[j], q.idx_pooled, C / 4 * 512) &&
+             view(t, q.idx_tail, HostSlotSizes::kTailKept) && view(d, q.idx_dead, HostSlotSizes::kTailRow);
+        x->ptail[j] = (uint8_t*) t.ptr, x->pdead[j] = (uint8_t*) d.ptr;
+    }
+    if (!ok) return x->cap = 0, err = "metal window: a part of the conversation's memory is not the GPU's, or too short", false;
+    x->gdn = (uint8_t*) gdn.ptr;
+    if (fresh || clear) {
         if (clear) {
             std::memset(gdn.ptr, 0, gdn.bytes);
             std::memset(x->pleHist.ptr, 0, x->pleHist.bytes);
@@ -3931,13 +3934,6 @@ bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fres
         }
         for (size_t i = 0; i < x->gst.size(); ++i) host_slot_load_hist(z, x->gdn, i, x->ghist[0][i].ptr);
         for (size_t j = 0; j < x->tail.size(); ++j) host_slot_load_tail(x->ptail[j], x->pdead[j], x->tail[j].as<float>(), x->dead[j].as<float>());
-    } else {   // the same memory, longer or shorter in place: the views' lengths follow
-        const size_t C = (size_t) cells;
-        for (size_t j = 0; j < x->kq.size(); ++j) {
-            x->kq[j].bytes = x->vq[j].bytes = C * 512;
-            x->ksc[j].bytes = x->vsc[j].bytes = C * 16;
-            x->pooled[j].bytes = C / 4 * 512;
-        }
     }
     x->cap = x->used = cells;
     tables_fit();
