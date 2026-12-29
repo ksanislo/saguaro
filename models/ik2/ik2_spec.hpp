@@ -66,6 +66,7 @@ struct Geometry {
     int64_t trained_context = 0;
     uint64_t dense_bytes = 0, expert_bytes = 0;
     uint64_t expert_max = 0;                 // the largest expert (gate, up and down)
+    uint64_t expert_slot = 0;                // a cache slot on average: the engine has a pool per expert size
     std::vector<uint64_t> layer_expert;      // [n_layer]: one expert of the layer
     std::string dense_quant, expert_quant;
     std::vector<int> visit_layer;            // [n_visit]: the layer a visit runs
@@ -122,6 +123,8 @@ inline bool read_geometry(const std::string& pack, Geometry& g, std::string& err
     g.layer_expert.clear();
     for (uint64_t b : layer) g.layer_expert.push_back(b / (uint64_t) g.c.E);
     g.expert_max = *std::max_element(g.layer_expert.begin(), g.layer_expert.end());
+    for (uint64_t e : g.layer_expert) g.expert_slot += (e + 255) / 256 * 256;
+    g.expert_slot = (g.expert_slot / (uint64_t) g.c.n_layer + 511) / 256 * 256;
     const auto* a = f.get("general.architecture");
     g.architecture = a->str;
     const auto* nm = f.get("general.name");
@@ -441,7 +444,7 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
         d.layers = LayerRange{0, c.n_layer};
         d.weight_bytes = g.dense_bytes + (tp > 1 ? g.expert_bytes / (uint64_t) tp : 0);   // (the dense counted whole)
         if (tp == 1) {   // one card: the experts as a cache, all of them where they fit
-            d.cache_slot_bytes = (g.expert_max + 255) / 256 * 256;
+            d.cache_slot_bytes = g.expert_slot;
             d.cache_slots = (int64_t) c.n_layer * c.E;
             d.cache_min_slots = c.E;
             d.cache_stream_bytes = offload_bytes(g);
