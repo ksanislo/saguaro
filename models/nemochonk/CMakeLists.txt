@@ -31,7 +31,7 @@ else()
                             kernels/dsa.cpp kernels/mqa.cpp)
 endif()
 add_library(nemochonk_kernels STATIC ${NEMOCHONK_KERNELS_SRC})
-target_include_directories(nemochonk_kernels PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_include_directories(nemochonk_kernels PUBLIC ${PROJECT_SOURCE_DIR}/models PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemochonk_kernels PRIVATE maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)   # cudart, or HIP's runtime + hip_compat's cuda_runtime.h
   target_link_libraries(nemochonk_kernels PRIVATE ${_maya_gpu_runtime_target})

@@ -180,6 +180,8 @@ Fixed:
 - **NemoChonk reads model files that come in several parts.** The engine took one file only, so unsloth's UD-Q8_K_XL
   (two parts, 58 GB) downloaded whole and then failed to start; it now takes every part of a set, from any part's
   name, and says which one is missing. (#67, thanks to Bg983HjPD992)
+- NemoChonk runs the parts of a file that are BF16 or F32 (UD-Q8_K_XL's dense layers) many times faster on graphics
+  cards. They were computed in double precision before.
 - **Inkling 2's setup checks for zstd before it offers a Strata pack.** A build without `zstd.h` + `libzstd` reads
   `.strata` packs only by refusing them at load, and the setup built such an engine and recommended SQ-20 anyway;
   now it checks the same two things CMake does, recommends the unsloth GGUF without them and names the package
