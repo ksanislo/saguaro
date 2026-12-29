@@ -12696,8 +12696,10 @@ class ServerLogTee:
     def _out(self, text):
         try:
             self.handle.write(text)
-        except (OSError, ValueError):        # the log went away: the terminal still gets the line
-            pass
+            self.handle.flush()              # (the handle used to be line-buffered (buffering=1): every line on the
+        except (OSError, ValueError):        #  file at once, so a killed server lost none of its last lines.  The
+            pass                             #  shared RotatingLog is block-buffered, so the writer flushes here -
+                                             #  one writer thread, one line at a time, the cost buffering=1 paid)
         try:
             self.stream.write(text)
             self.stream.flush()              # (the stream is block-buffered on a pipe: without this the line
