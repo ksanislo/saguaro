@@ -65,11 +65,15 @@ class LingHostTranslation(unittest.TestCase):
         out = self.convert(config())
         line = model_host.host_args(out)
         for flag, value in (("--family", "ling"), ("--pack", "/m/ling-3.2-air.gguf"), ("--devices", "0"),
-                            ("--parallel", "1"), ("--max-context", "262144"), ("--kv", "f16"),
+                            ("--max-context", "262144"), ("--kv", "f16"),
                             ("--draft", "3"),   # (ARGS' --drafting auto -> the host's draft: the family's ceiling,
                                                 #  kWindow - 1; the scheduler drafts at any number > 0, capped there)
                             ("--session-dir", "/m/saguaro-ling/host")):
             self.assertEqual(line[line.index(flag) + 1], value, flag)
+        # (two-chats-default-144: the production shape carries no --parallel, so the port leaves the key out and
+        # the host's own default decides - two chats where the plan has room for two at the full context, else one)
+        self.assertNotIn("parallel", out)
+        self.assertNotIn("--parallel", line)
         self.assertTrue(model_host.is_model_host(out))
         self.assertNotIn("args", out)                       # (the host's flags are the config's keys)
         self.assertEqual(out["env"][ling.SWITCH], "1")
