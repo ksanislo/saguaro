@@ -179,22 +179,6 @@ class TestCatalogEntries(unittest.TestCase):
         self.assertAlmostEqual(NC.main_gb("nano", "ud_q2_k_xl"), 38.33, places=2)
         self.assertAlmostEqual(NC.main_gb("nano", "ud_q3_k_xl"), 49.91, places=2)
 
-    def test_the_split_pack_is_held_and_the_single_file_packs_are_not(self):
-        # (issue #67: UD-Q8_K_XL comes in two shards and the engine's loader reads one shard only - the pack is
-        #  held off the menu (pack_is_split) and the refusal names the parts and the single-file packs; Flash's
-        #  packs are split too, though Flash is not offered at all)
-        self.assertTrue(NC.pack_is_split("nano", "ud_q8_k_xl"))
-        for p in ("mxfp4", "q2_k", "ud_q2_k_xl", "ud_q3_k_xl"):
-            self.assertFalse(NC.pack_is_split("nano", p), p)
-        for p in ("mxfp4", "q2_k"):
-            self.assertTrue(NC.pack_is_split("flash", p), p)
-        why = NC.split_refusal("nano", "ud_q8_k_xl")
-        self.assertIn("UD-Q8_K_XL", why)
-        self.assertIn("2 parts", why)
-        self.assertIn("reads one shard", why)
-        for single in ("Q2_K", "MXFP4", "UD-Q2_K_XL", "UD-Q3_K_XL"):
-            self.assertIn(single, why)
-
     def test_no_saguaro_made_quant_q2_q11(self):
         # (Q2/Q11: importable as published, never re-quantized - the catalog carries no quant recipe of its
         #  own.  \"packs\" is the catalog's downloadable-group structure, not a recipe, so it is not forbidden)
@@ -557,13 +541,14 @@ class TestHeaderCheck(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def fake_gguf(self, path, arch="nemochonk", split=None):
+    def fake_gguf(self, path, arch="nemochonk", split=None, no=0):
         from tools.nemochonk import gguf as NG
         w = NG.Writer()
         if arch is not None:
             w.add("general.architecture", arch, "string")
         if split is not None:
             w.add("split.count", split, "u64")
+            w.add("split.no", no, "u64")
         w.write(path)
         return path
 
@@ -579,13 +564,16 @@ class TestHeaderCheck(unittest.TestCase):
                 maya.nemochonk_header_check([f], ["m.gguf"])
         self.assertIn("requires 'nemochonk'", self.refusals[0])
 
-    def test_a_split_file_is_refused_in_words(self):
-        # (issue #67's file: split.count 2 - the loader's own words, not a failed start after the download)
+    def test_a_split_set_passes_in_order(self):
+        # (issue #67's file: two parts, the second without an architecture, as gguf-split writes them)
+        names = ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"]
         with tempfile.TemporaryDirectory() as t:
-            f = self.fake_gguf(Path(t) / "m-00001-of-00002.gguf", split=2)
-            with self.assertRaises(SystemExit):
-                maya.nemochonk_header_check([f], ["m-00001-of-00002.gguf"])
-        self.assertIn("reads a single shard", self.refusals[0])
+            a = self.fake_gguf(Path(t) / names[0], split=2)
+            b = self.fake_gguf(Path(t) / names[1], arch=None, split=2, no=1)
+            maya.nemochonk_header_check([a, b], names)
+            with self.assertRaises(SystemExit):   # (a part in another's place)
+                maya.nemochonk_header_check([self.fake_gguf(Path(t) / names[1], arch=None, split=2, no=0)], names)
+        self.assertIn("part 1 of 2, the engine expects part 2 of 2", self.refusals[0])
 
     def test_a_cut_file_is_refused_in_words(self):
         with tempfile.TemporaryDirectory() as t:
@@ -603,7 +591,7 @@ class TestHeaderCheck(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 maya.nemochonk_header_check([f], [])
         self.assertEqual(len(self.refusals), 1)
-        self.assertIn("reads a single shard", self.refusals[0])
+        self.assertIn("part 1 of 2, the engine expects part 1 of 1", self.refusals[0])
 
     def test_the_model_step_refuses_before_the_config(self):
         # (the wiring: nemochonk_model_step reads the headers after the sha256s and before the config - a file
