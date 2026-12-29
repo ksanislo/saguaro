@@ -235,9 +235,42 @@ Python changed: serve/qfn_engine.py, serve/server.py, tools/config_values.py, sa
 (py_compile) and the two refusal paths answer as above (checked by hand: an 18-card config is refused naming
 GPU 16, 17; 3 cards pass).  Test modules run (one at a time, CPU-only): tools.test_setup_all_gpus (the
 choose_gpus pickers, 4 OK), serve.test_qfn_pool_cores and serve.test_qfn_q36_config (the engine_args paths,
-5 and 6 OK).  The refusal paths' own tests join the step 3 module.
+5 and 6 OK).  The refusal paths' own tests are in the step 3 module (CapRefusals, below).
 
-## 3. Step 3 - the planner tests with 6 and 8 fake cards (pending)
+## 3. Step 3 - the planner tests with 6 and 8 fake cards
+
+New module tools/test_many_cards.py (fake PCs only - no GPU, no engine, no network; 30 tests, all OK, 0.31 s):
+
+- QFN (families/qfn.py): QF.plan over 6, 8 and 16 equal 15 GB sm_75 cards, over 8 = 2 kinds x 4 (4x 24 GB +
+  4x 16 GB) and over the uneven 5 and 7: every plan fits, the split's bounds are one per later card,
+  [0] + bounds + [48] strictly increases with at least one layer per stage, and QF.card_min_gib's per-card figure
+  stays at or below each card's VRAM (no card over its memory).  proportional_split's invariants hold over every
+  count from 2 to 16.  The 16-card plan is measured: well under 5 s per call (50 calls, pure arithmetic - the
+  search may grow with the number of cards, the plan says measure it).
+- Qwen4 (families/qwen4.py): Q4F.fit and Q4F.layer_split over the same counts on the catalog's 35b-a3b (40
+  layers): the fit runs, per_card_gib stays at or below the smallest card's VRAM, the bounds cover the 40 layers
+  exactly once.  Measured under 5 s.
+- Hy4 (families/hy4.py): layout - four equal 16 GB sm_75 cards take the measured four-card layout (T4_CONTEXT
+  131072, T4_ARGS --tp 4 --chunk 2048 --reserve-gb 0.5); 2, 3, 5, 6, 7, 8, 16 cards and 2 kinds x 4 take the
+  engine's own split (no --tp, PLAIN_CONTEXT 32768) and every one fits.  (The fake cards must share a name:
+  equal_group keys on (name, VRAM), families/hy4.py:85 - as real boxes list them.)
+- Ling (families/ling.py): plan over 6, 8, 16, 2 kinds x 4, 5 and 7: fits_trunk, one contiguous share per card
+  covering the 42 layers exactly once, every card keeps at least 0.25 GiB free before the pool (no card over its
+  memory), max_parallel 1 at every count.  Measured under 5 s.
+- Inkling 2 Mini (families/ik2.py): layout stays at two GPUs or fewer over 3, 5, 6, 7, 8 and 16 cards asked;
+  unsupported("cuda", n, cards) refuses n >= 3 with "three or more are not in it yet" (the engine's two peers,
+  ik2_main.cu:4318 kMaxPeers 7 - the family's own reach is the setup's two).
+- The generic picker: choose_gpus over 5, 6, 7, 8 and 16 cards for GLM, DeepSeek, MiniMax, Hy4 and Ling takes
+  every suitable card, best first (saguaro.py choose_gpus; the families' own minimum CCs from check_pc).
+- Item 2's refusals, now tested rather than checked by hand: tools/config_values.py check_gpu_cap,
+  serve/qfn_engine.py engine_args and saguaro.py choose_gpus --gpus refuse 17 named cards by name ("GPU 16 ...
+  past the limit"), 16 pass.
+
+Not covered here, they need a GPU (listed for the volunteers in section 5): the engines' own C++ split_search
+timing and the hosts' placements (the P7 planners - glm, DS4, MM3, NemoChonk have no Python-side planner to ask;
+MM3's tp group shapes are the engine's own, mm3_tp.cu:608-655, cited in section 1).  The two Qwens' setup cap of
+four is step 4's business; today's capped answers stay pinned in tools/test_setup_qwen4.py (Qwen4Gpus) and
+tools/test_setup_qfn.py (QfnGpus), which this module does not touch.
 
 ## 4. Step 4 - the two Qwens' cap (pending)
 
