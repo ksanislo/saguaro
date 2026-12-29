@@ -992,6 +992,30 @@ int main() {
         CHECK(::hy4::state_ring(1000, 512, 1024, 1024) == 1000 && ::hy4::state_ring(4096, 512, 0, 1024) == 1536);
     }
 
+    // (PLAN-ds4-pack-path-144 step 2: hy4.txt's model_dir stale (/nowhere/Hy4-Tiny) - the shard is taken from
+    // beside the pack by name and size; a truncated copy is no shard, and the load fails naming the path it
+    // tried first)
+    {
+        ::hy4::Pack pk;
+        std::string err;
+        CHECK(pk.load((dir / "pack").string(), err));
+        CHECK(err.empty());
+        CHECK(pk.paths.size() == 1 && fs::path(pk.paths[0]) == dir / "tiny.gguf");
+        CHECK(pk.map[0] != nullptr && pk.map_bytes[0] > 0);
+        const ::hy4::Tensor* te = pk.get("token_embd.weight");
+        CHECK(te != nullptr && pk.map_bytes[0] >= (size_t) te->off + (size_t) te->bytes);
+        write_folder(dir / "sp" / "packp", "hy_v4_flash", 16);
+        {
+            std::ofstream f(dir / "sp" / "tiny.gguf", std::ios::binary);
+            f.seekp(1023);
+            f.put(0);
+        }
+        ::hy4::Pack pk2;
+        CHECK(!pk2.load((dir / "sp" / "packp").string(), err));
+        CHECK(err.find("cannot open or map") != std::string::npos);
+        CHECK(err.find("/nowhere/Hy4-Tiny/tiny.gguf") != std::string::npos);
+    }
+
     fs::remove_all(dir);
     std::printf("hy4_spec_test: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

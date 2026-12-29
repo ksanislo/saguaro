@@ -6,6 +6,7 @@
 //                `t <name> <dtype> <file> <offset> <bytes> <dims...>`
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "mm3_os.hpp"
+#include "saguaro/core/pack_model_dir.hpp"   // (PLAN-ds4-pack-path-144 step 2: the shards beside the pack when mm3.txt's model_dir is stale)
 
 namespace mm3 {
 
@@ -31,6 +33,10 @@ struct Pack {
     std::map<std::string, std::string> kv;
     std::map<std::string, Tensor> t;
     std::vector<std::string> files;
+    // (PLAN-ds4-pack-path-144 step 2: where each file was taken from - model_dir's folder, or the pack's parent
+    // folder's when the named one lacked it: the model's folder moved, or was copied, and mm3.txt's model_dir is
+    // stale.  Same size and order as files.)
+    std::vector<std::string> paths;
     std::vector<const uint8_t*> map;
     std::vector<size_t> map_bytes;
 
@@ -75,12 +81,34 @@ struct Pack {
         }
         map.assign(files.size(), nullptr);
         map_bytes.assign(files.size(), 0);
+        // (PLAN-ds4-pack-path-144 step 2: the shards beside the pack when mm3.txt's model_dir is stale - the model's
+        // folder moved, or was copied.  A file's need is its last tensor's end in tensors.txt: a short file beside
+        // the pack is no shard either.)
+        std::vector<uint64_t> need(files.size(), 0);
+        for (const auto& [tn, x] : t)
+            if (x.file >= 0 && x.file < (int) files.size())
+                need[(size_t) x.file] = std::max<uint64_t>(need[(size_t) x.file], x.off + x.bytes);
+        std::string from;
+        int taken = 0;
+        paths.resize(files.size());
         for (size_t i = 0; i < files.size(); ++i) {
-            const std::string p = model_dir + "/" + files[i];
+            const std::string p = maya::core::pack_weights_file(dir, model_dir, files[i], need[i], &from);
+            if (p.empty()) {
+                err = model_dir + "/" + files[i] + ": cannot open or map";
+                return false;
+            }
+            paths[i] = p;
+            if (p != model_dir + "/" + files[i]) ++taken;   // (the named folder lacked it: taken beside the pack)
+        }
+        if (!from.empty())
+            std::fprintf(stderr, "saguaro mm3: mm3.txt's model_dir %s: %d of %d shards taken from %s (the pack's "
+                                 "folder's parent - the named folder is moved, or cleaned up)\n",
+                         model_dir.empty() ? "(none)" : model_dir.c_str(), taken, (int) files.size(), from.c_str());
+        for (size_t i = 0; i < files.size(); ++i) {
             size_t sz = 0;
-            const uint8_t* m = os::map_file(p, sz);
+            const uint8_t* m = os::map_file(paths[i], sz);
             if (m == nullptr) {
-                err = p + ": cannot open or map";
+                err = paths[i] + ": cannot open or map";
                 return false;
             }
             map[i] = m;
