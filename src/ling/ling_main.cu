@@ -1744,10 +1744,20 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     if (a.pos >= model.max_ctx() - 1) { a.finish = "length"; finish_act(a); return 1; }
                 }
                 if (!a.use_spec) {
+                    const double t0 = now_ms();   // (ling-step-144 step 2) the profile's program half: the step, the sampler, the emit
                     const float* logits = model.step(a.cur_tok, a.pos++);
+                    const double t_step = now_ms();
                     cv.tokens.push_back(a.cur_tok);
                     a.cur_tok = sample_one(a, logits, cv.tokens);
+                    const double t_sample = now_ms();
                     if (!emit_token(a, a.cur_tok)) { finish_act(a); return 1; }
+                    const double t_emit = now_ms();
+                    if (model.step_profile_on()) {
+                        const ling::StepProfile& p = model.step_profile();
+                        const double eng = p.parts() + p.other;
+                        std::fprintf(stderr, "ling step-profile(program): sample=%.3f host=%.3f ms (engine %.3f, step %.3f)\n",
+                                     t_sample - t_step, t_emit - t_sample, eng, t_step - t0);
+                    }
                     return 0;
                 }
                 // (the drafter's round, this conversation alone: its own MTP state, ring and graph set - the
@@ -1776,10 +1786,20 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 a.draft_ms_tot += now_ms() - td0;
                 const int K = (int) a.drafts.size();
                 if (K == 0) {
+                    const double t0 = now_ms();   // (ling-step-144 step 2) the profile's program half, as the plain path's
                     const float* logits = model.step(a.cur_tok, a.pos++);
+                    const double t_step = now_ms();
                     cv.tokens.push_back(a.cur_tok);
                     a.cur_tok = sample_one(a, logits, cv.tokens);
+                    const double t_sample = now_ms();
                     if (!emit_token(a, a.cur_tok)) { finish_act(a); return 1; }
+                    const double t_emit = now_ms();
+                    if (model.step_profile_on()) {
+                        const ling::StepProfile& p = model.step_profile();
+                        const double eng = p.parts() + p.other;
+                        std::fprintf(stderr, "ling step-profile(program): sample=%.3f host=%.3f ms (engine %.3f, step %.3f)\n",
+                                     t_sample - t_step, t_emit - t_sample, eng, t_step - t0);
+                    }
                     return 0;
                 }
                 int win_toks[ling::Model::kMaxWin];

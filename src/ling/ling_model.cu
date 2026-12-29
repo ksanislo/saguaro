@@ -89,6 +89,51 @@ namespace glmb = maya::kernels::glmb;
 
 static inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
+// (ling-step-144 step 2) The step profile's two pieces (SAGUARO_LING_STEP_PROFILE=1, OFF until measured).
+// ProfMark adds one section's ms to its accumulator when the switch is on; StepProfiler brackets a step - it
+// resets the parts at the step's start and, as the step ends (also past an exception), fills `other` (the wall
+// less the four marked parts) and prints the one line.  Off (the default): neither reads the clock - each pays
+// the one bool test where a read would be - so a normal run's cost is a bool test per mark and per step.
+class ProfMark {
+public:
+    ProfMark(bool on, double& acc) : on_(on), acc_(acc) {   // (ling-step-144 step 2) off: the clock is not read
+        if (on_) t0_ = std::chrono::steady_clock::now();
+    }
+    ~ProfMark() {
+        if (on_) acc_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_).count();
+    }
+    ProfMark(const ProfMark&) = delete;
+    ProfMark& operator=(const ProfMark&) = delete;
+
+private:
+    bool on_;
+    double& acc_;
+    std::chrono::steady_clock::time_point t0_{};
+};
+
+class StepProfiler {
+public:
+    StepProfiler(Model* m, const char* what) : m_(m), what_(what) {   // (ling-step-144 step 2) off: the clock is not read
+        if (m_->prof_on_) { m_->prof_ = StepProfile{}; t0_ = std::chrono::steady_clock::now(); }
+    }
+    ~StepProfiler() {
+        if (!m_->prof_on_) return;
+        const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_).count();
+        StepProfile& p = m_->prof_;
+        p.other = std::max(0.0, wall - p.parts());
+        std::fprintf(stderr,
+                     "ling step-profile: %s router=%.3f cpu_lane=%.3f fetch=%.3f wait=%.3f other=%.3f total=%.3f ms\n",
+                     what_, p.router, p.cpu_lane, p.fetch, p.wait, p.other, wall);
+    }
+    StepProfiler(const StepProfiler&) = delete;
+    StepProfiler& operator=(const StepProfiler&) = delete;
+
+private:
+    Model* m_;
+    const char* what_;
+    std::chrono::steady_clock::time_point t0_{};
+};
+
 static const std::unordered_map<uint32_t, uint8_t>& gpt2_unicode_to_byte() {
     static const std::unordered_map<uint32_t, uint8_t> map = [] {
         std::unordered_map<uint32_t, uint8_t> m;
@@ -1173,6 +1218,16 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     }
     cpu_topo_ = sys::detect_cpu_topology();
     if (o_.cpu_threads < 0) o_.cpu_threads = sys::default_cpu_threads(cpu_topo_);
+
+    // (ling-step-144 step 2) SAGUARO_LING_STEP_PROFILE=1: one line per step with the engine's ms per part
+    // (ref/RULES.md: one line at load that says it is on).  Off: nothing is timed and nothing prints.
+    {
+        const char* e = std::getenv("SAGUARO_LING_STEP_PROFILE");
+        prof_on_ = e != nullptr && e[0] != '0';
+        if (prof_on_)
+            std::fprintf(stderr, "ling step-profile: on (SAGUARO_LING_STEP_PROFILE): one line per step - "
+                                 "router, cpu_lane, fetch, wait, other, ms\n");
+    }
 
     // Default GPU auto-sort (disable with --no-auto-sort-gpus): headless cards first, then larger VRAM first
     // (bucketed to 512 MiB so identical cards keep their original index order).
@@ -3642,6 +3697,7 @@ void Model::check_route_and_fault(const char* stage) {
             throw GpuFaultError(std::string("CUDA fault in ") + stage + " (last kernel: " +
                                 ((lk == nullptr || lk[0] == '\0') ? stage : lk) + "): " + cudaGetErrorString(le));
         }
+        ProfMark pm(prof_on_, prof_.wait);   // (ling-step-144 step 2) the route-error check's D2H and its sync
         CK(cudaMemcpyAsync(gp.h_route_err, gp.d_route_err, sizeof(int), cudaMemcpyDeviceToHost, gp.s));
         CK(cudaStreamSynchronize(gp.s));
         if (*gp.h_route_err != 0) {
@@ -4089,17 +4145,20 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         CK(cudaEventRecord(gp.ev_sh, gp.s_copy));
     }
 
-    if (l.router_type == 0)
-        hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
-                      (size_t) c.n_expert, 1.0f, s);
-    else
-        hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
-                       (size_t) c.n_expert, 1.0f, s);
+    {   // (ling-step-144 step 2) the router: the gemv and the grouped top-k
+        ProfMark pm(prof_on_, prof_.router);
+        if (l.router_type == 0)
+            hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
+                          (size_t) c.n_expert, 1.0f, s);
+        else
+            hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
+                           (size_t) c.n_expert, 1.0f, s);
 
-    if (!o_.tp || l.dev_idx == 0) last_kernel_.store("router_grouped", std::memory_order_relaxed);
-    k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
-                      gp.d_w, s, gp.d_route_err);
-    if (seam) dump_seam_i32(gp, "ffn_moe_topk-" + std::to_string(il), gp.d_ids, (size_t) NU);
+        if (!o_.tp || l.dev_idx == 0) last_kernel_.store("router_grouped", std::memory_order_relaxed);
+        k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
+                          gp.d_w, s, gp.d_route_err);
+        if (seam) dump_seam_i32(gp, "ffn_moe_topk-" + std::to_string(il), gp.d_ids, (size_t) NU);
+    }
 
     iq::Args a;
     a.plan_ptr = gp.d_plan;
@@ -4122,6 +4181,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     a.pexp = o_.lane_parity ? 1 : 0;
 
     if (l.n_res == c.n_expert) {
+        ProfMark pm(prof_on_, prof_.fetch);   // (ling-step-144 step 2) every expert in VRAM: the plan and the two GEMMs
         hy::plan_experts(gp.d_ids, NU, l.fl.vram, l.blob, gp.d_plan, s);
         if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
         if (seam && c.clamp_exp[il] > 1e-6f)
@@ -4143,6 +4203,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
             finish_add();
             return;
         }
+        ProfMark pm(prof_on_, prof_.fetch);   // (ling-step-144 step 2) the GPU fetch: resolve, staging copy, the two GEMMs
         k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, stage_for(gp, l), tp_slave ? 0 : -1,
                               !tp_slave && l.n_res > 0 && !o_.repeatable && !o_.no_promo, 0.98f, s);
         if (!tp_slave) hy::fetch_copy(gp.fxs, l.blob, 32, s);
@@ -4162,6 +4223,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
 
     // Complete any finished race-free async background VRAM promotion from an earlier token (zero stall!)
     if (l.promo_pending_e >= 0 && cudaEventQuery(l.ev_promo) == cudaSuccess) {
+        ProfMark pm(prof_on_, prof_.fetch);   // (ling-step-144 step 2) landing the promotion under way
         const int pe = l.promo_pending_e, psl = l.promo_pending_sl;
         l.h_slot[(size_t) pe] = psl;
         l.h_owner[(size_t) psl] = pe;
@@ -4175,32 +4237,38 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     const int k_gpu = (!o_.repeatable && (l.host_pinned || l.tier_pinned) && (active_offload_ == OffloadMode::kMix || busy_pc_shift_ > 0))
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
-    const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
-    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, stage_for(gp, l), k_gpu, adapt, 0.98f, s);
-    k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
-    CK(cudaEventRecord(gp.ev_route, s));
+    {   // (ling-step-144 step 2) the expert machinery outside the CPU lane: resolve, the route pack's D2H, the
+        // staging copy, the VRAM hits' two GEMMs
+        ProfMark pm(prof_on_, prof_.fetch);
+        const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
+        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, stage_for(gp, l), k_gpu, adapt, 0.98f, s);
+        k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
+        CK(cudaEventRecord(gp.ev_route, s));
 
-    // Single 96-byte D2H transfer on dedicated s_d2h (NEVER blocked by s_copy background H2D promos!)
-    CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
-    CK(cudaMemcpyAsync(gp.h_route_pack, gp.d_route_pack, sizeof(k::RoutePack), cudaMemcpyDeviceToHost, gp.s_d2h));
-    CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+        // Single 96-byte D2H transfer on dedicated s_d2h (NEVER blocked by s_copy background H2D promos!)
+        CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
+        CK(cudaMemcpyAsync(gp.h_route_pack, gp.d_route_pack, sizeof(k::RoutePack), cudaMemcpyDeviceToHost, gp.s_d2h));
+        CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
 
-    if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
-    if (l.n_res > 0 || k_gpu > 0) {
-        hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, o_.lane_parity ? gp.rlog : gp.d_w, gp.fxs.eptr, gp.fxs.who);
-        if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
-        if (seam && c.clamp_exp[il] > 1e-6f)
-            dump_seam_f32(gp, "ffn_moe_swiglu_limited-" + std::to_string(il), gp.eh, (size_t) NU * FE);
-        if (o_.lane_parity) k::q8k_rows(gp.eh, NU, FE, gp.ehq, gp.ehd, s);
-        else hy::q8_rows(gp.eh, (size_t) FE, NU, FE, gp.ehq, gp.ehd, s);
-        if (!iq::down(a, NU, 1, s)) throw std::runtime_error("moe: down failed");
-        if (!o_.lane_parity) hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
-    } else if (!o_.lane_parity) {
-        CK(cudaMemsetAsync(gp.moe, 0, (size_t) E * sizeof(float), s));
+        if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
+        if (l.n_res > 0 || k_gpu > 0) {
+            hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, o_.lane_parity ? gp.rlog : gp.d_w, gp.fxs.eptr, gp.fxs.who);
+            if (!iq::gate_up(a, NU, 1, s)) throw std::runtime_error("moe: gate_up failed");
+            if (seam && c.clamp_exp[il] > 1e-6f)
+                dump_seam_f32(gp, "ffn_moe_swiglu_limited-" + std::to_string(il), gp.eh, (size_t) NU * FE);
+            if (o_.lane_parity) k::q8k_rows(gp.eh, NU, FE, gp.ehq, gp.ehd, s);
+            else hy::q8_rows(gp.eh, (size_t) FE, NU, FE, gp.ehq, gp.ehd, s);
+            if (!iq::down(a, NU, 1, s)) throw std::runtime_error("moe: down failed");
+            if (!o_.lane_parity) hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
+        } else if (!o_.lane_parity) {
+            CK(cudaMemsetAsync(gp.moe, 0, (size_t) E * sizeof(float), s));
+        }
     }
     run_shared(s);
 
-    CK(cudaEventSynchronize(gp.ev_d2h));
+    {   ProfMark pm(prof_on_, prof_.wait);   // (ling-step-144 step 2) the route pack's D2H (and the h_cur's) landed
+        CK(cudaEventSynchronize(gp.ev_d2h));
+    }
     const k::RoutePack& rp = *gp.h_route_pack;
     std::vector<hy4::CpuEntry> entries;
     std::vector<int> entry_slots;
@@ -4234,31 +4302,34 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         }
         l.last_top_e = cur_top;
     }
-    if (!entries.empty()) {
-        cpu_lane_picks_ += (unsigned long long) entries.size();
-        if (o_.lane_parity) {
-            // Compute each CPU expert unweighted into its own row, copy into gp.part[j2], then sum all 0..NU-1 in order
-            std::vector<float> h_x_rep(entry_slots.size() * (size_t) E);
-            for (size_t k = 0; k < entry_slots.size(); ++k)
-                std::memcpy(h_x_rep.data() + k * (size_t) E, gp.h_cur, (size_t) E * sizeof(float));
-            std::vector<float> h_part_cpu(entry_slots.size() * (size_t) E, 0.0f);
-            run_cpu_entries(l, entries, h_x_rep.data(), (int) entry_slots.size(), h_part_cpu.data());
-            for (size_t k = 0; k < entry_slots.size(); ++k) {
-                CK(cudaMemcpyAsync(gp.part + (size_t) entry_slots[k] * E, h_part_cpu.data() + k * (size_t) E,
-                                   (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
+    {   ProfMark pm(prof_on_, prof_.cpu_lane);   // (ling-step-144 step 2) the CPU lane: the experts' compute and their H2D
+        if (!entries.empty()) {
+            cpu_lane_picks_ += (unsigned long long) entries.size();
+            if (o_.lane_parity) {
+                // Compute each CPU expert unweighted into its own row, copy into gp.part[j2], then sum all 0..NU-1 in order
+                std::vector<float> h_x_rep(entry_slots.size() * (size_t) E);
+                for (size_t k = 0; k < entry_slots.size(); ++k)
+                    std::memcpy(h_x_rep.data() + k * (size_t) E, gp.h_cur, (size_t) E * sizeof(float));
+                std::vector<float> h_part_cpu(entry_slots.size() * (size_t) E, 0.0f);
+                run_cpu_entries(l, entries, h_x_rep.data(), (int) entry_slots.size(), h_part_cpu.data());
+                for (size_t k = 0; k < entry_slots.size(); ++k) {
+                    CK(cudaMemcpyAsync(gp.part + (size_t) entry_slots[k] * E, h_part_cpu.data() + k * (size_t) E,
+                                       (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
+                }
+                CK(cudaStreamSynchronize(s));
+                hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
+            } else {
+                run_cpu_entries(l, entries, gp.h_cur, 1, gp.h_cpu_out);
+                CK(cudaMemcpyAsync(gp.d_cpu_out, gp.h_cpu_out, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
+                hy::add(gp.moe, gp.d_cpu_out, (size_t) E, s);
             }
-            CK(cudaStreamSynchronize(s));
+        } else if (o_.lane_parity) {
             hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
-        } else {
-            run_cpu_entries(l, entries, gp.h_cur, 1, gp.h_cpu_out);
-            CK(cudaMemcpyAsync(gp.d_cpu_out, gp.h_cpu_out, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
-            hy::add(gp.moe, gp.d_cpu_out, (size_t) E, s);
         }
-    } else if (o_.lane_parity) {
-        hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
     }
 
     if (!o_.tp && !o_.repeatable && k_gpu == 0 && l.n_res > 0 && l.n_res < c.n_expert && l.host_blobs != nullptr && l.host_pinned) {
+        ProfMark pm(prof_on_, prof_.fetch);   // (ling-step-144 step 2) the async VRAM promotion's decision and its H2D
         if (!l.cpu_cache_ready) {
             if ((int) l.h_owner.size() != l.n_res) l.h_owner.assign((size_t) l.n_res, -1);
             if ((int) l.h_score.size() != c.n_expert) l.h_score.assign((size_t) c.n_expert, 0.0f);
@@ -4374,6 +4445,7 @@ void Model::decode_segment(int gi, bool capture_safe) {
 }
 
 const float* Model::step(int token, int pos) {
+    StepProfiler sp(this, "step");   // (ling-step-144 step 2) resets the parts, prints the one line as the step ends
     wait_warmup();
     gb_tick();
     check_token_id(token, "step");
@@ -6845,6 +6917,7 @@ void Model::decode_segment_rows(int gi, int R, int W) {
 const float* Model::step_window(const int* tokens, int W, int pos0) {
     wait_warmup();
     if (W <= 1) return step(tokens[0], pos0);
+    StepProfiler sp(this, "win");   // (ling-step-144 step 2) a step of several tokens a row (W <= 1 went through step())
     gb_tick();
     if (W > kMaxWin) throw std::runtime_error("step_window requires W <= 4");
     for (int t = 0; t < W; ++t) check_token_id(tokens[t], "step_window");
@@ -7057,6 +7130,10 @@ const float* Model::step_rows(const int* tokens, int R, int W) {
         if (W <= 1) return step(tokens[0], (int) rows_pos_[0]);
         return step_window(tokens, W, (int) rows_pos_[0]);
     }
+    // (ling-step-144 step 2) the multi-row forward is not split into the parts (ffn_moe_decode_win's sections
+    // stand unmarked): its whole cost reads as `other` - the measured case (drafts off, W = 1) goes through
+    // step(), whose parts are marked.
+    StepProfiler sp(this, "rows");
     if (!o_.host_state || o_.host_step_rows <= 1 || o_.tp)
         throw std::runtime_error("ling: step_rows: this build keeps no multi-row step");
     wait_warmup();

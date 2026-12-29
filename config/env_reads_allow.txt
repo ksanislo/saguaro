@@ -2220,6 +2220,7 @@ src/ling/ling_main.cu	SAGUARO_LING_READ_PIECE
 src/ling/ling_main.cu	SAGUARO_LING_RESTORE_BG
 src/ling/ling_model.cu	SAGUARO_HY4_CREW_SPIN_MS
 src/ling/ling_model.cu	SAGUARO_LING_GIVE_BACK
+src/ling/ling_model.cu	SAGUARO_LING_STEP_PROFILE
 src/metal/expert_pool.cpp	SAGUARO_METAL_NO_PIN
 src/metal/expert_pool.cpp	SAGUARO_METAL_POOL_DEBUG
 src/metal/glm_metal.cpp	SAGUARO_GLM_RAM_HEADROOM_GB
