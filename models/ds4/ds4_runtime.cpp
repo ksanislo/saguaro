@@ -3,12 +3,15 @@
 
 #include "ds4/ds4_pack.hpp"
 #include "ds4/ds4_room.hpp"
+#include "ds4/ds4_tower.hpp"
 #include "ds4_model.hpp"
 #include "ds4_startup.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -24,6 +27,18 @@ struct Ds4Model::Impl {
     bool bound = false;
     const std::atomic<bool>* stop = nullptr;
     CacheRoom room;    // of the plan's experts, what the engine left free for the conversations
+    // (ds4-pictures-144 unit 6) the engine's own mutex.  The engine is single-threaded by origin: every call
+    // (feed, step, seq_attach, encode_image, ...) touches the device's streams, the prompt buffers and the lend
+    // state, and none of those is guarded inside.  The host's picture step runs the tower's encode on its own
+    // thread beside every other row's reads and steps (runtime/sched's pic_turn/encode_loop), so encode_image
+    // and prefill/decode/keep/draft would otherwise race.  Every engine call site below takes this mutex for the
+    // duration of its engine section, which keeps the engine single-threaded; the seat's encoder (the tower's
+    // callback) takes it too, around Model::encode_image.  No call site nests, so there is no deadlock.
+    std::mutex engine_mu;
+    // (ds4-pictures-144 unit 6) the seat adapter over the engine's tower, when the pack carries one and the
+    // engine loaded it (bind).  The host's picture step encodes through it (Model::tower()).  Null without a
+    // tower: the host serves text only.
+    std::unique_ptr<Ds4Tower> tower;
     // (DS4_HOST_DRAFT, unit 4) the DSpark drafter over the engine's draft()/draft blocks, and the verify windows
     // of the last step of more than one cell a row: their tail buffers, until the host's verdict (keep()) commits
     // each one with the cells it kept.  Empty without the switch or the pack's blocks.
@@ -105,6 +120,9 @@ public:
     Status propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) override {
         Ds4Model::Impl& p = m_;
         if (!p.bound) return Status::fail("ds4: not bound");
+        // (ds4-pictures-144 unit 6) the engine's mutex: a draft (seq_attach, seq_bind, draft) runs beside the
+        // encoder thread's encode_image, and the engine is single-threaded by origin (Impl::engine_mu).
+        std::lock_guard<std::mutex> lk(p.engine_mu);
         std::fill(out.n.begin(), out.n.end(), 0);
         const int most = max_drafts();
         for (size_t k = 0; k < reqs.size(); ++k) {
@@ -168,7 +186,11 @@ Status Ds4Model::bind(const BindInput& in) {
     // (DS4_HOST_DRAFT, unit 4) the DSpark blocks load with the drafter on: their rings ride in the state's
     // `drafter_rings` part (HostState::dwin), which state_layout() sized under the same switch, so the two agree or
     // the check below refuses.  Off without it: no blocks, no rings, no drafter (as before).
-    o.dspark = p.lay.drafter_rings > 0, o.lookup = false, o.vision = false;
+    // (ds4-pictures-144 unit 6) the vision tower loads with the pack's own declaration: read_pack sized the vision
+    // facts under the engine's condition for having one (ds4_pack.hpp), so spec.vision stands as the pack declared
+    // it and o.vision follows.  A tower that cannot load leaves the engine reading text (ds4_model.cu's load_vision
+    // path: it warns, releases, img_tok = -1), and the seat below is not made (image_token() < 0).
+    o.dspark = p.lay.drafter_rings > 0, o.lookup = false, o.vision = p.spec.vision.has_value();
     maya::ds4::startup_profile(o, nullptr);
     o.profile_readonly = true;
     maya::ds4::startup_arch_defaults();
@@ -210,6 +232,27 @@ Status Ds4Model::bind(const BindInput& in) {
                h.sources[j].ik == p.lay.sources[j].ik;
     if (!same) return Status::fail("ds4: the engine's conversation state is not laid out as the host was told");
     p.engine.set_yield([this] { return p_->stop != nullptr && p_->stop->load(std::memory_order_relaxed); });
+    // (ds4-pictures-144 unit 6) the seat adapter over the engine's tower, when the pack declares one AND the
+    // engine loaded it (image_token() >= 0: a tower that could not load leaves the engine reading text, its
+    // load_vision path warns, releases and sets img_tok = -1 - ds4_model.cu).  The encoder is the engine's own
+    // Model::encode_image, seated behind the engine's mutex (Impl::engine_mu): the host's picture step runs it on
+    // its own thread beside every other row's reads and steps (runtime/sched's pic_turn/encode_loop), and the
+    // engine is single-threaded by origin.  The capture is `this` (the Ds4Model), not the local Impl reference:
+    // the seat outlives this call.  The plan's loan and the tower's room are the same figures (vision_room_max,
+    // ds4_vision.cuh) - a drift says so, by name (as mm3's seat, models/mm3/mm3_runtime.cpp).
+    if (p.spec.vision.has_value() && p.engine.image_token() >= 0) {
+        Ds4SpanEncoder encode = [this](const uint8_t* rgb, int width, int height, std::vector<uint16_t>& span,
+                                       std::string& err) {
+            std::lock_guard<std::mutex> lk(p_->engine_mu);
+            return p_->engine.encode_image(rgb, width, height, span, err);
+        };
+        p.tower = std::make_unique<Ds4Tower>(std::move(encode), p.engine.dim(), p.spec.vision->peak_bytes,
+                                             p.spec.vision->tokens_per_picture, p.engine.vision_device());
+        if (p.engine.vision_room() != p.spec.vision->peak_bytes)
+            std::fprintf(stderr, "[ds4] NOTE: the vision loan planned (%llu MiB) differs from the tower's room (%llu MiB)\n",
+                         (unsigned long long) (p.spec.vision->peak_bytes >> 20),
+                         (unsigned long long) (p.engine.vision_room() >> 20));
+    }
     // the plan's figures against the load's own (the ring's size is the measured link's: its most is what is planned)
     if (p.spec.placement && !p.spec.placement->devices.empty()) {
         const DevicePlace& d = p.spec.placement->devices[0];
@@ -242,10 +285,17 @@ Status Ds4Model::bind(const BindInput& in) {
                      h.drafter_rings, p.drafter->max_drafts(), p.engine.draft_block(), p.engine.verify_max(), o.seqs,
                      (double) p.lay.drafter_rings_bytes / (1 << 20));
     }
+    // (ds4-pictures-144 unit 6) the one load line the pictures ask for (ref/RULES.md): whether the tower is on,
+    // the loan an encode takes and the tokens a picture carries at most - the engine's own figures, as loaded.
+    const std::string pics =
+        p.tower ? "pictures on (the engine's tower: a loan of " + std::to_string(p.spec.vision->peak_bytes >> 20) +
+                      " MiB of card during an encode, " + std::to_string(p.spec.vision->tokens_per_picture) +
+                      " tokens a picture at most)"
+                : "no pictures";
     std::fprintf(stderr, "[ds4] on the model host: one card, %d rows, %lld tokens of context, %.1f MiB kept for the "
-                         "conversations and the logits; %s, no pictures yet\n",
+                         "conversations and the logits; %s, %s\n",
                  o.seqs, (long long) o.max_context, (double) o.host_state_bytes / (1 << 20),
-                 o.dspark ? "the DSpark drafter" : "no drafter");
+                 o.dspark ? "the DSpark drafter" : "no drafter", pics.c_str());
     return {};
 }
 
@@ -253,9 +303,33 @@ Status Ds4Model::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
     Impl& p = *p_;
     if (!p.bound) return Status::fail("ds4: not bound");
     if (chunk.empty()) return Status::fail("ds4: an empty prefill chunk");
-    if (!ctx.pictures.empty()) return Status::fail("ds4: pictures are not on the model host yet");
     if (ctx.logits != nullptr)
         if (Status s = p.window(*ctx.logits, 1); !s.ok) return s;
+    // (ds4-pictures-144 unit 6) the read's picture rows as the engine's images: BF16 [span][dim], at each
+    // picture's absolute `start` (the engine's image_row looks them up by position while the span is fed, and
+    // routes with the image bias and takes no part in the Engram n-grams).  The conversion is pure (no engine),
+    // so it runs before the mutex; the engine's rows are BF16 and the host's are f32 (ds4_f32_to_bf16, exact for
+    // the rows the tower answered).  set_images below is unconditional - an empty set clears the last prompt's
+    // pictures - so a read's chunks, and another row's reads between them, carry the right rows whichever way the
+    // loop interleaves (as mm3's seat, models/mm3/mm3_runtime.cpp's seat_images).
+    std::vector<maya::ds4::Image> imgs;
+    imgs.reserve(ctx.pictures.size());
+    const int dim = p.engine.dim();
+    for (const PictureRows& q : ctx.pictures) {
+        if (q.n_embd != dim)
+            return Status::fail("ds4: the picture rows are " + std::to_string(q.n_embd) + "-wide, the model's " +
+                                "embedding is " + std::to_string(dim) + "-wide");
+        if (q.n < 1 || q.rows == nullptr) return Status::fail("ds4: a picture carries no rows");
+        auto rows = std::make_shared<std::vector<uint16_t>>();
+        rows->resize((size_t) q.n * (size_t) q.n_embd);
+        for (size_t i = 0; i < rows->size(); ++i) (*rows)[i] = ds4_f32_to_bf16(q.rows[i]);
+        imgs.push_back(maya::ds4::Image{q.pos, std::move(rows)});
+    }
+    // (ds4-pictures-144 unit 6) the engine's mutex: the whole engine section - seat the images, attach, bind,
+    // feed, settle, tail, logits - runs beside the encoder thread's encode_image, and the engine is
+    // single-threaded by origin (Impl::engine_mu).  No call site nests, so there is no deadlock.
+    std::lock_guard<std::mutex> lk(p.engine_mu);
+    p.engine.set_images(std::move(imgs));
     int32_t* tail = nullptr;
     if (Status s = p.attach(0, row, row.pos + (int64_t) chunk.size(), tail); !s.ok) return s;
     p.engine.seq_bind(0);
@@ -288,6 +362,11 @@ Status Ds4Model::decode(const Step& step, StepOut& out) {
     if (out.logits.width != W)
         return Status::fail("ds4: the logits window is " + std::to_string(out.logits.width) +
                             " cells a row, the step is " + std::to_string(W));
+    // (ds4-pictures-144 unit 6) the engine's mutex: the step's engine section - attach (seq_attach), bind,
+    // step/step_multi, settle, tail, logits - runs beside the encoder thread's encode_image, and the engine is
+    // single-threaded by origin (Impl::engine_mu).  The checks above are pure (seq_count/verify_max are getters);
+    // the lock covers every engine call below, on both the one-cell and the verify-window path.
+    std::lock_guard<std::mutex> lk(p.engine_mu);
     std::vector<int> seqs((size_t) n);
     std::vector<int32_t*> tails((size_t) n, nullptr);
     for (int i = 0; i < n; ++i) {
@@ -346,6 +425,11 @@ Status Ds4Model::keep(int lane, std::span<const int> cells) {
     if (lane != 0 || (int) cells.size() != p.spec_windows)
         return Status::fail("ds4: keep() of " + std::to_string(cells.size()) + " cells on lane " +
                             std::to_string(lane) + ", the step had " + std::to_string(p.spec_windows));
+    // (ds4-pictures-144 unit 6) the engine's mutex: the verdict's engine calls (spec_commit, seq_tail) run beside
+    // the encoder thread's encode_image, and the engine is single-threaded by origin (Impl::engine_mu).  This
+    // only runs after a verify-window step (the DSpark drafter, DS4_HOST_DRAFT); a one-cell step's keep() returned
+    // above, so without the drafter there is nothing here to serialize.
+    std::lock_guard<std::mutex> lk(p.engine_mu);
     std::string err;
     for (int i = 0; i < p.spec_windows; ++i) {
         // (the host sampled and accepted from the window's logits itself, so this is the engine's rollback and
@@ -361,6 +445,10 @@ Status Ds4Model::keep(int lane, std::span<const int> cells) {
 }
 
 spec::ModelDrafter* Ds4Model::drafter() { return p_->drafter.get(); }
+
+// (ds4-pictures-144 unit 6) the seat over the engine's tower (bind made it when the pack carries one and the
+// engine loaded it); null without, so the host's picture step serves text only.
+vision::Tower* Ds4Model::tower() { return p_->tower.get(); }
 
 int Ds4Model::read_chunk() const { return p_->bound ? p_->engine.prompt_chunk() : 0; }
 

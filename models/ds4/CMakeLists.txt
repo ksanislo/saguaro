@@ -53,4 +53,17 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ds4_pack_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/conv/include)
   target_link_libraries(ds4_pack_test PRIVATE ds4_model Threads::Threads maya_warnings)
   add_test(NAME ds4_pack_test COMMAND ds4_pack_test)
+
+  # (ds4-pictures-144 unit 6) the seat adapter over the engine's tower (ds4_tower.cpp): the IMG1 reader, the
+  # SVE1 records the tower answers, the BF16 <-> f32 round trip, a refused picture (and the partial file gone),
+  # and the facts the seat reports (peak_bytes / tokens_per_picture / place / on_gpu / device) - against a fake
+  # span encoder (the fake card: the seated callback the Ds4Model seats over Model::encode_image).  The tower is
+  # pure (no engine, no device), so no GPU and no engine here, as the declaration's test above.
+  add_executable(ds4_tower_test tests/ds4_tower_test.cpp ${PROJECT_SOURCE_DIR}/models/ds4/ds4_tower.cpp)
+  target_include_directories(ds4_tower_test PRIVATE ${PROJECT_SOURCE_DIR}/models
+                           ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/runtime/mem/include
+                           ${PROJECT_SOURCE_DIR}/runtime/exec/include ${PROJECT_SOURCE_DIR}/runtime/sample/include
+                           ${PROJECT_SOURCE_DIR}/runtime/sched/include)
+  target_link_libraries(ds4_tower_test PRIVATE maya_warnings)
+  add_test(NAME ds4_tower_test COMMAND ds4_tower_test)
 endif()
