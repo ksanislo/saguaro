@@ -63,6 +63,10 @@ public:
     bool part_over(Model::ReadPart& part);   // a short read among several: its last token is through (Model::read_part_over)
     int64_t short_most() const { return std::max<int64_t>(lane_max_, st_.options->short_read); }
     bool reading() const { return busy_; }
+    // Only the read's last tokens are left (after its checkpoint), and they follow at once: the experts stay as they are.
+    bool end_due() const {
+        return ahead_ > 0 && ahead_ <= short_most() && Clock::now() - loan_at_ < std::chrono::milliseconds(500);
+    }
     void print_stack();   // the read's thread's, for the watchdog
     void cut_short() { cut_.store(true, std::memory_order_release); }   // the read under way ends at its next chunk
     // The last window's last-layer rows of a seat (StepPipe::residuals), for on_rows after a window.
