@@ -2072,7 +2072,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (dir && track) dir->cancel_turn(track.get(), "parked");
                 forget();
             }
-            // the place took the whole conversation its session file holds: the file stands for the first capture
+            // the place took the conversation its session file holds - all of it, or a part taken at least up to
+            // the file's last reply's start (session_file_followable): the file stands for the first capture
             void follow(std::shared_ptr<strata::core::SessionTurnTrack> t, std::vector<int32_t> held) {
                 forget();
                 track = std::move(t);
@@ -9725,7 +9726,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // over (what its own session file holds is the conversation it kept before)
             std::string src_note;
             bool src_copy = false;
-            std::string src_file;                 // the session file whose whole conversation it took (TurnHold::follow)
+            std::string src_file;                 // the session file it goes on writing (all of it, or a part taken
+                                                  // at least up to the file's last reply's start; TurnHold::follow)
             uint64_t src_commit = 0;
             bool other_conv = false;              // it only opens like the slot's conversation (slot_leaves_conversation)
             int yarn_to = 0;                      // SAGUARO_YARN_ELASTIC: its level from the first read on
@@ -10400,8 +10402,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             return 1;
         };
         // a request that rewrote slot b starts its turn saves over (PLAN-p124a2) - on the file its conversation was read
-        // from, when it takes the conversation that file holds (all of it, or the file holding more than it took: the
-        // chat came back with its tail gone) and goes on with its own
+        // from, when session_file_followable admits it (return-save2-144: all of it, or a part taken at least up to
+        // the file's last reply's start - the chat came back with its tail gone) and it goes on with its own
         auto turn_restart = [&](int b, const AdmJob& j) {
             TurnHold& h = turn_slot[(size_t) b];
             h.reset();
