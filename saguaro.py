@@ -4456,7 +4456,11 @@ def stamp_clean_rebuild(cfg: dict, target: str, expected: str | None, why: str |
     old = BS.read_stamp(BUILD / f"{target}.stamp")
     old_s = (old or {}).get("stamp") or "missing"
     if not why and old_s == expected:
-        why = f"{MODEL_HOST_TARGET}, which serves Qwen's configs, is missing or not this tree's"
+        why = (f"{MODEL_HOST_TARGET}, which serves Qwen's configs, is missing or not this tree's"
+               if target == QFN_TARGET else
+               f"{MODEL_HOST_TARGET}, the model host this family's engine rides with, is missing or not this "
+               f"tree's")   # (HOST_PAIRED: the rebuild is for the host beside the family's own engine, Ling's or
+                            #  Inkling's - the line names the install's family, not Qwen's)
     if why:
         say(f"  {target}: {why} - rebuilding it from a clean build dir ...")
     else:
