@@ -119,6 +119,50 @@ int main() {
         CHECK(dkv.name == "drafter_kv" && dkv.tiers == sm::Tier::vram && dkv.bytes_per_cell == 0 &&
                   dkv.fixed_bytes == (uint64_t) DRAFTER_RING_F32,
               "drafter_kv: %llu B fixed (the library's f32 ring)", (unsigned long long) dkv.fixed_bytes);
+        // (points-gl-nc-144 step 3) the two fixed rings declare themselves as rings: slot = pos % ring,
+        // one run a (layer, side[, kv head]) - the layouts above; a checkpoint, a park and a file keep
+        // the live rows alone, min(pos, ring_live): Inkling's draft margin (window + 64, ik2_spec.hpp's
+        // kv_ring), clamped to the ring (window + 16; window + block for the drafter's)
+        CHECK(kvl.blocks == 2 * (int) NL_LOCAL && kvl.ring == WINDOW + 16 &&
+                  kvl.ring_live == std::min<int64_t>(kvl.ring, WINDOW + 64),
+              "kv_local: %d runs, ring %lld, live %lld", kvl.blocks, (long long) kvl.ring, (long long) kvl.ring_live);
+        CHECK(dkv.blocks == 2 * 2 * (int) NKV && dkv.ring == WINDOW + 16 &&
+                  dkv.ring_live == std::min<int64_t>(dkv.ring, WINDOW + 64),
+              "drafter_kv: %d runs, ring %lld, live %lld", dkv.blocks, (long long) dkv.ring, (long long) dkv.ring_live);
+        CHECK(kvl.fixed_bytes % (uint64_t) ((int64_t) kvl.blocks * kvl.ring) == 0 &&
+                  dkv.fixed_bytes % (uint64_t) ((int64_t) dkv.blocks * dkv.ring) == 0,
+              "the parts divide into whole rows: %llu and %llu bytes", (unsigned long long) kvl.fixed_bytes,
+              (unsigned long long) dkv.fixed_bytes);
+        // the placed declaration (describe_placed): each member's kv_local keeps the ring (one window),
+        // its runs are its own (local layer, side); the members' runs and bytes add up to describe()'s,
+        // and the drafter's part rides whole
+        {
+            sg::GlmPlacement pl2;
+            for (int mi = 0; mi < 2; ++mi) {
+                sg::GlmMember m;
+                m.dev = mi;
+                m.layer_begin = mi * (NL / 2);
+                m.layer_end = (mi + 1) * (NL / 2);
+                m.kv0 = 0, m.kv_n = NKV;   // the tiny pack's one K/V head: a layer split, not TP
+                pl2.members.push_back(m);
+            }
+            const sm::ModelSpec s3 = sg::describe_placed(p, pl2, {}, true);
+            CHECK(s3.state.size() == 5, "placed: 2 members x 2 parts + drafter_kv, %zu", s3.state.size());
+            int64_t runs = 0, bytes = 0;
+            for (int mi = 0; mi < 2; ++mi) {
+                const sm::StatePart& kl2 = s3.state[(size_t) (1 + 2 * mi)];
+                CHECK(kl2.name == "kv_local@" + std::to_string(mi) && kl2.ring == kvl.ring &&
+                          kl2.ring_live == kvl.ring_live && kl2.blocks > 0,
+                      "kv_local@%d keeps the ring: %d runs, %lld/%lld", mi, kl2.blocks, (long long) kl2.ring,
+                      (long long) kl2.ring_live);
+                runs += kl2.blocks;
+                bytes += (int64_t) kl2.fixed_bytes;
+            }
+            CHECK(runs == kvl.blocks && bytes == (int64_t) kvl.fixed_bytes,
+                  "the members' runs and bytes add up to describe()'s (%d, %lld)", (int) runs, (long long) bytes);
+            CHECK(s3.state[4].ring == dkv.ring && s3.state[4].ring_live == dkv.ring_live,
+                  "the drafter's part rides whole");
+        }
         // the production formats' layout arithmetic is the plan's table (the loader's figures, below)
         CHECK(sg::global_bytes_per_cell(p.geo, glimmer::kernels::kGlmKvInt4G32) == KV_GLOBAL_PER_CELL &&
                   sg::local_fixed_bytes(p.geo, maya::kernels::kGlmKvF16) == KV_LOCAL_FIXED,

@@ -299,6 +299,69 @@ int64_t back(const model::ModelSpec& s, mem::PartMemory& m, const conv::StoreCon
     return state_of(s, *r, 0, false) ? (int64_t) r->fed.size() : -1;
 }
 
+// ---- points-gl-nc-144 step 2: no grid (point_every 0) - the checkpoint a continuation replaces stays as
+// the ONE point a chat keeps: a third checkpoint replaces that one, the point survives a save, a match goes
+// back to it, and a restore brings the state it was taken at.
+void kept_point(const fs::path& root) {
+    FakeMemory mem;
+    const auto s = spec();
+    conv::StoreConfig c = cfg(root / "kept_point", 4, 8);   // point_every stays 0: no grid
+    fs::create_directories(c.dir);
+    std::string err;
+    conv::Store st(s, mem, c);
+    conv::Record* r = st.create(1, err);
+    CHECK(r != nullptr, "create");
+    r->fed = {5, 6};
+    CHECK(st.ensure_cells(*r, 16, err), "%s", err.c_str());
+    state_of(s, *r, 0, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());   // the first request's reply start
+    r->fed = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9};
+    state_of(s, *r, 2, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());   // the continuation's: the first one stays
+    CHECK(r->points.size() == 1 && r->points[0].pos == 2, "%zu points", r->points.size());
+    r->fed = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9, 4, 4, 4, 4};
+    state_of(s, *r, 10, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());   // a third: ONE point - the one before it
+    CHECK(r->points.size() == 1 && r->points[0].pos == 10, "%zu points", r->points.size());
+    CHECK(st.save(*r, err), "%s", err.c_str());
+    std::vector<size_t> pts;
+    CHECK(back(s, mem, c, &pts) == 14 && pts == std::vector<size_t>{10}, "the point survives the save: %zu",
+          pts.size());
+    const std::vector<int32_t> prompt = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9, 7, 8};   // the next turn, a way on
+    const conv::Match m = st.match(prompt, 0, {});
+    CHECK(m.rec == r && m.reuse == 10 && m.from_ckpt, "the match goes back to the point: %lld", (long long) m.reuse);
+    CHECK(st.restore_checkpoint(*r, err, 10), "%s", err.c_str());
+    CHECK(r->fed.size() == 10 && r->ckpt_tokens.size() == 10 && r->points.empty(), "restored at 10");
+    CHECK(state_of(s, *r, 0, false), "the state is the one the point was taken at");
+}
+
+// (points-gl-nc-144 step 2) RAM that cannot hold the point (points_fit < 1): as today - the replaced
+// checkpoint goes, and the next turn reads the whole chat again.
+void kept_point_ram_short(const fs::path& root) {
+    FakeMemory mem;
+    const auto s = spec();
+    conv::StoreConfig c = cfg(root / "kept_point_short", 4, 8);
+    c.keep_bytes = 1u << 30;
+    c.host_free = [] { return (uint64_t) 32; };   // less than one 64 B fixed-part copy: points_fit < 1
+    fs::create_directories(c.dir);
+    std::string err;
+    conv::Store st(s, mem, c);
+    conv::Record* r = st.create(1, err);
+    CHECK(r != nullptr && st.points_fit(*r) == 0, "the budget holds no point");
+    r->fed = {5, 6};
+    CHECK(st.ensure_cells(*r, 16, err), "%s", err.c_str());
+    state_of(s, *r, 0, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());
+    r->fed = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9, 4, 4, 4, 4};
+    state_of(s, *r, 2, true);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());   // the replacement: as today, the old one goes
+    CHECK(r->points.empty(), "%zu points", r->points.size());
+    const std::vector<int32_t> prompt = {5, 6, 9, 9, 9, 9, 9, 9, 9, 9, 7, 8};
+    const conv::Match m = st.match(prompt, 0, {});
+    CHECK(m.rec == nullptr && m.reuse == 0 && !m.from_ckpt, "the whole chat is read again: rec %p, reuse %lld",
+          (void*) m.rec, (long long) m.reuse);
+}
+
 void write_file(const fs::path& p, const std::string& b) { std::ofstream(p, std::ios::binary | std::ios::trunc) << b; }
 
 void growing_files(const fs::path& root) {
@@ -1603,6 +1666,8 @@ int main() {
     growing_files(root);
 #endif
     points_by_card(root);
+    kept_point(root);
+    kept_point_ram_short(root);
     restart_file_current(root, s, mem);
 
     fs::remove_all(root);
