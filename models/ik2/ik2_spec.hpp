@@ -492,6 +492,11 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
             d.cache_slots = (int64_t) c.n_layer * c.E;
             d.cache_min_slots = c.E;
             d.cache_stream_bytes = offload_bytes(g);
+            // (ik2-room-144 part B: the cache gives way as the conversations grow - the host's cache_fit books the
+            // cache at load past what the load takes (the must less the growth transient, the load's state) and the
+            // engine's own reserve, the rest taken back from the cache's slots as the chats grow (hosted_give).
+            // Where every expert fits the cache stands full either way - the figure changes nothing there.)
+            d.cache_gives_at_load = host_give();
         }
         d.scratch_bytes = 256ull << 20;                                    // cuBLAS, the kernels' code, a token's graph
         d.work_bytes = std::max(work_bytes(g, ctx, tp, pre_volta, window), kReserve - d.scratch_bytes);
