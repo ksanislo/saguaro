@@ -415,6 +415,9 @@ struct Rig {
         hc.group_min = group_min;
         hc.check_picks = picker != nullptr;
         hc.stuck_ms = 60, hc.retry_ms = 5;
+        // (PLAN-adopt-room2-144) the start check's hand-over window: the production host waits 60 s (host_main leaves
+        // the default); a test's first turn must not outlast it, so the Rig shortens it.  Only read when start_room.)
+        hc.start_room_wait_s = 0.5;
         if (set) set(sc, hc);
         store = std::make_unique<conv::Store>(spec, *mem, sc);
         store->load_dir();
@@ -2674,8 +2677,10 @@ void adopt_room_cases(bool device) {
                   hc.start_room = true;
               });
         b.loop->take_in(stray.string());
-        // (pre-fix the stray moves in and nothing leaves; the fix: the older chat leaves)
-        first_turn(*b.loop, {fs::path(fbb), stray});
+        // (pre-fix the stray moves in and nothing leaves; the fix: the older chat leaves.  PLAN-adopt-room2-144:
+        // the stray leaves ds/ when the adoption moves it in - before the check, which now waits the hand-over
+        // window - so first_turn waits on fbb, the file the CHECK sheds: that the check ran after the adoption.)
+        first_turn(*b.loop, {fs::path(fbb)});
         CHECK(fs::exists(db / "stray.sgcv"));   // (the stray was taken into the copy's folder)
         CHECK(!fs::exists(ds / "stray.sgcv"));   // (the stray's folder is empty)
         CHECK(!fs::exists(fbb));   // (the older chat left: the folder is under its cap soon after the start)

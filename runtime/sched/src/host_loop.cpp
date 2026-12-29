@@ -339,11 +339,18 @@ void HostLoop::run() {
     // server hands over nothing, or a hand-over fails: the queue is empty and the check runs at the first
     // turn, as before - an over-limit folder is under its cap soon after the start either way.  A chat taken
     // in follows the normal rule (oldest first, by its stamp - the adoption marks it used), never a special one.
+    // PLAN-adopt-room2-144 (ref/REPORT-int-review5-144 S2-3): the server's start-up hand-overs (adopt_strays'
+    // conv_in) are in flight until the window closes - the server sends them only after it has read ready, so the
+    // first turn's in_moves_ wait above cannot see them.  The check waits cfg_.start_room_wait_s from here (plus
+    // the in_moves_ wait), so it never runs before the hand-overs it would shed a file of.
+    const auto room_start = Clock::now();
     auto start_check = [&] {
         if (!cfg_.start_room || room_done_) return;
         {
             std::unique_lock lk(mu_);
             if (!in_moves_.empty()) return;   // (a hand-over the server queued is still to be taken in: the check waits)
+            if (std::chrono::duration<double>(Clock::now() - room_start).count() < cfg_.start_room_wait_s)
+                return;   // (PLAN-adopt-room2-144: a hand-over may still be in flight: the check waits for the window)
             room_done_ = true;
         }
         std::string why;
@@ -380,6 +387,13 @@ void HostLoop::run() {
             for (const double h : {hold_due(), idle_due(), turn_due_})
                 if (h >= 0) due = due < 0 ? h : std::min(due, h);
             if (tower_busy_ || tower_lent_ >= 0 || (tower_ && tower_->resident())) due = due < 0 ? 1 : std::min(due, 1.0);
+            // PLAN-adopt-room2-144: the loop is idle at the start and would wait forever for a request that may not
+            // come, so the hand-over window's close is a wake-up of its own - the check runs then (start_check, above).
+            if (cfg_.start_room && !room_done_ && cfg_.start_room_wait_s > 0) {
+                double left = cfg_.start_room_wait_s - std::chrono::duration<double>(Clock::now() - room_start).count();
+                if (left < 0) left = 0;
+                due = due < 0 ? left : std::min(due, left);
+            }
             lk.lock();
             auto ready = [&] { return !in_submit_.empty() || !in_cancel_.empty() || !in_moves_.empty() || quit_ || io_ || pics_ready(); };
             if (due >= 0) cv_.wait_for(lk, std::chrono::duration<double>(due), ready);
