@@ -23,6 +23,11 @@ struct DeviceFact {
     int id = -1;                 // the engine's device index (the CUDA/HIP id)
     std::string name;            // "Tesla T4" and the like - the same name + VRAM + compute capability = the same card
     uint64_t vram_bytes = 0;
+    uint64_t vram_free_bytes = 0;   // the measured FREE room at the probe's instant (0: not known - vram_bytes stands).
+                                    // The plan's capacity is the free room (host_plan.hpp's card_facts); a family that
+                                    // sizes its buffers by the card's room prices off this, not the total: a desktop
+                                    // eats 1-2 GiB of the total (ports-hip-paths-144's MEDIUM finding - Ling's
+                                    // prefill chunk and drafter, ling_spec.hpp's make_shape, price off it)
     int numa_node = -1;
     int cc_major = 0;            // the compute capability (sm_75 -> 7, 5): the PLAT-6 toolchain split and the
     int cc_minor = 0;            // capability classes read it; the chooser only compares cards with it

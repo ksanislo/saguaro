@@ -601,8 +601,11 @@ inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out
     for (size_t i = 0; i < s.devices.size(); ++i) {
         uint64_t dense = (i == 0 ? f.emb : 0) + (i + 1 == s.devices.size() ? f.head : 0), vram = 0;
         for (int il = s.split[i].begin; il < s.split[i].end; ++il) dense += f.layers[(size_t) il].dense;
+        // (ling-plan-figures-144 step 3: the chunk and the drafter are priced off the card's MEASURED FREE room -
+        //  topology_of's vram_free_bytes, the figure the plan's capacity is - not its total: a desktop's 1-2 GiB
+        //  is not the family's to book (ports-hip-paths-144's MEDIUM finding).  0: not known, the total stands)
         for (const exec::DeviceFact& d : cfg.topology.devices)
-            if (d.id == s.devices[i]) vram = d.vram_bytes;
+            if (d.id == s.devices[i]) vram = d.vram_free_bytes ? d.vram_free_bytes : d.vram_bytes;
         if (vram == 0) continue;
         const uint64_t left = vram > dense ? vram - dense : 1;
         if (i + 1 == s.devices.size()) head_left = left;

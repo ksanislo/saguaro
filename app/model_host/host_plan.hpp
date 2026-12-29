@@ -58,6 +58,11 @@ inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const st
         size_t fr = 0, tot = 0;
         memory.mem_info(devices[i], &fr, &tot);
         f.vram_bytes = tot;
+        // (ling-plan-figures-144 step 3: the measured free room travels with the total - a family that sizes its
+        // buffers by the card's room (Ling's make_shape) prices off this, the way the plan's capacity is; before,
+        // the free figure was read and dropped, and Ling's chunk and drafter were priced off the total, a desktop's
+        // 1-2 GiB included - ports-hip-paths-144's MEDIUM finding)
+        f.vram_free_bytes = fr;
         f.numa_node = i < numa.size() ? numa[i] : memory.numa_node(devices[i]);
         memory.compute_capability(devices[i], &f.cc_major, &f.cc_minor);   // (not known: 0)
         t.devices.push_back(f);
