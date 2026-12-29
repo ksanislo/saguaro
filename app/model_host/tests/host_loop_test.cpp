@@ -4171,7 +4171,8 @@ void thinking_stop_cases(bool device) {
 // read_wait_chunk): about a second at the read's own measured rate (the toy's unmeasured default: 512 tokens), never
 // below the family's smallest good chunk, and the whole chunk again when nobody is there - the P40's 3.94 s first
 // word (ref/p40-ling-parallel2.txt) becomes about a second.  The four shapes the plan names: a waiting prompt, a
-// running answer, both gone, two long reads at once.  (The read ends are the chunk ends: ev.s[slot].read; the
+// running answer, both gone, two long reads at once - and the manager's addendum's own shape: the waiter arrives
+// after the read has already begun.  (The read ends are the chunk ends: ev.s[slot].read; the
 // reply-start checkpoint splits the last token off every prompt, so a 1024-prompt read ends .., 1023, 1024.)
 void read_wait_cases(bool device) {
     g_seat = device ? "device seat (gpu::fake), a read sized by time" : "host seat, a read sized by time";
@@ -4252,6 +4253,55 @@ void read_wait_cases(bool device) {
         CHECK((off0 == V{1023, 1024} && off1 == V{1023, 1024}));   // (off: both whole chunks)
         CHECK((on0 == V{512, 1023, 1024}));   // (on: the first read's chunk is the unmeasured default's)
         CHECK((on1 == V{768, 1023, 1024}));   // ... the second's, the first read's measured rate's
+    }
+    {   // (the manager's 12-28 addendum) the exact shape of the P40's 16.8 s: the short prompt arrives AFTER the
+        // read has already begun.  The chunk under way cannot be cut (Inkling's engine reads only its stop flag -
+        // a ReadCtx::yield wired into it could end a call with done 0, which the host reads as a cancel,
+        // ik2_model.hpp:52-59), and this plain toy family declares no reads_yield - as the measured build's ik2
+        // did (host-late-prompt-144's sort came after it): the rows go in row order, so the long read's next
+        // whole chunk runs before the short one's read, and its first word - emitted at the end of its own read -
+        // spans the remainder plus a whole chunk: the prompt goes in at the chunk AFTER next.  (The sort that
+        // puts the short one at the next chunk's end is host-late-prompt-144's, pinned by late_prompt_case.)
+        // What this case pins is the switch's own mark on a read already under way: the chunk that starts after
+        // the arrival is sized by time when the switch is on, whole when off - item 2's "also when the read has
+        // already begun".  (read_hold_ms 1200: a 1024-token chunk takes 1200 ms, the measured rate 0.853 tok/ms
+        // makes the by-time chunk 768, not the whole 1024.  max_cells 4096: the 2048 read and the short prompt
+        // both stand in the store at once.)
+        V off_reads, on_reads;
+        int off_ends = 0, on_ends = 0;
+        for (const bool on : {false, true}) {
+            toy::faults().read_hold_ms = 1200;
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", (int) kChunk, -1, 4096, nullptr, 2048,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_wait_chunk = on; }, 1, 1);
+            const auto long_p = prompt_of(48, 2048), short_p = prompt_of(49, 29);
+            r->submit(0, long_p, 3);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();   // (the read has begun:
+            CHECK(!r->ev.s[0].read.empty());                                                //  its first chunk done)
+            r->submit(1, short_p, 3);   // (the short prompt arrives mid-read - the addendum's shape)
+            r->run();
+            toy::faults().read_hold_ms = 0;
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(short_p, 3));
+            (on ? on_reads : off_reads) = r->ev.s[0].read;
+            // the long read's chunk ends before the short one's first read call: the chunk under way at the
+            // arrival, then - in the row order - the one that runs before the short one's read
+            int ends = 0;
+            for (int e : r->ev.reads) {
+                if (e == 1) break;
+                if (e == 0) ++ends;
+            }
+            (on ? on_ends : off_ends) = ends;
+        }
+        std::fprintf(stderr, "[read-wait] the short one arrives mid-read: the long read's chunks %s-> %s; its first "
+                     "read call follows %d/%d of the long read's chunk ends\n", fmt(off_reads).c_str(),
+                     fmt(on_reads).c_str(), off_ends, on_ends);
+        CHECK((off_reads == V{1024, 2047, 2048}));   // (off: the whole chunks - a read already under way keeps its
+                                                      //  size while nothing decodes: the P40's wait)
+        CHECK((on_reads == V{1024, 1792, 2047, 2048}));   // (on: the chunk that starts after the arrival is 768 -
+                                                      //  0.853 tok/ms x 1000 ms, rounded to 256 - the read already
+                                                      //  begun shrinks from the moment somebody waits)
+        CHECK(off_ends == 2 && on_ends == 2);   // (the row order, both ways: the short one's read goes in behind
+                                                //  the chunk under way and the one after it - the 16.8 s shape)
     }
 }
 
