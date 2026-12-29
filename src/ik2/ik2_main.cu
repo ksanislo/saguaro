@@ -2864,6 +2864,9 @@ bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
     err.clear();
     if (!g_kv_vmm) return true;
     if (!dev_cache(0).pools_vmm) return true;
+    static bool let_through = false;   // (a second ask: the read let through before it has its first-use buffers)
+    const bool read_before = let_through;
+    let_through = true;
 #ifdef MAYA_USE_HIP
     if (maya::ds4::lt::available()) (void) maya::ds4::lt::prepare();   // (idempotent; its own line if refused - as in kv_grow, the workspace is reserved before the free figure is read)
 #endif
@@ -2878,8 +2881,8 @@ bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
     const bool ok = kv_relief(M, floor_b - fr, terr, false, &gave);
     size_t fr2 = 0;
     mem_info(&fr2, &tot);
-    // (the rows themselves must fit; the slack beside them is a margin - short of that alone the read runs, as before)
-    if ((!ok || fr2 < floor_b) && fr2 < (work_need > work_have ? work_need - work_have : 0)) {
+    if ((!ok || fr2 < floor_b) && fr2 < ik2plan::read_least(work_need, work_have, read_before)) {
+        let_through = read_before;
         char b[320];
         std::snprintf(b, sizeof b,
             "the prompt read's work buffers need %.2f GiB free (the BLAS workspaces' slack and the AMD grouped"

@@ -2616,10 +2616,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         for (int il = c_.n_dense_lead; il < c_.n_layers; ++il)
             for (int e = 0; e < c_.n_expert; ++e)
                 if (layers_[(size_t) il].h_slot[(size_t) e] < 0) rest += layout.blob_bytes(il - c_.n_dense_lead);
-        const uint64_t store = std::min(rest, ram_budget_bytes), have = hy4::ram_available();
+        const uint64_t store = std::min(rest, ram_budget_bytes), have = hy4::ram_available(),
+                       take = store + expert_file_bytes(layout.max_blob());
         const char* pg = std::getenv("SAGUARO_HOST_EXPERT_PAGES");
-        const bool pages = (pg == nullptr || *pg == 0 || std::atoi(pg) != 0) && rest > store && have > store &&
-                           rest - store <= have - store;
+        const bool pages = (pg == nullptr || *pg == 0 || std::atoi(pg) != 0) && rest > store && have > take &&
+                           rest - store <= have - take;
         tier_pins_ = std::make_unique<TierPins>();
         tier_ = std::make_unique<HostExpertTier>();
         std::string terr;
