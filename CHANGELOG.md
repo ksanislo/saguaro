@@ -40,9 +40,10 @@ New:
   - DeepSeek-V4.1-Flash: one card; drafting with its DSpark layer (off); pictures through the vision tower its pack
     carries. Tensor parallel, several cards and the RAM/SSD expert store are refused by name.
   - GLM-5.3-Flash: drafting and pictures through its own vision tower.
-  - Hy4-Flash: drafting with its MTP layer (off until measured on a card).
-  - MiniMax-M3.1-Flash: the CPU lane, pictures and the DSpark drafter; on several cards its stages run at once, on by
-    default.
+  - Hy4-Flash: pictures through the pack's own vision tower. Several cards, the drafters and the K/V streaming are
+    refused by name.
+  - MiniMax-M3.1-Flash: the CPU lane, pictures through the pack's own vision tower, and on several cards its stages
+    run at once, on by default. The drafters, tensor parallel and the measuring modes are refused by name.
 - **Ling reads pictures.** The setup downloaded the vision file and the engine loaded it, but the server refused every
   picture in all versions so far; on the model host they work - a picture split over two read calls, or a read stopped
   inside one, keeps the chat's positions.
