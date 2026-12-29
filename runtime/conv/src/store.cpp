@@ -1524,13 +1524,25 @@ bool Store::checkpoint(Record& r, std::span<const int32_t> prompt, std::string& 
         err = "conv: the checkpoint copy of part " + spec_.state[(size_t) bad].name + " failed";
         return false;
     }
-    if (cfg_.point_every > 0 && !r.ckpt_fixed.empty() && r.ckpt_tokens.size() < prompt.size()) {   // the last turn's stays behind
+    if (!r.ckpt_fixed.empty() && r.ckpt_tokens.size() < prompt.size()) {   // the last turn's stays behind
         const int64_t at = (int64_t) r.ckpt_tokens.size();
-        std::erase_if(r.points, [&](const Point& q) { return q.pos >= (int64_t) prompt.size() || q.pos == at; });
-        r.points.insert(std::upper_bound(r.points.begin(), r.points.end(), at, [](int64_t p, const Point& x) { return p < x.pos; }),
-                        Point{at, std::move(r.ckpt_fixed)});
-        r.ckpt_fixed = {};
-        thin_points(r, (int64_t) prompt.size());
+        // (points-gl-nc-144 step 2) no grid: the checkpoint a continuation replaces stays as the ONE point
+        // a chat keeps - a closed thinking's next turn without it, or a re-rendered stopped answer, goes
+        // back to it instead of reading the whole chat again.  At most one extra copy of the fixed parts,
+        // and none of it new: the bytes move out of the checkpoint.  Older ones go (thin_points would
+        // clear them all when every is 0 - slot_grid_keep keeps none).  RAM that cannot hold one point
+        // (points_fit < 1): as today, the replaced checkpoint goes.
+        if (cfg_.point_every > 0 || points_fit(r) >= 1) {
+            std::erase_if(r.points, [&](const Point& q) { return q.pos >= (int64_t) prompt.size() || q.pos == at; });
+            r.points.insert(std::upper_bound(r.points.begin(), r.points.end(), at, [](int64_t p, const Point& x) { return p < x.pos; }),
+                            Point{at, std::move(r.ckpt_fixed)});
+            r.ckpt_fixed = {};
+            if (cfg_.point_every > 0)
+                thin_points(r, (int64_t) prompt.size());
+            else
+                while (r.points.size() > 1)
+                    r.points.erase(r.points.begin());
+        }
     }
     r.ckpt_fixed = std::move(fresh);
     r.ckpt_tokens.assign(prompt.begin(), prompt.end());
