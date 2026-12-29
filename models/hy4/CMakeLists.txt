@@ -13,7 +13,8 @@ if(TARGET maya-hy4 AND SAGUARO_HOST_HY4)
 endif()
 
 if(MAYA_BUILD_TESTS)
-  add_executable(hy4_spec_test tests/hy4_spec_test.cpp hy4_family.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
+  add_executable(hy4_spec_test tests/hy4_spec_test.cpp hy4_family.cpp hy4_tower.cpp
+                               ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
                                ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
                                ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
   target_include_directories(hy4_spec_test PRIVATE ${_hy4_family_inc} ${PROJECT_SOURCE_DIR}/runtime/conv/include)
