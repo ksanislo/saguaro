@@ -305,4 +305,69 @@ take 5, 6, 7, 8 and 16 equal cards, --gpus 0,1,2,3,4 is accepted now, 17 cards r
 refused).  tools.test_setup_qfn 241 OK (the "up to 4 GPUs" pin is now "up to 16 GPUs" with the not-measured
 words; five cards accepted).  tools.test_setup_all_gpus 4 OK (the 4-card boxes' answers unchanged).
 
-## 5. Step 5 - what only a real machine can answer (pending)
+## 5. Step 5 - what only a real machine can answer (a volunteer with 6-8 cards)
+
+Everything below needs real cards: the engines' own split_search timing, the kernels on 5-16 cards, the hosts'
+placements.  Each is a question this job could not answer from reading; each carries the command(s) to run and
+what to report back.  Setup is `./saguaro.sh --setup --yes --model <id> --gpus 0,1,...`; `--no-start` sets up
+without starting, and a second `./saguaro.sh` starts the installed model.
+
+1. **The two Qwens past four cards** (step 4 lifted the cap to 16; nothing past four is measured by us):
+   - `./saguaro.sh --setup --yes --model qwen3.8-flash-next --gpus 0,1,2,3,4,5` then start and chat.  Report:
+     does it set up, start and answer; the engine's layer-split line (the bounds it chose); read/write tok/s.
+     Repeat for `--gpus 0,1,2,3,4,5,6` (7) and `--gpus 0,1,2,3,4,5,6,7` (8), and against the measured four-card
+     layout `--gpus 0,1,2,3` (the reference the live server runs).
+   - `./saguaro.sh --setup --yes --model qwen4-35b-a3b --gpus 0,1,2,3,4,5,6,7` likewise.
+   - A 2-kinds box (e.g. 4x 24 GB + 4x 16 GB) with `--gpus 0,1,2,3,4,5,6,7`: does the proportional split give a
+     useful layout (no card over its VRAM, every layer placed)?  Report the bounds and tok/s.
+   - The engine's own split_search past four cards (engines/qfn/src/exec/split_search.cpp:622, never timed on a
+     real machine past 4): time setup + first token on the 6- and 8-card runs against the 4-card run; report the
+     difference.  A refusal there says "no valid split for %d GPUs" with the model's layer count.
+
+2. **NemoChonk's 16-device workspace table** (step 2 raised gdp_chunk.cu:1331 w[8] -> w[16]; before, device 8+
+   shared card 0's workspace silently):
+   - `./saguaro.sh --setup --yes --model nemochonk --gpus 0,1,2,3,4,5` then start and chat.  Report: does the
+     chunked GDP prefill run on 6 cards (each with its own workspace slot), and at what speed?  (Its TP group is
+     8 by design, models/nemochonk/model/nc_tp_comm.hpp:63 - a wider box runs the layer split or tp-stages.)
+
+3. **Inkling's engine past the setup's two** (the named gap: the engine takes up to 8, ik2_main.cu:4318
+   kMaxPeers 7; the setup refuses 3+, families/ik2.py:390-392 - left as it is, per the plan):
+   - Set up on two cards (`--model inkling-2-mini --gpus 0,1`), then hand-edit the installed config's "gpu"
+     list to 3-8 cards and start.  Report: does the engine run with 3+ peers (each GPU 1..N-1 a TwoGpu of its
+     own, ik2_main.cu:4261, 6150), and how fast?  Past 8 it refuses by name ("--gpus N: Inkling 2 runs on 1 .. 8
+     GPUs", ik2_main.cu:11865-11866).
+
+4. **Ling's wider boxes** (the host serves 1-2, HOST_CARDS = 2, serve/families/ling.py:26, 135-137; 5-16 run on
+   saguaro-ling's even split):
+   - `./saguaro.sh --setup --yes --model ling-3.2-air-maya-s --gpus 0,1,2,3,4,5` then start.  Report: does the
+     server fall back to saguaro-ling and serve; does the even split (42 layers over the cards,
+     families/ling.py:196-204) run; tok/s.
+
+5. **MiniMax's tp group shapes past four** (the config writes --tp in groups of 4 or 2, saguaro.py:13192-13199;
+   the engine refuses a shape that makes no groups, mm3_tp.cu:639-655):
+   - `./saguaro.sh --setup --yes --model minimax-maya-s --gpus 0,1,2,3,4` (tp 4: head + one group of 4),
+     `...,5` (tp 2: three groups), `...,6` (tp 2: head + three groups), `...,7` (tp 4: two groups).  Report for
+     each: which shape ran, and tok/s.
+
+6. **DeepSeek's pairs past four** (--tp min(2, gpus), saguaro.py:12194; pairs of equal GPUs, a lone card runs
+   its layers alone, ds4_model.cu:4958-4999):
+   - `./saguaro.sh --setup --yes --model deepseek-maya-s --gpus 0,1,2,3,4,5` (three pairs) and `...,6` (three
+     pairs + a lone).  Report: does it run, tok/s.  ERNIE rides the same engine at --tp 1 (one GPU a layer, any
+     count): `--model ernie-s --gpus 0,1,2,3,4,5`.
+
+7. **GLM's parts past four** (kMaxParts = 16, one card a part, glm_model.hpp:136; boundaries refused past it or
+   under 2 by name, glm_model.cu:1514-1516):
+   - `./saguaro.sh --setup --yes --model glm-maya-s --gpus 0,1,2,3,4,5` and `...,6`.  Report: does it run, tok/s.
+
+8. **Hy4 past the measured four** (the measured layout needs exactly four equal cards, families/hy4.py:96;
+   fewer or more take the engine's own --tp auto, hy4_model.cu:2814-2821, 2860-2870):
+   - `./saguaro.sh --setup --yes --model hy4-flash-maya-s --gpus 0,1,2,3,4,5` and `...,6`.  Report: which the
+     engine took (the largest one-kind group that holds, or the layer split), and tok/s.  On a 2-kinds box, does
+     auto take one kind's four (the measured shape) or the layer split over all?
+
+**The GPU test binaries for the manager** (need a GPU; not the setup - run from a configured build):
+- QFN's arch gates around the raised w[16] table: `gdn_chunk_arch_gate_test`, `gdn_chunk_sm75_gate_test`
+  (engines/qfn/CMakeLists.txt:803-812); on an AMD box, the HIP-side prefill tests `hip_gdn_rec_head` and friends
+  (engines/qfn/CMakeLists.txt:1765-1768) - though gdn_chunk.cu itself is CUDA-only (its dispatch is Volta-only).
+- NemoChonk's chunked-GDP gates around the raised w[16] table: `nemochonk_gdp_chunk_test`,
+  `nemochonk_gdp_chunk_gate_test` (models/nemochonk/CMakeLists.txt:261, 266).
