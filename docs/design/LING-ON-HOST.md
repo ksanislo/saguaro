@@ -62,10 +62,13 @@ back but not the rows, hence the level beside the rows. A call that fails while 
 a call at 0 is taken then. The factor is context / 262,144, so the part's name carries the context: saves of another
 context setting are not loaded.
 
-**RAM.** `Placement::expert_ram_bytes` says what the experts take in RAM at most. The plan grants what the
-guaranteed chats' state leaves (`planner.hpp`, `grant_expert_ram`), hands the figure to the family
-(`ModelConfig::expert_ram_bytes`) and lets the chats hold only the rest (`chats_room`). Nothing is booked where every card
-keeps all of its experts at the full context. Ling fills it by whole blocks and reads the others from the drive.
+**RAM.** `Placement::expert_ram_bytes` says what the experts take in RAM at most - every expert at its real size, the
+ceiling. The grant (`planner.hpp`, `grant_expert_ram`) is the out path: the experts past what the cards hold, at the
+plan's own cache's real on-card number; the figure goes to the family (`ModelConfig::expert_ram_bytes`) as the store's
+budget, and the store ranks the off-card experts first - what the grant does not hold is read from the drive. The chats
+are planned with the room the cards' side and the granted experts leave (`chats_room`), not with what a whole-expert
+RAM ask leaves. Nothing is booked where every card keeps all of its experts at the full context. Ling fills it by whole
+blocks and reads the others from the drive.
 
 A card that must give way later starts one expert short in each block: the engine keeps RAM copies only for blocks that
 are not whole in VRAM, and without a copy a block cannot give.
