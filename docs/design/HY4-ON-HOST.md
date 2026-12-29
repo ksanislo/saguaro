@@ -156,8 +156,8 @@ drafter's state conversation-owned and the window exact.
 
 1. **The state rides the view** (`src/hy4/hy4_state.hpp:90`). `StateView` gains `mtp_done` (the mark - the block's rows
    valid up to it, contiguous from 0), `text`/`text_n` (the conversation's tokens beyond the tail's 8). The mark rides
-   `SeqView::mark`, the slot the Store carries through parks and saves (`runtime/conv/src/store.cpp:1117`, `:1169`,
-   `:1551`, `:1649`, `:2034`) - the same slot QFN's RoPE level rides (`models/qfn/qfn_host_engine.cpp:323`,
+   `SeqView::mark`, the slot the Store carries through parks and saves (`runtime/conv/src/store.cpp:1159`, `:1211`,
+   `:1603`, `:1700`, `:2085`) - the same slot QFN's RoPE level rides (`models/qfn/qfn_host_engine.cpp:323`,
    `kv = want ? 1 : 0`). The text rides the view because the engine's own `tokens` hold only the tail's 8 after a bind,
    while the block's catch-up rows read `tokens[q]` for `q` in `[mtp_done, pos)` - a gap of up to `W-1` after a verify
    and up to the ring's reach after a restart - and zeros there corrupt the block's pooled keys.
@@ -181,12 +181,12 @@ drafter's state conversation-owned and the window exact.
    carries the MTP block as an indexed layer (`mtp_block`, `:184`; every Hy4-Flash pack's is, `tools/hy4/pack_gguf.py`)
    - else why, by name, text only (mm3's shape). Bind no longer refuses `--draft`; a pack without the block serves text
    only and the placement's note says why.
-6. **Tests without a card** (`models/hy4/tests/hy4_spec_test.cpp`, 186 checks): the drafter proposes twice at width 2
+6. **Tests without a card** (`models/hy4/tests/hy4_spec_test.cpp`, 191 checks): the drafter proposes twice at width 2
    with the mark and the text riding the view, `run_window` binds and forwards the rows one at a time, `keep_window`
    catches the block up to the kept end and puts the mark there; beside several chats each conversation's mark and book
    stand through the other's; after park and restore a fresh engine over the restored mark proposes with the gap empty
    (and the restart that zeroes the mark proposes over the whole context); after a give-way the chat's mark and book
-   stand. Reverting the mark's ride over the view (`seat_view`'s `mtp_done`) turns 8 of them red. **On a card**: the
+    stand. Reverting the mark's ride over the view (`seat_view`'s `mtp_done`) turns 9 of them red. **On a card**: the
    card run is left to the manager (the report's commands).
  Size: about 120 lines in the engine, 560 in the family (the drafter's header among them), 410 of tests. No change to
 `saguaro-hy4`.
