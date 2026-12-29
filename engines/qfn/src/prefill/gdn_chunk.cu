@@ -514,15 +514,27 @@ struct Ws {
     }
 };
 
-Ws& ws() {
-    static thread_local Ws w[8];   // [device]: the cards a layer split can run on in one process
+// The current device's workspace, or nullptr when the device is past the table: the caller fails clean
+// (many-cards-145 item 2 - the table is 16, the cards a layer split can run on in one process, as saguaro.py's
+// MAX_GPUS and the engine's other per-device tables; a device past it is refused by name, once per thread,
+// never mapped to card 0's workspace).
+Ws* ws() {
+    static thread_local Ws w[16];   // [device]: the cards a layer split can run on in one process
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();
         dev = 0;
     }
-    if (dev < 0 || dev >= 8) dev = 0;
-    return w[dev];
+    if (dev < 0 || dev >= 16) {
+        static thread_local bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "saguaro qfn: CUDA%d is past the 16-device workspace table - the run is refused "
+                                 "(name at most 16 cards, --gpus)\n", dev);
+        }
+        return nullptr;
+    }
+    return &w[dev];
 }
 
 int gdn_chunk_cc_of(int dev) {
@@ -656,7 +668,9 @@ bool gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         }
     }
     const bool use_wmma = wmma_ok && forced != 2 && dev >= 0 && dev < 64 && wmma_attr[dev];
-    Ws& w = ws();
+    Ws* wp = ws();
+    if (!wp) return false;   // the device is past the workspace table: refused by name (ws() said), no launch
+    Ws& w = *wp;
     const size_t chunks_total = (size_t) (T64 / CH);
     if (!w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG)) return false;
     // SAGUARO_GDN_CHUNK_PROF=1: per-stage milliseconds over the whole call (a dev tool, not a hot path)

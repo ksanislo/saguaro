@@ -233,7 +233,9 @@ CUDA: -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc, the two targets the c
 
 Python changed: serve/qfn_engine.py, serve/server.py, tools/config_values.py, saguaro.py - all compile
 (py_compile) and the two refusal paths answer as above (checked by hand: an 18-card config is refused naming
-GPU 16, 17; 3 cards pass).
+GPU 16, 17; 3 cards pass).  Test modules run (one at a time, CPU-only): tools.test_setup_all_gpus (the
+choose_gpus pickers, 4 OK), serve.test_qfn_pool_cores and serve.test_qfn_q36_config (the engine_args paths,
+5 and 6 OK).  The refusal paths' own tests join the step 3 module.
 
 ## 3. Step 3 - the planner tests with 6 and 8 fake cards (pending)
 

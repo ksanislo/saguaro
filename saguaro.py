@@ -1545,7 +1545,10 @@ def check_hip_pc(a, installed=False, text_only=True, family: str = "glm", gguf: 
         except ValueError:
             fail(f"--gpus takes GPU numbers as --check shows them, e.g. --gpus 0,1, not {a.gpus!r}")
         if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
-            fail("Saguaro's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3")
+            over = want[MAX_GPUS:] if len(want) > MAX_GPUS else []   # (the entries past the split's reach,
+            fail("Saguaro's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3"  #  named, not dropped
+                 + (f" - GPU {', '.join(str(i) for i in over)} are past the {MAX_GPUS} the split runs on"
+                    if over else ""))
         picked = [next((g for g in usable if g["index"] == i), None) for i in want]
         for i, g in zip(want, picked):
             if g is None:
@@ -2085,8 +2088,11 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
         if family == "ik2" and len(want) == 2:         # (the split: the larger card first - it holds the dense weights)
             want = sorted(want, key=lambda i: -float(byid.get(i, {}).get("vram_gb") or 0))
         if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
-            fail(f"Saguaro runs on one GPU or splits the model's layers across up to {MAX_GPUS}: --gpu 0, or "
-                 "--gpus 0,1,2,3 (each number once)")
+            over = want[MAX_GPUS:] if len(want) > MAX_GPUS else []   # (the entries past the split's reach,
+            fail(f"Saguaro runs on one GPU or splits the model's layers across up to {MAX_GPUS}: --gpu 0, or "  #  named, not dropped
+                 "--gpus 0,1,2,3 (each number once)"
+                 + (f" - GPU {', '.join(str(i) for i in over)} are past the {MAX_GPUS} the split runs on"
+                    if over else ""))
         for i in want:
             if i not in byid or int(byid[i]["arch"]) < min_cc:
                 fail(f"GPU {i} cannot be used" + ("" if i in byid else " (not found)"),

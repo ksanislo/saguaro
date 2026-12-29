@@ -102,6 +102,21 @@ def set_parallel(cfg: dict, n: int) -> None:
 
 
 # ---- the cards
+MAX_GPUS = 16   # (the cards a layer split can run on in one process: saguaro.py's MAX_GPUS, the engines'
+                # per-device tables - many-cards-145 item 2)
+
+
+def check_gpu_cap(cfg: dict) -> None:
+    """ValueError naming the cards past MAX_GPUS when the config's "gpu" names more than the engines run
+    (many-cards-145 item 2: a card over a limit is refused by name, never mapped to card 0)."""
+    gpus = gpu_list(cfg)
+    if len(gpus) > MAX_GPUS:
+        named = ", ".join(str(i) for i in gpus[MAX_GPUS:])
+        raise ValueError(f'the config names {len(gpus)} GPUs, but the engines run a layer split over at most '
+                         f'{MAX_GPUS}: GPU {named} are past the limit and would not run - name at most '
+                         f'{MAX_GPUS} cards ("gpu" in the config, or --gpus at setup)')
+
+
 def _numbers(v) -> list:
     items = v if isinstance(v, (list, tuple)) else str(v).split(",")
     return [int(str(x).strip()) for x in items if str(x).strip() != ""]
