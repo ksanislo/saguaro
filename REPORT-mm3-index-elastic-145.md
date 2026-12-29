@@ -326,4 +326,4 @@ spread. The draft is orthogonal to the index; these runs carry no `--draft`.
 The review's fixes (`REVIEW-RESULT.md`, verdict FIX-FIRST): `103aafb44d` the QFN/Inkling reference record
 (F1); `23a54951a3` the CUDA build + HIP syntax pass carried out and the record corrected (F2); this commit's
 test + figures (N1 - the menu's 1048576 context pinned too); N2 recorded, not fixed - each in
-`FIX-REPORT-mm3-index-elastic-145.md`.
+`FIX-REPORT.md`.
