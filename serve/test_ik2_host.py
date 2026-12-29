@@ -234,6 +234,22 @@ class Ik2Host(unittest.TestCase):
                 self.assertIs(ik2.served(cfg, ARGS)[0], cfg)
                 self.assertTrue(ik2.wanted({**cfg, "env": {ik2.SWITCH: "1"}}))    # (asked for: it says what is missing)
 
+    def test_the_asked_host_without_the_family_is_refused_before_anything_launches(self):
+        """(small-fixes2-144 item 5's rule, ik2's own served(): SAGUARO_IK2_HOST=1 where the installed saguaro-model
+        does not carry the family - installs do not build it (saguaro.py's HOST_PAIRED) - is refused here in plain
+        words, with the way back beside it (serve/server.py's ap.error), rather than started to fail inside the
+        engine ("no family 'ik2' is registered").  update-from-143-144: the rule Ling's served() now answers with
+        too, where it was missing.)"""
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "platform", "linux"):
+            (Path(d) / "saguaro-model").write_bytes(b"ELF not carrying the family")
+            asked = {**toy_host(d, carries=False), "env": {ik2.SWITCH: "1"}}
+            with self.assertRaises(ValueError) as cm:
+                ik2.served(asked, asked["args"])
+            self.assertIn(ik2.SWITCH, str(cm.exception))
+            self.assertIn("not built with the ik2 family", str(cm.exception))
+            self.assertIn(str(Path(d) / "saguaro-model"), str(cm.exception))
+            self.assertIn(ik2.SWITCH + "=0", ik2.WAY_BACK)      # (the way back the server puts beside it)
+
     def test_only_inkling_2_configs(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = toy_host(d)
