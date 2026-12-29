@@ -585,7 +585,10 @@ void HostLoop::end_cancelled(bool& worked) {
 }
 
 bool HostLoop::lone_read(const Row& r) const {
+    // (PLAN-read-company-144) no lone call within the company's window: a read that had company takes the company
+    // chunk, not the lone one (Ling's lone_chunk and the others' size their call for a read that stays alone)
     return cfg_.lone_chunk > 0 && m_.reads_yield() && !decoding() && starved_part_ == 0 && reading_.empty() &&
+           !company_recent(r) &&
            std::none_of(rows_.begin(), rows_.end(), [&](const Row& o) { return o.used && &o != &r; });
 }
 
