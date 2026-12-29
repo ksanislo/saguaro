@@ -14,41 +14,114 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 ### Saguaro 1.4.4 (draft)
 
 Fixes since 1.4.3-rc1, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
-plus new settings for Pascal cards (off by default):
+plus six more models ported to the model host and new settings for Pascal cards - all off by default:
+
+New:
+
+- **Six more models are ported to the model host, all off by default** - the old engine serves them until their card
+  tests pass. `SAGUARO_IK2_HOST=1` and `SAGUARO_LING_HOST=1` serve Inkling 2 and Ling-3.2-air on `saguaro-model`, and
+  the setup builds that host for these two, so an ordinary install has them. `SAGUARO_DS4_HOST`, `SAGUARO_GLM_HOST`,
+  `SAGUARO_HY4_HOST` and `SAGUARO_MM3_HOST` port DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-Flash and MiniMax-M3.1-Flash
+  too; they are not proven on a card yet, so an install does not build a host that carries them - a plain line says
+  so and names the way back. The switches go in the config's `"env"` or in the shell; `0` or unset starts the old
+  engine. Every option of the old engine is translated or refused by name, never dropped in silence. On the host each
+  carries the host's saved chats and serves several chats at once, and:
+  - Inkling 2: drafting, pictures, and K/V that slides past the card; several chats share one step with the experts
+    in RAM, on by default. The CPU lane, expert pairs, four cards and Strata packs are refused by name.
+  - Ling-3.2-air: drafting with its MTP layer, and pictures.
+  - DeepSeek-V4.1-Flash: one card; drafting with its DSpark layer (off); pictures through the vision tower its pack
+    carries. Tensor parallel, several cards and the RAM/SSD expert store are refused by name.
+  - GLM-5.3-Flash: drafting and pictures through its own vision tower.
+  - Hy4-Flash: drafting with its MTP layer (off until measured on a card).
+  - MiniMax-M3.1-Flash: the CPU lane, pictures and the DSpark drafter; on several cards its stages run at once, on by
+    default.
+- **Ling reads pictures.** The setup downloaded the vision file and the engine loaded it, but the server refused every
+  picture in all versions so far; on the model host they work - a picture split over two read calls, or a read stopped
+  inside one, keeps the chat's positions.
+
+Four new settings for Pascal cards (compute capability 6.x; only the Tesla P40 is measured), all off by default
+and bit for bit the same results, thanks to Bg983HjPD992:
+
+- `sm61_prompt_mmq` (#57): the prompt's Q8_0, Q6_K, Q5_K and Q4_K products (int8 MMQ) run on a Tesla P40 through
+  kernels written for this card, for the products whose shapes they cover - the same bits as `mul_mat_q`, which takes
+  the rest and anything a launch fails. Decided per card (compute 6.1 with 30 SMs). On sm_61 a file's Q8_0 dense
+  projections are such products only with `sm61_dense_mmq`; with `SAGUARO_MMQ_DP4A=1` the dp4a tiles take the product
+  first, so these kernels do not run. Decode is unchanged.
+- `sm61_hc_fp32_rows` (#59): the prompt's hyper-connection rows are written as FP32 once instead of widened before
+  each of the two products that read them - the same bits, one conversion launch less. It takes a buffer (8192 rows
+  of Qwen4-35B-A3B: 256 MiB a card) and stands down where the expert cache does not hold every expert of its
+  layers. The model host takes it too, after the prompt paths are up.
+- `sm61_batch_gdn` (#60): a decode window of 2 to 8 `--batch` slots runs its GatedDeltaNet convolution, recurrence
+  and commit in one launch for all the slots. Needs `gdn_p40`.
+- `sm61_batch_attn` (#61): the same window's block scores, K/V fetch and attention run in one launch each for all
+  its rows. Needs `attn_p40`, `scores_p40` and int8 K/V.
+
+Each of these, with `prefill_mmq_skip`, `sm61_dense_mmq` and `sm61_dense_mmq_skip` and `--vram-elastic`, now says at
+the load what it took or why it did not - `ACTIVE` or the reason - when it is on, and is silent when off.
+
+Three switches, all off until measured:
+
+- `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
+  as `saguaro-qfn` feeds waiting reads with the running ones.
+- `SAGUARO_HOST_POINTS`: Glimmer and NemoChonk declare a restore point every 16,384 tokens of a read, as Qwen's
+  does, so a long chat's edited turn can go back to its point instead of reading from the start.
+- `SAGUARO_READ_STOP_LAYER`: a cancelled long prompt read stops between two layers of its chunk instead of at the
+  chunk's end - before, the chunk ran to its end first (4.6 s on two and four Tesla T4s, 3.1 s on an RX 9070 XT;
+  `saguaro-qfn` stops in 2.5 s).
+
+Faster:
+
+- **Inkling's expert cache fills the card on the model host.** The plan took the largest expert for every cache slot -
+  it booked 15.8 GiB for 9.5 GiB of experts on a Tesla P40 and left the rest of the card unused. It sizes the slots by
+  the average expert now, and the cache fills the card.
+- **Qwen on the model host honours the config's `--spec`.** Before, every machine drafted 3 for a chat alone whatever
+  the config said. The setup's 3 leaves room for three drafts, as in 1.4.3, and the step takes fewer when they do not
+  pay (on a Tesla P40 with a chat alone: 5-10 % slower without it; on T4 pairs: level).
+
+The model host's ported models, measured against their old engines on Tesla T4s:
+
+- Ling-3.2-air: level on one card (38-41 against 37-40 tokens/s over four prompts), and a chat beside an 18K read
+  keeps 17 tokens/s where `saguaro-ling` kept 8.4.
+- MiniMax-M3.1-Flash: one chat 5.8-5.9 tokens/s against `saguaro-mm3`'s 4.4-4.7, and a fresh 6K read 32 s against
+  35 s (two Tesla T4s).
+- Inkling 2: with `saguaro-ik2` within a few per cent (40-44 against 42-43 tokens/s on one card, 70 against 72 on a
+  pair), and several chats sharing one step with the experts in RAM - on by default - answer 20.7 tokens/s each on
+  two chats, where one after another gave 17.1.
+
+Fixed:
 
 - **Inkling and Ling with experts outside the card's memory: a few experts could be wrong, without an error**
   (up to 39 of 2,289 with Inkling, 106 of 6,641 with Ling in our checks; 1.3.12 to 1.4.3). Fixed.
 - **Inkling with pictures starts again:** once the picture reader's memory had been measured, the server passed the
   engine an option only Qwen's knows, and the engine ended at its start (1.4.0 to 1.4.3).
-- **Ling reads pictures.** The setup downloaded the vision file and the engine loaded it, but the server refused every
-  picture in all versions so far; on the model host they work.
 - **Three or more chats that the card had no memory for no longer wait for each other for ever, without an error.**
   A read refused for card memory now parks one idle chat to make room and tries the rest again; before, three or more
   chats could wait for ever.
 - **Glimmer: after a card fails, the chats go on from their last kept state** - the answer so far included - instead
   of the session ending; a fault before a chat's first token re-reads the chat from the start. The other families
   still end the session, as before.
-- Mac: a command buffer macOS ended no longer ends the session: the runtime takes work again, Glimmer drops the
-  read's threads and the steps in its lanes, and its drafter drafts again when the device was what failed it. A
-  drafter that failed stays off until the next load, said once, and a device error fails the step instead of ending
-  the program. A fault in Saguaro itself still ends the session.
 - A card that fails while a chat gets its memory now ends the session, on CUDA and HIP too; before it looked like a
   shortage (the chat waited for good) or like one chat's error, and every later chat got the same.
 - **The model host takes the same sampling defaults as `saguaro-qfn`:** a request that names no `top_p` is no longer
   cut at 0.95, a `min_p` above 1 is limited to 1, and a `penalty_last_n` outside 0 to 4,096 is limited to those
   values; a `penalty_last_n` of -1 - the whole context - now counts over the whole context instead of the last 64
   tokens. The same request answered differently on the two engines; it no longer does.
+- **Qwen on the model host no longer reads the last answer again on the next turn.** Its driver remembers the tokens
+  of a finished answer, as `saguaro-qfn`'s does, so a client that sends the reply back without its thinking goes on
+  where the chat stands; 1.4.3 on Linux read every last answer again.
 - A refused picture file now reaches the page like every refusal, and a host that ends before its hello says why
-  there; on a Mac the model host refuses a picture file in plain words. A video sent to a model without its picture
-  file is told that, not that pictures work.
+  there. A video sent to a model without its picture file is told that, not that pictures work.
 - The picture readers: with `--gpu` and no GPU device, one plain line says pictures are read on the CPU instead of
   the loader's ERROR lines, and the CPU reader no longer initialises the GPU backends (0.4 to 0.7 GB of VRAM it
   would have taken).
 - The Models page's switch line names the model loaded before and the one it switches to (before, it named the
   target twice). The start banner names the engine that runs - a Qwen config the model host serves is
-  `saguaro-model`'s, not `saguaro-qfn`'s. A HIP build takes `--gpus 0` as `--gpu 0` does.
+  `saguaro-model`'s, not `saguaro-qfn`'s.
 - Cancelling `--update` now leaves the install as it was: every config the run already updated goes back, not only
   the one that was refused.
+- Qwen on `saguaro-qfn`: a chat read back from its session file now saves only what is new; before, the first save
+  after the read copied the whole conversation again on the serve thread - 4 s for 500K tokens, every slot stopped -
+  though the file already held it. (#58, thanks to StrikeDeader)
 
 The model host's saved chats:
 
@@ -64,30 +137,26 @@ The model host's saved chats:
   and ends once nothing was written for 20 s, says the time still left every 10 s, and its last line names the
   chats saved, already current and left, with why.
 
-Three new settings for Pascal cards (compute capability 6.x; only the Tesla P40 is measured), all off by default
-and bit for bit the same results, thanks to Bg983HjPD992:
+For AMD:
 
-- `sm61_hc_fp32_rows` (#59): the prompt's hyper-connection rows are written as FP32 once instead of widened before
-  each of the two products that read them - the same bits, one conversion launch less. It takes a buffer (8192 rows
-  of Qwen4-35B-A3B: 256 MiB a card) and stands down where the expert cache does not hold every expert of its
-  layers. The model host takes it too, after the prompt paths are up.
-- `sm61_batch_gdn` (#60): a decode window of 2 to 8 `--batch` slots runs its GatedDeltaNet convolution, recurrence
-  and commit in one launch for all the slots. Needs `gdn_p40`.
-- `sm61_batch_attn` (#61): the same window's block scores, K/V fetch and attention run in one launch each for all
-  its rows. Needs `attn_p40`, `scores_p40` and int8 K/V.
+- **Ling on the model host takes the setup's `--ram-cap-gib`.** The setup's Ling RAM question - how much RAM Saguaro
+  may use - writes `--ram-cap-gib` into the config; the model host had no key for it and refused the config, so a
+  config that answered the question on an AMD card could not start there. The host takes the cap now: the plan gives
+  the experts what the room leaves, never more than the cap, and reads the rest from the drive - as `saguaro-ling`
+  does.
+- A HIP build takes `--gpus 0` as `--gpu 0` does.
 
-Each of these, with `prefill_mmq_skip`, `sm61_dense_mmq`, `sm61_dense_mmq_skip` and `--vram-elastic`, now says at
-the load what it took or why it did not - `ACTIVE` or the reason - when it is on, and is silent when off.
+For Macs:
 
-Three switches, all off until measured:
+- Mac: a command buffer macOS ended no longer ends the session: the runtime takes work again, Glimmer drops the
+  read's threads and the steps in its lanes, and its drafter drafts again when the device was what failed it. A
+  drafter that failed stays off until the next load, said once, and a device error fails the step instead of ending
+  the program. A fault in Saguaro itself still ends the session.
+- On a Mac the model host refuses a picture file in plain words.
 
-- `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
-  as `saguaro-qfn` feeds waiting reads with the running ones.
-- `SAGUARO_HOST_POINTS`: Glimmer and NemoChonk declare a restore point every 16,384 tokens of a read, as Qwen's
-  does, so a long chat's edited turn can go back to its point instead of reading from the start.
-- `SAGUARO_READ_STOP_LAYER`: a cancelled long prompt read stops between two layers of its chunk instead of at the
-  chunk's end - before, the chunk ran to its end first (4.6 s on two and four Tesla T4s, 3.1 s on an RX 9070 XT;
-  `saguaro-qfn` stops in 2.5 s).
+For contributors:
+
+- The AMD syntax check (`tools/hip_syntax_check.py`) covers the six families the model host can carry.
 
 ### Saguaro 1.4.3-rc1 (prerelease)
 
