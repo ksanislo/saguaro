@@ -246,6 +246,16 @@ Status Ds4Model::bind(const BindInput& in) {
                          "conversations and the logits; %s, no pictures yet\n",
                  o.seqs, (long long) o.max_context, (double) o.host_state_bytes / (1 << 20),
                  o.dspark ? "the DSpark drafter" : "no drafter");
+    // (host-options-audit-144 step 4) what the CPU lane runs, at the load: the routed experts the card does not hold
+    // are its work (Options::cpu_threads stays 0 here - the engine's own rule, as the old program's default), and
+    // with none of them off the card the lane has nothing to run; one plain line says so and why
+    const maya::ds4::Model::Tiers tiers = p.engine.tiers();
+    if (tiers.cpu == 0)
+        std::fprintf(stderr, "[ds4] the CPU lane has no work: every routed expert is on the card\n");
+    else
+        std::fprintf(stderr, "[ds4] the CPU lane: %d routed experts off the card (%.1f GB), computed on the host's "
+                             "cores\n",
+                     tiers.cpu, tiers.cpu_blob * (double) tiers.cpu);
     return {};
 }
 
