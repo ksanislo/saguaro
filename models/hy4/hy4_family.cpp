@@ -227,10 +227,15 @@ Status Hy4Family::prefill(const SeqView& row, std::span<const int32_t> chunk, Re
     const Status ran = run_row(*p_->engine, p_->shape, row, chunk, out, dev, p_->stop,
                                t ? t->data() : nullptr, t ? (int64_t) t->size() : 0, mark);
     if (!ran.ok) return ran;
-    std::vector<int32_t>& tb = p_->book.tokens_of(row.conv);
-    tb.insert(tb.end(), chunk.begin(), chunk.end());
-    if ((int64_t) chunk.size() > p_->engine->draft_max() + 1)
-        p_->book.put_mark(row, std::max(mark, row.pos + (int64_t) chunk.size()));
+    // (review N1) only where the drafter is present: with drafting off the book keeps no tokens and the mark is
+    // never written, so the OFF path is byte-identical in state as well as in output (the reads above are inert
+    // there - an empty book gives no tokens and the Store's mark stays 0, which bind_state forces to 0 anyway)
+    if (p_->drafter) {
+        std::vector<int32_t>& tb = p_->book.tokens_of(row.conv);
+        tb.insert(tb.end(), chunk.begin(), chunk.end());
+        if ((int64_t) chunk.size() > p_->engine->draft_max() + 1)
+            p_->book.put_mark(row, std::max(mark, row.pos + (int64_t) chunk.size()));
+    }
     return {};
 #else
     (void) row, (void) chunk, (void) ctx;
