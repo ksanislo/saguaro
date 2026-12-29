@@ -14,6 +14,7 @@
 namespace MTL {
 class Device;
 class ComputePipelineState;
+class Buffer;
 }  // namespace MTL
 
 namespace strata::gpu::metal {
@@ -23,6 +24,15 @@ MTL::Device* device();
 /// Compile MSL source at run time (the Command Line Tools have no offline `metal` compiler) and return the pipeline
 /// of `function`.  Cached by (source name, function name); nullptr and `err` on failure.
 MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err);
+
+/// The allocation an address of ours lies in (malloc_device's or the host's): its buffer, the offset there, what is left of it
+/// from there on and the CPU's address of the same byte.  buf null: none of ours.
+struct Place {
+    MTL::Buffer* buf = nullptr;
+    size_t off = 0, left = 0;
+    uint8_t* cpu = nullptr;
+};
+Place locate(const void* p);
 
 struct Grid {
     uint32_t x = 1, y = 1, z = 1;

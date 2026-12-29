@@ -118,9 +118,14 @@ public:
     virtual bool window_commit(void* w, int n_keep, std::string& err) = 0;
     virtual bool window_copy_logits(void* w, int t, float* host) = 0;
     virtual const float* window_logits_row(void* w, int t) = 0;
-    virtual bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos,
+    // `key`: the window's name for its commit; several windows may wait for theirs
+    virtual bool window_run_rows(void* w, int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos,
                                  int32_t* out, std::string& err) = 0;
-    virtual bool window_commit_rows(void* w, const int* keep, std::string& err) = 0;
+    virtual bool window_commit_rows(void* w, int key, const int* keep, std::string& err) = 0;
+    // The model host: `ss`'s slot works on the memory `ss` points at, `cells` cells of it.  `fresh`: another state stands
+    // there than the slot last saw; `clear`: a new sequence, the state is zeroed.  settle: the memory holds the whole state.
+    virtual bool window_slot_adopt(void* /*w*/, SessionState& /*ss*/, int64_t /*cells*/, bool /*fresh*/, bool /*clear*/, std::string& /*err*/) { return true; }
+    virtual bool window_slot_settle(void* /*w*/, const SessionState& /*ss*/, std::string& /*err*/) { return true; }
 
     // -- the prompt read (prefill.cpp: window_ensure, prompt_chunk_planned, prompt_run) --
     virtual bool window_ensure(const ModelGeometry& g, SessionState& ss, int64_t max_cells, std::string& err) = 0;
@@ -133,9 +138,13 @@ public:
     // -- the MTP drafter (mtp.cpp: mtp_kv_register/load/prefill/draft) --
     virtual void mtp_kv_register(const QsaState* st, const SessionState* owner) = 0;
     virtual bool mtp_load(const std::string& rt_dir, int max_t, std::string& err) = 0;
-    virtual bool mtp_prefill(const QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+    // The model host: the draft layer's K/V is the memory `kv` points at, `cells` cells; `rows` are the last layer's its
+    // drafter reads (elsewhere null: the window's own).  window_rows: where a batch window leaves them, for the host's copy.
+    virtual bool mtp_point(const QsaState* /*kv*/, int64_t /*cells*/, std::string& /*err*/) { return true; }
+    virtual const float* window_rows(void* /*w*/) { return nullptr; }
+    virtual bool mtp_prefill(const QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                              std::string& err) = 0;
-    virtual bool mtp_draft(const QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+    virtual bool mtp_draft(const QsaState* kv, const float* rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
                            int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err) = 0;
 
     // -- the conversation checkpoints (conversation_state.cpp: window_checkpoint_check/save/restore/sizes) --

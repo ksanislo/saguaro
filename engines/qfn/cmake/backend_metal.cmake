@@ -78,7 +78,9 @@ foreach(src ${SAGUARO_METAL_TESTS})
 endforeach()
 enable_testing()
 target_include_directories(big_block_test PRIVATE ${SAGUARO_ROOT}/include)
-add_test(NAME big_block_test COMMAND big_block_test)
+if(NOT SAGUARO_QFN_IN_PARENT)   # (the top project's test run does not build this tree's programs)
+  add_test(NAME big_block_test COMMAND big_block_test)
+endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------
 set(METAL_CPP_DIR "" CACHE PATH "metal-cpp headers (https://developer.apple.com/metal/cpp/), e.g. metal-cpp_26")
@@ -91,36 +93,48 @@ endif()
 # (runtime/mem/src/backend_cuda.cpp, ARCH 14: "CUDA and HIP from one source"), compiled here under
 # metal_compat (ARCH 17.1: "mem:: gets a Metal backend under that shim"): every cudaX name resolves
 # through metal_compat to strata::gpu's Metal implementation.
-add_library(strata_gpu_metal STATIC metal/src/gpu/runtime.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem/src/backend_cuda.cpp)
-target_include_directories(strata_gpu_metal BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/metal/include/metal_compat
-                           ${CMAKE_CURRENT_SOURCE_DIR}/metal/include ${SAGUARO_ROOT}/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem)   # MU-5: platform/mac/mac_memory.hpp
-target_include_directories(strata_gpu_metal SYSTEM PUBLIC ${METAL_CPP_DIR})
-target_compile_definitions(strata_gpu_metal PUBLIC SAGUARO_GPU_METAL=1)
-target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+if(TARGET maya_metal_runtime)   # (inside the top project: its one runtime - two would each have a device and a table of buffers)
+  add_library(strata_gpu_metal INTERFACE)
+  target_link_libraries(strata_gpu_metal INTERFACE maya_metal_runtime)
+  target_include_directories(strata_gpu_metal INTERFACE ${SAGUARO_ROOT}/include)
+else()
+  add_library(strata_gpu_metal STATIC metal/src/gpu/runtime.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(strata_gpu_metal BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/metal/include/metal_compat
+                             ${CMAKE_CURRENT_SOURCE_DIR}/metal/include ${SAGUARO_ROOT}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem)   # MU-5: platform/mac/mac_memory.hpp
+  target_include_directories(strata_gpu_metal SYSTEM PUBLIC ${METAL_CPP_DIR})
+  target_compile_definitions(strata_gpu_metal PUBLIC SAGUARO_GPU_METAL=1)
+  target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+endif()
 
 add_library(strata_core_metal STATIC ${SAGUARO_ROOT}/src/core/graph.cpp)
 target_link_libraries(strata_core_metal PUBLIC strata_gpu_metal)
 add_executable(runtime_hello metal/tests/runtime_hello.cpp)
 target_link_libraries(runtime_hello PRIVATE strata_core_metal)
-add_test(NAME runtime_hello COMMAND runtime_hello)
-add_test(NAME runtime_hello_fault COMMAND runtime_hello fault)
-add_test(NAME runtime_hello_fault_silent COMMAND runtime_hello fault silent)
+if(NOT SAGUARO_QFN_IN_PARENT)
+  add_test(NAME runtime_hello COMMAND runtime_hello)
+  add_test(NAME runtime_hello_fault COMMAND runtime_hello fault)
+  add_test(NAME runtime_hello_fault_silent COMMAND runtime_hello fault silent)
+endif()
 # the host sampler the engine picks sampled / penalised / biased tokens with (include/saguaro_qfn/kernels/host_sampler.hpp)
 # against the kernels' mirror (CPU, header-only).  runtime/sample/include: host_sampler.hpp reads the sampler
 # chain header, which since p8-one-sampler aliases the runtime's one sampler (saguaro::sample).
 add_executable(host_sampler_test ${SAGUARO_ROOT}/tests/core/host_sampler_test.cpp)
 target_include_directories(host_sampler_test PRIVATE ${SAGUARO_ROOT}/include
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/sample/include)
-add_test(NAME host_sampler_test COMMAND host_sampler_test)
+if(NOT SAGUARO_QFN_IN_PARENT)
+  add_test(NAME host_sampler_test COMMAND host_sampler_test)
+endif()
 # batch-logit-bias: a batch slot's logit_bias (the slot key's bound and ids, the redraw decision, the bias's order;
 # CPU, header-only) - metal_sample_rows applies it through the same RowSampler
 add_executable(slot_logit_bias_test ${SAGUARO_ROOT}/tests/core/slot_logit_bias_test.cpp)
 target_include_directories(slot_logit_bias_test PRIVATE ${SAGUARO_ROOT}/include
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/sample/include)
-add_test(NAME slot_logit_bias_test COMMAND slot_logit_bias_test)
+if(NOT SAGUARO_QFN_IN_PARENT)
+  add_test(NAME slot_logit_bias_test COMMAND slot_logit_bias_test)
+endif()
 
 # The engine: ggml (the native expert formats' type traits and ggml-cpu) from a llama.cpp checkout at the commit the
 # PC build pins (CMakeLists.txt: 3cf03257).
@@ -140,7 +154,9 @@ set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(${SAGUARO_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+if(NOT TARGET ggml-base)
+  add_subdirectory(${SAGUARO_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+endif()
 
 # MU-8: the engine's host sources are engines/qfn's one list (cmake/qfn_host_sources.cmake, included above the
 # SAGUARO_BACKEND hook) - the shared hosts, the Metal step's seat (step_metal.cpp: MU-6a's MetalStep, which wires
@@ -238,3 +254,15 @@ target_include_directories(strata PRIVATE "${SAGUARO_ROOT}/../../runtime/conv/in
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host)
 set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # Saguaro: the program's name, as the CUDA / HIP
                                                                     # build's (the target keeps Strata's)
+
+# the engine for the model host (SAGUARO_QFN_HOST), as the CUDA / HIP build's: the program's sources without main()
+if(SAGUARO_QFN_HOST AND SAGUARO_QFN_IN_PARENT)
+  set(_qfn_host_sources ${SAGUARO_QFN_SRC_PROGRAM} ${SAGUARO_QFN_SRC_PROGRAM_METAL})
+  list(REMOVE_ITEM _qfn_host_sources src/program/generate.cpp)
+  add_library(saguaro_qfn_host STATIC EXCLUDE_FROM_ALL ../../models/qfn/qfn_host_engine.cpp ../../models/qfn/qfn_draft.cpp
+    ../../models/qfn/qfn_shared_experts.cpp ../../models/qfn/qfn_expert_host.cpp ${_qfn_host_sources})
+  target_compile_definitions(saguaro_qfn_host PRIVATE SAGUARO_QFN_HOST_ENGINE=1)
+  get_target_property(_qfn_program_dirs strata INCLUDE_DIRECTORIES)
+  target_include_directories(saguaro_qfn_host PRIVATE ${_qfn_program_dirs})
+  target_link_libraries(saguaro_qfn_host PUBLIC strata_metal_kernels strata_metal_host saguaro_experts_tier)
+endif()

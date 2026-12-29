@@ -1,5 +1,6 @@
 // models/qfn/qfn_draft.cpp - the seats' MTP drafters (qfn_draft.hpp).
 #include "qfn_draft.hpp"
+#include "card_room.hpp"
 #include "qfn_faults.hpp"
 #include "qfn_lookup.hpp"
 #include "qfn_step.hpp"
@@ -128,7 +129,7 @@ struct SeatDrafts::Impl {
         idle_ms += ms_from(t0);
         if (cudaMemcpyAsync(s.rows, rows, bytes, cudaMemcpyDeviceToDevice, s.d->stream()) != cudaSuccess ||
             cudaEventRecord(s.copied, s.d->stream()) != cudaSuccess ||
-            (after != nullptr ? cudaStreamWaitEvent(after, s.copied, 0) : cudaEventSynchronize(s.copied)) != cudaSuccess) {
+            (after != nullptr && !kWorksOnCopies ? cudaStreamWaitEvent(after, s.copied, 0) : cudaEventSynchronize(s.copied)) != cudaSuccess) {
             (void) cudaGetLastError();
             return err = "the drafter's copy of the window's rows failed", false;
         }
@@ -226,7 +227,10 @@ uint64_t SeatDrafts::bytes() const {
 }
 
 int SeatDrafts::max_drafts() const { return p_ ? std::max({p_->alone, p_->beside, p_->text ? p_->text->most() : 0}) : 0; }
-int SeatDrafts::max_drafts_beside() const { return p_ ? std::max(p_->alone, p_->beside) : 0; }
+int SeatDrafts::max_drafts_beside() const {
+    if (!p_) return 0;
+    return std::max(p_->alone, p_->beside);
+}
 
 bool SeatDrafts::sizes_alone() const { return p_ && p_->text != nullptr; }
 

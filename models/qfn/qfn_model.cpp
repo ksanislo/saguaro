@@ -156,6 +156,7 @@ std::string QfnModel::bound_layout() const { return p_->layout; }
 int QfnModel::read_chunk() const { return p_->engine ? (int) p_->engine->read_chunk() : 0; }
 int64_t QfnModel::lone_read() const { return p_->engine ? p_->engine->lone_read() : 0; }
 double QfnModel::read_turn_ms() const { return p_->engine ? p_->engine->read_turn_ms() : 0; }
+int64_t QfnModel::read_turn_least() const { return p_->engine ? p_->engine->read_turn_least() : 1024; }
 
 bool QfnModel::reads_beside() const { return p_->engine && p_->engine->reads_beside(); }
 
@@ -229,6 +230,7 @@ void QfnModel::side_thread() const {
 void QfnModel::quiet() {
     if (p_->engine) p_->engine->quiet();
 }
+double QfnModel::turn(const IdleChats& chats) { return p_->engine ? p_->engine->turn(chats) : -1; }
 int64_t QfnModel::progress() const { return p_->engine ? p_->engine->progress() : -1; }
 void QfnModel::stalled() {
     if (p_->engine) p_->engine->stalled();

@@ -82,14 +82,14 @@ const float* CudaStep::window_logits_row(void* /*w*/, int /*t*/) {
     // shared code the copy, as verify.cpp's CUDA arms do.
     return nullptr;
 }
-bool CudaStep::window_run_rows(void* /*w*/, const int* /*slot*/, int /*S*/, const int32_t* /*tokens*/,
+bool CudaStep::window_run_rows(void* /*w*/, int /*key*/, const int* /*slot*/, int /*S*/, const int32_t* /*tokens*/,
                                const int64_t* /*pos*/, int32_t* /*out*/, std::string& err) {
     // SEAT: the batch windows (one row per slot) are the host's own graph set (verify.cpp's batch paths), not a
     // Verifier method - the seam's signature carries the slots and positions the host's batch binding owns.
     err = kSeat;
     return false;
 }
-bool CudaStep::window_commit_rows(void* /*w*/, const int* /*keep*/, std::string& err) {
+bool CudaStep::window_commit_rows(void* /*w*/, int /*key*/, const int* /*keep*/, std::string& err) {
     err = kSeat;   // as window_commit: the batch windows' commit is the host's own
     return false;
 }
@@ -122,14 +122,14 @@ bool CudaStep::mtp_load(const std::string& /*rt_dir*/, int /*max_t*/, std::strin
     err = kSeat;
     return false;
 }
-bool CudaStep::mtp_prefill(const QsaState* /*kv*/, const int32_t* /*next_tokens*/, int64_t /*n*/, int64_t /*cell0*/,
+bool CudaStep::mtp_prefill(const QsaState* /*kv*/, const float* /*rows*/, const int32_t* /*next_tokens*/, int64_t /*n*/, int64_t /*cell0*/,
                            std::string& err) {
     // SEAT: MtpDrafter::prefill takes the residual rows (R_rows) beside the tokens (mtp.hpp); the seam's
     // (QsaState*, tokens) pair is the window's shape, not the drafter's.
     err = kSeat;
     return false;
 }
-bool CudaStep::mtp_draft(const QsaState* /*kv*/, int /*T*/, const int32_t* /*tokens*/, int64_t /*p*/, int /*a*/,
+bool CudaStep::mtp_draft(const QsaState* /*kv*/, const float* /*rows*/, int /*T*/, const int32_t* /*tokens*/, int64_t /*p*/, int /*a*/,
                          int /*max_steps*/, int32_t* /*drafts*/, float* /*probs*/, float /*min_p*/,
                          int* /*n_drafts*/, std::string& err) {
     err = kSeat;   // as mtp_prefill: MtpDrafter::draft/draft_launch's shape differs from the seam's

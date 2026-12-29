@@ -22,6 +22,8 @@
 #include "platform/mac_facts.hpp"   // MU-5: the arena-budget rule, moved here from engine/arena_budget.h (runtime/mem/platform/)
 #include "ctx_check.h"   // metal-ctx-check-1311: the load-time context check's pure arithmetic
 #include "stream.h"
+#include "host_slot.hpp"
+#include "open_windows.hpp"
 #include "qsa_tail.hpp"
 #include "kv_grow.hpp"   // PERF-9 on the Mac: the K/V growth on the mem thread, its pure half
 #include "saguaro/mem/mem_worker.hpp"   // (the mem thread: MemWorker)
@@ -34,6 +36,7 @@
 #include "saguaro_qfn/core/mem_route.hpp"   // MU-1: the process Ledger the mtl_rt route records into
 #include "saguaro/mem/reconcile.hpp"   // MU-1 (the P3 exit): the footprint reconcile the engine reports
 #include "saguaro_qfn/core/session.hpp"
+#include "saguaro_qfn/gpu/metal.hpp"   // (locate: the model host's memory)
 #include "saguaro_qfn/kernels/ngram.hpp"
 #include "saguaro_qfn/kernels/mrope.hpp"
 #include "saguaro_qfn/kernels/cpu/hadamard.hpp"
@@ -149,6 +152,16 @@ const float* const* g_embd_rows = nullptr;
 const int32_t* g_mrope_host = nullptr;
 const int32_t* g_mrope_dev = nullptr;
 
+// `bytes` at an address of the device runtime's, as this layer binds them; false: not its memory, or less of it.
+bool host_mem_view(mtl::Buffer& b, const void* p, size_t bytes) {
+    const strata::gpu::metal::Place q = strata::gpu::metal::locate(p);
+    if (q.buf == nullptr || q.left < bytes) return false;
+    b = {};
+    b.handle = q.buf, b.ptr = q.cpu, b.bytes = bytes, b.at = q.off;
+    b.owner = saguaro::mem::Owner::kv;
+    return true;
+}
+
 class Window {
     struct Slot;
 public:
@@ -158,8 +171,9 @@ public:
     bool commit(int n_keep, std::string& err);
     // --batch: a window of rows from several slots (`slot[t]`: row t's batch slot, a slot's rows consecutive, one row
     // a slot: each keeps its row), and the commit of their rows (the PLE history, the n-gram's last tokens)
-    bool run_rows(const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
-    bool commit_rows(const int* keep, std::string& err);
+    // `key`: the window's name for its commit_rows; several may wait for theirs
+    bool run_rows(int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
+    bool commit_rows(int key, const int* keep, std::string& err);
     bool finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0);
     bool copy_logits(int t, float* host) const;
     // row t of the last window's head logits (a batch window's rows too), in place - the host sampler reads them
@@ -222,6 +236,8 @@ public:
         return x != nullptr;
     }
     bool add_slots(const std::vector<strata::core::SessionState*>& ss, std::string& err);
+    bool slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err);
+    bool slot_settle(const strata::core::SessionState& ss) { Slot* const x = slot_of(&ss); return x == nullptr || slot_settle(x); }
     // a call on `ss`'s slot (slot 0 when ss is null), the slot before it back after
     class Use {
     public:
@@ -245,7 +261,7 @@ public:
     bool kv_short(int64_t want, std::string& why);   // this slot's K/V grown to `want` cells: should an idle one give way?
     uint64_t kv_taken() const { return kv_taken_.load(std::memory_order_relaxed); }
     std::atomic<uint64_t> kv_taken_{0};   // the slots' K/V shrunk to the conversation that took them (kv_fit)
-    bool kv_holds() const { return s_->cap > std::min<int64_t>(max_cells_, kKvFirst); }   // more than the first capacity
+    bool kv_holds() const { return !s_->hosted && s_->cap > std::min<int64_t>(max_cells_, kKvFirst); }   // more than the first capacity
     uint64_t kv_give();            // this slot's K/V back to its first capacity, no cell kept (the bytes freed)
     void kv_take(int64_t cells);   // this slot takes another conversation of `cells` cells: its K/V trimmed to it
     saguaro::mem::ArenaMem kv_mem() const;
@@ -263,6 +279,7 @@ public:
     uint64_t arena_grow(uint64_t room);   // the arena grows back within room (pressure_regrow_fits bounds it)
     uint64_t arena_used() const { return st_ ? st_->arena_used_bytes() : 0; }
     uint64_t unified_free() const;   // the room under the footprint cap (the unified Broker's free bytes, D-046)
+    double gpu_at() const { return gpu_at_ms_; }
     uint64_t arena_given() const { return st_ ? st_->given_bytes() : 0; }   // MU-2: what the arena has given back
     uint64_t regrow_room() const;    // MU-2: what a regrow may take now (the cap less the footprint and the n-gram reserve)
     // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`; step: 0 decode, 1 prefill,
@@ -275,9 +292,14 @@ public:
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
     // `kv`: the drafter whose round this is (MtpDrafter::kv_state) - the slot its K/V and its rows belong to
-    bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+    bool mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err);
+    const float* rows_now() const { return (mpsrc_ ? mpsrc_ : mtp_src_ ? mtp_src_ : &R_)->as<float>(); }   // the last layer's, of what ran last
+    const float* batch_rows() const { return R_.as<float>(); }   // a batch window's, wherever a prompt chunk before it left its own
+    const float* chunk_rows() const { return s_->hosted ? rows_now() : nullptr; }   // (on_chunk's: the model host keeps some)
+    // rows: the model host's (its slots' drafters); else read where the window left them
+    bool mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                      std::string& err);
-    bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+    bool mtp_draft(const strata::core::QsaState* kv, const float* rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
                    int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
     // the host drafter's K/V state (MtpDrafter::kv_state) per slot: mtp_kv_of_[i] is the state the drafter of
@@ -292,10 +314,10 @@ public:
     // state to the slot whose session owns it.  A state whose session no slot holds is dropped - its conversation left)
     void mtp_kv_bind(const std::vector<std::pair<const strata::core::QsaState*, const strata::core::SessionState*>>& reg) {
         mtp_kv_reg_ = reg;
-        mtp_kv_of_.assign((size_t) kMaxSlots, nullptr);
+        mtp_kv_of_.assign((size_t) max_slots_, nullptr);
         for (const auto& so : mtp_kv_reg_) {
             const int i = slot_ix_of(slot_of(so.second));
-            if (i >= 0 && i < kMaxSlots) mtp_kv_of_[(size_t) i] = so.first;
+            if (i >= 0 && i < max_slots_) mtp_kv_of_[(size_t) i] = so.first;
         }
     }
     // the prompt through mac-kern's prompt kernels (prompt_chain.inc)
@@ -389,14 +411,24 @@ private:
         int pend_fold = 0;       // commit(n)'s GDN fold, run at the start of the slot's next window
         int pend_fold_hp = -1;   // the history parity pend_fold reads (-1: commit()'s, 1 - hp; run_rows' own, hp)
         int64_t fold_row0 = 0;   // where pend_fold's rows start in qkvL_ / alL_ / beL_ / zL_ (a batch group's row0)
+        int fold_area = kLiveRows;   // ... or in these of aside_, when another window ran before the verdict
         int64_t mtp_row0 = 0;    // where this slot's rows start in R_ (its last batch window's group; 0 alone)
         int64_t cap = 0, used = 0, shrink_to = -1;
         bool taken = false;   // shrink_to is kv_take's (another conversation takes the slot), not kv_room's
+        // the model host's (host_slot.hpp): kq .. pooled, gst and pleHist are views on its memory, `cap` cells of it
+        bool hosted = false;
+        bool ahead = false;   // the working copies are ahead of that memory
+        uint8_t* gdn = nullptr;
+        std::vector<uint8_t*> ptail, pdead;
     };
     std::vector<std::unique_ptr<Slot>> slots_;
     Slot* s_ = nullptr;
     Slot* slot_alloc(strata::core::SessionState* ss);
     static constexpr int kMaxSlots = 4;
+    int max_slots_ = kMaxSlots;   // (the model host's seats may be more: add_slots)
+    bool slot_settle(Slot* x);
+    void tables_fit();            // the tables the slots share, at the largest one's cells
+    bool hosted_fits(int64_t cells, std::string& err) const;
     int slot_ix() const {
         for (size_t i = 0; i < slots_.size(); ++i)
             if (slots_[i].get() == s_) return (int) i;
@@ -464,7 +496,7 @@ private:
     // SAGUARO_METAL_KPROF=T (test tooling): once, after the 20th cached window of T tokens with the head, the GPU time
     // of each kernel class alone (the window's own dispatches of that pipeline + weight role, run by themselves)
     void kprof(const std::vector<mtl::Dispatch>& ds, int Tn);
-    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0 = 0);
+    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0 = 0, int area = kLiveRows);
     // the encoded window per (slot, T, head, hp): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
         std::vector<mtl::Dispatch> ds;
@@ -475,7 +507,10 @@ private:
     std::map<int, Cached> wcache_;
     std::map<std::string, Cached> bcache_;      // batch windows by their groups' (slot, rows, hp, selection)
     std::vector<Slot*> bslot_;                  // --batch slot b's state (add_slots)
-    std::vector<Grp> last_groups_;              // the last batch window's groups (commit_rows)
+    OpenWindows<Grp> open_;                     // the batch windows without a verdict yet (commit_rows)
+    struct Aside { mtl::Buffer qkv, al, be, z, norm; };
+    std::vector<Aside> aside_;                  // the rows of those that another window ran after
+    void put_aside();                           // after settle_folds(), before a window writes qkvL_ / alL_ / beL_ / zL_ / normW_
     void flush_fold(Slot* x);                   // a slot's pending GDN fold run now (before a batch window or a save)
     // Every slot's pending fold run now: its rows sit in qkvL_ / alL_ / beL_ / zL_, which the slots share and the next
     // window overwrites, whoever's it is.  own_too false: a solo window folds its own slot's last commit() itself.
@@ -582,6 +617,11 @@ private:
     // mvsc_ / mpooled_) are lazily backed and kv_resize takes each to its own slot's capacity as its conversation
     // grows; mtail_ / mdead_ are the draft layer's indexer tail and dead keys, small and positional
     std::vector<mtl::Buffer> mkq_, mvq_, mksc_, mvsc_, mtail_, mdead_, mpooled_;
+    std::vector<char> mown_;         // the set's cells are this window's to free
+    std::vector<int64_t> mcells_;    // the model host's cells it points at (-1: none)
+    mtl::Buffer mkeys_;              // where the host's slots write the draft layer's pooled keys, which nothing reads
+    void mtp_sets_fit();
+    bool mtp_rows(const float* rows, int n, mtl::Buffer& own, const mtl::Buffer*& at, size_t& off, std::string& err) const;
     // the draft head over a token subset (data/draft_vocab.bin, as the CUDA drafter): its rows gathered from the head
     mtl::Buffer mhead_;
     ModelTensor mhead_t_;
@@ -743,18 +783,27 @@ bool add_merged_views(ModelFile& f, std::string& err) {
 Window::Slot* Window::slot_alloc(strata::core::SessionState* ss) {
     auto x = std::make_unique<Slot>();
     x->ss = ss;
+    // a session without a state of its own (session_init's slot 3): the model host's, its memory comes with slot_adopt()
+    x->hosted = ss->gdn_state == nullptr && ss->gdn_alloc > 0;
     x->cap = std::min<int64_t>(max_cells_, kKvFirst);
     const int MAXC = (int) x->cap, MB = MAXC / 4 + 2;
     // MU-1: the K/V and the indexer's tail/dead rows are the conversation's state (Owner::kv, as vram_parts
     // always counted them); the GDN states and the PLE history stay the route's default (Owner::other)
     auto A = [&](size_t bytes, saguaro::mem::Owner owner = saguaro::mem::Owner::other) { return cx_->alloc(bytes, owner); };
-    x->pleHist = A(4 * 9 * HCD);
+    if (x->hosted) x->cap = 0;
+    else x->pleHist = A(4 * 9 * HCD);
     for (int l = 0; l < NL; ++l) {
         if (l % 4 != 3) {
-            x->gst.push_back(A(4 * 128 * HV * 128));
-            x->ghist[0].push_back(A(4 * CCH * 3));
-            x->ghist[1].push_back(A(4 * CCH * 3));
+            x->gst.push_back(x->hosted ? mtl::Buffer{} : A(gst_bytes(HV)));
+            x->ghist[0].push_back(A(hist_bytes(CCH)));
+            x->ghist[1].push_back(A(hist_bytes(CCH)));
         } else {
+            x->tail.push_back(A(tail_bytes(MAXT), saguaro::mem::Owner::kv));
+            x->dead.push_back(A(4 * 128, saguaro::mem::Owner::kv));
+            if (x->hosted) {
+                for (auto* g : {&x->kq, &x->vq, &x->ksc, &x->vsc, &x->pooled}) g->emplace_back();
+                continue;
+            }
             // the context-sized K/V, scales and pooled index rows: lazily backed (alloc_lazy), so a conversation's
             // memory follows its length rather than --max-context - every cell is written (qsa_prep) before the
             // attention or the indexer reads it, and a restore writes the cells it brings back
@@ -762,8 +811,6 @@ Window::Slot* Window::slot_alloc(strata::core::SessionState* ss) {
             x->vq.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256, saguaro::mem::Owner::kv));
             x->ksc.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4, saguaro::mem::Owner::kv));
             x->vsc.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4, saguaro::mem::Owner::kv));
-            x->tail.push_back(A(tail_bytes(MAXT), saguaro::mem::Owner::kv));
-            x->dead.push_back(A(4 * 128, saguaro::mem::Owner::kv));
             x->pooled.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128, saguaro::mem::Owner::kv));   // (kv_resize keeps these four at the capacity)
         }
     }
@@ -778,6 +825,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_ff != NFF || g.n_expert != NEXP || g.n_layers != NL) {
         err = geo::kQwen4 ? "metal window: the geometry differs from Qwen4-35B-A3B's (this build's shape)"
                           : "metal window: the geometry differs from Qwen3.8-Flash-Next's";
+        return false;
+    }
+    if (!state_shape_fits(g, HV, CCH)) {
+        err = "metal window: the model's recurrence or index has a shape this build's window does not hold";
         return false;
     }
     eps_ = 1e-6f;
@@ -1510,8 +1561,10 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     s_->mtp_row0 = 0;   // (alone, the drafter reads the window's rows from 0)
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
+    if (!hosted_fits(pos0 + Tn + 1, err)) return false;
     kv_fit(pos0, pos0 + Tn + 1);
     settle_folds(false);
+    put_aside();
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const ModelTensor& te = T("token_embd.weight");
@@ -1544,7 +1597,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         qdirty_ = false;
     }
     const int key = ((((((Tn * 2 + (head ? 1 : 0)) * 2 + s_->hp) * (MAXT + 1)) + s_->pend_fold) * 2 + (sel ? 1 : 0)) * 2 +
-                     (mrope_on() ? 1 : 0)) * kMaxSlots + slot_ix();   // (a window binds its slot's state buffers)
+                     (mrope_on() ? 1 : 0)) * 64 + slot_ix();   // (a window binds its slot's state buffers)
     mrope_sync(pos0, Tn);
     const int fold_n = s_->pend_fold;
     s_->pend_fold = 0;
@@ -1619,13 +1672,11 @@ void stream_atexit() {
 }
 }  // namespace
 
-// The arena, once the rest is allocated (the MTP layer loads after init): what the GPU working set and the RAM leave
-// with SAGUARO_METAL_KEEP_FREE_GB kept for macOS (default: 7 GB, or 15% of the RAM when that is more - the M5 Max
-// froze with an 89 GB arena and 7 GB left beside a 50 GB n-gram table read through the file cache; mac_facts.hpp);
-// SAGUARO_METAL_ARENA_GB sets it.
-bool Window::stream_arena(std::string& err) {
-    const uint64_t phys = saguaro::mem::mac_phys_bytes();
-    const double gb = 1e9;
+// The host code's device copies of the weights go once, when the load is over: every large device allocation made so far.
+// The model host asks for it at the end of its load (window_load_done): the chats' memory, allocated after, is of the same kind.
+static void give_host_copies() {
+    static bool done = false;
+    if (std::exchange(done, true)) return;
     if (!(std::getenv("SAGUARO_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("SAGUARO_METAL_KEEP_HOST_WEIGHTS")) == "1")) {
         std::vector<void*> purged;
         const uint64_t g = strata::gpu::purge_device_allocations(32u << 20, &purged);
@@ -1635,6 +1686,16 @@ bool Window::stream_arena(std::string& err) {
         std::fprintf(stderr, "strata metal stream: %.2f GB of the host code's device weight copies given back (unused by the "
                              "Metal window)\n", g / 1e9);
     }
+}
+
+// The arena, once the rest is allocated (the MTP layer loads after init): what the GPU working set and the RAM leave
+// with SAGUARO_METAL_KEEP_FREE_GB kept for macOS (default: 7 GB, or 15% of the RAM when that is more - the M5 Max
+// froze with an 89 GB arena and 7 GB left beside a 50 GB n-gram table read through the file cache; mac_facts.hpp);
+// SAGUARO_METAL_ARENA_GB sets it.
+bool Window::stream_arena(std::string& err) {
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
+    const double gb = 1e9;
+    give_host_copies();
     const double used = (double) cx_->allocated();
     // what macOS gives now without paging anything out (arena_avail: free, purgeable, the clean file cache; not other
     // programs' inactive memory, freed only by compressing or swapping it) - mac_memory.hpp's page counts, the one sampler
@@ -1872,7 +1933,22 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
     return true;
 }
 
-void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0) {
+void Window::put_aside() {
+    open_.put_aside([&](int a, int rows) {
+        if ((size_t) a >= aside_.size()) aside_.push_back({cx_->alloc(qkvL_.bytes), cx_->alloc(alL_.bytes), cx_->alloc(beL_.bytes), cx_->alloc(zL_.bytes), cx_->alloc(normW_.bytes)});
+        const Aside& to = aside_[(size_t) a];
+        const size_t L = (size_t) NGDN, R = (size_t) rows;
+        copy_layer_rows(to.qkv.ptr, qkvL_.ptr, L, MAXT, R, 4 * (size_t) CCH);
+        copy_layer_rows(to.al.ptr, alL_.ptr, L, MAXT, R, 4 * (size_t) HV);
+        copy_layer_rows(to.be.ptr, beL_.ptr, L, MAXT, R, 4 * (size_t) HV);
+        copy_layer_rows(to.z.ptr, zL_.ptr, L, MAXT, R, 4 * (size_t) ZV);
+        if (ple_on_) copy_layer_rows(to.norm.ptr, normW_.ptr, 1, MAXT, R, 4 * (size_t) HCD);
+    });
+}
+
+void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0, int area) {
+    const Aside* const from = area == kLiveRows ? nullptr : &aside_[(size_t) area];
+    const mtl::Buffer &qkv = from ? from->qkv : qkvL_, &al = from ? from->al : alL_, &be = from ? from->be : beL_, &z = from ? from->z : zL_;
     const size_t off = (size_t) row0;   // the first row to fold: a batch window's group starts at its own row0
     for (int l = 0; l < NL; ++l) {
         if (l % 4 == 3) continue;
@@ -1883,8 +1959,8 @@ void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t ro
         GdnArgs a{geo::kHK, HV, CCH, 1u, eps_, 0};
         mtl::Dispatch d;
         d.p = P(lgdn_, "gdn_step", mtl::Constants().i(2, n_keep), "gdn_step#" + std::to_string(n_keep));
-        d.args = {mtl::Arg::B(s_->gst[(size_t) gi]), mtl::Arg::B(s_->ghist[hp][(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv),
-                  mtl::Arg::B(alL_, o_ab), mtl::Arg::B(beL_, o_ab), mtl::Arg::B(zL_, o_z),
+        d.args = {mtl::Arg::B(s_->gst[(size_t) gi]), mtl::Arg::B(s_->ghist[hp][(size_t) gi]), mtl::Arg::B(qkv, o_qkv),
+                  mtl::Arg::B(al, o_ab), mtl::Arg::B(be, o_ab), mtl::Arg::B(z, o_z),
                   mtl::Arg::B(W_, T(b + "ssm_conv1d.weight").offset), mtl::Arg::B(W_, T(b + "ssm_dt.bias").offset),
                   mtl::Arg::B(W_, T(b + "ssm_a").offset), mtl::Arg::B(W_, T(b + "ssm_norm.weight").offset),
                   mtl::Arg::B(ydump_), mtl::Arg::V(a), mtl::Arg::B(s_->ghist[1 - hp][(size_t) gi])};
@@ -1899,7 +1975,7 @@ void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t ro
 bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err) {
     (void) err;
     if (s_->pend_fold > 0) flush_fold(s_);   // the last fold first: the checkpoint is the state after it
-    const size_t gs = 4 * 128 * HV * 128, hs = 4 * CCH * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    const size_t gs = gst_bytes(HV), hs = hist_bytes(CCH), ts = tail_bytes(0), dsz = HostSlotSizes::kTailRow;
     c.gdn.resize(s_->gst.size() * (gs + hs));
     for (size_t i = 0; i < s_->gst.size(); ++i) {
         std::memcpy(c.gdn.data() + i * (gs + hs), s_->gst[i].ptr, gs);
@@ -1917,15 +1993,16 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
 }
 
 void Window::reset() {
+    if (s_->hosted) return;   // (its views may still be another conversation's: slot_adopt() clears)
     s_->pend_fold = 0;
     s_->pend_fold_hp = -1;
     s_->fold_row0 = 0;
     last_T_ = 0;
     auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
     for (size_t i = 0; i < s_->gst.size(); ++i) {
-        zero(s_->gst[i], 4 * 128 * HV * 128);
-        zero(s_->ghist[0][i], 4 * CCH * 3);
-        zero(s_->ghist[1][i], 4 * CCH * 3);
+        zero(s_->gst[i], gst_bytes(HV));
+        zero(s_->ghist[0][i], hist_bytes(CCH));
+        zero(s_->ghist[1][i], hist_bytes(CCH));
     }
     zero(s_->pleHist, 4 * 9 * HCD);
     for (size_t j = 0; j < s_->tail.size(); ++j) {
@@ -1942,7 +2019,7 @@ void Window::reset() {
 }
 
 std::array<uint64_t, 5> Window::checkpoint_sizes() const {
-    const size_t gs = 4 * 128 * HV * 128, hs = 4 * CCH * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    const size_t gs = gst_bytes(HV), hs = hist_bytes(CCH), ts = tail_bytes(0), dsz = HostSlotSizes::kTailRow;
     return {s_->gst.size() * (gs + hs), (uint64_t) 4 * 9 * HCD, s_->tail.size() * ts, s_->dead.size() * dsz, 0};
 }
 
@@ -1957,7 +2034,7 @@ bool Window::checkpoint_check(const strata::core::ConversationCheckpoint& c, std
 }
 
 bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& err) {
-    const size_t gs = 4 * 128 * HV * 128, hs = 4 * CCH * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
+    const size_t gs = gst_bytes(HV), hs = hist_bytes(CCH), ts = tail_bytes(0), dsz = HostSlotSizes::kTailRow;
     if (!checkpoint_check(c, err)) return false;
     s_->pend_fold = 0;   // the restored state replaces whatever was pending
     s_->pend_fold_hp = -1;
@@ -1982,8 +2059,9 @@ bool Window::add_slots(const std::vector<strata::core::SessionState*>& ss, std::
     for (strata::core::SessionState* x : ss) {
         Slot* y = slot_of(x);
         if (y == nullptr) {
-            if ((int) slots_.size() >= kMaxSlots) {
-                err = "metal window: at most " + std::to_string(kMaxSlots - 1) + " batch slots";
+            if (x->gdn_state == nullptr && x->gdn_alloc > 0) max_slots_ = std::max(max_slots_, (int) slots_.size() + 1);
+            if ((int) slots_.size() >= max_slots_) {
+                err = "metal window: at most " + std::to_string(max_slots_ - 1) + " batch slots";
                 return false;
             }
             y = slot_alloc(x);
@@ -1991,6 +2069,7 @@ bool Window::add_slots(const std::vector<strata::core::SessionState*>& ss, std::
         bslot_.push_back(y);
     }
     std::fprintf(stderr, "strata metal: batch windows of up to %zu conversations beside the main one\n", bslot_.size());
+    if (mtp_on_) mtp_sets_fit();
     mtp_kv_bind(mtp_kv_reg_);   // (the batch slots now exist: bind the drafters that registered before them)
     // Every slot's K/V at --max-context, decided here and not at a request (kv_room never refuses): the buffers must map
     // (kv_resize makes them anew at the grown size beside the old ones, so twice the largest slot's), and past the
@@ -2027,7 +2106,7 @@ void Window::flush_fold(Slot* x) {
     // it and writes ghist[1 - hp] - hp turns after, as commit()'s does.  commit()'s own fold (pend_fold_hp < 0)
     // already turned hp, so it reads 1 - hp and turns nothing here
     const int hp = x->pend_fold_hp >= 0 ? x->pend_fold_hp : 1 - x->hp;
-    fold(ds, x->pend_fold, hp, x->fold_row0);
+    fold(ds, x->pend_fold, hp, x->fold_row0, x->fold_area);
     cx_->run_graph(ds);
     if (x->pend_fold_hp >= 0) x->hp = 1 - x->hp;
     x->pend_fold = 0;
@@ -2035,10 +2114,11 @@ void Window::flush_fold(Slot* x) {
     s_ = was;
 }
 
-bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
+bool Window::run_rows(int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
     mtp_src_ = nullptr;
     if (S < 1 || S > MAXT) { err = "metal window: batch window size out of range"; return false; }
     settle_folds(true);   // (the slots outside this window too: it overwrites their rows)
+    put_aside();
     std::vector<Grp> gs;
     for (int t = 0; t < S;) {
         const int b = slot[t];
@@ -2063,8 +2143,10 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         g.s->mtp_row0 = g.row0;   // (the slot's drafter reads its rows from here: a batch window's group)
         Slot* was = s_;
         s_ = g.s;
-        kv_fit(g.pos0, g.pos0 + g.n + 1);
+        const bool fits = hosted_fits(g.pos0 + g.n + 1, err);
+        if (fits) kv_fit(g.pos0, g.pos0 + g.n + 1);
         s_ = was;
+        if (!fits) return false;
         if (mrope_on()) mrope_fill(mropeb_.as<int32_t>() + (size_t) g.row0 * kMropebRow / 4, g.pos0, g.n, g.bix);
     }
     const double t0 = now_ms();
@@ -2092,7 +2174,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
     tp_pre_ = now_ms();
     // the selection: a group within the budget reads the identity cell list in its rows, one past it writes its own
     bool any_sel = false, any_id = false;
-    std::string key = "S" + std::to_string(S);
+    std::string shape = "S" + std::to_string(S);
     for (const Grp& g : gs) {
         const bool sel = !(fuse_ && g.pos0 + g.n <= 2051);
         any_sel = any_sel || sel;
@@ -2100,7 +2182,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         int ix = 0;
         for (size_t i = 0; i < slots_.size(); ++i)
             if (slots_[i].get() == g.s) ix = (int) i;
-        key += "|" + std::to_string(ix) + ":" + std::to_string(g.n) + ":" + std::to_string(g.s->hp) + ":" + (sel ? "s" : "i");
+        shape += "|" + std::to_string(ix) + ":" + std::to_string(g.n) + ":" + std::to_string(g.s->hp) + ":" + (sel ? "s" : "i");
     }
     if (any_id && qdirty_) {
         for (int t = 0; t < MAXT; ++t)
@@ -2109,7 +2191,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
     }
     if (any_sel) qdirty_ = true;
     win_head_ = true;
-    auto hit = bcache_.find(key);
+    auto hit = bcache_.find(shape);
     Cached* cw = nullptr;
     if (hit != bcache_.end()) {
         cw = &hit->second;
@@ -2127,7 +2209,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         }
     } else {
         if (stream_ && !st_->ready() && !stream_arena(err)) return false;
-        cw = &bcache_[key];
+        cw = &bcache_[shape];
         rec_ = &cw->qsa;
         recg_ = &cw->qsa_grp;
         cuts_ = stream_ ? &cw->cuts : nullptr;
@@ -2154,20 +2236,19 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         g.s->fold_row0 = g.row0;
         g.s->pend_fold_hp = g.s->hp;
     }
-    for (int t = 0; t < S; ++t) {
-        out[t] = tokout_.as<int32_t>()[t];
-        last_tokens_[t] = tokens[t];
-    }
+    for (int t = 0; t < S; ++t) out[t] = tokout_.as<int32_t>()[t];
     last_T_ = 0;   // (no solo commit follows a batch window)
     head_rows_ = S;   // (its head's rows stay readable: the host sampler's)
-    last_groups_ = gs;
+    open_.ran(key, std::move(gs), tokens, S);
     return true;
 }
 
-bool Window::commit_rows(const int* keep, std::string& err) {
-    if (last_groups_.empty()) { err = "metal window: commit_rows without a batch window"; return false; }
+bool Window::commit_rows(int key, const int* keep, std::string& err) {
+    auto* const w = open_.waiting(key);
+    if (w == nullptr) return true;   // (committed already, or its chats are gone)
+    const float* const norms = (w->area == kLiveRows ? normW_ : aside_[(size_t) w->area].norm).as<float>();
     using namespace strata::kernels;
-    for (const Grp& g : last_groups_) {
+    for (const Grp& g : w->groups) {
         // the accepted prefix: every row with no verdict (keep == nullptr, a window that drafts nothing), the slot's
         // own count with one.  The rejected draft rows enter neither the PLE history nor the GDN fold
         int n = g.n;
@@ -2184,7 +2265,7 @@ bool Window::commit_rows(const int* keep, std::string& err) {
         strata::core::SessionState& ss = *g.s->ss;
         for (int t = g.row0; t < g.row0 + n; ++t) {
             if (ple_on_) {
-                const float* norm = normW_.as<float>() + (size_t) t * NG_HC_DIM;
+                const float* norm = norms + (size_t) t * NG_HC_DIM;
                 for (int c = 0; c < NG_HC_DIM; ++c) {
                     float* col = g.s->pleHist.as<float>() + (size_t) c * NG_HIST;
                     for (int r = 0; r + 1 < NG_HIST; ++r) col[r] = col[r + 1];
@@ -2192,7 +2273,7 @@ bool Window::commit_rows(const int* keep, std::string& err) {
                 }
             }
             ss.ple_prev[0] = ss.ple_prev[1];
-            ss.ple_prev[1] = last_tokens_[t];
+            ss.ple_prev[1] = w->tokens[(size_t) t];
         }
         // the GDN fold of the accepted prefix, run at the start of the slot's next window (flush_fold): the step
         // committed nothing for a group of more than one row (gdn_step's commit = 0, a verify window), so ghist[hp]
@@ -2200,11 +2281,12 @@ bool Window::commit_rows(const int* keep, std::string& err) {
         if (g.n > 1) {
             g.s->pend_fold = n;
             g.s->fold_row0 = g.row0;
+            g.s->fold_area = w->area;
             g.s->pend_fold_hp = g.s->hp;
             for (mtl::Buffer& b : g.s->tail) tail_commit(b.as<float>(), g.pos0, n);
         }
     }
-    last_groups_.clear();
+    w->groups.clear();
     return true;
 }
 
@@ -2230,6 +2312,7 @@ bool Window::commit(int n_keep, std::string& err) {
             if (lazy) {
                 s_->pend_fold = nf;   // folded at the start of the next window (from the history parity before the turn)
                 s_->pend_fold_hp = -1;   // (commit()'s own: flush_fold reads 1 - hp, hp already turned here)
+                s_->fold_area = kLiveRows;
                 s_->fold_row0 = partial_ ? 1 : 0;   // (row 0 is in when the window committed it in the step)
             } else {
                 std::vector<mtl::Dispatch> ds;
@@ -2446,15 +2529,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     if (mtp_nextn_) std::memset(midx_.ptr, 0, 4 * MAXT * 640);   // (the indexer rows qsa_prep reads: none computed)
     auto act = [&](int n) { Act x; x.n = n; x.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return x; };
     XEn_ = act(N); XHn_ = act(N);
-    for (int i = 0; i < kMaxSlots; ++i) {   // (one set per slot: a batch slot drafts beside the others, its own K/V)
-        mkq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256, saguaro::mem::Owner::drafter));
-        mvq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256, saguaro::mem::Owner::drafter));
-        mksc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4, saguaro::mem::Owner::drafter));
-        mvsc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4, saguaro::mem::Owner::drafter));
-        mtail_.push_back(A(4 * 4 * 128, saguaro::mem::Owner::drafter));
-        mdead_.push_back(A(4 * 128, saguaro::mem::Owner::drafter));
-        mpooled_.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128, saguaro::mem::Owner::drafter));
-    }
+    mtp_sets_fit();   // (one set per slot: a batch slot drafts beside the others, its own K/V)
     {
         std::string vp;
         // the subset setup put beside the draft layer (--draft-vocab: <mtp>/rt/draft_vocab.bin, as CUDA reads it),
@@ -2797,13 +2872,67 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 }
 
 // the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
-bool Window::mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+void Window::mtp_sets_fit() {
+    const auto A = [this](size_t n) { return cx_->alloc(n, saguaro::mem::Owner::drafter); };
+    for (size_t i = mkq_.size(); i < std::max((size_t) kMaxSlots, slots_.size()); ++i) {
+        const bool hosted = i < slots_.size() && slots_[i]->hosted;   // (its cells: the host's, mtp_point())
+        const size_t C = hosted ? 0 : (size_t) slots_[0]->cap;
+        for (auto* g : {&mkq_, &mvq_}) g->push_back(C ? cx_->alloc_lazy(C * 2 * 256, saguaro::mem::Owner::drafter) : mtl::Buffer{});
+        for (auto* g : {&mksc_, &mvsc_}) g->push_back(C ? cx_->alloc_lazy(2 * C * 2 * 4, saguaro::mem::Owner::drafter) : mtl::Buffer{});
+        mtail_.push_back(A(4 * 4 * 128));
+        mdead_.push_back(A(4 * 128));
+        mpooled_.push_back(C ? cx_->alloc_lazy(4 * (C / 4 + 2) * 128, saguaro::mem::Owner::drafter) : mtl::Buffer{});
+        mown_.push_back(C != 0);
+        mcells_.push_back(-1);
+    }
+}
+
+// The model host: the draft layer's cells of slot `i` are the ones its state points at.  The layer attends over its last
+// 2051 cells and never reads its indexer's keys, which the kernel writes all the same: into one buffer for all.
+bool Window::mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err) {
+    const int i = mtp_slot_of(kv);
+    if (!mtp_on_ || i < 0 || i >= (int) mkq_.size() || !slots_[(size_t) i]->hosted) return err = "metal mtp: no slot for this drafter", false;
+    const size_t u = (size_t) i, C = (size_t) cells;
+    if (mown_[u]) {   // (a set made before the slot was known to be the host's)
+        for (auto* b : {&mkq_[u], &mvq_[u], &mksc_[u], &mvsc_[u], &mpooled_[u]}) cx_->free_lazy(*b);
+        mown_[u] = false;
+    }
+    if (mkeys_.handle == nullptr) mkeys_ = cx_->alloc_lazy((size_t) (max_cells_ / 4 + 2 + MAXT) * 512, saguaro::mem::Owner::drafter);
+    mpooled_[u] = mkeys_;
+    mcells_[u] = -1;
+    if (!host_mem_view(mkq_[u], kv->k_q, C * 512) || !host_mem_view(mvq_[u], kv->v_q, C * 512) || !host_mem_view(mksc_[u], kv->k_scale, C * 16) ||
+        !host_mem_view(mvsc_[u], kv->v_scale, C * 16))
+        return err = "metal mtp: the draft layer's memory is not the GPU's, or too short", false;
+    mcells_[u] = cells;
+    return true;
+}
+
+// The last layer's rows a drafter reads: this window's own (or the prompt chunk's), or a copy the host kept.
+bool Window::mtp_rows(const float* rows, int n, mtl::Buffer& own, const mtl::Buffer*& at, size_t& off, std::string& err) const {
+    const size_t bytes = (size_t) n * HC * N * 4;
+    for (const mtl::Buffer* b : {mpsrc_, mtp_src_, &R_}) {
+        if (b == nullptr || b->ptr == nullptr || (const uint8_t*) rows < (const uint8_t*) b->ptr) continue;
+        off = (size_t) ((const uint8_t*) rows - (const uint8_t*) b->ptr);
+        if (off + bytes <= b->bytes) return at = b, true;
+    }
+    off = 0, at = &own;
+    return host_mem_view(own, rows, bytes) || (err = "metal mtp: the rows to draft from are not the GPU's", false);
+}
+
+bool Window::mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                          std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     // the slot whose drafter this is: its own K/V, its own capacity (a batch slot's conversation grows beside the
     // main one's).  kv == nullptr or unregistered: the window's current slot, as before
     const int mi = mtp_slot_of(kv);
     Slot* was = s_;
+    mtl::Buffer own;
+    const mtl::Buffer* src = mpsrc_ ? mpsrc_ : mtp_src_ ? mtp_src_ : &R_;
+    size_t off = 0;
+    if (mi >= 0 && slots_[(size_t) mi]->hosted) {
+        if (cell0 + n > mcells_[(size_t) mi]) return err = "metal mtp: the draft layer's memory ends before the prompt's rows", false;
+        if (!mtp_rows(rows, (int) n, own, src, off, err)) return false;
+    }
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
     kv_fit(cell0, std::min<int64_t>(max_cells_, cell0 + n + 1));
     // the shared table, not the slot's own positions: this runs while the prompt is being read, and the host sets the
@@ -2820,7 +2949,7 @@ bool Window::mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_t
     nb_ = false;
     for (int64_t c = 0; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
-        mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
+        mtp_encode(ds, *src, off + (size_t) c * HC * N * 4, k, next_tokens + c,
                    cell0 + c, false, (int) c, 0, mi < 0 ? 0 : mi);
     }
     membp_ = nullptr;
@@ -2854,7 +2983,7 @@ void Window::mtp_pick(std::vector<mtl::Dispatch>& ds, int j, bool embed) {
 // on its own output for the next drafts.  By default the whole round is one command buffer (the pick, its
 // probability and the next step's embedding on the GPU); SAGUARO_METAL_MTP_CHAIN=0: a command buffer per step, the
 // host picking and dequantizing.  The embedding rows: the catch-up's at memb_ rows 0..a-1, draft 0's at row a.
-bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* tokens, int64_t p, int a, int max_steps,
+bool Window::mtp_draft(const strata::core::QsaState* kv, const float* rows, int Tn, const int32_t* tokens, int64_t p, int a, int max_steps,
                        int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     (void) Tn;
@@ -2862,9 +2991,20 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
     // starts at mtp_row0; alone, at 0).  kv == nullptr or unregistered: the window's current slot, as before
     const int mi = mtp_slot_of(kv);
     Slot* was = s_;
+    mtl::Buffer own;
+    const mtl::Buffer* src = &R_;
+    size_t r0 = 0;
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
-    const int64_t row0 = s_->mtp_row0;
-    const size_t r0 = (size_t) row0 * HC * N * 4;
+    if (s_->hosted) {
+        max_steps = mi < 0 ? 0 : (int) std::min<int64_t>(max_steps, mcells_[(size_t) mi] - (p + a));   // (step j writes cell p + a + j)
+        if (max_steps < 1 || !mtp_rows(rows, a + 1, own, src, r0, err)) {
+            s_ = was;
+            if (n_drafts) *n_drafts = 0;
+            return max_steps < 1;
+        }
+    } else {
+        r0 = (size_t) s_->mtp_row0 * HC * N * 4;
+    }
     kv_fit(p, std::min<int64_t>(max_cells_, p + a + max_steps + 2));
     mrope_sync(p, a + max_steps + 1, bix_of(s_));
     int n = 0;
@@ -2872,8 +3012,8 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
     if (chain_ && max_steps > 0) {
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
-        if (a > 0) mtp_encode(ds, R_, r0, a, tokens, p, false, 0, 0, mi < 0 ? 0 : mi);
-        mtp_encode(ds, R_, r0 + (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0, mi < 0 ? 0 : mi);
+        if (a > 0) mtp_encode(ds, *src, r0, a, tokens, p, false, 0, 0, mi < 0 ? 0 : mi);
+        mtp_encode(ds, *src, r0 + (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0, mi < 0 ? 0 : mi);
         mtp_pick(ds, 0, max_steps > 1);
         for (int j = 1; j < max_steps; ++j) {
             mtp_encode(ds, mR_, 0, 1, nullptr, p + a + j, true, 0, j, mi < 0 ? 0 : mi);
@@ -2895,8 +3035,8 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
         if (j == 0) {
-            if (a > 0) mtp_encode(ds, R_, r0, a, tokens, p, false, 0, 0, mi < 0 ? 0 : mi);
-            mtp_encode(ds, R_, r0 + (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0, mi < 0 ? 0 : mi);
+            if (a > 0) mtp_encode(ds, *src, r0, a, tokens, p, false, 0, 0, mi < 0 ? 0 : mi);
+            mtp_encode(ds, *src, r0 + (size_t) a * HC * N * 4, 1, &tok, p + a, true, a, 0, mi < 0 ? 0 : mi);
         } else {
             mtp_encode(ds, mR_, 0, 1, &tok, p + a + j, true, 0, j, mi < 0 ? 0 : mi);
         }
@@ -3080,6 +3220,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     auto TN = [this](const std::string& n) -> const ModelTensor& { return this->T(n); };
     if (Tn < 1 || Tn > p.MT) { err = "metal prompt: chunk size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal prompt: the chunk runs past the context"; return false; }
+    if (!hosted_fits(pos0 + Tn + 1, err)) return false;
     kv_fit(pos0, pos0 + Tn + 1, true, 1);   // (a prompt chunk: the prefill class)
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
     settle_folds(true);   // the last decode window's commit, still pending
@@ -3717,6 +3858,99 @@ void Window::kv_job_drop() {
     kvjob_.reset();
 }
 
+void Window::tables_fit() {
+    auto re = [&](mtl::Buffer& b, size_t bytes, size_t copy) {
+        mtl::Buffer n = cx_->alloc_lazy(bytes, b.owner);   // (MU-1: the new buffer keeps the old one's owner)
+        if (copy) std::memcpy(n.ptr, b.ptr, std::min(copy, std::min(bytes, b.bytes)));
+        cx_->free_lazy(b);
+        b = n;
+    };
+    // the RoPE / M-RoPE tables and the scores: positional or scratch, shared by the slots at the largest one's capacity
+    int64_t want = 0;
+    for (const auto& x : slots_) want = std::max(want, x->cap);
+    if (want != shared_cap_) {
+        const int64_t was = shared_cap_;
+        const size_t SB = (size_t) want / 4 + 2;
+        re(cs_, 8 * (size_t) (want + 16) * 32, 8 * (size_t) (std::min(was, want) + 16) * 32);
+        if (want > was) rope_fill(was + 16, want + 16);
+        re(mrope_, 12 * (size_t) (want + 16), 12 * (size_t) (std::min(was, want) + 16));
+        re(scores_, 4 * (size_t) MAXT * SB, 0);   // (the scores: scratch, row stride cap / 4 + 2 - QsaArgs.max_cells)
+        if (pb_.C > 0) re(pb_.scores, 4 * (size_t) pb_.C * SB, 0);
+        if (pg_) re(pg_->scores, 4 * (size_t) pg_->MT * SB, 0);
+        shared_cap_ = want;
+        bcache_.clear();   // (a batch window binds its groups' score rows at offsets of the old stride)
+    }
+}
+
+// ---- a slot on the model host's memory (host_slot.hpp)
+
+bool Window::hosted_fits(int64_t cells, std::string& err) const {
+    if (!s_->hosted || cells <= s_->cap) return true;
+    err = "metal window: the conversation's memory holds " + std::to_string(s_->cap) + " cells, the window writes to " + std::to_string(cells);
+    return false;
+}
+
+bool Window::slot_adopt(strata::core::SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err) {
+    Slot* const x = slot_of(&ss);
+    if (x == nullptr || !x->hosted) return err = "metal window: no slot for this seat", false;
+    const HostSlotSizes z{gst_bytes(HV), hist_bytes(CCH)};
+    if (ss.qsa_alloc != (int64_t) x->kq.size() || ss.gdn_alloc != (int64_t) x->gst.size() || cells < 4 || cells % 4 != 0 || cells > max_cells_ + 4096)
+        return err = "metal window: the seat's session is not this model's", false;
+    if (fresh || clear) {
+        // Nothing goes back to the memory the slot leaves: it may be another conversation's by now (StateBinding::bind
+        // refuses one that left unsettled).  Nor does a verdict of its last window count any more.
+        open_.drop(x);
+        x->cap = 0, x->gdn = nullptr, x->ahead = false;   // (an error on the way leaves the slot without memory)
+        x->pend_fold = 0, x->pend_fold_hp = -1, x->fold_row0 = 0, x->hp = 0;
+        last_T_ = 0;
+    }
+    // The views are looked up at every call: memory freed and allocated again often has the old address and another buffer,
+    // so an address that did not change does not say that the slot's buffers are still the conversation's.
+    const auto& view = host_mem_view;
+    mtl::Buffer gdn;
+    bool ok = view(gdn, ss.gdn_state, x->gst.size() * (z.gst + z.hist)) && view(x->pleHist, ss.ple_hist, 4 * 9 * (size_t) HCD);
+    for (size_t i = 0; ok && i < x->gst.size(); ++i) {
+        x->gst[i] = gdn;
+        x->gst[i].ptr = (uint8_t*) gdn.ptr + z.gst_at(i), x->gst[i].at += z.gst_at(i), x->gst[i].bytes = z.gst;
+    }
+    x->ptail.assign(x->tail.size(), nullptr), x->pdead = x->ptail;
+    const size_t C = (size_t) cells;
+    for (size_t j = 0; ok && j < x->kq.size(); ++j) {
+        const strata::core::QsaState& q = ss.qsa_states[ss.qsa_ord0 + (int64_t) j];
+        mtl::Buffer t, d;
+        ok = view(x->kq[j], q.k_q, C * 512) && view(x->vq[j], q.v_q, C * 512) && view(x->ksc[j], q.k_scale, C * 16) &&
+             view(x->vsc[j], q.v_scale, C * 16) && view(x->pooled[j], q.idx_pooled, C / 4 * 512) &&
+             view(t, q.idx_tail, HostSlotSizes::kTailKept) && view(d, q.idx_dead, HostSlotSizes::kTailRow);
+        x->ptail[j] = (uint8_t*) t.ptr, x->pdead[j] = (uint8_t*) d.ptr;
+    }
+    if (!ok) return x->cap = 0, err = "metal window: a part of the conversation's memory is not the GPU's, or too short", false;
+    x->gdn = (uint8_t*) gdn.ptr;
+    if (fresh || clear) {
+        if (clear) {
+            std::memset(gdn.ptr, 0, gdn.bytes);
+            std::memset(x->pleHist.ptr, 0, x->pleHist.bytes);
+            for (size_t j = 0; j < x->ptail.size(); ++j)
+                std::memset(x->ptail[j], 0, HostSlotSizes::kTailKept), std::memset(x->pdead[j], 0, HostSlotSizes::kTailRow);
+        }
+        for (size_t i = 0; i < x->gst.size(); ++i) host_slot_load_hist(z, x->gdn, i, x->ghist[0][i].ptr);
+        for (size_t j = 0; j < x->tail.size(); ++j) host_slot_load_tail(x->ptail[j], x->pdead[j], x->tail[j].as<float>(), x->dead[j].as<float>());
+    }
+    x->cap = x->used = cells;
+    tables_fit();
+    return true;
+}
+
+bool Window::slot_settle(Slot* x) {
+    if (!x->hosted || !x->ahead || x->gdn == nullptr) return true;
+    if (open_.holds(x)) return false;   // (its last window has no verdict yet: which rows stand is not known)
+    flush_fold(x);
+    const HostSlotSizes z{gst_bytes(HV), hist_bytes(CCH)};
+    for (size_t i = 0; i < x->gst.size(); ++i) host_slot_store_hist(z, x->gdn, i, x->ghist[x->hp][i].ptr);
+    for (size_t j = 0; j < x->tail.size(); ++j) host_slot_store_tail(x->ptail[j], x->pdead[j], x->tail[j].as<float>(), x->dead[j].as<float>());
+    x->ahead = false;
+    return true;
+}
+
 void Window::kv_resize(int64_t cap) {
     // a synchronous resize after a posted growth: the slot's own shrink or give drops it unused; anything else (a
     // growth past it, another slot's resize - the shared tables) lands it first, so the two never interleave
@@ -3750,21 +3984,7 @@ void Window::kv_resize(int64_t cap) {
     }
     s_->cap = cap;
     s_->used = keep;
-    // the RoPE / M-RoPE tables and the scores: positional or scratch, shared by the slots at the largest one's capacity
-    int64_t want = 0;
-    for (const auto& x : slots_) want = std::max(want, x->cap);
-    if (want != shared_cap_) {
-        const int64_t was = shared_cap_;
-        const size_t SB = (size_t) want / 4 + 2;
-        re(cs_, 8 * (size_t) (want + 16) * 32, 8 * (size_t) (std::min(was, want) + 16) * 32);
-        if (want > was) rope_fill(was + 16, want + 16);
-        re(mrope_, 12 * (size_t) (want + 16), 12 * (size_t) (std::min(was, want) + 16));
-        re(scores_, 4 * (size_t) MAXT * SB, 0);   // (the scores: scratch, row stride cap / 4 + 2 - QsaArgs.max_cells)
-        if (pb_.C > 0) re(pb_.scores, 4 * (size_t) pb_.C * SB, 0);
-        if (pg_) re(pg_->scores, 4 * (size_t) pg_->MT * SB, 0);
-        shared_cap_ = want;
-        bcache_.clear();   // (a batch window binds its groups' score rows at offsets of the old stride)
-    }
+    tables_fit();
     std::fprintf(stderr, "strata metal: the K/V%s %s to %lld cells (%.2f GB with the tables) in %.0f ms\n",
                  slots_.size() > 1 ? (mi == 0 ? " (slot 0)" : " (a batch slot)") : "", cap > old ? "grew" : "gave back its cells past",
                  (long long) cap, (double) cap * kv_cell_bytes() / 1e9, now_ms() - t0);
@@ -3786,7 +4006,7 @@ std::atomic<uint64_t> g_grow_stalls{0};
 // stall (kv_fit), whatever thread or point the wait sits at.  `used` stays (what the K/V holds, not what it may).
 void Window::kv_pregrow(int64_t cells, int cls) {
     cells = std::min<int64_t>(max_cells_, cells);
-    if (cells <= s_->cap) return;
+    if (s_->hosted || cells <= s_->cap) return;
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t to = std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep);
     // room for it first, from the expert arena: a batch slot's read has no kv_room before it, and macOS's own ask is
@@ -3817,6 +4037,7 @@ void Window::kv_pregrow(int64_t cells, int cls) {
 }
 
 void Window::kv_fit(int64_t from, int64_t cells, bool trim, int step) {
+    if (s_->hosted) { s_->ahead = true; return; }   // (hosted_fits() was asked: the host grows it)
     const auto t_fit = std::chrono::steady_clock::now();
     struct Bracket {
         int step;
@@ -3867,6 +4088,7 @@ void Window::kv_fit(int64_t from, int64_t cells, bool trim, int step) {
 // answered grew past the engine's footprint cap; a batch slot that took a 259-token conversation kept its 262144 cells.
 // Now the host asks kv_short at a request's start and on its idle tick, and an idle conversation's slot gives back.
 bool Window::kv_short(int64_t want, std::string& why) {
+    if (s_->hosted) return false;
     const saguaro::mem::ArenaMem am = kv_mem();
     const int64_t to = want > s_->cap ? std::min<int64_t>(max_cells_, (want + kKvStep - 1) / kKvStep * kKvStep) : s_->cap;
     const double gb = 1e9, grow = (double) (to - s_->cap) * (double) kv_cell_bytes(), foot = proc_mem().footprint;
@@ -3893,6 +4115,7 @@ uint64_t Window::kv_give() {
 }
 
 void Window::kv_take(int64_t cells) {
+    if (s_->hosted) return;
     // noted only: a window may be in flight here, and the resize swaps tables all the slots share.  The slot's next step
     // does it (kv_fit), where a growth would
     const int64_t to = saguaro::mem::kv_take_cap(s_->cap, cells, std::min<int64_t>(max_cells_, kKvFirst), kKvStep, max_cells_,
@@ -4192,6 +4415,14 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why) {   // (a sol
 // metal-ctx-check-1311 (PLAN-metal-ctx-check-1311): the load-time context check's and the HMEM/KMEM gauges'
 // figures, off the window (Window::ctx_figures).  false: the window is not up - there is nothing to judge yet
 // (the caller prints nothing, as the CUDA/HIP builds' guarantee prints nothing without its facts).
+// what macOS can give now without paging anything out, and what the engine leaves it (kv_room's rule)
+bool window_room(double* available, double* keep) {
+    CtxFigures f;
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    g_the_window->ctx_figures(f);
+    *available = f.available, *keep = f.keep;
+    return f.known;
+}
 bool window_ctx_figures(CtxFigures& f) {
     if (g_the_window == nullptr || !g_the_window->ready()) return false;
     g_the_window->ctx_figures(f);
@@ -4454,6 +4685,8 @@ bool window_mem_report(std::string& mem, int64_t* gap, std::string& line, uint64
     return true;
 }
 // MU-2 (the P3 exit): the armed regrow's figures - the arena's given bytes and the room a regrow may take now
+void window_load_done() { give_host_copies(); }
+double window_gpu_at() { return g_the_window != nullptr ? g_the_window->gpu_at() : 0; }
 uint64_t window_arena_given() {
     if (g_the_window == nullptr || !g_the_window->ready()) return 0;
     return g_the_window->arena_given();
@@ -4492,13 +4725,19 @@ const float* window_logits_row(void* w, int t) { return ((Window*) w)->logits_ro
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& ss, std::string& err) {
     return ((Window*) w)->add_slots(ss, err);
 }
-bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
+bool window_run_rows(void* w, int key, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                      std::string& err) {
-    return ((Window*) w)->run_rows(slot, S, tokens, pos, out, err);
+    return ((Window*) w)->run_rows(key, slot, S, tokens, pos, out, err);
 }
 // `keep`: the accepted rows per batch slot (the host's verdict), nullptr when the window drafts nothing and every
 // row is kept
-bool window_commit_rows(void* w, const int* keep, std::string& err) { return ((Window*) w)->commit_rows(keep, err); }
+bool window_commit_rows(void* w, int key, const int* keep, std::string& err) { return ((Window*) w)->commit_rows(key, keep, err); }
+bool window_slot_adopt(void* w, strata::core::SessionState& ss, int64_t cells, bool fresh, bool clear, std::string& err) {
+    return ((Window*) w)->slot_adopt(ss, cells, fresh, clear, err);
+}
+bool window_slot_settle(void* w, const strata::core::SessionState& ss, std::string& err) {
+    return ((Window*) w)->slot_settle(ss) || (err = "metal window: a window of this conversation has no verdict yet", false);
+}
 
 // the MTP hook (src/core/mtp.cpp under SAGUARO_GPU_METAL): the drafter lives beside the decode window it reads
 namespace {
@@ -4579,7 +4818,7 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
             for (int64_t c = 0; c < n && ok; c += C) {
                 const int k = (int) std::min<int64_t>(C, n - c);
                 for (int i = 0; i < k; ++i) tk32[(size_t) i] = (int32_t) tokens[c + i];
-                ok = g_window->prompt_chunk(tk32.data(), k, pos0 + c, err) && (!on_chunk || on_chunk(nullptr, k, pos0 + c, err));
+                ok = g_window->prompt_chunk(tk32.data(), k, pos0 + c, err) && (!on_chunk || on_chunk(g_window->chunk_rows(), k, pos0 + c, err));
             }
             g_window->prompt_region(false);
             return ok;
@@ -4590,22 +4829,27 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
         const int k = (int) std::min<int64_t>(MAXT, n - c);
         for (int i = 0; i < k; ++i) tk[i] = (int32_t) tokens[c + i];
         if (!g_window->run(k, tk, pos0 + c, false, out, err) || !g_window->commit(k, err)) return false;
-        if (on_chunk && !on_chunk(nullptr, k, pos0 + c, err)) return false;
+        if (on_chunk && !on_chunk(g_window->chunk_rows(), k, pos0 + c, err)) return false;
     }
     return true;
 }
-bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+bool mtp_point(const strata::core::QsaState* kv, int64_t cells, std::string& err) {
+    if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
+    return g_window->mtp_point(kv, cells, err);
+}
+const float* window_rows(void* w) { return ((Window*) w)->batch_rows(); }
+bool mtp_prefill(const strata::core::QsaState* kv, const float* rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                  std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
     Window::Use u(*g_window, nullptr);
-    return g_window->mtp_prefill(kv, next_tokens, n, cell0, err);
+    return g_window->mtp_prefill(kv, rows, next_tokens, n, cell0, err);
 }
-bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+bool mtp_draft(const strata::core::QsaState* kv, const float* rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
                int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
     Window::Use u(*g_window, nullptr);
     const double t0 = now_ms();
-    const bool ok = g_window->mtp_draft(kv, T, tokens, p, a, max_steps, drafts, probs, min_p, n_drafts, err);
+    const bool ok = g_window->mtp_draft(kv, rows, T, tokens, p, a, max_steps, drafts, probs, min_p, n_drafts, err);
     g_window->prof_add(true, now_ms() - t0);
     return ok;
 }

@@ -44,6 +44,7 @@ public:
     void side_thread() const override;
     bool reads_beside() const override;
     double read_turn_ms() const override;
+    int64_t read_turn_least() const override;
     saguaro::model::Status read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                       saguaro::model::ReadCtx& ctx) override;
     bool read_landed() override;
@@ -75,6 +76,7 @@ public:
     int64_t expert_ram_held() const override;
     uint64_t expert_cache_held() const override;
     void quiet() override;
+    double turn(const IdleChats& chats) override;
     int64_t progress() const override;
     void stalled() override;
     // A device fault the engine goes on over (Model::recovers()/after_fault(); qwen-after-fault-144): the engine lets

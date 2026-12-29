@@ -354,7 +354,7 @@ void HostLoop::run() {
                 m_.quiet();
             }
             double due = save_due();
-            for (const double h : {hold_due(), idle_due()})
+            for (const double h : {hold_due(), idle_due(), turn_due_})
                 if (h >= 0) due = due < 0 ? h : std::min(due, h);
             if (tower_busy_ || tower_lent_ >= 0 || (tower_ && tower_->resident())) due = due < 0 ? 1 : std::min(due, 1.0);
             lk.lock();
@@ -381,6 +381,7 @@ bool HostLoop::step() {
     } else if (rest_idle()) {
         worked = true;
     }
+    turn_due_ = m_.turn({[this](double s) { return idle_for(s) != nullptr; }, [this](double s) { return give_idle(s); }});
     if (tower_room()) worked = true;
     admit();
     for (Row& r : rows_)
@@ -2271,6 +2272,39 @@ bool HostLoop::rest_idle() {
     if (n) std::fprintf(stderr, "[host] conv: an idle chat rests: %.0f MiB of the cards given back (%.0f ms), kept in RAM\n",
                         (double) bytes / (1 << 20), ms_between(t0, Clock::now()));
     return n > 0;
+}
+
+conv::Record* HostLoop::idle_for(double s) {
+    if (store_.config().dir.empty()) return nullptr;
+    {
+        std::lock_guard lk(mu_);
+        if (!in_submit_.empty() || !queue_.empty()) return nullptr;   // (a chat that comes back now finds its cells)
+    }
+    conv::Record* oldest = nullptr;
+    for (conv::Record* rec : store_.records()) {
+        if (rec->busy || rec->root || rec->tier != conv::Tier::device || rec->idle_at == Clock::time_point{}) continue;
+        if (rec->fed.empty() || (rec->dirty && (int64_t) rec->fed.size() < cfg_.save_min_tokens)) continue;
+        if (std::chrono::duration<double>(store_.now() - std::max(rec->idle_at, rec->kept_at)).count() < s) continue;
+        if (!oldest || rec->idle_at < oldest->idle_at) oldest = rec;
+    }
+    return oldest;
+}
+
+uint64_t HostLoop::give_idle(double s) {
+    conv::Record* const rec = idle_for(s);
+    if (!rec) return 0;
+    const auto t0 = Clock::now();
+    const uint64_t id = rec->id;
+    const size_t tokens = rec->fed.size();
+    std::string err;
+    const uint64_t n = store_.rest_in_file(*rec, err);
+    if (!err.empty()) {   // (tried again after another rest; until then the next chat's turn)
+        std::fprintf(stderr, "[host] conv: idle chat %llu keeps its memory: %s\n", (unsigned long long) id, err.c_str());
+        rec->kept_at = store_.now();
+    }
+    if (n) std::fprintf(stderr, "[host] conv: idle chat %llu (%zu tokens) gives %.0f MiB back and stays in its file (%.0f ms)\n",
+                        (unsigned long long) id, tokens, (double) n / (1 << 20), ms_between(t0, Clock::now()));
+    return n;
 }
 
 double HostLoop::save_due() {

@@ -358,6 +358,7 @@ struct ModelSpec {
     std::vector<WeightGroup> must;     // dense/shared weights per layer
     std::vector<ExpertGroup> experts;  // per MoE layer: n, bytes/expert, quant, staging need
     std::vector<StatePart> state;      // the conversation's state layout (DRAFT-3: drafter parts included)
+    std::string state_order;           // how this build's kernels order the values in a part, where builds differ: in the saves' identity (empty: the usual)
     // The state's fixed parts serve every position up to this many before the one they stand at (a ring's slack past
     // its window; 0: only that one, a recurrent state). A checkpoint that close to a prompt's end needs no read of its own.
     int64_t rewind = 0;
@@ -578,6 +579,7 @@ public:
     // Reads that cannot run beside steps take turns with the answers, a call and as much decoding of this long each (0: the
     // host's own share).
     virtual double read_turn_ms() const { return 0; }
+    virtual int64_t read_turn_least() const { return 1024; }   // ... and the fewest tokens such a turn takes
     virtual Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) { return prefill(row, chunk, ctx); }
     virtual bool read_landed() { return true; }
     virtual Status read_finish() { return {}; }
@@ -634,6 +636,15 @@ public:
     // A quiet point: no row in flight (the host calls it when its loop goes idle). A family with a cache to
     // settle (NemoChonk's expert refill) does it here, off every step's path.
     virtual void quiet() {}
+    // The host's turn, on its thread, also while steps are under way or nothing runs: where chats and the family's own cache
+    // share one memory, an idle chat can give its cells back for that cache.  any(s): one is idle for `s` seconds or more.
+    // give(s): the one used longest ago goes to its file, the bytes; 0: not yet (it is being written first), or none can.
+    // Returns the seconds after which the family wants its next turn though nothing runs (< 0: none).
+    struct IdleChats {
+        std::function<bool(double)> any;
+        std::function<uint64_t(double)> give;
+    };
+    virtual double turn(const IdleChats& /*chats*/) { return -1; }
     // The layer split the load chose where ModelConfig::layout left it open, as a layout's text (empty: as described).
     // The host describes the model again with it: the state parts and their cards follow.
     virtual std::string bound_layout() const { return {}; }
