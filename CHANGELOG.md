@@ -178,11 +178,15 @@ Fixed:
   Bg983HjPD992).
 - **Muse Glimmer accepts the `llama4` tokenizer label** that ggml-org's conversions (and the pack's own drafter)
   carry: it is the same split as `inkling2` - GPT-4o's o200k - which the tree already read, so the files' token
-   ids are the ones they always were (#65, thanks to Bg983HjPD992).
+  ids are the ones they always were (#65, thanks to Bg983HjPD992).
 - **Muse Glimmer runs the unsloth files whose attention weights are not all one type** - their q, k, v, gate and output
   projections carry different quantisations (the Q4_K + Q5_K + Q6_K mixes): the model binds them now, each projection
   run by its own type as the other engines do, while a file whose four already share one type keeps the one fused step
   exactly as it was (#65, thanks to Bg983HjPD992).
+- **Muse Glimmer runs the Q8_0 drafter** - ggml-org's Q8_0 conversion stores the drafter's convolution weights as
+  Q8_0, which the load read as F32 (or BF16) and refused the file on (`blk.0.attn_conv_proj.weight: type 8 where
+  F32 (or BF16) is read`); they are dequantised to F32 at load now, the very bits the kernel would have decoded
+  (#65, thanks to Bg983HjPD992).
 
 The model host's saved chats:
 
