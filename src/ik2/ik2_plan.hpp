@@ -86,6 +86,12 @@ constexpr size_t kBlasFallbackSlack = (size_t) 128 << 20;   // (hipBLAS / rocBLA
 inline size_t kv_grow_floor(size_t blas_pending, size_t work_need, size_t work_have) {
     return kKvGrowRoom + kBlasFallbackSlack + blas_pending + (work_need > work_have ? work_need - work_have : 0);
 }
+// What a prompt read cannot do without (read_room refuses below it): the rows not yet grown and, until a read has run,
+// the attention's first-use buffers.  The rest of kv_grow_floor is a margin; short of that alone the read runs.
+constexpr size_t kReadFirstUse = (size_t) 96 << 20;   // (~85 MiB on gfx1201)
+inline size_t read_least(size_t work_need, size_t work_have, bool read_before) {
+    return (work_need > work_have ? work_need - work_have : 0) + (read_before ? 0 : kReadFirstUse);
+}
 // The AMD grouped prompt experts' buffers for `rows` rows (rdna_moe in ik2_main.cu): FP16 inputs [rows][C], FP16 hidden
 // [rows][F], FP32 outputs [rows][C], the tiles (rows / 32 + E + 1, four ints each) and E expert pointers.
 inline size_t rdna_moe_bytes(size_t rows, int E, int C, int F) {
