@@ -424,6 +424,53 @@ class Refusals(unittest.TestCase):
         self.assertIn("dflash.vocab_size", r.stderr)
 
 
+class VocabFromTokenList(unittest.TestCase):
+    """issue #65: the published files split on the vocab_size key - Meta's INT4 carries it, unsloth's UD and
+    ggml-org's conversions do not.  Without it the trunk's vocab is the token list's length (QFN's source:
+    engines/qfn's n_vocab is "the length of tokenizer.ggml.tokens"; the drafter's path above takes its vocab
+    from the selector tensors the same way).  Every offered file carries the token list."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = pathlib.Path(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _meta_no_vocab(self):
+        return [x for x in real_glimmer_meta() if x[0] != "muse-glimmer.vocab_size"]
+
+    def test_token_list_length_is_the_vocab(self):
+        meta = self._meta_no_vocab()
+        meta.append(("tokenizer.ggml.tokens", [f"t{i}" for i in range(V)], "array:string"))
+        p = self.d / "trunk-novocab.gguf"
+        write_synth_gguf(p, meta, real_glimmer_tensors())
+        s = describe(p)
+        self.assertEqual(s["model"]["vocab"], V)
+        # (the same numbers as with the key: the derived vocab is the shape check's own)
+        self.assertEqual(s["bytes"]["head"], 756467712)
+        self.assertEqual(s["bytes"]["embedding"], 756467712)
+
+    def test_key_present_stays_strict(self):
+        meta = self._meta_no_vocab()
+        meta.append(("tokenizer.ggml.tokens", [f"t{i}" for i in range(V)], "array:string"))
+        meta.insert(2, ("muse-glimmer.vocab_size", V - 1, "u32"))   # (the key there: it wins, the shape check says so)
+        p = self.d / "trunk-vocab-wrong.gguf"
+        write_synth_gguf(p, meta, real_glimmer_tensors())
+        r = run_cli(["--describe", str(p)])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("shape", r.stderr)
+
+    def test_neither_key_nor_list_refused(self):
+        p = self.d / "trunk-novocab-nolist.gguf"
+        write_synth_gguf(p, self._meta_no_vocab(), real_glimmer_tensors())
+        r = run_cli(["--describe", str(p)])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("muse-glimmer.vocab_size", r.stderr)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--describe-bin", default=None)

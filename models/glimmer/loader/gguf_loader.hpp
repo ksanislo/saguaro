@@ -192,7 +192,19 @@ inline Geometry geometry_from_meta(const std::map<std::string, maya::MetaValue>&
                                  "', this loader requires 'muse-glimmer'");
     Geometry g;
     g.name = meta_str(m, "general.name");
-    g.vocab = need("vocab_size");
+    // The published files split on this key: Meta's INT4 carries it, unsloth's UD and ggml-org's conversions
+    // do not (issue #65).  Present means strict, as before; absent takes the vocab from the token list's
+    // length - QFN's source (engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp's n_vocab is
+    // "the length of tokenizer.ggml.tokens") and the drafter's path below (its vocab comes from the
+    // selector tensors when its key is absent).  Every offered file carries the token list.
+    if (m.count(p + "vocab_size")) g.vocab = need("vocab_size");
+    else {
+        auto it = m.find("tokenizer.ggml.tokens");
+        if (it == m.end() || it->second.type != maya::MetaType::ARRAY || it->second.count == 0)
+            throw std::runtime_error("missing or non-integer " + p + "vocab_size, and no tokenizer.ggml.tokens "
+                                     "list to take it from");
+        g.vocab = (int64_t) it->second.count;
+    }
     g.context = need("context_length");
     g.embd = need("embedding_length");
     g.n_layer = need("block_count");
