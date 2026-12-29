@@ -163,6 +163,7 @@ class Ds4HostTranslation(WithFolder):
         self.assertIn("SAGUARO_DS4_EP", str(cm.exception))
 
 
+@mock.patch.object(sys, "platform", "linux")   # (the rule of a card's host: a Mac has its own)
 class Ds4HostSwitch(WithFolder):
     def setUp(self):
         self.shell = os.environ.pop(ds4.SWITCH, None)
