@@ -1810,6 +1810,30 @@ int main() {
         CHECK(st.records().size() == 1 && st.records()[0]->fed.size() == 3, "the chat with no tokens left");
     }
 
+    // PLAN-adopt-room-144: Store::adopt is idempotent for a file the store already holds - the server listed
+    // the folder the file stands in among the strays and handed it over again (or the same file is sent twice).
+    // The record is the conversation: adopting it again marks it used (its stamp rises, so the folder's size
+    // check leaves it last); it does not make a second record for the one file - a second would let that
+    // check's drop delete the file from under the record that stays, and the chat go with it.
+    {
+        const fs::path d = root / "adopt_idempotent";
+        fs::create_directories(d);
+        conv::StoreConfig c = cfg(d, 4, 10);
+        c.dir_keep_free = 0;
+        conv::Store st(s, mem, c);
+        std::string err;
+        auto rs = make_records(st, 1);
+        CHECK(st.save(*rs[0], err), "save: %s", err.c_str());
+        const std::string file = rs[0]->file;
+        CHECK(fs::exists(file), "the chat's file is there");
+        const uint64_t before = rs[0]->stamp;
+        conv::Record* again = st.adopt(file, err);
+        CHECK(again == rs[0] && err.empty(), "adopting an owned file returns its record: %s", err.c_str());
+        CHECK(rs[0]->stamp > before, "the adoption marked it used");
+        CHECK(st.records().size() == 1, "no second record for one file: %zu", st.records().size());
+        CHECK(fs::exists(file), "the file stands");
+    }
+
     exit_save_cases(root, s, mem);
 
 #ifndef _WIN32

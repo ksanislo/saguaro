@@ -2499,6 +2499,222 @@ void move_cases(bool device) {
     fs::remove_all(base);
 }
 
+// PLAN-adopt-room-144 (ref/REPORT-int-review4-144 L2): the start's size check never drops a chat file the
+// server is about to take in.  The session folder's start check (Store::start_room - the check a write runs,
+// once with nothing to write) waits for the adoptions the server queued at the start (the conv_in Moves of
+// serve/host_copies.py's adopt_strays, handed over by serve/model_host.py's take_in): every hand-over in
+// flight is taken in - or fails - first, so the check that brings an over-limit folder under its cap never
+// sheds the file a recovery was bringing back.  A chat taken into an over-limit folder then follows the
+// normal rule (oldest first, by its stamp - the adoption marks it used), never a special one; an over-limit
+// folder is brought under its cap soon after the start also when the server hands over nothing and also
+// when a hand-over fails.
+
+// A saved chat's file in `dir`: a request is answered and the conversation sent out - its state written to a
+// file, its record forgotten (Store::send_out; the file is then the server's to hand to another engine).
+// The empty string when the send-out was refused.
+std::string saved_chat(bool device, const std::filesystem::path& dir, int seed, int64_t id) {
+    Rig r(device, 2, 0, 4, 64, dir.string());
+    const auto p = prompt_of(seed, 40);
+    r.submit(0, p, 9);
+    r.run();
+    const auto next = cat(cat(p, r.ev.s[0].toks), {3, 4});
+    r.ev.moved.clear();
+    r.loop->send_out(id, next);
+    for (int i = 0; i < 20000 && r.ev.moved.empty(); ++i)
+        if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    if (r.ev.moved.size() != 1 || !r.ev.moved[0].ok) return "";
+    return r.ev.moved[0].file;
+}
+
+// The loop's first turn ran and settled: any of `gone` having left says the turn ran (the hand-over taken in
+// and the folder's start check - or, in the window, the check's shed).  Then quit and join.
+void first_turn(sched::HostLoop& loop, const std::vector<std::filesystem::path>& gone) {
+    std::thread th([&] { loop.run(); });
+    bool settled = false;
+    for (int i = 0; i < 10000 && !settled; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (const auto& g : gone) settled = settled || !std::filesystem::exists(g);
+    }
+    loop.quit();
+    th.join();
+    CHECK(settled);   // (the loop's first turn did not settle)
+}
+
+void adopt_room_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), adopt-room" : "host seat, adopt-room";
+    namespace fs = std::filesystem;
+    const fs::path base =
+        fs::temp_directory_path() / ("host_loop_adopt_" + std::to_string(TEST_GETPID()) + (device ? "d" : "h"));
+    fs::remove_all(base);
+    fs::create_directories(base);
+
+    // 1. stray + over the cap (the window): the folder over its limit with a stray file - a saved
+    // conversation the server's adopt_strays lists and take_in hands over (here the file stands in the
+    // folder, its record pinned the oldest, as the check sheds first).  The loop's first turn takes the
+    // hand-over in before the check runs: the stray - the chat a recovery was bringing back - stands,
+    // taken in and owned, and the check brings the folder under its cap with the older chat.
+    {
+        const fs::path d = base / "stray";
+        fs::create_directories(d);
+        const std::string fa = saved_chat(device, d, 1, 8);
+        CHECK(!fa.empty() && fs::exists(fa));   // (the first chat saved)
+        const uint64_t one = fs::file_size(fa);
+        const fs::path stray = d / "stray.sgcv";
+        fs::copy_file(fa, stray);
+        Rig r(device, 2, 0, 4, 64, d.string(), 7, -1, toy::kContext, nullptr, 2048,
+              [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                  sc.dir_cap = one + one / 2;   // (over by one file's half: one chat leaves)
+                  hc.start_room = true;
+              });
+        conv::Record* stray_rec = nullptr;
+        for (conv::Record* rec : r.store->records())
+            if (rec->file == stray.string()) stray_rec = rec;
+        CHECK(stray_rec != nullptr && r.store->records().size() == 2);   // (the stray indexed beside the chat)
+        stray_rec->stamp = 0;   // (the folder's own order picks the victim; the window is about the file the
+                                // check sheds first - pinned here as the oldest)
+        r.loop->take_in(stray.string());   // (the server's take_in: conv_in is in flight as a Move)
+        first_turn(*r.loop, {stray, fs::path(fa)});
+        CHECK(fs::exists(stray));   // (the stray stands: the start's check never sheds a file the server is taking in)
+        uint64_t used = 0;
+        int files = 0;
+        for (const auto& e : fs::directory_iterator(d))
+            if (e.path().extension() == ".sgcv") ++files, used += e.file_size();
+        CHECK(files == 1 && used <= one + one / 2);   // (the folder is under its cap)
+        int owned = 0;
+        for (conv::Record* rec : r.store->records())
+            if (rec->tier == conv::Tier::file) ++owned;
+        CHECK(owned == 1 && !r.store->records().empty() && r.store->records()[0]->file == stray.string());
+        // (the stray's record is the one that stands)
+    }
+
+    // 2. no strays: the folder over its limit, nothing handed over - the check runs at the first turn (the
+    // wait is for the adoptions, and there are none), as before: the oldest chat leaves and the folder is
+    // under its cap soon after the start.
+    {
+        const fs::path d = base / "no_stray";
+        fs::create_directories(d);
+        const std::string fa = saved_chat(device, d, 2, 8);
+        const std::string fb = saved_chat(device, d, 3, 9);
+        CHECK(!fa.empty() && !fb.empty() && fa != fb);   // (two chats saved)
+        const uint64_t one = std::max(fs::file_size(fa), fs::file_size(fb));
+        Rig r(device, 2, 0, 4, 64, d.string(), 7, -1, toy::kContext, nullptr, 2048,
+              [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                  sc.dir_cap = one + one / 2;   // (over by one file's half: one chat leaves)
+                  hc.start_room = true;
+              });
+        conv::Record* rec_fa = nullptr;
+        for (conv::Record* rec : r.store->records())
+            if (rec->file == fa) rec_fa = rec;
+        CHECK(r.store->records().size() == 2 && rec_fa != nullptr);   // (the two chats indexed)
+        rec_fa->stamp = 0;   // (pinned: the older chat is the one that leaves)
+        first_turn(*r.loop, {fs::path(fa)});
+        CHECK(!fs::exists(fa) && fs::exists(fb));   // (the older chat left, the newer stands)
+        uint64_t used = 0;
+        int files = 0;
+        for (const auto& e : fs::directory_iterator(d))
+            if (e.path().extension() == ".sgcv") ++files, used += e.file_size();
+        CHECK(files == 1 && used <= one + one / 2);   // (the folder is under its cap)
+        CHECK(r.store->records().size() == 1 && r.store->records()[0]->file == fb);   // (the newer chat owned)
+    }
+
+    // 3. a failed hand-over: a file whose header reads - the server's adopt_strays lists it and take_in
+    // hands it over - but whose body is torn, so the adoption's read fails (a stopped copy's last write cut
+    // short).  The adoption refuses it and leaves it standing; the folder's check still runs at the start -
+    // a failed hand-over is no reason to leave an over-limit folder over its cap.  (The file is written
+    // after the store indexed the folder: load_dir drops an unreadable .sgcv at the start, as D-013 says.)
+    {
+        const fs::path d = base / "failed";
+        fs::create_directories(d);
+        const std::string fa = saved_chat(device, d, 4, 8);
+        CHECK(!fa.empty() && fs::exists(fa));   // (the chat saved)
+        const uint64_t one = fs::file_size(fa);
+        Rig r(device, 2, 0, 4, 64, d.string(), 7, -1, toy::kContext, nullptr, 2048,
+              [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                  sc.dir_cap = 3 * one / 4;   // (the chat alone is over it; the torn file is no record: it stands)
+                  hc.start_room = true;
+              });
+        const fs::path bad = d / "bad.sgcv";
+        fs::copy_file(fa, bad);
+        fs::resize_file(bad, one / 2);   // (the header stands, the body is cut short: the adoption's read fails)
+        r.loop->take_in(bad.string());   // (the server's take_in of the file its header listed)
+        first_turn(*r.loop, {fs::path(fa)});
+        CHECK(fs::exists(bad));   // (the failed hand-over's file stands)
+        CHECK(!fs::exists(fa));   // (the folder's check ran: the over-limit chat left)
+        uint64_t used = 0;
+        for (const auto& e : fs::directory_iterator(d))
+            if (e.path().extension() == ".sgcv") used += e.file_size();
+        CHECK(used <= 3 * one / 4);   // (the folder is under its cap)
+        CHECK(r.store->records().empty());   // (nothing owned: the torn file refused, the chat left)
+    }
+
+    // 4. two copies of the host: each its own folder.  A stray in a third folder - what a stopped copy left
+    // (adopt_strays globs the folders no running engine owns) - is handed to one copy; the other's folder is
+    // untouched.  The copy that takes it in keeps it, and its folder - over its cap once the stray is in -
+    // is brought under the cap soon after the start (the check ran after the adoption).
+    {
+        const fs::path da = base / "copy-a", db = base / "copy-b", ds = base / "strays";
+        fs::create_directories(da);
+        fs::create_directories(db);
+        fs::create_directories(ds);
+        const std::string faa = saved_chat(device, da, 5, 8);
+        const std::string fbb = saved_chat(device, db, 6, 9);
+        CHECK(!faa.empty() && !fbb.empty());   // (both copies' chats saved)
+        const uint64_t one = fs::file_size(fbb);
+        const fs::path stray = ds / "stray.sgcv";
+        fs::copy_file(fbb, stray);
+        Rig a(device, 2, 0, 4, 64, da.string());   // copy 0: no limit of its own here - its folder is untouched
+        Rig b(device, 2, 0, 4, 64, db.string(), 7, -1, toy::kContext, nullptr, 2048,
+              [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                  sc.dir_cap = 3 * one / 2;   // (over by one file's half once the stray is taken in)
+                  hc.start_room = true;
+              });
+        b.loop->take_in(stray.string());
+        // (pre-fix the stray moves in and nothing leaves; the fix: the older chat leaves)
+        first_turn(*b.loop, {fs::path(fbb), stray});
+        CHECK(fs::exists(db / "stray.sgcv"));   // (the stray was taken into the copy's folder)
+        CHECK(!fs::exists(ds / "stray.sgcv"));   // (the stray's folder is empty)
+        CHECK(!fs::exists(fbb));   // (the older chat left: the folder is under its cap soon after the start)
+        uint64_t used = 0;
+        int files = 0;
+        for (const auto& e : fs::directory_iterator(db))
+            if (e.path().extension() == ".sgcv") ++files, used += e.file_size();
+        CHECK(files == 1 && used <= 3 * one / 2);   // (the folder is under its cap)
+        CHECK(fs::exists(faa));   // (the other copy's folder is untouched)
+        int owned = 0;
+        for (conv::Record* rec : b.store->records())
+            if (rec->tier == conv::Tier::file) ++owned;
+        CHECK(owned == 1);   // (the taken-in chat is the one owned)
+    }
+
+    // 5. the normal rule, never a special one (PLAN-adopt-room-144 step 3): a chat taken into a folder whose
+    // cap is below the chat's own size has no room there - the oldest-first rule lets it leave like any other,
+    // the adoption giving it no exception (its stamp only rises, so it leaves last - here, last of two).
+    {
+        const fs::path d = base / "normal_rule";
+        fs::create_directories(d);
+        const std::string fa = saved_chat(device, d, 7, 8);
+        CHECK(!fa.empty() && fs::exists(fa));   // (the chat saved)
+        const uint64_t one = fs::file_size(fa);
+        const fs::path stray = d / "stray.sgcv";
+        fs::copy_file(fa, stray);
+        Rig r(device, 2, 0, 4, 64, d.string(), 7, -1, toy::kContext, nullptr, 2048,
+              [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                  sc.dir_cap = one / 2;   // (below one chat: neither chat has room)
+                  hc.start_room = true;
+              });
+        conv::Record* stray_rec = nullptr;
+        for (conv::Record* rec : r.store->records())
+            if (rec->file == stray.string()) stray_rec = rec;
+        CHECK(stray_rec != nullptr && r.store->records().size() == 2);   // (the stray indexed beside the chat)
+        r.loop->take_in(stray.string());   // (the server's take_in: the hand-over is taken in first)
+        first_turn(*r.loop, {fs::path(fa)});
+        CHECK(!fs::exists(fa) && !fs::exists(stray));   // (both left: the taken-in chat has no exception)
+        CHECK(r.store->records().empty());   // (the folder is under its cap - empty)
+    }
+
+    fs::remove_all(base);
+}
+
 // A model whose first prefill / decode stands still until released: quit() lands while the loop is
 // inside the call, as a SIGTERM does while a read is on the card.
 struct SlowModel final : sm::Model {
@@ -4341,7 +4557,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), recover_beside_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d), giveway_family_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), recover_beside_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), adopt_room_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d), giveway_family_cases(d);
     sampling_parse_case();
     read_join_cases(false);
     read_join_cases(true);

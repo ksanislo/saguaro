@@ -2517,6 +2517,17 @@ Record* Store::adopt(const std::string& file, std::string& err) {
         err = "conv: no session dir";
         return nullptr;
     }
+    // (PLAN-adopt-room-144) a file a record of this store already holds - the same path: the server listed
+    // the folder it stands in among the strays and handed it over again, or the same file is sent twice.  The
+    // record is the conversation; taking it in again only marks it used (its stamp rises, so the folder's size
+    // check leaves it last).  A second record for one file would let that check's drop delete the file from
+    // under the one that stays - the chat gone with it.
+    for (Record* o : recs_) {
+        if (o->file == file) {
+            touch(*o);
+            return o;
+        }
+    }
     auto r = std::make_unique<Record>();
     if (!read_file(file, *r, true, nullptr, err)) return nullptr;
     if ((int64_t) r->fed.size() + 1 > cfg_.max_cells) {
