@@ -177,6 +177,10 @@ Fixed:
 - Qwen on `saguaro-qfn`: a chat read back from its session file now saves only what is new; before, the first save
   after the read copied the whole conversation again on the serve thread - 4 s for 500K tokens, every slot stopped -
   though the file already held it. (#58, thanks to StrikeDeader)
+- **NemoChonk's setup no longer offers UD-Q8_K_XL, which comes in two parts.** The engine's loader reads one shard
+  only, so the two-part file downloaded whole (58 GB) and then failed to start; the setup leaves split files off
+  this family's menu and refuses one before the download, in words. The single-file packs are as before.
+  (#67, thanks to Bg983HjPD992)
 
 The model host's saved chats:
 

@@ -179,6 +179,22 @@ class TestCatalogEntries(unittest.TestCase):
         self.assertAlmostEqual(NC.main_gb("nano", "ud_q2_k_xl"), 38.33, places=2)
         self.assertAlmostEqual(NC.main_gb("nano", "ud_q3_k_xl"), 49.91, places=2)
 
+    def test_the_split_pack_is_held_and_the_single_file_packs_are_not(self):
+        # (issue #67: UD-Q8_K_XL comes in two shards and the engine's loader reads one shard only - the pack is
+        #  held off the menu (pack_is_split) and the refusal names the parts and the single-file packs; Flash's
+        #  packs are split too, though Flash is not offered at all)
+        self.assertTrue(NC.pack_is_split("nano", "ud_q8_k_xl"))
+        for p in ("mxfp4", "q2_k", "ud_q2_k_xl", "ud_q3_k_xl"):
+            self.assertFalse(NC.pack_is_split("nano", p), p)
+        for p in ("mxfp4", "q2_k"):
+            self.assertTrue(NC.pack_is_split("flash", p), p)
+        why = NC.split_refusal("nano", "ud_q8_k_xl")
+        self.assertIn("UD-Q8_K_XL", why)
+        self.assertIn("2 parts", why)
+        self.assertIn("reads one shard", why)
+        for single in ("Q2_K", "MXFP4", "UD-Q2_K_XL", "UD-Q3_K_XL"):
+            self.assertIn(single, why)
+
     def test_no_saguaro_made_quant_q2_q11(self):
         # (Q2/Q11: importable as published, never re-quantized - the catalog carries no quant recipe of its
         #  own.  \"packs\" is the catalog's downloadable-group structure, not a recipe, so it is not forbidden)
