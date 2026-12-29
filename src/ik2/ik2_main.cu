@@ -17200,25 +17200,6 @@ int main(int argc, char** argv) {
                         maya::platform::protocol_printf("@END error out_of_memory %zu 0 0 0\n", ids.size());
                     continue;
                 }
-                // (ik2-first-read-oom-144: the grow above commits the chunks; this asks the room the read's
-                //  first-use buffers - the BLAS workspaces' slack, the AMD grouped experts' rows - need beside
-                //  them, the tier giving way where the card is short (read_room).  A request inside the
-                //  committed start step never grows, and this is its protection too: the read's own)
-                std::string rerr;
-                if (!read_room(M, rerr, serve_maya)) {
-                    if (serve_maya) {
-                        maya::platform::protocol_printf("NOTE kv: the prompt read's work buffers have no room on this card: %s - the "
-                                    "request fails (a smaller --chunk or max_tokens needs less)\n",
-                                    rerr.c_str());
-                        maya::platform::protocol_printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
-                                    ("the GPU has no room for the prompt read's work buffers (" + rerr +
-                                     "; a smaller --chunk or max_tokens needs less)")
-                                        .c_str(),
-                                    ids.size());
-                    } else
-                        maya::platform::protocol_printf("@END error out_of_memory %zu 0 0 0\n", ids.size());
-                    continue;
-                }
             }
             g_img.clear();
             std::vector<uint64_t> sig(ids.size(), 0);
@@ -17232,6 +17213,31 @@ int main(int argc, char** argv) {
             }
             busy = true;
             g_wd_busy = true;
+            // (ik2-first-read-oom-144: the grow above committed the request's chunks; this asks the room the
+            //  read's first-use buffers - the BLAS workspaces' slack, the AMD grouped experts' rows at the
+            //  chunk - need beside them, the tier giving way where the card is short (read_room).  A request
+            //  inside the committed start step never grows, and this is its protection too: the read's own.
+            //  After busy, so a driver refusal inside the ask fails the request the request-time way - the
+            //  clean short below fails it with the grow's shape, the engine and its state untouched)
+            {
+                std::string rerr;
+                if (!read_room(M, rerr, serve_maya)) {
+                    if (serve_maya) {
+                        maya::platform::protocol_printf("NOTE kv: the prompt read's work buffers have no room on this card: %s - the "
+                                    "request fails (a smaller --chunk or max_tokens needs less)\n",
+                                    rerr.c_str());
+                        maya::platform::protocol_printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                                    ("the GPU has no room for the prompt read's work buffers (" + rerr +
+                                     "; a smaller --chunk or max_tokens needs less)")
+                                        .c_str(),
+                                    ids.size());
+                    } else
+                        maya::platform::protocol_printf("@END error out_of_memory %zu 0 0 0\n", ids.size());
+                    busy = false;
+                    g_wd_busy = false;
+                    continue;
+                }
+            }
             beat("the request's start (its kept state)");
             if (seed >= 0) rng.seed((uint64_t) seed);
             const uint64_t req_salt = rng();   // (the request's noise for its windows' tokens: its seed's, or a new one)
