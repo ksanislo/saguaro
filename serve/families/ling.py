@@ -131,10 +131,9 @@ def wanted(cfg: dict) -> bool:
         return False
     if sys.platform == "win32" or cfg.get("backend", "cuda") != "cuda":
         return False
-    cards = cfg.get("gpu")
-    if isinstance(cards, (list, tuple)) and len(cards) > HOST_CARDS:
-        return False
     try:
+        if len(cards(cfg)) > HOST_CARDS:
+            return False
         return carries_ling(host_exe(cfg))
     except ValueError:                     # (no saguaro-model here)
         return False

@@ -78,8 +78,9 @@ usually one. The setup refuses a number the card does not back.
 - **Thinking:** one switch, on by default. It offers Off and High; Off is really off.
 - **Sampling defaults** (inclusionAI's `generation_config.json`): temperature 1.0, top_p 0.95, top_k 20 - no min-p,
   no penalties.
-- **Drafting** with the model's own MTP block is `--drafting auto` by default: where the file has the block, the
-  engine measures once whether drafting makes answers faster on this PC and keeps the faster.
+- **Drafting** with the model's own MTP block is `--drafting auto` by default. `saguaro-ling` measures once whether
+  drafting makes answers faster on this PC and keeps the faster; the model host drafts up to 3 tokens a step where the
+  file has the block and the card has room for it. `--drafting off` in the config's args turns it off.
 - **Tool calls** work in the template's own format, read back by the server into the API's tool-call form, as for
   the other models.
 
