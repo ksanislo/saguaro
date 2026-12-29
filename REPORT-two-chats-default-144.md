@@ -185,3 +185,12 @@ family:
 - **No switch gates the new default.** It is the host's default, unconditional, like the host's own planning rules
   (`ref/RULES.md:7`); a config's value is the override, and the ONE start line says which of the two the host chose
   and why. If the manager wants it behind a switch until measured, that is a one-line change to gate the block.
+- **`--plan` reports the plan at the requested parallel, without the room-check fallback** (the fallback is in the
+  `serve` path; `--plan`/`--describe` return at `host_main.cpp:942`, before the block). This does not diverge from the
+  load in the real setup flow: the only families that run the setup's `--plan` check against the C++ host are
+  nemochonk and glimmer, and their configs **always** carry an explicit `"parallel"` (`tools/nemochonk/setup.py:343`,
+  `tools/glimmer/setup.py:299`, both `int(parallel)` default 2), so `parallel_given` is true and the block never fires
+  for them - `--plan` and the load agree. qfn's plan check (`saguaro.py:14909`) runs `qfn_exe()`, a separate engine, so
+  this change does not touch it; the ported families run no setup plan check and go straight to `serve`, where the block
+  resolves 2-or-1. A hand-written config with no `"parallel"` checked with `--plan` would report the plan at 2 even
+  where the load would drop to 1 - noted, not a flow the setup produces.
