@@ -885,6 +885,90 @@ void restart_file_current(const fs::path& root, const model::ModelSpec& s, FakeM
     }
 }
 
+// ---- a copy of a parked chat's opening (Store::fork): straight from its bytes in RAM
+
+struct ShortMemory : FakeMemory {
+    int left = 1 << 30;   // allocations that still pass
+    void* alloc(int dev, size_t bytes) override { return left-- > 0 ? FakeMemory::alloc(dev, bytes) : nullptr; }
+};
+
+void parked_fork(const fs::path& root) {
+    ShortMemory mem;
+    const auto s = kv_spec();
+    std::string err;
+    const conv::StoreConfig c = kv_cfg(root / "parked_fork");
+    {
+        conv::Store st(s, mem, c);
+        conv::Record* a = st.create(1, err);
+        feed(s, st, *a, 150, 1);
+        CHECK(st.checkpoint(*a, a->fed, err), "%s", err.c_str());
+        feed(s, st, *a, 50, 2);
+        CHECK(st.save(*a, err), "%s", err.c_str());
+        const uint64_t first = st.stats().save_bytes;
+        const std::vector<int32_t> was = a->fed;
+        a->busy = true;   // (as the host has it)
+        CHECK(st.park(*a, err), "%s", err.c_str());
+        const auto bytes = a->parked;
+        const auto whole = [&] { return a->tier == conv::Tier::host && a->fed == was && a->parked == bytes && a->ckpt_tokens.size() == 150; };
+
+        // refused for room at each of its allocations, or a copy that fails: nothing is left of it, the history as it was
+        int refused = 0;
+        conv::Record* x = nullptr;
+        for (int n = 0; n < 64 && !x; ++n) {
+            mem.left = n;
+            x = st.fork(*a, 150, 2, err);
+            if (x) break;
+            ++refused;
+            CHECK(st.records().size() == 1 && whole(), "refused at allocation %d", n);
+        }
+        mem.left = 1 << 30;
+        CHECK(x && refused >= 3, "%d allocations refused", refused);
+        if (!x) return;
+        mem.fail_copy = true;
+        CHECK(!st.fork(*a, 150, 3, err) && st.records().size() == 2 && whole(), "a copy that fails");
+        mem.fail_copy = false;
+        CHECK(!st.fork(*a, 149, 3, err) && st.records().size() == 2, "no point there");
+
+        CHECK(whole() && x->fed.size() == 150 && state_of(s, *x, 0, false), "the copy is the opening, the history stays parked");
+        feed(s, st, *x, 40, 5);
+        CHECK(state_of(s, *x, 0, false) && whole(), "the copy goes on, apart from the history");
+
+        // the history comes back and goes on, and its file takes only what is new
+        CHECK(st.make_resident(*a, err) && a->fed == was && state_of(s, *a, 0, false), "the history comes back: %s", err.c_str());
+        feed(s, st, *a, 10, 6);
+        CHECK(st.save(*a, err), "%s", err.c_str());
+        CHECK(st.stats().save_bytes - first < first / 2, "the save after it is appended: %llu of %llu",
+              (unsigned long long) (st.stats().save_bytes - first), (unsigned long long) first);
+        CHECK(back(s, mem, c) == 210, "the history's file reads back");
+
+        // past the K/V window a parked chat keeps its host tier in place: refused as it stands, copied once it is back
+        conv::Record* w = st.create(7, err);
+        feed(s, st, *w, 600, 7);
+        CHECK(st.checkpoint(*w, w->fed, err), "%s", err.c_str());
+        feed(s, st, *w, 20, 8);
+        w->busy = true;
+        CHECK(w->views[1].split > 0 && st.park(*w, err), "a slid one parks: %s", err.c_str());
+        CHECK(!st.fork(*w, 600, 8, err) && w->tier == conv::Tier::host && w->fed.size() == 620, "a slid one goes the old way");
+        CHECK(st.make_resident(*w, err) && state_of(s, *w, 0, false), "it is whole: %s", err.c_str());
+        conv::Record* y = st.fork(*w, 600, 8, err);
+        CHECK(y && state_of(s, *y, 0, false) && state_of(s, *w, 0, false), "copied from the cards: %s", err.c_str());
+    }
+    {   // a pinned part stays where it is when its chat parks: the old way too
+        auto sp = kv_spec();
+        sp.state[2].pinned = true;
+        conv::Store st(sp, mem, kv_cfg(root / "parked_fork_pinned"));
+        conv::Record* a = st.create(1, err);
+        feed(sp, st, *a, 150, 1);
+        CHECK(st.checkpoint(*a, a->fed, err), "%s", err.c_str());
+        feed(sp, st, *a, 50, 2);
+        a->busy = true;
+        CHECK(st.park(*a, err) && !st.fork(*a, 150, 2, err) && a->tier == conv::Tier::host, "a pinned one goes the old way");
+        CHECK(st.make_resident(*a, err) && state_of(sp, *a, 0, false), "it is whole: %s", err.c_str());
+        conv::Record* x = st.fork(*a, 150, 2, err);
+        CHECK(x && state_of(sp, *x, 0, false), "copied from the cards: %s", err.c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1666,6 +1750,7 @@ int main() {
     growing_files(root);
 #endif
     points_by_card(root);
+    parked_fork(root);
     kept_point(root);
     kept_point_ram_short(root);
     restart_file_current(root, s, mem);

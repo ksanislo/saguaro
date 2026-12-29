@@ -677,6 +677,23 @@ bool HostLoop::open(Row& r) {
         find_state(r);
         return true;
     }
+    // a point of another chat's history that goes on past it (an agent's helper, a second chat over one opening, a chat
+    // whose client has a new number after a restart): this chat takes a copy, as QFN's slots do; no room for one: the
+    // history gives way.  A parked history stays parked: its copy comes straight from RAM.
+    const auto copied = [&] {
+        if (!mt.from_ckpt || !r.req.hint || !rec->hint || rec->hint == r.req.hint || store_.config().point_every <= 0 ||
+            (int64_t) rec->fed.size() <= mt.reuse)
+            return;
+        if (conv::Record* copy = store_.fork(*rec, mt.reuse, r.req.hint, err)) {
+            rec->busy = false;
+            rec = copy;
+            rec->busy = true;
+            mt.rec = rec;
+            mt.from_ckpt = false;
+        }
+        err.clear();
+    };
+    if (rec && rec->tier == conv::Tier::host) store_.settle(), copied();
     if (rec && rec->tier != conv::Tier::device) {
         store_.settle();       // room first: an idle conversation past the resident count parks
         if (!store_.make_resident(*rec, err)) {
@@ -696,19 +713,7 @@ bool HostLoop::open(Row& r) {
         rec->busy = true;
         mt.rec = rec;
     }
-    // a point of another chat's history that goes on past it (an agent's helper, a second chat over one opening): this
-    // chat takes a copy, as QFN's slots do; no room for one: the history gives way
-    if (mt.from_ckpt && r.req.hint && rec->hint && rec->hint != r.req.hint && store_.config().point_every > 0 &&
-        (int64_t) rec->fed.size() > mt.reuse) {
-        if (conv::Record* copy = store_.fork(*rec, mt.reuse, r.req.hint, err)) {
-            rec->busy = false;
-            rec = copy;
-            rec->busy = true;
-            mt.rec = rec;
-            mt.from_ckpt = false;
-        }
-        err.clear();
-    }
+    copied();
     if (mt.from_ckpt && !store_.restore_checkpoint(*rec, err, mt.reuse)) {
         std::fprintf(stderr, "[host] slot %d: %s - read anew\n", slot, err.c_str());
         mt.reuse = 0;

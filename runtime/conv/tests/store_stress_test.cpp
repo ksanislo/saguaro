@@ -237,6 +237,8 @@ bool state_of(const Toy& t, conv::Record& r, int64_t from, bool put) {
     return same;
 }
 
+int forks_parked = 0;   // forks of a parked history over the whole run
+
 // The host marks a chat busy before it is opened, read or stepped: what makes room for another then leaves it alone.
 struct Busy {
     conv::Record* r;
@@ -488,8 +490,14 @@ struct Run {
             const int64_t pos = at[rng() % at.size()];
             const int64_t h2 = next_hint++;
             std::string err;
+            const Busy at_work(a);
+            const bool parked = rng() % 2 && st->park(*a, err);   // (a parked history: copied from RAM, and it stays there)
+            const std::vector<int32_t> was = a->fed;
             conv::Record* x = st->fork(*a, pos, h2, err);
-            if (!x) return;   // (no point at pos any more: thinned)
+            if (!x) return;   // (no point at pos any more: thinned; no room; a parked one with a kept host tier)
+            forks_parked += parked;
+            CHECK(!parked || a->tier == conv::Tier::host, "the parked history stays parked");
+            CHECK(a->fed == was, "the history keeps its tokens");
             CHECK(x->fed.size() == (size_t) pos, "the fork holds the opening: %zu of %lld", x->fed.size(), (long long) pos);
             CHECK(state_of(toy, *x, 0, false), "the fork's state is a fresh read of the opening");
             chats.push_back({h2, x->fed, true, x->img_keys});   // (a fork carries its parent's pictures' keys)
@@ -1277,6 +1285,6 @@ int main(int argc, char** argv) {
         }
     }
     if (!fails) fs::remove_all(root, ec);
-    std::printf("store_stress_test: %s (%d seeds)\n", fails ? "FAIL" : "ok", run);
+    std::printf("store_stress_test: %s (%d seeds, %d forks of a parked history)\n", fails ? "FAIL" : "ok", run, forks_parked);
     return fails ? 1 : 0;
 }
