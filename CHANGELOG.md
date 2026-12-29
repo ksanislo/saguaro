@@ -70,6 +70,7 @@ the load what it took or why it did not - `ACTIVE` or the reason - when it is on
 
 Switches, all off until measured:
 
+- `SAGUARO_HOST_READ_COMPANY`: a long read keeps shorter chunks for 20 s after another chat paused or ended.
 - `SAGUARO_HOST_READ_WAIT_CHUNK`: a long read takes short chunks while another chat waits, not only while one writes.
 - `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
   as `saguaro-qfn` feeds waiting reads with the running ones.
@@ -115,7 +116,8 @@ Fixed:
 
 - **A chat that comes back without its last answer's thinking saves only what is new.** The first save after a restart or
   a parked chat's return wrote the whole conversation again (hundreds of MB on a long chat). A chat that only shares
-  the opening with a saved one still gets a file of its own.
+  the opening with a saved one still gets a file of its own; on the model host only while the memory has room for a copy.
+- A cancelled chat ends before the next part of another chat's long read, not after it (up to 21 s on a Tesla P40).
 - **Inkling 2 on a 16 GB AMD card no longer runs out of GPU memory when the first question is a long one**: the read asks
   for its work memory first, and the least used experts make room. 1.4.3 has the same fault.
 - A chat a server hands over at the start is no longer removed by the check of the session folder's size.
