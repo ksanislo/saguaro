@@ -122,21 +122,28 @@ using FetchJobPtr = std::shared_ptr<FetchJob>;
 // instead: a save lands far faster than its tokens are read again, and this stays under the watchdog's 60 s.
 constexpr std::chrono::seconds kTurnSaveWait{30};
 
-// Where the file `s`'s last reply starts: session_last_reply_start (conversation_file.hpp, the recorded
-// checkpoints) and the figure the file's own header carries (SavedConversation::reply_start, return-save3-144).
-// Whether a place that took `tokens` of the session file's conversation may write on that file (its turn saves follow it,
-// SessionDir::follow): all of it (its next turn goes on at the file's end), or part of it but at
-// least up to the start of the file's LAST reply (`session_last_reply_start`) - so that what the file's save
-// replaces is the last reply alone (a chat that came back with its tail gone, P40 12-28).  Less than that - a
-// chat that only starts like the file's (agents share a 10-20K token opening), an edit further back - gets a
-// file of its own and leaves the file untouched, as before the widening of 12-28 (f352499b99).  A file that
-// does not tell where its last reply starts is not followed on a part taken.
+// Whether a place that took `tokens` of the session file's conversation may write on that file (its turn saves
+// follow it, SessionDir::follow): all of it (its next turn goes on at the file's end), or part of it but at
+// least up to the start of the file's LAST reply - so that what the file's save replaces is the last reply alone
+// (a chat that came back with its tail gone, P40 12-28).  The start is the figure the file's own header carries
+// where it has one (SavedConversation::reply_start, return-save3-144: the save's answer from the conversation's
+// WHOLE chain, sound even where a pin cut the recorded checkpoints down to the pin, F1), else the deepest
+// recorded checkpoint that is a start of it (session_last_reply_start); the two take the deeper, a figure left
+// stale by a step back not admitting what the recorded checkpoints no longer would.  A file that carries no
+// figure - v1/v2, or a v3 written before return-save3-144 - does not tell where its last reply starts and cannot
+// be made to: a pin's cut and an ordinary recorded pair are the same bytes at read time, so it is not followed
+// on a part taken (its chat goes on with a file of its own; the next save writes the figure, and the file is
+// followed after that).  Less than the start - a chat that only starts like the file's (agents share a 10-20K
+// token opening), an edit further back - gets a file of its own and leaves the file untouched, as before the
+// widening of 12-28 (f352499b99).
 inline bool session_file_followable(const SavedConversation& s, int64_t tokens) {
     const int64_t live = (int64_t) s.live.ids.size();
     if (tokens <= 0 || live <= 0 || tokens > live) return false;
     if (tokens >= live) return true;   // took all of it
-    const int64_t at = session_last_reply_start(s);
-    return at >= 0 && tokens >= at;
+    if (s.reply_start <= 0) return false;   // the file does not tell (return-save3-144)
+    int64_t at = s.reply_start;
+    if (const int64_t derived = session_last_reply_start(s); derived > at) at = derived;
+    return tokens >= at;
 }
 
 // The exit save's time budget for `bytes` at `rate` bytes/s (0: none measured - kExitSaveAssumedRate, a slow SATA
@@ -281,8 +288,10 @@ public:
     // is a delta onto that file from the common length, as its next ones are; a file holding more than the place
     // took has its part past the common length replaced, as an ordinary next turn after a step back does.  The
     // caller follows only what session_file_followable admits (return-save2-144): the whole conversation, or a
-    // part taken at least up to the start of the file's LAST reply (session_last_reply_start) - so what the
-    // file's save replaces is the last reply alone (a chat that came back with its tail gone, P40 12-28).  A
+    // part taken at least up to the start of the file's LAST reply (the figure the file's header carries for it,
+    // SavedConversation::reply_start, return-save3-144; else the deepest recorded checkpoint that is a start of
+    // it, session_last_reply_start) - so what the file's save replaces is the last reply alone (a chat that came
+    // back with its tail gone, P40 12-28).  A file that carries no figure is not followed on a part taken.  A
     // place that took less - a chat that only starts like the file's (agents share a 10-20K token opening), an
     // edit further back - takes no track and gets a file of its own, the file untouched.  Another save that
     // moves the file first breaks the track (the next capture is whole).  nullptr: no such file.

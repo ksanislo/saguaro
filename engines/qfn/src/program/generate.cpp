@@ -10794,15 +10794,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                     j.src_copy = true;
                     // the place takes the conversation its session file holds and goes on with its own: the first
                     // save is a delta from the common length when it took the file whole (its next turn goes on at
-                    // the file's end) or partly but at least up to the start of the file's LAST reply - the deepest
-                    // checkpoint the save made at a prompt's end (session_file_followable) - so that what the file's
-                    // save replaces is the last reply alone: the chat came back with its tail gone, the client left
-                    // the last answer's thinking out (P40 12-28: 59084 of the file's 59387 tokens), and the file's
-                    // part past the common length is replaced as an ordinary next turn after a step back does
-                    // (session_log: a rewound conversation stops naming the chunks past its divergence).  A chat
-                    // that only starts like the file's (agents share a 10-20K token opening) or an edit further back
-                    // gets a file of its own and leaves this one untouched, as before f352499b99; a file that does
-                    // not tell where its last reply starts is not followed on a part taken.
+                    // the file's end) or partly but at least up to the start of the file's LAST reply - the figure
+                    // the file's header carries for it, the save's answer from the conversation's whole chain where
+                    // a pin cut the recorded checkpoints down to the pin (session_file_followable,
+                    // return-save3-144) - so that what the file's save replaces is the last reply alone: the chat
+                    // came back with its tail gone, the client left the last answer's thinking out (P40 12-28:
+                    // 59084 of the file's 59387 tokens), and the file's part past the common length is replaced as
+                    // an ordinary next turn after a step back does (session_log: a rewound conversation stops
+                    // naming the chunks past its divergence).  A chat that only starts like the file's (agents
+                    // share a 10-20K token opening) or an edit further back gets a file of its own and leaves this
+                    // one untouched, as before f352499b99; a file that carries no figure - v1/v2, or written
+                    // before return-save3-144 - does not tell where its last reply starts and is not followed on a
+                    // part taken.
                     if (got > 0 && saved.image && !saved.image->file.empty() && saved.image->file_commit != 0 &&
                         strata::core::session_file_followable(*saved.image, saved.tokens)) {
                         j.src_file = saved.image->file;
