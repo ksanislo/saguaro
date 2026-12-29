@@ -441,6 +441,18 @@ inline bool rows_on() {
     return e != nullptr && std::atoi(e) == 1;
 }
 
+// (hy4-joined-144) The host family's joined pass: a step's rows - several chats' - run in ONE window over the
+// conversations' memory each (the engine's forward_rows, unit 3), as the other host families run a step's rows
+// (ik2's joined pass, the SAGUARO_IK2_HOST_JOIN path's; ds4's engine window over the rows).  A chat alone takes
+// the same path: one row is the window the single-conversation path runs.  Off (default) until measured on a
+// card: the rows one after the other, as unit 1 had it.  SAGUARO_HY4_ROWS (unit 3's own switch) enables the same
+// pass; with the drafter on the step's rows run one after the other whichever is on (the engine's forward_rows
+// refuses the drafter's hring - the joined pass cannot carry the drafts, hy4_model.cu's refusal).
+inline bool join_on() {
+    const char* e = std::getenv("SAGUARO_HY4_HOST_JOIN");
+    return e != nullptr && std::atoi(e) == 1;
+}
+
 // (unit 4, SAGUARO_HY4_GIVE_WAY=1) The expert VRAM gives way to the chats' growth: the load keeps the chats' memory
 // at their first cells (the Store's initial_cells) and reserves each layer's expert slots in blocks behind one range
 // each; a growing chat asks the engine for the room back (Model::give_vram) and a quiet point takes it back
