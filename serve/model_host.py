@@ -47,6 +47,19 @@ MAX_SLOTS = 256
 PENALTY_WINDOW_MAX = 4096
 MEMORY_END = ("(The answer was stopped here: no memory for its context to grow for 120 s, and nothing left that could "
               "give some. The conversation is kept - ask it to continue.)")
+# PLAN-turn-reuse-families-144: the families whose chat template keeps an earlier turn's reasoning in the next
+# prompt (Qwen's is the reference, tools/qwen4/chat_template.jinja's preserve_thinking) - a reply that comes back
+# without its thinking is not read again (serve/qfn_engine.py's TurnReuse, as for qfn since c648f3bfb1).  GLM's
+# (serve/glm5_chat_template.jinja: clear_thinking false's default renders a past turn's reasoning), Ling's
+# (tools/ling/chat_template.jinja: preserve_thinking true's default), NemoChonk's (tools/mistral5/chat_template.
+# jinja: [THINK] ... [/THINK] ahead of the turn), Inkling 2's (tools/ik2/chat_template.jinja: <|content_thinking|>
+# segment), MiniMax-M3.1's (tools/mm3/chat_template.jinja: every assistant turn's thinking) and Glimmer's
+# (tools/glimmer/chat_template.jinja: the to=self message) templates render the reasoning they are given, so the
+# engine's own tokens are always the right ones to put back.  DeepSeek (serve/ds41_encoding.py's drop_thinking -
+# its own serving drops an earlier turn's reasoning at the next user turn) and Hy4-flash (its template:
+# preserved_thinking false without tools) expect the thinking gone, so the splice would put it back where the
+# model expects it gone - REPORT-turn-reuse-families-144.md's table asks the manager.
+TURN_REUSE_FAMILIES = frozenset({"qfn", "glm", "ling", "mm3", "ik2", "nemochonk", "glimmer"})
 
 
 def host_args(cfg: dict) -> list[str]:
@@ -369,7 +382,7 @@ class ModelHostEngine:
                 raise RuntimeError(f"the model host refused to load: {fields.get('msg')}")
         self.multi = int(self.info.get("multi") or 1)
         self.family = self.info.get("family")
-        if self.family == "qfn":           # (as saguaro-qfn's driver: a reply that comes back without its thinking is not read again)
+        if self.family in TURN_REUSE_FAMILIES:   # (as saguaro-qfn's driver: a reply that comes back without its thinking is not read again)
             from serve.qfn_engine import TurnReuse
             if getattr(self, "turn_reuse", None) is None:
                 self.turn_reuse = TurnReuse()
