@@ -99,6 +99,17 @@ class ReplyCarriedPerFamily(unittest.TestCase):
                                           "function": {"name": "bash", "arguments": {"command": "rm -rf /"}}}]}
                 self.assertFalse(reply_carried(edited, call))
 
+    def test_text_after_the_last_call_is_another_reply(self):
+        # (REVIEW-RESULT F1: text after the last call is another reply - a client that strips it must not be taken
+        #  for the engine's own, in every family's notation, as the qwen tag path's text[last_close:] does)
+        tail = " and also read README"
+        for fam, (path, flags, wrote, call) in FAMILIES.items():
+            with self.subTest(fam):
+                with_tail = call + tail
+                kept = {"role": "assistant", "content": tail, "tool_calls": CALL_BACK["tool_calls"]}
+                self.assertTrue(reply_carried(kept, with_tail))
+                self.assertFalse(reply_carried(CALL_BACK, with_tail))
+
 
 class PrepareSplicesPerFamily(unittest.TestCase):
     """The real Service.prepare() over each family's pinned template and the byte tokenizer: a reply the client
@@ -158,6 +169,19 @@ class PrepareSplicesPerFamily(unittest.TestCase):
                 self.assertEqual(eng.turn_reuse.figures()["hits"], 0)
                 self.assertEqual(eng.turn_reuse.figures()["missed"].get("the reply was edited"), 1)
                 self.assertEqual(ids2, svc.render_ids(msgs + [back, {"role": "user", "content": "thanks"}],
+                                                      schemas, {}))
+
+    def test_text_after_the_last_call_keeps_the_edit(self):
+        # (REVIEW-RESULT F1, at the prepare level: the engine wrote a call with prose after it; a client that sent
+        #  the bare call back - the prose dropped - gets its own prompt, not the splice)
+        tail = " and also read README"
+        for fam, (path, flags, wrote, call) in FAMILIES.items():
+            with self.subTest(fam):
+                svc, eng, msgs, ids, gen, schemas = self._turn1(fam, call + tail, tools=True)
+                ids2, _ = self._turn2(svc, msgs, CALL_BACK, schemas)
+                self.assertEqual(eng.turn_reuse.figures()["hits"], 0)
+                self.assertEqual(eng.turn_reuse.figures()["missed"].get("the reply was edited"), 1)
+                self.assertEqual(ids2, svc.render_ids(msgs + [CALL_BACK, {"role": "user", "content": "thanks"}],
                                                       schemas, {}))
 
     def test_a_history_that_moved_before_the_reply_falls_back(self):
