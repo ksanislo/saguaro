@@ -1844,6 +1844,9 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
     while not done.wait(0.5):
         try:
             with open(log_path, "rb") as f:
+                f.seek(0, 2)
+                if pos > f.tell():
+                    pos = 0                      # (PLAN-log-size-145: the log moved at its cap: read the new file)
                 f.seek(pos)
                 chunk = f.read()
         except OSError:
@@ -1879,9 +1882,11 @@ def engine_log_tail(log: str | None, offset: int = 0, n: int = 20) -> list:
         return []
     try:
         with open(log, "rb") as f:
-            f.seek(0, 2)
-            start = max(offset, f.tell() - 65536)              # (enough for n lines, never an earlier start's whole log)
-            f.seek(start)
+            size = f.seek(0, 2)
+            start = max(offset, size - 65536)                  # (enough for n lines, never an earlier start's whole
+            if start > size:                                   #  log)
+                start = 0                                      # (PLAN-log-size-145: the log moved at its cap: read
+            f.seek(start)                                      #  the new file from its start)
             text = f.read().decode("utf-8", "replace")
     except OSError:
         return []
@@ -2004,14 +2009,20 @@ class StrataEngine:
         self.log_path = log
         if log:
             Path(log).parent.mkdir(parents=True, exist_ok=True)   # (#2334: a deleted log folder is recreated at start/restart - open() creates the file, not its folder, and restart() re-enters __init__ with the stored spawn)
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        self.log = logctx.open_log(log) if log else subprocess.DEVNULL   # (capped, PLAN-log-size-145)
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0
         if log:
             threading.Thread(target=narrate_start, args=(log, log_start, args, loading),
                              daemon=True).start()
+        # a capped log moves its file at the cap: the engine's stderr goes through a pump thread into the shared
+        # handle (its lines go on into the new file), never an inherited descriptor of the moved file
+        piped = logctx.needs_pipe(self.log)
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
+                                     stderr=subprocess.PIPE if piped else self.log, text=True, encoding="utf-8",
+                                     bufsize=1, env=env)
+        if piped:
+            threading.Thread(target=logctx.copy_lines, args=(self.proc.stderr, self.log), daemon=True).start()
         track_spawned(self.proc)
         self.max_context = 0
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
@@ -2148,8 +2159,9 @@ class StrataEngine:
         sizes it offers (measured here, so it fits this model, this split and these cards)."""
         try:
             with open(self.log_path, "rb") as f:
-                f.seek(offset)
-                text = f.read(8 << 20).decode("utf-8", "replace")
+                size = f.seek(0, 2)
+                f.seek(0 if offset > size else offset)   # (PLAN-log-size-145: a log that moved at its cap - the
+                text = f.read(8 << 20).decode("utf-8", "replace")   #  offset is past the new file's end - from its start)
         except OSError:
             return
         per = {}
@@ -3406,12 +3418,17 @@ class Vision:
                 args = [x for x in args if x != "--gpu"] + \
                     (["--threads", str(self.cpu_threads)] if self.cpu_threads and "--threads" not in args else [])
                 env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
+        # a capped log moves its file at the cap (PLAN-log-size-145): the encoder's stderr goes through a pump
+        # thread into the shared handle, never an inherited descriptor of the moved file
+        piped = logctx.needs_pipe(self.log)
         try:
             self.proc = subprocess.Popen(args + (["--no-warmup"] if self.lend is not None or self.room is not None
                                                  else []),
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
-                                         bufsize=1, env=env)
+                                         stderr=subprocess.PIPE if piped else (self.log or subprocess.DEVNULL),
+                                         text=True, encoding="utf-8", bufsize=1, env=env)
+            if piped:
+                threading.Thread(target=logctx.copy_lines, args=(self.proc.stderr, self.log), daemon=True).start()
             track_spawned(self.proc)
             line = self.proc.stdout.readline()
             if not line.startswith("READY"):
@@ -11962,11 +11979,13 @@ class LoadState:
         with self._log_lock:
             try:
                 with open(self.log_path, "rb") as f:
+                    size = f.seek(0, 2)
                     if self._pos is None:
-                        f.seek(0, 2)
-                        self._pos = f.tell()
+                        self._pos = size
                         return
-                    f.seek(self._pos)
+                    if self._pos > size:
+                        self._pos = 0                          # (PLAN-log-size-145: the log moved at its cap:
+                    f.seek(self._pos)                          #  the new file is read from its start)
                     chunk = f.read(262144)                     # (a 256 KiB step of the log, per look at most)
                     cut = chunk.rfind(b"\n") + 1               # only complete lines: the half one is read again
                     if cut:
@@ -12677,8 +12696,10 @@ class ServerLogTee:
     def _out(self, text):
         try:
             self.handle.write(text)
-        except (OSError, ValueError):        # the log went away: the terminal still gets the line
-            pass
+            self.handle.flush()              # (the handle used to be line-buffered (buffering=1): every line on the
+        except (OSError, ValueError):        #  file at once, so a killed server lost none of its last lines.  The
+            pass                             #  shared RotatingLog is block-buffered, so the writer flushes here -
+                                             #  one writer thread, one line at a time, the cost buffering=1 paid)
         try:
             self.stream.write(text)
             self.stream.flush()              # (the stream is block-buffered on a pipe: without this the line
@@ -12774,8 +12795,8 @@ def tee_server_log(path: str) -> None:
     if not path or isinstance(sys.stdout, ServerLogTee) or isinstance(getattr(sys.stdout, "stream", None), ServerLogTee):
         return
     try:
-        handle = open(path, "a", encoding="utf-8", buffering=1)
-    except OSError as e:
+        handle = logctx.open_log(path)      # (capped, PLAN-log-size-145: the shared handle - the engine's driver, the
+    except OSError as e:                    #  vision encoder and this tee all move the file between whole lines)
         print(f"[saguaro] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
         return
     print(f"[saguaro] this server's lines go to {path} too", flush=True)
@@ -12835,7 +12856,7 @@ def start_qfn(cfg: dict, tok, config_path, vmem_file: Path | None = None):
     if vcfg:
         if cfg.get("log"):
             Path(cfg["log"]).parent.mkdir(parents=True, exist_ok=True)   # (#2334: a deleted log folder is recreated)
-        vlog = open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None
+        vlog = logctx.open_log(cfg["log"]) if cfg.get("log") else None   # (capped, PLAN-log-size-145)
         if vcfg.get("elastic") is True:
             # the elastic encoder (QFN's own reader class): it stays down until Service._vision_up starts it
             vision = QE.Vision(dict(vcfg), log=vlog, env=QE.vision_env(cfg, env))
@@ -13462,6 +13483,8 @@ def main() -> int:
         if why:
             return card_hold_refused(cfg, why)
     apply_server_env(cfg)
+    logctx.set_log_limit(cfg.get("log_max_mb"))         # (PLAN-log-size-145: the run's log's size cap, before the
+                                                         #  first handle opens - an existing big log moves at that open)
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [saguaro] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
     # the server's own lines go to the run's log as well (the engine writes its stderr there): a run whose terminal
@@ -13554,7 +13577,7 @@ def main() -> int:
             vcfg_in = cfg.get("vision") or None
             if vcfg_in and cfg.get("log"):
                 Path(cfg["log"]).parent.mkdir(parents=True, exist_ok=True)   # (#2334: a deleted log folder is recreated)
-            vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg_in else None
+            vlog = (logctx.open_log(cfg["log"]) if cfg.get("log") else None) if vcfg_in else None   # (capped, PLAN-log-size-145)
             # pictures: the encoder's environment, whether it runs on demand, and the engine's environment (one function,
             # also the bench's: tools/maya_bench.py start_command)
             vmem_file = Path(a.config).resolve().with_name("vision-memory.json")

@@ -34,7 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from config_values import is_model_host, seen_devices, set_flag  # noqa: E402
-from serve import logit_bias as bias_api  # noqa: E402
+from serve import logctx, logit_bias as bias_api  # noqa: E402
 from serve import turbo_live  # noqa: E402
 from serve.engine_client import EngineClient, EngineGone, _read_frame  # noqa: E402
 from serve.logprobs import LpToken, logprobs_asked, parse_lp  # noqa: E402
@@ -340,15 +340,20 @@ class ModelHostEngine:
 
     def _start(self):
         self.exit_save = None              # (when, seconds): the host's own word at quit
-        log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
-        self._log_from = log.seek(0, os.SEEK_END) if self.log_path else 0
+        # (PLAN-log-size-145: the run's log through the one capped handle; a capped log moves its file at the cap,
+        #  so the host's stderr goes through a pump thread into it, never an inherited descriptor of the moved file)
+        rot = logctx.open_log(self.log_path) if self.log_path else None
+        log = subprocess.DEVNULL if rot is None else (subprocess.PIPE if rot.max_bytes > 0 else rot)
+        self._log_from = os.path.getsize(self.log_path) if self.log_path else 0
         try:
             self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                          env=self.env, bufsize=0,
                                          **({"preexec_fn": lambda: os.nice(self.nice) and None} if self.nice else {}))
         finally:
-            if log is not subprocess.DEVNULL:
-                log.close()                            # (the child holds its own copy)
+            if rot is not None and rot.max_bytes <= 0:
+                rot.close()                           # (the child holds its own copy of the descriptor)
+        if rot is not None and rot.max_bytes > 0:
+            threading.Thread(target=logctx.copy_bytes, args=(self.proc.stderr, rot), daemon=True).start()
         self.client = EngineClient(self.proc, mode="frame")
         if self._started is not None:
             self._started(self)
@@ -410,7 +415,11 @@ class ModelHostEngine:
         if self.log_path:
             try:
                 with open(self.log_path, "rb") as f:
-                    f.seek(max(self._log_from, f.seek(0, os.SEEK_END) - 65536))
+                    size = f.seek(0, os.SEEK_END)
+                    start = max(self._log_from, size - 65536)
+                    if start > size:
+                        start = 0                              # (PLAN-log-size-145: the log moved at its cap:
+                    f.seek(start)                              #  read the new file from its start)
                     lines = [x.rstrip()[:500] for x in f.read().decode("utf-8", "replace").splitlines() if x.strip()][-20:]
             except OSError:
                 pass

@@ -9,10 +9,14 @@
   (none by default), the kind of client from its User-Agent, and a short fingerprint of its API key (never the key).
 - "event_log" (a folder): one JSON line per finished request and per conversation parked or restored, in a file per day
   (<model>-YYYY-MM-DD.jsonl), kept "event_log_days" days (30).
+- The run's log file (the config's "log") has a size cap (PLAN-log-size-145): at "log_max_mb" (default 100, 0 = no
+  limit) it moves to <name>.log.1 - one older file kept - and a new file starts, between whole lines and without
+  stopping the engine (RotatingLog / open_log below; an existing big log moves once at the next start).
 """
 from __future__ import annotations
 
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -142,6 +146,144 @@ def copy_lines(stream, log: StampedLog) -> None:
             log.flush()
         except (OSError, ValueError):
             pass
+
+
+def copy_bytes(stream, log) -> None:
+    """A thread: a binary stream's lines into a log - the model host's stderr, the binary twin of copy_lines above
+    (its lines are the "saguaro-model: ..." the crash page reads back).  The same rule: never stops reading while the
+    child runs (a full pipe would stop it); a closed log only drops the bytes.  Lines, not raw chunks: a 64 KiB chunk
+    can end mid-line and the server's tee - a second writer on the same handle - can land between the chunks and
+    split the line in the log (REVIEW-RESULT-log-size-145 finding 5).  The host's pipe is raw (it runs with bufsize=0)
+    and a raw FileIO's readline is a syscall per byte, so the stream is buffered here for readline's sake."""
+    reader = stream if isinstance(stream, io.BufferedReader) else io.BufferedReader(stream)
+    for line in iter(reader.readline, b""):
+        try:
+            log.write(line)
+            log.flush()
+        except (OSError, ValueError):
+            pass
+
+
+# ---- the run's log file, capped (PLAN-log-size-145) ------------------------------------------------------------------
+
+LOG_MAX_BYTES_DEFAULT = 100 << 20        # 100 MiB: the config's "log_max_mb" default
+_log_limit = LOG_MAX_BYTES_DEFAULT
+
+
+def set_log_limit(max_mb) -> None:
+    """The config's "log_max_mb" in MiB (serve/server.py's main, before the first handle opens): the log's size cap.
+    0 = no limit; an unreadable value keeps the default."""
+    global _log_limit
+    try:
+        v = LOG_MAX_BYTES_DEFAULT >> 20 if max_mb is None or str(max_mb).strip() == "" else int(max_mb)
+    except (TypeError, ValueError):
+        v = LOG_MAX_BYTES_DEFAULT >> 20
+    _log_limit = max(0, v) << 20
+
+
+def log_limit() -> int:
+    """The log's size cap in bytes (0 = no limit)."""
+    return _log_limit
+
+
+class RotatingLog:
+    """The run's log file with a size cap: at `max_bytes` the file moves to <name>.log.1 (one older file kept - the
+    move replaces what it finds) and a new file of the same name starts.  The writers hold THIS object, not the
+    file's descriptor: the move happens between whole writes under the lock, so no line is lost or torn, and the
+    engine's own output (whose stderr a pump thread writes here, never an inherited descriptor) goes on into the new
+    file.  An existing log past the cap moves once, at the next start (never deleted).  A write after close() reopens
+    the file: one handle outlives the engine stops that close it (the server's tee, the next start).  max_bytes = 0:
+    no limit, no move."""
+
+    def __init__(self, path: str, max_bytes: int):
+        self.path = os.path.abspath(path)
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._f = None
+        self._size = 0
+        self._open()
+
+    def _open(self) -> None:
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if self.max_bytes > 0:
+            try:
+                if os.path.getsize(self.path) > self.max_bytes:
+                    os.replace(self.path, self.path + ".1")   # an existing big log: moved once here, never deleted
+            except OSError:
+                pass
+        self._f = open(self.path, "ab")
+        self._size = self._f.tell()
+
+    def _rotate(self) -> None:
+        try:
+            self._f.flush()
+        finally:
+            self._f.close()
+        try:
+            os.replace(self.path, self.path + ".1")           # the whole old file, lines and all, becomes .log.1
+        except OSError:
+            self._open()                                      # could not move it: the log goes on in place
+            return
+        self._open()
+
+    def write(self, s) -> int:
+        data = s.encode("utf-8", "replace") if isinstance(s, str) else bytes(s)
+        with self._lock:
+            if self._f.closed:
+                self._open()
+            if self.max_bytes > 0 and self._size >= self.max_bytes:
+                self._rotate()
+            self._f.write(data)
+            self._size += len(data)
+        return len(s)
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._f.closed:
+                self._f.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._f.closed:
+                self._f.flush()
+                self._f.close()
+
+    def fileno(self) -> int:
+        return self._f.fileno()
+
+    @property
+    def closed(self) -> bool:
+        return self._f.closed
+
+
+_ROTATING: dict[str, RotatingLog] = {}
+_REGISTRY_LOCK = threading.Lock()
+
+
+def open_log(path: str, max_bytes: int | None = None) -> RotatingLog:
+    """The run's log file as ONE capped handle per path for this process (the server's tee, the engine driver, the
+    vision encoder and the model host all append to the config's "log"): every writer of the path shares the object,
+    so the size is counted once and the move never happens under another writer's feet.  max_bytes defaults to
+    log_limit() (the config's "log_max_mb")."""
+    if max_bytes is None:
+        max_bytes = _log_limit
+    key = os.path.abspath(path)
+    with _REGISTRY_LOCK:
+        cur = _ROTATING.get(key)
+        if cur is not None and cur.max_bytes == max_bytes:
+            return cur
+        rl = RotatingLog(key, max_bytes)
+        _ROTATING[key] = rl
+        return rl
+
+
+def needs_pipe(handle) -> bool:
+    """True when a child's stderr must go through a pump thread into `handle` rather than inherit its descriptor:
+    a capped RotatingLog moves the file out from under an inherited descriptor (the child would go on writing the
+    moved file), so its lines are read and written here instead (qfn_engine's piped mode, PLAN-log-size-145)."""
+    return isinstance(handle, RotatingLog) and handle.max_bytes > 0
 
 
 # ---- the conversation and the client ------------------------------------------------------------------------------
