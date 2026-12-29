@@ -102,8 +102,8 @@ HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loa
 # name (Service.prompt's host-pictures-141 branch): a family that is not here is refused with its own name,
 # never served by another family's module - the MiniMax-M3.1 fall-through that mm3-pictures-144 fixed.  Glimmer
 # keeps its template's step (its videos ride the family's own prepare_videos); an engine that names no family
-# at all keeps NemoChonk's, as before.  DeepSeek (ds4-pictures-144) and Hy4 (hy4-pictures-144) are other jobs':
-# when their modules land, their family names ("ds4", "hy4") go here.
+# at all keeps NemoChonk's, as before.  Hy4 (hy4-pictures-144) is another job's: when its module lands, its
+# family name ("hy4") goes here.
 FAMILY_PICTURES = {
     "qfn": qwen4,
     "ling": ling_pictures,
