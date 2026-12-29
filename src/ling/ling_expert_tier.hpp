@@ -179,16 +179,17 @@ public:
     // conversations come first).  `free_ram`: the RAM that can still be taken (the host's book when it has one).
     // `ledger`: the host's ledger, for the bytes' note (null: nothing is noted).  `room`: what the store may
     // take now - the host's expert_room() when it has one (the conversations' promises less what they hold);
-    // ~0: no limit.  False with the reason; the tier is then closed and holds nothing.
+    // ~0: no limit.  `pages`: the drive is read through the page cache (keep_pages).  False with the reason; the tier is then closed and holds nothing.
     bool open(const experts::ExpertLayout& layout, const std::vector<experts::RamStore::Pair>& ranked,
               uint64_t ram_budget, uint64_t cache_bytes, const std::vector<int>& layer_node,
               const std::function<uint64_t()>& free_ram, int lane_threads, std::string& err,
               saguaro::mem::Ledger* ledger = nullptr, uint64_t room = ~uint64_t{0},
-              saguaro::mem::Backend* pins = nullptr) {
+              saguaro::mem::Backend* pins = nullptr, bool pages = false) {
         close();
         experts::FileOptions f;
         f.cache_bytes = cache_bytes;
         f.threads = std::max(2, lane_threads);
+        f.keep_pages = pages;
         f.wait_ms = 10000;
         experts::RamOptions r;
         r.budget = ram_budget;
