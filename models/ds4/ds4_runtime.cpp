@@ -26,6 +26,10 @@ struct Ds4Model::Impl {
     maya::ds4::Model engine;
     bool bound = false;
     const std::atomic<bool>* stop = nullptr;
+    // (ds4-read-yield-145) the read under way's ReadCtx::yield (another request came): the engine's yield flag
+    // (bind's set_yield) reads it beside `stop`, so a read gives way at a chunk of the engine's own.  Set for the
+    // duration of prefill()'s feed() only (under engine_mu), null between calls.
+    const std::atomic<bool>* read_yield = nullptr;
     CacheRoom room;    // of the plan's experts, what the engine left free for the conversations
     // (ds4-pictures-144 unit 6) the engine's own mutex.  The engine is single-threaded by origin: every call
     // (feed, step, seq_attach, encode_image, ...) touches the device's streams, the prompt buffers and the lend
@@ -231,7 +235,14 @@ Status Ds4Model::bind(const BindInput& in) {
         same = h.sources[j].layer == p.lay.sources[j].layer && h.sources[j].ratio == p.lay.sources[j].ratio &&
                h.sources[j].ik == p.lay.sources[j].ik;
     if (!same) return Status::fail("ds4: the engine's conversation state is not laid out as the host was told");
-    p.engine.set_yield([this] { return p_->stop != nullptr && p_->stop->load(std::memory_order_relaxed); });
+    // (ds4-read-yield-145) the engine's yield, on either flag: the host's stop (as before) and the read's own
+    // ReadCtx::yield (Impl::read_yield, another request came).  The engine's read holds a yield until one of its
+    // chunks is through (ReadYield::takes, src/ds4/ds4_read_yield.hpp), so a call that gives way always reports
+    // tokens read.
+    p.engine.set_yield([this] {
+        return (p_->stop != nullptr && p_->stop->load(std::memory_order_relaxed)) ||
+               (p_->read_yield != nullptr && p_->read_yield->load(std::memory_order_relaxed));
+    });
     // (ds4-pictures-144 unit 6) the seat adapter over the engine's tower, when the pack declares one AND the
     // engine loaded it (image_token() >= 0: a tower that could not load leaves the engine reading text, its
     // load_vision path warns, releases and sets img_tok = -1 - ds4_model.cu).  The encoder is the engine's own
@@ -343,10 +354,17 @@ Status Ds4Model::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
     int32_t* tail = nullptr;
     if (Status s = p.attach(0, row, row.pos + (int64_t) chunk.size(), tail); !s.ok) return s;
     p.engine.seq_bind(0);
+    // (ds4-read-yield-145) the read gives way at a chunk of the engine's own when another request came: the flag
+    // is the read's own (ReadCtx::yield) for the length of this call - the engine polls it only inside feed()'s
+    // run of chunks, and it is cleared the moment that returns, so no later call can see a pointer this one owned.
+    // The engine holds a yield until one of its chunks is through (ReadYield::takes), so the call it ends on
+    // always reports tokens read and the host does not take it for a cancel (host_loop.cpp read_ended).
+    p.read_yield = ctx.yield;
     std::string err;
-    if (!p.engine.feed(chunk.data(), (int) chunk.size(), ctx.logits != nullptr ? 1 : 0, err) ||
-        !p.engine.host_settle(true, err))
-        return Status::fail("ds4: " + err);
+    const bool fed = p.engine.feed(chunk.data(), (int) chunk.size(), ctx.logits != nullptr ? 1 : 0, err) &&
+                     p.engine.host_settle(true, err);
+    p.read_yield = nullptr;
+    if (!fed) return Status::fail("ds4: " + err);
     if (tail != nullptr) p.engine.seq_tail(0, tail, p.lay.tail);
     Status s;
     s.done = p.engine.fed();
@@ -462,14 +480,16 @@ vision::Tower* Ds4Model::tower() { return p_->tower.get(); }
 
 int Ds4Model::read_chunk() const { return p_->bound ? p_->engine.prompt_chunk() : 0; }
 
-// (host-late-prompt-144) a read gives way to a request that came while it was under way: the host ends its turn and
+// (ds4-read-yield-145) a read gives way to a request that came while it was under way: the host ends its turn and
 // goes on with the read that has the least left, so a short late prompt is answered after this chunk instead of
-// waiting for the whole read.  The engine's feed() yields at a chunk only on the stop flag (set_yield, bind): wiring
-// ReadCtx::yield into it too was left out because the engine's yield can report fed()=0 when the flag is seen before
-// the first chunk starts (it has no Ling ReadFeed's "blk > 0" guard, ling_host_seam.hpp:51), and the host reads a
-// stopped call with done 0 and no parts as a cancel (host_loop.cpp read_ended) - so a yield here could end a read the
-// plan meant to keep.  The host's own ordering (reads_yield) is the fix this family takes; the engine's first-chunk
-// guard is the follow-up that would let a read also end inside a chunk.
+// waiting for the whole read.  Two flags end the engine's feed() at a chunk (set_yield, bind): the host's stop and
+// the read's own ReadCtx::yield (prefill hands it to the engine for the length of its call).  The engine's read
+// holds a yield until one of its chunks is through - Ling's `blk > 0` guard, src/ling/ling_host_seam.hpp:51, ported
+// as ReadYield::takes (src/ds4/ds4_read_yield.hpp) - so a call that gives way always reports tokens read, and the
+// host does not read it for the cancel it reads a done-0 stopped call as (host_loop.cpp read_ended).  Several cards
+// stop at the one chunk every device reaches (the run's own halt point).  Where the host's read chunk is the
+// engine's chunk - the usual case, the host asking read_chunk() - a call is one engine chunk and there is nothing
+// inside it to give way at; the host's own ordering (this) is what serves that case.
 bool Ds4Model::reads_yield() const { return p_->bound; }
 
 uint64_t Ds4Model::give_way(int dev, uint64_t bytes) {

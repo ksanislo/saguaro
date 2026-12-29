@@ -814,6 +814,11 @@ if(MAYA_BUILD_TESTS)
   # (chunk, layer) units for every size) and the byte maths (src/ds4/ds4_read_group.hpp; no GPU, no CUDA)
   add_executable(ds4_read_group_test tests/ds4_read_group_test.cpp)
   add_test(NAME ds4_read_group_test COMMAND ds4_read_group_test)
+  # (ds4-read-yield-145) the read's give-way: a yield waits for the first chunk (Ling's `blk > 0`), a Stop never
+  # does, and the tokens a yielded run reports are never 0 - the host reads done 0 as a cancel
+  # (src/ds4/ds4_read_yield.hpp; no GPU, no engine, as the lines above)
+  add_executable(ds4_read_yield_test tests/ds4_read_yield_test.cpp)
+  add_test(NAME ds4_read_yield_test COMMAND ds4_read_yield_test)
   add_executable(ds4_tp_kind_test tests/ds4_tp_kind_test.cpp)
   add_test(NAME ds4_tp_kind_test COMMAND ds4_tp_kind_test)
   # (bl20) the elastic take's tensor-parallel group arithmetic: the even-split check (the members' tails lay out
