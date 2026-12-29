@@ -1042,7 +1042,9 @@ class Setup(unittest.TestCase):
         """--draft dmtp: one card writes --spec 8 --draft dmtp --draft-model <model>/DMTP beside --mtp; a layer split
         drafts with DMTP too (bl36: every stage captures the taps its layers produce and they are gathered to the
         drafter's card, the last stage's), writing the same --draft dmtp --spec 8 - the engine falls back to the MTP's
-        own window (--spec 3) at start where a stage cannot reach the drafter's card peer to peer."""
+        own window (--spec 3) at start where a stage cannot reach the drafter's card peer to peer.  The writer keeps
+        the path (the engine's code stays); the setup no longer passes a dmtp folder to it (#72: the drafter is not
+        offered any more - the next test pins the setup's side)."""
         for be in ("cuda", "hip"):
             _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, backend=be, drafter=True, dmtp=True)
             a = cfg["args"]
@@ -1057,6 +1059,59 @@ class Setup(unittest.TestCase):
         self.assertEqual(a[a.index("--draft") + 1: a.index("--draft") + 4], ["dmtp", "--draft-model", str(gguf.parent / "DMTP")])
         self.assertEqual(a[a.index("--mtp") + 1], str(gguf))
         self.assertEqual(cfg["installer"]["dmtp"], str(gguf.parent / "DMTP"))
+
+    def test_draft_dmtp_is_said_not_offered_and_not_downloaded(self):
+        """#72: the setup no longer offers the DMTP drafter or its download - --draft dmtp says in one sentence
+        that the server does not use it and that it measured slower (38.9 against 74.6 tokens/s on a Tesla P40,
+        Maro-Valenday), downloads nothing for it, and writes the MTP config (dmtp=None)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            gguf = t / "models" / "Qwen4-35B-A3B" / "Qwen4-35B-A3B-UD-Q4_K_XL.gguf"
+            gguf.parent.mkdir(parents=True)
+            gguf.write_bytes(b"")
+            exe = t / "saguaro-qfn"
+            exe.write_text("")
+            pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}],
+                  "archs": ["61"]}
+            seen = {}
+
+            def write_cfg(a, pc_, meta, m, q, files, pack, ctx, models, d, prev, **kw):
+                seen.update(kw)
+                return t / "cfg.json"
+
+            with contextlib.ExitStack() as st, contextlib.redirect_stdout(io.StringIO()) as out:
+                def mock_(target, name, fn):
+                    st.enter_context(mock.patch.object(target, name, fn))
+                mock_(maya, "check_pc", lambda a, fam: pc)
+                mock_(maya, "windows_being_tested", lambda *x: None)
+                mock_(maya, "keep_config_gpus", lambda a, prev: None)
+                mock_(maya, "mem_gb", lambda: (64.0, 60.0))
+                mock_(maya, "qwen4_choice", lambda *a, **k: ("35b-a3b", "ud-q4_k_xl"))
+                mock_(maya.Q4F, "fit", lambda *a, **k: {"runs": True, "why": "fits", "where": "vram"})
+                mock_(maya.Q4F, "default_context", lambda *a, **k: 65536)
+                mock_(maya.Q4F, "quality_note", lambda *a, **k: None)
+                mock_(maya, "qfn_ram_question", lambda *a, **k: ("4.0",))
+                mock_(maya, "choose_context", lambda *a, **k: 65536)
+                mock_(maya, "models_folder", lambda a, inst: t / "models")
+                mock_(maya, "tools_step", lambda a: t)
+                mock_(maya, "build_step", lambda a, pc_, llama, target: {})
+                mock_(maya, "exe_for_target", lambda target: exe)
+                mock_(maya, "qwen4_files_step", lambda a, d, m, q: [gguf])
+                # (the DMTP drafter's download must not be offered again (#72): a call here fails the test)
+                mock_(maya, "qwen4_part_files",
+                      lambda a, d, ent, what: (_ for _ in ()).throw(
+                          AssertionError("the DMTP drafter's download is offered again (#72)")))
+                mock_(maya, "qwen4_engine_path", lambda *a, **k: {"path": "compiled"})
+                mock_(maya, "qwen4_pack_step", lambda *a, **k: t / "pack")
+                mock_(maya, "qwen4_vision_step", lambda *a, **k: None)
+                mock_(maya, "qwen4_mtp_separate", lambda m, q: False)
+                mock_(maya, "write_config_qwen4", write_cfg)
+                maya.set_up_qwen4(args(draft="dmtp", no_vision=True), {})
+            text = out.getvalue()
+        self.assertEqual(seen.get("dmtp"), None)                  # (no DMTP folder: the MTP config, as always)
+        self.assertIn("the server does not use it", text)
+        self.assertIn("38.9 against 74.6 tokens/s", text)
+        self.assertIn("Maro-Valenday", text)
 
     def test_compiled_engine_path(self):
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \
