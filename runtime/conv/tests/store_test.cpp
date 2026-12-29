@@ -1779,6 +1779,37 @@ int main() {
         }
     }
 
+    // PLAN-session-cap-start-144 step 2: a chat the store created and never fed holds no tokens of its own - its file
+    // is the header alone, and the line that leaves it says so with the file's size instead of "0 tokens"
+    {
+        const fs::path d = root / "limit_unfed";
+        fs::create_directories(d);
+        conv::StoreConfig c = cfg(d, 4, 10);
+        c.dir_keep_free = 0;
+        {
+            conv::Store st(s, mem, c);
+            std::string err;
+            conv::Record* r = st.create(1, err);   // (a chat that was placed and never opened)
+            CHECK(st.save(*r, err), "save of a chat with no tokens: %s", err.c_str());
+            CHECK(r->fed.empty(), "the chat holds no tokens");
+        }
+        uint64_t n = 0;
+        for (const auto& e : fs::directory_iterator(d)) n += e.file_size();
+        CHECK(n > 0, "the file is there");
+        c.dir_cap = 0;
+        c.dir_keep_free = 100;   // (a disk with nothing free: the one file covers the shortfall and leaves)
+        c.disk_free = [] { return 0; };
+        conv::Store st(s, mem, c);
+        CHECK(st.load_dir() == 1, "load_dir");
+        CHECK(st.records()[0]->fed.empty(), "the file's own count is 0 too");
+        std::string err;
+        conv::Record* x = st.create(2, err);
+        x->fed = {4, 5, 6};
+        const std::string said = capture_stderr(root, [&] { CHECK(st.save(*x, err), "save: %s", err.c_str()); });
+        CHECK(has(said, "with no tokens of its own") && !has(said, "of 0 tokens"), "%s", said.c_str());
+        CHECK(st.records().size() == 1 && st.records()[0]->fed.size() == 3, "the chat with no tokens left");
+    }
+
     exit_save_cases(root, s, mem);
 
 #ifndef _WIN32

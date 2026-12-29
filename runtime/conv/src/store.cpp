@@ -1943,9 +1943,17 @@ bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFre
     if (gone && !freed) std::fprintf(stderr, "[host] the session folder needs room: %d of saguaro-qfn's oldest chat files left\n", gone);
     for (auto& [r, n] : may) {
         if (avail >= want && over == 0) break;
-        if (!freed)   // (the write's own check says each one; the start's pass says one line for them all)
-            std::fprintf(stderr, "[host] the session folder %s: a saved conversation of %zu tokens leaves\n",
-                         over ? "is at its size limit" : "has a disk that is short", r->fed.size());
+        if (!freed) {   // (the write's own check says each one; the start's pass says one line for them all)
+            // (PLAN-session-cap-start-144 step 2) the count is the record's own - read from the file when load_dir
+            // indexed it (read_file's header, whole or log) - and a chat the store created and never fed holds none:
+            // its file is the header alone, and "a saved conversation of 0 tokens" read as a chat that was lost.
+            if (r->fed.empty())
+                std::fprintf(stderr, "[host] the session folder %s: a saved file of %.1f MiB with no tokens of its own leaves\n",
+                             over ? "is at its size limit" : "has a disk that is short", (double) n / (1u << 20));
+            else
+                std::fprintf(stderr, "[host] the session folder %s: a saved conversation of %zu tokens leaves\n",
+                             over ? "is at its size limit" : "has a disk that is short", r->fed.size());
+        }
         left(n);
         drop(*r);
         if (freed) ++freed->convs, freed->bytes += n;
