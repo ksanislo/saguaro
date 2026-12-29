@@ -186,6 +186,11 @@ Fixed:
   now it checks the same two things CMake does, recommends the unsloth GGUF without them and names the package
   that fills the gap (`libzstd-dev` on Debian/Ubuntu, `libzstd-devel` on Fedora, `zstd` on Arch), `--check` lists
   it, and an engine already built without zstd is rebuilt once the headers are there. (#70, thanks to Bg983HjPD992)
+- **Qwen4's DMTP drafter is no longer offered.** The setup and the Models page no longer offer it or its download:
+  the API server does not use it (the engine falls back to the MTP drafts), and it measured slower than the MTP
+  drafts alone on a Tesla P40 - 38.9 against 74.6 tokens/s (Maro-Valenday). `--setup --draft dmtp` says so in one
+  sentence and drafts with the MTP block; existing configs with `--draft dmtp` keep starting with the MTP drafts;
+  the engine's code stays. (#72, thanks to Maro-Valenday)
 
 The model host's saved chats:
 

@@ -233,7 +233,8 @@ MODELS_BY_HAND = ("EXL3-sc_4.10bpw",)
 # made for GLM-5.3-Flash (any of the quants above), pinned to the revision it was measured with and verified -
 # the family descriptor's own (families/glm.py's DRAFTER).
 DFLASH = families.describe("glm").DRAFTER["dflash2"]
-DRAFTS = ("mtp", "dflash2", "dmtp")                # the setup's drafting choices; MTP the default (dmtp: Qwen4-35B-A3B only)
+DRAFTS = ("mtp", "dflash2", "dmtp")                # the setup's drafting choices; MTP the default (dmtp: no longer
+#  offered - #72: the server does not use it and it measured slower; --draft dmtp says so and drafts with the MTP)
 # DeepSeek-V4.1-Flash-1017: its own engine (src/ds4, build/saguaro-ds4) reads LibertAIDAI's EXL3 quant at 2.9 bits in
 # place from its safetensors; its two Engram tables come from DeepSeek's base repo.  Every file is pinned and checked
 # (tools/ds4/download.json).  Linux and NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 on again since 1.2.8 (P3):
@@ -15669,9 +15670,11 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
             drafter = got[0] if got else None
     dmtp = None
     if drafter is not None and getattr(a, "draft", None) == "dmtp" and e.get("dmtp"):
-        # (opt-in: Piggy12/Qwen4-35B-A3B-dmtp continues the MTP's first draft; pinned, sha256-checked, 0.7 GB)
-        got = qwen4_part_files(a, d, qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter")
-        dmtp = got[0].parent if got else None
+        # (#72: the DMTP drafter is no longer offered - the API server does not use it (the engine falls back to
+        #  the MTP drafts) and it measured slower than the MTP drafts alone: 38.9 against 74.6 tokens/s on a
+        #  Tesla P40 (Maro-Valenday).  One sentence, then the MTP drafts as always; the engine's code stays.)
+        say("the DMTP drafter is not offered any more: the server does not use it (the MTP drafts instead) and "
+            "it measured slower - 38.9 against 74.6 tokens/s on a Tesla P40 (Maro-Valenday)")
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, mmproj=mmproj, vexe=vexe,
                               exe=exe, drafter=drafter, dmtp=dmtp)   # 9
 
@@ -19208,8 +19211,9 @@ def main() -> int:
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
-                         "and one AMD Ryzen AI Max APU), dmtp = Qwen4-35B-A3B's DMTP block drafter after its MTP "
-                         "(Piggy12/Qwen4-35B-A3B-dmtp, Apache-2.0, 0.7 GB; one card, opt-in)")
+                         "and one AMD Ryzen AI Max APU), dmtp = Qwen4-35B-A3B's DMTP block drafter - not offered "
+                         "any more (#72: the server does not use it and it measured slower than the MTP drafts); "
+                         "the setup says so and drafts with the MTP block")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its 1.1 GB of files)")
     ap.add_argument("--vision-gpu", type=int, metavar="N",
