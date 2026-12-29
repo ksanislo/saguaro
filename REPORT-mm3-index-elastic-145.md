@@ -147,16 +147,19 @@ between them is the load's cells.
 The reservation scales with the context, so the elastic index is worth more at the model's longer contexts: at
 262144 it is 3.75 GiB a chat, at 1048576 (the menu's reach, `docs/models/minimax-m3.1-flash.md:55`) 15 GiB a chat.
 The table gives the plan's two contexts - 131072 and the trained 65536 (the family pack's `kTrained`, the setup's
-fallback where nothing larger fits).
+fallback where nothing larger fits); the test below pins the menu's 1048576 too - the plan's "the model's full
+context" read both ways, the figures scaling linearly in the context (the review's nit N1).
 
 ## The code's figures (verification)
 
 The CPU test computes these with the planner itself. `test_index_grows`
-(`models/mm3/tests/mm3_spec_test.cpp:823-965`) pins the four things the plan names:
+(`models/mm3/tests/mm3_spec_test.cpp:823-968`) pins the four things the plan names:
 
 - **The declaration**: off keeps the index `Tier::vram` at the whole context and marks nothing growing; on marks
   only the index growing - the same part, the same bytes, the same placement, the note by name.
-- **The plan's figures** at 16 and 24 GB with 1 and 2 chats at 131072 and at the model's full context: the
+- **The plan's figures** at 16 and 24 GB with 1 and 2 chats at 131072, at the trained 65536 and at the menu's
+  1048576 - the model's own reach (`docs/models/minimax-m3.1-flash.md:55`; the plan's "the model's full
+  context" read both ways, the review's nit N1): the
   index's whole-context footprint leaves the guarantee and the need - by exactly `rows x context x ix` - and the
   must is untouched.
 - **Growth over the line and a restored long chat**: the Store grows the index region past the load's cells, and a
@@ -165,7 +168,8 @@ The CPU test computes these with the planner itself. `test_index_grows`
 - **Give and take back**: the `CardBudget` over this family's cache makes room for a growth past the budget (the
   experts give way, at most down to their floor) and a quiet point takes it back.
 
-`360 checks, 0 failed`. The code's index formula is confirmed on the family's 6-layer pack: `ix = 1536`
+`392 checks, 0 failed` (the 360 the review re-ran, plus the 32 the menu's 1048576 context adds - 2 cards x 2
+chats x the 8 figure checks; the review's nit N1). The code's index formula is confirmed on the family's 6-layer pack: `ix = 1536`
 (`= 6 layers x 256`, 256 = ix_dim 128 x 2 BF16), and the guarantee drops by exactly `rows x context x 1536`
 (16 GiB / 1 chat / 131072: 1,031,798,784 -> 830,472,192, a drop of 201,326,592 = 1 x 131072 x 1536). The table
 above applies the same formula to the real model's 60 layers (`ix = 60 x 256 = 15,360`).
@@ -242,7 +246,7 @@ Both checks were run here - builds and syntax passes only: no GPU test binary, n
   include the branch's new headers - `host_main.cpp`, `mm3_runtime.cpp`, `models/mm3/register.cpp` - **rc 0,
   no warning** each (`scratch/hip_fix_*.log`).
 
-The CPU tests verify the change's C++ side: `mm3_spec_test` 360/0, and `store_test` and `host_place_test` -
+The CPU tests verify the change's C++ side: `mm3_spec_test` 392/0, and `store_test` and `host_place_test` -
 the two targets that construct `StatePart` positionally - compile and pass, so the new field's placement
 (before `ring`/`ring_live`) breaks no initializer; every positional `StatePart` init in the tree sets eight
 fields (through `blocks`), and the `ring` fields are set by assignment.
@@ -297,7 +301,9 @@ spread. The draft is orthogonal to the index; these runs carry no `--draft`.
 
 ## Checks run (no card)
 
-- `mm3_spec_test`: 360 checks, 0 failed (`scratch/build/models/mm3/mm3_spec_test`).
+- `mm3_spec_test`: 392 checks, 0 failed (`scratch/build/models/mm3/mm3_spec_test`,
+  `scratch/mm3_spec_test_fix.log`; the review's nit N1 - the menu's 1048576 context added to the test's loop,
+  the 360 the review re-ran plus 32).
 - `store_test`, `host_place_test`: built clean (the `StatePart` layout's positional-init consumers).
 - `tools/check_env_ban.py`: rc 0 - "3204 reads, all in the allowlist (2350 pairs)"; the new switch is read in
   `models/mm3/`, which the check does not scan (it scans `src/` and `engines/` and every `.py`), as the family's
@@ -316,3 +322,8 @@ spread. The draft is orthogonal to the index; these runs carry no `--draft`.
 - `bc43007fab` - MiniMax on the model host takes card room for its index as the chat grows (the port: step 2).
 - `e13676f040` - MiniMax's elastic index pinned: the plan's figures, the growth, the give-way (the tests: step 3).
 - this report (step 3's record), committed named-path `-f` past the shared git-dir exclude, the branch's way.
+
+The review's fixes (`REVIEW-RESULT.md`, verdict FIX-FIRST): `103aafb44d` the QFN/Inkling reference record
+(F1); `23a54951a3` the CUDA build + HIP syntax pass carried out and the record corrected (F2); this commit's
+test + figures (N1 - the menu's 1048576 context pinned too); N2 recorded, not fixed - each in
+`FIX-REPORT-mm3-index-elastic-145.md`.

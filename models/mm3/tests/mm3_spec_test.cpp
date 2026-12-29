@@ -858,13 +858,16 @@ static void test_index_grows(const std::string& pack) {
     CHECK(on.state.size() == off.state.size());
 
     // ---- the plan's figures: the index's whole-context footprint leaves the card's guarantee - 16 and 24 GB, 1 and
-    // 2 chats, at 131072 and at the model's full context.  The must (weights, buffers, the growth's transient) is
-    // untouched; the need drops by exactly the rows x context x index bytes the whole-context booking held.
+    // 2 chats, at 131072, at the trained 65536 and at the menu's 1048576 - the model's own reach
+    // (docs/models/minimax-m3.1-flash.md:55; the review's nit N1: the plan's "the model's full context" read both
+    // ways, the figures scale linearly in the context, so the menu's reach is pinned too).  The must (weights,
+    // buffers, the growth's transient) is untouched; the need drops by exactly the rows x context x index bytes
+    // the whole-context booking held.
     const uint64_t ix = part(on, "index.0")->bytes_per_cell;
     CHECK(ix > 0);
     for (uint64_t card_gib : {16u, 24u}) {
         for (int rows : {1, 2}) {
-            for (int64_t cx : {(int64_t) 131072, kTrained}) {
+            for (int64_t cx : {(int64_t) 131072, kTrained, (int64_t) 1048576}) {
                 mem::ModelDemand d_off{}, d_on{};
                 CHECK(saguaro::app::card_demand(off, {0}, rows, 1, &d_off, cx, 0).empty());
                 CHECK(saguaro::app::card_demand(on, {0}, rows, 1, &d_on, cx, 0).empty());
