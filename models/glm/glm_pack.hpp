@@ -5,6 +5,7 @@
 #pragma once
 
 #include "glm/glm_spec.hpp"
+#include "glm/glm_pictures.hpp"
 
 #include "saguaro/core/glm_pack_index.hpp"
 #include "saguaro/core/glm_host_rules.hpp"
@@ -27,6 +28,10 @@ namespace saguaro::model::glm {
 
 struct Pack {
     std::string dir;                     // the pack folder (what the engine loads)
+    std::string first;                   // the first GGUF shard's path (dir/../<names[0]>): the picture reader's
+                                         // text model - it opens it vocab-only for the markers (glm-pictures-144
+                                         // unit 6; the old server's "vision" entry's "model", serve/server.py's
+                                         // vision_step)
     Geometry geometry;
     std::vector<uint64_t> dense;         // per trunk layer: its dense weights on a card
     uint64_t common = 0, head = 0;       // ... the rows every card holds, the last card's
@@ -67,6 +72,7 @@ inline bool read_pack(const std::string& path, Pack& p, std::string& err) {
     }
     std::vector<std::string> names;
     if (!maya::core::pack_shard_names(p.dir, names, err)) return false;
+    p.first = p.dir + "/../" + names[0];
     try {
         std::vector<std::unique_ptr<maya::GgufFile>> files;
         for (const std::string& n : names) files.push_back(std::make_unique<maya::GgufFile>(p.dir + "/../" + n));
@@ -419,17 +425,26 @@ inline PoolBytes pool_bytes(const ModelConfig& cfg, const Geometry& g, const Car
 // abilities the family's Model has here (docs/design/GLM-ON-HOST.md lists the rest).  With `drafts` (the engine's
 // host_drafts() value the Model serves): the fourth ("drafter") part on the card holding the NextN block, the
 // block's pooled keys' run in that card's indexer part, and the drafts' cap.
+//
+// The K/V host tier IS declared (unit 5): the kv part is Tier::both - the Store's windowed part (model.hpp's
+// PartView: positions [0, split) in the host's pinned RAM, [split, split + vram.cells) in the card's VRAM; the
+// window slides only when the host runs one, StoreConfig::window_cells, and split is 0 without it - every cell in
+// VRAM, the path the engine took before the window).  The indexer's pooled keys stay in VRAM whole (the indexer
+// scores every completed pool a token - glm_rows.cu's dsa_score reads them all - so they are read from the card,
+// and at 128 bytes a position a layer they are an eighth of the latent rows); so do the drafter's rows (the NextN
+// block stands on the head card alone) and the rings.  caps.kv_host_tier follows the kv part, as describe() has it.
 inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards, int drafts = 0) {
     const Geometry& g = p.geometry;
     ModelSpec s = describe(g);
-    s.caps.read_beside = s.caps.layer_pause = s.caps.images = s.caps.kv_host_tier = false;
+    s.caps.read_beside = s.caps.layer_pause = s.caps.images = false;
     s.caps.drafts = drafts > 0 ? std::vector<DraftKind>{DraftKind::mtp} : std::vector<DraftKind>{};
     s.vision.reset();
     s.state.clear();
-    const auto part = [&](const char* name, const Card& c, uint64_t per_cell, uint64_t fixed, int blocks = -1) {
+    const auto part = [&](const char* name, const Card& c, uint64_t per_cell, uint64_t fixed, int blocks = -1,
+                          Tier tiers = Tier::vram) {
         StatePart x;
         x.name = cards.size() == 1 ? name : std::string(name) + "." + std::to_string(&c - cards.data());
-        x.tiers = Tier::vram;
+        x.tiers = tiers;
         x.bytes_per_cell = per_cell;
         x.fixed_bytes = fixed;
         x.layers = LayerRange{c.l0, c.l1};
@@ -446,7 +461,7 @@ inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards, int dr
         // trunk's (glm_host.cu's host_open), one run more than the card's DSA layers
         const bool last = drafts > 0 && i + 1 == cards.size();
         if (c.dsa > 0) {
-            c.part_kv = part("kv", c, (uint64_t) c.dsa * kv_row_bytes(g), 0);
+            c.part_kv = part("kv", c, (uint64_t) c.dsa * kv_row_bytes(g), 0, -1, Tier::both);
             const int runs = c.dsa + (last ? 1 : 0);
             c.part_index = part("indexer", c, (uint64_t) runs * pool_row_bytes(g), 0, runs);
         }
@@ -500,6 +515,23 @@ inline ModelSpec describe_config_on(const ModelConfig& cfg, const maya::platform
             book_prompt_ram(p.geometry, cards, ram.bytes);
             share_ram_tier(p, cards, ram_tier_bytes(p, cards, ctx, ram.bytes));
             ModelSpec s = describe_placed(p, cards, draft_width_of(cfg, p.geometry));
+            // unit 6 (glm-pictures-144): the picture tower - the external vision-glm program over the config's
+            // mmproj (glm_tower.hpp's GlmTower).  The fact is the config's, not the pack's: the tower is the
+            // separate mmproj file (families/glm.py's VISION; unit 1 left Geometry::vision false for it), so
+            // the config naming it is what serves the fact - describe()'s g.vision path stays for a pack that
+            // carries its own tower.  The host's picture step books the loan (host_plan.hpp's picture_facts
+            // keeps it while the mmproj is named and the tower serves; a tower the config keeps off cards
+            // serves on the CPU with no loan, the seat's contract's other half).
+            if (!cfg.mmproj.empty()) {
+                const VisionTuning t = vision_tuning_of(cfg);
+                VisionSpec v;
+                v.peak_bytes = t.gpu ? kVisionLoanEstimate : 0;
+                v.tokens_per_picture = t.max_tokens;
+                v.served = true;    // GlmTower reads them, on the card when the config lets it and the room is there
+                v.on_card = t.gpu;
+                s.vision = v;
+                s.caps.images = true;
+            }
             if (!ram.known) s.placement->notes.push_back(kRamUnknownNote);
             if (cfg.topology.devices.size() == cards.size())
                 for (size_t i = 0; i < cards.size(); ++i) s.placement->devices[i].numa = cfg.topology.devices[i].numa_node;

@@ -88,7 +88,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import glimmer, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts)
+from serve.families import glimmer, glm_pictures, ik2_vision, ling_pictures, mistral5, mm3_pictures, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's, Ling's and GLM's picture facts)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -98,6 +98,21 @@ import settings_schema  # noqa: E402  tools/settings_schema.py: the settings sch
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
 HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loaded: the errors' name for it)
+# (glm-host-pictures-server-144 item 2) the model host's picture step's family module by the engine's family
+# name (Service.prompt's host-pictures-141 branch): a family that is not here is refused with its own name,
+# never served by another family's module - the MiniMax-M3.1 fall-through that mm3-pictures-144 fixed.  Glimmer
+# keeps its template's step (its videos ride the family's own prepare_videos); an engine that names no family
+# at all keeps NemoChonk's, as before.  DeepSeek (ds4-pictures-144) and Hy4 (hy4-pictures-144) are other jobs':
+# when their modules land, their family names ("ds4", "hy4") go here.
+FAMILY_PICTURES = {
+    "qfn": qwen4,
+    "ling": ling_pictures,
+    "mm3": mm3_pictures,
+    "glm": glm_pictures,
+    "ik2": ik2_vision,
+    "nemochonk": nemochonk,
+    "glimmer": glimmer,
+}
 # the engines without the live per-request Turbo (saguaro-ik2 stops at its keys, saguaro-hy4 ignores them, and
 # saguaro-ling reads the plain sampling keys but has no cvec= projection: its requests run exact either way): exact
 NO_LIVE_TURBO = {"ik2": "Inkling 2", "hy4": "Hy4-Flash", "ling": "Ling-3.2-air"}
@@ -221,6 +236,10 @@ from serve import host_copies  # noqa: E402  (several engines of one model behin
 from serve import qfn_host  # noqa: E402  (a saguaro-qfn config over the model host)
 from serve.families import ik2 as ik2_host  # noqa: E402  (a saguaro-ik2 config over the model host, unit 9)
 from serve.families import ling as ling_host  # noqa: E402  (a saguaro-ling config over the model host)
+from serve.families import glm as glm_host  # noqa: E402  (a saguaro-glm config over the model host, PLAN-ports-server-144)
+from serve.families import ds4 as ds4_host  # noqa: E402  (a saguaro-ds4 config over the model host)
+from serve.families import hy4 as hy4_host  # noqa: E402  (a saguaro-hy4 config over the model host)
+from serve.families import mm3 as mm3_host  # noqa: E402  (a saguaro-mm3 config over the model host)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -7088,8 +7107,22 @@ class Service:
             # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG] and
             # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
             # family's.
-            prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
-                    else glimmer if getattr(self.template, "glimmer", False) else nemochonk)
+            # (ik2-pictures-144: Inkling 2's pictures ride the same step - its tower is the external reader
+            #  vision-glm behind the host's seat (models/ik2/ik2_tower.hpp), and serve/families/ik2_vision.py
+            #  carries the family's facts: the marker pair, the mmproj's geometry, the span's rule)
+            # (glm-host-pictures-server-144 item 2: the choice is FAMILY_PICTURES, the table by the engine's
+            #  family name - a family that is not in it is refused with its own name, never served by another
+            #  family's module; a Glimmer template keeps its own step, and an engine that names no family at
+            #  all keeps NemoChonk's, as before)
+            family = getattr(self.engine, "family", None)
+            if getattr(self.template, "glimmer", False):
+                prep = glimmer
+            elif family is not None and family not in FAMILY_PICTURES:
+                raise ValueError(f"{self.model} on the model host has no picture module for its family "
+                                 f"({family}), so it cannot read images: send the request without them "
+                                 "(describe the picture in text instead)")
+            else:
+                prep = FAMILY_PICTURES.get(family, nemochonk)
             # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
             #  leaves during a decode stops it instead of paying it; prepare_videos checks it between its
             #  videos and inside the decode, and the branch's own check below covers the pictures)
@@ -12366,8 +12399,10 @@ def chat_template_path(tpath) -> Path:
 
 
 # A model-host config's "family" -> its MODEL_DEFAULTS row (review F5): one explicit map, no other family's
-# row by fallback.  NemoChonk's row is "mistral5"; a family absent here, or a row absent there, has none.
-HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5", "ik2": "ik2", "ling": "ling"}
+# row by fallback.  NemoChonk's row is "mistral5"; DeepSeek's and MiniMax's rows carry the engines' old names
+# ("deepseek", "minimax"); a family absent here, or a row absent there, has none.
+HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5", "ik2": "ik2", "ling": "ling",
+                     "glm": "glm", "ds4": "deepseek", "hy4": "hy4", "mm3": "minimax"}
 
 
 def host_sampling_defaults(cfg: dict) -> dict:
@@ -13385,38 +13420,28 @@ def main() -> int:
             if unused := cfg.pop("host_ignored"):
                 print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
             atexit.register(Path(cfg["env"][qfn_host.FILE]).unlink, True)
-    if kind == "line" and ik2_host.wanted(cfg):         # (an Inkling 2 config over the shared model host: unit 9,
-        if a.gpu is not None:                           #  docs/design/IK2-ON-HOST.md - saguaro-ik2 stays the default
-            cfg["gpu"] = a.gpu                          #  until the card tests pass; HOST_DEFAULT flips it)
-        try:
-            cfg, why = ik2_host.served(cfg, lambda: engine_args(cfg))
-        except ValueError as e:
-            ap.error(f"{e}.  {ik2_host.WAY_BACK}")
-        kind = engine_kind(cfg)
-        if why:
-            print(f"[saguaro] saguaro-ik2 serves this config: {why}", flush=True)
-        else:
-            way_back = ik2_host.WAY_BACK
-            print("[saguaro] the model host (saguaro-model) serves this Inkling 2 config; its own way: "
-                  + "; ".join(cfg.pop("host_notes")), flush=True)
-            if unused := cfg.pop("host_ignored"):
-                print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
-    if kind == "line" and ling_host.wanted(cfg):        # a Ling-3.2-air config over the shared model host (serve/families/ling.py)
-        if a.gpu is not None:                           # (the cards of the host's layout, before it is made)
-            cfg["gpu"] = a.gpu
-        try:
-            cfg, why = ling_host.served(cfg, lambda: engine_args(cfg))
-        except ValueError as e:
-            ap.error(f"{e}.  {ling_host.WAY_BACK}")
-        kind = engine_kind(cfg)
-        if why:
-            print(f"[saguaro] saguaro-ling serves this config: {why}", flush=True)
-        else:
-            way_back = ling_host.WAY_BACK
-            print("[saguaro] the model host (saguaro-model) serves this Ling-3.2-air config; its own way: "
-                  + "; ".join(cfg.pop("host_notes")), flush=True)
-            if unused := cfg.pop("host_ignored"):
-                print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
+    # (an old line engine's config over the shared model host: serve/families/host_port.py's Port - the blocks
+    #  were the same but for names, so one loop reads the families' modules (PLAN-ports-server-144).  Each stays
+    #  the default until its card tests pass (the family's DEFAULT_HOST flips it); a layout the host does not run
+    #  yet falls back to the old engine with one log line, unless the family's switch asks for the host.)
+    for host_fam in (ik2_host, ling_host, glm_host, ds4_host, hy4_host, mm3_host):
+        if kind == "line" and host_fam.wanted(cfg):
+            if a.gpu is not None:                           # (the cards of the host's layout, before it is made)
+                cfg["gpu"] = a.gpu
+            try:
+                cfg, why = host_fam.served(cfg, lambda: engine_args(cfg))
+            except ValueError as e:
+                ap.error(f"{e}.  {host_fam.WAY_BACK}")
+            kind = engine_kind(cfg)
+            if why:
+                print(f"[saguaro] {host_fam.PROGRAM} serves this config: {why}", flush=True)
+            else:
+                way_back = host_fam.WAY_BACK
+                print("[saguaro] the model host (saguaro-model) serves this "
+                      f"{host_fam.SHOWN} config; its own way: "
+                      + "; ".join(cfg.pop("host_notes")), flush=True)
+                if unused := cfg.pop("host_ignored"):
+                    print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")
@@ -13527,16 +13552,8 @@ def main() -> int:
             # also the bench's: tools/maya_bench.py start_command)
             vmem_file = Path(a.config).resolve().with_name("vision-memory.json")
             vcfg, venv, on_demand, fp, engine_env = vision_plan(cfg, env, vmem_file)
-            # P3 item 10 (MEM-13, D-031): the planned loan - the peak stored at the tower's maximum input - rides to
-            # the engine at load as --vision-loan-mib, the one number the planner counts (CTX-3, p3-plan-at-load).
-            # Read from the NORMALIZED config (vision_plan's): on the on-demand path the measurement is stored under
-            # the cap it chose and the config's max_tokens is re-stamped to it - the raw config's 4096 default would
-            # name a key never written on a card whose chosen cap is below 4096, and the loan would be missed
-            loan_gpu = (gpu_list(cfg) or [0])[0]
-            loan_args = vision_loan_args(vcfg, vmem_file, loan_gpu)
-            if loan_args:
-                print(f"[saguaro] images: the planned vision loan is {loan_args[1]} MiB (the stored peak at the tower's "
-                      "maximum input); the engine is told --vision-loan-mib", flush=True)
+            # (the planned loan's --vision-loan-mib is saguaro-qfn's option alone, serve_qfn passes it: every engine started
+            #  here ends at its load over an option it does not know)
             vgpu_in = vcfg_in.get("gpu") if vcfg_in else None
             gpu_in = vgpu_in is True or (isinstance(vgpu_in, int) and not isinstance(vgpu_in, bool))
             if on_demand:
@@ -13553,7 +13570,7 @@ def main() -> int:
             if len(gpu_list(cfg)) > 1 and models.family(cfg) not in ("ik2", "ling"):
                 print(f"[saguaro] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
             t0 = time.time()
-            engine = StrataEngine(cfg["exe"], engine_args(cfg) + loan_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
             engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
             warn_tight_ram(engine.info.get("arena_mib"))
             if vision is None and not vcfg and engine.info.get("vision") == "ds4":

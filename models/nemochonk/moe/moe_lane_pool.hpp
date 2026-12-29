@@ -50,7 +50,10 @@ public:
         for (size_t i = 0; i < n_; ++i) th_.emplace_back([this] { run(); });
     }
     ~LanePool() {
-        stop_.store(true, std::memory_order_release);
+        {   // under mu_: a worker between its look at stop_ and its sleep would miss the notify, and join() wait for ever
+            std::lock_guard<std::mutex> g(mu_);
+            stop_.store(true, std::memory_order_release);
+        }
         cv_.notify_all();
         for (auto& t : th_) t.join();
     }

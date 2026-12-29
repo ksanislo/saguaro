@@ -954,6 +954,7 @@ saguaro.py	SAGUARO_GLM_DFLASH_TEST
 saguaro.py	SAGUARO_GLM_RAM_HEADROOM_GB
 saguaro.py	SAGUARO_HIP_ALLOW_ROCM6
 saguaro.py	SAGUARO_IK2_KV
+saguaro.py	SAGUARO_INSTALL_LOCK_PATH
 saguaro.py	SAGUARO_METAL_ARENA_GB
 saguaro.py	SAGUARO_NO_BROWSER
 saguaro.py	SAGUARO_SH
@@ -1202,6 +1203,7 @@ src/core/glm_fast_path.cu	SAGUARO_GLM_WIN_X3_POOLS
 src/core/glm_fast_path.cu	SAGUARO_GLM_X3_OVERSUB
 src/core/glm_fast_state.hpp	SAGUARO_GLM_FLUSH
 src/core/glm_fast_state.hpp	SAGUARO_GLM_PREFILL_FLUSH
+src/core/glm_host.cu	SAGUARO_GLM_HOST_DRAFT_BATCH
 src/core/glm_memory.hpp	SAGUARO_GLM_COMPLETE_POOL
 src/core/glm_memory.hpp	SAGUARO_GLM_GROUP_EXPERTS
 src/core/glm_memory.hpp	SAGUARO_GLM_SKIP_EMPTY
@@ -2020,6 +2022,7 @@ src/ik2/ik2_main.cu	SAGUARO_IK2_HFETCH
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_DRIVE
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_GIVE
+src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_JOIN
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOST_STAGE
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOT
 src/ik2/ik2_main.cu	SAGUARO_IK2_HOT_FILE
@@ -2296,6 +2299,8 @@ tools/card_tests/test_batch_stamp.py	SAGUARO_TEST_EXE
 tools/card_tests/test_host_grow_edge.py	SAGUARO_TEST_EXE
 tools/card_tests/test_port_batch.py	SAGUARO_ONE
 tools/check_non_linux.py	SAGUARO_GGML_DIR
+tools/check_tests_leave_nothing.py	SAGUARO_TEST_BUILD_QFN
+tools/check_tests_leave_nothing.py	SAGUARO_TEST_BUILD_TOP
 tools/ds4/concurrent_check.py	SAGUARO_API_KEY
 tools/gate/g0.py	SAGUARO_G0_KERNEL_CMD
 tools/gate/run.py	SAGUARO_CLOCK_CMD

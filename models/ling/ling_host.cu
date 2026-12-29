@@ -1,14 +1,24 @@
 // models/ling/ling_host.cu - Ling behind the model host's interface: ling::Model (src/ling) with the conversations'
-// state in the host's regions.  A step runs its rows one after another, as saguaro-ling --parallel does; a step of
-// more than one token a row is the engine's step_window(), and what the host kept of it is committed by
-// commit_window() (ling-draft-144 step 2).  The MTP block drafts through the host's drafter interface
-// (ling-draft-144 step 3): the widths, the sampling and the acceptance are the host's.
+// state in the host's regions.  A step of several rows runs in one forward when its rows share the call (the
+// engine's host_bind_rows / step_rows, ling-batch-144 step 1): every row's attention on its own state, every
+// layer's expert work grouped over all the rows' tokens; a step that cannot share - a turning row, rows at
+// another rope level - runs its rows one after another, as saguaro-ling --parallel does.  A step of more than one
+// token a row is the engine's step_window(), and what the host kept of it is committed by commit_window()
+// (ling-draft-144 step 2).  The MTP block drafts through the host's drafter interface (ling-draft-144 step 2;
+// ling-batch-144 step 2: the step's rows' drafts in one engine call): the widths, the sampling and the acceptance
+// are the host's.
+// The pictures (ling-pictures-144 unit 5): the engine's own tower (ling::VisionTower) behind the host's vision
+// seat (LingTower, ling_vision_host.hpp's), the read's PictureRows spliced by the engine's prefill, and the
+// conversation's M-RoPE rope delta kept in its state (StateMeta::reserved[0]) across chunks and turns.
 #include "ling/ling_host.hpp"
 
 #include "ling/ling_draft.hpp"
+#include "ling/ling_rows.hpp"
 #include "ling/ling_spec.hpp"
+#include "ling/ling_vision_host.hpp"
 #include "ling/ling_window.hpp"
 #include "ling_model.hpp"
+#include "saguaro/sched/img1.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,12 +30,125 @@
 #include <vector>
 
 namespace saguaro::model::ling {
+
+// ---- the seat adapter (ling_vision_host.hpp's LingTower): the engine's own tower behind vision::Tower ----
+
+LingTower::LingTower(std::string mmproj_path) : mmproj_(std::move(mmproj_path)) {
+    geo_ = vision_geometry(mmproj_);   // (throws naming the file: a tower that exists reads pictures)
+}
+
+LingTower::~LingTower() = default;
+
+uint64_t LingTower::peak_bytes() const { return (uint64_t) ::ling::vision_max_room_bytes(geo_); }
+
+int LingTower::tokens_per_picture() const { return geo_.tokens(geo_.max_side(), geo_.max_side()); }
+
+void LingTower::set_device(int dev) {
+    std::lock_guard lk(mu_);
+    dev_ = dev;
+    if (tw_) tw_->set_device(dev);
+}
+
+bool LingTower::ensure(std::string& err) {
+    if (tw_) return true;
+    if (dev_ < 0) {
+        err = "ling: the picture tower has no card to run on";
+        return false;
+    }
+    tw_ = std::make_unique<::ling::VisionTower>();
+    if (!tw_->load(mmproj_, dev_, err)) {
+        tw_.reset();
+        err = "ling: the picture tower could not load " + mmproj_ + ": " + err;
+        return false;
+    }
+    return true;
+}
+
+// R1's order, a pure function of the facts (QfnTower::place, models/qfn/qfn_tower.cpp:99-112, guards on the
+// immutable cfg_.gpu): the facts carry the decision, so a request the facts place off the card ends that
+// request only - the encode refuses it by name - and the next request is placed from the facts of its own
+// moment (REVIEW-RESULT F1: the old guard on want_gpu_, per-request state, latched every later picture
+// request off after one refusal, until the host restarted).
+vision::PlacePlan LingTower::place(const vision::PlaceFacts& f) const {
+    vision::PlacePlan plan;
+    if (f.free_vram >= f.loan) {
+        plan.gpu = true;
+        return plan;
+    }
+    const uint64_t need = f.loan - f.free_vram;
+    if (f.parkable >= need && f.host_ram >= need) {
+        plan.gpu = true;
+        plan.park_bytes = need;
+    }
+    return plan;
+}
+
+namespace {
+
+// The IMG1/SVE1 file pair's RAII (QfnTower's File, models/qfn/qfn_tower.cpp).
+struct TowerFile {
+    std::FILE* f = nullptr;
+    ~TowerFile() {
+        if (f != nullptr) std::fclose(f);
+    }
+    bool close() {
+        const bool ok = f == nullptr || std::fclose(f) == 0;
+        f = nullptr;
+        return ok;
+    }
+};
+
+}  // namespace
+
+bool LingTower::encode(const std::string& blob, const std::string& out, std::string& err,
+                       const std::atomic<bool>* abandon) {
+    std::lock_guard lk(mu_);
+    on_gpu_.store(false);   // (REVIEW-RESULT F3: where the LAST encode ran - a refusal or a failure leaves it false)
+    if (!want_gpu_.load()) {
+        err = "ling: the picture tower computes only on a card (Ling has no CPU reader)";
+        return false;
+    }
+    std::vector<sched::Img1Header> heads;
+    if (!sched::img1_headers(blob, heads, err)) return false;
+    if (abandon != nullptr && abandon->load()) return false;
+    if (!ensure(err)) return false;
+    TowerFile in, to;
+    in.f = std::fopen(blob.c_str(), "rb");
+    if (in.f == nullptr || std::fseek(in.f, 8, SEEK_SET) != 0)
+        return err = "the picture file cannot be read: " + blob, false;
+    to.f = std::fopen(out.c_str(), "wb");
+    if (to.f == nullptr) return err = "cannot write " + out, false;
+    const int f = geo_.factor();
+    std::vector<uint8_t> rgb;
+    for (const sched::Img1Header& h : heads) {
+        if (abandon != nullptr && abandon->load()) return err = "the encode was abandoned", false;
+        rgb.resize((size_t) h.width * (size_t) h.height * 3);
+        if (std::fseek(in.f, 16, SEEK_CUR) != 0 || std::fread(rgb.data(), 1, rgb.size(), in.f) != rgb.size())
+            return err = "not an IMG1 picture file (pixels)", false;
+        std::vector<float> rows;
+        if (!tw_->encode(rgb.data(), h.width, h.height, rows, err)) return false;
+        const int nx = h.width / f, ny = h.height / f;
+        const int ntok = nx * ny;
+        if (rows.size() != (size_t) ntok * (size_t) geo_.out_dim) {
+            err = "ling: the tower answered " + std::to_string(rows.size() / (size_t) geo_.out_dim) + " rows for a " +
+                  std::to_string(h.width) + " x " + std::to_string(h.height) + " picture";
+            return false;
+        }
+        const int32_t head[5] = {sched::kSve1Magic, ntok, nx, ny, geo_.out_dim};
+        if (std::fwrite(head, 4, 5, to.f) != 5 ||
+            (!rows.empty() && std::fwrite(rows.data(), 4, rows.size(), to.f) != rows.size()))
+            return err = "cannot write " + out, false;
+    }
+    on_gpu_.store(true);
+    return in.close() && to.close();
+}
+
 namespace {
 
 class LingModel final : public Model {
 public:
-    // (one lane: lanes() is 1 - a step runs its rows one after another)
-    explicit LingModel(ModelConfig cfg) : cfg_(std::move(cfg)), log_(1) {}
+    // (one lane: lanes() is 1 - a step runs its rows in one forward, or a row at a time when they cannot share)
+    explicit LingModel(ModelConfig cfg) : cfg_(std::move(cfg)), log_(1) { read_turn_ms_ = read_turn_ms_env(); }
 
     Status bind(const BindInput& in) override {
         try {
@@ -35,8 +158,14 @@ public:
             ::ling::Options o;
             o.host_state = true;
             o.host_rows = std::max(1, cfg_.parallel);
+            // (ling-batch-144 step 1) The shared step's switch (ref/RULES.md: OFF until measured): with it the
+            // engine keeps a step of several rows' tokens in its window buffers and the KDA scratch stands a row
+            // each; the plan booked the same (ling_spec.hpp's work_bytes reads the same switch).
+            shared_step_ = shared_step_on() && cfg_.parallel > 1;
+            if (shared_step_) o.host_step_rows = std::max(1, cfg_.parallel);
             o.ctx = (int) shape_.ctx;
             o.kv_q8 = shape_.q8;
+            o.mmproj_path = cfg_.mmproj;   // (the engine loads the tower itself: the M-RoPE factor, and the refuse-by-name of a broken file)
             o.host_book = in.ram;   // (unit 3 step 2: the experts' RAM tier notes its bytes in the host's ledger)
             if (cfg_.expert_ram_bytes >= 0) o.ram_cap_gib = (double) cfg_.expert_ram_bytes / (double) (1ull << 30);
             o.prefill_chunk = shape_.chunk;
@@ -55,6 +184,15 @@ public:
             }
             engine_ = std::make_unique<::ling::Model>(cfg_.pack, o);
             engine_->host_stop(stop_);
+            if (!cfg_.mmproj.empty()) {
+                // the tower the engine loaded is the one the seat adapter (tower()) and the reads' rows serve:
+                // its rows must be the model's width (convert_mmproj.py's projection_dim is the model's n_embd)
+                const ::ling::VisionGeo* vg = engine_->vision();
+                if (vg == nullptr) return Status::fail("ling: the picture tower did not load " + cfg_.mmproj);
+                if (vg->out_dim != (int) engine_->cfg().n_embd)
+                    return Status::fail("ling: the picture tower's rows are " + std::to_string(vg->out_dim) +
+                                        " wide, the model's " + std::to_string(engine_->cfg().n_embd));
+            }
             const Placement pl = placement_of(f, shape_, cfg_);
             for (size_t i = 0; i < pl.devices.size(); ++i) {
                 const DevicePlace& d = pl.devices[i];
@@ -78,13 +216,24 @@ public:
                     std::fprintf(stderr, "[ling] the MTP block is loaded, but the host offers no drafts (--draft 0)\n");
             } else if (shape_.drafter)
                 std::fprintf(stderr, "[ling] the pack carries the MTP block but the engine did not load it: no drafts\n");
+            // (ref/RULES.md: one line at load that says the switch is on, and what it does)
+            if (shared_step_)
+                std::fprintf(stderr,
+                             "[ling] the shared step is on (SAGUARO_LING_SHARED_STEP): a step of several rows runs "
+                             "in one forward, up to %d rows x %d tokens a row\n",
+                             o.host_step_rows, kWindow);
+            if (read_turn_ms_ > 0)
+                std::fprintf(stderr,
+                             "[ling] reads beside answers by the host's turn rules (SAGUARO_LING_READ_TURN_MS): a "
+                             "read call of about %g ms' tokens, then decoding of its own time\n",
+                             read_turn_ms_);
             vocab_ = engine_->cfg().vocab;
-            if (shape_.drafter) drafter_ = std::make_unique<LingDrafter>([this](const spec::DraftReq& r, int max,
-                                                                                 std::vector<int>& tokens,
-                                                                                 std::vector<float>& q, std::string& err) {
-                return draft_row(r, max, tokens, q, err);
-            },
-                                                                         max_drafts());
+            if (shape_.drafter) drafter_ = std::make_unique<LingDrafter>(
+                [this](std::span<const spec::DraftReq> reqs, int max, std::vector<std::vector<int>>& tokens,
+                       std::vector<std::vector<float>>& q, std::string& err) {
+                    return draft_rows(reqs, max, tokens, q, err);
+                },
+                max_drafts());
             return {};
         } catch (const std::exception& e) {
             engine_.reset();
@@ -94,17 +243,23 @@ public:
 
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         if (chunk.empty()) return {};
-        if (!ctx.pictures.empty()) return Status::fail("ling: pictures are not on the model host yet");
         return run(row, (int64_t) chunk.size(), [&]() -> int64_t {
-            const float* lg = engine_->prefill(chunk.data(), (int) chunk.size(), (int) row.pos);
+            if (const Status s = set_pictures(ctx); !s.ok) throw std::runtime_error(s.message);
+            engine_->host_yield(ctx.yield);
+            std::function<bool(int, int)> told;
+            if (ctx.read_to) told = [&](int done, int) { return ctx.read_to(done), true; };
+            const float* lg = engine_->prefill(chunk.data(), (int) chunk.size(), (int) row.pos, nullptr, told);
             const int64_t done = engine_->host_read();
             if (ctx.logits && done == (int64_t) chunk.size()) copy_logits(lg, *ctx.logits, 0, 0);
             return done;
         });
     }
 
-    // A step of `width` tokens a row: the engine's step_window() runs them (its KDA states advance by the whole
-    // window), the logits of every cell go into the host's window, and what the host keeps is committed by keep().
+    // A step of `width` tokens a row.  Several rows that share the call (ling_rows.hpp's step_shares) run in one
+    // forward - the engine's host_bind_rows / step_rows: every row's attention on its own state, every layer's
+    // expert work grouped over all the rows' tokens (ling-batch-144 step 1).  A step that cannot share runs its
+    // rows one after another, each at its own rope level - the engine's rope level is one a call.  The engine's
+    // step_window() runs a row's window; what the host kept of it is committed by keep().
     Status decode(const Step& step, StepOut& out) override {
         if (step.rows.size() > step.tokens.size()) return Status::fail("ling: a step with fewer tokens than rows");
         const int W = std::max(1, step.shape.width);
@@ -112,8 +267,14 @@ public:
             return Status::fail("ling: a step with fewer tokens than rows x width");
         if (W > kWindow)
             return Status::fail("ling: a step of more than " + std::to_string(kWindow) + " tokens a row");
-        std::vector<int64_t> pos;
         views_.assign(step.rows.begin(), step.rows.end());
+        last_shared_ = false;
+        if (shared_step_ && step.rows.size() > 1) {
+            std::vector<StepRow> plan;
+            std::string why;
+            if (plan_shared(step, W, plan, why)) return run_shared(step, W, plan, out);
+        }
+        std::vector<int64_t> pos;
         for (size_t r = 0; r < step.rows.size(); ++r) {
             const SeqView& row = step.rows[r];
             pos.push_back(row.pos);
@@ -128,14 +289,128 @@ public:
         return {};
     }
 
+    // (ling-batch-144 step 1) The step's rows' places (ling_rows.hpp's StepRow) and whether the step shares one
+    // forward.  A row that failed while its rows moved (kMixed) or a row the call would turn keeps the step to
+    // the single-row path, where the row's own refusal names it (bind_row's words).
+    bool plan_shared(const Step& step, int W, std::vector<StepRow>& plan, std::string& why) const {
+        plan.assign(step.rows.size(), StepRow{});
+        for (size_t r = 0; r < step.rows.size(); ++r) {
+            const SeqView& row = step.rows[r];
+            StepRow& p = plan[r];
+            p.conv = row.conv;
+            p.pos = row.pos;
+            p.end = row.pos + W;
+            p.ctx = shape_.ctx;
+            if (row.pos == 0) {
+                why = "a row starts a fresh conversation: the shared call cannot reset its recurrent state per "
+                      "row (a global reset would clobber the other rows' bound state), so the step runs a row "
+                      "at a time, where bind_row's reset stands it at zero";
+                return false;
+            }
+            const PartRegion& mr = row.kv.parts[(size_t) index_.meta].host;
+            if (mr.base && mr.bytes >= sizeof(StateMeta) && ((const StateMeta*) mr.base)->reserved[0] != 0) {
+                why = "a row's chat has pictures: its positions run apart from the other rows'";
+                return false;
+            }
+            const RowLevel lv = row_level(index_, row.kv, row.pos);
+            if (lv == kMixed) {
+                why = "a row failed while its rows moved to another rope level";
+                return false;
+            }
+            p.level = lv == kYarn ? 1 : 0;
+            p.turns = engine_->yarn_elastic() && row.pos > 0 &&
+                      ((p.end > engine_->cfg().ctx_train) != (p.level == 1));
+        }
+        if (!step_shares(plan)) {
+            why = "the rows do not share one rope level, or a row turns its rows";
+            return false;
+        }
+        return true;
+    }
+
+    // (ling-batch-144 step 1) The shared step: every row's state gathered and checked as bind_row checks it, the
+    // sentinels marked (SharedStepMarks), one engine call (host_bind_rows + step_rows), then every row's rope
+    // level and position on.  A failure before the call ran puts the sentinels back; one that ran leaves them
+    // standing (the recurrent state is unusable past a half-run call: only a call at 0 is taken then, as
+    // bind_row's refusal says).
+    Status run_shared(const Step& step, int W, const std::vector<StepRow>& plan, StepOut& out) {
+        const size_t R = step.rows.size();
+        std::vector<::ling::Model::HostState> states(R);
+        std::vector<int64_t> pos(R), end(R);
+        std::vector<int64_t*> lens(R, nullptr);
+        for (size_t r = 0; r < R; ++r) {
+            const SeqView& row = step.rows[r];
+            std::vector<LayerState> ls;
+            if (const std::string why = layer_states(engine_->cfg(), shape_.split, index_, row.kv, row.pos + W, &ls);
+                !why.empty())
+                return Status::fail(why);
+            ::ling::Model::HostState h;
+            for (const LayerState& l : ls) {
+                h.lat.push_back(l.lat);
+                h.k_pe.push_back((uint16_t*) l.k_pe);
+                h.state.push_back((float*) l.state);
+                h.conv.push_back((float*) l.conv);
+            }
+            const PartRegion& mr = row.kv.parts[(size_t) index_.meta].host;
+            if (!mr.base || mr.bytes < sizeof(StateMeta)) return Status::fail("ling: no room for the state's position");
+            StateMeta& meta = *(StateMeta*) mr.base;
+            if (row.pos != 0 && row.pos != meta.len)
+                return Status::fail("ling: conversation " + std::to_string(row.conv) + " stands at " +
+                                    std::to_string(meta.len) + " positions; a call at " + std::to_string(row.pos) +
+                                    " is neither its next position nor 0");
+            lens[r] = &meta.len;
+            if (shape_.drafter) {
+                DrafterState ds;
+                const std::string why =
+                    drafter_states(index_, row.kv, row.pos + W, mtp_ring_bytes(engine_->cfg()), &ds);
+                if (!why.empty()) return Status::fail(why);
+                h.mtp_lat = ds.lat;
+                h.mtp_k_pe = ds.k_pe;
+                h.mtp_hring = ds.hring;
+            }
+            states[r] = std::move(h);
+            pos[r] = row.pos;
+            end[r] = row.pos + W;
+        }
+        SharedStepMarks marks((int) R);
+        marks.mark(lens);
+        try {
+            engine_->host_bind_rows(states, pos, end, plan.front().level);
+        } catch (const std::exception& e) {
+            marks.put_back();   // (nothing ran: the rows stand where they stood)
+            return Status::fail(std::string("ling: ") + e.what());
+        }
+        try {
+            const float* lg = engine_->step_rows(step.tokens.data(), (int) R, W);
+            engine_->host_sync();
+            for (size_t r = 0; r < R; ++r)
+                for (int c = 0; c < W; ++c)
+                    copy_logits(lg + ((size_t) r * W + (size_t) c) * (size_t) vocab_, out.logits, (int) r, c);
+        } catch (const std::exception& e) {
+            return Status::fail(std::string("ling: ") + e.what());   // (the marks stand: the state is unusable past it)
+        }
+        const int lvl = engine_->rope_level();
+        for (size_t r = 0; r < R; ++r) {
+            const SeqView& row = step.rows[r];
+            set_row_level(index_, row.kv, row.pos, row.pos + W, lvl ? kYarn : kPlain);
+        }
+        marks.done(pos, W);
+        log_.began(0, W, pos, step.tokens.data());
+        last_shared_ = true;
+        return {};
+    }
+
     // The host has chosen: each row keeps `cells` of the step's width.  The KDA states roll back to the last kept
     // token of a partly accepted window and the window's rows are committed (src/ling/ling_model.cu's
-    // commit_window); the drafter's history takes the kept tokens with them.
+    // commit_window); the drafter's history takes the kept tokens with them.  A shared step's rows commit from
+    // their own scratch (the engine's commit_window takes the row's slot; ling-batch-144 step 1).
     Status keep(int lane, std::span<const int> cells) override {
         const std::vector<WindowRow> rows = log_.keep(lane, cells.data(), (int) cells.size());
         if (rows.empty()) return {};
         const std::vector<int32_t>& tokens = log_.tokens(lane);
         const int W = rows.front().width;
+        const bool shared = last_shared_;
+        last_shared_ = false;
         Bound b;
         try {
             for (size_t r = 0; r < rows.size(); ++r) {
@@ -151,7 +426,8 @@ public:
                 // level bind_row() marked kMixed goes back before the next row binds: REVIEW-RESULT finding 1)
                 const RopeGuard rope{&index_, &views_[r].kv, b.turns, views_[r].pos,
                                      [this] { return engine_->rope_level() != 0; }};
-                engine_->commit_window(w.cells, W, (int) w.pos, tokens.data() + r * (size_t) W);
+                engine_->commit_window(w.cells, W, (int) w.pos, tokens.data() + r * (size_t) W,
+                                       shared ? (int) r : -1);
                 engine_->host_sync();
                 if (b.meta) b.meta->len = w.pos + w.cells;
             }
@@ -166,7 +442,24 @@ public:
     spec::ModelDrafter* drafter() override { return drafter_.get(); }
 
     // Two or more cards take turns on a chunk's blocks: enough of them that the later cards are not idle.
+    // A chat alone reads in long calls: the engine keeps the K/V it expanded for the earlier blocks only within a call
+    // (43K tokens on a T4: 88 s in calls of 1024, 81 s whole).  It gives way at the next block; a point a call's end.
+    int64_t lone_read() const override { return std::max<int64_t>(kPointEvery, read_chunk()); }
+    bool reads_yield() const override { return true; }
     int read_chunk() const override { return shape_.devices.size() > 1 ? shape_.chunk * 2 * (int) shape_.devices.size() : shape_.chunk; }
+
+    // (ling-batch-144 step 3) Reads beside answers by the host's turn rules: the engine binds one state a call,
+    // so a read and a step cannot run at once - reads_beside() stays false and the family gives the host its
+    // turn figure (host_main's rule: a read call of about this many milliseconds' tokens, then decoding of its
+    // own time).  0: the host's own share.
+    double read_turn_ms() const override { return read_turn_ms_; }
+    // The family's picture tower (ling-pictures-144 unit 5): the engine's own ling::VisionTower behind the
+    // host's vision seat, over the config's mmproj.  Without one the family serves no pictures (the host
+    // refuses a picture request at admission, as with every family).
+    vision::Tower* tower() override {
+        if (!tower_ && !cfg_.mmproj.empty()) tower_ = std::make_unique<LingTower>(cfg_.mmproj);
+        return tower_.get();
+    }
 
     uint64_t give_way(int dev, uint64_t bytes) override {
         try {
@@ -198,6 +491,7 @@ public:
     }
 
     int64_t expert_ram_held() const override { return engine_ ? (int64_t) engine_->host_ram_bytes() : -1; }
+    bool expert_ram_noted() const override { return true; }   // (tier_->open() gets the book's ledger)
     uint64_t expert_cache_held() const override { return engine_ ? engine_->host_cache_bytes() : 0; }
     void quiet() override {
         if (engine_) engine_->host_quiet();
@@ -272,6 +566,7 @@ private:
         const bool turns = engine_->host_turns_rows(row.pos, end, level);
         if (turns) set_row_level(index_, row.kv, 0, row.pos, kMixed);
         engine_->host_bind(h, row.pos, end, level);
+        engine_->host_mrope(meta.reserved[0]);   // (the conversation's M-RoPE delta: host_bind clears it per call, but it belongs to the conversation - prefill, keep and draft all read it)
         if (fresh && row.pos == 0) engine_->reset();
         b.turns = turns;
         b.level = (int) level;
@@ -295,6 +590,7 @@ private:
             engine_->host_sync();
             set_row_level(index_, row.kv, b.turns ? 0 : row.pos, row.pos + done, engine_->rope_level() ? kYarn : kPlain);
             if (b.meta) b.meta->len = row.pos + done;
+            if (b.meta) b.meta->reserved[0] = engine_->rope_delta();   // (the delta this call left: the next chunk and step continue from it)
             unbind(b);
             if (done < n) return Status{true, "", true, done};
             return {};
@@ -304,41 +600,70 @@ private:
         }
     }
 
-    // One row's drafts (the drafter's seam): the row's state bound, the engine's mtp_draft over its book, the
-    // drafts and their probabilities out.  False: this row drafts nothing and the answer goes on.
-    bool draft_row(const spec::DraftReq& req, int max, std::vector<int>& tokens, std::vector<float>& q, std::string& err) {
-        Bound b;
+    // The read's pictures become the engine's Images (ling-pictures-144 unit 5): the host sends the read's
+    // pictures with every chunk, a PictureRows' start is the span's absolute position, and its nx x ny grid
+    // becomes pixels through the tower's factor - the engine's prefill splices the part of each picture's rows
+    // this chunk holds and the M-RoPE table reads the grid from the same Image (src/ling/ling_model.cu).
+    // Called at every call's start: a read without pictures sets none (the engine's images_ go empty).
+    Status set_pictures(ReadCtx& ctx) {
+        std::vector<::ling::Model::Image> imgs;
+        imgs.reserve(ctx.pictures.size());
+        const ::ling::VisionGeo* vg = engine_->vision();
+        for (const PictureRows& p : ctx.pictures) {
+            if (vg == nullptr) return Status::fail("ling: the read carries pictures but the engine loaded no tower");
+            if (p.n_embd != (int) engine_->cfg().n_embd)
+                return Status::fail("ling: the picture's rows are " + std::to_string(p.n_embd) + " wide, the model's " +
+                                    std::to_string(engine_->cfg().n_embd));
+            ::ling::Model::Image im;
+            im.start = p.pos;
+            im.width = p.nx * vg->factor();
+            im.height = p.ny * vg->factor();
+            im.rows.assign(p.rows, p.rows + (size_t) p.n * (size_t) p.n_embd);
+            imgs.push_back(std::move(im));
+        }
+        engine_->set_images(std::move(imgs));
+        return {};
+    }
+
+    // (ling-batch-144 step 2) The step's rows' drafts in one engine call (mtp_draft_rows): every row's MTP state
+    // and book bound for its turn within the call - the shared step's draft phase through the same path as its
+    // verify step.  A row that cannot draft (no room, a past position, a mixed rope level) gets nothing and the
+    // others go on; only a call that cannot run at all fails (the step's rows go on without drafts).
+    bool draft_rows(const std::span<const spec::DraftReq>& reqs, int max, std::vector<std::vector<int>>& tokens,
+                    std::vector<std::vector<float>>& q, std::string& err) {
         try {
             if (!engine_ || !engine_->has_mtp()) {
                 err = "the MTP block is not loaded";
                 return false;
             }
-            // (the drafts' rows stand past the conversation's length: both K/V regions must hold them)
-            if (index_.mtp_lat >= 0) {
-                const int64_t need = req.row.pos + max + 1;
-                if ((int64_t) req.row.kv.parts[(size_t) index_.mtp_lat].vram.cells < need ||
-                    (int64_t) req.row.kv.parts[(size_t) index_.mtp_kpe].vram.cells < need) {
-                    err = "the drafter's K/V region is short for the drafts";
-                    return false;
-                }
+            std::vector<::ling::Model::DraftRowReq> rr(reqs.size());
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                const spec::DraftReq& r = reqs[i];
+                rr[i].base_tok = r.anchor;
+                rr[i].base_pos = (int) r.row.pos;
+                rr[i].max_k = std::min(r.max_drafts, max);
+                const RowLevel lv = row_level(index_, r.row.kv, r.row.pos);
+                if (lv == kMixed) continue;   // (this row drafts nothing; the others go on)
+                rr[i].level = lv == kYarn ? 1 : 0;
+                const PartRegion& mr = r.row.kv.parts[(size_t) index_.meta].host;
+                if (mr.base && mr.bytes >= sizeof(StateMeta)) rr[i].rope_delta = ((const StateMeta*) mr.base)->reserved[0];
+                DrafterState ds;
+                // (the drafts' rows stand past the conversation's length: both K/V regions must hold them -
+                // drafter_states' room check, as draft_row's had)
+                const std::string why =
+                    drafter_states(index_, r.row.kv, r.row.pos + rr[i].max_k + 1, mtp_ring_bytes(engine_->cfg()), &ds);
+                if (!why.empty()) continue;   // (no room for this row's drafts; the others go on)
+                rr[i].mtp_lat = ds.lat;
+                rr[i].mtp_k_pe = ds.k_pe;
+                rr[i].mtp_hring = ds.hring;
+                rr[i].kv_cells =
+                    std::min((int64_t) r.row.kv.parts[(size_t) index_.mtp_lat].vram.cells,
+                             (int64_t) r.row.kv.parts[(size_t) index_.mtp_kpe].vram.cells);
+                rr[i].book = &books_[(uint64_t) r.row.conv];
             }
-            if (const Status s = bind_row(req.row, 1, b); !s.ok) {
-                err = s.message;
-                return false;
-            }
-            // (the draft writes no new trunk rows: the conversation stands where it stood, and the two sentinels
-            // bind_row() set go back on every exit - a failure included - or the same step's decode is refused)
-            const MetaGuard guard{b.meta, req.row.pos};
-            const RopeGuard rope{&index_, &req.row.kv, b.turns, req.row.pos,
-                                 [this] { return engine_->rope_level() != 0; }};
-            std::vector<float> confs;
-            engine_->mtp_draft(req.anchor, (int) req.row.pos, max, 0.0f, tokens, confs);
-            engine_->host_sync();
-            unbind(b);
-            q.assign(confs.begin(), confs.end());
+            engine_->mtp_draft_rows(rr, tokens, q);
             return true;
         } catch (const std::exception& e) {
-            unbind(b);
             err = e.what();
             return false;
         }
@@ -362,10 +687,17 @@ private:
     int vocab_ = 0;
     const std::atomic<bool>* stop_ = nullptr;
     std::unique_ptr<::ling::Model> engine_;
+    std::unique_ptr<LingTower> tower_;
     std::unique_ptr<LingDrafter> drafter_;
     WindowLog log_;
     std::vector<SeqView> views_;
     std::unordered_map<uint64_t, ::ling::Model::MtpBook> books_;
+    // (ling-batch-144) The shared step's switch (SAGUARO_LING_SHARED_STEP, OFF until measured), the host's turn
+    // figure for reads beside answers (SAGUARO_LING_READ_TURN_MS), and whether the last decode ran shared (its
+    // rows commit from their own scratch: keep()'s commit_window slot).
+    bool shared_step_ = false;
+    double read_turn_ms_ = 0;
+    bool last_shared_ = false;
 };
 
 }  // namespace

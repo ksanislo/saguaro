@@ -73,7 +73,13 @@ inline int discard_range(void* p, uint64_t bytes) {
 #if defined(SAGUARO_RANGE_LOCK)
     if (::mprotect(p, (size_t) bytes, PROT_NONE) != 0) return errno;
 #endif
+#if defined(__APPLE__)
+    // macOS takes MADV_DONTNEED, returns 0 and keeps the pages and what they hold: new pages over the old ones instead
+    void* const m = ::mmap(p, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    return m == MAP_FAILED ? errno : 0;
+#else
     return ::madvise(p, (size_t) bytes, MADV_DONTNEED) == 0 ? 0 : errno;
+#endif
 #endif
 }
 

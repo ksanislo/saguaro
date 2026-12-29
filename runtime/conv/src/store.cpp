@@ -61,6 +61,23 @@ uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
 
 bool per_cell(const model::StatePart& p) { return p.bytes_per_cell > 0; }
 
+// A ring's rows that count at position `pos`, and where a fixed part's bytes lie in its region, in the order they are kept.
+int64_t ring_rows(const model::StatePart& p, int64_t pos) {
+    return std::min(std::max<int64_t>(0, pos), std::min(p.ring_live, p.ring));
+}
+std::vector<std::pair<size_t, size_t>> fixed_spans(const model::StatePart& p, int64_t pos, size_t bytes) {
+    if (bytes == 0) return {};
+    if (p.ring <= 0) return {{0, bytes}};
+    std::vector<std::pair<size_t, size_t>> out;
+    const int64_t n = ring_rows(p, pos), s = (pos - n) % p.ring, a = std::min(n, p.ring - s);
+    const size_t runs = (size_t) std::max(1, p.blocks), run = (size_t) p.fixed_bytes / runs, row = run / (size_t) p.ring;
+    for (size_t k = 0; k < runs; ++k) {
+        out.emplace_back(k * run + (size_t) s * row, (size_t) a * row);
+        if (n > a) out.emplace_back(k * run, (size_t) (n - a) * row);
+    }
+    return out;
+}
+
 // The region a part's bytes live in: a host-only part's host region, else its vram region.
 const model::PartRegion& primary(const model::StatePart& p, const model::PartView& v) {
     return p.tiers == model::Tier::host ? v.host : v.vram;
@@ -188,7 +205,8 @@ std::string spec_identity(const model::ModelSpec& spec, const std::string& pack)
     for (const model::StatePart& p : spec.state)
         s += "|" + p.name + ":" + std::to_string(p.bytes_per_cell) + ":" + std::to_string(p.fixed_bytes) + ":" +
              std::to_string((int) p.tiers) + (p.blocks > 1 ? ":b" + std::to_string(p.blocks) : "") +
-             (p.unit > 1 ? ":u" + std::to_string(p.unit) : "");
+             (p.unit > 1 ? ":u" + std::to_string(p.unit) : "") +
+             (p.ring > 0 ? ":r" + std::to_string(p.ring) + "/" + std::to_string(p.ring_live) : "");
     return s;
 }
 
@@ -232,7 +250,28 @@ std::vector<Record*> Store::records() { return recs_; }
 
 size_t Store::part_bytes(size_t i, int64_t used) const {
     const model::StatePart& p = spec_.state[i];
+    if (p.ring > 0 && !per_cell(p)) return (size_t) ring_rows(p, used) * (size_t) (p.fixed_bytes / (uint64_t) p.ring);
     return per_cell(p) ? (size_t) up(p, std::max<int64_t>(0, used)) * p.bytes_per_cell : (size_t) p.fixed_bytes;
+}
+
+bool Store::fixed_out(size_t i, const model::PartRegion& reg, int64_t pos, std::vector<uint8_t>& out) const {
+    out.resize(std::min<size_t>(part_bytes(i, pos), reg.bytes));
+    uint8_t* to = out.data();
+    for (const auto& [off, n] : fixed_spans(spec_.state[i], pos, out.size())) {
+        if (!mem_.copy(to, -1, static_cast<const uint8_t*>(reg.base) + off, reg.dev, n)) return false;
+        to += n;
+    }
+    return true;
+}
+
+bool Store::fixed_in(size_t i, const model::PartRegion& reg, int64_t pos, const std::vector<uint8_t>& in) const {
+    if (in.size() > reg.bytes || (spec_.state[i].ring > 0 && in.size() != part_bytes(i, pos))) return false;
+    const uint8_t* from = in.data();
+    for (const auto& [off, n] : fixed_spans(spec_.state[i], pos, in.size())) {
+        if (!mem_.copy(static_cast<uint8_t*>(reg.base) + off, reg.dev, from, -1, n)) return false;
+        from += n;
+    }
+    return true;
 }
 
 uint64_t Store::device_bytes(const Record& r) const {
@@ -1029,9 +1068,9 @@ bool Store::part_to_host(const Record& r, size_t i, int64_t from, std::vector<ui
         ok = copy_cells(mem_, p, dst, 0, v.host, hf, h - hf) &&
              copy_cells(mem_, p, dst, h - hf, reg, std::max<int64_t>(0, f - h), u - std::max(f, h));
     } else {
-        const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
-        out.resize(n);
-        ok = !n || mem_.copy(out.data(), -1, reg.base, reg.dev, n);
+        ok = per_cell(p) ? (out.resize(std::min<size_t>(part_bytes(i, used), reg.bytes)),
+                            out.empty() || mem_.copy(out.data(), -1, reg.base, reg.dev, out.size()))
+                         : fixed_out(i, reg, (int64_t) r.fed.size(), out);
     }
     if (!ok) err = "conv: the copy of part " + p.name + " to the host failed";
     return ok;
@@ -1086,7 +1125,10 @@ std::vector<Store::Run> Store::runs_of(const Record& r, size_t i) const {
         }
     } else {
         const model::PartRegion& reg = primary(p, r.views[i]);
-        lent(0, reg.base, reg.dev, std::min<size_t>(part_bytes(i, (int64_t) r.fed.size()), reg.bytes));
+        const size_t n = std::min<size_t>(part_bytes(i, (int64_t) r.fed.size()), reg.bytes);
+        if (per_cell(p)) lent(0, reg.base, reg.dev, n);
+        else
+            for (const auto& [off, m] : fixed_spans(p, (int64_t) r.fed.size(), n)) lent(0, static_cast<const uint8_t*>(reg.base) + off, reg.dev, m);
     }
     return out;
 }
@@ -1327,7 +1369,8 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
                 err = "conv: part " + p.name + " is larger than its region";
                 return false;
             }
-            ok = bytes[i].empty() || mem_.copy(reg.base, reg.dev, bytes[i].data(), -1, bytes[i].size());
+            ok = per_cell(p) ? bytes[i].empty() || mem_.copy(reg.base, reg.dev, bytes[i].data(), -1, bytes[i].size())
+                             : fixed_in(i, reg, used, bytes[i]);
         }
         if (!ok) {
             err = "conv: the copy of part " + p.name + " to its region failed";
@@ -1382,8 +1425,7 @@ bool Store::keep_point(Record& r, std::string& err) {
     q.pos = pos;
     q.fixed.resize(spec_.state.size());
     const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
-        q.fixed[i].resize(reg.bytes);
-        return !reg.bytes || mem_.copy(q.fixed[i].data(), -1, reg.base, reg.dev, reg.bytes);
+        return fixed_out(i, reg, pos, q.fixed[i]);
     });
     if (bad >= 0) {
         err = "conv: the copy of part " + spec_.state[(size_t) bad].name + " for a restore point failed";
@@ -1398,7 +1440,7 @@ bool Store::keep_point(Record& r, std::string& err) {
 int64_t Store::points_fit(const Record& r) const {
     uint64_t one = 1;
     for (size_t i = 0; i < spec_.state.size(); ++i)
-        if (!per_cell(spec_.state[i])) one += primary(spec_.state[i], r.views[i]).bytes;
+        if (!per_cell(spec_.state[i])) one += part_bytes(i, cfg_.max_cells);
     return cfg_.keep_bytes && cfg_.host_free ? (int64_t) (cfg_.host_free() / one) : INT64_MAX;
 }
 
@@ -1407,9 +1449,9 @@ void Store::point_part(const Record& r, int dev, std::span<const uint8_t> host, 
         if (per_cell(spec_.state[i])) continue;
         const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
         if (reg.dev != dev) continue;
-        std::vector<uint8_t> b(reg.bytes);
-        if (dev >= 0 ? !mem_.copy(b.data(), -1, reg.base, reg.dev, reg.bytes) : host.size() > b.size()) continue;
-        if (dev < 0) std::copy(host.begin(), host.end(), b.begin());
+        std::vector<uint8_t> b;
+        if (dev >= 0 ? !fixed_out(i, reg, q.pos, b) : host.size() > reg.bytes) continue;
+        if (dev < 0) b.resize(reg.bytes), std::copy(host.begin(), host.end(), b.begin());
         q.fixed[i] = std::move(b);
     }
 }
@@ -1418,7 +1460,7 @@ void Store::add_points(Record& r, std::list<Point>& points) {
     for (Point& q : points) {
         bool whole = q.pos < (int64_t) r.fed.size() && !point(r, q.pos);
         for (size_t i = 0; whole && i < spec_.state.size(); ++i)
-            whole = per_cell(spec_.state[i]) || q.fixed[i].size() == primary(spec_.state[i], r.views[i]).bytes;
+            whole = per_cell(spec_.state[i]) || q.fixed[i].size() == part_bytes(i, q.pos);
         if (!whole) continue;
         claim(r);
         r.points.insert(std::upper_bound(r.points.begin(), r.points.end(), q.pos, [](int64_t p, const Point& x) { return p < x.pos; }),
@@ -1441,8 +1483,7 @@ Record* Store::fork(Record& r, int64_t pos, int64_t hint, std::string& err) {
         const model::StatePart& p = spec_.state[i];
         const model::PartView &a = r.views[i], &b = x->views[i];
         if (!per_cell(p)) {
-            const auto& f = (*fixed)[i];
-            ok = f.empty() || mem_.copy(primary(p, b).base, primary(p, b).dev, f.data(), -1, f.size());
+            ok = fixed_in(i, primary(p, b), pos, (*fixed)[i]);
             continue;
         }
         const int64_t n = up(p, pos);
@@ -1477,20 +1518,31 @@ bool Store::checkpoint(Record& r, std::span<const int32_t> prompt, std::string& 
     // refusal cleared the one before it too, and the demotion to a point happens only once the new one is whole.
     std::vector<std::vector<uint8_t>> fresh(spec_.state.size());
     const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
-        fresh[i].resize(reg.bytes);
-        return !reg.bytes || mem_.copy(fresh[i].data(), -1, reg.base, reg.dev, reg.bytes);
+        return fixed_out(i, reg, (int64_t) prompt.size(), fresh[i]);
     });
     if (bad >= 0) {
         err = "conv: the checkpoint copy of part " + spec_.state[(size_t) bad].name + " failed";
         return false;
     }
-    if (cfg_.point_every > 0 && !r.ckpt_fixed.empty() && r.ckpt_tokens.size() < prompt.size()) {   // the last turn's stays behind
+    if (!r.ckpt_fixed.empty() && r.ckpt_tokens.size() < prompt.size()) {   // the last turn's stays behind
         const int64_t at = (int64_t) r.ckpt_tokens.size();
-        std::erase_if(r.points, [&](const Point& q) { return q.pos >= (int64_t) prompt.size() || q.pos == at; });
-        r.points.insert(std::upper_bound(r.points.begin(), r.points.end(), at, [](int64_t p, const Point& x) { return p < x.pos; }),
-                        Point{at, std::move(r.ckpt_fixed)});
-        r.ckpt_fixed = {};
-        thin_points(r, (int64_t) prompt.size());
+        // (points-gl-nc-144 step 2) no grid: the checkpoint a continuation replaces stays as the ONE point
+        // a chat keeps - a closed thinking's next turn without it, or a re-rendered stopped answer, goes
+        // back to it instead of reading the whole chat again.  At most one extra copy of the fixed parts,
+        // and none of it new: the bytes move out of the checkpoint.  Older ones go (thin_points would
+        // clear them all when every is 0 - slot_grid_keep keeps none).  RAM that cannot hold one point
+        // (points_fit < 1): as today, the replaced checkpoint goes.
+        if (cfg_.point_every > 0 || points_fit(r) >= 1) {
+            std::erase_if(r.points, [&](const Point& q) { return q.pos >= (int64_t) prompt.size() || q.pos == at; });
+            r.points.insert(std::upper_bound(r.points.begin(), r.points.end(), at, [](int64_t p, const Point& x) { return p < x.pos; }),
+                            Point{at, std::move(r.ckpt_fixed)});
+            r.ckpt_fixed = {};
+            if (cfg_.point_every > 0)
+                thin_points(r, (int64_t) prompt.size());
+            else
+                while (r.points.size() > 1)
+                    r.points.erase(r.points.begin());
+        }
     }
     r.ckpt_fixed = std::move(fresh);
     r.ckpt_tokens.assign(prompt.begin(), prompt.end());
@@ -1574,7 +1626,7 @@ bool Store::restore_checkpoint(Record& r, std::string& err, int64_t pos) {
         return false;
     }
     const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
-        return mem_.copy(reg.base, reg.dev, r.ckpt_fixed[i].data(), -1, std::min<size_t>(reg.bytes, r.ckpt_fixed[i].size()));
+        return fixed_in(i, reg, (int64_t) r.ckpt_tokens.size(), r.ckpt_fixed[i]);
     });
     if (bad >= 0) {
         err = "conv: the checkpoint restore of part " + spec_.state[(size_t) bad].name + " failed";
@@ -1611,8 +1663,7 @@ bool Store::keep_undo(Record& r) {
     if (points_fit(r) < 1) return r.undo = {}, false;
     r.undo.fixed.resize(spec_.state.size());
     const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
-        r.undo.fixed[i].resize(reg.bytes);
-        return !reg.bytes || mem_.copy(r.undo.fixed[i].data(), -1, reg.base, reg.dev, reg.bytes);
+        return fixed_out(i, reg, (int64_t) r.fed.size(), r.undo.fixed[i]);
     });
     if (bad >= 0) return r.undo = {}, false;
     r.undo.pos = (int64_t) r.fed.size();
@@ -1626,7 +1677,7 @@ void Store::go_back(Record& r) {
     const bool undo = r.undo.pos > 0 && r.undo.pos <= at && (!stands || r.undo.pos > ckpt);
     std::string err;
     if (undo && each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
-            return !reg.bytes || mem_.copy(reg.base, reg.dev, r.undo.fixed[i].data(), -1, reg.bytes);
+            return fixed_in(i, reg, r.undo.pos, r.undo.fixed[i]);
         }) < 0) {
         r.fed.resize((size_t) r.undo.pos);
         r.same = std::min(r.same, r.undo.pos);
@@ -2193,20 +2244,20 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
     // the parts' blobs: as many as the spec declares, each the size the spec makes it (a per-cell part's
     // used positions, a fixed part's bytes); the checkpoint's: none, or one per part (per-cell ones empty)
     const size_t np = spec_.state.size();
-    auto blobs = [&](std::vector<std::vector<uint8_t>>* v, bool ckpt) {
+    auto blobs = [&](std::vector<std::vector<uint8_t>>* v, bool ckpt, int64_t pos) {
         uint64_t k = 0;
         if (!in.u64(k) || (k != np && !(ckpt && k == 0))) return false;
         if (v) v->resize(k);
         for (size_t i = 0; i < k; ++i) {
             const model::StatePart& p = spec_.state[i];
-            const uint64_t want = ckpt ? (per_cell(p) ? 0 : (uint64_t) p.fixed_bytes) : part_bytes(i, (int64_t) r.fed.size());
+            const uint64_t want = ckpt ? (per_cell(p) ? 0 : (uint64_t) part_bytes(i, pos)) : part_bytes(i, (int64_t) r.fed.size());
             uint64_t m = 0;
             if (!in.u64(m) || m != want || m > in.left() || !(v ? in.later((*v)[i], m) : in.skip(m))) return false;
         }
         return true;
     };
-    bool read = blobs(index_only ? nullptr : bytes, false) && blobs(index_only ? nullptr : &r.ckpt_fixed, true);
-    for (Point& q : r.points) read = read && blobs(index_only ? nullptr : &q.fixed, true) && (index_only || q.fixed.size() == np);
+    bool read = blobs(index_only ? nullptr : bytes, false, 0) && blobs(index_only ? nullptr : &r.ckpt_fixed, true, (int64_t) r.ckpt_tokens.size());
+    for (Point& q : r.points) read = read && blobs(index_only ? nullptr : &q.fixed, true, q.pos) && (index_only || q.fixed.size() == np);
     // several threads: one spends longer on the fresh memory than on the file, and a first token waits for it
     read = read && read_spans(path, in.spans);
     in.hash_spans();
@@ -2335,9 +2386,9 @@ bool Store::read_commit(const LogFile& f, const LogCommit& c, const std::string&
         auto fixed = [&](uint64_t kind, uint64_t pos, std::vector<std::vector<uint8_t>>& v) {
             v.resize(np);
             for (size_t i = 0; i < np; ++i)
-                if (!per_cell(spec_.state[i]) && spec_.state[i].fixed_bytes) {
-                    want(array_of(kind, i), pos, spec_.state[i].fixed_bytes);
-                    fresh.emplace_back(&v[i], spec_.state[i].fixed_bytes);
+                if (const uint64_t n = per_cell(spec_.state[i]) ? 0 : part_bytes(i, kind == kCkpt ? (int64_t) r.ckpt_tokens.size() : (int64_t) pos)) {
+                    want(array_of(kind, i), pos, n);
+                    fresh.emplace_back(&v[i], n);
                 }
         };
         if (ckpt) fixed(kCkpt, 0, r.ckpt_fixed);

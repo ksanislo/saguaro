@@ -132,7 +132,8 @@ public:
     bool open(const experts::ExpertLayout& layout, const std::vector<experts::RamStore::Pair>& ranked,
               uint64_t ram_budget, uint64_t cache_bytes, const std::vector<int>& layer_node,
               const std::function<uint64_t()>& free_ram, int lane_threads, std::string& err,
-              saguaro::mem::Ledger* ledger = nullptr, uint64_t room = ~uint64_t{0}) {
+              saguaro::mem::Ledger* ledger = nullptr, uint64_t room = ~uint64_t{0},
+              saguaro::mem::Backend* pins = nullptr) {
         close();
         experts::FileOptions f;
         f.cache_bytes = cache_bytes;
@@ -146,7 +147,10 @@ public:
         // and the conversations' promises come off what is free (the host's book's expert_room).
         const uint64_t avail = std::min(free_ram ? free_ram() : ~uint64_t{0}, room);
         r.budget = experts::expert_ram_budget(r.budget, avail, 0, 0, experts::tier_need(layout, f, r, {}, 0));
-        mem_ = std::make_unique<experts::OsHostMem>(nullptr, ledger, free_ram);
+        // (as QFN: a store that got all it asked for is pinned whole and the cards read it in place; one that was cut
+        //  stays pageable, so that it can give way)
+        if (pins != nullptr && r.budget >= ram_budget) r.pin_bytes = r.budget;
+        mem_ = std::make_unique<experts::OsHostMem>(pins, ledger, free_ram);
         src_ = std::make_unique<experts::TieredSource>(layout, *mem_);
         if (!src_->open(ranked, f, r, err)) {
             close();
@@ -201,6 +205,13 @@ public:
     uint64_t ram_budget() const { return ram_budget_; }
     uint64_t ram_bytes() const { return src_->ram().bytes(); }
     int64_t ram_count() const { return src_->ram().count(); }
+    uint64_t pinned_bytes() const { return src_->ram().pinned_bytes(); }
+    // The expert's bytes when they are pinned (they do not move then), else null.
+    const uint8_t* pinned(int64_t layer, int64_t expert) const {
+        bool pin = false;
+        const uint8_t* p = src_->ram().find(layer, expert, &pin);
+        return pin ? p : nullptr;
+    }
     uint64_t cache_bytes() const { return src_->files().bytes(); }
     int64_t cache_slots() const { return src_->files().slots(); }
     const std::string& ram_note() const { return src_->ram().note(); }

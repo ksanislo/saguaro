@@ -17,6 +17,7 @@ plan check all run for real.  No GPU, no network: every command that would reach
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import atexit
 import contextlib
 import io
 import json
@@ -37,6 +38,7 @@ from tools.test_setup_plan import fake_engine, FAKE_PLAN  # noqa: E402  (the fak
 
 # (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
 _real_state, _scratch = maya.install_state, tempfile.mkdtemp()
+atexit.register(shutil.rmtree, _scratch, ignore_errors=True)   # (the module's scratch folder: gone when the run ends)
 
 
 def _scratch_state(model_dir, old=None):

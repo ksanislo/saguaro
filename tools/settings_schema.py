@@ -537,7 +537,7 @@ CONVERTED_1313 = ("dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "
 BLOCK_READERS = {
     **dict.fromkeys(("memory_mode", "oom_priority", "ram_cap_mib", "vram_cap_mib", "full_context_conversations",
                      *CONVERTED_1311, *CONVERTED_1313, "sm61_pattn_scores", "sm61_hc_fp32_rows", "sm61_batch_gdn",
-                     "sm61_batch_attn"), "engine"),
+                     "sm61_batch_attn", "sm61_prompt_mmq"), "engine"),
     "ignore_machine_profile": "profile",
     "no_peer": "setup",
     "turbo": "server",

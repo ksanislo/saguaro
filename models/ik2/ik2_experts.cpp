@@ -35,7 +35,12 @@ bool expert_layout(const std::string& pack, const Geometry& g, experts::ExpertLa
             const auto f = files.emplace(t.file, (int) out.files.size());
             if (f.second) out.files.push_back(t.file);
             const uint64_t one = bytes / (uint64_t) g.c.E;
-            parts.push_back({f.first->second, t.offset, one, one});
+            artifact::MappedView at;   // (TensorRef::offset counts from the shard's data section, a part's from its file)
+            if (!src->map(t, at)) {
+                err = src->error();
+                return false;
+            }
+            parts.push_back({f.first->second, at.file_offset, one, one});
         }
         out.layers.push_back(parts);
     }

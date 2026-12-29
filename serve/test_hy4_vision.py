@@ -5,6 +5,7 @@ GENI file, and the template itself writing the markers for an image part.
     python -m unittest serve.test_hy4_vision -v
 """
 import io
+import shutil
 import struct
 import tempfile
 import unittest
@@ -56,6 +57,7 @@ class Spans(unittest.TestCase):
     def test_expand_and_file(self):
         g = V.Geometry()
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         v = V.Vision(g, d, lambda s: b"")
         a = V.Picture(b"\x01" * (32 * 64 * 3), 64, 32, g.rows(32, 64))
         b = V.Picture(b"\x02" * (64 * 32 * 3), 32, 64, g.rows(64, 32))

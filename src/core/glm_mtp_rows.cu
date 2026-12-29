@@ -854,9 +854,10 @@ void Glm5Model::mtpw_bind(int sq, RowSeq& r) const {
 }
 
 // mtp_cache_rows for conversation rb (bound or not): entries p0 .. p0 + n - 1 of its NextN block's DSA caches from the
-// trunk's hidden states h and the tokens after them (next[i]: the one at p0 + i + 1; an image row there stands in)
+// trunk's hidden states h and the tokens after them (next[i]: the one at p0 + i + 1; an image row there stands in,
+// unless no_img - the host's batched drafts have no sequences to seat a picture in, glm-pictures' known gap 2)
 bool Glm5Model::mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float* h, const int32_t* next, float* emb_h,
-                                std::string& err) {
+                                std::string& err, bool no_img) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     auto& C = F->mtpc;
@@ -884,9 +885,12 @@ bool Glm5Model::mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float
     for (int i = 0; i < n; ++i) {
         float* row = emb_h + (size_t) i * E;
         const int64_t q = p0 + i + 1;
-        const float* img = rb.seq == cur_seq_ ? image_row(q)
-                                              : image_row_in(seq_[(size_t) rb.seq].img_pos, seq_[(size_t) rb.seq].img_rows,
-                                                             q, g.n_embd);
+        const float* img = no_img
+                               ? nullptr   // (the host's batched drafts: no picture rows - glm-pictures' known gap 2)
+                                               : rb.seq == cur_seq_
+                                                 ? image_row(q)
+                                                 : image_row_in(seq_[(size_t) rb.seq].img_pos,
+                                                                seq_[(size_t) rb.seq].img_rows, q, g.n_embd);
         if (img != nullptr) std::memcpy(row, img, (size_t) E * sizeof(float));
         else tt->to_float(pack_emb_src_ + (size_t) next[i] * row_b, row, g.n_embd);
     }

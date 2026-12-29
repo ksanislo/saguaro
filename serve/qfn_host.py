@@ -255,6 +255,8 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     on = lambda k: _int(var(k)) != 0  # noqa: E731
     if not isinstance(load.get("--native"), str):
         raise ValueError("the config's args have no --native: the model host reads the GGUF")
+    if sys.platform == "darwin":
+        load.setdefault("--kv", "int8")   # (the Metal window's only one: a Mac's config does not name it)
     if load.get("--kv", "fp16") != "int8":
         raise ValueError(f"the model host keeps Qwen's K/V as int8, this config asks for {load.get('--kv', 'fp16')} (--kv)")
     for k in ("--pack", "--expert-profile"):
@@ -274,6 +276,8 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     if window and (not ctx or window < ctx):
         out["kv_window"] = window
     spec = _whole(rest, "--spec")
+    if spec and "--mtp" in load:
+        load["--spec"] = str(spec)   # the drafter's own width; the load itself adds the copies' two
     # a chat alone may copy drafts from its text (on unless --suffix-draft 0): windows up to 2 tokens longer, as the load has them
     if spec and spec >= 2 and str(load.get("--suffix-draft", 3)) != "0" and str(load.get("--mtp-max-t", 0)) == "0":
         spec = min(spec + 2, 8)

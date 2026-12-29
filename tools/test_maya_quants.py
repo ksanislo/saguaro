@@ -7,6 +7,7 @@ DeepSeek's context recommended by the PC's memory.  No GPU, no network.
 """
 from pathlib import Path
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -307,6 +308,7 @@ class OldConfigs(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.cfgs = v1129_configs(self.root)
         self.patch = patch.object(maya, "ROOT", self.root)
         self.patch.start()

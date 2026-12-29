@@ -267,6 +267,13 @@ inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {})
             kl.tiers = Tier::vram;      // the fixed rings (window + 16 a layer)
             kl.bytes_per_cell = 0;
             kl.fixed_bytes = (uint64_t) local_fixed_bytes(g, f.ring);
+            // (points-gl-nc-144 step 3) the part is a ring: slot = pos % capacity (glm_store.hpp's
+            // glm_ring_slot), one run a (local layer, side) - the layout's [layer][side].  a checkpoint,
+            // a park and a file keep the live rows alone: min(pos, ring_live).  Inkling's draft margin
+            // (ik2_spec.hpp's kv_ring: window + 64); the ring is window + 16, so it clamps to the ring.
+            kl.blocks = std::max<int>(1, 2 * (int) g.n_local());
+            kl.ring = gk::glm_ring_capacity(g.window);
+            kl.ring_live = std::min<int64_t>(kl.ring, g.window + 64);
             kl.layers = LayerRange{0, (int) ls.layers};
             s.state.push_back(kl);
             s.rewind = 16;   // the rings' slots past the window, the drafter's too
@@ -277,6 +284,12 @@ inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {})
                 dkv.tiers = Tier::vram;
                 dkv.bytes_per_cell = 0;
                 dkv.fixed_bytes = (uint64_t) drafter_ring_bytes(p.dgeo);
+                // (points-gl-nc-144 step 3) the library's ring: slot = pos % (window + block)
+                // (dflash2.hpp's df2_kv_ring), one run a (layer, side, kv head) - the layout's
+                // [layer][side][kv head][slot][head_dim]; the live rows are min(pos, ring_live).
+                dkv.blocks = std::max<int>(1, (int) (p.dgeo.n_layer * 2 * p.dgeo.n_kv));
+                dkv.ring = p.dgeo.window + p.dgeo.block_size;
+                dkv.ring_live = std::min<int64_t>(dkv.ring, p.dgeo.window + 64);
                 dkv.layers = LayerRange{0, (int) ls.layers};
                 s.state.push_back(dkv);
             }
@@ -357,6 +370,9 @@ inline ModelSpec describe_placed(const gl::Pack& p, const GlmPlacement& pl, cons
         StatePart kl = s.state[(size_t) kPartLocal];
         kl.name = "kv_local@" + std::to_string(mi);
         kl.fixed_bytes = (uint64_t) member_local_fixed(p.geo, m, f.ring);
+        int nl = 0;   // (points-gl-nc-144 step 3) the member's runs: one a (local layer, side); the ring's
+        for (int64_t il = m.layer_begin; il < m.layer_end; ++il) nl += p.geo.is_swa[(size_t) il] ? 1 : 0;
+        kl.blocks = std::max(1, 2 * nl);   // rows and ring_live come from describe()'s (one window)
         kl.layers = kv.layers;
         st.push_back(kl);
     }

@@ -29,6 +29,8 @@ DEFAULT_HOST = False        # (PLAN-ling-server-144 step 1, the one constant: Tr
 DRAFT_MAX = 3               # (kWindow - 1: models/ling/ling_spec.hpp:44's window holds kWindow = 4 tokens a step, so
                             #  a row drafts at most 3; the host's scheduler caps cfg_.max_draft at the drafter's own
                             #  most - LingDrafter's is kWindow - 1 - and the plan books 1 + draft cells a row)
+PROGRAM = "saguaro-ling"    # (the old engine: serve/server.py's one loop names it when the host does not serve)
+SHOWN = "Ling-3.2-air"      # (the load's line: "the model host ... serves this Ling-3.2-air config")
 
 # read by saguaro-ling's own serve loop and driver alone (src/ling/ling_main.cu:1206, :1458): the model host does not
 # run that loop, so the start names the ones that are set instead of dropping them.  The engine's own environment
@@ -60,11 +62,9 @@ HOST_WAY = {
 
 # refused by name: the host has no part of it, or running it would change what a request does
 REFUSED = {
-    "--mmproj": "the model host serves no Ling pictures yet",
-    "--vision": "the model host serves no Ling pictures yet",
-    "--mmi1": "the model host serves no Ling pictures yet",
-    "--image": "the model host serves no Ling pictures yet",
-    "--vision-dump-emb": "the model host serves no Ling pictures yet",
+    "--mmi1": "a one-shot flag; the server's requests carry their own pictures",
+    "--image": "a one-shot flag; the server's requests carry their own pictures",
+    "--vision-dump-emb": "a debug flag; the host's tower runs inside it and dumps no embeddings",
     "--tp": "tensor parallel is not on the model host (saguaro-ling --tp serves it)",
     "--layer-split": "a hand layer split is not on the model host (its split is the family's even one)",
     "--ram-cap-gib": "the model host's plan sizes the experts' RAM store; --ram-cap-gib has no key there",
@@ -346,6 +346,21 @@ def to_host(cfg: dict, args: list) -> dict:
     if rest_mb is not None:
         notes[0] += f" (--restore-dir-max-mb {rest_mb} rides with them)"
 
+    # the picture tower: --mmproj names the file the host loads Ling's tower from (its clip.vision.* geometry and
+    # weights); --vision off turns pictures off (the old program's --vision off clears the mmproj path too,
+    # src/ling/ling_main.cu:2905).  No --mmproj, or --vision off: this start serves no pictures.
+    mmproj = take("--mmproj")
+    vision = opts.pop("--vision", None)
+    if vision is not None:
+        if vision is True:
+            raise ValueError("the config's args carry --vision without its value")
+        if str(vision).lower() in ("off", "0"):
+            mmproj = None
+            way.append("--vision off: the model host serves no Ling pictures")
+        else:
+            raise ValueError(f"--vision {vision} is not served by the model host: it serves pictures or none "
+                             f"(--vision off) - start with {SWITCH}=0")
+
     if opts:
         named = "; ".join(f"{k} ({REFUSED[k]})" if k in REFUSED else k for k in sorted(opts))
         raise ValueError(f"not served by the model host yet: {named} - start with {SWITCH}=0")
@@ -359,6 +374,8 @@ def to_host(cfg: dict, args: list) -> dict:
         out["kv"] = kv
     if draft is not None:   # (unit 4: --drafting / --spec-k -> the host's "draft"; absent: the host's own default)
         out["draft"] = draft
+    if isinstance(mmproj, str) and mmproj:
+        out["mmproj"] = mmproj           # (the host loads Ling's tower from it; model_host.py passes --mmproj)
     out["session_dir"] = str(cfg.get("session_dir") or (Path(pack).parent / "saguaro-ling" / "host"))
     out["env"] = dict(env, **{SWITCH: "1"})
     out["host_notes"] = sorted(way) + notes

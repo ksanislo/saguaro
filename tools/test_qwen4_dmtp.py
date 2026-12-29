@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -28,6 +29,7 @@ _spec.loader.exec_module(R)
 class NpyDir(unittest.TestCase):
     def test_env_names_the_folder(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         with patch.dict(os.environ, {"DMTP_NPY_DIR": d}):
             self.assertEqual(R.npy_dir(), d)
 
@@ -48,6 +50,7 @@ class NpyDir(unittest.TestCase):
 class Target(unittest.TestCase):
     def test_loads_the_two_files(self):
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         emb, head = np.arange(6, dtype=np.float32).reshape(3, 2), np.ones((2, 3), np.float32)
         np.save(d / "embd.npy", emb)
         np.save(d / "head.npy", head)

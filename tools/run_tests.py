@@ -42,6 +42,7 @@ it they run.  CPU only: no GPU, no engine, no network; the suite writes only und
 from __future__ import annotations
 
 import argparse
+import atexit
 import os
 import shutil
 import subprocess
@@ -205,7 +206,9 @@ def run_suite(results_out: str | None) -> int:
     verdict list."""
     os.chdir(ROOT)                                    # (the suite runs from the checkout, as CI and the release check do)
     # the card hold (PLAN card-hold): the suite's starts read a file of its own, never the box's live hold
-    os.environ.setdefault("SAGUARO_HOLD_DIR", str(Path(tempfile.mkdtemp(prefix="saguaro-tests-hold-")) / "cards.hold.d"))
+    hold_root = Path(tempfile.mkdtemp(prefix="saguaro-tests-hold-"))
+    os.environ.setdefault("SAGUARO_HOLD_DIR", str(hold_root / "cards.hold.d"))
+    atexit.register(shutil.rmtree, hold_root, ignore_errors=True)   # (the hold folder lives only for the run)
     os.environ.pop("SAGUARO_HOLD_TOKEN", None)
     suite = discover()
     started = time.monotonic()

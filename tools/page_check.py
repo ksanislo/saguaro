@@ -131,12 +131,15 @@ def load_page(url: str, browser: str) -> tuple[str, str, str]:
                 "--enable-logging=stderr", "--v=0",
                 f"--virtual-time-budget={RENDER_S * 1000}", f"--timeout={RENDER_S * 1000}",
                 "--dump-dom", url]
+        # (the caches go with the profile the finally removes: where the cache dir is not writable, fontconfig
+        #  leaves tmpxft_* files behind in /tmp instead - the page checks' only font enumeration on the box)
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(profile, "cache"))
         try:
             # (chromium's dump and its log are UTF-8; decoding them with the locale's codec - cp1252 on
             #  Windows, which leaves bytes like 0x9d undefined - killed the reader thread mid-dump and left
             #  the DOM unusable for decide())
             r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=RENDER_S + 15)
+                               timeout=RENDER_S + 15, env=env)
         except subprocess.TimeoutExpired:
             return "", "", f"chromium did not finish within {RENDER_S + 15} s"
         problem = "" if r.returncode == 0 else f"chromium exited {r.returncode}"

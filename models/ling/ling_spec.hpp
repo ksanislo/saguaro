@@ -10,7 +10,8 @@
 //   rope.<ctx>  per cell   host, only for a context past the trained one: the rope level of the position's k_pe rows
 //                          (RowLevel).  Per cell and not in meta, as a rollback takes meta back but not the rows; named
 //                          for the context, as the YaRN factor is context / trained context
-//   meta        fixed      host: the positions the recurrent state stands at (StateMeta)
+//   meta        fixed      host: the positions the recurrent state stands at, and the conversation's M-RoPE rope
+//                          delta (StateMeta; the delta is 0 for a conversation that never read a picture)
 //
 // With a drafter (the pack carries the MTP block, the config wants one and the head card has room for it) three more
 // parts, on the block's card - the last of the split, where the engine loads it (ling-draft-144 step 1):
@@ -23,13 +24,15 @@
 #pragma once
 
 #include "ling_gguf.hpp"
-#include "ling_host_seam.hpp"
 #include "ling_expert_tier.hpp"   // (unit 3: the experts' tiers - the drive's read cache's one figure)
+#include "ling_host_seam.hpp"
+#include "ling_vision_host.hpp"
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -43,6 +46,26 @@ inline constexpr const char* kFamily = "ling";
 inline constexpr const char* kArchitecture = "bailingmoe3";
 inline constexpr int kWindow = 4;          // ling::Model::kMaxWin: its buffers hold a window of four
 inline constexpr int kPrefillBatch = 32;   // ling::Model::kPfBatch: experts a prompt stage buffer holds
+
+// (ling-batch-144) The shared step's switch (ref/RULES.md: every change behind its own switch, OFF until
+// measured): SAGUARO_LING_SHARED_STEP - a step of several rows runs in one forward (the engine's host_bind_rows /
+// step_rows: every row's attention on its own state, every layer's expert work grouped over all the rows'
+// tokens); unset or 0: the rows run one after another, as before.  The engine allocates the multi-row buffers and
+// the plan books them with it on - describe and bind read the same switch in the same process.
+inline bool shared_step_on() {
+    const char* e = std::getenv("SAGUARO_LING_SHARED_STEP");
+    return e != nullptr && e[0] != '0';
+}
+
+// (ling-batch-144 step 3) The host's turn figure for reads beside answers (Model::read_turn_ms): a read call of
+// about this many milliseconds' tokens, then decoding of its own time (host_main's rule: beside_ms, decode_share
+// 1, beside_least 1024).  1000: a chat beside a 43K read on two T4 23 tok/s, the read 50 s; with 0, the host's own
+// share, 2.3 tok/s and 87 s (a step after a read finds the pool full of the read's experts).  The engine binds one state a call, so a read and a step cannot run at once: the family says so
+// (reads_beside() stays false) and gives the host its figure.
+inline double read_turn_ms_env() {
+    const char* e = std::getenv("SAGUARO_LING_READ_TURN_MS");
+    return e == nullptr ? 1000.0 : std::atof(e);
+}
 inline constexpr int kPmapRing = 8;        // ling::Model::kPfPmapRing
 inline constexpr int kMtpRing = 256;       // ling::Model::MtpWeights::kRing: the hidden ring's rows
 
@@ -50,6 +73,10 @@ enum RowLevel : uint8_t { kPlain = 0, kYarn = 1, kMixed = 2 };   // kMixed: a ca
 
 struct StateMeta {
     int64_t len = 0;   // positions in the KDA states (0: none; a call at 0 clears them)
+    // reserved[0]: the conversation's M-RoPE rope delta (ling-pictures-144 unit 5).  A picture's span consumes
+    // one text position for many image rows; the delta says where the rope counter stands beside the positions,
+    // and every later chunk and step continues from it (the old program keeps it per conversation: snap.rope_delta).
+    // 0: a conversation that never read a picture - plain rope.
     int64_t reserved[7] = {};
 };
 
@@ -429,6 +456,8 @@ struct Bytes {
     void add(uint64_t b) { sum += b, slack += round_up(b); }
 };
 
+inline constexpr int64_t kPointEvery = 16384;   // a read's restore points, and a lone read's longest call
+
 // Positions a prompt chunk takes: the engine's thresholds, on what a card has left beside its dense weights.
 inline int prefill_chunk(uint64_t room_bytes, int64_t ctx) {
     const uint64_t g = room_bytes >> 30;
@@ -436,9 +465,12 @@ inline int prefill_chunk(uint64_t room_bytes, int64_t ctx) {
     return (int) std::max<int64_t>(1, std::min<int64_t>(p, ctx));
 }
 
-inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int P, int64_t ctx) {
+// (ling-batch-144 step 1) `rows`: the shared step's rows (1 without the switch - the buffers as before).  With
+// it the engine's window buffers hold rows x kWindow tokens (one forward for a step of several rows) and the KDA
+// layers' conv-tail backups and window scratch stand a row each until keep(); the plan books the same.
+inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int P, int64_t ctx, int rows = 1) {
     const ::ling::Config& c = f.c;
-    const uint64_t W = kWindow, E = c.n_embd, H = c.n_head, DI = c.d_inner(), KL = c.kv_lora, R = c.n_rot, FE = c.n_ff_exp;
+    const uint64_t W = (uint64_t) std::max(1, rows) * kWindow, E = c.n_embd, H = c.n_head, DI = c.d_inner(), KL = c.kv_lora, R = c.n_rot, FE = c.n_ff_exp;
     const uint64_t QH = c.qk_head, QN = c.qk_nope, VH = c.v_head, SH = c.n_ff_shexp, FF = c.n_ff, NE = c.n_expert, NU = c.n_used;
     const uint64_t M = std::max(DI, H * VH), eh = std::max(W * 16 * FE, W * FF);
     const StageShape sh = stage_shape(c, r);
@@ -459,8 +491,11 @@ inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int 
     b.add(std::max<uint64_t>(NU * 2, 16) * f.max_blob);                           // fxs.stage
     if (last) b.add(W * (uint64_t) f.vocab * 4);
     b.add(256 << 10);                                                             // the small ones together
-    // a KDA layer's window scratch, a MoE layer's tables
-    for (int i = 0; i < sh.kda; ++i) b.add(kda_conv_bytes(c)), b.add(kda_state_bytes(c)), b.add((6 * W * DI + W * H) * 4), b.add(H * 4);
+    // a KDA layer's window scratch, a MoE layer's tables (ling-batch-144 step 1: the conv tail's backup stands a
+    // row each with the shared step; the window's q/k/v are the W-scaled term below; the rec's state_tmp stays one)
+    for (int i = 0; i < sh.kda; ++i)
+        b.add((uint64_t) std::max(1, rows) * kda_conv_bytes(c)), b.add(kda_state_bytes(c)),
+            b.add((6 * W * DI + W * H) * 4), b.add(H * 4);
     for (int i = 0; i < sh.moe; ++i) b.add(NE * 4), b.add(NE * 4), b.add(NE * 4), b.add(NE * 8);
     if (P > 1) {
         const uint64_t p = (uint64_t) P, bq = std::min<uint64_t>(p, 256), bk = 1024;
@@ -481,9 +516,11 @@ inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int 
     return b;
 }
 
-// The engine's pinned RAM for a card's buffers, beside the experts' copies.
-inline uint64_t pinned_bytes(const Facts& f, int cards, int P) {
-    const uint64_t W = kWindow, E = f.c.n_embd, NE = f.c.n_expert, NU = f.c.n_used, p = (uint64_t) P;
+// The engine's pinned RAM for a card's buffers, beside the experts' copies.  `rows`: the shared step's rows
+// (ling-batch-144 step 1 - the CPU lane's host copies stand the step's tokens, rows x kWindow).
+inline uint64_t pinned_bytes(const Facts& f, int cards, int P, int rows = 1) {
+    const ::ling::Config& c = f.c;
+    const uint64_t W = (uint64_t) std::max(1, rows) * kWindow, E = c.n_embd, NE = c.n_expert, NU = c.n_used, p = (uint64_t) P;
     uint64_t b = 2 * W * E * 4 + (64 << 10);                                                      // h_cur, h_cpu_out, the small ones
     b += 2ull * kPrefillBatch * f.max_blob + kPmapRing * NE * 4 + p * NU * 8;                     // h_pf_stage, h_pf_pmap, h_pf_ids, h_pf_w
     return cards > 1 ? b + p * E * 4 : b;                                                         // h_xfer
@@ -516,7 +553,8 @@ inline constexpr int64_t kMaxContext = 1 << 20;   // the longest saguaro-ling is
 // and the head card has room for the block beside the trunk's.  A card the topology does not describe is taken at its
 // word - the planner refuses a plan whose bytes do not fit (ling-draft-144 step 4).
 inline bool drafter_on(const Facts& f, const ModelConfig& cfg, uint64_t head_room) {
-    if (!f.mtp.present || !cfg.drafter) return false;
+    if (!f.mtp.present || !cfg.drafter || cfg.draft == 0) return false;   // (--draft 0: its 512 experts and buffers
+                                                                          //  leave the pool room, 20 % of a T4's)
     const uint64_t need = f.mtp.dense + f.mtp.slack + mtp_work_bytes(f.c);
     return head_room == 0 || head_room >= need;
 }
@@ -582,7 +620,10 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
             d.work_bytes += mtp_work_bytes(f.c) + mtp_read_bytes(f.c, s.chunk);
             d.slack_bytes += f.mtp.slack;
         }
-        const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx);
+        // (ling-batch-144 step 1) The shared step's rows (the switch, the same the engine allocates with): the
+        // window buffers and the KDA scratch stand that many rows' tokens; without it, one row's, as before.
+        const int rows = shared_step_on() ? std::max(1, cfg.parallel) : 1;
+        const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx, rows);
         d.work_bytes += w.sum;
         d.slack_bytes += w.slack + (uint64_t) sh.moe * (2ull << 20);   // (the expert pool: each layer's run on whole granules)
 #if defined(MAYA_USE_HIP)
@@ -590,7 +631,7 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
 #else
         d.scratch_bytes = late_bytes(cfg.parallel, false);
 #endif
-        d.host_bytes = pinned_bytes(f, n, s.chunk);
+        d.host_bytes = pinned_bytes(f, n, s.chunk, rows);
         d.cache_slot_bytes = f.max_blob;
         d.cache_slots = (int64_t) sh.moe * f.c.n_expert;
         d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c);
@@ -635,7 +676,26 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     s.caps.layer_pause = false;
     s.caps.kv_formats = {"f16", "q8"};
     s.caps.parallel = {ParallelMode::layer_split, ParallelMode::cpu_lane};
+    // the vision fact (host-pictures-141 step 2, ling-pictures-144 unit 5): the mmproj the config names sizes
+    // the loan and the tokens-per-picture rule (the seat's contract); absent or unreadable: the family serves
+    // no pictures for this pack and the host's handshake reports images off - bind refuses a file that is there
+    // but broken, by name (the engine loads the same mmproj at bind)
+    if (!cfg.mmproj.empty()) {
+        std::string verr;
+        uint64_t peak = 0;
+        int tokens = 0;
+        if (vision_facts(cfg.mmproj, peak, tokens, verr) && peak > 0 && tokens > 0) {
+            s.caps.images = true;
+            VisionSpec v;
+            v.peak_bytes = peak;
+            v.tokens_per_picture = tokens;
+            v.served = true;
+            v.on_card = true;   // (ling::VisionTower computes on a card: its peak is a loan of VRAM)
+            s.vision = v;
+        }
+    }
     s.det = DeterminismClass::E1;
+    s.point_every = kPointEvery;   // (Qwen's grid, qfn_spec.hpp: also what a closed thinking or an edited turn goes back to)
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
         if (std::string_view(row.family) == kFamily) s.answer_reserve = row.cells;
     uint64_t dense = 0;

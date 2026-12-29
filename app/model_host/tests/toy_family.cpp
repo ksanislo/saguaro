@@ -315,6 +315,7 @@ public:
     }
 
     sm::Status prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) override {
+        note_thread();   // (mm3-joined-144 step 1) the engine call's thread
         if (!bound_) return sm::Status::fail("toy: not bound");
         float* out = ctx.logits ? const_cast<float*>(ctx.logits->rows) : nullptr;
         ++prefills;
@@ -349,6 +350,7 @@ public:
     // parts before stand.  A part refused for card memory (Status::wait) or failed leaves the call, the
     // others go on; the call fails when none is left.
     sm::Status read_begin(std::span<ReadPart> ps) override {
+        note_thread();   // (mm3-joined-144 step 1) the engine call's thread
         if (!join_) return sm::Model::read_begin(ps);
         if (!bound_) return sm::Status::fail("toy: not bound");
         ++counts.calls;
@@ -386,6 +388,7 @@ public:
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag_ = flag; }
 
     sm::Status decode(const sm::Step& s, sm::StepOut& out) override {
+        note_thread();   // (mm3-joined-144 step 1) the engine call's thread
         if (!bound_) return sm::Status::fail("toy: not bound");
         const int R = s.shape.rows, W = s.shape.width;
         if ((int) s.rows.size() != R || (int) s.tokens.size() != R * W) return sm::Status::fail("toy: the step's shape disagrees");
@@ -425,6 +428,17 @@ public:
     std::vector<PicSeen> pic_log;   // every prefill that carried pictures (host-pictures-141)
     sm::vision::Tower* tower_override_ = nullptr;   // (review F1) the test's tower (not owned): set_tower()
     ReadCounts counts;   // (read-join-144) the read calls and parts, by conversation
+    // (mm3-joined-144 step 1) the threads the engine calls came from, in order (call_threads_of)
+    std::vector<std::thread::id> call_threads;
+    std::mutex threads_mu;
+    void note_thread() {
+        std::lock_guard lk(threads_mu);
+        call_threads.push_back(std::this_thread::get_id());
+    }
+    std::vector<std::thread::id> threads_snapshot() {
+        std::lock_guard lk(threads_mu);
+        return call_threads;
+    }
 
 private:
     ToyDrafter drafter_;
@@ -446,6 +460,10 @@ ReadCounts& read_counts_of(sm::Model& m) {
     return dynamic_cast<ToyModel&>(m).counts;
 }
 
+std::vector<std::thread::id> call_threads_of(sm::Model& m) {
+    return dynamic_cast<ToyModel&>(m).threads_snapshot();   // (mm3-joined-144 step 1)
+}
+
 void set_tower(sm::Model& m, sm::vision::Tower* t) {
     dynamic_cast<ToyModel&>(m).tower_override_ = t;
 }
@@ -453,6 +471,7 @@ void set_tower(sm::Model& m, sm::vision::Tower* t) {
 namespace {
 
 sm::Status ToyDrafter::propose(std::span<const sm::spec::DraftReq> reqs, sm::spec::DraftOut& out) {
+    m_.note_thread();   // (mm3-joined-144 step 1) the engine call's thread
     for (size_t i = 0; i < reqs.size(); ++i) {
         uint64_t h = 0;
         sm::Status st = m_.seek(reqs[i].row, h);
