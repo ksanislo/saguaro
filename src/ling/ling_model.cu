@@ -2610,12 +2610,22 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::function<uint64_t()> free_ram;
         if (book != nullptr && book->free) free_ram = book->free;
         else if (book == nullptr) free_ram = [] { return hy4::ram_available(); };
+        // (as Qwen on the host, qfn_shared_experts.cpp: what stays on the drive is read through the page cache while the
+        //  machine's free RAM holds it - RAM the system takes back at need, outside the user's cap)
+        uint64_t rest = 0;
+        for (int il = c_.n_dense_lead; il < c_.n_layers; ++il)
+            for (int e = 0; e < c_.n_expert; ++e)
+                if (layers_[(size_t) il].h_slot[(size_t) e] < 0) rest += layout.blob_bytes(il - c_.n_dense_lead);
+        const uint64_t store = std::min(rest, ram_budget_bytes), have = hy4::ram_available();
+        const char* pg = std::getenv("SAGUARO_HOST_EXPERT_PAGES");
+        const bool pages = (pg == nullptr || *pg == 0 || std::atoi(pg) != 0) && rest > store && have > store &&
+                           rest - store <= have - store;
         tier_pins_ = std::make_unique<TierPins>();
         tier_ = std::make_unique<HostExpertTier>();
         std::string terr;
         if (!tier_->open(layout, ranked, ram_budget_bytes, expert_file_bytes(layout.max_blob()), layer_node,
                          free_ram, o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
-                         book ? book->expert_room() : ~uint64_t{0}, tier_pins_.get()))
+                         book ? book->expert_room() : ~uint64_t{0}, tier_pins_.get(), pages))
             throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
         if (mtp_loaded_) {   // (mtp_prefill_prompt's rows: a card that is full later must not fail a read)
             Gpu& gl = gpus_.back();
@@ -2651,7 +2661,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                      (double) tier_->ram_budget() / (double) (1ULL << 30),
                      tier_->ram_note().empty() ? "" : ("; " + tier_->ram_note()).c_str(),
                      (int) tier_->cache_slots(), (double) tier_->cache_bytes() / (double) (1ULL << 30),
-                     tier_->source().files().direct() ? "on" : "off");
+                     tier_->source().files().direct() ? "on" : pages ? "off (through the page cache; SAGUARO_HOST_EXPERT_PAGES=0: past it)" : "off");
         // (unit 3 step 3: the shared residency policy decides the pool's give-way and take-back on the host
         //  path.  The facts are the load's own - the geometry, each card's pool slots, the layer split - and
         //  the usage the saved profile's counts; place_at_load seeds the policy's table from what stands,
@@ -5284,9 +5294,19 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                     ids.push_back(blist[(size_t) b]);
                     dst.push_back(g.h_pf_stage[buf] + (size_t) b * l.blob);
                 }
-                std::string err;
-                if (!tier_->read_many(il - c.n_dense_lead, ids.data(), dst.data(), ids.size(), err))
-                    throw std::runtime_error("prefill SSD expert read failed: " + err);
+                const int64_t li = il - c.n_dense_lead;
+                if (tier_->source().files().direct() || !lane_) {
+                    std::string err;
+                    if (!tier_->read_many(li, ids.data(), dst.data(), ids.size(), err))
+                        throw std::runtime_error("prefill SSD expert read failed: " + err);
+                } else {   // (through the page cache a bulk read goes one by one: the lane's threads share them)
+                    std::atomic<bool> ok{true};
+                    lane_->parallel_for((int) ids.size(), [&](int k) {
+                        std::string err;
+                        if (!tier_->read_many(li, &ids[(size_t) k], &dst[(size_t) k], 1, err)) ok.store(false);
+                    });
+                    if (!ok.load()) throw std::runtime_error("prefill SSD expert read failed");
+                }
                 ssd_fetch_picks_.fetch_add(ids.size(), std::memory_order_relaxed);
                 for (size_t k = 0; k < cold.size(); ++k) up(cold[k], dst[k]);
             }
