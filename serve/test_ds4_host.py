@@ -111,13 +111,24 @@ class Ds4HostTranslation(WithFolder):
 
     def test_what_the_host_does_not_do_is_refused_by_name(self):
         for extra, flag in ((["--ssd-cache", "auto"], "--ssd-cache"), (["--ssd-policy", "lru"], "--ssd-policy"),
-                            (["--mmap-experts", "on"], "--mmap-experts"), (["--vision", "on"], "--vision"),
+                            (["--mmap-experts", "on"], "--mmap-experts"),
                             (["--cpu-threads", "8"], "--cpu-threads"), (["--ids", "/m/ids"], "--ids"),
                             (["--weird"], "--weird")):
             with self.subTest(flag=flag):
                 with self.assertRaises(ValueError) as cm:
                     self.convert(config(self), ARGS + extra)
                 self.assertIn(flag, str(cm.exception))
+
+    def test_vision_is_translated_not_refused(self):
+        """(ds4-pictures-144 unit 6: the host serves the pack's own vision tower, so --vision is translated, not
+        refused: on -> a note that the host serves the pack's tower; off -> a note that it loads the pack's tower
+        when the pack has one.  Neither sets a config key - the tower stands or falls with the pack (models/ds4/
+        ds4_pack.hpp's read of the vision.* keys), as mm3's does (serve/families/mm3.py).)"""
+        out = self.convert(config(self), ARGS[:11] + ["--vision", "on"] + ARGS[13:])
+        self.assertIn("--vision on:", " ".join(out["host_notes"]))
+        self.assertTrue(model_host.is_model_host(out))
+        out = self.convert(config(self), ARGS[:11] + ["--vision", "off"] + ARGS[13:])
+        self.assertIn("--vision off:", " ".join(out["host_notes"]))
 
     def test_dspark_is_translated_not_refused(self):
         """(ds4-joined-144 item 4: the host does drafting, so --dspark is translated, not refused: on -> the pack's
