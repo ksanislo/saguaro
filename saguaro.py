@@ -16952,6 +16952,44 @@ def ik2_local_gguf(a, d: Path) -> Path | None:
     return found[0] if len(found) == 1 else None
 
 
+STRATA_MAGIC = b"STRATA\x00\x01"   # src/strata_fmt/strata_pack.cpp's kMagic (:29)
+
+
+def ik2_header_check(path: Path) -> None:
+    """PLAN-setup-start-144 step 4: the downloaded file's header, read with the family's own check before the
+    config is written.  A .strata pack: Pack::open()'s own checks mirrored (src/strata_fmt/strata_pack.cpp:107-
+    118) - the file at least a page, the magic, six section entries, each section on a page boundary inside the
+    file ("a cut download?").  A GGUF: a whole, readable GGUF v3 header.  A file that cannot start is reported
+    here in words (fail(): the exit code is not 0), not after the download and a failed start."""
+    import struct
+    size = path.stat().st_size
+    if path.suffix == ".strata":
+        if size < 4096:
+            fail(f"{path.name}: not a .strata pack (a page is the least the format needs)",
+                 f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+        with path.open("rb") as fh:
+            head = fh.read(0x10 + 6 * 64)
+        if head[:8] != STRATA_MAGIC:
+            fail(f"{path.name}: not a .strata pack",
+                 f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+        (nsec,) = struct.unpack("<H", head[14:16])
+        if nsec != 6:
+            fail(f"{path.name}: {nsec} sections (6 expected)",
+                 f"the file is damaged - delete it and run {ME} --setup --download-model again")
+        for i in range(6):
+            off, ln = struct.unpack("<QQ", head[0x10 + 64 * i: 0x10 + 64 * i + 16])
+            if ln and (off % 4096 or off + ln > size):
+                fail(f"{path.name}: section {i} out of place (a cut download?)",
+                     f"delete the file and run {ME} --setup --download-model again")
+    else:
+        from gguf_reader import GGUFFile
+        try:
+            GGUFFile(path)
+        except Exception as e:                             # noqa: BLE001 - a cut or foreign file raises anything
+            fail(f"{path.name}: not a whole GGUF file the engine's loader could read ({e})",
+                 f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+
+
 def ik2_model_step(a, d: Path, quant: str = Q.IK2_QUANT) -> Path | None:
     """The model's file in d (UD-Q4_K_XL's GGUF, or a Strata pack with the repo's tokenizer files), downloaded when it
     is not there (resumable, a large file in byte ranges at once), then checked against its published sha256; None
@@ -16972,6 +17010,9 @@ def ik2_model_step(a, d: Path, quant: str = Q.IK2_QUANT) -> Path | None:
         if not sha256_checked(f, m["sha256"][f.name]):
             fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+    # (step 4: the header through the family's own check before the config is written - a file that cannot start
+    #  is said here, not after a failed start)
+    ik2_header_check(files[0])
     ok(f"{name}: {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
     if rotational(d):
         warn(f"{d} is on a spinning hard disk: every start reads the whole model from it - an NVMe SSD starts it in "
@@ -18428,6 +18469,34 @@ def glimmer_dir(a, models: Path, prev: dict, pack_name: str) -> Path:
     return found if found is not None else models / GLIMMER
 
 
+def nemochonk_header_check(files: list, models: list) -> None:
+    """PLAN-setup-start-144 step 4: the downloaded files' headers, read with the family's own check before the
+    config is written - the loader's own refusals mirrored (models/nemochonk/loader/gguf_loader.hpp): load() refuses
+    a split file ("a split GGUF of N shards: N0.2 reads a single shard", :1004, and load_mtp()'s :1188) and
+    geometry_from_meta refuses any architecture but "nemochonk" ("this loader requires 'nemochonk'", :220).  A file
+    that cannot start is reported here in words (fail(): the exit code is not 0), not after the download and a
+    failed start.  `models`: the pack's model file names - theirs carry the geometry's architecture; the rest (the
+    MTP head, further shards) are read for the split check alone, as load_mtp() reads them."""
+    from gguf_reader import GGUFFile
+    for f in files:
+        try:
+            g = GGUFFile(f)
+        except Exception as e:                             # noqa: BLE001 - a cut or foreign file raises anything
+            fail(f"{f.name}: not a whole GGUF file the engine's loader could read ({e})",
+                 f"let the download finish, or delete the file and run {ME} --setup again")
+        sc = g.metadata.get("split.count", 1)
+        if isinstance(sc, int) and sc > 1:
+            fail(f"{f.name}: a split GGUF of {sc} shards: N0.2 reads a single shard "
+                 "(models/nemochonk/loader/gguf_loader.hpp)",
+                 f"set up a single-file pack instead: {ME} --setup --model nemochonk-nano")
+        if f.name in models:
+            arch = g.metadata.get("general.architecture", "")
+            if arch != "nemochonk":
+                fail(f"{f.name}: architecture is {arch!r}, the engine's NemoChonk loader requires 'nemochonk' "
+                     "(models/nemochonk/loader/gguf_loader.hpp)",
+                     f"this is not a NemoChonk file - set up another model: {ME} --setup")
+
+
 def nemochonk_model_step(a, d: Path, geometry: str, pack_name: str) -> dict | None:
     """The pack's files in d - {"model": the first shard, "model_files", "mmproj" (None: text only in this release),
     "mtp"} as paths - or None when nothing was downloaded.  The files are offered through the catalog's gate
@@ -18447,6 +18516,10 @@ def nemochonk_model_step(a, d: Path, geometry: str, pack_name: str) -> dict | No
         if not sha256_checked(f, m["sha256"][f.name]):
             fail(f"{f}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --setup --download-model again")
+    # (step 4: the header through the family's own check before the config is written - a file that cannot start
+    #  is said here, not after a failed start)
+    nemochonk_header_check(files, [e["name"] for e in NC.pack_files(geometry, pack_name)
+                                   if e["role"] == "model"])
     installed = NC.install_licenses(d)
     ok(f"{name}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}" +
        (f"; {', '.join(installed)} next to the model" if installed else ""))

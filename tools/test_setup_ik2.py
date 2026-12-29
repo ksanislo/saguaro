@@ -480,8 +480,9 @@ class Steps(unittest.TestCase):
         d = self.root / "models" / maya.IK2
         d.mkdir(parents=True)
         gguf = d / "Inkling-2-Mini-UD-Q4_K_XL.gguf"
-        gguf.write_bytes(b"GGUF" + b"\0" * 60)
-        return d, gguf
+        import struct
+        gguf.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 0) + b"\0" * 40)   # (a whole v3 header: the
+        return d, gguf                                   #  step-4 header check reads it; the test is the sha256)
 
     def tok(self, d):
         tok = d / maya.IK2_DIR / "tokenizer"
@@ -1153,6 +1154,72 @@ class ZstdRebuild(unittest.TestCase):
         # (a build record from before #70 carries no "zstd": the skip reads it as it reads oneMKL's - only an
         #  explicit False rebuilds)
         self.assertEqual(self.run_build(None, True), [])
+
+
+class StrataHeader(unittest.TestCase):
+    """PLAN-setup-start-144 step 4: after a download the setup reads the file's header with the family's own check
+    before it writes the config - a .strata pack's header through Pack::open()'s own checks mirrored
+    (src/strata_fmt/strata_pack.cpp:107-118), a GGUF through the GGUF v3 reader.  Fake files only: no download,
+    no card, no engine."""
+
+    def pack(self, path, size=8192, magic=b"STRATA\x00\x01", nsec=6, sections=None):
+        import struct
+        sections = sections if sections is not None else [(4096, 4096)] + [(0, 0)] * 5
+        head = bytearray(magic)
+        head += struct.pack("<I", 0)          # flags (bytes 8-11)
+        head += b"\0\0"                       # bytes 12-13
+        head += struct.pack("<H", nsec)       # the section count (bytes 14-15)
+        head += b"\0" * (0x10 - len(head))
+        for off, ln in sections:
+            head += struct.pack("<QQ", off, ln) + b"\0" * 48
+        head += b"\0" * (4096 - len(head))    # (the rest of the first page)
+        Path(path).write_bytes(bytes(head) + b"\0" * (size - 4096))
+        return Path(path)
+
+    def test_a_whole_pack_passes(self):
+        with tempfile.TemporaryDirectory() as t:
+            maya.ik2_header_check(self.pack(Path(t) / "m.strata"))   # (no SystemExit: the header is whole)
+
+    def test_a_cut_pack_is_refused_in_words(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "m.strata"
+            f.write_bytes(b"x" * 100)
+            self.assertIn("not a .strata pack", refusal(lambda: maya.ik2_header_check(f)))
+            f2 = self.pack(Path(t) / "m2.strata", size=8192, sections=[(4096, 8192)] + [(0, 0)] * 5)
+            self.assertIn("out of place", refusal(lambda: maya.ik2_header_check(f2)))
+
+    def test_a_foreign_pack_is_refused_in_words(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = self.pack(Path(t) / "m.strata", magic=b"ZZZZZZZZ")
+            self.assertIn("not a .strata pack", refusal(lambda: maya.ik2_header_check(f)))
+            f2 = self.pack(Path(t) / "m2.strata", nsec=5)
+            self.assertIn("5 sections (6 expected)", refusal(lambda: maya.ik2_header_check(f2)))
+
+    def test_a_gguf_is_read_as_a_gguf(self):
+        import struct
+        with tempfile.TemporaryDirectory() as t:
+            ok = Path(t) / "m.gguf"
+            ok.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 0))   # (a whole header: v3, no tensors, no kv)
+            maya.ik2_header_check(ok)                                    # (no SystemExit: the header is whole)
+            cut = Path(t) / "cut.gguf"
+            cut.write_bytes(b"not a GGUF file")
+            self.assertIn("not a whole GGUF file", refusal(lambda: maya.ik2_header_check(cut)))
+
+    def test_the_model_step_refuses_before_the_config(self):
+        # (the wiring: ik2_model_step reads the header after the sha256s and before the config - a pack that
+        #  cannot start stops the setup here, in words)
+        m = maya.ik2_entry("strata-sq-15")
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / "models"
+            d.mkdir()
+            for n in m["files"]:
+                (d / n).write_bytes(b"")
+            self.pack(d / m["gguf"], size=8192, magic=b"ZZZZZZZZ")
+            with patch.object(maya, "file_incomplete", lambda mm, f: None), \
+                    patch.object(maya, "sha256_checked", lambda f, want: True):
+                text = refusal(lambda: maya.ik2_model_step(args(model=maya.IK2, ik2_quant="strata-sq-15",
+                                                               model_dir=str(d)), d, "strata-sq-15"))
+        self.assertIn("not a .strata pack", text)
 
 
 class StrataPacks(unittest.TestCase):
