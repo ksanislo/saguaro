@@ -2722,6 +2722,7 @@ the engine's one start line names the choice and its figures. The same tokens ei
 | `"cwd"` | unset | the engine's working directory; the config's relative paths (profiles, sessions) are read from it |
 | `"env"` | unset | environment variables added to the engine's environment - the engine's `SAGUARO_*` settings go here (the server's own go in the server's environment) |
 | `"log"` | unset | where the engine's output is written; the picture-elastic folder and `ds4-slots` sit beside it |
+| `"log_max_mb"` | 100 | the log's size cap in MiB (PLAN-log-size-145): past it the log moves to `<name>.log.1` - one older file kept - and a new file starts, between whole lines and without stopping the engine; an existing bigger log moves once at the next start, never deleted; `0` = no limit |
 | `"gpu"` | every visible card | the GPU indices to run on (nvidia-smi's numbering; HIP's on AMD); two or more is a layer split unless the args use `--peer-device` |
 | `"hip_ordinal"` | unset | AMD: the ordinal setup recorded for the card (`strata-device --list-devices`); on Windows an integrated Radeon can take ordinal 0 and push the real card to 1, and this wins over `"gpu"` for a one-card config |
 | `"gpu_order"` | unset | `"as_given"`: an auto layer split keeps the config's GPU order instead of putting the faster card last |

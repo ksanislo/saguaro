@@ -458,7 +458,8 @@ def start_failure_hint(log: str | None, offset: int) -> str:
         return ""
     try:
         with open(log, "rb") as f:
-            f.seek(offset)
+            f.seek(0, 2)
+            f.seek(min(offset, f.tell()))        # (PLAN-log-size-145: the log may have moved at its cap - read what it holds)
             text = f.read().decode("utf-8", "replace")
     except (OSError, ValueError):
         return ""
@@ -474,7 +475,8 @@ def start_log_text(log: str | None, offset: int, limit: int = 1 << 20) -> str:
         return ""
     try:
         with open(log, "rb") as f:
-            f.seek(max(0, offset))
+            f.seek(0, 2)
+            f.seek(min(max(0, offset), f.tell()))   # (PLAN-log-size-145: a moved log is read from where it starts)
             return f.read(limit).decode("utf-8", "replace")
     except (OSError, ValueError):
         return ""
@@ -487,8 +489,10 @@ def start_log_tail(log: str | None, offset: int, n: int = 20) -> str:
         return ""
     try:
         with open(log, "rb") as f:
-            f.seek(0, 2)
-            start = max(offset, f.tell() - 64 * 1024)   # enough for 20 lines, never an earlier start's
+            size = f.seek(0, 2)
+            start = max(offset, size - 64 * 1024)               # enough for 20 lines, never an earlier start's
+            if start > size:                                    # (PLAN-log-size-145: a log that moved at its cap
+                start = 0                                       #  is read from its start)
             f.seek(start)
             text = f.read().decode("utf-8", "replace")
     except (OSError, ValueError):
@@ -585,7 +589,8 @@ def start_log_marks(log: str | None, offset: int) -> list:
         return []
     try:
         with open(log, "rb") as f:
-            f.seek(offset)
+            f.seek(0, 2)
+            f.seek(min(offset, f.tell()))        # (PLAN-log-size-145: a moved log is read from where it starts)
             text = f.read(64 * 1024).decode("utf-8", "replace")
     except (OSError, ValueError):
         return []
@@ -605,7 +610,8 @@ def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: 
         return False
     try:
         with open(log, "rb") as f:
-            f.seek(offset)
+            f.seek(0, 2)
+            f.seek(min(offset, f.tell()))        # (PLAN-log-size-145: a moved log is read from where it starts)
             text = f.read(64 * 1024).decode("utf-8", "replace")
     except (OSError, ValueError):
         return False
@@ -628,13 +634,20 @@ def echo_requests(log_path: str, offset: int) -> None:
     total the two times make: `request prompt P cached C output O prompt_read R ms total S ms prefill X tok/s decode Y
     tok/s` (prompt_read: the time the engine spent reading the prompt's new tokens, not a time to first token).
     """
-    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+    with open(log_path, "rb") as f:
         f.seek(offset)
         while True:
-            line = f.readline()
-            if not line:
+            raw = f.readline()
+            if not raw:
                 time.sleep(0.2)
+                try:                             # (PLAN-log-size-145: the log moved at its cap - the follower goes on
+                    if os.path.getsize(log_path) < f.tell():   #  with the new file, from its start)
+                        f.close()
+                        f = open(log_path, "rb")
+                except OSError:
+                    pass
                 continue
+            line = raw.decode("utf-8", "replace")
             m = ENGINE_REQUEST.search(line)
             if m:
                 read_ms, gen_ms = float(m["read"]), float(m["gen_ms"])
@@ -692,6 +705,9 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
     while not done.wait(0.5):
         try:
             with open(log_path, "rb") as f:
+                f.seek(0, 2)
+                if pos > f.tell():
+                    pos = 0                      # (PLAN-log-size-145: the log moved at its cap: read the new file)
                 f.seek(pos)
                 chunk = f.read()
         except OSError:
@@ -819,8 +835,9 @@ def read_engine_stage_log(path: str | None, start: int, limit: int = 2 << 20) ->
         return []
     try:
         with open(path, "rb") as source:
-            source.seek(start)
-            data = source.read(limit + 1)
+            source.seek(0, 2)
+            source.seek(min(start, source.tell()))   # (PLAN-log-size-145: a log that moved at its cap is read
+            data = source.read(limit + 1)            #  from where it starts; oversized stays unknown)
     except OSError:
         return []
     if len(data) > limit:
@@ -1524,10 +1541,12 @@ class StrataEngine:
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
         if log:
             Path(log).parent.mkdir(parents=True, exist_ok=True)   # (#2334: a deleted log folder is recreated at start/restart - open() creates the file, not its folder, and restart() re-enters __init__ with the stored spawn)
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        self.log = logctx.open_log(log) if log else subprocess.DEVNULL   # capped (PLAN-log-size-145): the file moves at
+        #  "log_max_mb", the engine's lines go on into the new file through the pump below
         if log and logctx.ENABLED:                       # every line with the time (the engine's through a pipe, below)
             self.log = logctx.StampedLog(self.log)
-        piped = isinstance(self.log, logctx.StampedLog)
+        piped = (isinstance(self.log, logctx.StampedLog)
+                 or (isinstance(self.log, logctx.RotatingLog) and self.log.max_bytes > 0))
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0  # where this start's lines begin (start_failure_hint)
         self.log_start = log_start                      # #596: the Monitor's conversation cache reads from here
@@ -4334,10 +4353,15 @@ class Vision:
     def _start_reader(self):
         args, log, env = self.spawn
         self._ensure_dir()
+        # a capped log moves its file at the cap (PLAN-log-size-145): the encoder's stderr goes through a pump
+        # thread into the shared handle, never an inherited descriptor of the moved file
+        piped = logctx.needs_pipe(log)
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, env=env,
-                          cwd=self.dir)
+                          stderr=subprocess.PIPE if piped else (log or subprocess.DEVNULL), text=True,
+                          encoding="utf-8", bufsize=1, env=env, cwd=self.dir)
+        if piped:
+            threading.Thread(target=logctx.copy_lines, args=(self.proc.stderr, log), daemon=True).start()
         try:
             line = self._readline(VISION_READY_S, "the vision encoder did not start")
         except RuntimeError as e:                       # silent for VISION_READY_S: it was ended, and it is not left half-started
