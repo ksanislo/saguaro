@@ -410,6 +410,12 @@ bool HostLoop::step() {
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::opening && !r.cancel && !r.hold.sits_out(now_ms())) worked |= open(r);
     worked |= pic_turn();
+    note_company();   // (PLAN-read-company-144) the reading rows that had company this step, before any read is sized
+    // (PLAN-read-company-144 item 3) a cancelled row ends before the reads: its done goes out before the next
+    // read's chunk, not a whole chunk after it (the log's 21 s: slot 7's done at 01:45:27.613, its chat's chunk
+    // under way since 01:45:06.5).  note_company() above saw it in use - a cancelled row IS the company of the
+    // log's shape, and ending it first keeps that mark.
+    end_cancelled(worked);
     double model_ms = 0;
     read_rows(model_ms, worked);
     {
@@ -421,8 +427,7 @@ bool HostLoop::step() {
         model_ms += ms;
         decode_due_ms_ -= ms;
     }
-    for (Row& r : rows_)
-        if (r.used && r.cancel && r.lane < 0 && !reads(&r)) finish(r, "cancel"), worked = true;
+    end_cancelled(worked);   // (PLAN-read-company-144) the rows whose read was still under way at the call above: it landed during the step
     if (ended_ && cfg_.on_ended && decoding() && ms_between(t_ended_, t0) >= cfg_.ended_every_s * 1000 &&
         std::none_of(rows_.begin(), rows_.end(), [](const Row& r) { return r.used && (r.phase == Phase::opening || r.phase == Phase::reading); })) {
         ended_ = false, t_ended_ = t0;
@@ -512,7 +517,7 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
     }
 }
 
-int64_t HostLoop::read_chunk() const {
+int64_t HostLoop::read_chunk(const Row& r) const {
     const int64_t kFloor = cfg_.beside_least;
     constexpr int64_t kPass = 256;   // (a wide read's pass: a part of one costs as much)
     // (PLAN-read-beside-chunk-145) With the switch on, a read's next chunk is sized by TIME while somebody waits
@@ -524,6 +529,11 @@ int64_t HostLoop::read_chunk() const {
     const int reading_rows = (int) std::count_if(rows_.begin(), rows_.end(),
                                                  [](const Row& r) { return r.used && r.phase == Phase::reading && !r.cancel; });
     if (cfg_.read_wait_chunk && (decoding() || !queue_.empty() || reading_rows > 1)) return read_wait_chunk();
+    // (PLAN-read-company-144) With the switch on, a read that had company within kReadCompanyS keeps short chunks
+    // while it is alone again - the log's cancelled slot: its chat's rest, sent as a new request, would otherwise
+    // wait a whole 21 s chunk.  A read that never had company keeps its whole chunk from the first to the last.
+    if (cfg_.read_company && !decoding() && queue_.empty() && reading_rows <= 1 && company_recent(r))
+        return read_company_chunk();
     if (!decoding()) return cfg_.chunk;
     if (reads_beside()) {
         return reading_rows > 1 && m_.reads_together() < 2 ? std::min<int64_t>(cfg_.chunk, cfg_.read_turn) : cfg_.chunk;
@@ -547,8 +557,53 @@ int64_t HostLoop::read_wait_chunk() const {
     return std::min<int64_t>(cfg_.chunk, std::max(least, by_time));
 }
 
+// (PLAN-read-company-144) The chunk a read that had company takes while it is alone again: about kReadCompanyMs at
+// the read's own measured rate (kReadWaitUnmeasuredTokensPerMs until it is measured), never below
+// kReadCompanyLeast and never above the whole chunk - read_wait_chunk()'s rule for the read alone but recently
+// kept company, sized by the same QFN rule (batch_read.hpp's beside_chunk).  After kReadCompanyS alone: the whole
+// chunk again (read_chunk's own path) - a chat that is gone for good does not keep a read small.
+int64_t HostLoop::read_company_chunk() const {
+    constexpr int64_t kPass = 256;   // (a wide read's pass: a part of one costs as much)
+    const double rate = read_rate_ > 0 ? read_rate_ : kReadWaitUnmeasuredTokensPerMs;
+    const int64_t by_time = (int64_t) (rate * kReadCompanyMs) / kPass * kPass;
+    const int64_t least = std::max<int64_t>(kReadCompanyLeast, m_.read_chunk_least());
+    return std::min<int64_t>(cfg_.chunk, std::max(least, by_time));
+}
+
+bool HostLoop::company_recent(const Row& r) const {
+    if (!cfg_.read_company || r.company_at.time_since_epoch().count() == 0) return false;
+    return std::chrono::duration<double>(store_.now() - r.company_at).count() < kReadCompanyS;
+}
+
+// (PLAN-read-company-144) The reading rows that had company this step - another row in use (a cancelled one too)
+// or a request queued during this read - are marked: their chunks stay short for kReadCompanyS after the company
+// left.  Called before a cancelled row ends: the cancelled row IS the company of the log's shape, and it is still
+// in use then.  note_company() runs every step, so the window is measured from the LAST moment of company.
+void HostLoop::note_company() {
+    if (!cfg_.read_company) return;
+    const bool queued = !queue_.empty();
+    const auto now = store_.now();
+    for (Row& r : rows_) {
+        if (!r.used || r.phase != Phase::reading) continue;
+        if (queued || std::any_of(rows_.begin(), rows_.end(), [&](const Row& o) { return o.used && &o != &r; }))
+            r.company_at = now;
+    }
+}
+
+// (PLAN-read-company-144 item 3) A cancelled row outside a lane group ends here - step() calls it before the
+// reads too, so a cancel that arrives between two of a read's chunks ends its row first: the done goes out before
+// the next chunk, not a whole chunk after it (the log's 21 s, ref/p40-ikwon-engine.log).  A row whose read is
+// still under way waits for it to land (reads()); the call after decode_turn() ends those.
+void HostLoop::end_cancelled(bool& worked) {
+    for (Row& r : rows_)
+        if (r.used && r.cancel && r.lane < 0 && !reads(&r)) finish(r, "cancel"), worked = true;
+}
+
 bool HostLoop::lone_read(const Row& r) const {
+    // (PLAN-read-company-144) no lone call within the company's window: a read that had company takes the company
+    // chunk, not the lone one (Ling's lone_chunk and the others' size their call for a read that stays alone)
     return cfg_.lone_chunk > 0 && m_.reads_yield() && !decoding() && starved_part_ == 0 && reading_.empty() &&
+           !company_recent(r) &&
            std::none_of(rows_.begin(), rows_.end(), [&](const Row& o) { return o.used && &o != &r; });
 }
 
@@ -1001,10 +1056,10 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
         else r.point_at = pos + store_.config().point_every;
     }
     if (pos == r.ckpt_at) keep_checkpoint(r);   // the read stands at it
-    if (keeps_undo() && total - pos > read_chunk() && pos - std::max(r.rec->undo.pos, (int64_t) r.rec->ckpt_tokens.size()) >= cfg_.undo_every)
+    if (keeps_undo() && total - pos > read_chunk(r) && pos - std::max(r.rec->undo.pos, (int64_t) r.rec->ckpt_tokens.size()) >= cfg_.undo_every)
         (void) store_.keep_undo(*r.rec);
     const bool lone = lone_read(r);
-    int64_t n = std::min<int64_t>(lone ? std::max<int64_t>(read_chunk(), cfg_.lone_chunk) : read_chunk(), upto - pos);
+    int64_t n = std::min<int64_t>(lone ? std::max<int64_t>(read_chunk(r), cfg_.lone_chunk) : read_chunk(r), upto - pos);
     if (starved_part_ > 0 && starved(r, Clock::now())) n = std::min(n, starved_part_);
     if (r.root_at > pos) n = std::min(n, r.root_at - pos);
     if (r.msg_at > pos) n = std::min(n, r.msg_at - pos);

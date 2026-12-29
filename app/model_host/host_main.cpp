@@ -1385,6 +1385,17 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                              "the read's own rate while somebody waits or answers (a queued prompt's first word comes "
                              "after ~1 s, not after the whole chunk; a lone read keeps its whole chunk)\n");
     }
+    // (PLAN-read-company-144) a read that had company keeps short chunks for a while after the company left: the
+    // P40 log's cancelled slot - its chat's rest, sent as a new request, waited a whole 21 s chunk.  Within 20 s of
+    // the last moment of company, with nobody decoding or waiting: chunks of about 4 s at the read's own measured
+    // rate (at least 2048 tokens, never above the whole chunk); after 20 s alone: the whole chunk again.  A read
+    // that never had company keeps its whole chunk from the first to the last token.  Off until measured on a card.
+    if (const char* v = std::getenv("SAGUARO_HOST_READ_COMPANY"); v && v[0] == '1') {
+        hc.read_company = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_READ_COMPANY is on: a read that had company keeps chunks of about "
+                             "4 s (at least 2048 tokens) for 20 s after the company left - a cancelled chat's rest does "
+                             "not wait a whole chunk; a read that never had company keeps its whole chunk\n");
+    }
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     // PLAN-session-cap-start-144: the folder's limit is checked once at the start, on the loop's first turn (after
     // es.ready below): files over --session-gib leave before the first request instead of at the next save.
