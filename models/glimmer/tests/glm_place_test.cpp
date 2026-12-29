@@ -349,6 +349,31 @@ int main() {
         }
     }
 
+    // ---- split-free-room-145 step 3: L1's failing case - A 16 GiB total / 2 free beside B 16/16.  The layer
+    // split prices A at its 2 GiB free, so A's share is far below the half the totals give (the 52 layers cut 5 / 47,
+    // not 26 / 26): the over-committed 50/50 the plan's free-priced per-card check refused is gone.
+    {
+        auto topo_fail = [] {
+            ex::TopologyFacts t;
+            ex::DeviceFact a = card(0, "Tesla T4", 16 * GiB, 0), b = card(1, "Tesla T4", 16 * GiB, 1);
+            a.vram_free_bytes = 2 * GiB;
+            b.vram_free_bytes = 16 * GiB;
+            t.devices = {a, b};
+            return t;
+        };
+        const sg::GlmLayoutRow row{"test-fail", "any", sg::GlmLayout::layer_split, 1, 2, 0.0, false, false, ""};
+        const ex::Plan p = sg::row_plan(row, topo_fail(), g);
+        CHECK(p.stages.size() == 2, "glimmer failing case: two stages");
+        if (p.stages.size() == 2) {
+            const int a_layers = p.stages[0].layer_end - p.stages[0].layer_begin;
+            const int b_layers = p.stages[1].layer_end - p.stages[1].layer_begin;
+            std::printf("glimmer failing case: A %d layers / B %d layers\n", (int) a_layers, (int) b_layers);
+            CHECK(a_layers > 0 && b_layers > 0, "glimmer failing case: every card holds a layer");
+            CHECK(a_layers < b_layers, "glimmer failing case: A's share is smaller - priced by the free room");
+            CHECK(2 * a_layers < 52, "glimmer failing case: A gets less than half (the totals' 26 / 26 is gone)");
+        }
+    }
+
     std::printf("glm_place_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -519,6 +519,30 @@ static void free_room_split() {
     }
 }
 
+// (split-free-room-145 step 3) L1's failing case: A 16 GiB total / 2 free beside B 16/16.  The layer split prices A
+// at its 2 GiB free, so A's share is far below the half the totals give - the over-committed 50/50 the plan's
+// free-priced per-card check refused is gone.
+static void free_room_failing_case() {
+    NcCosts c = nano();
+    ex::TopologyFacts t;
+    ex::DeviceFact a = card(0, "Tesla T4", 16, 0, 7, 5);
+    ex::DeviceFact b = card(1, "Tesla T4", 16, 1, 7, 5);
+    a.vram_free_bytes = 2ull << 30;
+    b.vram_free_bytes = 16ull << 30;
+    t.devices = {a, b};
+    NcPlacement p;
+    const std::string why = place(c, row_plan(NcLayout::layer_split, {0, 1}), t, NcPlaceOpts{}, &p);
+    CHECK(why.empty() && p.n() == 2, "nemochonk failing case: %s", why.c_str());
+    if (p.n() == 2) {
+        const int a_blocks = p.stages[0].b1 - p.stages[0].b0;
+        const int b_blocks = p.stages[1].b1 - p.stages[1].b0;
+        std::printf("nemochonk failing case: A %d blocks / B %d blocks\n", a_blocks, b_blocks);
+        CHECK(a_blocks > 0 && b_blocks > 0, "nemochonk failing case: every card a block");
+        CHECK(a_blocks < b_blocks, "nemochonk failing case: A's share is smaller - priced by the free room");
+        CHECK(2 * a_blocks < c.n_trunk, "nemochonk failing case: A gets less than half");
+    }
+}
+
 // price()'s split groups as bind cuts them: the tiny pack's block 0 projections retyped Q8_0 split, the other
 // blocks' (BF16: bind keeps them whole) not; the far rows' bytes are each weight's rows past out / 2
 static void split_prices() {
@@ -831,6 +855,7 @@ int main() {
         split_prices();
         ep_pairs();
         free_room_split();
+        free_room_failing_case();
         tp_rows();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());
