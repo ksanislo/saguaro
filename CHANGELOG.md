@@ -180,6 +180,9 @@ Fixed:
 - **NemoChonk reads model files that come in several parts.** The engine took one file only, so unsloth's UD-Q8_K_XL
   (two parts, 58 GB) downloaded whole and then failed to start; it now takes every part of a set, from any part's
   name, and says which one is missing. (#67, thanks to Bg983HjPD992)
+- **NemoChonk's first word is picked from its own prompt.** With normal sampling (or `logprobs`), 1.4.3 could pick an
+  answer's first token from numbers the cards had not finished: a stray token or an empty answer right after a load, and
+  the previous request's choice later on.
 - NemoChonk runs the parts of a file that are BF16 or F32 (UD-Q8_K_XL's dense layers) many times faster on graphics
   cards. They were computed in double precision before.
 - **Inkling 2's setup checks for zstd before it offers a Strata pack.** A build without `zstd.h` + `libzstd` reads
