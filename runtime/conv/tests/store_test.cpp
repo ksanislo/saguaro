@@ -679,6 +679,40 @@ void growing_files(const fs::path& root) {
     static_cast<uint8_t*>(r->views[1].host.base)[5] ^= 1;
     r->dirty = true;
     CHECK(v.save(*r, err) && v.stats().save_bad == 1, "%llu", (unsigned long long) v.stats().save_bad);
+
+    {   // (return-save-144 item 2) a chat that comes back with its tail gone - the client left the last answer's
+        // thinking out, so its way on diverges from the file at the reply start (the checkpoint): it goes on from
+        // there as a delta from the common length, the file's tail past it replaced (its cells simply stop being
+        // named), and what the save leaves out is as in the file (append_verify)
+        conv::StoreConfig tc = kv_cfg(root / "tail_gone");
+        tc.append_verify = true;
+        conv::Store x(s, mem, tc);
+        conv::Record* q = x.create(1, err);
+        feed(s, x, *q, 600, 1);   // the history
+        CHECK(x.checkpoint(*q, q->fed, err), "%s", err.c_str());   // the reply start
+        feed(s, x, *q, 30, 2);   // the answer - the thinking the client will drop
+        CHECK(x.save(*q, err), "%s", err.c_str());
+        const uint64_t whole = x.stats().save_bytes;
+        // the chat comes back after a restart, its prompt the history plus its way on: the file holds 30 more
+        conv::Store y(s, mem, tc);
+        CHECK(y.load_dir() == 1, "%d", y.load_dir());
+        conv::Record* w = y.records()[0];
+        CHECK(w && w->fed.size() == 630, "%zu", w ? w->fed.size() : 0);
+        while (w->tier == conv::Tier::file) y.fetch(*w), y.wait_io();
+        CHECK(y.make_resident(*w, err) && state_of(s, *w, 0, false), "%s", err.c_str());
+        std::vector<int32_t> prompt(w->fed.begin(), w->fed.begin() + 600);
+        prompt.push_back(777);   // a token the file's tail does not have: the way on diverges at the checkpoint
+        const conv::Match m = y.match(prompt, 0, {});
+        CHECK(m.rec == w && m.reuse == 600 && m.from_ckpt, "the match goes back to the checkpoint: %lld", (long long) m.reuse);
+        CHECK(y.restore_checkpoint(*w, err, 600) && y.unslide(*w, 600, err), "%s", err.c_str());
+        feed(s, y, *w, 25, 9);   // the re-rendered answer and the new tokens
+        const std::string said = capture_stderr(root, [&] { CHECK(y.save(*w, err), "%s", err.c_str()); });
+        CHECK(y.stats().save_bytes < whole / 3, "a chat that comes back with its tail gone goes on with what is new: %llu of %llu",
+              (unsigned long long) y.stats().save_bytes, (unsigned long long) whole);
+        CHECK(has(said, "compared, 0 differ") && y.stats().save_bad == 0, "verify: what the save left out is as in the file: %s",
+              said.c_str());
+        CHECK(back(s, mem, tc) == 625, "the file holds the chat's way on, its old tail replaced");
+    }
 }
 
 // The exit save (save_all): it goes on while bytes are written, ends once nothing has been written for
