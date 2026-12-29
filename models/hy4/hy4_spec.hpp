@@ -176,8 +176,71 @@ inline int64_t state_context(const ::hy4::Geo& g, int64_t max_context) {
     return (ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool;
 }
 
-// The state's shape at a context: F16 rows and F32 pools (Options::kv 0).
-inline ::hy4::StateShape state_shape(const ::hy4::Geo& g, int64_t max_context) {
+// (unit 6) The MTP block's gate: the pack carries one MTP block (the engine loads blk.<n_layer> as its draft -
+// tools/hy4/pack_gguf.py's with_mtp makes one) and the block is an indexed layer, as every Hy4-Flash pack's is
+// (pack_gguf.py's geometry: "the MTP block always owns an indexer: the hy_v4_flash layout").  A sliding-window
+// block would need its latent rows as a ring's part rather than rows by position - none the tooling makes;
+// `why` says where the gate is not.
+inline bool mtp_block(const ::hy4::Geo& g, std::string& why) {
+    if (g.n_mtp == 0) {
+        why = "the pack carries no MTP block";
+        return false;
+    }
+    if (g.n_mtp > 1) {
+        why = "the pack carries " + std::to_string(g.n_mtp) + " MTP blocks, the model host serves one";
+        return false;
+    }
+    const int mtp = g.n_layer;
+    if (g.swa[(size_t) mtp] != 0) {
+        why = "the MTP block is a sliding-window layer (the host's parts lay its rows out by position)";
+        return false;
+    }
+    if (g.indexer[(size_t) mtp] == 0 || g.ix_top_k <= 0) {
+        why = "the MTP block is a full-attention layer without an indexer";
+        return false;
+    }
+    return true;
+}
+
+// (unit 6) The gate for the whole family: drafting is asked (the family's drafter on and the host's --draft above 0,
+// 0 by default - off until a card run measures it) and the pack carries the MTP block as an indexed layer
+// (mtp_block).  describe() declares the parts by it, bind() loads the engine and the drafter by it - one gate for the
+// declaration and the load (mm3's draft_switch's shape, mm3_spec.hpp).  `why` says where the gate is not (asked and
+// absent; empty where drafting was not asked).
+inline bool draft_on(const ModelConfig& cfg, const ::hy4::Geo& g, std::string& why) {
+    if (!cfg.drafter || cfg.draft <= 0) return false;
+    return mtp_block(g, why);
+}
+
+// (unit 6) The MTP block's room on the card where drafting is on - the engine's own plan's figures (its
+// mtp_plan_bytes, hy4_model.cu): the block's tensors as layer_bytes counts them (its files' bytes, 256 a tensor -
+// BF16 ones are rounded to Q8_0 at load, hy4_plan.hpp's mtp_block_bytes) plus a prompt chunk of its pass's rows
+// (mtp_rows_bytes: five F32 rows a token).  Beside them the drafts' head where the block adds one: output.weight
+// re-coded Q4_K (144 bytes a block of 256 values, ggml's Q4_K - draft_head_q4k) where the head is BF16 and its
+// rows whole blocks; the head itself stays booked as the family's weights() books it.  0 where the pack carries
+// no block.  The block's own rows are a conversation's state parts (booked per conversation with them) and its
+// pinned embeddings (h_emb) host bytes - the caller adds them where it books those.
+inline uint64_t mtp_room(const ::hy4::Pack& pk, int64_t chunk) {
+    const ::hy4::Geo& g = pk.g;
+    if (g.n_mtp != 1) return 0;
+    const std::string pre = "blk." + std::to_string(g.n_layer) + ".";
+    double layer = 0, kept = 0;
+    for (const auto& [n, t] : pk.t)
+        if (n.compare(0, pre.size(), pre) == 0) {
+            layer += (double) t.bytes + 256;
+            if (t.type != "BF16" && t.type != "F32" && t.type != "F16") kept += (double) t.bytes + 256;
+        }
+    double r = ::hy4::mtp_block_bytes(layer, kept) + ::hy4::mtp_rows_bytes(chunk, g.n_embd);
+    const ::hy4::Tensor* ot = pk.get("output.weight");
+    if (ot && ot->type == "BF16" && g.n_embd % 256 == 0)
+        r += (double) g.n_vocab * ((double) g.n_embd / 256.0) * 144.0;
+    return (uint64_t) r;
+}
+
+// The state's shape at a context: F16 rows and F32 pools (Options::kv 0).  `draft`: the conversation carries the
+// drafter's state (unit 6) - the MTP block's geometry fills StateShape's draft fields (the gate's block is an
+// indexed layer: rows by position, pooled keys by group, the value | gate ring).
+inline ::hy4::StateShape state_shape(const ::hy4::Geo& g, int64_t max_context, bool draft = false) {
     const int64_t ctx = state_context(g, max_context);
     ::hy4::StateShape s;
     s.row_b = (size_t) g.kv_row() * 2;
@@ -186,11 +249,27 @@ inline ::hy4::StateShape state_shape(const ::hy4::Geo& g, int64_t max_context) {
     s.kpool = g.ix_kpool;
     s.ring = ::hy4::state_ring(ctx, g.n_swa, kChunk, kChunk);
     s.swa.assign(g.swa.begin(), g.swa.begin() + g.n_layer);
+    if (draft) {
+        const auto r256 = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+        s.draft = true;
+        s.mtp_swa = false;   // (the gate refuses a sliding-window block: mtp_block)
+        s.hring_b = (size_t) s.ring * (size_t) g.n_embd * 4;
+        s.mtp_kv_b = s.latent_cell();
+        s.mtp_pool_b = s.pool_cell();
+        s.mtp_ring_b = r256((size_t) s.ring * 2 * (size_t) g.ix_dim * s.pool_b);
+    }
     return s;
 }
 
 // The parts, in this order (docs/design/HY4-ON-HOST.md 2).
 enum Part { kLatent, kPool, kRings, kTail, kParts };
+
+// (unit 6) The drafter's parts, after the conversation's (docs/design/HY4-ON-HOST.md 2: `hring` the trunk's last
+// states, then the MTP block's rows as an indexed layer's): declared with the conversation's where the pack
+// carries the MTP block and drafting is on (mtp_block's gate); parts_of() says how many a call carries.
+enum DraftPart { kHring, kMtpLatent, kMtpPool, kMtpRing, kDraftParts = 4 };
+
+inline int parts_of(bool draft) { return kParts + (draft ? kDraftParts : 0); }
 
 inline std::vector<StatePart> state_parts(const ::hy4::Geo& g, const ::hy4::StateShape& s, int dev) {
     const int nix = s.indexed();
@@ -208,6 +287,27 @@ inline std::vector<StatePart> state_parts(const ::hy4::Geo& g, const ::hy4::Stat
     p[kTail].tiers = Tier::host;
     p[kTail].fixed_bytes = ::hy4::kStateTail * sizeof(int32_t);
     for (StatePart& x : p) x.layers = all, x.dev = x.tiers == Tier::host ? -1 : dev;
+    // (unit 6) the drafter's parts: hring fixed (the rings' rows - a restore's slack is one chunk, as the rings'),
+    // the MTP block's latent rows and pooled keys per cell (an indexed layer's, one run), its value | gate ring
+    // fixed.  A fixed part's layers are not read per cell (mm3's dspark_ring's note, mm3_spec.hpp) - the whole
+    // range as the trunk's.
+    if (s.draft) {
+        p.resize((size_t) kParts + kDraftParts);
+        StatePart& h = p[(size_t) kParts + kHring];
+        h.name = "hring";
+        h.fixed_bytes = s.hring_b;
+        StatePart& ml = p[(size_t) kParts + kMtpLatent];
+        ml.name = "mtp_latent";
+        ml.bytes_per_cell = s.mtp_kv_b;
+        StatePart& mp = p[(size_t) kParts + kMtpPool];
+        mp.name = "mtp_pool";
+        mp.bytes_per_cell = s.mtp_pool_b;
+        StatePart& mr = p[(size_t) kParts + kMtpRing];
+        mr.name = "mtp_ring";
+        mr.fixed_bytes = s.mtp_ring_b;
+        for (int i = kParts; i < kParts + (int) kDraftParts; ++i)
+            p[(size_t) i].layers = all, p[(size_t) i].dev = dev;
+    }
     return p;
 }
 
@@ -220,7 +320,8 @@ struct Weights {
 
 // The card's weights as the engine's plan counts them (hy4_model.cu dense_bytes / expert_bytes): 256 bytes of rounding a
 // matrix, a trunk BF16 matrix twice (F32 on the card), 768 an expert.  The token embeddings and the n-gram table stay in
-// the file; the MTP block, the drafter and the tower are not loaded on this path.
+// the file; the tower is not loaded on this path.  The MTP block (unit 6) is not here either: its room is booked by
+// mtp_room() where drafting is on, as the engine's plan books it (mtp_plan_bytes).
 inline Weights weights(const ::hy4::Pack& pk) {
     const ::hy4::Geo& g = pk.g;
     Weights w;
@@ -367,11 +468,21 @@ inline ModelSpec describe(const Geometry& geo, const ModelConfig& cfg) {
     s.info.layers = g.n_layer;
     s.caps.parallel = {ParallelMode::cpu_lane};
     s.det = DeterminismClass::E1;   // (an expert's sums differ in rounding between the card and the CPU)
-    const ::hy4::StateShape shape = state_shape(g, cfg.max_context);
+    // (unit 6) the MTP block's drafts: the host asks (--draft above 0, 0 by default - off until a card run
+    // measures it) and the pack carries the block as an indexed layer (mtp_block's gate).  Then the conversation's
+    // parts carry the drafter's state (hring and the MTP block's rows) and the plan books the block's room on the
+    // card; without it the parts, the caps and the room are as unit 5 left them.  One gate for the declaration
+    // here and the load in bind() (mm3's draft_switch's shape, mm3_spec.hpp).
+    const bool draft_asked = cfg.drafter && cfg.draft > 0;
+    std::string mtp_why;
+    const bool have_mtp = draft_on(cfg, g, mtp_why);
+    const ::hy4::StateShape shape = state_shape(g, cfg.max_context, have_mtp);
+    if (have_mtp) s.caps.drafts = {DraftKind::mtp};
     const int dev = cfg.devices.empty() ? 0 : cfg.devices.front();
     s.state = state_parts(g, shape, dev);
     Weights w = weights(geo.pack);
-    const uint64_t work = work_bytes(geo.pack, w, cfg.max_context);
+    uint64_t work = work_bytes(geo.pack, w, cfg.max_context);
+    if (have_mtp) work += mtp_room(geo.pack, kChunk);
     s.scratch = [work](const StepShape&) { return work; };
     Placement p;
     if (cfg.devices.size() > 1) {
@@ -386,7 +497,10 @@ inline ModelSpec describe(const Geometry& geo, const ModelConfig& cfg) {
         d.layers = {0, g.n_layer};
         d.weight_bytes = w.must_bytes;
         d.work_bytes = work;
-        d.host_bytes = ::hy4::pinned_bytes(g, geo.pack.eg, (size_t) kChunk, largest_expert(w), geo.pack.has("engram_scales"));
+        d.host_bytes = ::hy4::pinned_bytes(g, geo.pack.eg, (size_t) kChunk, largest_expert(w), geo.pack.has("engram_scales")) +
+                       // (unit 6) the MTP block's pinned embeddings (h_emb, Impl::load: a chunk's rows of n_embd
+                       // F32 - the block dequantises its tokens' embeddings there)
+                       (have_mtp ? (uint64_t) kChunk * (uint64_t) g.n_embd * 4 : 0);
         // the engine keeps the same share of every layer's experts, so a slot is the average expert
         d.cache_slots = w.slots;
         d.cache_slot_bytes = w.slots ? (w.expert_bytes + (uint64_t) w.slots - 1) / (uint64_t) w.slots : 0;
@@ -397,6 +511,19 @@ inline ModelSpec describe(const Geometry& geo, const ModelConfig& cfg) {
         p.notes.push_back("routed experts without a slot run on the CPU from the model's file (page cache)");
         if (p.logits_dev >= 0)
             p.notes.push_back("the logits window stays on the card (SAGUARO_HY4_DEV_LOGITS=1): the picks run there too");
+    }
+    // (unit 6) the drafter's notes: what is asked and not there says why, by name (mm3's shape); what is on says
+    // what a conversation keeps and where the block's room is booked
+    if (draft_asked && !have_mtp)
+        p.notes.push_back("hy4: --draft " + std::to_string(cfg.draft) + " asked and " + mtp_why +
+                          " - serving text only");
+    else if (have_mtp) {
+        const uint64_t cells = (uint64_t) state_context(g, cfg.max_context);
+        const uint64_t per_conv = shape.hring_b + shape.mtp_ring_b +
+                                  (shape.mtp_kv_b + shape.mtp_pool_b) * cells;
+        p.notes.push_back("MTP drafts: hring and the MTP block's rows " + std::to_string(per_conv >> 20) +
+                          " MB a conversation at this context on card " + std::to_string(dev) +
+                          ", the block's room booked on that card");
     }
     s.placement = std::move(p);
     s.must = std::move(w.must);
