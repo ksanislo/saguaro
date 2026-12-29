@@ -112,6 +112,9 @@ The model host's ported models, measured against their old engines on Tesla T4s:
 
 Fixed:
 
+- **Inkling 2 on a 16 GB AMD card no longer runs out of GPU memory when the first question is a long one**: the read asks
+  for its work memory first, and the least used experts make room. 1.4.3 has the same fault.
+- A chat a server hands over at the start is no longer removed by the check of the session folder's size.
 - **The server waits for a model host that shows life.** A wide prompt read off a slow drive runs for minutes inside
   one call; before, a request that arrived during it waited a fixed 120 s and then ended the host however alive it
   was, and the model loaded again. The wait now keeps going while the host shows a frame of the read or disk or CPU
