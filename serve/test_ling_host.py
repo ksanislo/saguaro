@@ -117,10 +117,12 @@ class LingHostTranslation(unittest.TestCase):
 
     def test_what_the_host_does_not_do_is_refused_by_name(self):
         # (unit 4: --drafting mtp / --spec-k / --mtp are translated now, not refused - LingHostDrafting below pins
-        #  them.  What is still refused: the lookup drafter the host does not carry, and an unknown --drafting value.)
+        #  them.  ports-hip-paths-144 step 2: --ram-cap-gib is translated now too (the host's "expert_ram_gib" -
+        #  test_the_ram_cap_gib_below).  What is still refused: the lookup drafter the host does not carry, and an
+        #  unknown --drafting value.)
         for extra, flag in ((["--mmi1", "/m/i.mmi1"], "--mmi1"), (["--image", "/m/i.png"], "--image"),
                             (["--vision-dump-emb", "/m/emb.bin"], "--vision-dump-emb"), (["--tp", "2"], "--tp"),
-                            (["--ram-cap-gib", "12"], "--ram-cap-gib"), (["--drafting", "maybe"], "--drafting"),
+                            (["--drafting", "maybe"], "--drafting"),
                             (["--lookahead", "on"], "--lookahead"), (["--lookup", "1"], "--lookup"),
                             (["--layer-split", "18,32"], "--layer-split"), (["--offload", "cpu"], "--offload"),
                             (["--cpu-threads", "8"], "--cpu-threads"), (["--expert-vram-gib", "4"], "--expert-vram-gib"),
@@ -129,6 +131,33 @@ class LingHostTranslation(unittest.TestCase):
                 with self.assertRaises(ValueError) as cm:
                     self.convert(config(), ["--gguf", "/m/l.gguf"] + extra)
                 self.assertIn(flag, str(cm.exception))
+
+    def test_the_ram_cap_gib_becomes_the_hosts_expert_ram_cap(self):
+        # (ports-hip-paths-144 step 2: the setup's RAM answer (--ram-cap-gib, saguaro.py's ling_ram_question) is the
+        #  old engine's cap on its RAM expert tier.  The host's plan sizes that store and the config's cap has a key
+        #  there now: "expert_ram_gib" -> host_main.cpp's --expert-ram-gib, which caps the family's ask
+        #  (host_plan.hpp's cap_expert_ram); the plan grants what the room leaves and models/ling/ling_host.cu:170
+        #  hands the grant to the engine as its ram_cap_gib.  The note says so at the load; a bad value is named.)
+        out = self.convert(config(), ["--gguf", "/m/l.gguf", "--ram-cap-gib", "12"])
+        self.assertEqual(out["expert_ram_gib"], 12.0)
+        notes = "; ".join(out["host_notes"])
+        self.assertIn("--ram-cap-gib", notes)
+        self.assertIn("expert_ram_gib", notes)
+        line = model_host.host_args(out)
+        self.assertEqual(line[line.index("--expert-ram-gib") + 1], "12.0")
+        # the flag is a known new one: an older host drops it with a line, never dies on it (known_args)
+        self.assertIn("--expert-ram-gib", model_host.NEW_FLAGS)
+        # a value the host cannot read is refused by name, and a negative one too
+        for bad in ("abc", "-4"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as cm:
+                self.convert(config(), ["--gguf", "/m/l.gguf", "--ram-cap-gib", bad])
+            self.assertIn("--ram-cap-gib", str(cm.exception))
+        # a missing value: named, as the engine's parse would not have one either
+        with self.assertRaises(ValueError) as cm:
+            self.convert(config(), ["--gguf", "/m/l.gguf", "--ram-cap-gib"])
+        self.assertIn("--ram-cap-gib", str(cm.exception))
+        # absent: no key, the host's own room governs (the behaviour before the key existed)
+        self.assertNotIn("expert_ram_gib", self.convert(config()))
 
     def test_the_engine_environment_goes_along_and_the_old_loops_is_named(self):
         out = self.convert(config(env={"SAGUARO_LING_ELASTIC_KV": "0", "SAGUARO_LING_READ_PIECE": "64",

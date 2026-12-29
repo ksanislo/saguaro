@@ -113,6 +113,7 @@ struct Args {
     std::string old_dir;
     int64_t save_min = 0;
     double write_budget = 0;
+    double expert_ram_gib = 0;   // the experts' RAM store's cap in GiB (0: no cap - the plan grants what the room leaves)
     bool append = true;
     bool save_quiet = false, exit_save = true;
     double save_delay = 120;
@@ -141,7 +142,8 @@ int usage() {
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--idle-give S] [--session-keep-free-gb N] "
                  "[--session-gib N] [--session-old DIR] [--session-old-days N] [--save-min-tokens N] [--write-budget-gib N] [--session-append 0|1] [--save-quiet] [--no-exit-save] "
                  "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] [--kv <format>] "
-                  "[--settings-file <config>] [--json] [--draft-fixed] [--root-doc] [--pick card|host|check] "
+                 "[--expert-ram-gib N] "
+                 "[--settings-file <config>] [--json] [--draft-fixed] [--root-doc] [--pick card|host|check] "
                  "[--turn-token N] [--root-token N] [--copies N] "
                  "[--describe | --plan | --serve]\n");
     return 2;
@@ -166,6 +168,13 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--numa") a.numa = ints(next());
         else if (k == "--layout") a.layout = next();
         else if (k == "--kv") a.kv = next();
+        else if (k == "--expert-ram-gib") {
+            a.expert_ram_gib = std::atof(next().c_str());
+            if (a.expert_ram_gib < 0) {
+                std::fprintf(stderr, "saguaro-model: --expert-ram-gib takes the most GiB of RAM the experts' store may take (0: no cap)\n");
+                return false;
+            }
+        }
         else if (k == "--p2p") {
             a.p2p_given = true;
             std::stringstream ss(next());
@@ -325,6 +334,9 @@ std::string settings_seed(Args& a, const std::string& path) {
     if (err.empty()) err = seed("prompt_cache_root", [&](int64_t v) { a.root_min = v; });
     if (err.empty()) err = seedf("decode_share", [&](double v) { a.decode_share = v; });
     if (err.empty()) err = seedf("session_keep_free_gb", [&](double v) { a.keep_free_gb = v; });
+    if (err.empty()) err = seedf("expert_ram_gib", [&](double v) { a.expert_ram_gib = v; });
+    if (err.empty() && a.expert_ram_gib < 0)
+        err = "the config's \"expert_ram_gib\" is the most GiB of RAM the experts' store may take, not negative";
     if (err.empty()) err = str("pick", a.pick);
     if (err.empty() && a.pick != "card" && a.pick != "host" && a.pick != "check")
         err = "the config's \"pick\" is card, host or check, not " + a.pick;
@@ -569,6 +581,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         mem::ModelDemand d;
         h.why = card_demand(spec, a.devices, a.parallel, 1 + a.draft, &d, ctx, a.kv_window);
         if (!h.why.empty()) return h;
+        cap_expert_ram(d, a.expert_ram_gib);   // (the config's cap on the experts' RAM store; 0: the family's ask stands)
         h.per_card = true;
         const uint64_t ram = total_ram_bytes() / (uint64_t) a.copies;
         mem::MachineFacts facts = card_facts(a.devices, memory, ram, a.ttm_limit, a.mode == "plan");
@@ -1045,10 +1058,14 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                          "pinned host %s\n", d.dev, d.numa, d.role.c_str(), gib(d.weight_bytes).c_str(),
                          gib(d.work_bytes).c_str(), gib(d.scratch_bytes).c_str(), gib(d.slack_bytes).c_str(),
                          gib(d.host_bytes).c_str());
-        if (mp.expert_file || (mp.expert_ram_asked && mp.expert_ram + mp.expert_ssd > 0))
+        if (mp.expert_file || (mp.expert_ram_asked && mp.expert_ram + mp.expert_ssd > 0)) {
             std::fprintf(stderr, "[host]   experts not on a card: RAM store up to %s of %s asked for, read cache of the drive %s; "
                          "%s of RAM stays for the conversations\n", gib(mp.expert_ram).c_str(), gib(mp.expert_ram_asked).c_str(),
                          gib(mp.expert_file).c_str(), gib(chats_room(mp)).c_str());
+            if (a.expert_ram_gib > 0)
+                std::fprintf(stderr, "[host]   expert RAM cap %.1f GiB (--expert-ram-gib): the store takes at most that, the "
+                             "rest is read from the drive\n", a.expert_ram_gib);
+        }
         for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
     }
     if (hp.per_card && memory->device_backed()) {

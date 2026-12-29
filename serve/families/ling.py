@@ -67,7 +67,6 @@ REFUSED = {
     "--vision-dump-emb": "a debug flag; the host's tower runs inside it and dumps no embeddings",
     "--tp": "tensor parallel is not on the model host (saguaro-ling --tp serves it)",
     "--layer-split": "a hand layer split is not on the model host (its split is the family's even one)",
-    "--ram-cap-gib": "the model host's plan sizes the experts' RAM store; --ram-cap-gib has no key there",
     "--expert-vram-gib": "the model host's plan sizes the experts' pool from the card's room",
     "--cpu-threads": "the host's engine takes the PC's cores for its lane",
     "--mix-k-gpu": "the host's split is the engine's measured one at its load",
@@ -250,6 +249,28 @@ def to_host(cfg: dict, args: list) -> dict:
         else:
             raise ValueError(f"--offload {off} is not served by the model host: its engine measures the split at its "
                              f"load - start with {SWITCH}=0")
+    # (ports-hip-paths-144 step 2: --ram-cap-gib is the setup's answer to the RAM question (saguaro.py's
+    # ling_ram_question) and the old engine's cap on its RAM expert tier (src/ling/ling_main.cu:2909,
+    # ling_model.cu:2246 - the experts past it are read from the SSD).  It has a key on the host now:
+    # "expert_ram_gib" (host_main.cpp's --expert-ram-gib caps the family's ask - host_plan.hpp's cap_expert_ram -
+    # the plan grants what the room leaves, and models/ling/ling_host.cu:170 hands the grant to the engine as its
+    # ram_cap_gib, the rest read from the drive as the old engine's cap does).  The grant is min(cap, the room):
+    # a cap above the room takes the room, never more than the cap.)
+    ram_cap = opts.pop("--ram-cap-gib", None)
+    ram_cap_gib = None
+    if ram_cap is not None:
+        if ram_cap is True:
+            raise ValueError("the config's args carry --ram-cap-gib without its value")
+        try:
+            ram_cap_gib = float(ram_cap)
+        except (TypeError, ValueError):
+            raise ValueError(f"--ram-cap-gib {ram_cap}: a number of GiB is expected") from None
+        if ram_cap_gib < 0:
+            raise ValueError(f"--ram-cap-gib {ram_cap}: the cap is not negative")
+        way.append(f"--ram-cap-gib {ram_cap}: the host's plan sizes the experts' RAM store and the cap has a key there "
+                   f"(\"expert_ram_gib\"): the store asks for at most {ram_cap_gib:g} GiB, the plan grants what the room "
+                   f"leaves - never more than the cap - and the experts past it are read from the drive, as the old "
+                   f"engine's cap does")
     # (unit 4: the engine's MTP drafter is on the model host now (models/ling/ling_draft.hpp).  --lookahead and
     # --lookup are the old program's lookup (suffix) drafter, which Ling's host family does not carry - its drafter
     # is the MTP block only - so "on" is still refused by name and "off" a no-op said.)
@@ -372,6 +393,8 @@ def to_host(cfg: dict, args: list) -> dict:
         out["max_context"] = ctx
     if isinstance(kv, str):
         out["kv"] = kv
+    if ram_cap_gib is not None:   # (ports-hip-paths-144 step 2: --ram-cap-gib -> the host's expert RAM cap)
+        out["expert_ram_gib"] = ram_cap_gib
     if draft is not None:   # (unit 4: --drafting / --spec-k -> the host's "draft"; absent: the host's own default)
         out["draft"] = draft
     if isinstance(mmproj, str) and mmproj:

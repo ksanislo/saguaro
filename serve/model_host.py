@@ -10,7 +10,7 @@ bstop and drains to its bdone before the slot's queue is used again (QE's "STOP 
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
 "numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay",
-"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags.
+"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack", "expert_ram_gib" become the host's flags.
 "root_doc" (off by default): a request's named shared-document cut - sampling's `_root_doc`, sent as the
 bgen k=v `root_doc` - is kept as a shared opening (docs/research/SHARED-OPENINGS.md). "copies": several engines
 (serve/host_copies.py; "copies_move" there: off, and not to be turned on yet).
@@ -78,7 +78,7 @@ def host_args(cfg: dict) -> list[str]:
                       ("decode_share", "--decode-share"), ("session_keep_free_gb", "--session-keep-free-gb"),
                       ("session_gib", "--session-gib"), ("session_old", "--session-old"), ("session_old_days", "--session-old-days"),
                       ("save_min_tokens", "--save-min-tokens"), ("write_budget_gib", "--write-budget-gib"), ("session_append", "--session-append"),
-                      ("pick", "--pick"), ("kv", "--kv")):
+                      ("pick", "--pick"), ("kv", "--kv"), ("expert_ram_gib", "--expert-ram-gib")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
     if int(cfg.get("copy_count") or 1) > 1:   # (one of several engines of this model here: serve/host_copies.py)
@@ -97,7 +97,7 @@ def host_args(cfg: dict) -> list[str]:
 NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
              "--kv": 1, "--idle-give": 1, "--session-gib": 1, "--session-old": 1, "--session-old-days": 1,
              "--save-min-tokens": 1, "--write-budget-gib": 1, "--session-append": 1, "--save-quiet": 0, "--no-exit-save": 0,
-             "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1}   # (flags since 1.4.1 -> how many values)
+             "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1, "--expert-ram-gib": 1}   # (flags since 1.4.1 -> how many values)
 
 
 def known_args(args: list[str], env=None) -> list[str]:
