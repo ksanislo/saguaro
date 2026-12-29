@@ -2237,6 +2237,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             try {
                 const size_t n_st = stages.size();
                 std::vector<ConvCheckpoint> disk_checks = strata::conv::disk_checks_of(session_identity_state, f, "turn save");
+                // return-save3-144: where this conversation's last reply starts - from its WHOLE chain, before the
+                // pick below (and a pin's cut of it, session_deepest_checkpoint) drops the prompt-end checkpoint
+                // the file's header figure is meant to hold (F1).
+                const int64_t reply_start = strata::core::session_reply_start_of(f.checks, f.ids, f.imgs);
                 strata::core::ConversationCheckpointSplit dcs;
                 if (n_st > 0) dcs = strata::core::conversation_checkpoints_split(std::move(disk_checks), n_st);
                 const strata::core::ConversationView view{f.ids, f.imgs, n_st > 0 ? dcs.stage0 : disk_checks, f.cvec,
@@ -2258,6 +2262,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         return false;
                     }
                 }
+                meta.reply_start = reply_start;   // (return-save3-144: the figure this file's header carries)
                 for (auto& src : sources) {   // read on stage 0's GPU (the capture and the folder's writer pull the blocks)
                     auto inner = std::move(src.read);
                     src.read = [inner, dev0](size_t part_, size_t at, void* dst, size_t n) {

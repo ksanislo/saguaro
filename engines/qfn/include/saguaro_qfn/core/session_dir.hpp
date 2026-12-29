@@ -122,25 +122,10 @@ using FetchJobPtr = std::shared_ptr<FetchJob>;
 // instead: a save lands far faster than its tokens are read again, and this stays under the watchdog's 60 s.
 constexpr std::chrono::seconds kTurnSaveWait{30};
 
-// return-save2-144: where the session file `s`'s LAST reply starts - the deepest checkpoint that is a start of
-// the file's conversation (the one the save made at a prompt's end, session_peek_start's rule: its ids a prefix
-// of the live ids and its pictures the live ones below it), -1 when the file does not tell (no checkpoint of
-// it).  A save replaces what is past the place's divergence; following the file is only sound when the replaced
-// part is the last reply alone, which needs this figure.
-inline int64_t session_last_reply_start(const SavedConversation& s) {
-    int64_t at = -1;
-    for (const ConversationCheckpoint& c : s.checkpoints) {
-        const size_t n = c.ids.size();
-        if (n == 0 || n >= s.live.ids.size() || !std::equal(c.ids.begin(), c.ids.end(), s.live.ids.begin())) continue;
-        size_t below = 0;
-        while (below < s.live.imgs.size() && s.live.imgs[below].start < (int64_t) n) ++below;
-        if (c.imgs.size() != below || !std::equal(c.imgs.begin(), c.imgs.end(), s.live.imgs.begin())) continue;
-        if ((int64_t) n > at) at = (int64_t) n;
-    }
-    return at;
-}
-// Whether a place that took `tokens` of the session file's conversation may write on that file (its turn saves
-// follow it, SessionDir::follow): all of it (its next turn goes on at the file's end), or part of it but at
+// Where the file `s`'s last reply starts: session_last_reply_start (conversation_file.hpp, the recorded
+// checkpoints) and the figure the file's own header carries (SavedConversation::reply_start, return-save3-144).
+// Whether a place that took `tokens` of the session file's conversation may write on that file (its turn saves follow it,
+// SessionDir::follow): all of it (its next turn goes on at the file's end), or part of it but at
 // least up to the start of the file's LAST reply (`session_last_reply_start`) - so that what the file's save
 // replaces is the last reply alone (a chat that came back with its tail gone, P40 12-28).  Less than that - a
 // chat that only starts like the file's (agents share a 10-20K token opening), an edit further back - gets a
