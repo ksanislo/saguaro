@@ -548,6 +548,21 @@ private:
         k::RoutePack* h_route_pack = nullptr;
         k::RoutePackWin* d_route_win = nullptr;
         k::RoutePackWin* h_route_win = nullptr;
+        // (ling-doorbell-144) The doorbell hand-off (SAGUARO_LING_DOORBELL, off until measured): MAPPED PINNED
+        // regions the compute stream's own publish kernel (k::route_db_publish) writes into - the route pack(s)
+        // and the CPU lane's cur rows - and the sequence number they ring (an in-memory increment, QFN's
+        // doorbell).  The d_* are the same bytes' device pointers (cudaHostGetDevicePointer); freed with the h_*.
+        // Null unless the switch is on.  ev_db: the probe the CPU's poll queries (QFN session_loop's shape).
+        uint32_t* h_db_seq = nullptr;
+        uint32_t* d_db_seq = nullptr;
+        k::RoutePack* h_route_pack_db = nullptr;
+        k::RoutePack* d_route_pack_db = nullptr;
+        k::RoutePackWin* h_route_win_db = nullptr;
+        k::RoutePackWin* d_route_win_db = nullptr;
+        float* h_cur_db = nullptr;
+        float* d_cur_db = nullptr;
+        cudaEvent_t ev_db = nullptr;
+        uint32_t db_rings = 0;   // rings rung so far (the host's publish count; the poll's `want`)
         int* h_neg1 = nullptr;
         int* d_pos_win = nullptr;
         int* h_pos_win = nullptr;
@@ -705,6 +720,10 @@ private:
     // load; prof_ is the last step's, reset and printed by the step guards (ling_model.cu's StepProfiler).
     bool prof_on_ = false;
     StepProfile prof_;
+    // (ling-doorbell-144) SAGUARO_LING_DOORBELL, read once at the load: 0 (default) the s_d2h hand-off as before;
+    // 1 the doorbell (the step's routes and the lane's cur land from the compute stream's own kernel); 2 the check
+    // - both hand-offs run and their bytes are compared.  Off until measured (ref/RULES.md).
+    int doorbell_ = 0;
     int tok_promo_budget_ = 0;
     int promo_rr_ = 0;
     double last_warm_s_ = 0.0;
@@ -844,6 +863,11 @@ private:
     void mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
     void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);
     void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);
+    // (ling-doorbell-144) The CPU's poll of the doorbell's ring for the layer whose publish kernel just ran on
+    // gp.s (QFN session_loop's shape): reads the mapped pinned sequence volatile, queries the probe event each
+    // iteration (the driver call the reference needs for the write to become host-visible), and never spins for
+    // ever - a stream that ends without the ring, a stop, or a deadline ends the wait.
+    void doorbell_wait(Gpu& gp, int il);
     hy4::k::FetchScratch stage_for(const Gpu& gp, const Layer& l) const;
     void mtp_prefill_prompt(const int* tokens, int n, int pos0);
 

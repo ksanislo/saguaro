@@ -16,6 +16,7 @@
 #include "ling_sys.hpp"
 #include "ling_vmm.hpp"
 #include "saguaro/platform/give_back.hpp"
+#include "saguaro/platform/cpu_relax.hpp"
 #include "saguaro/mem/host_book.hpp"
 #include "ds4_iq.cuh"
 #include "hy4_kernels.cuh"
@@ -1229,6 +1230,20 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                                  "router, cpu_lane, fetch, wait, other, ms\n");
     }
 
+    // (ling-doorbell-144) SAGUARO_LING_DOORBELL, read once at the load: 0 (default) the s_d2h hand-off as before;
+    // 1 the doorbell (the step's routes and the lane's cur land from the compute stream's own kernel into mapped
+    // pinned memory, and the CPU polls the ring - no second queue between two layers of a step); 2 the check -
+    // both hand-offs run and their bytes are compared.  Off until measured (ref/RULES.md: one line at load).
+    {
+        const char* e = std::getenv("SAGUARO_LING_DOORBELL");
+        doorbell_ = e == nullptr ? 0 : (std::atoi(e) == 2 ? 2 : (e[0] != '0' ? 1 : 0));
+        if (doorbell_ != 0)
+            std::fprintf(stderr, "ling doorbell: on (SAGUARO_LING_DOORBELL=%d): the step's routes and the lane's cur "
+                                 "land from the compute stream's own kernel into pinned host memory, and the CPU "
+                                 "polls the ring%s\n",
+                         doorbell_, doorbell_ == 2 ? " - check mode: both hand-offs run and are compared" : "");
+    }
+
     // Default GPU auto-sort (disable with --no-auto-sort-gpus): headless cards first, then larger VRAM first
     // (bucketed to 512 MiB so identical cards keep their original index order).
     if (o_.auto_sort_gpus && o_.gpus.size() > 1) {
@@ -1922,6 +1937,30 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.h_cpu_out = (float*) host_alloc(gp, (size_t) Wcap * E * 4);
         gp.h_top = (float*) host_alloc(gp, 2 * sizeof(float));
         if (ngpu > 1) gp.h_xfer = (float*) host_alloc(gp, (size_t) P * (size_t) E * 4);
+
+        // (ling-doorbell-144) The doorbell's mapped pinned regions (SAGUARO_LING_DOORBELL, off until measured):
+        // the sequence number, the route pack(s) and the lane's cur rows, each MAPPED PINNED so the device and the
+        // host have different pointers to the same bytes and no copy publishes them (QFN doorbell_init,
+        // engines/qfn/src/core/layer.cpp:4676-4680: cudaHostAllocMapped + cudaHostGetDevicePointer).  The d_* are
+        // the same bytes' device pointers.  cudaHostAllocMapped is HIP's hipHostAllocMapped under the compat
+        // header (QFN's handoff test, engines/qfn/tests/hip/handoff.cpp:15-20, uses the HIP name for the same
+        // mapped-pinned flag).
+        if (doorbell_ != 0) {
+            auto mapped = [](void** h, size_t bytes) {
+                CK(cudaHostAlloc(h, std::max<size_t>(bytes, 16), cudaHostAllocMapped | cudaHostAllocPortable));
+            };
+            mapped((void**) &gp.h_db_seq, sizeof(uint32_t));
+            mapped((void**) &gp.h_route_pack_db, sizeof(k::RoutePack));
+            mapped((void**) &gp.h_route_win_db, (size_t) route_packs * sizeof(k::RoutePackWin));
+            mapped((void**) &gp.h_cur_db, (size_t) Wcap * E * 4);
+            CK(cudaHostGetDevicePointer((void**) &gp.d_db_seq, gp.h_db_seq, 0));
+            CK(cudaHostGetDevicePointer((void**) &gp.d_route_pack_db, gp.h_route_pack_db, 0));
+            CK(cudaHostGetDevicePointer((void**) &gp.d_route_win_db, gp.h_route_win_db, 0));
+            CK(cudaHostGetDevicePointer((void**) &gp.d_cur_db, gp.h_cur_db, 0));
+            *gp.h_db_seq = 0;
+            gp.db_rings = 0;
+            CK(cudaEventCreateWithFlags(&gp.ev_db, cudaEventDisableTiming));
+        }
 
         if (P > 1) {
             gp.pf_cap = P;
@@ -2975,6 +3014,12 @@ Model::~Model() {
         if (gp.ev_d2h != nullptr) cudaEventDestroy(gp.ev_d2h);
         if (gp.ev_norm != nullptr) cudaEventDestroy(gp.ev_norm);
         if (gp.ev_sh != nullptr) cudaEventDestroy(gp.ev_sh);
+        // (ling-doorbell-144) the doorbell's mapped pinned regions (the d_* are the same bytes, not freed) and probe
+        if (gp.ev_db != nullptr) cudaEventDestroy(gp.ev_db);
+        if (gp.h_db_seq != nullptr) cudaFreeHost(gp.h_db_seq);
+        if (gp.h_route_pack_db != nullptr) cudaFreeHost(gp.h_route_pack_db);
+        if (gp.h_route_win_db != nullptr) cudaFreeHost(gp.h_route_win_db);
+        if (gp.h_cur_db != nullptr) cudaFreeHost(gp.h_cur_db);
         if (gp.blas != nullptr) cublasDestroy(gp.blas);
         if (gp.s_xfer != nullptr) cudaStreamDestroy(gp.s_xfer);
         if (gp.s_d2h != nullptr) cudaStreamDestroy(gp.s_d2h);
@@ -4086,6 +4131,33 @@ hy4::k::FetchScratch Model::stage_for(const Gpu& gp, const Layer& l) const {
     return fs;
 }
 
+// (ling-doorbell-144) The CPU's poll of the doorbell's ring for the layer whose publish kernel just ran on gp.s -
+// QFN session_loop's shape (engines/qfn/src/core/session.cpp:1156-1198).  The ring is read VOLATILE (a cached
+// host line would never see the device's write through mapped pinned memory), and the per-iteration driver query
+// is the reference's: on the QFN driver the device's write to mapped pinned memory becomes host-visible only
+// when the driver is entered (session.cpp:1168-1175).  A dead card never spins for ever: the stream ending
+// without the ring is a fault, a stop ends the wait, and a deadline bounds it - the same property the old
+// cudaEventSynchronize had through the stall watchdog (host_loop.cpp's Watchdog / ling_main's g_wd_busy).
+void Model::doorbell_wait(Gpu& gp, int il) {
+    volatile uint32_t* const seq = gp.h_db_seq;
+    const uint32_t want = ++gp.db_rings;   // (the kernel increments the same word in memory; the host counts rings)
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const cudaError_t q = cudaEventQuery(gp.ev_db);
+        if ((int32_t)(*seq - want) >= 0) return;   // (signed difference: wrap-safe at 2^32 rings)
+        if (q == cudaSuccess)
+            throw std::runtime_error("ling doorbell: layer " + std::to_string(il) +
+                                     " ended without ringing (the stream completed; the publish never ran)");
+        if (q != cudaSuccess && q != cudaErrorNotReady) CK(q);
+        if (host_stop_ != nullptr && host_stop_->load(std::memory_order_relaxed))
+            throw std::runtime_error("ling doorbell: the wait at layer " + std::to_string(il) + " was stopped");
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 60.0)
+            throw std::runtime_error("ling doorbell: layer " + std::to_string(il) +
+                                     " did not ring within 60 s (a dead card never spins for ever)");
+        maya_cpu_pause();
+    }
+}
+
 void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial) {
     const Config& c = c_;
     const bool is_mtp = (il >= c.n_layers);
@@ -4135,8 +4207,12 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     // In kCpu mode, start copying gp.cur (10 KB) to host on dedicated s_d2h IMMEDIATELY (overlaps router + fetch_resolve!)
     if (use_lane) {
         CK(cudaEventRecord(gp.ev_norm, s));
-        CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_norm, 0));
-        CK(cudaMemcpyAsync(gp.h_cur, gp.cur, (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, gp.s_d2h));
+        if (doorbell_ != 1) {   // (ling-doorbell-144) off or check: cur rides s_d2h as before (check compares both)
+            CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_norm, 0));
+            CK(cudaMemcpyAsync(gp.h_cur, gp.cur, (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, gp.s_d2h));
+        }
+        // (ling-doorbell-144) on: no s_d2h copy - the publish kernel after the router carries cur to the CPU with
+        // the pack, on the compute stream's own queue (the doorbell: no second queue between two layers of a step).
     } else if (!seam) {
         // In kGpu / full-VRAM mode, overlap shared expert on s_copy with router + fetch_resolve + fetch_copy!
         CK(cudaEventRecord(gp.ev_norm, s));
@@ -4245,10 +4321,23 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
         CK(cudaEventRecord(gp.ev_route, s));
 
-        // Single 96-byte D2H transfer on dedicated s_d2h (NEVER blocked by s_copy background H2D promos!)
-        CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
-        CK(cudaMemcpyAsync(gp.h_route_pack, gp.d_route_pack, sizeof(k::RoutePack), cudaMemcpyDeviceToHost, gp.s_d2h));
-        CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+        if (doorbell_ == 0) {
+            // Single 96-byte D2H transfer on dedicated s_d2h (NEVER blocked by s_copy background H2D promos!)
+            CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
+            CK(cudaMemcpyAsync(gp.h_route_pack, gp.d_route_pack, sizeof(k::RoutePack), cudaMemcpyDeviceToHost, gp.s_d2h));
+            CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+        } else {
+            // (ling-doorbell-144) The doorbell: the publish kernel writes the pack and the lane's cur into the
+            // mapped pinned regions and rings the sequence number - on the compute stream's own queue, no
+            // event-and-stream hand-off between two layers of a step.  Check mode (2) also runs the s_d2h copies.
+            k::route_db_publish(gp.cur, E, gp.d_route_pack, gp.h_route_pack_db, gp.h_cur_db, gp.d_db_seq, s);
+            CK(cudaEventRecord(gp.ev_db, s));
+            if (doorbell_ == 2) {
+                CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
+                CK(cudaMemcpyAsync(gp.h_route_pack, gp.d_route_pack, sizeof(k::RoutePack), cudaMemcpyDeviceToHost, gp.s_d2h));
+                CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+            }
+        }
 
         if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
         if (l.n_res > 0 || k_gpu > 0) {
@@ -4267,9 +4356,20 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     run_shared(s);
 
     {   ProfMark pm(prof_on_, prof_.wait);   // (ling-step-144 step 2) the route pack's D2H (and the h_cur's) landed
-        CK(cudaEventSynchronize(gp.ev_d2h));
+        // (ling-doorbell-144) `wait` stays comparable: off the event sync; on the CPU's poll of the doorbell's ring
+        // (the same landing, read from mapped pinned memory instead of a stream copy).
+        if (doorbell_ == 0) CK(cudaEventSynchronize(gp.ev_d2h));
+        else doorbell_wait(gp, il);
     }
-    const k::RoutePack& rp = *gp.h_route_pack;
+    if (doorbell_ == 2) {   // (ling-doorbell-144) check: both hand-offs ran; the same bytes either way
+        CK(cudaEventSynchronize(gp.ev_d2h));
+        if (std::memcmp(gp.h_route_pack_db, gp.h_route_pack, sizeof(k::RoutePack)) != 0 ||
+            std::memcmp(gp.h_cur_db, gp.h_cur, (size_t) E * sizeof(float)) != 0)
+            throw std::runtime_error("ling doorbell: the check mode's two hand-offs differ (layer " +
+                                     std::to_string(il) + ")");
+    }
+    const k::RoutePack& rp = doorbell_ == 0 ? *gp.h_route_pack : *gp.h_route_pack_db;
+    const float* hcur = doorbell_ == 0 ? gp.h_cur : gp.h_cur_db;   // (ling-doorbell-144) the lane's cur's home
     std::vector<hy4::CpuEntry> entries;
     std::vector<int> entry_slots;
     entries.reserve((size_t) NU);
@@ -4309,7 +4409,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
                 // Compute each CPU expert unweighted into its own row, copy into gp.part[j2], then sum all 0..NU-1 in order
                 std::vector<float> h_x_rep(entry_slots.size() * (size_t) E);
                 for (size_t k = 0; k < entry_slots.size(); ++k)
-                    std::memcpy(h_x_rep.data() + k * (size_t) E, gp.h_cur, (size_t) E * sizeof(float));
+                    std::memcpy(h_x_rep.data() + k * (size_t) E, hcur, (size_t) E * sizeof(float));
                 std::vector<float> h_part_cpu(entry_slots.size() * (size_t) E, 0.0f);
                 run_cpu_entries(l, entries, h_x_rep.data(), (int) entry_slots.size(), h_part_cpu.data());
                 for (size_t k = 0; k < entry_slots.size(); ++k) {
@@ -4319,7 +4419,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
                 CK(cudaStreamSynchronize(s));
                 hy::moe_sum(gp.part, 1, NU, E, gp.d_w, gp.moe, s);
             } else {
-                run_cpu_entries(l, entries, gp.h_cur, 1, gp.h_cpu_out);
+                run_cpu_entries(l, entries, hcur, 1, gp.h_cpu_out);
                 CK(cudaMemcpyAsync(gp.d_cpu_out, gp.h_cpu_out, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s));
                 hy::add(gp.moe, gp.d_cpu_out, (size_t) E, s);
             }
@@ -6584,8 +6684,11 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
 
     if (use_lane) {
         CK(cudaEventRecord(gp.ev_norm, s));
-        CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_norm, 0));
-        CK(cudaMemcpyAsync(gp.h_cur, gp.cur, (size_t) W * E * sizeof(float), cudaMemcpyDeviceToHost, gp.s_d2h));
+        if (doorbell_ != 1) {   // (ling-doorbell-144) off or check: cur rides s_d2h as before (check compares both)
+            CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_norm, 0));
+            CK(cudaMemcpyAsync(gp.h_cur, gp.cur, (size_t) W * E * sizeof(float), cudaMemcpyDeviceToHost, gp.s_d2h));
+        }
+        // (ling-doorbell-144) on: the publish kernel after the packs carries cur with them (the doorbell).
     } else {
         CK(cudaEventRecord(gp.ev_norm, s));
         CK(cudaStreamWaitEvent(gp.s_copy, gp.ev_norm, 0));
@@ -6685,10 +6788,25 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     }
     CK(cudaEventRecord(gp.ev_route, s));
 
-    CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
-    CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, (size_t) nrow * sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost,
-                       gp.s_d2h));
-    CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+    if (doorbell_ == 0) {
+        CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
+        CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, (size_t) nrow * sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost,
+                           gp.s_d2h));
+        CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+    } else {
+        // (ling-doorbell-144) The doorbell: the publish kernel writes the rows' packs and the lane's cur into the
+        // mapped pinned regions and rings the sequence number - on the compute stream's own queue.  Check mode (2)
+        // also runs the s_d2h copies.
+        k::route_db_publish_win(gp.cur, (int64_t) W * E, gp.d_route_win, nrow, gp.h_route_win_db, gp.h_cur_db,
+                                gp.d_db_seq, s);
+        CK(cudaEventRecord(gp.ev_db, s));
+        if (doorbell_ == 2) {
+            CK(cudaStreamWaitEvent(gp.s_d2h, gp.ev_route, 0));
+            CK(cudaMemcpyAsync(gp.h_route_win, gp.d_route_win, (size_t) nrow * sizeof(k::RoutePackWin), cudaMemcpyDeviceToHost,
+                               gp.s_d2h));
+            CK(cudaEventRecord(gp.ev_d2h, gp.s_d2h));
+        }
+    }
 
     if (k_gpu > 0) hy::fetch_copy(gp.fxs, l.blob, 32, s);
     if (l.n_res > 0 || k_gpu > 0) {
@@ -6704,7 +6822,20 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     }
     run_shared(s);
 
-    CK(cudaEventSynchronize(gp.ev_d2h));
+    // (ling-doorbell-144) `wait` stays comparable: off the event sync; on the CPU's poll of the doorbell's ring.
+    if (doorbell_ == 0) CK(cudaEventSynchronize(gp.ev_d2h));
+    else {
+        doorbell_wait(gp, il);
+        if (doorbell_ == 2) {   // check: both hand-offs ran; the same bytes either way
+            CK(cudaEventSynchronize(gp.ev_d2h));
+            if (std::memcmp(gp.h_route_win_db, gp.h_route_win, (size_t) nrow * sizeof(k::RoutePackWin)) != 0 ||
+                std::memcmp(gp.h_cur_db, gp.h_cur, (size_t) W * E * sizeof(float)) != 0)
+                throw std::runtime_error("ling doorbell: the check mode's two hand-offs differ (layer " +
+                                         std::to_string(il) + ")");
+        }
+    }
+    const k::RoutePackWin* packs = doorbell_ == 0 ? gp.h_route_win : gp.h_route_win_db;
+    const float* hcur = doorbell_ == 0 ? gp.h_cur : gp.h_cur_db;   // (ling-doorbell-144) the lane's cur's home
     std::vector<hy4::CpuEntry> entries;
     std::vector<int> entry_slots;
     entries.reserve((size_t) (W * NU));
@@ -6712,7 +6843,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
     // (ling-batch-144 step 1) The rows' packs in turn: a row's cell t is the step's token off + t, and its
     // entries' slots are the step's (token, pick) pairs - the lane reads h_cur at the token and part at the slot.
     for (int rr = 0; rr < nrow; ++rr) {
-        const k::RoutePackWin& rp = gp.h_route_win[rr];
+        const k::RoutePackWin& rp = packs[rr];
         const int off = rr * wrow;
         for (int t = 0; t < wrow; ++t) {
             for (int j2 = 0; j2 < NU; ++j2) {
@@ -6734,7 +6865,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
             std::vector<float> h_x_rep(entry_slots.size() * (size_t) E);
             for (size_t k = 0; k < entry_slots.size(); ++k) {
                 const int t = entry_slots[k] / NU;
-                std::memcpy(h_x_rep.data() + k * (size_t) E, gp.h_cur + (size_t) t * E, (size_t) E * sizeof(float));
+                std::memcpy(h_x_rep.data() + k * (size_t) E, hcur + (size_t) t * E, (size_t) E * sizeof(float));
             }
             std::vector<float> h_part_cpu(entry_slots.size() * (size_t) E, 0.0f);
             run_cpu_entries(l, entries, h_x_rep.data(), (int) entry_slots.size(), h_part_cpu.data());
@@ -6745,7 +6876,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
             CK(cudaStreamSynchronize(s));
             hy::moe_sum(gp.part, W, NU, E, gp.d_w, gp.moe, s);
         } else {
-            run_cpu_entries(l, entries, gp.h_cur, W, gp.h_cpu_out);
+            run_cpu_entries(l, entries, hcur, W, gp.h_cpu_out);
             CK(cudaMemcpyAsync(gp.d_cpu_out, gp.h_cpu_out, (size_t) W * E * sizeof(float), cudaMemcpyHostToDevice, s));
             hy::add(gp.moe, gp.d_cpu_out, (size_t) W * E, s);
         }
@@ -6769,7 +6900,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         uint8_t active_mask[512] = {};
         // (ling-batch-144 step 1) The rows' packs in turn (the single window's one, as before).
         for (int rr = 0; rr < nrow; ++rr) {
-            const k::RoutePackWin& rp = gp.h_route_win[rr];
+            const k::RoutePackWin& rp = packs[rr];
             for (int i = 0; i < wrow * NU; ++i) {
                 const int e = rp.ids[i];
                 l.h_score[(size_t) e] += 1.0f;

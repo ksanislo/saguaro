@@ -2219,6 +2219,7 @@ src/kernels/cuda/shared_expert.cu	SAGUARO_DEC_BATCH
 src/ling/ling_main.cu	SAGUARO_LING_READ_PIECE
 src/ling/ling_main.cu	SAGUARO_LING_RESTORE_BG
 src/ling/ling_model.cu	SAGUARO_HY4_CREW_SPIN_MS
+src/ling/ling_model.cu	SAGUARO_LING_DOORBELL
 src/ling/ling_model.cu	SAGUARO_LING_GIVE_BACK
 src/ling/ling_model.cu	SAGUARO_LING_STEP_PROFILE
 src/metal/expert_pool.cpp	SAGUARO_METAL_NO_PIN
