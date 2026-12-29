@@ -104,7 +104,9 @@ inline const char* external_refusal(const Options& o) {
     if (o.kv != 0) return "F16 rows";
     if (o.kv_streaming != 0 || o.kv_resident != 0 || o.kv_spill != 0) return "no KV streaming";
     if (o.snap_every > 0) return "no restore points";
-    if (o.vision) return "no pictures";
+    // (unit 7, hy4-pictures-144: the pack's vision tower runs under external_state - the family's describe() declares
+    //  it and bind() loads it (o.vision), the encode goes through Model::encode_image and the read's picture rows are
+    //  seated with set_images; a picture the room will not hold is refused and ends that request alone)
     return nullptr;
 }
 

@@ -9,6 +9,8 @@
 #include "hy4_pack.hpp"
 #include "hy4_scratch.hpp"
 #include "hy4_state.hpp"
+#include "hy4_vision.hpp"   // (unit 7: the tower's pure facts - vision_in_pack / vision_geometry / vision_room_max /
+                            //  vision_tokens_per_picture - that describe()'s picture fact reads)
 
 #include <algorithm>
 #include <cstdint>
@@ -320,8 +322,10 @@ struct Weights {
 
 // The card's weights as the engine's plan counts them (hy4_model.cu dense_bytes / expert_bytes): 256 bytes of rounding a
 // matrix, a trunk BF16 matrix twice (F32 on the card), 768 an expert.  The token embeddings and the n-gram table stay in
-// the file; the tower is not loaded on this path.  The MTP block (unit 6) is not here either: its room is booked by
-// mtp_room() where drafting is on, as the engine's plan books it (mtp_plan_bytes).
+// the file.  The vision tower (unit 7) is no card weight either: its weights stay in host memory (the pack's mapping)
+// and an encode copies them to the card a stage at a time - its device room is the vision loan (describe()'s
+// VisionSpec::peak_bytes), booked by the host's plan, not here.  The MTP block (unit 6) is not here either: its room is
+// booked by mtp_room() where drafting is on, as the engine's plan books it (mtp_plan_bytes).
 inline Weights weights(const ::hy4::Pack& pk) {
     const ::hy4::Geo& g = pk.g;
     Weights w;
@@ -524,6 +528,31 @@ inline ModelSpec describe(const Geometry& geo, const ModelConfig& cfg) {
         p.notes.push_back("MTP drafts: hring and the MTP block's rows " + std::to_string(per_conv >> 20) +
                           " MB a conversation at this context on card " + std::to_string(dev) +
                           ", the block's room booked on that card");
+    }
+    // (unit 7, hy4-pictures-144: the tower in the pack itself - the host's picture fact: the loan of VRAM an encode
+    // takes (the engine's tower's room, hy4_vision.hpp's vision_room_max) and the tokens-per-picture rule the
+    // picture step counts (vision_tokens_per_picture).  The tower is the pack's own (in_pack: hy4.txt's vision.*
+    // keys and the mmproj file's tensors), the family's Model encodes them (served: the engine's ::hy4::Vision
+    // behind the family's Hy4Tower), and it computes on a card (on_card: the loan is VRAM).  A pack whose tower's
+    // geometry is unexpected serves text only, saying why, by name (mm3's shape, mm3_spec.hpp).)
+    if (::hy4::vision_in_pack(geo.pack)) {
+        ::hy4::VisionGeo vg;
+        std::string verr;
+        if (::hy4::vision_geometry(geo.pack, vg, verr)) {
+            s.caps.images = true;
+            VisionSpec v;
+            v.peak_bytes = ::hy4::vision_room_max(vg);
+            v.tokens_per_picture = (int) ::hy4::vision_tokens_per_picture(vg);
+            v.served = true;   // (the engine's tower encodes: the family's Hy4Tower)
+            v.on_card = true;
+            v.in_pack = true;
+            s.vision = v;
+            p.notes.push_back("the pack's vision tower serves pictures: a picture's room " +
+                              std::to_string(v.peak_bytes >> 20) + " MB of VRAM lent while one is read, up to " +
+                              std::to_string(vg.max_pixels) + " pixels a picture");
+        } else {
+            p.notes.push_back("hy4: the pack's vision tower is not served: " + verr);
+        }
     }
     s.placement = std::move(p);
     s.must = std::move(w.must);

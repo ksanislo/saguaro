@@ -28,6 +28,9 @@ public:
     // (unit 6) the MTP drafter (null where drafting is off: --draft 0, or the pack carries no block the gate
     // accepts - the placement's note says why).  Valid after bind(), owned by the model.
     spec::ModelDrafter* drafter() override;
+    // (unit 7) the picture seat: the engine's vision tower behind the runtime's vision::Tower (null where the pack
+    // carries no tower or it did not load - the host serves text only).  Valid after bind(), owned by the model.
+    saguaro::model::vision::Tower* tower() override;
     // (unit 6) returns once nothing of the conversation's state is still being written (the engine's settle: every
     // GPU's stream) - before the host moves, copies or frees it.
     void settle(uint64_t conv) override;
