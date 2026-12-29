@@ -136,9 +136,12 @@ inline const ::mm3::Tensor* head_tensor(const Shape& s) {
     return s.pk.get(s.gguf ? "language_model.lm_head.weight" : "language_model.lm_head.trellis");
 }
 
+// (split-free-room-145 step 1, REPORT-int-review4-144's L1) The card's room the split prices: the measured free
+// bytes when known, else the total (exec::plan_room_bytes) - a card with a desktop on it gets the share its
+// free room holds, not its total.  The fixed split in the config still wins; equal free room keeps today's split.
 inline uint64_t card_vram(const ModelConfig& cfg, int dev) {
     for (const exec::DeviceFact& d : cfg.topology.devices)
-        if (d.id == dev) return d.vram_bytes;
+        if (d.id == dev) return exec::plan_room_bytes(d);
     return 0;
 }
 

@@ -34,6 +34,15 @@ struct DeviceFact {
     uint64_t vram_free_bytes = 0;
 };
 
+/// The card's room as the plan prices it (split-free-room-145, REPORT-int-review4-144's L1): the measured free
+/// bytes when known, else the total (0: neither known).  The figure the plan's capacity is (host_plan.hpp's
+/// card_facts); a family that splits its layers over the cards prices each card's share off this, not the total -
+/// a desktop's 1-2 GiB is not the family's to book.  The same shape ling (ling_spec.hpp:608), ds4
+/// (ds4_pack.hpp:398) and glm (glm_pack.hpp:323,417) already use for their buffers.
+inline uint64_t plan_room_bytes(const DeviceFact& d) {
+    return d.vram_free_bytes ? d.vram_free_bytes : d.vram_bytes;
+}
+
 /// The link matrix, as measured (probed at load, or the driver's own figures).  Both matrices are indexed
 /// by DEVICE ID (DeviceFact::id): row a, column b is the link a -> b; an absent pair reads 0.
 /// - `p2p_gbs[a][b]`: the device a -> b peer bandwidth in GB/s (cudaDeviceCanAccessPeer + the timed copy, or

@@ -433,6 +433,116 @@ static void ep_pairs() {
           need(p, c, 3) / 1e6);
 }
 
+// (split-free-room-145 step 2) The placement prices each card at its measured free room (NcCard's room ->
+// exec::plan_room_bytes).  Cards with EQUAL free room keep exactly today's split: the cut - the layer split's, the
+// tp-stages', and the EP part's - with the free figure set equal to the total is the cut with the free figure
+// unknown (0 - the total stands, today's path).  Pinned at 1, 2 and 4 cards for the layer split, at 4 for the
+// tp-stages cut and the EP part; where the layer split answers, the blocks are covered and rise, so the pin is not
+// vacuous.
+static void free_room_split() {
+    NcCosts c = nano();
+    loader::Geometry g;
+    g.dim = 3072;
+    g.n_stream = 3;
+    g.n_experts = 512;
+
+    auto topo_free = [&](int n, uint64_t gib, uint64_t free_bytes) {
+        ex::TopologyFacts t;
+        for (int i = 0; i < n; ++i) {
+            ex::DeviceFact d = card(i, "Tesla T4", gib, i / 2, 7, 5);
+            d.vram_free_bytes = free_bytes;
+            t.devices.push_back(d);
+        }
+        return t;
+    };
+
+    // ---- the layer split's cut (place -> cut_by_bytes over the cards' rooms)
+    for (int n : {1, 2, 4}) {
+        std::vector<int> devs;
+        for (int i = 0; i < n; ++i) devs.push_back(i);
+        NcPlacement pf, pt;
+        const std::string wf = place(c, row_plan(NcLayout::layer_split, devs), topo_free(n, 15, 15ull << 30),
+                                     NcPlaceOpts{}, &pf);
+        const std::string wt = place(c, row_plan(NcLayout::layer_split, devs), topo_free(n, 15, 0), NcPlaceOpts{}, &pt);
+        CHECK(wf == wt, "nemochonk: equal free room keeps today's split (the refusal, if any): %s / %s", wf.c_str(),
+              wt.c_str());
+        CHECK(pf.n() == pt.n(), "nemochonk: equal free room keeps today's split (the stages)");
+        bool same = pf.n() == pt.n();
+        for (int s = 0; same && s < pf.n(); ++s)
+            same = pf.stages[(size_t) s].b0 == pt.stages[(size_t) s].b0 && pf.stages[(size_t) s].b1 == pt.stages[(size_t) s].b1;
+        CHECK(same, "nemochonk: equal free room keeps today's split (the block ranges)");
+        if (pf.n() == n) {   // (where the split answers: every card a block, the ranges cover the trunk and rise)
+            CHECK(pf.stages.front().b0 == 0 && pf.stages.back().b1 == c.n_trunk, "nemochonk: the split covers the trunk");
+            bool rises = true;
+            for (int s = 1; s < pf.n(); ++s)
+                rises = rises && pf.stages[(size_t) s].b0 == pf.stages[(size_t) (s - 1)].b1 &&
+                        pf.stages[(size_t) s].b1 > pf.stages[(size_t) (s - 1)].b0;
+            CHECK(rises, "nemochonk: the cut rises, every card a block");
+        }
+    }
+
+    // ---- the tp-stages cut (place_tp: each pair stage's room the least of its members')
+    {
+        ex::TopologyFacts tf = mangonel(), tt = mangonel();
+        for (auto& d : tf.devices) d.vram_free_bytes = d.vram_bytes;   // (free == total; tt keeps free 0)
+        NcPlacement pf, pt;
+        const std::string wf = place(c, row_plan(NcLayout::tp_stages, {0, 1, 2, 3}), tf, NcPlaceOpts{}, &pf);
+        const std::string wt = place(c, row_plan(NcLayout::tp_stages, {0, 1, 2, 3}), tt, NcPlaceOpts{}, &pt);
+        CHECK(wf.empty() && wf == wt, "nemochonk: tp-stages answers on equal free room: %s", wf.c_str());
+        bool same = pf.n() == pt.n();
+        for (int s = 0; same && s < pf.n(); ++s)
+            same = pf.stages[(size_t) s].b0 == pt.stages[(size_t) s].b0 && pf.stages[(size_t) s].b1 == pt.stages[(size_t) s].b1;
+        CHECK(same && pf.n() == 2, "nemochonk: tp-stages equal free room keeps today's cut");
+    }
+
+    // ---- the EP part (ep_parts' over() prices each card's room; place_config's layer split under EP)
+    {
+        c.ep = c.pair_split = true;
+        std::vector<uint64_t> bal((size_t) c.n_trunk + 1, 50ull << 20);
+        auto cfg_free = [&](bool known) {
+            saguaro::model::ModelConfig cfg;
+            ex::TopologyFacts t = mangonel();
+            for (auto& d : t.devices) d.vram_free_bytes = known ? d.vram_bytes : 0;
+            cfg.topology = t;
+            for (const ex::DeviceFact& d : t.devices) cfg.devices.push_back(d.id);
+            cfg.layout = "layer-split";
+            return cfg;
+        };
+        NcPlacement pf, pt;
+        const std::string wf = place_config(cfg_free(true), c, g, &pf, bal);
+        const std::string wt = place_config(cfg_free(false), c, g, &pt, bal);
+        CHECK(wf.empty() && wf == wt, "nemochonk: EP answers on equal free room: %s", wf.c_str());
+        bool same = pf.n() == pt.n();
+        for (int s = 0; same && s < pf.n(); ++s)
+            same = pf.stages[(size_t) s].ep_frac == pt.stages[(size_t) s].ep_frac;
+        CHECK(same && pf.n() == 4, "nemochonk: equal free room keeps today's EP part");
+    }
+}
+
+// (split-free-room-145 step 3) L1's failing case: A 16 GiB total / 2 free beside B 16/16.  The layer split prices A
+// at its 2 GiB free, so A's share is far below the half the totals give - the over-committed 50/50 the plan's
+// free-priced per-card check refused is gone.
+static void free_room_failing_case() {
+    NcCosts c = nano();
+    ex::TopologyFacts t;
+    ex::DeviceFact a = card(0, "Tesla T4", 16, 0, 7, 5);
+    ex::DeviceFact b = card(1, "Tesla T4", 16, 1, 7, 5);
+    a.vram_free_bytes = 2ull << 30;
+    b.vram_free_bytes = 16ull << 30;
+    t.devices = {a, b};
+    NcPlacement p;
+    const std::string why = place(c, row_plan(NcLayout::layer_split, {0, 1}), t, NcPlaceOpts{}, &p);
+    CHECK(why.empty() && p.n() == 2, "nemochonk failing case: %s", why.c_str());
+    if (p.n() == 2) {
+        const int a_blocks = p.stages[0].b1 - p.stages[0].b0;
+        const int b_blocks = p.stages[1].b1 - p.stages[1].b0;
+        std::printf("nemochonk failing case: A %d blocks / B %d blocks\n", a_blocks, b_blocks);
+        CHECK(a_blocks > 0 && b_blocks > 0, "nemochonk failing case: every card a block");
+        CHECK(a_blocks < b_blocks, "nemochonk failing case: A's share is smaller - priced by the free room");
+        CHECK(2 * a_blocks < c.n_trunk, "nemochonk failing case: A gets less than half");
+    }
+}
+
 // price()'s split groups as bind cuts them: the tiny pack's block 0 projections retyped Q8_0 split, the other
 // blocks' (BF16: bind keeps them whole) not; the far rows' bytes are each weight's rows past out / 2
 static void split_prices() {
@@ -744,6 +854,8 @@ int main() {
         pair_split();
         split_prices();
         ep_pairs();
+        free_room_split();
+        free_room_failing_case();
         tp_rows();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());

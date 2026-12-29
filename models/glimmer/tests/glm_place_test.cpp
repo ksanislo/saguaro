@@ -313,6 +313,67 @@ int main() {
               (long long) g256);
     }
 
+    // ---- split-free-room-145 step 2: the layer split prices each card at its measured free room; cards with
+    // EQUAL free room keep exactly today's split (the cut with free == total is the cut with free unknown, the
+    // total-standing path).  Pinned at 1, 2 and 4 cards, the even split named so the pin is not vacuous.
+    {
+        const uint64_t vram = 16 * GiB;
+        auto topo_free = [&](int n, uint64_t free_bytes) {
+            ex::TopologyFacts t;
+            for (int i = 0; i < n; ++i) {
+                ex::DeviceFact d = card(i, "Tesla T4", vram, i / 2);
+                d.vram_free_bytes = free_bytes;
+                t.devices.push_back(d);
+            }
+            return t;
+        };
+        for (int n : {1, 2, 4}) {
+            const sg::GlmLayoutRow row{"test-split", "any", sg::GlmLayout::layer_split, 1, n, 0.0, false, false, ""};
+            const ex::Plan pf = sg::row_plan(row, topo_free(n, vram), g);   // (free == total)
+            const ex::Plan pt = sg::row_plan(row, topo_free(n, 0), g);      // (free unknown: the total stands)
+            bool same = pf.stages.size() == pt.stages.size();
+            for (size_t i = 0; same && i < pf.stages.size(); ++i)
+                same = pf.stages[i].layer_begin == pt.stages[i].layer_begin && pf.stages[i].layer_end == pt.stages[i].layer_end;
+            CHECK(same, "glimmer: equal free room keeps today's split");
+            if (n == 1)
+                CHECK(pf.stages.size() == 1 && pf.stages[0].layer_begin == 0 && pf.stages[0].layer_end == 52,
+                      "glimmer: one card holds all 52 layers");
+            if (n == 2)
+                CHECK(pf.stages.size() == 2 && pf.stages[0].layer_end == 26 && pf.stages[1].layer_begin == 26 &&
+                          pf.stages[1].layer_end == 52,
+                      "glimmer: two cards split 26 / 26");
+            if (n == 4)
+                CHECK(pf.stages.size() == 4 && pf.stages[0].layer_end == 13 && pf.stages[1].layer_end == 26 &&
+                          pf.stages[2].layer_end == 39 && pf.stages[3].layer_end == 52,
+                      "glimmer: four cards split 13 / 13 / 13 / 13");
+        }
+    }
+
+    // ---- split-free-room-145 step 3: L1's failing case - A 16 GiB total / 2 free beside B 16/16.  The layer
+    // split prices A at its 2 GiB free, so A's share is far below the half the totals give (the 52 layers cut 5 / 47,
+    // not 26 / 26): the over-committed 50/50 the plan's free-priced per-card check refused is gone.
+    {
+        auto topo_fail = [] {
+            ex::TopologyFacts t;
+            ex::DeviceFact a = card(0, "Tesla T4", 16 * GiB, 0), b = card(1, "Tesla T4", 16 * GiB, 1);
+            a.vram_free_bytes = 2 * GiB;
+            b.vram_free_bytes = 16 * GiB;
+            t.devices = {a, b};
+            return t;
+        };
+        const sg::GlmLayoutRow row{"test-fail", "any", sg::GlmLayout::layer_split, 1, 2, 0.0, false, false, ""};
+        const ex::Plan p = sg::row_plan(row, topo_fail(), g);
+        CHECK(p.stages.size() == 2, "glimmer failing case: two stages");
+        if (p.stages.size() == 2) {
+            const int a_layers = p.stages[0].layer_end - p.stages[0].layer_begin;
+            const int b_layers = p.stages[1].layer_end - p.stages[1].layer_begin;
+            std::printf("glimmer failing case: A %d layers / B %d layers\n", (int) a_layers, (int) b_layers);
+            CHECK(a_layers > 0 && b_layers > 0, "glimmer failing case: every card holds a layer");
+            CHECK(a_layers < b_layers, "glimmer failing case: A's share is smaller - priced by the free room");
+            CHECK(2 * a_layers < 52, "glimmer failing case: A gets less than half (the totals' 26 / 26 is gone)");
+        }
+    }
+
     std::printf("glm_place_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

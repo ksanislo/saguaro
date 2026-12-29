@@ -322,9 +322,11 @@ inline exec::Plan row_plan(const GlmLayoutRow& row, const exec::TopologyFacts& t
     }
     std::vector<int> devs;
     std::vector<uint64_t> vram;
+    // (split-free-room-145 step 1, REPORT-int-review4-144's L1) The layer split prices each card at its measured
+    // free room when known, else its total (exec::plan_room_bytes); a row's fixed cut still wins.
     for (int i = 0; i < row.cards; ++i) {
         devs.push_back(topo.devices[(size_t) i].id);
-        vram.push_back(topo.devices[(size_t) i].vram_bytes);
+        vram.push_back(exec::plan_room_bytes(topo.devices[(size_t) i]));
     }
     auto stage = [&](std::vector<int> d, int lb, int le, int tp) {
         exec::StagePlan s;
@@ -364,7 +366,7 @@ inline exec::Plan row_plan(const GlmLayoutRow& row, const exec::TopologyFacts& t
                     w.push_back(0);
                 }
                 groups[k].push_back(d.id);
-                w[k] += d.vram_bytes;
+                w[k] += exec::plan_room_bytes(d);   // (split-free-room-145: the free room, not the total)
             }
             // unplaced cards (one NUMA key) fall back to consecutive groups of tp
             if (groups.size() == 1 && row.cards > row.tp) {

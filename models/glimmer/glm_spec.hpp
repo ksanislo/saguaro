@@ -448,7 +448,7 @@ inline std::string place_config(const ModelConfig& cfg, const gl::Pack& pack, bo
         for (const exec::StagePlan& st : plan.stages)
             for (const int dev : st.devs)
                 for (const exec::DeviceFact& f : topo.devices)
-                    if (f.id == dev) vram.push_back(f.vram_bytes);
+                    if (f.id == dev) vram.push_back(exec::plan_room_bytes(f));   // (split-free-room-145: the free room)
         plan = split_by_time(g, plan, o, GlmTypes{q, q, q, q, q, q}, (uint64_t) std::max<int64_t>(0, ls.drafter_total), vram);
     }
     if (plan.stages.empty())

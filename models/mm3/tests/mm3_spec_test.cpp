@@ -404,6 +404,108 @@ static void test_take() {
 }
 
 // A bad layer behind good ones is found before any layer is written (Model::set_host_kv asks this first).
+// (split-free-room-145 step 2) The split prices each card at its measured free room (card_vram -> exec::plan_room_bytes).
+// Cards with EQUAL free room keep exactly today's split: stages_of with the free figure set equal to the total gives
+// the same stages (or the same refusal) as with the free figure unknown (0 - the total stands, today's path).  Pinned
+// at 1, 2 and 4 cards; where the split answers, the layers are covered and rise, so the pin is not vacuous.
+static void test_free_room_split(const std::string& pack) {
+    std::string err;
+    const auto sh = fam::read_shape(pack, err);
+    CHECK(sh != nullptr);   // (the split test reads the pack)
+    if (!sh) return;
+    for (int n : {1, 2, 4}) {
+        auto build = [&](uint64_t free_bytes) {
+            sm::ModelConfig c;
+            c.pack = pack;
+            c.max_context = 8192;
+            c.parallel = 2;
+            for (int i = 0; i < n; ++i) {
+                c.devices.push_back(i);
+                saguaro::exec::DeviceFact f;
+                f.id = i;
+                f.vram_bytes = 16ull << 30;
+                f.vram_free_bytes = free_bytes;
+                f.numa_node = i / 2;
+                c.topology.devices.push_back(f);
+            }
+            return c;
+        };
+        std::string why_f, why_t;
+        const std::vector<fam::Stage> sf = fam::stages_of(*sh, build(16ull << 30), 8192, why_f);
+        const std::vector<fam::Stage> st = fam::stages_of(*sh, build(0), 8192, why_t);
+        CHECK(why_f == why_t);   // (equal free room keeps today's split: the refusal, if any)
+        CHECK(sf.size() == st.size());   // (... the stages)
+        bool same = sf.size() == st.size();
+        for (size_t i = 0; same && i < sf.size(); ++i)
+            same = sf[i].dev == st[i].dev && sf[i].begin == st[i].begin && sf[i].end == st[i].end;
+        CHECK(same);   // (... the layer ranges)
+        if (!sf.empty()) {   // (where the split answers: every card a layer, the ranges cover 0..kLayers and rise)
+            CHECK(sf.size() == (size_t) n);
+            bool covers = sf.front().begin == 0 && sf.back().end == kLayers;
+            for (size_t i = 1; i < sf.size(); ++i)
+                covers = covers && sf[i].begin == sf[i - 1].end && sf[i].end > sf[i].begin;
+            CHECK(covers);
+        }
+    }
+}
+
+// (split-free-room-145 step 3) L1's failing case: two cards, A 16 GiB total / 2 free, B 16/16.  Before, the split
+// was balanced by the totals (50/50) and the plan's per-card check - which prices a card at its FREE room - refused
+// A's half as SHORT although a free-priced split would have fit.  Now the split prices A at its 2 GiB free and gives
+// it a smaller share, so the case is plannable and loadable on paper: the placement's per-card weights fit the cards'
+// free room, and card_demand + mem::plan over the free room answer valid.
+static void test_free_room_failing_case(const std::string& pack) {
+    std::string err;
+    const auto sh = fam::read_shape(pack, err);
+    CHECK(sh != nullptr);
+    if (!sh) return;
+    sm::ModelConfig c;
+    c.pack = pack;
+    c.max_context = 8192;
+    c.parallel = 2;
+    for (int i = 0; i < 2; ++i) {
+        c.devices.push_back(i);
+        saguaro::exec::DeviceFact f;
+        f.id = i;
+        f.vram_bytes = 16ull << 30;
+        f.vram_free_bytes = i == 0 ? (2ull << 30) : (16ull << 30);   // (A: 2 free, B: 16 free)
+        f.numa_node = 0;
+        c.topology.devices.push_back(f);
+    }
+    const sm::ModelSpec s = fam::describe_family(c);
+    CHECK(s.placement && s.placement->devices.size() == 2);
+    if (!s.placement || s.placement->devices.size() != 2) return;
+    const auto& d = s.placement->devices;
+    const int a_layers = d[0].layers.end - d[0].layers.begin;
+    const int b_layers = d[1].layers.end - d[1].layers.begin;
+    std::printf("mm3 failing case: A %d layers / B %d layers, A must %llu B must %llu\n", a_layers, b_layers,
+                (unsigned long long) d[0].weight_bytes, (unsigned long long) d[1].weight_bytes);
+    CHECK(a_layers > 0 && b_layers > 0);
+    CHECK(a_layers < b_layers);            // (A's share is smaller - the split is priced by the free room)
+    CHECK(2 * a_layers < kLayers);         // (... less than half of the 6: not the total-balanced 3 / 3)
+    CHECK(d[0].weight_bytes <= (2ull << 30) && d[1].weight_bytes <= (16ull << 30));   // (the weights fit the free room)
+    mem::ModelDemand dem;
+    const std::string why = saguaro::app::card_demand(s, {0, 1}, 2, 1, &dem, 8192, 0);
+    CHECK(why.empty());
+    mem::MachineFacts facts;
+    for (int i = 0; i < 2; ++i) {
+        mem::DeviceFact df;
+        df.vram_bytes = i == 0 ? (2ull << 30) : (16ull << 30);   // (the plan's capacity is the free room)
+        facts.devices.push_back(df);
+    }
+    facts.ram_bytes = 64ull << 30;
+    mem::PlanConfig pc;
+    pc.parallel = 2;
+    pc.max_context = 8192;
+    const mem::PlanResult r = mem::plan(facts, dem, pc);
+    std::printf("mm3 failing case plan: valid %d, dev0 must %llu ok %d, dev1 must %llu ok %d\n", (int) r.valid,
+                (unsigned long long)(r.devices.empty() ? 0 : r.devices[0].must), (int)(r.devices.empty() ? 0 : r.devices[0].ok),
+                (unsigned long long)(r.devices.size() < 2 ? 0 : r.devices[1].must), (int)(r.devices.size() < 2 ? 0 : r.devices[1].ok));
+    CHECK(r.valid);
+    CHECK(r.devices.size() == 2 && r.devices[0].ok && r.devices[1].ok);
+    CHECK(r.devices[0].must < r.devices[1].must);   // (A's must is smaller - the split gave it less)
+}
+
 static void test_host_kv_fault() {
     uint8_t b[4];
     uint16_t ic[1];
@@ -875,6 +977,8 @@ int main() {
     const std::string pack = write_pack(dir / "pack"), broken = write_pack(dir / "short", true);
     test_declaration(pack);
     test_placement(pack);
+    test_free_room_split(pack);
+    test_free_room_failing_case(pack);
     test_refusals(pack, broken);
     test_caches(pack);
     test_window(pack);
