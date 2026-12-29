@@ -10,11 +10,16 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 #if !defined(_WIN32)
+#include <cctype>
+#include <cerrno>
+#include <csignal>
 #include <unistd.h>
 #endif
 
@@ -31,6 +36,31 @@ int failures = 0;
             ++failures;                                                      \
         }                                                                    \
     } while (0)
+
+std::string g_temp_file;   // (the file atexit removes: a capturing lambda cannot become a void(*)())
+// The run's temp file lives in the system's temp dir (TMPDIR), carries this run's pid, and is removed when the
+// block ends (EXPECT only counts, so the block's own remove always runs); a run killed before that leaves the
+// file for the next run's sweep below: the same name prefix, the pid in it gone (kill(pid, 0)'s answer, as
+// engines/qfn/metal's window.cpp asks).  A running twin's pid is alive: never another's.
+#ifndef _WIN32
+void sweep_stale_temp_files(const std::string& prefix) {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind(prefix, 0) != 0) continue;
+        const std::string rest = name.substr(prefix.size());
+        size_t i = 0;
+        while (i < rest.size() && std::isdigit(static_cast<unsigned char>(rest[i]))) ++i;
+        if (i == 0) continue;
+        const long pid = std::strtol(rest.substr(0, i).c_str(), nullptr, 10);
+        if (pid <= 0) continue;
+        if (pid != (long) ::getpid() && (kill((pid_t) pid, 0) == 0 || errno == EPERM)) continue;
+        std::filesystem::remove(e.path(), ec);
+    }
+}
+#else
+inline void sweep_stale_temp_files(const std::string&) {}   // (no cheap pid answer here: a killed run's file stays)
+#endif
 
 std::atomic<int> copies{0}, last_dev{-1};
 bool fake_copy(int dev, void* dst, const void* src, size_t n) {
@@ -325,10 +355,16 @@ void compact_rows_jobs() {
 #if !defined(_WIN32)
     {   // (a buffered read of a file at an offset: its bytes at dst + off % kDirectAlign, compacted there; the lead
         //  before them untouched; a keep copy the read's bytes as read, before the compaction)
-        char path[] = "/tmp/ds4_pool_test_XXXXXX";
-        const int fd = mkstemp(path);
+        const std::string tmpl = (std::filesystem::temp_directory_path() /
+                                  ("ds4_pool_test-" + std::to_string((long) ::getpid()) + "-XXXXXX")).string();
+        std::vector<char> path_buf(tmpl.begin(), tmpl.end());
+        path_buf.push_back('\0');
+        const int fd = mkstemp(path_buf.data());
         EXPECT(fd >= 0);
         if (fd < 0) return;
+        const std::string path = path_buf.data();
+        g_temp_file = path;
+        std::atexit([] { unlink(g_temp_file.c_str()); });
         const uint64_t at = 3 * 4096 + 100, lead = at % maya::ds4::os::kDirectAlign;
         std::vector<uint8_t> file(at + n, 0x11);
         std::memcpy(file.data() + at, src.data(), n);
@@ -353,7 +389,7 @@ void compact_rows_jobs() {
         for (uint64_t i = 0; i < lead; ++i) lead_ok = lead_ok && dst[i] == 0x5A;
         EXPECT(lead_ok && keep == src);
         maya::ds4::os::close_fd(f);
-        std::remove(path);
+        std::remove(path.c_str());
     }
 #endif
 }
@@ -406,6 +442,7 @@ void pool_run_callers(int rounds) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    sweep_stale_temp_files("ds4_pool_test-");
     device_copy_ok();
     device_copy_fails();
     memory_copy_unchanged();

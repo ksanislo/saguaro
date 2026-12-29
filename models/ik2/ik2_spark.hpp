@@ -27,6 +27,8 @@ public:
     // most (run_window refuses a wider step), so the most is the window's - the two are the same 7, and the window's
     // is the one that must hold (a suffix drafter's wider reach would drive decode() into a refusal mid-answer).
     int max_drafts() const override { return ::ik2::host::kWindowMax - 1; }
+    // Measured on a T4: always 7 took 62-88 ms a step against ~25 for one token, 23-35 tok/s with ~1.3 drafts kept.
+    bool width_by_cost() const override { return true; }
 
     // The host's loop thread only (the model's other calls are; ik2 keeps one lane).
     Status propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) override {

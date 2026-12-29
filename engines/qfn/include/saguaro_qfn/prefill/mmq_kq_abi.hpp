@@ -3,7 +3,8 @@
 // meaning changes; the argument block (ggml's mmq_args) is checked by its size.
 #pragma once
 
-#define STRATA_KQ_ABI_VERSION 2   // 2: saguaro_kq_tab_run's "not covered" is -2 (was 1 == cudaErrorInvalidValue)
+#define STRATA_KQ_ABI_VERSION 3   // 2: saguaro_kq_tab_run's "not covered" is -2 (was 1 == cudaErrorInvalidValue)
+                                  // 3: saguaro_kq_sm61_run, which takes a strata::prefill::mmq::Product
 
 #if defined(_WIN32)
 #define STRATA_KQ_LIB_NAME "saguaro_kq.dll"
@@ -22,6 +23,9 @@ extern "C" {
 typedef int (*saguaro_kq_abi_fn)();
 typedef int (*saguaro_kq_init_fn)(int device);
 typedef int (*saguaro_kq_run_fn)(int device, int ggml_type, const void* mmq_args, void* stream);
+// one product (a strata::prefill::mmq::Product that sm61::pick accepted) on the P40's own kernels: the codes of
+// saguaro_kq_run_fn
+typedef int (*saguaro_kq_sm61_run_fn)(int device, const void* product, void* stream);
 // saguaro_kq_tab: saguaro_kq_tab_abi / saguaro_kq_tab_init (as above), whether a type has an instance (1/0), and one
 // product with expert z's matrix at ptrs[z] (16 pointers): 0 = launched, -2 = not covered (rows % 128), -1 = no
 // instance for the type (or no such device), > 0 = the cudaError_t of the launch (disjoint from the other codes)
@@ -30,6 +34,9 @@ typedef int (*saguaro_kq_tab_run_fn)(int device, int ggml_type, const void* mmq_
 }
 
 // the engine's side (src/prefill/mmq_kq_loader.cpp)
+namespace strata::prefill::mmq {
+struct Product;
+}
 namespace strata::prefill::mmq::kq {
 /// SAGUARO_MMQ_KQ=1: the K-quant experts' prompt products through MMQ (opt-in: other rounding than the FP16 path).
 bool wanted();
@@ -37,6 +44,8 @@ bool wanted();
 bool available();
 /// One product on the current GPU: 0 = launched, else an error (-1: no library or not this type).
 int run(int ggml_type, const void* mmq_args, void* stream);
+/// The setting sm61_prompt_mmq: one product on the P40's own kernels, on the current GPU: 0 = launched, else an error.
+int sm61_run(const Product& product, void* stream);
 /// sizeof(mmq_args) on the engine's side (moe_mmq.cu), checked against the library's.
 int abi_args_size();
 /// SAGUARO_MMQ_DIRECT=1: whether saguaro_kq_tab (opened with saguaro_kq, when available()) has a pointer-table

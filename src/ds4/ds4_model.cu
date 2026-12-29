@@ -4585,9 +4585,13 @@ struct Model::Impl {
         if (lt_store == nullptr) lt_store = std::getenv("SAGUARO_DS4_LT_STORE");
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "SAGUARO_DS4_LT_STORE");
         g.from(pk);
-        if (o.host_state && (g.ernie || o.gpus.size() != 1 || o.dspark)) {
+        // (DS4_HOST_DRAFT, unit 4) the caller's state now covers the DSpark drafter too: its blocks' window rings
+        // ride in HostState::dwin (the host's `drafter_rings` part), seq_attach points them, and the blocks'
+        // experts stay whole (el_layers_ok skips them).  ERNIE-5.5's MLA caches and more than one GPU are still
+        // refused by name.  Without the caller's state (the old program) this branch never runs.
+        if (o.host_state && (g.ernie || o.gpus.size() != 1)) {
             err = g.ernie ? "the caller's state: ERNIE-5.5's MLA caches are not covered"
-                          : "the caller's state: one GPU and no DSpark drafter so far";
+                          : "the caller's state: one GPU so far";
             return false;
         }
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
@@ -12758,6 +12762,11 @@ struct Model::Impl {
         h.ckv_row = ckv_rb(), h.ik_row = ik_rb();
         for (const Src& s : srcs) h.sources.push_back({s.layer, s.ratio, !s.ik.empty() && s.ik[0] != nullptr});
         h.tail = std::max(0, pk.eg_ngram - 1);
+        // (DS4_HOST_DRAFT, unit 4) the DSpark blocks' rings: one window ring a block (g.win rows of win_rb(),
+        // as a trunk layer's), carried in HostState::dwin.  0 where no blocks are loaded (Options::dspark off,
+        // or a pack without them), so the host's layout and this agree without the drafter.
+        h.drafter_rings = g.n_mtp;
+        h.drafter_ring_bytes = g.n_mtp > 0 ? (size_t) g.win * win_rb() : 0;
         return h;
     }
     Model::HostUse host_use() const {
@@ -12770,12 +12779,16 @@ struct Model::Impl {
     }
     bool seq_attach(int s, const HostState& h, int64_t at, const int32_t* tail, int n, std::string& err) {
         const HostLayout lay = host_layout();
-        bool ok = o.host_state && s >= 0 && s < (int) sqs.size() && L.size() == (size_t) g.nl && h.win.size() == L.size() &&
-                  h.c_kv.size() == L.size() && h.c_score.size() == L.size() && h.ckv.size() == srcs.size() &&
-                  h.ik.size() == srcs.size() && at >= 0 && at <= o.max_context &&
-                  n >= (int) std::min<int64_t>(lay.tail, at);
-        for (size_t i = 0; ok && i < L.size(); ++i)
+        const size_t nl = (size_t) g.nl;                 // trunk layers; [nl, L.size()) are the DSpark blocks
+        const size_t nmtp = (size_t) lay.drafter_rings;  // (unit 4) the blocks' rings, carried in h.dwin
+        bool ok = o.host_state && s >= 0 && s < (int) sqs.size() && L.size() == nl + nmtp &&
+                  h.win.size() == nl && h.c_kv.size() == nl && h.c_score.size() == nl &&
+                  h.ckv.size() == srcs.size() && h.ik.size() == srcs.size() && h.dwin.size() == nmtp &&
+                  at >= 0 && at <= o.max_context && n >= (int) std::min<int64_t>(lay.tail, at);
+        for (size_t i = 0; ok && i < nl; ++i)
             ok = h.win[i] != nullptr && (lay.comp_bytes[i] == 0 || (h.c_kv[i] != nullptr && h.c_score[i] != nullptr));
+        for (size_t i = 0; ok && i < nmtp; ++i)   // (unit 4) the blocks' rings: a window ring each, no compressor
+            ok = h.dwin[i] != nullptr;
         for (size_t j = 0; ok && j < srcs.size(); ++j)
             ok = h.ckv[j] != nullptr && (!lay.sources[j].ik || h.ik[j] != nullptr);
         if (!ok) {
@@ -12785,12 +12798,14 @@ struct Model::Impl {
         }
         seq_park();
         SeqState& q = sqs[(size_t) s];
-        for (size_t i = 0; i < L.size(); ++i) {   // (one GPU: a member a layer)
+        for (size_t i = 0; i < nl; ++i) {   // (one GPU: a member a layer) the trunk's rings and compressors
             const size_t k = (size_t) sq_base[i];
             q.win[k] = h.win[i];
             q.c_kv[k] = lay.comp_bytes[i] ? h.c_kv[i] : nullptr;
             q.c_score[k] = lay.comp_bytes[i] ? h.c_score[i] : nullptr;
         }
+        for (size_t i = 0; i < nmtp; ++i)   // (unit 4) the DSpark blocks' rings, from the host's drafter_rings part
+            q.win[(size_t) sq_base[nl + i]] = h.dwin[i];
         for (size_t j = 0; j < srcs.size(); ++j) {
             q.ckv[j][0] = h.ckv[j];
             q.ik[j][0] = lay.sources[j].ik ? h.ik[j] : nullptr;
@@ -29754,6 +29769,42 @@ struct Model::Impl {
         q.ctoks.resize((size_t) q.pos);
         q.slot_held = false;
     }
+    // (DS4_HOST_DRAFT, unit 4) Commit the verify window step_multi_spec ran for window i: the host sampled and
+    // accepted from the window's logits itself (widths, sampling and acceptance are the host's), so this is
+    // verify_multi's rollback_run and drafter seeding without its verdict - the first `kept` rows (1 .. r.n) are
+    // the conversation's state, the rest undone, and the DSpark blocks' rings seeded with the kept rows' taps
+    // (the forward that just ran left them), so the next propose() drafts from what the host kept.  Parked and
+    // pointed exactly as verify_multi is, one window at a time.
+    bool spec_commit(int i, int kept, std::string& err) {
+        if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
+            err = "spec_commit: no verify window " + std::to_string(i);
+            return false;
+        }
+        MRun& r = mruns[(size_t) i];
+        if (kept < 1 || kept > r.n) {
+            err = "spec_commit: " + std::to_string(kept) + " kept for a window of " + std::to_string(r.n) + " rows";
+            return false;
+        }
+        r.open = false;
+        const int n = r.n - 1, m = kept - 1;
+        seq_park();
+        rollback_run(i, kept);
+        bool ok = true;
+        if (g.n_mtp > 0) {
+            seq_point(r.seq, true);
+            ok = seed_drafter(r.p0, kept, r.r0, err);
+            seq_point(sq_bound, true);
+        }
+        seq_unpark();
+        if (!ok) return false;
+        st.drafts_offered += n;
+        st.drafts_accepted += m;
+        for (int k = 0; k < n && k <= m && k < 8; ++k) {
+            ++st.draft_reached[k];
+            if (k < m) ++st.draft_kept[k];
+        }
+        return true;
+    }
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
         if (row < 0 || row >= (int) mrows.size() || row >= n_logits) return -1;
         Dev& d = devs[(size_t) head_dev];
@@ -30261,6 +30312,7 @@ int Model::sample_multi(int row, float t, float tp, int tk, float mp, uint64_t s
 bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
     return p_->step_runs(seqs, toks, lens, n, true, err);
 }
+bool Model::spec_commit(int i, int kept, std::string& err) { return p_->spec_commit(i, kept, err); }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
 bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err) {
     return p_->pipe_submit(slot, seqs, tokens, n, err);

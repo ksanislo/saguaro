@@ -1070,7 +1070,7 @@ __global__ void __launch_bounds__(512)
             const int i = tid * n_used + j;
             const int e = ent[i];
             const bool res = fl.slot[e] >= 0;
-            const bool mine = res || k_gpu < 0 || g < k_gpu;
+            const bool mine = res || k_gpu < 0 || (g < k_gpu && fl.hptr[e] != 0ull);   // (not pinned: the lane's)
             if (!res && mine) ++g;
             fs.who[i] = mine ? 0 : 1;
             if (mine) gpu_e[e] = 1;

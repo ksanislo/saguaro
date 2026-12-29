@@ -41,6 +41,7 @@ public:
             // The conversation's text only grows within an answer and across its answers (the store's `fed`), so
             // sync() extends the index; a restored or rebuilt conversation that no longer matches resets it.
             e.sfx.sync(q.text.data(), q.text.size());
+            e.sfx.append(q.anchor);   // (the text ends before it: the drafts are what follows the anchor)
             const int k = std::min<int>(q.max_drafts, most_);
             if (e.buf.size() < (size_t) k) e.buf.resize((size_t) k);
             const int n = e.sfx.propose(k, e.buf.data());

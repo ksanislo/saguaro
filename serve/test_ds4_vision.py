@@ -4,6 +4,7 @@
 """
 import io
 import os
+import shutil
 import struct
 import tempfile
 import unittest
@@ -49,7 +50,9 @@ class Plan(unittest.TestCase):
 class Spans(unittest.TestCase):
     def test_expand_and_file(self):
         g = DV.Geometry()
-        v = DV.Vision(g, Path(tempfile.mkdtemp()), lambda s: b"")
+        wd = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, wd, ignore_errors=True)
+        v = DV.Vision(g, wd, lambda s: b"")
         a = DV.Picture(b"\x01" * (28 * 42 * 3), 42, 28, 1, 1)
         b = DV.Picture(b"\x02" * (42 * 84 * 3), 84, 42, 1, 2)
         tok = g.image_token

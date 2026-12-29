@@ -31,7 +31,7 @@ class RefreshTargetsTests(unittest.TestCase):
             program = {"maya": "saguaro-glm", "maya-ds4": "saguaro-ds4", "saguaro-ling": "saguaro-ling",
                        "saguaro-model": "saguaro-model"}
 
-            def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None, **kw):
                 # one cmake --build call names every target compile_engine's engine_targets chose; the real build
                 # makes each one's binary, so the per-target stamp verdict sees it (Ling's build pairs in the host)
                 i = build_cmd.index("--target")
@@ -82,6 +82,73 @@ class RefreshTargetsTests(unittest.TestCase):
                     self.assertIn("-DSAGUARO_HOST_LING=ON", ling_conf[0])
                     maya.refresh_engine(ling)         # starting it again: nothing more to build
                     self.assertEqual(built, ["maya", "maya-ds4", "saguaro-ling", "saguaro-model"])
+
+
+class TwoEngineCarryTests(unittest.TestCase):
+    """(PLAN-ports-server-144, the 12-28 addition) A machine with two of these engines installed must get a
+    saguaro-model that carries BOTH families: the second engine's build must not drop the first one's option.  The
+    configure line of the second build names the installed engine's family beside its own - and a build of the first
+    engine, once the second is installed, names the second's too.  cmake is replaced; no GPU needed."""
+    def carry(self, first: str, second: str) -> list:
+        """The -D flags of `second`'s configure line, with both engines installed (built in `first`'s order)."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            build = root / "build"
+            build.mkdir()
+            nvcc = root / "nvcc"
+            nvcc.touch()
+            (root / "llama/ggml").mkdir(parents=True)
+            (root / "llama/ggml/CMakeLists.txt").touch()
+            stamp = build / "MAYA-BUILD.json"
+            stamp.write_text(json.dumps({"src": "old", "archs": ["75"], "nvcc": str(nvcc), "gpu_ids": [0],
+                                         "llama": str(root / "llama"), "targets": []}))
+            program = {"maya": "saguaro-glm", "saguaro-ling": "saguaro-ling", "saguaro-model": "saguaro-model"}
+            confs = []
+
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None, **kw):
+                i = build_cmd.index("--target")
+                targets = []
+                for x in build_cmd[i + 1:]:
+                    if x.startswith("-"):
+                        break
+                    targets.append(x)
+                for target in targets:
+                    (build / program[target]).write_text("engine")
+                confs.append(conf)
+                return None
+
+            cfgs = {"maya": {"exe": str(build / "saguaro-glm"), "gpu": [0]},
+                    "saguaro-ling": {"exe": str(build / "saguaro-ling"), "gpu": [0]}}
+            with patch.object(maya, "HOST_PAIRED", {"maya", "saguaro-ling"}), \
+                    patch.object(maya, "EXE", build / "saguaro-glm"), \
+                    patch.object(maya, "LING_EXE", build / "saguaro-ling"), \
+                    patch.object(maya, "MODEL_HOST_EXE", build / "saguaro-model"), \
+                    patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", stamp), \
+                    patch.object(maya, "say"), patch.object(maya, "ok"), \
+                    patch.object(maya.S, "source_hash", return_value="new"), \
+                    patch.object(maya, "pick_cmake", return_value="cmake"), \
+                    patch.object(maya, "cached_generator", return_value=None), \
+                    patch.object(maya, "venv_tool", side_effect=lambda n: "/venv/ninja" if n == "ninja" else None), \
+                    patch.object(maya, "toolkit_root_defs", return_value=[]), \
+                    patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                    patch.object(maya, "cmake_steps", side_effect=fake_steps):
+                maya.refresh_engine(cfgs[first])      # the first engine: installed, the host built with its family
+                maya.refresh_engine(cfgs[second])     # the second: the host must keep the first one's family
+                conf = next(c for c in confs if any(t in c for t in
+                             [f"-DSAGUARO_HOST_{maya.HOST_FAMILY_TARGETS[second]}=ON"]))
+                return [x for x in conf if x.startswith("-DSAGUARO_HOST_")]
+
+    def test_the_second_build_keeps_the_first_family(self):
+        flags = self.carry("maya", "saguaro-ling")
+        self.assertIn("-DSAGUARO_HOST_LING=ON", flags)     # (the second engine's own family)
+        self.assertIn("-DSAGUARO_HOST_GLM=ON", flags)      # (and the installed first engine's: not dropped)
+
+    def test_the_first_build_keeps_the_second_family_once_installed(self):
+        """The other order: Ling first, then GLM - GLM's configure names Ling's family too, once saguaro-ling is
+        installed in the folder."""
+        flags = self.carry("saguaro-ling", "maya")
+        self.assertIn("-DSAGUARO_HOST_GLM=ON", flags)
+        self.assertIn("-DSAGUARO_HOST_LING=ON", flags)
 
 
 class FailedUpdateBuildTests(unittest.TestCase):

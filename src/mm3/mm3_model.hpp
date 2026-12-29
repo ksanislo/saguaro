@@ -177,8 +177,9 @@ public:
     void park_end(int id);
     /// Runs ids at positions pos0 .. pos0 + n - 1 (the cache holds every position before pos0), in chunks of at most
     /// Options::chunk; logits_out (if given) gets the logits of the last `want` positions of this call, [want][vocab]
-    /// F32, row-major.
-    bool forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err);
+    /// F32, row-major.  logits_dev (the model host's, SAGUARO_MM3_DEV_LOGITS=1): logits_out is on the head's GPU and
+    /// the copy stays card to card; false: host memory, as before (models/hy4's unit 2, the same shape).
+    bool forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err, bool logits_dev = false);
     /// The same with the last `want` rows as candidates instead of logits (the tensor-parallel path picks them on the
     /// head's GPU: a few KB a row back instead of the vocabulary's 800).
     bool forward_cands(const int* ids, int n, int pos0, int want, Cands& c, std::string& err);
@@ -213,8 +214,9 @@ public:
     /// sequence seq[r], whose cache holds its positions before it; logits_out [R][vocab].  Each row is the same bits as
     /// that token's forward alone: the dense matrices on the token kernels' several columns, the routed experts on the
     /// verify window's (each distinct expert read once for its rows), each row's attention on the token path's calls
-    /// over its own cache.
-    bool forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err);
+    /// over its own cache.  logits_dev: logits_out on the head's GPU, else host memory (forward's, the same).
+    bool forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err,
+                      bool logits_dev = false);
     /// --parallel on a layer split: the GPUs as a pipeline.  pipe_stages(): its GPUs (1: none - one GPU, the
     /// tensor-parallel path, no fast decode, one sequence).  pipe_tick: a group of R rows (forward_rows' rows, R 0: none)
     /// enters the first GPU - free after every tick - and every group in flight runs its GPU's layers, then moves one

@@ -7,6 +7,14 @@ the chats, the saves, the memory plan, the give-way, the picks and the stop.
 
 Today's engine stays the default. The host path is off until it is measured on a card: `SAGUARO_HY4_HOST=1`.
 
+State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-hy4` config runs on the model host with
+`SAGUARO_HY4_HOST=1` (the same name the family's own C++ gate reads, so the translated config carries it): every old
+setting is translated to the host's own way or refused BY NAME (this file's open units are refused by name - several
+cards, drafters, pictures, the K/V streaming path); a layout the host does not run yet falls back to `saguaro-hy4` with
+one log line. `saguaro-hy4` stays the default (`DEFAULT_HOST` in `serve/families/hy4.py`, flipped after the card
+tests). Setup pairs the Hy4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in
+`saguaro.py`). No card has run any of this.
+
 ## 1. Who does what
 
 | Today (`src/hy4/`) | On the host |

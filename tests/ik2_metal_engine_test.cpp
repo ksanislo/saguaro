@@ -12,6 +12,18 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>   // _getpid: the unique temp-file name (the CRT's own)
+#define TEST_GETPID() _getpid()
+#else
+#include <unistd.h>   // the temp name's getpid; the sweep below is POSIX-only
+#include <cctype>     // isdigit: the sweep's pid parse
+#include <cerrno>     // errno: the sweep's pid answer
+#include <csignal>    // kill: the sweep's pid answer
+#include <cstdlib>    // strtol, atexit: the sweep's pid parse, the file's removal
+#define TEST_GETPID() ::getpid()
+#endif
+
 namespace {
 
 int g_fail = 0, g_checks = 0;
@@ -35,10 +47,48 @@ ik2::metal::Engine::Out run_once(const std::string& path) {
     return eng.generate({7, 13, 29}, 3, true);
 }
 
+
+// The run's synthetic file, removed when the run ends any way but a signal (atexit runs on the early returns
+// too); a run killed before that leaves the file for the next run's sweep below: the same name, the pid in it
+// gone (kill(pid, 0)'s answer, as engines/qfn/metal's window.cpp asks) - and the fixed name runs before this
+// one carried a pid: only this test ever made it, and no run makes it now.  A running twin's pid is alive:
+// never another's file.
+std::string g_temp_file;
+void remove_temp_file() {
+    if (!g_temp_file.empty()) std::filesystem::remove(g_temp_file);
+}
+#ifndef _WIN32
+void sweep_stale_temp_files(const std::string& prefix, const std::string& legacy) {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), ec)) {
+        const std::string name = e.path().filename().string();
+        if (name == legacy) {
+            std::filesystem::remove(e.path(), ec);
+            continue;
+        }
+        if (name.rfind(prefix, 0) != 0) continue;
+        const std::string rest = name.substr(prefix.size());
+        size_t i = 0;
+        while (i < rest.size() && std::isdigit(static_cast<unsigned char>(rest[i]))) ++i;
+        if (i == 0) continue;
+        const long pid = std::strtol(rest.substr(0, i).c_str(), nullptr, 10);
+        if (pid <= 0) continue;
+        if (pid != (long) TEST_GETPID() && (kill((pid_t) pid, 0) == 0 || errno == EPERM)) continue;
+        std::filesystem::remove(e.path(), ec);
+    }
+}
+#else
+inline void sweep_stale_temp_files(const std::string&, const std::string&) {}   // (no cheap pid answer here)
+#endif
+
 }  // namespace
 
 int main() {
-    const std::string path = (std::filesystem::temp_directory_path() / "ik2_metal_engine_synth.gguf").string();
+    sweep_stale_temp_files("ik2_metal_engine_synth-", "ik2_metal_engine_synth.gguf");
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("ik2_metal_engine_synth-" + std::to_string((long) TEST_GETPID()) + ".gguf")).string();
+    g_temp_file = path;
+    std::atexit(remove_temp_file);
     std::string err;
     ik2_synth::write_model(path, err);
     if (!err.empty()) { std::printf("FAIL synth: %s\n", err.c_str()); return 1; }

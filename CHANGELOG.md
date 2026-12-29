@@ -16,6 +16,12 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 Fixes since 1.4.3-rc1, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
 plus new settings for Pascal cards (off by default):
 
+- **Inkling and Ling with experts outside the card's memory: a few experts could be wrong, without an error**
+  (up to 39 of 2,289 with Inkling, 106 of 6,641 with Ling in our checks; 1.3.12 to 1.4.3). Fixed.
+- **Inkling with pictures starts again:** once the picture reader's memory had been measured, the server passed the
+  engine an option only Qwen's knows, and the engine ended at its start (1.4.0 to 1.4.3).
+- **Ling reads pictures.** The setup downloaded the vision file and the engine loaded it, but the server refused every
+  picture in all versions so far; on the model host they work.
 - **Three or more chats that the card had no memory for no longer wait for each other for ever, without an error.**
   A read refused for card memory now parks one idle chat to make room and tries the rest again; before, three or more
   chats could wait for ever.

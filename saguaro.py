@@ -170,6 +170,11 @@ INSTALL_LOCK = ".saguaro-install.lock"             # ... the one lock for --upda
 #                                                  #  inheritable, so os.execv keeps it): the new image reads it
 #                                                  #  and goes on with the lock instead of taking it a second time
 INSTALL_LOCK_ENV = "SAGUARO_INSTALL_LOCK"
+INSTALL_LOCK_PATH_ENV = "SAGUARO_INSTALL_LOCK_PATH"  # the lock file's folder (tests; an unusual box): the same
+#                                                  #  role SAGUARO_HOLD_DIR plays for the hold folder
+#                                                  #  (tools/card_hold.py) - a test runs the CLI against a fake
+#                                                  #  install and gives the lock a folder of its own, so the
+#                                                  #  checkout's lock file is never the test's
 ROOT = S.ROOT
 BUILD = ROOT / "build"
 EXE = BUILD / ("saguaro-glm.exe" if WIN else "saguaro-glm")
@@ -3341,13 +3346,29 @@ def engine_stamp_options(backend: str, archs, nvcc=None, rocm=None, host_compile
 
 
 # The engines whose family the model host carries too: the target -> its CMake option SAGUARO_HOST_<name>
-HOST_FAMILY_TARGETS = {IK2_TARGET: "IK2", LING_TARGET: "LING"}
+HOST_FAMILY_TARGETS = {IK2_TARGET: "IK2", LING_TARGET: "LING",
+                       "maya": "GLM", "maya-ds4": "DS4", HY4_TARGET: "HY4", "maya-mm3": "MM3"}
+# The ones an install builds the model host for. The rest are ported but not proven on a card: nobody compiles a second
+# program for them yet. Add a target here when its card tests pass.
+HOST_PAIRED = {IK2_TARGET, LING_TARGET}
+
+
+def host_family_flags(targets: list) -> list:
+    """The -DSAGUARO_HOST_<family>=ON flags for the targets being built AND the engines this build folder already
+    holds: a machine with two of these engines installed must get a saguaro-model that carries BOTH families - the
+    second engine's build must not drop the first one's option (PLAN-ports-server-144).  An installed engine is one
+    the shared build record names whose binary is still in the folder."""
+    fam = {t for t in targets if t in HOST_PAIRED}
+    for t in read_json(STAMP).get("targets") or []:
+        if t in HOST_PAIRED and t not in fam and exe_for_target(t).exists():
+            fam.add(t)
+    return [f"-DSAGUARO_HOST_{HOST_FAMILY_TARGETS[t]}=ON" for t in sorted(fam)]
 
 
 def engine_targets(target: str, backend: str, archs) -> list:
     """The targets one build of `target` makes.  saguaro-qfn and saguaro-model go together: the model host carries the
     QFN engine and serves Qwen's configs (serve/qfn_host.py), so a Qwen build makes both, and so does a model host
-    build where saguaro-qfn is installed.  A family of HOST_FAMILY_TARGETS goes together with saguaro-model the same way:
+    build where saguaro-qfn is installed.  A family of HOST_PAIRED goes together with saguaro-model the same way:
     the host carries it over its own engine (serve/families/), and its own program is built beside it and stays the
     default until the card tests pass.  Each alone: a Mac, Windows, and cards below compute capability 6.1, which the
     model host does not run on."""
@@ -3356,7 +3377,7 @@ def engine_targets(target: str, backend: str, archs) -> list:
         return [target]
     if backend == "cuda" and any(int(x) < 61 for x in archs or [] if str(x).isdigit()):
         return [target]
-    if target in HOST_FAMILY_TARGETS:
+    if target in HOST_PAIRED:
         return [target, MODEL_HOST_TARGET]
     if target not in pair:
         return [target]
@@ -3419,8 +3440,8 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
             conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
-    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/)
-        conf += [f"-DSAGUARO_HOST_{HOST_FAMILY_TARGETS[t]}=ON" for t in targets if t in HOST_FAMILY_TARGETS]
+    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/ - the
+        conf += host_family_flags(targets)           #  installed engines' families ride along: PLAN-ports-server-144)
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
@@ -3784,8 +3805,8 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     if QFN_TARGET in targets:                      # (engines/qfn by the top project for these archs: <build>/qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
                  f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
-    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/)
-        conf += [f"-DSAGUARO_HOST_{HOST_FAMILY_TARGETS[t]}=ON" for t in targets if t in HOST_FAMILY_TARGETS]
+    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/ - the
+        conf += host_family_flags(targets)           #  installed engines' families ride along: PLAN-ports-server-144)
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     # The engine build stamp (PLAN-build-stamp-1310 item 1), as compile_engine's for CUDA: this tree + these options
@@ -4239,7 +4260,7 @@ def engine_stamp_verdict(cfg: dict, aside: Path | None = None) -> tuple:
         if engine_outputs_missing(Path(str(exe)), aside) or \
                 stamp_binary_stale(aside if aside is not None else Path(str(exe)), stamp_path):
             verdict = "rebuild"
-    mate = engine_mate(target, read_json(STAMP)) if verdict == "current" and (target == QFN_TARGET or target in HOST_FAMILY_TARGETS) else None
+    mate = engine_mate(target, read_json(STAMP)) if verdict == "current" and (target == QFN_TARGET or target in HOST_PAIRED) else None
     if mate and (not exe_for_target(mate).is_file()        # (the model host that serves this config, or would with its
                  or BS.verdict(ROOT, mate, BS.read_stamp(BUILD / f"{mate}.stamp"))[0] != "current"):
         verdict = "rebuild"                                 #  family's SAGUARO_<family>_HOST=1)
@@ -5678,7 +5699,11 @@ def graft_qwen4_models(paths: list) -> None:
 
 def install_lock_path() -> Path:
     """The folder's one lock file (INSTALL_LOCK, beside this file's folder): the file's INODE is the lock - it is
-    never removed, so a concurrent take cannot slip onto a fresh inode while the holder's fd is still open."""
+    never removed, so a concurrent take cannot slip onto a fresh inode while the holder's fd is still open.
+    SAGUARO_INSTALL_LOCK_PATH, set, is that file instead (a test's own folder - see the constant's note)."""
+    env = os.environ.get("SAGUARO_INSTALL_LOCK_PATH")  # (INSTALL_LOCK_PATH_ENV)
+    if env:
+        return Path(env)
     return ROOT / INSTALL_LOCK
 
 

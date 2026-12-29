@@ -167,7 +167,15 @@ public:
     struct HostState {
         void *fixed = nullptr, *lat = nullptr, *pool = nullptr;
         uint64_t fixed_bytes = 0;
-        int64_t cells = 0;
+        int64_t cells = 0;   // the pooled keys' cells - the whole context (the indexer part is VRAM whole, glm_pack.hpp)
+        // The K/V window (unit 5; the spec's kv part is Tier::both): positions [0, split) live in `lat_host` (the
+        // host's pinned, device-mapped region), [split, split + lat_cells) in `lat` (the card's window).  split 0:
+        // every cell is in `lat` and lat_cells == cells - the path before the window.  The engine indexes the latent
+        // rows by absolute position: host_open offsets `lat` by -split so a position p >= split lands at
+        // (p - split), and the reads below split take `lat_host` (dsa_lat_host, glm_host.cu).  host_cells is the
+        // host region's capacity (>= split).
+        void* lat_host = nullptr;
+        int64_t split = 0, lat_cells = 0, host_cells = 0;
         // the NextN block's own per-position rows (the spec's fourth part, "drafter": one latent row and one pooled
         // key row of it a position); null with host_drafts() off
         void* drafter = nullptr;
@@ -178,6 +186,12 @@ public:
     /// state serves nothing but position 0
     bool host_bind(const std::vector<HostState>& parts, int64_t pos, std::string& err);
     bool host_unbind(bool ok, std::string& err);
+    /// A read's end (unit 7): the read ran beside steps, so the bound row (state_) may be another conversation's
+    /// by now - the position mark goes to the read's own regions (`parts`, the ones it was bound with), at the
+    /// position each part's prefill_finish left (pos_).  ok = false: the read failed, its recurrent states stand
+    /// anywhere (-1), as host_unbind's.  A row still bound as the read's is let go (host_drop); another's is left
+    /// to its own host_unbind.
+    bool host_read_end(const std::vector<HostState>& parts, bool ok, std::string& err);
     bool host_logits(float* dst, bool on_device, std::string& err);   // the last forward()'s row
     /// A step, one token of each of n conversations: host_begin queues it through every part, host_finish waits for it.
     /// host_lanes() of them may be under way, no conversation in two; they land in the order they began.
@@ -529,6 +543,12 @@ private:
     // DSA pool cache lives in its own side arena (pool_x_) and dsa_pool_ indexes that; every consumer takes its base
     // from pool_base().  The elastic layout and the reference path keep the cache inside state_ (pool_x_ null).
     std::vector<int64_t> kda_S_, kda_conv_, dsa_lat_, dsa_ik_, dsa_ig_, dsa_pool_;
+    // the K/V window (unit 5, the host path): per DSA layer, the host-tier latent run's base (the host's pinned,
+    // device-mapped region, absolute position - a position p is at dsa_lat_host_[il] + p * lat_row).  The card's run
+    // is dsa_lat_[il], offset by -host_split_ so a position p >= host_split_ lands at p - host_split_.  Empty and
+    // host_split_ 0 with no window: every cell is in dsa_lat_[il] (the path before the window).
+    std::vector<uint16_t*> dsa_lat_host_;
+    int64_t host_split_ = 0;
     float* pool_x_ = nullptr;                     // the static state's pooled indexer keys (null: in state_)
     int64_t pool_xcap_ = 0;                       // its pools per DSA layer
     uint64_t pool_xbytes_ = 0;                    // ... and its bytes (the state/KV report follows the growth)
@@ -1121,7 +1141,7 @@ public:
     void host_settle(HostLane& L);
     int host_steps_ = 0;                                   // begun since the parts' last boundary
     int64_t host_cells_ = 0;                               // the bound conversation's cells (0: none bound)
-    std::map<const void*, std::array<const void*, 3>> host_seen_;   // fixed part -> the caches its graphs were captured with
+    std::map<const void*, std::array<const void*, 6>> host_seen_;   // fixed part -> the caches its graphs were captured with
     HostPart host_part() const;
     bool host_open(const HostState& s, int64_t pos, HostConv& c, std::string& err);   // the regions checked, the offsets
     void host_use(const HostConv& c);                      // the members every single-conversation path reads
@@ -1152,7 +1172,9 @@ public:
     std::vector<HostWin*> host_win_;                       // the head's, one a lane
     std::map<uint64_t, HostDraftRec> host_draft_;          // the head's: a conversation's last window
     // the NextN block's draft working buffers (the last part, host_draft_alloc): a draft step's rows and the chain's
-    // hidden state (device) and the cache rows' / draft steps' embeddings (pinned), hd_slots_ slots (host_rows_)
+    // hidden state (device) and the cache rows' / draft steps' embeddings (pinned), hd_slots_ slots (host_rows_).
+    // Serially (the default) one conversation drafts at a time, so the two pinned buffers hold one row each; with
+    // SAGUARO_GLM_HOST_DRAFT_BATCH on a group's rows are batched and they hold hd_slots_ of them (host_draft_alloc).
     float *hd_demb = nullptr, *hd_mh = nullptr, *hd_dh = nullptr, *hd_cemb = nullptr, *hd_demb_h = nullptr;
     uint8_t* hd_catq = nullptr;
     int hd_slots_ = 0;
@@ -1165,8 +1187,22 @@ public:
     bool host_draft_alloc(std::string& err);
     void host_draft_free();
     bool host_win_ok(std::string& err) const;              // host_drafts() on, the NextN block loaded, the rows' arena
+    /// SAGUARO_GLM_HOST_DRAFT_BATCH (on): the step's requests as one call's groups - the conversations that can draft
+    /// cut into groups of hd_slots_ rows (src/core/glm_draft_batch.hpp's plan), each group's chain steps run through
+    /// the NextN block as batched rows (the old program's mtpw_draft_queue / mtpw_draft_rows, src/core/glm_mtp_rows.cu).
+    /// host_draft_run dispatches here after it has zeroed every request's drafts; a group that cannot run fails the
+    /// call with all of them at zero (the host's loop decodes without drafts, which ends no answer).  Off (the
+    /// default): host_draft_run's serial chain, one row a step.
+    bool host_draft_batch_run(const std::vector<HostDraftReq>& reqs, HostDraftOut& out, int stride, std::string& err);
     bool host_win_issue(HostWin& W, const std::vector<HostRow>& rows, bool on_device, std::string& err);
     bool host_win_commit(HostWin& W, std::span<const int> keeps, std::string& err);
+    /// SAGUARO_GLM_HOST_DRAFT_BATCH (on): the recurrent states back through the window's record - host_window's
+    /// restore point (rec_bak), one copy a layer, host_win_commit's copy-back without the replay.  A window that ran
+    /// and was never committed leaves the states past the position mark's position; every path that binds or opens a
+    /// conversation rolls them back first and clears the mark's window (HostMark::win, glm_draft_batch.hpp's
+    /// win_step; PLAN-glm-draft-batch-144 item 4, docs/design/IK2-ON-HOST.md's hosted_rollback).  Off (the default):
+    /// host_window writes no window under way and nothing is ever rolled back.
+    void host_win_rollback(const HostConv& c, cudaStream_t s);
     bool host_ready(int64_t end, std::string& err) const {
         if (!host_state_ || (state_ != nullptr && end <= host_cells_)) return true;
         err = state_ == nullptr ? "glm host: no conversation is bound" : "glm host: the call passes the conversation's cells";
@@ -1322,8 +1358,14 @@ private:
                    const maya::kernels::SamplerParams* sps, Glm5Model* prev, bool last, std::string& err);
     int mtpw_window() const;                              // a window's rows at most (1: off)
     void mtpw_bind(int sq, RowSeq& r) const;
+    /// The NextN block's DSA caches for one conversation: entries p0 .. p0 + n - 1 from the trunk's hidden states h
+    /// and the tokens after them (next[i] the one at p0 + i + 1).  no_img (the host's batched drafts,
+    /// glm_draft_batch.hpp's kHostDraftFillSkipsImageRows): no picture rows are read - the engine's image rows belong
+    /// to a sequence (seq_), which the host has none of, and an interleaved text chat's empty seat clears them before
+    /// an image chat's window-cache fill reads them (glm-pictures-144's known gap 2).  False (the old program's
+    /// mtpw_draft_queue): the picture at the entry's position stands in, as ever.
     bool mtpw_cache_rows(const RowSeq& rb, int64_t p0, int n, const float* h, const int32_t* next, float* emb_h,
-                         std::string& err);
+                         std::string& err, bool no_img = false);
     bool mtpw_draft_rows(RowSeq* rr, const int* slot, int nr, std::string& err);
     size_t mtpw_kin_offset(int il) const;                 // a layer's record in a conversation's KDA inputs
     bool mtpw_commit_part(const int* seqs, const int* counts, const int* keep, int n, std::string& err);

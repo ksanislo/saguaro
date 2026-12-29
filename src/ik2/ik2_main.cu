@@ -174,6 +174,12 @@ cudaEvent_t g_drive_ev = nullptr;    // (the last gone expert's copy: its stagin
 //  is on.  Declared beyond the HOSTED guard because the pool planning reads it on every build; only the hosted
 //  load ever sets it.)
 bool g_host_give = false;
+// (ik2-chats, item 4: SAGUARO_IK2_HOST_JOIN, on by default, hosted only - several chats' rows in one pass with the experts in
+//  RAM: the window's expert plan over all the rows' picks at once, the missing ones fetched once (the union),
+//  then the batched products par_step has.  One line at the load
+//  says it is on.  Declared beyond the HOSTED guard because par_launches' offload branch reads it on every
+//  build; only the hosted load ever sets it.)
+bool g_host_join = false;
 // (ik2-give, REVIEW-RESULT finding 4: the load's fits decision - every expert beside the full context - kept
 //  beyond the block that makes it: the offload cache's sizing checks it there, where a give-way is not wired)
 bool g_experts_all_fit = false;
@@ -363,7 +369,7 @@ struct Layer {
     // the experts: types, bytes an expert, host blocks, scales (host)
     int ty[3];
     size_t eb[3];            // bytes of a role's part of an expert
-    size_t stride[3];        // bytes between two experts' parts in host[r] (eb, or 2 eb in a fused gate_up, or slot_bytes)
+    size_t stride[3];        // bytes between two experts' parts in host[r] (eb, 2 eb in a fused gate_up, slot_bytes, or the host store's: more)
     const uint8_t* host[3];
     bool host_contig = false;
     size_t slot_bytes = 0;
@@ -395,6 +401,8 @@ struct Layer {
     k::KvQ4 kc4{}, vc4{};                          // INT4 Q4_32 KV (SAGUARO_IK2_KV=q4, optional host-stream)
     int kv_cap = 0;
     bool kv_host = false;                          // (KV streaming) kc8 / vc8 (kc / vc) are pinned host RAM
+    void *hk = nullptr, *hv = nullptr;             // (ik2-kvstream-144) the host tier's K / V rows at position 0
+    int split = 0;                                 // (ik2-kvstream-144) the first position on the card (0: none)
     float *h_k, *h_v, *h_attn, *h_mlp;             // conv histories [3][C']
     float *rec_old[4] = {}, *rec_x[4] = {};        // (speculative) the convs' histories and inputs of a verify window
 };
@@ -411,6 +419,8 @@ struct Visit {
     k::KvQ4 kc4{}, vc4{};
     int kv_cap = 0;
     bool kv_host = false;
+    void *hk = nullptr, *hv = nullptr;   // (ik2-kvstream-144) the host tier's K / V rows at position 0
+    int split = 0;                       // (ik2-kvstream-144) the first position on the card (0: none)
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
     float *rec_old[4] = {}, *rec_x[4] = {};
 };
@@ -434,6 +444,7 @@ inline Layer& bind_visit(Model& M, int v) {
     const Visit& Vi = M.V[v];
     Layer& Ly = Vi.mem ? g_tpm[Vi.mem]->L[Vi.l] : M.L[Vi.l];
     Ly.kc = Vi.kc, Ly.vc = Vi.vc, Ly.kc8 = Vi.kc8, Ly.vc8 = Vi.vc8, Ly.kc4 = Vi.kc4, Ly.vc4 = Vi.vc4, Ly.kv_cap = Vi.kv_cap, Ly.kv_host = Vi.kv_host;
+    Ly.hk = Vi.hk, Ly.hv = Vi.hv, Ly.split = Vi.split;   // (ik2-kvstream-144) the K/V window's split
     Ly.h_k = Vi.h_k, Ly.h_v = Vi.h_v, Ly.h_attn = Vi.h_attn, Ly.h_mlp = Vi.h_mlp;
     for (int i = 0; i < 4; ++i) Ly.rec_old[i] = Vi.rec_old[i], Ly.rec_x[i] = Vi.rec_x[i];
     return Ly;
@@ -971,6 +982,17 @@ int g_ring_tgt = 16384;                    // rows a slot aims at (a few blocks 
 cudaStream_t g_kv_cs = nullptr;
 cudaEvent_t g_ring_ready[kKvRing] = {}, g_ring_done[kKvRing] = {};
 bool g_kv_streaming = false;               // any visit streamed (the token and block paths without their graphs)
+// (ik2-kvstream-144, docs/design/IK2-ON-HOST.md unit 5) the family's K/V window on the host path: the family's
+// kv_global is Tier::both (ik2_spec.hpp), the host's Store keeps its newest cells on the card and the older ones in
+// its pinned host tier.  The engine's own --kv-streaming is never used here (the hosted load passes it "off"): the
+// host rows are read through the staging pair (stage_visit below), and the one-token and window graphs are skipped
+// for a conversation that has host rows (the copies follow the position - g_hhost, hosted_bind sets it).
+#ifdef SAGUARO_IK2_HOSTED
+bool g_host_kv = false;                    // the load took the family's window (Config::kv_window > 0)
+int64_t g_kv_window_req = 0;               // (ik2-kvstream-144) --kv-window: the hosted load's ask
+#endif
+size_t g_host_kv_rows = 0;                 // the staging pair's rows (the context's worth)
+bool g_hhost = false;                      // the bound conversation has host rows (its graphs are skipped)
 int g_depth = 0;            // SAGUARO_IK2_DEPTH=N (CLI tests): the prompt placed at position N, the cache before it zeros
 // the RAM the system has free now (bytes; 0 unknown) - under the cgroup limits of a container or a systemd slice
 // (port-cgroup-free-mem: maya::platform::host_ram.hpp, the one helper)
@@ -2812,7 +2834,9 @@ std::vector<std::vector<uint8_t>> g_tp_down;   // (--tp, at load: the members' c
 
 // (kCand: sampling's candidates - the resident token path finds the largest logits on the device, g_cand; any other
 // path gives the logits as kLogits does and leaves g_cand.n at -1)
-enum class OutMode { kNone, kArgmax, kLogits, kCand };
+enum class OutMode { kNone, kArgmax, kLogits, kCand, kDevice };   // (kDevice: a token's logits stay on the card, g_dev_logits)
+constexpr int kOutModes = 5;
+const float* g_dev_logits = nullptr;   // the last kDevice call's logits on the card; null: they came as kLogits' do
 constexpr int kCandK = 1000, kCandCap = 4096;   // the largest logits sampling looks at; the candidates a token keeps
 struct Cand {
     int n = -1;                    // candidates of the last kCand token (-1: its logits were given instead)
@@ -2907,6 +2931,57 @@ void kv_swing(Model& M, bool to_host, int pos) {
     g_kv_stage_k = to_host ? (uint8_t*) g_swing_dk : nullptr;
     g_kv_stage_v = to_host ? (uint8_t*) g_swing_dv : nullptr;
     g_kv_swing_host = to_host;
+}
+
+// (ik2-kvstream-144, docs/design/IK2-ON-HOST.md unit 5) The engine's streaming reads on the host's windowed parts.
+// A visit whose K / V stand in the host tier (the family's kv_global is Tier::both; ik2_state.cpp's visit_states
+// hands the split over in ik2_host.hpp's VisitState) cannot be read behind one card pointer: the host tier's rows
+// [0, split) are not on the card.  The engine's own --kv-streaming answers the same shape with its staging pair for
+// a prompt chunk ("a prompt chunk's attention over a host visit reads every row many times - its rows so far, this
+// chunk's included, go to the VRAM staging pair first, the kernels then read those", the copies below at
+// run_layer_attn) and with its ring for a token (fast_token_launches: "the streamed visits' rows this token reads,
+// a slot of the ring ... the copies ahead of the kernels").  The window's newest cells are already on the card, so
+// the ring's pipelining has nothing to win here and one staging pair serves every read: the host tier's rows
+// [0, split) copied over the bus, the card's rows [split, n) copied from the window, the kernels reading the pair.
+// stage_visit makes those copies and points the layer at the pair; unstage_visit puts the layer's own pointers
+// back; stage_write_back returns the rows the preps wrote into the pair to the card's window (the block and token
+// paths stage before their preps, so the window holds them for the next call).  A visit without host rows (split 0
+// - the engine's own streaming, a sliding visit, a chat inside its window) is left alone.
+struct StagedRows {
+    uint16_t *kc = nullptr, *vc = nullptr;
+    uint8_t *kc8 = nullptr, *vc8 = nullptr;
+    bool staged = false;
+};
+StagedRows stage_visit(const Model& M, Layer& Ly, int64_t n) {
+    StagedRows old{Ly.kc, Ly.vc, Ly.kc8, Ly.vc8, false};
+    if (!Ly.kv_host || Ly.split <= 0 || Ly.sliding) return old;
+    if (!g_kv_stage_k || !g_kv_stage_v) die("ik2: a K/V window read without its staging pair");
+    const size_t row_b = (size_t) M.c.KV * M.c.D * (g_kv_fp8 ? 1 : 2);
+    const size_t hb = (size_t) Ly.split * row_b, b = (size_t) n * row_b;
+    if (b > g_host_kv_rows * row_b) die("ik2: a K/V window read past the staging pair's rows");
+    void* sk = g_kv_fp8 ? (void*) Ly.kc8 : (void*) Ly.kc;   // the card's rows, placed at position 0
+    void* sv = g_kv_fp8 ? (void*) Ly.vc8 : (void*) Ly.vc;
+    CU(cudaMemcpyAsync(g_kv_stage_k, Ly.hk, hb, cudaMemcpyDefault, g_s));
+    CU(cudaMemcpyAsync(g_kv_stage_v, Ly.hv, hb, cudaMemcpyDefault, g_s));
+    CU(cudaMemcpyAsync(g_kv_stage_k + hb, (uint8_t*) sk + hb, b - hb, cudaMemcpyDefault, g_s));
+    CU(cudaMemcpyAsync(g_kv_stage_v + hb, (uint8_t*) sv + hb, b - hb, cudaMemcpyDefault, g_s));
+    if (g_kv_fp8) Ly.kc8 = g_kv_stage_k, Ly.vc8 = g_kv_stage_v;
+    else Ly.kc = (uint16_t*) g_kv_stage_k, Ly.vc = (uint16_t*) g_kv_stage_v;
+    old.staged = true;
+    return old;
+}
+void unstage_visit(Layer& Ly, const StagedRows& s) {
+    if (!s.staged) return;
+    Ly.kc = s.kc, Ly.vc = s.vc, Ly.kc8 = s.kc8, Ly.vc8 = s.vc8;
+}
+void stage_write_back(const Model& M, Layer& Ly, const StagedRows& s, int64_t pos0, int T) {
+    if (!s.staged) return;
+    const size_t row_b = (size_t) M.c.KV * M.c.D * (g_kv_fp8 ? 1 : 2);
+    const size_t off = (size_t) pos0 * row_b, b = (size_t) T * row_b;
+    uint8_t* dk = g_kv_fp8 ? (uint8_t*) s.kc8 : (uint8_t*) s.kc;   // the card's window, placed at position 0
+    uint8_t* dv = g_kv_fp8 ? (uint8_t*) s.vc8 : (uint8_t*) s.vc;
+    CU(cudaMemcpyAsync(dk + off, g_kv_stage_k + off, b, cudaMemcpyDeviceToDevice, g_s));
+    CU(cudaMemcpyAsync(dv + off, g_kv_stage_v + off, b, cudaMemcpyDeviceToDevice, g_s));
 }
 
 // One layer's attention + post-attention conv + residual into r_out ([T][C]).
@@ -3113,8 +3188,15 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     //  reads the host rows once, in place)
     uint16_t *kc_h = Ly.kc, *vc_h = Ly.vc;
     uint8_t *kc8_h = Ly.kc8, *vc8_h = Ly.vc8;
-    const bool staged = Ly.kv_host && !Ly.sliding && T > 1 && !(T <= 8 && g_group && g_group_attn);
-    if (staged) {
+    // (ik2-kvstream-144: a host visit's rows stage through the split too - its host tier's rows are not behind the
+    // card's pointer, so the group-attn exclusion ("a short window reads the host rows once, in place") does not
+    // hold for them; stage_visit reads them through the split.  The preps above wrote the chunk's rows to the
+    // window, so the copies include them and no write-back is needed.)
+    const bool hrows = Ly.kv_host && Ly.split > 0 && !Ly.sliding;
+    const bool staged = (Ly.kv_host && !Ly.sliding && T > 1 && !(T <= 8 && g_group && g_group_attn)) || hrows;
+    if (hrows) {
+        stage_visit(M, Ly, pos0 + T);
+    } else if (staged) {
         if (!g_kv_stage_k) die("KV streaming: a prompt chunk without its staging pair");
         const size_t b = (size_t) (pos0 + T) * KD * (g_kv_fp8 ? 1 : 2);
         CU(cudaMemcpyAsync(g_kv_stage_k, g_kv_fp8 ? (void*) Ly.kc8 : (void*) Ly.kc, b, cudaMemcpyDefault, g_s));
@@ -3322,6 +3404,7 @@ struct OffState {
     std::vector<k::OffStage> stage;     // a pool a slot size
     std::vector<k::OffCache> dcache;    // [EC.pools.size()] GPU-side dynamic cache pools (SAGUARO_IK2_OFF_DYNAMIC=1)
     int* dcache_loc = nullptr;          // shared [n_layer * E] device loc table
+    bool host_books = false;            // the host holds the cache's books now (cache_to_host / cache_to_card)
     uint32_t* dcache_ghost = nullptr;   // shared [n_layer * E] device ghost table
     // (prompts: the staging slots as a ring - an event a slot for its copy, one for the expert that read it)
     std::vector<std::vector<cudaEvent_t>> ring_free, ring_full;
@@ -4070,7 +4153,7 @@ struct FastGraph {
     cudaGraphExec_t exec = nullptr;
     std::vector<cudaEvent_t> ev;   // [2 * visit] the offload's split fork: the plan's, the copy stream's done
 };
-FastGraph g_fgraph[4];      // by OutMode
+FastGraph g_fgraph[kOutModes];      // by OutMode
 bool g_graph_full = false;  // the card has no device memory left for one more graph: no new ones, the launches go one by one
 // G's capture has ended: its graph instantiated.  False when the card has no device memory left for it (a graph's
 // executable holds device memory, and --parallel records one a set of conversations): then G stays empty, no graph is
@@ -4480,7 +4563,7 @@ void peer_fetch(const Model& M, int l, TwoGpu& T, const uint8_t** blob, const in
         CU(cudaStreamWaitEvent(T.s, T.ev_ad, 0));
         T.apend = false;
     }
-    k::off_peer_plan(blob, top, M.c.K, l * M.c.E, g_offs.host[l], Ly.slot_bytes, T.stage[g_offs.pool[l]], T.fl, T.cnt,
+    k::off_peer_plan(blob, top, M.c.K, l * M.c.E, g_offs.host[l], Ly.stride[0], T.stage[g_offs.pool[l]], T.fl, T.cnt,
                      kFetchHere, T.s);
     k::off_fetch_copy(T.fl, Ly.slot_bytes, g_offs.blocks, T.s);
     const int nl = g_ahead.nl;   // (the look-ahead: its share of the next visit's likely misses, after its own copies)
@@ -4508,7 +4591,7 @@ void part_one(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, const ui
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     const PartState::Lay& P = g_mpart.lay[l];
-    k::off_part_plan(blob, top, c.K, c.n_layer * c.E + l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, G.fl,
+    k::off_part_plan(blob, top, c.K, c.n_layer * c.E + l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st, G.fl,
                      G.cnt, kFetchHere, G.pblob, P.bytes, s, d ? nullptr : g_offs.stage[g_offs.pool[l]].tag);
     CU(cudaEventRecord(G.ev_pl, s));
     CU(cudaStreamWaitEvent(G.cs, G.ev_pl, 0));
@@ -4536,7 +4619,7 @@ void part_ahead(const Model& M, int d, PartGpu& G, const uint8_t* const* tab_n, 
     if (cap <= 0) return;
     CU(cudaStreamWaitEvent(G.cs, g_ahead.ev_top, 0));
     k::off_ahead_plan(tab_n, kFetchHere, pred, g_ahead.n, c.n_layer * c.E + nl * c.E, g_offs.host[nl],
-                      g_offs.tab ? 0 : Ln.slot_bytes, sn, fl, G.cnt, cap, G.cs);
+                      g_offs.tab ? 0 : Ln.stride[0], sn, fl, G.cnt, cap, G.cs);
     CU(cudaEventRecord(ev, G.cs));
     pend = true;
     k::off_fetch_copy_part(fl, g_mpart.lay[nl].part[d], g_mpart.blocks, G.cs);
@@ -5529,6 +5612,11 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 if (next_copy < parts.size()) issue_copy();
             }
         };
+        // (ik2-kvstream-144) a host visit's token: the rows [0, qpos + 1) into the staging pair before the prep (it
+        // writes the token's K and V into the pair), the row back to the card's window after the attention - the
+        // engine's prompt staging read through the split (stage_visit's comment).  The copies follow the position:
+        // fast_token runs them uncaptured (g_hhost skips the graph for this conversation).
+        const StagedRows tstg = stage_visit(M, Ly, qpos + 1);
         if (g_kv_q4) {
             k::prep_qkv_r_q4_at(q_p, Ly.q_clip, W.kconv, Ly.kc4, W.vconv, Ly.vc4, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
                                 c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, wcap, q16, g_s,
@@ -5580,6 +5668,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         }
         if (!mma) k::gate_mul_f16(W.o, gate_p, (size_t) HD, W.x16, true, g_s);   // (the tensor cores' merge has it)
+        stage_write_back(M, Ly, tstg, qpos, 1);   // (ik2-kvstream-144) the token's row back to the card's window
+        unstage_visit(Ly, tstg);
         // the output projection with its short conv (and the stream added, but where a block starts: there the
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
@@ -5638,7 +5728,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         if (g_off) {   // (the offload path: the picks the tier does not hold copied into staging, their slots filled)
             const auto& st = g_offs.stage[g_offs.pool[l]];
             if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
-                k::off_lane_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
+                k::off_lane_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st, g_offs.fl, g_offs.cnt,
                                  g_offs.heat, g_offs.cost, g_offs.fmt[l], W.xq, C, W.sg, W.su, l, g_offs.job_d,
                                  g_offs.ls, g_offs.cls, g_s, g_two.on);
                 k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
@@ -5653,7 +5743,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             }
             if (g_mpart.on) {   // (SAGUARO_IK2_PART: the misses in parts on every GPU - part_one / part_two, the rows taken)
                 const int Cd = g_mpart.Cd;
-                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st,
+                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st,
                                   g_offs.fl, g_offs.cnt, g_offs.heat, g_s);   // (the heat and the counts: no copy here)
                 if (g_ahead.pend) {   // (the look-ahead's plan for this visit done before this one's)
                     CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
@@ -5701,7 +5791,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
                 }
             } else {
-                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl,
+                k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st, g_offs.fl,
                                   g_offs.cnt,
                                   g_offs.heat, g_s);
 #ifdef MAYA_USE_SYCL
@@ -5713,7 +5803,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         const int cap = ahead_cap(sn, c.K);
                         if (cap > 0) {
                             k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n,
-                                              g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.slot_bytes, sn,
+                                              g_ahead.nl * c.E, g_offs.host[g_ahead.nl], g_offs.tab ? 0 : Ln.stride[0], sn,
                                               g_ahead.fl, g_offs.cnt, cap, g_s);
                             sb_ahead = Ln.slot_bytes;
                         }
@@ -5733,7 +5823,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         CU(cudaEventRecord(g_ahead.ev_f, g_s));
                         CU(cudaStreamWaitEvent(g_ahead.s, g_ahead.ev_f, 0));
                         k::off_ahead_plan(Ln.tab_tok ? Ln.tab_tok : Ln.tab_blob, nullptr, g_ahead.top, g_ahead.n, nl * c.E,
-                                          g_offs.host[nl], g_offs.tab ? 0 : Ln.slot_bytes, sn, g_ahead.fl, g_offs.cnt, cap,
+                                          g_offs.host[nl], g_offs.tab ? 0 : Ln.stride[0], sn, g_ahead.fl, g_offs.cnt, cap,
                                           g_ahead.s);
 #ifdef MAYA_USE_SYCL
                         if (g_ahead.host) {
@@ -5815,7 +5905,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             CU(cudaMemcpyAsync(W.cand_h, W.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
         } else {
             k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-            CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+            if (out_mode != OutMode::kDevice)
+                CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
         }
     }
 }
@@ -5896,6 +5987,54 @@ WorkLend g_wl;
 constexpr int kHrQuiet = 3;
 constexpr int kWlBatch = 16;   // experts a batch where the tokens' fetches share the bus (a prompt waits for the one in flight)
 constexpr int kWlKeep = 128;   // rows of a work buffer a token or window may use (windows: 8 tokens at most)
+
+// The dynamic cache's books (which slot holds which expert, their use) have one owner at a time: the card's token plans
+// (off_cache_plan), or the host's paths (a prompt's passes, a give-way), which move slots through EC.  Each side takes
+// them whole before it reads or moves a slot.
+void cache_to_host() {
+    if (!g_off_dynamic || !g_offs.dcache_loc || g_offs.host_books) return;
+    ExpertCache& EC = g_dev[0].EC;
+    CU(cudaStreamSynchronize(g_s));
+    CU(cudaMemcpy(EC.loc.data(), g_offs.dcache_loc, EC.loc.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        ExpertCache::Pool& P = EC.pools[p];
+        const k::OffCache& dc = g_offs.dcache[p];
+        const size_t n = (size_t) P.n_slots;
+        int hand = 0;
+        if (n) {
+            CU(cudaMemcpy(P.owner.data(), dc.owner, n * sizeof(int), cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(P.freq.data(), dc.freq, n, cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
+        }
+        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
+        P.prob_sz = P.main_sz = 0;
+        for (size_t s = 0; s < n; ++s) {
+            P.used[s] = 0, P.sseq[s] = 0, P.qid[s] = 0, P.prev[s] = P.next[s] = -1;
+            P.freq[s] = std::min<uint8_t>(P.freq[s], ExpertCache::kMaxFreq);
+        }
+        for (size_t i = 0; i < n; ++i) {   // (from the clock's hand on: the card's next victims go first here too)
+            const int s = (int) (((size_t) hand + i) % n);
+            if (P.owner[(size_t) s] >= 0) ExpertCache::push_back(P, P.freq[(size_t) s] ? 2 : 1, s);
+        }
+        ExpertCache::rebuild_free(P);
+    }
+    g_offs.host_books = true;
+}
+void cache_to_card() {
+    if (!g_offs.host_books) return;
+    ExpertCache& EC = g_dev[0].EC;
+    CU(cudaStreamSynchronize(g_cs));   // (the slots' copies landed)
+    CU(cudaStreamSynchronize(g_s));
+    g_offs.host_books = false;
+    CU(cudaMemcpy(g_offs.dcache_loc, EC.loc.data(), EC.loc.size() * sizeof(int), cudaMemcpyHostToDevice));
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        const ExpertCache::Pool& P = EC.pools[p];
+        const k::OffCache& dc = g_offs.dcache[p];
+        if (!P.n_slots) continue;
+        CU(cudaMemcpy(dc.owner, P.owner.data(), (size_t) P.n_slots * sizeof(int), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dc.freq, P.freq.data(), (size_t) P.n_slots, cudaMemcpyHostToDevice));
+    }
+}
 
 void off_tables(Model& M) {
     ExpertCache& EC = g_dev[0].EC;
@@ -6462,7 +6601,7 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
         hf.n = n;
         const k::OffStage& st = f ? g_peer[f - 1].stage[pool] : g_offs.stage[pool];
         for (int j = 0; j < n; ++j) {
-            hf.src[j] = g_offs.host[lm] + (size_t) ex[((size_t) f * n + j) % ex.size()] * Lm.slot_bytes;
+            hf.src[j] = g_offs.host[lm] + (size_t) ex[((size_t) f * n + j) % ex.size()] * Lm.stride[0];
             hf.dst[j] = st.data + (size_t) j * st.sb;
         }
         CU(cudaMemcpy(f ? g_peer[f - 1].fl : g_offs.fl, &hf, sizeof hf, cudaMemcpyHostToDevice));
@@ -7002,7 +7141,7 @@ void wl_verify(Model& M) {
         const int e = sl.key % c.E;
         a.resize(Ly.slot_bytes), b.resize(Ly.slot_bytes);
         CU(cudaMemcpy(a.data(), g_wl.reg[sl.reg].p + sl.lo, Ly.slot_bytes, cudaMemcpyDeviceToHost));
-        if (Ly.host_contig) std::memcpy(b.data(), Ly.host[0] + (size_t) e * Ly.slot_bytes, Ly.slot_bytes);
+        if (Ly.host_contig) std::memcpy(b.data(), Ly.host[0] + (size_t) e * Ly.stride[0], Ly.slot_bytes);
         else {
             size_t off = 0;
             for (int r = 0; r < 3; ++r) std::memcpy(b.data() + off, Ly.host[r] + (size_t) e * Ly.stride[r], Ly.eb[r]), off += Ly.eb[r];
@@ -7560,7 +7699,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     std::vector<ik2::lane::LayerW> lw(c.n_layer);
     for (int l = 0; l < c.n_layer; ++l) {
         const Layer& Ly = M.L[l];
-        lw[l] = {Ly.host[0], Ly.slot_bytes, Ly.eb[0], Ly.eb[0] + Ly.eb[1], Ly.ty[0], Ly.ty[2], g_offs.fmt[l]};
+        lw[l] = {Ly.host[0], Ly.stride[0], Ly.eb[0], Ly.eb[0] + Ly.eb[1], Ly.ty[0], Ly.ty[2], g_offs.fmt[l]};
     }
     g_offs.cost = dalloc<k::LaneCost>(1);
     g_offs.ls = dalloc<k::LaneState>(1);
@@ -7669,7 +7808,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         fh.n = std::min(8, st.n);
         std::vector<const uint8_t*> slots(fh.n);
         for (int i = 0; i < fh.n; ++i) {
-            fh.src[i] = g_offs.tab ? g_offs.htab_h[(size_t) l * c.E + ex[i]] : g_offs.host[l] + (size_t) ex[i] * Ly.slot_bytes;
+            fh.src[i] = g_offs.tab ? g_offs.htab_h[(size_t) l * c.E + ex[i]] : g_offs.host[l] + (size_t) ex[i] * Ly.stride[0];
             fh.dst[i] = st.data + (size_t) i * st.sb;
             slots[i] = fh.dst[i];
         }
@@ -7735,6 +7874,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     Work& W = dev_work(0);
     lend_check(M, pos + 1, true);
     wl_token(M);
+    cache_to_card();
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
         if (g_lt.on) lane_tune_token(out_mode != OutMode::kNone);
@@ -7755,7 +7895,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
             if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
         g_fgraph_slot = g_slot_cur;
     }
-    if (!g_graph || g_kv_streaming) {   // (streamed visits: the copies follow the position - launched as they go)
+    if (!g_graph || g_kv_streaming || g_hhost) {   // (streamed visits and the host's window: the copies follow the position - launched as they go, ik2-kvstream-144)
         fast_token_launches(M, W, out_mode);
     } else {
         FastGraph& G = g_fgraph[(int) out_mode];
@@ -7776,6 +7916,8 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     CU(cudaStreamSynchronize(g_s));
     if (out_mode == OutMode::kArgmax) {
         argmax_out->assign(1, W.argmax_h[0]);
+    } else if (out_mode == OutMode::kDevice) {
+        g_dev_logits = W.logits;
     } else if (out_mode == OutMode::kLogits) {
         logits_out.insert(logits_out.end(), W.logits_h, W.logits_h + c.n_vocab);
     } else if (out_mode == OutMode::kCand) {
@@ -7819,7 +7961,7 @@ struct BlockBufs {
 };
 BlockBufs g_blk;
 bool g_block_split = false;   // SAGUARO_IK2_BLOCK_SPLIT
-FastGraph g_bgraph[kBlockMax + 1][4];   // by window size and OutMode (ev: BLOCK_SPLIT's fork events)
+FastGraph g_bgraph[kBlockMax + 1][kOutModes];   // by window size and OutMode (ev: BLOCK_SPLIT's fork events)
 
 // A verify window's experts through the one-token kernels, a pick at a time (SAGUARO_IK2_WIN_PICKS, on where it applies:
 // NVIDIA, IQ2_XXS / IQ2_XS gate and up, an IQ down - Inkling 2 Small): those kernels' rows are the window kernels' to
@@ -8053,7 +8195,7 @@ void part_win_plan(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, con
     const PartState::Lay& P = g_mpart.lay[l];
     const int q = g_offs.pool[l];
     k::off_part_plan_win(blob, n, row, k::kGroupMax, top, S, c.n_layer * c.E + l * c.E, g_offs.host[l],
-                         g_offs.tab ? 0 : Ly.slot_bytes, G.st[q], G.flw, kPartWinFl, G.cnt, kFetchHere, G.pwblob,
+                         g_offs.tab ? 0 : Ly.stride[0], G.st[q], G.flw, kPartWinFl, G.cnt, kFetchHere, G.pwblob,
                          P.bytes, g_mpart.wcap[q], d ? nullptr : g_offs.stage[q].tag, s);
     CU(cudaEventRecord(G.ev_pl, s));
     CU(cudaStreamWaitEvent(G.cs, G.ev_pl, 0));
@@ -8333,6 +8475,12 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             }
         }
         wp_lap(T, 0);
+        // (ik2-kvstream-144) a host visit's window: the rows [0, pos0 + T) into the staging pair before the preps
+        // (they write the window's K and V into the pair - a token's kernel reads no key past its own, so the rows
+        // not yet written are never read), the rows back to the card's window after them, and the attention reading
+        // the pair - the engine's prompt staging read through the split (stage_visit's comment).  The copies follow
+        // the position: fast_block runs them uncaptured (g_hhost skips the graph for this conversation).
+        const StagedRows wstg = stage_visit(M, Ly, (int64_t) g_blk.pos_h[0] + T);
         // the clips, the window's K and V into the cache at its positions, the attention of its queries
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
@@ -8471,6 +8619,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         }
+        stage_write_back(M, Ly, wstg, g_blk.pos_h[0], T);   // (ik2-kvstream-144) the window's rows back to the card
+        unstage_visit(Ly, wstg);
         wp_lap(T, 1);
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
@@ -8652,6 +8802,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     lane_tune_break();
     lend_check(M, pos0 + T, true);
     wl_token(M);
+    cache_to_card();
     if (!g_blk.ready) block_init(M);
     Work& W = dev_work(0);
     const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
@@ -8666,7 +8817,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         }
         g_blk.ev = &ev;
     };
-    if (!g_graph || g_kv_streaming || g_wprof) {   // (the swing visit's rows move between RAM and VRAM: no recorded
+    if (!g_graph || g_kv_streaming || g_wprof || g_hhost) {   // (the swing visit's rows move between RAM and VRAM, the host's window's copies follow the position (ik2-kvstream-144): no recorded
                                                    //  pointers; SAGUARO_IK2_WIN_PROF waits inside the launches)
         if (g_block_split) mk_ev(g_blk.ev_plain);
         fast_block_launches(M, W, T, out_mode);
@@ -9050,24 +9201,74 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         }
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
-        int* rtop = W.route_d;
-        float* rw = (float*) (W.route_d + c.K);
-        for (int t = 0; t < T; ++t) {
-            float* xt = W.xq + (size_t) t * C;
-            k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
-                           Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, xt, C,
-                           exp_tc ? (uint16_t*) W.gu32 : nullptr);
-            if (exp_tc) {
-                k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
-                                              c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
-            } else {
-                k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
-                                          c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+        if (g_off_dynamic) {   // (ik2-chats, item 4: the experts in RAM - the joined step.  fast_block's window
+            //  plan over the rows of several chats: every row's route_token fills its own K picks' slices, one
+            //  off_cache_plan per round resolves the round's picks at once (the hits to the tier's slots, the
+            //  misses to admission slots listed once - the union; a round's picks never past the fetch list's
+            //  kOffMaxK, par_join_rows_per_round's whole rows), one off_fetch_copy fetches the union, and each
+            //  row's experts run as the one-token path's on the resolved blobs - the same kernels on the same
+            //  bytes, the same answers as the rows alone.  QFN's joined window plans the same way
+            //  (resident_plan_body, verify_kernels.cu:1301: one launch over every row's picks); where it has no
+            //  answer - the fetch list's cap - the rounds are ik2_plan.hpp's, tested on the CPU.)
+            if (!g_host_join) die("par_step with the experts in RAM needs SAGUARO_IK2_HOST_JOIN");
+            const int S = T * c.K;
+            int* rtop = W.route_d;                    // the rows' picks, [T][K] contiguous
+            float* rw = (float*) (W.route_d + S);     // their weights
+            for (int t = 0; t < T; ++t)
+                k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob,
+                               Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], rtop + (size_t) t * c.K,
+                               rw + (size_t) t * c.K, W.blob + (size_t) t * c.K, W.tok + (size_t) t * c.K,
+                               W.inv + (size_t) t * c.K, W.sg + (size_t) t * c.K, W.su + (size_t) t * c.K,
+                               W.wt + (size_t) t * c.K, g_s, W.xq + (size_t) t * C, C,
+                               exp_tc ? (uint16_t*) W.gu32 + (size_t) t * 2 * C : nullptr);
+            const int rows_per = ik2plan::par_join_rows_per_round(T, c.K, k::kOffMaxK);
+            if (rows_per <= 0) die("par_step: the experts' plan cannot take this geometry");   // (hosted_run refuses it)
+            const auto& dc = g_offs.dcache[g_dev[0].EC.layer_pool[l]];
+            auto join_row = [&](int t) {   // (one row's experts on the resolved blobs + its combine, as the token path's)
+                const size_t o = (size_t) t * c.K;
+                const uint8_t** blob = W.blob + o;
+                float* xt = W.xq + (size_t) t * C;
+                if (exp_tc) {
+                    const uint16_t* limbs = (const uint16_t*) W.gu32 + (size_t) t * 2 * C;
+                    k::experts_gate_up_swiglu_mma(blob, c.K, Ly.eb[0], limbs, C, c.F, W.sg + o, W.su + o, c.gate_cap,
+                                                  c.up_cap, W.h16, g_s);
+                    k::experts_down_mma(blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                } else {
+                    k::experts_gate_up_swiglu(blob, W.tok + o, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F,
+                                              W.sg + o, W.su + o, c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                }
+                k::moe_combine_conv(W.y32, W.inv + o, W.wt + o, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
+                                    W.r + (size_t) t * C, W.h + (size_t) t * C, g_s);
+            };
+            for (int r0 = 0; r0 < T; r0 += rows_per) {
+                const int r1 = std::min(T, r0 + rows_per);
+                const int a = r0 * c.K, b = r1 * c.K;
+                k::off_cache_plan(W.blob + a, rtop + a, b - a, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl,
+                                  g_offs.cnt, g_offs.heat, nullptr, g_s);
+                k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+                for (int t = r0; t < r1; ++t) join_row(t);
             }
-            k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp, W.r + (size_t) t * C,
-                                W.h + (size_t) t * C, g_s);
+        } else {
+            int* rtop = W.route_d;
+            float* rw = (float*) (W.route_d + c.K);
+            for (int t = 0; t < T; ++t) {
+                float* xt = W.xq + (size_t) t * C;
+                k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob, Ly.tab_sc[0],
+                               Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, xt, C,
+                               exp_tc ? (uint16_t*) W.gu32 : nullptr);
+                if (exp_tc) {
+                    k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
+                                                  c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                } else {
+                    k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
+                                              c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                }
+                k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp, W.r + (size_t) t * C,
+                                    W.h + (size_t) t * C, g_s);
+            }
         }
     }
     {   // the head: every row's argmax (on the raw logits, as the token path's), and with cand its candidates
@@ -9102,6 +9303,10 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
     const Config& c = M.c;
     if (T < 1 || T > kParMax) die("par_step: 1 .. 8 rows");
     if (!g_parb.ready) par_init(M);
+    // (ik2-chats: the joined step with the experts in RAM reads the cache's books in its plans - the host's paths
+    //  (a give-way's cache_to_host) may hold them, so the card takes them whole before the step, as fast_token and
+    //  fast_block do.  A no-op where the host does not hold them; the resident path never reaches it.)
+    if (g_off_dynamic) cache_to_card();
     Work& W = dev_work(0);
     const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
     int key = cand ? 1 : 0;
@@ -9809,7 +10014,7 @@ struct TpMember {
 };
 std::vector<TpMember> g_tpx;
 size_t g_tp_cap = 0;       // floats a receive slot holds
-FastGraph g_tpgraph[4];    // a token's launches on every member, by OutMode
+FastGraph g_tpgraph[kOutModes];    // a token's launches on every member, by OutMode
 
 void tp_init(Model& M, int chunk) {
     const int N = g_tpn;
@@ -10364,6 +10569,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         if (!img) {
             OutMode om = out_mode;
             if (om == OutMode::kCand) om = OutMode::kLogits, g_cand.n = -1;   // (as below: the logits)
+            if (om == OutMode::kDevice) om = OutMode::kLogits;
             const int ntap = g_final_tap + 1;
             const size_t pl = (size_t) g_taps_ld * C;
             for (int a = 0; a < T; a += kBlockMax) {
@@ -10388,11 +10594,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     }
     wl_back(M);   // (the work buffers' rows are this chunk's)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);
-    if (g_off_dynamic && T > 1 && g_offs.dcache_loc) {
-        ExpertCache& EC0 = dev_cache(0);
-        CU(cudaMemcpy(EC0.loc.data(), g_offs.dcache_loc, (size_t) c.n_layer * c.E * sizeof(int), cudaMemcpyDeviceToHost));
-    }
+    cache_to_host();
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
+    if (out_mode == OutMode::kDevice) out_mode = OutMode::kLogits;
     use_dev(M.L[0].dev);
     off_keep_sync(c.E);
     Work* Wp = &dev_work(g_cur);
@@ -11113,6 +11317,7 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     CU(cudaStreamSynchronize(g_cs));
     CU(cudaStreamSynchronize(g_s));
     g_seq_done = g_seq_next - 1;
+    cache_to_host();
     uint8_t* base = EC.lend(p, k);
     if (!base) return W.T_sup;
     bs.h = W.h, bs.r = W.r, bs.tmp = W.tmp, bs.blocks = W.blocks, bs.gu32 = W.gu32, bs.qkv = W.qkv, bs.y32 = W.y32;
@@ -11160,6 +11365,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     lend_check(M, pos0 + T);
     wl_back(M);
     use_dev(M.L[0].dev);
+    cache_to_host();
     off_keep_sync(c.E);
     Work& W = dev_work(g_cur);
     ExpertCache& EC = dev_cache(g_cur);
@@ -12231,6 +12437,14 @@ bool keep_read_on() {
     return on;
 }
 
+// SAGUARO_IK2_HOST=mmap / pinned: where the experts' host copy lies.  0 and 1 are the server's word under the same
+// name (this model on the model host or not): no choice here.
+std::string host_copy_env() {
+    const char* const v = getenv("SAGUARO_IK2_HOST");
+    const std::string s = v ? v : "";
+    return s == "0" || s == "1" ? std::string() : s;
+}
+
 #ifdef SAGUARO_IK2_HOSTED
 void hosted_serve(Model& M, ik2::draft::Drafter* drafter);
 int engine_main(int argc, char** argv) {
@@ -12302,6 +12516,9 @@ int main(int argc, char** argv) {
             else die("--kv-streaming: auto, on or off");
         }
         else if (a == "--kv-resident") g_kv_resident = std::max(0, std::atoi(next().c_str()));
+#ifdef SAGUARO_IK2_HOSTED
+        else if (a == "--kv-window") g_kv_window_req = std::atoll(next().c_str());   // (ik2-kvstream-144: the model host's K/V window - the hosted load passes it; the CLI's window is its --kv-streaming's)
+#endif
         else if (a == "--parallel") g_par = std::clamp(std::atoi(next().c_str()), 1, kParMax);
         else if (a == "--dump") dump = next();
         else if (a == "--drafting") {   // (auto: measured once on this PC; on: the drafter and the prompt lookup; off)
@@ -12385,7 +12602,7 @@ int main(int argc, char** argv) {
         for (const char* b : bad)
             if (getenv(b) && *getenv(b) && std::string(getenv(b)) != "0") tp_refuse(std::string("--tp with ") + b);
         // (the members' slices are read where the file is mapped: the pinned host paths know one model's experts)
-        if (getenv("SAGUARO_IK2_HOST") && std::string(getenv("SAGUARO_IK2_HOST")) != "mmap")
+        if (!host_copy_env().empty() && host_copy_env() != "mmap")
             tp_refuse("--tp: SAGUARO_IK2_HOST=mmap only");
         if (getenv("SAGUARO_IK2_FAST") && !std::atoi(getenv("SAGUARO_IK2_FAST")))
             tp_refuse("--tp with SAGUARO_IK2_FAST=0 (tensor parallel runs on the resident path)");
@@ -13052,6 +13269,13 @@ int main(int argc, char** argv) {
                 maya::platform::protocol_printf("SAGUARO_IK2_HOST_GIVE is on: the offload tier's pools stand on reclaimable ranges; the "
                             "cache is sized with the state at the load's cells and gives way as the chats grow\n");
         }
+        // Several chats' rows in one pass with the experts in RAM (hosted only): the window's expert plan over all the
+        // rows' picks (par_launches' offload branch).  Two chats on a T4: 20.7 tok/s each, 17.1 one after another (=0).
+        if (const char* v = getenv("SAGUARO_IK2_HOST_JOIN"); g_off_dynamic && (!v || !*v || std::atoi(v) != 0)) {
+            g_host_join = true;
+            maya::platform::protocol_printf("several chats' rows share one pass with the experts in RAM (SAGUARO_IK2_HOST_JOIN=0: "
+                                            "one after another)\n");
+        }
 #endif
         if (g_off_want) g_dense_q8 = true;
         size_t chunk_extra = 0;   // (the auto chunk's VRAM beyond the plan's: the room checks below count it)
@@ -13445,6 +13669,18 @@ int main(int argc, char** argv) {
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : g_kv_commit;   // (elastic start: g_kv_commit < ctx = the physical layout; VMM-backed it is the committed prefix of the ceiling's range)
 #ifdef SAGUARO_IK2_HOSTED
         if (g_kv_q4) die("SAGUARO_IK2_KV=q4 on the host path");
+        // (ik2-kvstream-144) the family's K/V window (--kv-window from ik2::host::load): one staging pair for every
+        // visit, the context's worth of rows (the window is at most the context; the plan books it, ik2_spec.hpp's
+        // work_bytes).  The window's reads stage through it (stage_visit), so such a conversation's token and window
+        // graphs are skipped (g_hhost).  A start without the window allocates nothing (split is 0 for every visit).
+        if (v == 0 && g_kv_window_req > 0) {
+            g_host_kv = true;
+            g_host_kv_rows = (size_t) ctx;
+            const size_t b = g_host_kv_rows * KD * (g_kv_fp8 ? 1 : 2);
+            g_kv_stage_k = dalloc<uint8_t>(b), g_kv_stage_v = dalloc<uint8_t>(b);
+            maya::platform::protocol_printf("ik2: K/V window: the staging pair %.0f MiB (the context's rows, both tiers)\n",
+                        (double) (2 * b) / (1 << 20));
+        }
         continue;   // (the state is the host's: hosted_bind)
 #endif
         const bool kv_host = v < (int) g_kv_host.size() && g_kv_host[v];
@@ -13676,7 +13912,7 @@ int main(int argc, char** argv) {
     // (the resident path keeps every expert in VRAM, so no pinned host copy is needed: the experts go from where the
     //  files are mapped straight to their slots, and stay in the page cache for the next load - SAGUARO_IK2_HOST=pinned: as
     //  for the other models)
-    const bool host_mmap = !S.sv && (getenv("SAGUARO_IK2_HOST") ? std::string(getenv("SAGUARO_IK2_HOST")) == "mmap" : g_fast_want);
+    const bool host_mmap = !S.sv && (!host_copy_env().empty() ? host_copy_env() == "mmap" : g_fast_want);
 #if defined(SAGUARO_IK2_PASCAL) && !defined(_WIN32)
     // (Pascal's PCs - a P40 beside 32 GB of RAM: the experts' pages of the mapped files read ahead a layer at a time
     //  as the resident path copies it to VRAM, then dropped from this process and the page cache - nothing reads them
@@ -14449,9 +14685,15 @@ int main(int argc, char** argv) {
     }
     CU(mem_info(&fr, &tot));
     // (what is left free: 2 GiB beside a cache that streams experts in and out; a quarter of one when every expert
-    //  stays in VRAM - nothing more is allocated but a token's graph; the offload path: SAGUARO_IK2_ROOM_MB, 1 GiB)
+    //  stays in VRAM - nothing more is allocated but a token's graph; the offload path: SAGUARO_IK2_ROOM_MB, 1 GiB, and
+    //  256 MiB on the model host, which books the conversations and the kernels' scratch itself: ik2_spec.hpp kRoomMb)
+#ifdef SAGUARO_IK2_HOSTED
+    constexpr double room_mb = 256.0;
+#else
+    constexpr double room_mb = 1024.0;
+#endif
     const size_t room = g_fast_want ? (size_t) 256 << 20
-                      : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : 1024.0) << 20
+                      : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : room_mb) << 20
                                    : (size_t) 2 << 30;
 #ifdef SAGUARO_IK2_HOSTED
     // (ik2-give, unit 3 step 1: with SAGUARO_IK2_HOST_GIVE the offload path's cache is sized with the state at
@@ -18063,7 +18305,8 @@ struct HostedCall {
     int stride = 0;
     int* n = nullptr;
 };
-ik2::host::CallGate<HostedCall> g_hgate;
+// (never destroyed: the engine's thread waits on it until the process ends, and exit() would wait for that thread)
+ik2::host::CallGate<HostedCall>& g_hgate = *new ik2::host::CallGate<HostedCall>;
 int g_hchunk = 0;
 
 // The DSpark drafter (ik2_draft.cu, Config::draft) and the state its context needs (docs/design/IK2-ON-HOST.md
@@ -18086,7 +18329,7 @@ int64_t g_hdraft_ctx = 0;    // its rows: [0, g_hdraft_ctx) (the tail may be a r
 // its own (g_fgraph / g_tpgraph are the bound slot's) and a state at other addresses takes the slot longest unused.
 struct HostedSlot {
     std::vector<ik2::host::VisitState> st;
-    FastGraph f[4], tp[4];
+    FastGraph f[kOutModes], tp[kOutModes];
     uint64_t used = 0;
 };
 std::vector<HostedSlot> g_hslots;
@@ -18105,7 +18348,7 @@ void hosted_drop_all() {
     const int cur = g_hcur >= 0 ? g_hcur : g_hcur <= -2 ? -2 - g_hcur : -1;
     for (size_t s = 0; s < g_hslots.size(); ++s) {
         HostedSlot& S = g_hslots[s];
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kOutModes; ++i) {
             hosted_drop((int) s == cur ? g_fgraph[i] : S.f[i]);
             hosted_drop((int) s == cur ? g_tpgraph[i] : S.tp[i]);
         }
@@ -18145,6 +18388,7 @@ void hosted_give(Model& M, HostedCall& c) {
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
     CU(cudaSetDevice(0));
+    cache_to_host();
     std::vector<ik2plan::GivePool> pins(EC.pools.size());
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const auto& P = EC.pools[p];
@@ -18167,20 +18411,12 @@ void hosted_give(Model& M, HostedCall& c) {
                          st.pool, code);
             continue;   // (the bookkeeping below follows what really went back)
         }
-        // (the slots past the new end give their experts up: dc.owner says what each held, the tables lose it,
-        //  and no copy goes back - the RAM store holds every one)
+        // (the slots past the new end give their experts up; no copy goes back - the RAM store holds every one)
         const int n1 = (int) std::min<size_t>((size_t) n0, after / P.slot_bytes);
-        std::vector<int> own((size_t) (n0 - n1));
-        if (!own.empty())
-            CU(cudaMemcpy(own.data(), dc.owner + n1, own.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        for (int i = 0; i < (int) own.size(); ++i) {
-            const int s = n1 + i, key = own[(size_t) i];
-            if (key >= 0) EC.loc[(size_t) key] = -1;
+        for (int s = n1; s < n0; ++s) {
+            ExpertCache::unlink(P, s);
+            if (P.owner[(size_t) s] >= 0) EC.loc[(size_t) P.owner[(size_t) s]] = -1;
             P.owner[(size_t) s] = -1;
-        }
-        if (!own.empty()) {
-            std::vector<int> free_tail((size_t) (n0 - n1), -1);
-            CU(cudaMemcpy(dc.owner + n1, free_tail.data(), free_tail.size() * sizeof(int), cudaMemcpyHostToDevice));
         }
         dc.n = n1;
         dc.ghost_win = (uint32_t) ((size_t) n1 * (size_t) g_dc_gmult);
@@ -18188,15 +18424,10 @@ void hosted_give(Model& M, HostedCall& c) {
         CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
         hand = n1 > 0 ? hand % n1 : 0;
         CU(cudaMemcpy(dc.hand, &hand, sizeof(int), cudaMemcpyHostToDevice));
-        // (the host's mirrors follow the pool's new size, as kv_take's step 4 does: the queues reset with the
-        //  free list - nothing refills a given slot until a miss fetches into it again)
         P.n_slots = P.n_active = n1;
         P.owner.resize((size_t) n1, -1), P.used.resize((size_t) n1, 0), P.sseq.resize((size_t) n1, 0);
         P.qid.resize((size_t) n1, 0), P.freq.resize((size_t) n1, 0);
         P.prev.resize((size_t) n1, -1), P.next.resize((size_t) n1, -1);
-        for (int s = 0; s < n1; ++s) P.prev[(size_t) s] = P.next[(size_t) s] = -1, P.qid[(size_t) s] = 0;
-        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
-        P.prob_sz = P.main_sz = 0;
         ExpertCache::rebuild_free(P);
         given += before - after;
         std::fprintf(stderr, "saguaro ik2 give: pool %d gave %d experts, unmapped %zu of %zu units (%.2f GiB)\n",
@@ -18204,9 +18435,6 @@ void hosted_give(Model& M, HostedCall& c) {
                      (before - after) / 1073741824.0);
     }
     if (given) {
-        // (the tables: the given experts' entries null - the next miss fetches them.  off_tables rebuilds from
-        //  EC.loc, which the clears above updated; the device loc table follows the host's.)
-        CU(cudaMemcpy(g_offs.dcache_loc, EC.loc.data(), EC.loc.size() * sizeof(int), cudaMemcpyHostToDevice));
         hosted_drop_all();
         g_offs.tick = ~0ull;
         off_tables(M);
@@ -18245,6 +18473,7 @@ void hosted_take(Model& M, HostedCall& c) {
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
     CU(cudaSetDevice(0));
+    cache_to_host();
     std::vector<ik2plan::GivePool> pins(EC.pools.size());
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const auto& P = EC.pools[p];
@@ -18269,12 +18498,8 @@ void hosted_take(Model& M, HostedCall& c) {
         // (the new slots are free - owner -1, no expert points at them; the cache fills them by misses)
         const int n1 = (int) std::min<size_t>((size_t) P.n_first, after / P.slot_bytes);
         if (n1 > n0) {
-            std::vector<int> fresh((size_t) (n1 - n0), -1);
-            CU(cudaMemcpy(dc.owner + n0, fresh.data(), fresh.size() * sizeof(int), cudaMemcpyHostToDevice));
             std::vector<uint32_t> z((size_t) (n1 - n0), 0);
             CU(cudaMemcpy(dc.used + n0, z.data(), z.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-            std::vector<uint8_t> zf((size_t) (n1 - n0), 0);
-            CU(cudaMemcpy(dc.freq + n0, zf.data(), zf.size(), cudaMemcpyHostToDevice));
         }
         dc.n = n1;
         dc.ghost_win = (uint32_t) ((size_t) n1 * (size_t) g_dc_gmult);
@@ -18286,9 +18511,6 @@ void hosted_take(Model& M, HostedCall& c) {
         P.owner.resize((size_t) n1, -1), P.used.resize((size_t) n1, 0), P.sseq.resize((size_t) n1, 0);
         P.qid.resize((size_t) n1, 0), P.freq.resize((size_t) n1, 0);
         P.prev.resize((size_t) n1, -1), P.next.resize((size_t) n1, -1);
-        for (int s = 0; s < n1; ++s) P.prev[(size_t) s] = P.next[(size_t) s] = -1, P.qid[(size_t) s] = 0;
-        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
-        P.prob_sz = P.main_sz = 0;
         ExpertCache::rebuild_free(P);
         taken += after - before;
         std::fprintf(stderr, "saguaro ik2 give: pool %d took %d slots back, committed %zu of %zu units (%.2f GiB)\n",
@@ -18296,7 +18518,6 @@ void hosted_take(Model& M, HostedCall& c) {
                      (after - before) / 1073741824.0);
     }
     if (taken) {
-        CU(cudaMemcpy(g_offs.dcache_loc, EC.loc.data(), EC.loc.size() * sizeof(int), cudaMemcpyHostToDevice));
         hosted_drop_all();
         g_offs.tick = ~0ull;
         off_tables(M);
@@ -18337,7 +18558,7 @@ int hosted_slot(Model& M, const std::vector<ik2::host::VisitState>& st, uint64_t
         }
         use_dev(0);
         HostedSlot& S = g_hslots[s];
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kOutModes; ++i) {
             hosted_drop(s == g_hcur ? g_fgraph[i] : S.f[i]);
             hosted_drop(s == g_hcur ? g_tpgraph[i] : S.tp[i]);
         }
@@ -18360,7 +18581,7 @@ void hosted_bind(Model& M, int s) {
     if (s == g_hcur) return;
     const int was = g_hcur >= 0 ? g_hcur : g_hcur <= -2 ? -2 - g_hcur : -1;
     if (was != s) {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kOutModes; ++i) {
             if (was >= 0) std::swap(g_hslots[was].f[i], g_fgraph[i]), std::swap(g_hslots[was].tp[i], g_tpgraph[i]);
             std::swap(g_hslots[s].f[i], g_fgraph[i]), std::swap(g_hslots[s].tp[i], g_tpgraph[i]);
         }
@@ -18368,6 +18589,10 @@ void hosted_bind(Model& M, int s) {
     auto set = [](Visit& V, const ik2::host::VisitState& x) {
         if (g_kv_fp8) V.kc8 = (uint8_t*) x.k, V.vc8 = (uint8_t*) x.v;
         else V.kc = (uint16_t*) x.k, V.vc = (uint16_t*) x.v;
+        // (ik2-kvstream-144) the K/V window: the host tier's rows and the split ride with them; kv_host says the
+        // visit has host rows (the engine's own --kv-streaming never runs here - the load passes it "off")
+        V.hk = x.hk, V.hv = x.hv, V.split = x.split;
+        V.kv_host = x.hk != nullptr;
         V.h_k = x.h_k, V.h_v = x.h_v, V.h_attn = x.h_attn, V.h_mlp = x.h_mlp, V.kv_cap = x.cap;
         // the verify window's conv records (ik2_host.hpp's VisitState): the conversation's own (its draft_rec state
         // part), null where it has none - the one-token path never reads them, the block path's window() does
@@ -18380,6 +18605,10 @@ void hosted_bind(Model& M, int s) {
             set(M.V[(size_t) m * nv + v], x);   // (under --tp the main model lists every member's visits)
             if (m) set(g_tpm[m]->V[v], x);
         }
+    // (ik2-kvstream-144) the bound conversation has host rows: the token and window graphs are skipped for it (the
+    // staging copies follow the position - launched as they go, never recorded)
+    g_hhost = std::any_of(g_hslots[s].st.begin(), g_hslots[s].st.end(),
+                          [](const ik2::host::VisitState& x) { return x.hk != nullptr; });
     g_hcur = s;
 }
 
@@ -18411,18 +18640,69 @@ void hosted_taps(const ik2::host::Row& R, int64_t p0, int64_t n) {
     g_hdraft_ctx = std::max(g_hdraft_ctx, p0 + n);
 }
 
+// A conversation's convs rolled back to n of its last window's tokens (ik2_host.hpp's Row contract): the records are
+// the conversation's own - its draft_rec part's rec_old / rec_x, the same bytes the block path's rollback_block reads
+// (ik2_main.cu's host_recs) - one visit's four convs at a time.  The engine's rollback() (ik2_main.cu:11404) reads
+// the bound visits' instead; this reads the VisitStates directly, so a call that runs before the block path is bound
+// (hosted_row, hosted_par) rolls back too.  NemoChonk's begin rolls its window back the same way (nc_model.cpp:1170).
+void hosted_rollback(Model& M, const std::vector<ik2::host::VisitState>& st, int n) {
+    const Config& c = M.c;
+    const int KD = c.KV * c.D, C = c.C;
+    for (size_t v = 0; v < st.size(); ++v) {
+        const auto& x = st[v];
+        float* hist[4] = {x.h_k, x.h_v, x.h_attn, x.h_mlp};
+        const int cc[4] = {KD, KD, C, C};
+        for (int i = 0; i < 4; ++i) {
+            if (!x.rec_old[i] || !x.rec_x[i]) continue;   // (a conversation without the records: nothing to undo)
+            k::conv_hist_after(x.rec_old[i], x.rec_x[i], n, cc[i], hist[i], g_s);
+        }
+    }
+}
+
+// (ik2-pictures-144) the call's pictures seated for the engine's g_img (ik2_host.hpp's Row::pics): each
+// picture's rows copied into g_img.rows - the GENI path's own shape (ik2_main.cu:2415's Pictures) - and
+// row_at over the positions they cover, so place_pictures (:2462) and the single-token guards (:10257,
+// :10437, :10452) read them as they read the GENI path's.  Positions outside the seated spans read -1 (a
+// token), as row_at does past the GENI prompt.  The rows are the host's (the encoded file outlives the read,
+// model.hpp:320) and the call runs to the end before the family lets them go: the copy is the call's own.
+void hosted_seat(Model& M, const ik2::host::Row& R) {
+    g_img.clear();
+    if (R.pics.empty()) return;
+    const size_t C = M.c.C;
+    int64_t end = 0;
+    size_t total = 0;
+    for (const auto& p : R.pics) end = std::max<int64_t>(end, p.pos + p.n), total += (size_t) p.n;
+    g_img.rows.resize(total * C);
+    g_img.row_at.assign((size_t) end, -1);
+    int r = 0;
+    for (const auto& p : R.pics) {
+        std::memcpy(g_img.rows.data() + (size_t) r * C, p.rows, (size_t) p.n * C * 4);
+        for (int t = 0; t < p.n; ++t) g_img.row_at[(size_t) p.pos + t] = r + t;
+        r += p.n;
+    }
+    g_img.n = (int) total;
+}
+
 // row r's tokens through forward(), its last token's logits where wanted; false: stopped between two passes
 bool hosted_row(Model& M, HostedCall& c, size_t r) {
     const auto& R = c.rows[r];
     if (c.stop && c.stop->load(std::memory_order_relaxed)) return false;
+    hosted_seat(M, R);   // (ik2-pictures-144) this row's pictures for this call's passes - none for a text read
     hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
     if (R.pos == 0) hosted_clear_convs(M, *R.st);
+    // (ik2-joined: a width-1 step (or a read) whose pos falls inside the conversation's last verify window has its
+    //  convs rolled back to pos first - a step between two windows must not read the rejected tail's conv history,
+    //  and the family disarms the window after the call (run's draft_meta clear, ik2_model.cpp).)
+    if (ik2::host::window_open(R.win_base, R.win_n, R.pos))
+        hosted_rollback(M, *R.st, (int) (R.pos - R.win_base));
     std::vector<float> lo;
     std::vector<int> am;
     double t_exp = 0;
     const int read = ik2::host::in_passes(R.n, g_hchunk, c.stop, [&](int at, int n, bool last) {
         if (!g_drive_err.empty()) return;   // (ik2-drive step 4: a drive read failed - the passes after it do not run)
-        forward(M, R.tokens + at, n, (int) R.pos + at, false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
+        g_dev_logits = nullptr;
+        forward(M, R.tokens + at, n, (int) R.pos + at, false,
+                !(last && c.logits) ? OutMode::kNone : c.dev == 0 && g_tpn == 1 ? OutMode::kDevice : OutMode::kLogits,
                 std::string(), lo, &am, t_exp);
         hosted_taps(R, R.pos + at, n);   // (the drafter's context for the chunk's rows, as they run)
         c.done += n;
@@ -18439,7 +18719,10 @@ bool hosted_row(Model& M, HostedCall& c, size_t r) {
         }
         if (!c.logits) return true;
         float* to = c.logits + r * (size_t) M.c.n_vocab;
-        if (c.dev < 0) std::memcpy(to, lo.data(), (size_t) M.c.n_vocab * 4);
+        if (g_dev_logits) {   // (left on the card the host samples on)
+            CU(cudaMemcpyAsync(to, g_dev_logits, (size_t) M.c.n_vocab * 4, cudaMemcpyDeviceToDevice, g_s));
+            CU(cudaStreamSynchronize(g_s));
+        } else if (c.dev < 0) std::memcpy(to, lo.data(), (size_t) M.c.n_vocab * 4);
         else {
             use_dev(c.dev);
             CU(cudaMemcpy(to, lo.data(), (size_t) M.c.n_vocab * 4, cudaMemcpyHostToDevice));
@@ -18452,8 +18735,9 @@ bool hosted_row(Model& M, HostedCall& c, size_t r) {
     return false;
 }
 
-// several rows of one token each in one pass (par_step): one GPU that holds every expert
+// several rows of one token each in one pass (par_step): one GPU, the experts all on it - or in RAM (SAGUARO_IK2_HOST_JOIN)
 void hosted_par(Model& M, HostedCall& c) {
+    g_img.clear();   // (ik2-pictures-144) a decode's rows carry no pictures: the last read's rows are its no more
     const int T = (int) c.rows.size();
     const uint64_t since = g_htick + 1;
     std::vector<std::pair<int, int>> by;   // (par_step takes its rows by slot)
@@ -18473,6 +18757,11 @@ void hosted_par(Model& M, HostedCall& c) {
         if (!M.L[V.l].sliding) V.kv_cap = cap;
         else V.kv_cap = (*c.rows[0].st)[caps.size() - 1].cap;
     }
+    // (ik2-joined: each row whose pos falls inside its last verify window has its convs rolled back to pos first,
+    //  as hosted_row does - a shared step reads the convs like any other call.)
+    for (const auto& R : c.rows)
+        if (ik2::host::window_open(R.win_base, R.win_n, R.pos))
+            hosted_rollback(M, *R.st, (int) (R.pos - R.win_base));
     par_step(M, T, tok, pos, sl, c.logits != nullptr, am);
     g_hdraft_taps = false;   // (par_step leaves no taps of its rows in g_taps: the last pass's are another's or stale)
     for (size_t v = 0; v < M.V.size(); ++v) M.V[v].kv_cap = caps[v];
@@ -18509,17 +18798,29 @@ void host_recs(Model& M) {
     CU(cudaMemcpy(g_blk.recs, recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
 }
 
-// The rows' verify windows through the block path, one row at a time (ik2_host.hpp's window()): each row's n tokens at
-// pos are one window, every cell's logits to c.logits [rows][n][n_vocab]. A row whose pos falls inside its last window
-// (win_base / win_n, the conversation's draft_meta) has its convs rolled back to it first (block_rollback), so a partly
-// accepted window's conv tail is undone. The block path's graph bakes one conversation's addresses and the rows are
-// several conversations, so the window runs its launches one by one (g_graph off for the call; a per-slot block graph
-// is a later unit).
+// The rows' verify windows, one row at a time (ik2_host.hpp's window()): each row's n tokens at pos are one window,
+// every cell's logits to c.logits [rows][n][n_vocab]. A row whose pos falls inside its last window (win_base / win_n,
+// the conversation's draft_meta) has its convs rolled back to it first, so a partly accepted window's conv tail is
+// undone. The block path's graph bakes one conversation's addresses and the rows are several conversations, so the
+// window runs its launches one by one (g_graph off for the call; a per-slot block graph is a later unit).
+// (ik2-joined, item 1: the block path runs where the engine itself runs it - every expert resident (g_fast) or the
+//  dynamic cache (g_off_dynamic), the use_block gate of the spec and prompt paths (ik2_main.cu:10448, :17943). Where
+//  it does not run - the cache path with experts the card does not all hold, which SAGUARO_IK2_HOST_DRIVE forces (its
+//  load registers no page of the store: the offload path's GPU fetch reads registered memory only) - the window runs
+//  through the token path instead: one forward pass over the row's tokens with every cell's logits, the convs recorded
+//  (g_rec) for the next call's rollback, as the engine's own fallback runs a window (ik2_main.cu:17943, :17968).
+//  Neither branch reads a page a give-way may have returned: the block branch's misses are the dynamic cache's own
+//  (off_cache_plan over g_offs.host), the fallback's the ExpertCache's (copy_in - the drive's miss branch under
+//  SAGUARO_IK2_HOST_DRIVE, ik2_main.cu:2073).)
 void hosted_window(Model& M, HostedCall& c) {
+    g_img.clear();   // (ik2-pictures-144) a verify window is a decode's: its token-path fallback runs forward(),
+                     // which reads g_img - the last read's rows must not be there for it (hosted_row seats a
+                     // read's own; a window carries none)
     const int V = M.c.n_vocab;
     std::vector<float> lo;
     const bool graph = g_graph;
     g_graph = false;
+    const bool block = g_fast || g_off_dynamic;
     for (size_t r = 0; r < c.rows.size(); ++r) {
         const auto& R = c.rows[r];
         if (R.n < 1 || R.n > kBlockMax) {
@@ -18529,11 +18830,27 @@ void hosted_window(Model& M, HostedCall& c) {
             return;
         }
         hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
-        host_recs(M);   // (the block path's records point at this conversation's)
-        if (R.win_base >= 0 && R.win_n > 0 && R.pos >= R.win_base && R.pos < R.win_base + R.win_n)
-            block_rollback((int) (R.pos - R.win_base));   // (undo the last window's conv tail to here)
+        const bool in_win = ik2::host::window_open(R.win_base, R.win_n, R.pos);
         lo.clear();
-        fast_block(M, R.tokens, R.n, (int) R.pos, OutMode::kLogits, lo, nullptr);
+        if (block) {
+            host_recs(M);   // (the block path's records point at this conversation's)
+            if (in_win) block_rollback((int) (R.pos - R.win_base));   // (undo the last window's conv tail to here)
+            fast_block(M, R.tokens, R.n, (int) R.pos, OutMode::kLogits, lo, nullptr);
+        } else {
+            if (in_win) hosted_rollback(M, *R.st, (int) (R.pos - R.win_base));
+            std::vector<int> am;
+            double t_exp = 0;
+            const bool rec = g_rec;
+            g_rec = true;   // the window's conv records for the next call's rollback, as the block path's are
+            forward(M, R.tokens, R.n, (int) R.pos, true, OutMode::kLogits, std::string(), lo, &am, t_exp);
+            g_rec = rec;
+            if (!g_drive_err.empty()) {   // (ik2-drive step 4: a drive read failed - the call ends with it, never with wrong numbers)
+                c.err = std::move(g_drive_err);
+                g_drive_err.clear();
+                g_graph = graph;
+                return;
+            }
+        }
         hosted_taps(R, R.pos, R.n);   // (the drafter's context for the window's rows; the last row's taps are the fresh ones)
         c.done += R.n;
         if (!c.logits) continue;
@@ -18591,8 +18908,21 @@ void hosted_run(Model& M, HostedCall& c) {
         }
     if (c.window) return hosted_window(M, c);
     if (!c.drows.empty()) return hosted_draft(M, c);
-    bool one = g_fast && g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
+    bool one = g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
     for (const auto& R : c.rows) one = one && R.n == 1 && R.pos > 0;
+    // (ik2-kvstream-144) a row whose K/V stand in the host tier runs alone: par_step's slot caches are the engine's
+    // own and do not read through the split - hosted_row reads the window too (the answers are the same, the shared
+    // step's gain is not)
+    for (const auto& R : c.rows)
+        for (const auto& x : *R.st) one = one && x.hk == nullptr;
+    // (ik2-chats, item 4: with the experts in RAM the rows share one pass too where SAGUARO_IK2_HOST_JOIN is on -
+    //  hosted_par's par_step runs its offload branch (the window's plan over the rows' union); the geometry's
+    //  bound is the plan's own: par_join_rows_per_round > 0, a round's picks never past the fetch list's
+    //  kOffMaxK.  One row alone keeps its path and speed (rows.size() > 1 above); the switch off, the rows run
+    //  one after another as before.)
+    if (one && !g_fast)
+        one = g_host_join && g_off_dynamic && !g_lane &&
+              ik2plan::par_join_rows_per_round((int) c.rows.size(), M.c.K, k::kOffMaxK) > 0;
     static_assert(kParMax == ik2::host::kMaxRows);
     if (one) return hosted_par(M, c);
     for (size_t r = 0; r < c.rows.size(); ++r)   // (experts in RAM, a pair: the rows one after another)
@@ -18621,6 +18951,12 @@ bool load(const Config& cfg, std::string& err) {
         err = "a Strata pack is not on the host path yet, a GGUF is";
         return false;
     }
+    // (ik2-kvstream-144) the K/V window is one card's: the engine refuses --tp with its own --kv-streaming on
+    // ("--kv-streaming is not implemented with --tp" near the visit loop), so a pair cannot share the window
+    if (cfg.kv_window > 0 && cfg.tp > 1) {
+        err = "the K/V window is one card's, and a pair runs tensor parallel: it cannot be shared there";
+        return false;
+    }
     if (!g_hgate.begin(err)) return false;
     g_hchunk = cfg.chunk;
     g_hosted_keep = cfg.keep;
@@ -18631,6 +18967,9 @@ bool load(const Config& cfg, std::string& err) {
         std::vector<std::string> a = {"saguaro-ik2", "--model", cfg.model, "--serve", "--max-context", std::to_string(cfg.ctx),
                                       "--chunk", std::to_string(cfg.chunk), "--tp", std::to_string(cfg.tp),
                                       "--kv-streaming", "off"};
+        // (ik2-kvstream-144) the family's K/V window: the engine's own --kv-streaming stays off (its ring and swing
+        // are for the CLI's window); the window's reads go through the staging pair the load allocates for it
+        if (cfg.kv_window > 0) a.insert(a.end(), {"--kv-window", std::to_string(cfg.kv_window)});
         // The DSpark drafter (ik2-draft-144's step 3): the engine's own --draft load takes it from here - its fit,
         // its head fold, its taps' rows (g_taps). Where it does not fit the load leaves it out and says so (a NOTE
         // line) and has_drafter() is false; the answers are the same, without drafting's speed.

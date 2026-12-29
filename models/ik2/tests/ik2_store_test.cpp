@@ -8,6 +8,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -26,7 +27,7 @@ static void expect(bool ok, const std::string& what) {
 
 static constexpr int64_t kCtx = 4096;
 
-// position p's rows of every full visit, the whole of every ring and history: written with, or compared to, `seed`'s values
+// position p's rows of every full visit, the rows of every ring a conversation of `used` positions reads, the histories: written with, or compared to, `seed`'s values
 static bool touch(const fam::Geometry& g, int tp, const Record& r, int64_t used, int seed, bool write, bool fixed_only = false) {
     std::string err;
     const auto st = fam::visit_states(g, tp, kCtx, KvView{r.views}, used, err);
@@ -46,9 +47,14 @@ static bool touch(const fam::Geometry& g, int tp, const Record& r, int64_t used,
         const auto& x = st[i];
         const bool slide = g.sliding((int) (i % (size_t) g.c.n_visit));
         if (slide || !fixed_only)
-            for (int64_t p = 0; p < (slide ? x.cap : used); ++p) {
-                piece((uint8_t*) x.k + (size_t) p * row, row, i * 100000 + (size_t) p * 2);
-                piece((uint8_t*) x.v + (size_t) p * row, row, i * 100000 + (size_t) p * 2 + 1);
+            for (int64_t at = slide ? std::max<int64_t>(0, used - g.c.window) : 0; at < used; ++at) {
+                const int64_t p = slide ? at % x.cap : at;
+                // (ik2-kvstream-144) the window: the host tier's rows [0, split) ride through hk / hv, the card's
+                // through k / v - the visit's pointers are placed at position 0, so below the split they are not
+                // behind k / v (the engine's stage_visit reads the two tiers apart too)
+                const bool host = x.split > 0 && p < x.split;
+                piece((uint8_t*) (host ? x.hk : x.k) + (size_t) p * row, row, i * 100000 + (size_t) p * 2);
+                piece((uint8_t*) (host ? x.hv : x.v) + (size_t) p * row, row, i * 100000 + (size_t) p * 2 + 1);
             }
         size_t h = 0;
         for (float* q : {x.h_k, x.h_v}) piece(q, 12 * KD, 777 + i * 10 + h++);
@@ -63,7 +69,7 @@ static bool touch(const fam::Geometry& g, int tp, const Record& r, int64_t used,
     return same;
 }
 
-static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, const std::string& name) {
+static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, const std::string& name, int64_t n) {
     const fs::path dir = fs::temp_directory_path() / ("ik2_store_test_" + std::to_string((long) ::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
@@ -84,17 +90,19 @@ static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, co
         touch(g, tp, *r, 16, 1, true);
         r->fed.assign(16, 7);
         const int64_t before = r->views[0].vram.cells;
-        expect(store.ensure_cells(*r, 100, err) && r->views[0].vram.cells > before, name + "grown " + err);
+        expect(store.ensure_cells(*r, n, err) && r->views[0].vram.cells > before, name + "grown " + err);
         expect(touch(g, tp, *r, 16, 1, false), name + "the growth keeps every visit's rows");
         meta(*r)->win_base = kMarkBase, meta(*r)->win_n = kMarkN;
-        touch(g, tp, *r, 100, 2, true);
-        r->fed.assign(100, 7);
-        expect(store.checkpoint(*r, std::vector<int32_t>(100, 7), err), name + "checkpoint " + err);
-        touch(g, tp, *r, 100, 3, true, true);
-        expect(!touch(g, tp, *r, 100, 2, false), name + "the rings and histories were changed");
-        expect(store.restore_checkpoint(*r, err) && touch(g, tp, *r, 100, 2, false), name + "back at the checkpoint " + err);
+        touch(g, tp, *r, n, 2, true);
+        r->fed.assign((size_t) n, 7);
+        expect(store.checkpoint(*r, std::vector<int32_t>((size_t) n, 7), err), name + "checkpoint " + err);
+        expect(r->ckpt_fixed[1].size() == spec.state[1].fixed_bytes / (uint64_t) spec.state[1].ring * (uint64_t) std::min(n, spec.state[1].ring_live),
+               name + "the checkpoint keeps the ring's live rows alone");
+        touch(g, tp, *r, n, 3, true, true);
+        expect(!touch(g, tp, *r, n, 2, false), name + "the rings and histories were changed");
+        expect(store.restore_checkpoint(*r, err) && touch(g, tp, *r, n, 2, false), name + "back at the checkpoint " + err);
         expect(store.park(*r, err), name + "parked " + err);
-        expect(store.make_resident(*r, err) && touch(g, tp, *r, 100, 2, false), name + "back from host memory " + err);
+        expect(store.make_resident(*r, err) && touch(g, tp, *r, n, 2, false), name + "back from host memory " + err);
         // (park frees the views until make_resident: the window's position is looked for once it is back)
         expect(meta(*r)->win_base == kMarkBase && meta(*r)->win_n == kMarkN, name + "the window's position survived the park");
         expect(store.save(*r, err), name + "saved " + err);
@@ -103,9 +111,56 @@ static void round_trip(const fam::Geometry& g, const ModelSpec& spec, int tp, co
     Store again(spec, *mem, sc);
     expect(again.load_dir() == 1, name + "a new store finds the file");
     for (Record* r : again.records()) {
-        expect(again.make_resident(*r, err) && r->fed.size() == 100, name + "loaded " + err);
-        expect(touch(g, tp, *r, 100, 2, false), name + "every visit's state is the saved one");
+        expect(again.make_resident(*r, err) && r->fed.size() == (size_t) n, name + "loaded " + err);
+        expect(touch(g, tp, *r, n, 2, false), name + "every visit's state is the saved one");
         expect(meta(*r)->win_base == kMarkBase && meta(*r)->win_n == kMarkN, name + "the window's position is the saved one");
+    }
+    fs::remove_all(dir);
+}
+
+// (ik2-kvstream-144, docs/design/IK2-ON-HOST.md unit 5) the K/V window through the store: kv_global is Tier::both,
+// the store keeps its newest cells on the card and slides its oldest to the pinned host tier (StoreConfig::
+// window_cells).  The conversation grows past the window, the slide puts the oldest cells in the host tier, and the
+// values written through visit_states - the host tier's rows through the visit's hk / hv, the card's through its k /
+// v - are found there again after a park and a restore, a checkpoint and a restore, and a save read back by a new
+// store.  This is the test that fails without the change: before ik2-kvstream-144 visit_states refused a split.
+static void round_trip_window(const fam::Geometry& g, const ModelSpec& spec, int tp, const std::string& name) {
+    const int64_t win = 32, used = 96;
+    const fs::path dir = fs::temp_directory_path() / ("ik2_store_win_test_" + std::to_string((long) ::getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    saguaro::conv::StoreConfig sc;
+    sc.initial_cells = 16, sc.max_cells = kCtx, sc.dir = dir.string(), sc.window_cells = win;
+    sc.identity = saguaro::conv::spec_identity(spec, "pack");
+    std::string err;
+    {
+        auto mem = saguaro::mem::make_host_part_memory();
+        Store store(spec, *mem, sc);
+        Record* r = store.create(0, err);
+        expect(r && store.ensure_cells(*r, used, err), name + "a conversation of " + std::to_string(used) + " positions " + err);
+        if (!r) return;
+        // the slide: the window's cells on the card, the older ones in the host tier
+        const PartView& kg = r->views[0];
+        expect(kg.split > 0 && kg.split + kg.vram.cells >= used,
+               name + "the window slid: " + std::to_string(kg.split) + " in the host tier, " +
+                   std::to_string(kg.vram.cells) + " on the card");
+        r->fed.assign(used, 7);
+        touch(g, tp, *r, used, 2, true);
+        expect(store.checkpoint(*r, std::vector<int32_t>(used, 7), err), name + "checkpoint " + err);
+        touch(g, tp, *r, used, 3, true, true);
+        expect(!touch(g, tp, *r, used, 2, false), name + "the rings and histories were changed");
+        expect(store.restore_checkpoint(*r, err) && touch(g, tp, *r, used, 2, false), name + "back at the checkpoint " + err);
+        expect(store.park(*r, err), name + "parked " + err);
+        expect(store.make_resident(*r, err), name + "back from host memory " + err);
+        expect(touch(g, tp, *r, used, 2, false), name + "every visit's state survived the park");
+        expect(store.save(*r, err), name + "saved " + err);
+    }
+    auto mem = saguaro::mem::make_host_part_memory();
+    Store again(spec, *mem, sc);
+    expect(again.load_dir() == 1, name + "a new store finds the file");
+    for (Record* r : again.records()) {
+        expect(again.make_resident(*r, err) && r->fed.size() == (size_t) used, name + "loaded " + err);
+        expect(touch(g, tp, *r, used, 2, false), name + "every visit's state is the saved one");
     }
     fs::remove_all(dir);
 }
@@ -121,9 +176,18 @@ int main() {
     if (ok) {
         ModelConfig cfg;
         cfg.pack = path, cfg.max_context = kCtx, cfg.devices = {0};
-        round_trip(g, fam::describe(g, cfg), 1, "f16: ");
+        const int64_t ring = fam::ring_rows(g, kCtx);
+        expect(ring < 3000 && ring > 100, "3000 positions pass the ring's end");
+        for (int64_t n : {(int64_t) 100, ring + 5, (int64_t) 3000}) round_trip(g, fam::describe(g, cfg), 1, "f16, " + std::to_string(n) + ": ", n);
         ::setenv("SAGUARO_IK2_KV", "fp8", 1);
-        round_trip(g, fam::describe(g, cfg), 1, "fp8: ");
+        round_trip(g, fam::describe(g, cfg), 1, "fp8: ", 3000);
+        ::unsetenv("SAGUARO_IK2_KV");
+        // (ik2-kvstream-144: the K/V window through the store - the test that fails without the change)
+        ModelConfig wc = cfg;
+        wc.kv_window = 32;
+        round_trip_window(g, fam::describe(g, wc), 1, "window f16: ");
+        ::setenv("SAGUARO_IK2_KV", "fp8", 1);
+        round_trip_window(g, fam::describe(g, wc), 1, "window fp8: ");
         ::unsetenv("SAGUARO_IK2_KV");
     }
     fs::remove(path);

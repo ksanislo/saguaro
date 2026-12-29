@@ -8357,6 +8357,10 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
     if (F->prof_on) F->mark("dsa_proj_mv");
     // the latent cache - with KV streaming the layer's VRAM slots, the whole cache being the host copy
     uint16_t* lat = (uint16_t*) (state_ + dsa_lat_[(size_t) il]);
+    // the K/V window (unit 5): this layer's host-tier latent runs and the split - a row below the split is read from
+    // the host's region.  Null / 0 with no window (host_split_ 0, or a layer whose host runs are null, the NextN's).
+    const uint16_t* lat_host = (host_split_ > 0 && !dsa_lat_host_.empty()) ? dsa_lat_host_[(size_t) il] : nullptr;
+    const long long split = lat_host != nullptr ? host_split_ : 0;
     gf::DsaPrepArgs d;
     d.qr_raw = F->qr_raw;
     d.q_a_norm = Ly.q_a_norm;
@@ -8421,7 +8425,7 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
     // (with the profiler on, mla() marks its own steps)
     const gf::MlaMarks mla_marks = {[](void* f, const char* nm) { static_cast<FastState*>(f)->mark(nm); }, F};
     gf::mla(F->q, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head, F->attn_q, s, lat_q8_,
-            F->prof_on ? &mla_marks : nullptr, true);
+            F->prof_on ? &mla_marks : nullptr, true, lat_host, split);
     gf::MvJob o = {Ly.out.q, F->attn_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type,
                    g.n_head * g.v_head, g.n_embd};
     if (!gf::mv(&o, 1, s)) { err = "glm fast: dsa output"; return false; }

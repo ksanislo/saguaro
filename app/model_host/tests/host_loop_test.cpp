@@ -45,6 +45,8 @@
 #else
 #include <unistd.h>   // the temp names' getpid; the draft-line case's stderr capture (pipe / dup2) is
                       // POSIX-only and guarded below - the Windows build does not compile the tests
+#include <csignal>    // kill: the stale-folder sweep's pid answer
+#include <cctype>     // isdigit: the sweep's pid parse
 #define TEST_GETPID() ::getpid()
 #endif
 
@@ -819,6 +821,33 @@ std::string temp_dir(const char* what, bool device) {
     std::filesystem::remove_all(d);
     return d.string();
 }
+
+#ifndef _WIN32
+// A run killed before it removed its own folders (kill -9, a power cut): the next run removes this test's old
+// ones - the same prefix, the pid in the name gone (kill(pid, 0)'s answer, as engines/qfn/metal's window.cpp
+// asks) - and never another's (a running twin's pid is alive).  The pid sits at a different field in each of
+// the test's name shapes (host_loop_test-<what>-<pid>-d, host_loop_test-<pid>-h, host_loop_test-pack-<pid>.gguf,
+// host_loop_move_<pid>d), so the sweep takes the first digit run after the prefix: every <what> is letters, and
+// no other program's names carry this prefix.  Files too (the pack's .gguf), not only folders.
+void sweep_stale_temp_dirs() {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("host_loop_", 0) != 0) continue;
+        size_t i = strlen("host_loop_");
+        while (i < name.size() && !std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
+        if (i == name.size()) continue;                         // no pid in the name: not this test's - leave it
+        size_t j = i;
+        while (j < name.size() && std::isdigit(static_cast<unsigned char>(name[j]))) ++j;
+        const long pid = std::strtol(name.substr(i, j - i).c_str(), nullptr, 10);
+        if (pid <= 0) continue;
+        if (pid != (long) TEST_GETPID() && (kill((pid_t) pid, 0) == 0 || errno == EPERM)) continue;
+        std::filesystem::remove_all(e.path(), ec);
+    }
+}
+#else
+inline void sweep_stale_temp_dirs() {}   // (no cheap pid answer here: a killed run's folders stay)
+#endif
 
 // The card too small for what runs: the chats wait for each other, every answer comes out whole.
 void memory_cases(bool device) {
@@ -2810,6 +2839,7 @@ void window_points_case(bool device) {
         CHECK(r.ev.s[1].error.empty());
         CHECK(r.ev.s[1].toks == toy::toy_greedy(p, 5));
         CHECK(r.ev.s[1].reused > 0 && r.ev.s[1].reused <= 225);
+        std::filesystem::remove_all(dir);
     }
 }
 
@@ -3619,6 +3649,7 @@ void giveway_table_cases(bool device) {
         CHECK((fam.order == GWOrder{{1, 300}}));                     // (rank 1 asked once)
         stuck = false;
         r.store->wait_io();
+        std::filesystem::remove_all(dir);
     }
 }
 
@@ -3954,7 +3985,94 @@ void read_join_fault_cases(bool device) {
     }
 }
 
+// (points-gl-nc-144 step 1) A family without restore points - StoreConfig::point_every 0, Glimmer's and
+// NemoChonk's shape until SAGUARO_HOST_POINTS - in the three shapes where the next turn's prompt does not
+// carry the last request's reply the way the record holds it:
+//   a. a thinking closed at the server's limit: the answer's rest goes as a new request (the prompt + the
+//      thinking), whose reply-start checkpoint replaces the first request's; the next turn leaves the
+//      thinking out, and no checkpoint fits - the whole chat is read again;
+//   b. an answer stopped by the client: its continuation request's checkpoint replaced the first request's,
+//      and the next turn re-renders the history with a small difference inside the thinking (a finished
+//      turn re-renders with small differences, serve/server.py's Conversation note), so the replaced
+//      checkpoint - the one the next turn would go back to - is gone with it;
+//   c. an edited last turn: the edit stands after the reply-start checkpoint, which still fits - the one
+//      shape the reply-start checkpoint already saves at point_every 0 (the F5 case above).
+// Step 2 keeps the replaced checkpoint as the chat's one point (Store::checkpoint, runtime/conv), and
+// (a) and (b) go back to it (A1.size() - 3, the first request's reply start).  (The readings: Glimmer
+// declares rewind 16, glm_spec.hpp - the rings' slots past the window; NemoChonk declares none, the
+// default 0, its state recurrent, nc_state.hpp.  rewind only splits a read at a checkpoint close to its
+// prompt's end, host_loop.cpp's read_ready - it saves none of the three shapes; the reply-start
+// checkpoint and the kept point do.)
+void thinking_stop_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), no points" : "host seat, no points";
+    const int32_t T = 250;
+    const auto u1 = prompt_of(21, 7), u2 = prompt_of(22, 6);
+    const auto A1 = cat(cat({T, 1}, u1), {T, 65, 66});   // ... <T> user1 <T> assistant <think>
+    {   // a. the closed thinking's next turn, without the thinking
+        Rig r(device, 1, 0, 4, 64, "", 7, T);
+        r.submit(0, A1, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks.size() == 10);
+        const auto think = r.ev.s[0].toks;
+        const auto A2 = cat(cat(A1, think), {T, 65});   // the server's next request: the prompt + the thinking
+        r.submit(1, A2, 10);
+        r.run();
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks.size() == 10);
+        const auto A3 = cat(cat(cat(cat(A1, r.ev.s[1].toks), {T, 2}), u2), {T, 65, 66});   // the thinking out
+        r.submit(2, A3, 8);
+        r.run();
+        CHECK(r.ev.s[2].error.empty() && r.ev.s[2].toks == toy::toy_greedy(A3, 8));
+        std::fprintf(stderr, "[%s] a closed thinking's next turn: reused %lld of %zu\n", g_seat,
+                     (long long) r.ev.s[2].reused, A3.size());
+        CHECK(r.ev.s[2].reused == (int64_t) A1.size() - 3);   // the first request's checkpoint, kept as the
+                                                               // chat's one point (points-gl-nc-144 step 2)
+    }
+    {   // b. the stopped answer's continuation replaced the checkpoint; the next turn re-renders differently
+        Rig r(device, 1, 0, 4, 64, "", 7, T);
+        r.submit(0, A1, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks.size() == 10);
+        const auto think = r.ev.s[0].toks;
+        const auto A2 = cat(cat(A1, think), {T, 65});
+        r.submit(1, A2, 200);
+        while (r.ev.s[1].toks.size() < 3) r.loop->step();
+        r.loop->cancel(1);
+        r.run();
+        CHECK(r.ev.s[1].finish == "cancel" && r.ev.s[1].error.empty());
+        auto think2 = think;
+        think2.back() = (think2.back() + 5) % toy::kVocab;   // the client's small difference in the re-render
+        const auto A3 = cat(cat(cat(cat(A1, think2), {T, 2}), u2), {T, 65, 66});   // the stopped answer out
+        r.submit(2, A3, 8);
+        r.run();
+        CHECK(r.ev.s[2].error.empty() && r.ev.s[2].toks == toy::toy_greedy(A3, 8));
+        std::fprintf(stderr, "[%s] a stopped answer's next turn: reused %lld of %zu\n", g_seat,
+                     (long long) r.ev.s[2].reused, A3.size());
+        CHECK(r.ev.s[2].reused == (int64_t) A1.size() - 3);   // (as above: the kept point.)
+    }
+    {   // c. the edited last turn: the reply-start checkpoint still fits (saved today, and after step 2)
+        Rig r(device, 1, 0, 4, 64, "", 7, T);
+        r.submit(0, A1, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks.size() == 10);
+        const auto t2 = cat(cat(cat(cat(A1, r.ev.s[0].toks), {T, 2}), u2), {T, 65, 66});
+        r.submit(1, t2, 10);
+        r.run();
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks.size() == 10);
+        auto edited = r.ev.s[1].toks;
+        edited[3] = (edited[3] + 5) % toy::kVocab;
+        const auto u3 = prompt_of(23, 4);
+        const auto t3 = cat(cat(cat(cat(t2, edited), {T, 2}), u3), {T, 65, 66});
+        r.submit(2, t3, 8);
+        r.run();
+        CHECK(r.ev.s[2].error.empty() && r.ev.s[2].toks == toy::toy_greedy(t3, 8));
+        std::fprintf(stderr, "[%s] an edited last turn: reused %lld of %zu\n", g_seat, (long long) r.ev.s[2].reused,
+                     t3.size());
+        CHECK(r.ev.s[2].reused == (int64_t) t2.size() - 3);   // the checkpoint before t2's last turn start
+    }
+}
+
 int main() {
+    sweep_stale_temp_dirs();
 #ifndef _WIN32
     reader_ends_with_the_loop();
 #endif
@@ -3972,6 +4090,8 @@ int main() {
     lone_points_case();
     window_points_case(false);
     window_points_case(true);
+    thinking_stop_cases(false);
+    thinking_stop_cases(true);
     lone_read_case(true);
     lone_call_case(true);
     quiet_memory_case(false);

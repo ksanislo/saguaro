@@ -13,9 +13,12 @@
 #include "saguaro_qfn/prefill/mmq_kq_abi.hpp"
 #if !defined(GGML_USE_HIP)
 #include "saguaro_qfn/kernels/dp4a_mmq.hpp"   // the Pascal dp4a tiles (SAGUARO_MMQ_DP4A=1): CUDA-only, the HIP build excludes them
+#include "saguaro_qfn/core/kernel_settings.hpp"
+#include "saguaro_qfn/prefill/sm61_prompt_mmq.hpp"
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -594,6 +597,42 @@ Context::Context() {
 }
 Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
 
+#if !defined(GGML_USE_HIP)
+// The setting sm61_prompt_mmq.  false: it is off, or has no kernel for this product or this card, and mul_mat_q runs
+static bool run_sm61(const Product& p, int device, void* stream) {
+    if (!strata::core::kernel_switches().sm61_prompt_mmq) return false;
+    const auto& card = ggml_cuda_info().devices[device];
+    if (!sm61::takes_card(card.cc, card.nsm)) return false;
+    const sm61::Kernel k = sm61::pick(p);
+    int e = 0;
+    switch (k) {
+        case sm61::Kernel::Q8_0_96:
+        case sm61::Kernel::Q8_0_64:
+            sm61::launch_q8_0(p, k, stream);
+            e = (int) cudaGetLastError();
+            break;
+#if defined(SAGUARO_KQ_DSO)
+        case sm61::Kernel::Q6_K:
+        case sm61::Kernel::Q5_K:
+        case sm61::Kernel::Q4_K: e = kq::sm61_run(p, stream); break;
+#endif
+        default: return false;
+    }
+    static std::atomic<bool> told[2];   // it runs, it did not start: each once
+    if (!told[e != 0].exchange(true)) {
+        if (e == 0)
+            std::fprintf(stderr, "prefill mmq: the P40's own kernels run the prompt's Q8_0, Q6_K, Q5_K and Q4_K products "
+                                 "(sm61_prompt_mmq=true)\n");
+        else
+            std::fprintf(stderr, "prefill mmq: sm61_prompt_mmq: the P40's kernel for %s did not start (error %d), "
+                                 "mul_mat_q runs instead\n", type_label(p.type), e);
+    }
+    if (e != 0) return false;
+    ++sm61::launches(k);
+    return true;
+}
+#endif
+
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
 #if !defined(GGML_USE_HIP)
@@ -629,6 +668,7 @@ void Context::run(const Product& p, void* stream) {
         strata::kernels::dp4a::run(l, stream);
         return;
     }
+    if (run_sm61(p, ((const ggml_backend_cuda_context*) ctx_)->device, stream)) return;
 #endif
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = type_blck((int) t), bpr = p.w_cols / qk;

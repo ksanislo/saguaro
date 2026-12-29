@@ -44,10 +44,11 @@ int refill(int had, int now, const std::vector<int>& order, std::vector<int>& sl
 // still does the blocks fed so far, so that all layers' states end at the same position. One block is always read.
 class ReadFeed {
 public:
-    ReadFeed(int blocks, const std::atomic<bool>* stop) : end_(blocks), stop_(stop) {}
+    ReadFeed(int blocks, const std::atomic<bool>* stop, const std::atomic<bool>* yield = nullptr)
+        : end_(blocks), stop_(stop), yield_(yield) {}
     // The first stage, before block `blk`: is it to be read?
     bool feed(int blk) {
-        if (blk > 0 && blk < end_.load() && stop_ != nullptr && stop_->load(std::memory_order_relaxed)) end_.store(blk);
+        if (blk > 0 && blk < end_.load() && (set(stop_) || set(yield_))) end_.store(blk);
         return blk < end_.load();
     }
     bool over(int blk) const { return blk >= end_.load(); }   // a later stage: no such block comes
@@ -55,7 +56,9 @@ public:
 
 private:
     std::atomic<int> end_;
+    static bool set(const std::atomic<bool>* f) { return f != nullptr && f->load(std::memory_order_relaxed); }
     const std::atomic<bool>* stop_;
+    const std::atomic<bool>* yield_;   // (another request came: the call ends here, the host decides who reads next)
 };
 
 }  // namespace ling::seam

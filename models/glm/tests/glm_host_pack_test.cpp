@@ -106,6 +106,15 @@ static std::string write_pack(const std::filesystem::path& root) {
 
 int main() {
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "glm_host_pack_test";
+    // (ref/RULES.md 12-28: a test removes every folder and file it makes in /tmp, also when it fails - the guard
+    // takes the folder down on every way out, a throw between here and the end included)
+    struct Guard {
+        std::filesystem::path root;
+        ~Guard() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } guard{root};
     const std::string dir = write_pack(root);
     unsetenv("SAGUARO_GLM_KV_INT8");
 
@@ -132,7 +141,7 @@ int main() {
         const ModelSpec s = gs::describe_config(cfg);
         CHECK(s.placement && s.placement->devices.size() == 1 && s.placement->layout == "single");
         CHECK(s.state.size() == 3 && s.state[0].name == "kv" && s.state[1].name == "indexer" && s.state[2].name == "rings");
-        CHECK(s.state[0].bytes_per_cell == 3 * 64 && s.state[0].blocks == 3 && s.state[0].tiers == Tier::vram);
+        CHECK(s.state[0].bytes_per_cell == 3 * 64 && s.state[0].blocks == 3 && s.state[0].tiers == Tier::both);
         CHECK(s.state[1].bytes_per_cell == 3 * 16 && s.state[1].blocks == 3);
         // the residual pair, 3 KDA layers (32 x 8 + 3 x 32 x 3), 3 DSA layers (2 rings of 16 x 8256), the mark
         CHECK(s.state[2].fixed_bytes == (2 * 4 * 64 + 3 * (256 + 288) + 3 * 2 * 16 * 8256) * 4ull + 64);
@@ -140,8 +149,45 @@ int main() {
         CHECK(d.cache_slot_bytes == 2176 && d.cache_slots == 5 * 16 && d.cache_min_slots == 5 * (2 + 5));
         CHECK(d.weight_bytes == 2304u + 4352u + 6656u + 8704u + 11008u + 13056u + 21760u + 256u);
         CHECK(s.placement->logits_dev == 0);
-        // only what the Model does here
-        CHECK(!s.caps.read_beside && !s.caps.images && !s.caps.kv_host_tier && s.caps.drafts.empty() && !s.vision);
+        // only what the Model does here (the K/V host tier is declared since unit 5: the kv part is the windowed one)
+        CHECK(!s.caps.read_beside && !s.caps.images && s.caps.kv_host_tier && s.caps.drafts.empty() && !s.vision);
+    }
+    {   // unit 6 (glm-pictures-144): the picture fact is the config's - the mmproj it names serves the fact
+        // (describe_placed clears it; the config naming the mmproj is what re-serves it), on the tower's own
+        // tuning (the settings' keys, then the family's environment, then the defaults)
+        ModelConfig v = cfg;
+        v.mmproj = "fake-mmproj";   // (describe never reads it - the fact is the config's, not the file's)
+        {
+            const ModelSpec s = gs::describe_config(v);
+            CHECK(s.caps.images);
+            CHECK(s.vision && s.vision->served && s.vision->on_card);
+            CHECK(s.vision && s.vision->peak_bytes == gs::kVisionLoanEstimate);
+            CHECK(s.vision && s.vision->tokens_per_picture == gs::kVisionTokensDefault && gs::kVisionTokensDefault == 4096);
+        }
+        {   // the cap's roads: the config's settings beat the environment, the environment beats the default
+            setenv("SAGUARO_GLM_VISION_MAX_TOKENS", "1024", 1);
+            CHECK(gs::describe_config(v).vision->tokens_per_picture == 1024);
+            ModelConfig w = v;
+            w.settings["max_tokens"] = "2048";
+            CHECK(gs::describe_config(w).vision->tokens_per_picture == 2048);
+            unsetenv("SAGUARO_GLM_VISION_MAX_TOKENS");
+            CHECK(gs::describe_config(v).vision->tokens_per_picture == 4096);
+        }
+        {   // the config keeping the tower off cards: it serves on the CPU with no loan (the seat's contract's other half)
+            ModelConfig w = v;
+            w.settings["gpu"] = "0";
+            const ModelSpec s = gs::describe_config(w);
+            CHECK(s.caps.images && s.vision && s.vision->served && !s.vision->on_card);
+            CHECK(s.vision->peak_bytes == 0);
+            w.settings["gpu"] = "true";
+            CHECK(gs::describe_config(w).vision->on_card);
+        }
+        {   // the environment's gpu switch
+            setenv("SAGUARO_GLM_VISION_GPU", "off", 1);
+            const ModelSpec s = gs::describe_config(v);
+            CHECK(s.vision && !s.vision->on_card && s.vision->peak_bytes == 0);
+            unsetenv("SAGUARO_GLM_VISION_GPU");
+        }
     }
     cfg.devices = {2, 0, 1};
     cfg.layout = "2,3";
@@ -302,7 +348,6 @@ int main() {
 
     gs::register_glm();
     CHECK(find_family("glm") != nullptr && find_family("glm")->describe == &gs::describe_config);
-    std::filesystem::remove_all(root);
     std::printf("glm_host_pack_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

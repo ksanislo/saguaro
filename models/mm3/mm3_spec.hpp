@@ -175,10 +175,33 @@ inline std::vector<Stage> stages_of(const Shape& s, const ModelConfig& cfg, int6
     return st;
 }
 
+// (mm3-joined-144 step 4, unit 8, SAGUARO_MM3_DEV_LOGITS=1) The logits window stays on the head's card: the
+// placement says so, the host puts its window (and its picker) there, and the engine's copy stays card to card
+// (mm3_model.cu's chunk_).  Off until measured on a card: the window in host memory, the picks on the host, as
+// the units before had it - models/hy4's unit 2 (SAGUARO_HY4_DEV_LOGITS), the same shape.
+inline bool dev_logits_on() {
+    const char* e = std::getenv("SAGUARO_MM3_DEV_LOGITS");
+    return e != nullptr && std::atoi(e) == 1;
+}
+
+// (mm3-stages-144 unit 6, SAGUARO_MM3_STAGES=1) Several stages at once and a read beside the steps: the host's
+// lanes over the engine's pipe_tick (models/mm3/mm3_stages.hpp's StagesDrive), the prompt read through read_begin /
+// read_landed / read_finish beside the answers.  On by default (two T4: two chats 3.2 tok/s each, before 3.0); 0: one
+// step at a time through forward, the read blocking.  The pipeline's logits come back to the host (pipe_tick's D2H), so
+// it does not combine with the logits window on the card - refusal_of says so by name.
+inline bool stages_on() {
+    const char* e = std::getenv("SAGUARO_MM3_STAGES");
+    return e == nullptr || *e == 0 ? !dev_logits_on() : std::atoi(e) == 1;
+}
+
 // Why this family cannot serve the config (empty: it can).
 inline std::string refusal_of(const ModelConfig& cfg) {
     if (cfg.parallel > kMaxRows)
         return "mm3: at most " + std::to_string(kMaxRows) + " conversations at once (--parallel " + std::to_string(cfg.parallel) + ")";
+    // (mm3-stages-144 unit 6: the pipeline's logits come back to the host - pipe_tick's D2H - so a window on the card
+    //  is not served yet; the two switches together are refused by name, not silently downgraded)
+    if (stages_on() && dev_logits_on())
+        return "mm3: SAGUARO_MM3_STAGES and SAGUARO_MM3_DEV_LOGITS are not combined yet (the pipeline's logits come back to the host)";
     // (the DSpark draft is on the model host now - unit 5; prompt lookup is not, and stays refused here)
     if (cfg.lookup)
         return "mm3: prompt lookup is not on the model host yet";
@@ -215,7 +238,8 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
     const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : sh.trained;
     Placement pl;
     pl.layout = "layer-split";
-    pl.logits_dev = -1;   // (the engine reads the head's rows back; the host picks)
+    pl.logits_dev = -1;   // (the engine reads the head's rows back; the host picks - SAGUARO_MM3_DEV_LOGITS=1 below
+                          //  moves the window to the head's card, mm3-joined-144 step 4)
     std::string why = refusal_of(cfg);
     const std::vector<Stage> st = why.empty() ? stages_of(sh, cfg, ctx, why) : std::vector<Stage>{};
     if (!why.empty()) {
@@ -292,6 +316,14 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         part("v", (uint64_t) g.n_kv * ::mm3::k::kv_code_bytes(kKvFmt));
         part("v_scale", (uint64_t) g.n_kv * ::mm3::k::kv_scale_bytes(kKvFmt));
         part("index", (uint64_t) g.ix_dim * 2, Tier::vram);
+    }
+    // (mm3-joined-144 step 4, unit 8: SAGUARO_MM3_DEV_LOGITS=1 - the logits window stays on the head's card (the
+    // last stage's, where the head's rows and the draft are); the host puts its window and its picker there and
+    // the engine's copy stays card to card.  Off until measured: host memory, the picks on the host, as before.)
+    if (dev_logits_on() && !st.empty()) {
+        pl.logits_dev = st.back().dev;
+        pl.notes.push_back("the logits window stays on the card " + std::to_string(st.back().dev) +
+                           " (SAGUARO_MM3_DEV_LOGITS=1): the picks run there too");
     }
     // (unit 5: the DSpark ring - one fixed state part per conversation on the head card (the last stage), which the
     // draft binds per call and the store moves whole; the planner books fixed_bytes x rows with it.  layers spans the

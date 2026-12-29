@@ -17,7 +17,7 @@ CPU-side work only so far: no card has run any of this.
 | `ling_model.cu`: load, layer split, read pipeline, step, expert pool, CPU lane | the family, by calling `ling::Model` (`models/ling/ling_host.cu`); no second copy of a kernel |
 | `ling_kernels.cu` 2,983 lines | the family, unchanged |
 | `ling_drafting.hpp`, `Model::mtp_*`, `step_window`: the MTP drafter | the family, by calling the engine's `mtp_draft` / `step_window` / `commit_window` behind a `ModelDrafter` (unit 4, done; the widths, the sampling and the acceptance are the host's) |
-| `ling_vision.cu`: the picture tower | not on the host yet (unit 5) |
+| `ling_vision.cu`: the picture tower | the family, by calling the engine's own tower as a `vision::Tower` (`models/ling/ling_vision_host.hpp`); no second copy of a kernel (done, not run on a card) |
 | `ling_parity.*`: file and kernel checks | stays with `saguaro-ling` |
 
 ## 2. The seam
@@ -87,15 +87,12 @@ pictures, a step wider than one token a row.
 
 ## 3. What the host lacks for Ling
 
-From the user's side the host path cannot do one thing `saguaro-ling` does today - pictures (unit 5 below), refused by
-name at the switch (`serve/families/ling.py`), never dropped in silence. Drafts (unit 4) are on the host now: the
-family calls the engine's MTP drafter behind a `ModelDrafter`, and `serve/families/ling.py` translates the old
-`--drafting` / `--spec-k` / `--mtp` settings to the host's `draft` (ling-joined-144) - but neither has been run on a
-card yet. The rest of this section is speed or robustness - nothing a user would name as a missing feature.
+Nothing `saguaro-ling` does for a user is refused here any more: drafts (unit 4) and pictures (unit 5) are on the host.
+`serve/families/ling.py` translates `--drafting` / `--spec-k` / `--mtp` to the host's `draft` and `--mmproj` to its tower.
 
 | feature | `saguaro-ling` | host (today) | job |
 |---|---|---|---|
-| **Pictures** - `--mmproj` and the vision flags | reads them: `ling_vision.cu`'s tower encodes a picture with its 3-axis positions | refused by name: `--mmproj` / `--vision` / `--image` ("the model host serves no Ling pictures yet") | unit 5 - pictures through the host's tower lending |
+| **Pictures** - `--mmproj` and the vision flags | reads them: `ling_vision.cu`'s tower encodes a picture with its 3-axis positions | served (written, not run on a card): `--mmproj` names the tower file the host loads, `--vision off` turns pictures off; the server resizes to the tower's grid, the tower encodes the rows at their 3-axis positions | unit 5 - pictures through the host's tower lending (written) |
 | **Drafts** - MTP speculative decoding | `--drafting mtp` / `--mtp` / `--spec-k`: the MTP drafter (`ling_drafting.hpp`) drafts the tokens, `step_window` verifies them | the family calls the engine's `mtp_draft` behind a `ModelDrafter` (unit 4, done); `serve/families/ling.py` translates `--drafting mtp/auto`, `--spec-k` and `--mtp` to the host's `draft` (ling-joined-144); not run on a card yet | unit 4 - done in code; the card test below is what settles it |
 
 The gaps in detail:
@@ -115,7 +112,7 @@ The gaps in detail:
    chat's speed.
 6. (closed) **A client's cancel inside a read call.** The host raises the stop flag for the chat being read too (`HostLoop::cancel`),
    so a read on several cards ends between blocks.
-7. **Reads beside answers** (`reads_beside`), pictures with their 3-axis positions.
+7. **Reads beside answers** (`reads_beside`); pictures with their 3-axis positions are unit 5 (written, not run on a card).
 8. **Room after the load.** Exact in the plan: the BLAS workspace (32 MiB, QFN's) and the prompt kernels' rows (72 MiB).
    Not measured: the kernels' code (144 MiB) and a chat's recorded step (8 MiB), and AMD's libraries (320 MiB, Hy4's figure).
 
@@ -127,11 +124,24 @@ The gaps in detail:
 | 2 | `q8`, 1M, the experts' RAM in the plan, the pool grows back (done, not run on a card) | ~350 | the same test, steps 5 to 8 |
 | 3 | Onto `runtime/experts`: RAM by expert, give-way, the drive's cache (done, not run on a card) | ~600 | no slower than `saguaro-ling` with a third of the experts outside VRAM |
 | 4 | Drafter: two parts, `ModelDrafter`, windows (done, not run on a card) | ~900 | greedy text the same with drafts on and off |
-| 5 | Pictures through the host's tower lending | ~800 | the picture smoke of `saguaro-ling` |
+| 5 | Pictures through the host's tower lending (done, not run on a card) | ~800 | the picture smoke of `saguaro-ling` |
 | 6 | One forward for several rows; reads beside answers | ~1,500 | 2 and 4 chats faster than taking turns |
 | 7 | `families/ling.py` and the server use the host (done, not run on a card; the drafting translation is ling-joined-144) | ~200 | no target slower than `saguaro-ling` |
 
 Each unit builds alone and leaves `saguaro-ling` as it is. Tensor parallel (`--tp 2`) follows unit 6.
+
+## 4a. Measured (Tesla T4, 2026-12-28, Maya-S IQ2_XXS, FP16 K/V, greedy; `saguaro-ling` = the old program)
+
+| | host | `saguaro-ling` |
+|---|---|---|
+| one card, 300 tokens, four prompts | 38-41 tok/s, first word 0.1-0.9 s | 37-40 tok/s, 0.7-0.8 s |
+| one card, a 43K read (both cards tried) | 85-88 s | 81-84 s |
+| ... again after a restart | 0.9 s | 83 s (reads it anew) |
+| two cards, 300 tokens | 47-50 tok/s | 47-48 tok/s |
+| two cards, a 43K read | 44.3 s | 44.4 s |
+| two cards, two chats at once | 25 + 25 tok/s | not served |
+| a chat beside an 18K read, one card | 17 tok/s | 8.4 tok/s |
+| a picture (shapes, colours, text) | right; the next turn 1.6-3.5 s | the server never passed pictures on |
 
 ## 5. The card tests, in the order to run them
 

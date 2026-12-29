@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -528,7 +529,9 @@ class TestMacSetup(unittest.TestCase):
 
     def run_mac(self, ram: float, prev: dict | None = None, **kw):
         ws = 0.85 * ram
-        exe = Path(tempfile.mkdtemp()) / "build-metal" / "saguaro-model"
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        exe = root / "build-metal" / "saguaro-model"
         exe.parent.mkdir(parents=True, exist_ok=True)
         exe.write_text("")
         written = []
@@ -537,7 +540,9 @@ class TestMacSetup(unittest.TestCase):
                    "pack": pack, "max_context": ctx, "parallel": par, "vision_exe": vision_exe,
                    "installer": {"family": "glimmer", "quant": pack}}
             written.append(cfg)
-            return Path(tempfile.mkdtemp()) / "saguaro-muse-glimmer-1.5-30b.json"
+            cfg_root = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, cfg_root, ignore_errors=True)
+            return cfg_root / "saguaro-muse-glimmer-1.5-30b.json"
         files = {"model": Path("/m/model.gguf"), "drafter": Path("/m/drafter.gguf"),
                  "mmproj": Path("/m/mmproj.gguf")}
         with tempfile.TemporaryDirectory() as t:
@@ -667,6 +672,7 @@ class TestMacSetup(unittest.TestCase):
         # (--update's stamp-clean path: a stale saguaro-model.stamp rebuilds the model host, not GLM's
         #  maya-metal - rebuild_engine_target's Metal branch dispatches on the target, as refresh_engine does)
         llama = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, llama, ignore_errors=True)
         (llama / "ggml").mkdir()
         (llama / "ggml" / "CMakeLists.txt").write_text("")
         with patch.object(maya, "compile_engine_metal_modelhost", return_value={}) as host, \
