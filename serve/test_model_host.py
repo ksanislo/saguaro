@@ -619,6 +619,28 @@ class FakeHostTest(unittest.TestCase):
         it.close()
         self.assertEqual(len(e.turn_reuse.ring), n)         # (a cancelled answer is none)
 
+    def engine_of_family(self, family):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        script = d / "fake_host"
+        script.write_text(FAKE_HOST.replace("@PY@", sys.executable).replace("@ROOT@", str(ROOT))
+                          .replace("@MODE@", "ok").replace('"family": "toy"', '"family": "%s"' % family))
+        script.chmod(0o755)
+        cfg = {"engine": "model-host", "exe": str(script), "pack": "toy", "family": family}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(d / "host.log"))
+        self.addCleanup(e.close)
+        return e
+
+    def test_the_reuse_families_remember_and_the_others_do_not(self):
+        # (PLAN-turn-reuse-families-144: the gate at the host's load - the families whose chat template keeps a
+        # past turn's reasoning remember a finished answer's tokens (serve/qfn_engine.py's TurnReuse, as qfn has
+        # since c648f3bfb1); DeepSeek and Hy4-flash expect the earlier thinking gone, so they are not in it)
+        from serve import model_host as mh
+        for family in sorted(mh.TURN_REUSE_FAMILIES):
+            self.assertIsNotNone(self.engine_of_family(family).turn_reuse, family)
+        for family in ("ds4", "hy4", "toy"):
+            self.assertIsNone(getattr(self.engine_of_family(family), "turn_reuse", None), family)
+
     def test_another_token_s_row_is_refused(self):
         e = self.engine("wrong")
         with self.assertRaises(ValueError) as cm:
