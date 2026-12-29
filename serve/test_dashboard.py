@@ -1464,6 +1464,23 @@ console.log(JSON.stringify({off, asked: log.filter((u) => u.startsWith("v1/strat
         self.assertEqual(got["off"]["conn"], "unloaded")
         self.assertEqual(got["asked"], ["v1/strata/stream?id=j1&from=0"])   # (the gate open: it takes the answer up)
 
+    def test_the_footer_names_the_tool_round_cap(self):
+        # #71: a turn that stopped at the tool-round cap says so in the answer's visible footer (the reason was
+        # only in the "About this answer" popover before); an ordinary, a running and a manually stopped answer
+        # keep what they showed
+        got = self.node("""
+const ch = await import(web + "/chats.js");
+console.log(JSON.stringify({
+  capped: ch.answerFooter({limit: 8}, false),
+  ordinary: ch.answerFooter({text: "hi"}, false),
+  running: ch.answerFooter({limit: 8}, true),
+  stopped: ch.answerFooter({stopped: true}, false),
+}));""")
+        self.assertEqual(got["capped"], "Tool-round limit reached (8). Send a new message to continue.")
+        self.assertEqual(got["ordinary"], "")
+        self.assertEqual(got["running"], "")                            # (while it streams: no footer yet)
+        self.assertEqual(got["stopped"], "Stopped")
+
     def test_a_hidden_tab_asks_nothing_in_every_setup(self):
         # a hidden tab stops all polling - plain, and behind llama-swap; visible again it picks up at once
         got = self.node("""

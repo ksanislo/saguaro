@@ -3673,12 +3673,19 @@ for line_ in sys.stdin:
 '''
 
     def setUp(self):
+        import subprocess
         import tempfile
+        from unittest import mock
         self.tmp = tempfile.TemporaryDirectory()
         exe = Path(self.tmp.name) / "engine"
         exe.write_text(f"#!{sys.executable}\n" + self.ENGINE)
         exe.chmod(0o755)
-        self.eng = StrataEngine(str(exe), [])
+        # (#73: Windows will not run the script as a program - the interpreter starts it, the same argv a shebang
+        #  start gives it on POSIX; the engine driver does not change for this)
+        real = subprocess.Popen
+        with mock.patch.object(subprocess, "Popen",
+                               lambda cmd, **k: real([sys.executable, str(exe), *cmd[1:]], **k)):
+            self.eng = StrataEngine(str(exe), [])
 
     def tearDown(self):
         self.eng.proc.kill()

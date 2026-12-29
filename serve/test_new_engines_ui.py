@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
@@ -34,6 +35,16 @@ QFN_SRC = ((ROOT / "models/qfn/qfn_engine.cpp").read_text(encoding="utf-8")
            + (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8"))
 BATCH_STATS_SRC = (ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "obs" / "batch_stats.hpp").read_text(encoding="utf-8")
 QFN_FLAGS = set(re.findall(r'a == "(--[a-z0-9-]+)"', QFN_SRC))    # every flag saguaro-qfn's parser knows
+
+
+def start_engine(exe, args, **kw):
+    """server.StrataEngine over a script: Windows will not run it as a program (WinError 193, #73), so the
+    interpreter this suite runs under starts it - the same argv a shebang start gives it on POSIX.  The engine
+    driver itself does not change for this."""
+    real = subprocess.Popen
+    with mock.patch.object(subprocess, "Popen",
+                           lambda cmd, **k: real([sys.executable, str(exe), *cmd[1:]], **k)):
+        return server.StrataEngine(str(exe), args, **kw)
 
 
 def t4(i=0, gib=16.0):
@@ -483,7 +494,7 @@ INFO
             exe = d / "saguaro-hy4"
             exe.write_text(f"#!{sys.executable}\n" + HY4_KV_ENGINE, encoding="utf-8")
             exe.chmod(0o755)
-            eng = server.StrataEngine(str(exe), [])          # (the real start loop, up to READY)
+            eng = start_engine(exe, [])                         # (the real start loop, up to READY)
         finally:
             shutil.rmtree(d, ignore_errors=True)
         try:
@@ -534,7 +545,7 @@ class LingPauseWords(unittest.TestCase):
             exe = d / "maya-ling"
             exe.write_text(f"#!{sys.executable}\n" + LING_ENGINE, encoding="utf-8")
             exe.chmod(0o755)
-            return server.StrataEngine(str(exe), [], env=dict(os.environ, LING_READY_WORDS=ready_words))
+            return start_engine(exe, [], env=dict(os.environ, LING_READY_WORDS=ready_words))
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -649,7 +660,7 @@ class Ds4PauseWords(unittest.TestCase):
             exe = d / "saguaro-ds4"
             exe.write_text(f"#!{sys.executable}\n" + DS4_ENGINE, encoding="utf-8")
             exe.chmod(0o755)
-            return server.StrataEngine(str(exe), [], env=dict(os.environ, DS4_READY_WORDS=ready_words))
+            return start_engine(exe, [], env=dict(os.environ, DS4_READY_WORDS=ready_words))
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -1064,7 +1075,7 @@ class Mm3PauseWords(unittest.TestCase):
             exe = d / "saguaro-mm3"
             exe.write_text(f"#!{sys.executable}\n" + MM3_ENGINE, encoding="utf-8")
             exe.chmod(0o755)
-            return server.StrataEngine(str(exe), [], env=dict(os.environ, MM3_READY_WORDS=ready_words))
+            return start_engine(exe, [], env=dict(os.environ, MM3_READY_WORDS=ready_words))
         finally:
             shutil.rmtree(d, ignore_errors=True)
 

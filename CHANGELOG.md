@@ -178,6 +178,13 @@ Fixed:
 - Qwen on `saguaro-qfn`: a chat read back from its session file now saves only what is new; before, the first save
   after the read copied the whole conversation again on the serve thread - 4 s for 500K tokens, every slot stopped -
   though the file already held it. (#58, thanks to StrikeDeader)
+- **The web chat says why a turn stopped at the MCP tool-round limit.** The ninth call's result said only "not run"
+  and the answer's footer nothing, with the reason only in "About this answer"; the skipped call now says "Tool-round
+  limit reached (N). This call did not run." and the answer's footer "Tool-round limit reached (N). Send a new message
+  to continue." A call skipped or stopped for another reason keeps its text. The cap itself is unchanged. (#71, thanks
+  to Maro-Valenday)
+- The test suite runs on native Windows: the tests that start a fake engine script start it through the Python
+  interpreter instead of as a program, which Windows will not run (#73, thanks to Maro-Valenday).
 
 The model host's saved chats:
 

@@ -9001,12 +9001,17 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         # run too when the parser closed every one of them - a call the limit cut off (cut) means neither runs
         run_them = (calls and not own_calls and not cancel.is_set()
                     and (done["finish"] == "stop" or (done["finish"] == "length" and not cut)))
+        capped = False
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
-            run_them = False
+            run_them, capped = False, True
         if not run_them:
+            # (#71: at the cap the skipped call says why - a call skipped or stopped for another reason keeps
+            #  "not run", so the cap is never blamed for a cut-off or cancelled call)
             for c in calls:                              # announced, never run: close them in the client's view
-                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
+                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True,
+                              "text": (f"Tool-round limit reached ({max_rounds}). This call did not run." if capped
+                                       else "not run"),
                               "chars": 0, "truncated": False, "ms": 0}
             break
         rounds += 1

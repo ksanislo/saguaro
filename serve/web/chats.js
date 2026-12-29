@@ -382,6 +382,14 @@ function onTool(m, x) {
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
   }
 }
+// the answer's visible footer (#71): a turn that stopped at the tool-round cap says so and how to carry on - the
+// reason was only in the "About this answer" popover before; a call skipped for another reason keeps its own text
+export function answerFooter(m, streaming) {
+  if (streaming) return "";
+  if (m.limit) return `Tool-round limit reached (${m.limit}). Send a new message to continue.`;
+  if (m.stopped) return "Stopped";
+  return "";
+}
 function answerMeta(m, n, secs) {
   const parts = [];
   if (n) {
