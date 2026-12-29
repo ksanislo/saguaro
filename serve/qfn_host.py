@@ -284,9 +284,13 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     if spec and spec >= 2 and str(load.get("--suffix-draft", 3)) != "0" and str(load.get("--mtp-max-t", 0)) == "0":
         spec = min(spec + 2, 8)
     out["draft"] = max(0, (spec or 1) - 1) if "--mtp" in load else 0
-    par = _whole(rest, "--batch") or _whole(rest, "--slots") or cfg.get("parallel") or 1
-    out["parallel"] = int(par)
-    out.setdefault("resident", int(par))
+    par = _whole(rest, "--batch") or _whole(rest, "--slots") or cfg.get("parallel")
+    if par is None:
+        out.pop("parallel", None)   # (two-chats-default-144: none named one - the host's own default decides:
+    else:                           #  two chats where the plan has room for two at the full context, else one.
+        par = int(par)              #  QFN's rows share the context's room (Caps::shares_context): the host
+        out["parallel"] = par or 1  #  lowers the guarantee to what fits beside the experts, never the rows)
+        out.setdefault("resident", out["parallel"])
     sessions, gib = rest.pop("--session-dir", None), rest.pop("--session-dir-gib", None)
     days, delay = rest.pop("--session-dir-days", None), rest.pop("--session-dir-delay", None)
     if sessions and gib != "0":

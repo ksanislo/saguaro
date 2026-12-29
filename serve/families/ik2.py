@@ -270,8 +270,12 @@ def to_host(cfg: dict, args: list) -> dict:
         out["max_context"] = ctx
     if chunk:
         out["chunk"] = max(256, min(8192, chunk))
-    out["parallel"] = int(par or cfg.get("parallel") or 1)
-    if out["parallel"] > 1 and "draft" in out:
+    par = par if par else cfg.get("parallel")   # (the args' --parallel, or the config's own "parallel")
+    if par is None:
+        out.pop("parallel", None)               # (two-chats-default-144: neither named one - the host's own
+    else:                                       #  default decides: two chats where the plan has room, else one)
+        out["parallel"] = int(par) or 1
+    if out.get("parallel", 1) > 1 and "draft" in out:
         # (the old program turns drafting off with --parallel - a drafter's state is one conversation's; the host
         #  drafts across its rows instead, so the note says which of the two answers this config gets)
         notes.append(f"--parallel {out['parallel']}: the host drafts across its rows (the old program turned "

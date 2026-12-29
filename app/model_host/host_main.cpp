@@ -103,6 +103,9 @@ struct Args {
     bool p2p_given = false;
     uint64_t ttm_limit = 0;   // (not a flag: the seat's TTM limit, F11; 0 = none)
     int parallel = 2, chunk = 0, draft = 0, resident = 4, keep = 64;
+    bool parallel_given = false;   // (--parallel, or the settings file's "parallel": the config's own number wins;
+                                   //  absent: the default becomes two chats where the plan has room for two at the
+                                   //  full context, else one - said in ONE start line, two-chats-default-144)
     int64_t max_context = 0, cells = 0, kv_window = -1;   // -1: auto (resolve_window)
     std::string window_why = "--kv-window";
     int turn_token = -1, root_token = -1;
@@ -189,7 +192,7 @@ bool parse(int argc, char** argv, Args& a) {
                 a.p2p.push_back({std::atoi(x.substr(0, dash).c_str()), std::atoi(x.substr(dash + 1).c_str())});
             }
         }
-        else if (k == "--parallel") a.parallel = std::atoi(next().c_str());
+        else if (k == "--parallel") { a.parallel = std::atoi(next().c_str()); a.parallel_given = true; }
         else if (k == "--max-context") a.max_context = std::atoll(next().c_str());
         else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
         else if (k == "--draft") a.draft = std::atoi(next().c_str());
@@ -313,7 +316,7 @@ std::string settings_seed(Args& a, const std::string& path) {
     if (err.empty()) err = str("kv", a.kv);
     if (err.empty()) err = str("session_dir", a.session_dir);
     if (!err.empty()) return err;
-    err = seed("parallel", [&](int64_t v) { a.parallel = (int) std::max<int64_t>(v, 0); });
+    err = seed("parallel", [&](int64_t v) { a.parallel = (int) std::max<int64_t>(v, 0); a.parallel_given = true; });
     if (err.empty()) err = seed("max_context", [&](int64_t v) { a.max_context = v; });
     if (err.empty()) err = seed("draft", [&](int64_t v) { a.draft = (int) v; });
     if (err.empty()) err = seed("chunk", [&](int64_t v) { a.chunk = (int) v; });
@@ -1008,12 +1011,50 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             spec = described(*fam, cfg);
         }
     }
+    // two-chats-default-144 step 2: the default on the host becomes two chats where the plan has room for two at
+    // the full context, else one - said in ONE line here.  A config's own number (--parallel, or the settings
+    // file's "parallel") always wins: this runs only when neither named one.  The trial plans on copies; what it
+    // settles into the arguments and the config is adopted when the room is there, and the plan below runs once
+    // more on the real config when it is not (at one chat, from the same facts).  The room for the second chat
+    // is taken when it arrives, as QFN's is: the load books the conversations as used (host_plan's
+    // load_state_bytes at the Store's first size), the expert cache gives way as they grow (CardBudget), and a
+    // family whose rows share the context's room (Caps::shares_context) lowers the guarantee to what fits
+    // beside the experts (host_plan's reduction) - a lone chat keeps its speed and its experts for a second
+    // chat that is not there.
+    HostPlan hp;
+    bool planned = false;
+    if (!a.parallel_given && a.parallel > 1) {
+        sm::ModelConfig c = cfg;
+        sm::ModelSpec s = spec;
+        Args trial = a;
+        const HostPlan p = fit_plan(trial, *fam, c, s, ctx, *memory);
+        if (!p.why.empty()) {
+            // (the set cannot carry the family at all: the load below refuses by name; the number is not the
+            //  host's to decide here)
+        } else if (p.per_card ? p.ok() : p.plan.valid) {
+            hp = p;
+            cfg = std::move(c);
+            spec = std::move(s);
+            a.kv_window = trial.kv_window;
+            a.window_why = std::move(trial.window_why);
+            planned = true;
+            std::fprintf(stderr, "[host] %d chats by default: the plan has room for %d at the full context; a "
+                                 "config's own --parallel always wins\n", a.parallel, a.parallel);
+        } else {
+            const std::string why = p.plan.expert_ram_short
+                                        ? "the RAM does not hold the experts: " + refusal(p.plan, a.devices)
+                                        : "the cards do not hold the model: " + refusal(p.plan, a.devices);
+            a.parallel = 1;
+            std::fprintf(stderr, "[host] 1 chat by default: two at the full context do not fit (%s); a config's "
+                                 "own --parallel always wins\n", why.c_str());
+        }
+    }
     std::fprintf(stderr, "[host] %s (%s): vocab %lld, context %lld, %zu state parts, %d rows, draft %d\n",
                  fam_name.c_str(), spec.info.name.c_str(), (long long) spec.info.vocab, (long long) ctx,
                  spec.state.size(), a.parallel, a.draft);
     // the K/V window (QFN's --kv-resident): the per-cell Tier::both parts keep --kv-window cells on the card, the
     // older ones in the host tier; a call's span (the read chunk + the draft width) stays within window / 2
-    const HostPlan hp = fit_plan(a, *fam, cfg, spec, ctx, *memory);
+    if (!planned) hp = fit_plan(a, *fam, cfg, spec, ctx, *memory);
     // SAGUARO_HOST_WINDOW_GROWS (ref/ELASTIC-HOST-PLAN.md step 7; OFF until measured): the window's load-time
     // decision becomes a quiet-settle grow - the window takes free card memory at a quiet point, the first to
     // give and the last to take (host_plan.hpp's WindowGrow / WindowElastic: QFN's numbers, named).
