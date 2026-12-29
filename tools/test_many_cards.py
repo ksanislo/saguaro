@@ -11,13 +11,17 @@ its VRAM, and be found in under five seconds (the searches may grow with the num
   - Ling (families/ling.py: plan, max_parallel): 42 layers over the cards' VRAM in one pass;
   - Inkling 2 Mini (families/ik2.py: layout, unsupported): one or two GPUs, three or more refused by name;
   - the generic picker (saguaro.py choose_gpus) for GLM, DeepSeek, MiniMax, Hy4 and Ling over 5, 6, 7 and 8 cards;
+  - the two Qwens' cap, lifted (many-cards-145 step 4): the setup takes every suitable card up to the engine's
+    reach (QF.MAX_SPLIT, 16 - more than four are planned but not measured by us), the uneven 5 and 7 included;
+    past 16 the refusal names the cards;
   - the card-over-a-limit refusals of many-cards-145 item 2 (tools/config_values.py check_gpu_cap,
     serve/qfn_engine.py engine_args, saguaro.py choose_gpus): 17 named cards are refused by name, never mapped
     to card 0.
 
 The C++ planners (the engines' own split_search and the hosts' placements) need a GPU; the GPU tests they join are
-listed in REPORT-many-cards-145.md for the volunteers.  The two Qwens' setup cap of four (qfn.py MAX_GROUP) is the
-next step's business; this module pins the planners' own answers today.
+listed in REPORT-many-cards-145.md for the volunteers.  The two Qwens' setup cap of four (qfn.py MAX_GROUP) is
+lifted to the engine's reach (QF.MAX_SPLIT, 16) in many-cards-145 step 4 - QwenCap below pins the new answers, and
+the measured four-card layout stays MEASURED_SPLITS' own.
 
     python -m unittest tools.test_many_cards -v
 """
@@ -289,6 +293,52 @@ class GenericPicker(unittest.TestCase):
         for family in self.MIN_CC:
             with self.subTest(family=family):
                 self.assertEqual(self.pick(family, two_kinds_of_four()), list(range(8)))
+
+
+class QwenCap(unittest.TestCase):
+    """many-cards-145 step 4: the two Qwens' cap - the setup takes every suitable card up to the engine's reach
+    (QF.MAX_SPLIT, 16; more than four are planned but not measured by us), five, six, seven, eight and sixteen
+    included; past 16 the refusal names the cards and says more than four are planned but not measured."""
+
+    def pick(self, family, found, **kw):
+        with patch.object(maya, "mem_gb", return_value=(200.0, 190.0)), patch.object(maya, "WIN", False):
+            return [g["index"] for g in maya.choose_gpus(args(**kw), found, maya.QF.MIN_CC, family)]
+
+    def test_qfn_takes_every_equal_card_up_to_the_reach(self):
+        for n in (5, 6, 7, 8, 16):
+            with self.subTest(n=n):
+                self.assertEqual(self.pick("qfn", cards(n)), list(range(n)))
+
+    def test_qwen4_takes_every_card_up_to_the_reach(self):
+        for n in (5, 6, 7, 8, 16):
+            with self.subTest(n=n):
+                self.assertEqual(self.pick("qwen4", cards(n)), list(range(n)))
+
+    def test_the_fits_reach_and_the_measured_group(self):
+        self.assertEqual(QF.MAX_GROUP, 4)                    # (the measured layout stays four: MEASURED_SPLITS')
+        self.assertEqual(QF.MAX_SPLIT, 16)
+        self.assertEqual(Q4F.MAX_SPLIT, 16)
+        self.assertEqual(len(QF.best_gpus(cards(6))), 6)
+        self.assertEqual(len(QF.best_gpus(cards(8))), 8)
+        self.assertEqual(len(QF.best_gpus(cards(16))), 16)
+        self.assertEqual(Q4F.max_cards(QWEN4_KEY), 16)
+
+    def test_five_cards_no_longer_refused(self):
+        """The uneven counts the plan names (5, 7): within the reach now, and the picker takes them."""
+        for family in ("qfn", "qwen4"):
+            with self.subTest(family=family):
+                self.assertEqual(self.pick(family, cards(6), gpus="0,1,2,3,4"), [0, 1, 2, 3, 4])
+
+    def test_past_the_reach_refused_by_name(self):
+        for family in ("qfn", "qwen4"):
+            with self.subTest(family=family):
+                out = io.StringIO()
+                with patch("sys.stdout", new=out), patch.object(maya.S, "UI", None):
+                    with self.assertRaises(SystemExit):
+                        self.pick(family, cards(17), gpus=",".join(str(i) for i in range(17)))
+                self.assertIn("up to 16 GPUs", out.getvalue())
+                self.assertIn("planned but not measured by us", out.getvalue())
+                self.assertIn("GPU 16", out.getvalue())
 
 
 class CapRefusals(unittest.TestCase):
