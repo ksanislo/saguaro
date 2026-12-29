@@ -95,6 +95,7 @@ Error host_unregister(void* p);
 Error pointer_kind(const void* p, int* kind, int* dev);
 // what the device has allocated for this process (MTLDevice currentAllocatedSize), not capped at the working set
 uint64_t allocated_bytes();
+uint64_t device_alloc_bytes();   // what device allocations hold now (no wrapped memory: not the expert arena)
 // the bytes purge_device_allocations gave back: still counted by currentAllocatedSize, holding no memory
 uint64_t purged_bytes();
 Error memset_device(void* p, int value, size_t bytes);

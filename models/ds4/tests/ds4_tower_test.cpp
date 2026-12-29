@@ -14,6 +14,9 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>   // getpid (macOS: nothing else brings it)
+#endif
 
 namespace fs = std::filesystem;
 using namespace saguaro::model::ds4;
