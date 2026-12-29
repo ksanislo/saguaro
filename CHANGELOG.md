@@ -47,6 +47,7 @@ What changes for whom:
   - MiniMax-M3.1-Flash: the CPU lane, pictures through the pack's own vision tower, and on several cards its stages
     run at once, on by default. The drafters, tensor parallel and the measuring modes are refused by name.
 
+- **The speeds page has a full 2x Tesla P40 row**, eight models measured on 1.4.2, thanks to Bg983HjPD992 (#66).
 - **More than four cards for the two Qwens.** The setup laid Qwen4 and Qwen3.8-Flash-Next over four NVIDIA cards at
   most; it now takes up to 16, as the engine does. More than four are planned, not measured by us: reports are welcome.
   Two work buffers (the Qwens' and NemoChonk's prompt reads) had room for eight cards, and a ninth shared the first
