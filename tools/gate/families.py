@@ -36,9 +36,10 @@ a card.
 
 The model list (which models the step covers) is the install's own plus the tree's Inkling references
 (small_ram's model_list), filtered by family: --list-models prints "name<TAB>config<TAB>model-path<TAB>family"
-lines for every selected model - host-default families and --families-named ones - and SKIPs by name the
-models whose file is not on this host (the plan's skip rule) and a named family no installed model of it was
-found in.
+lines for every selected model - host-default families and --families-named ones - whether or not the model
+file is on this host (the gate's step script skips the models whose file is not on the host machine by name,
+the plan's skip rule); a family named with --families that no installed model of it was found is SKIPped by
+name here.
 
     python3 tools/gate/families.py --config CONFIG.json --root INSTALL --port 8092 [--out DIR]
     python3 tools/gate/families.py --root INSTALL --list-models [--families lm3,glm] [--cards N]

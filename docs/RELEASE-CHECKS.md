@@ -97,22 +97,36 @@ Each host, in order:
   counts. The Mac and Windows engines print no such line: NOT-RUN, recorded as that. `--release` refuses an rc whose hosts have no
   verdict for this step. By hand over any log: `tools/ram_growth.py judge <engine.log>` (a slope verdict needs
   600 answers: below that NOT-RUN, never PASS, unless the level rule fails on its own),
-10. the small-RAM shapes (`tools/gate/small_ram.py`; the plan gate-small-ram-144 - found 12-29 by hand, by no
-   gate step: Ling on the host fails every short prompt when GPU + RAM do not hold the model, saguaro-ik2 runs
-   out of GPU memory when the FIRST request is a long prompt, a short chat stands still beside a long read):
-   every model the install serves by default plus the tree's Inkling reference configs, each skipped with a
-   line where the model is not on the host machine, four scenarios per model on fresh starts the step stops
-   again - (a) a fresh start whose first request is a 20K+ prompt; (b) a start with the experts' RAM capped so
-   some come from the drive (`--ram-cap-gib` or the host's `--expert-ram-gib`, the cap from the load's own
-   figures), then three short prompts, a long read, a follow-up; (c) a short chat 2 s and 20 s into a long
-   read, 3 s between its two turns - first words and tok/s; (d) the start from the STOCK setup's own config,
-   unchanged. An error, an empty or broken answer, an engine that ended = FAIL; speeds print beside their
-   per-step bound and FAIL only past it; greedy texts are never compared for equality. The whole within 15
-   minutes a model (the plan's P40 figure), and the step stops only the server it started itself. The win host
-   SKIPs without a card, as its other model steps do,
-11. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
-   tree has no such tool),
-12. the soak - for rc tags by default (`--soak` forces it on any ref, `--no-soak` skips it; `--soak-min N`,
+ 10. the small-RAM shapes (`tools/gate/small_ram.py`; the plan gate-small-ram-144 - found 12-29 by hand, by no
+    gate step: Ling on the host fails every short prompt when GPU + RAM do not hold the model, saguaro-ik2 runs
+    out of GPU memory when the FIRST request is a long prompt, a short chat stands still beside a long read):
+    every model the install serves by default plus the tree's Inkling reference configs, each skipped with a
+    line where the model is not on the host machine, four scenarios per model on fresh starts the step stops
+    again - (a) a fresh start whose first request is a 20K+ prompt; (b) a start with the experts' RAM capped so
+    some come from the drive (`--ram-cap-gib` or the host's `--expert-ram-gib`, the cap from the load's own
+    figures), then three short prompts, a long read, a follow-up; (c) a short chat 2 s and 20 s into a long
+    read, 3 s between its two turns - first words and tok/s; (d) the start from the STOCK setup's own config,
+    unchanged. An error, an empty or broken answer, an engine that ended = FAIL; speeds print beside their
+    per-step bound and FAIL only past it; greedy texts are never compared for equality. The whole within 15
+    minutes a model (the plan's P40 figure), and the step stops only the server it started itself. The win host
+    SKIPs without a card, as its other model steps do,
+ 11. the families' shapes (`tools/gate/families.py`; the plan gate-families-145 - Ling runs on the model host
+    by default from 1.4.4, Inkling and others follow, and the faults found by hand on 12-28/12-29 - a first
+    question of 24K tokens, two chats beside a long read, a chat back after a restart - would not have failed
+    the gate above): every installed model whose family is on the host by default (`DEFAULT_HOST` /
+    `HOST_DEFAULT` True in `serve/families/*.py` and `serve/qfn_host.py` - the constant read from the file,
+    never imported) or named with `--families`, each skipped with a line where the model is not on the host
+    machine, four scenarios per model on fresh starts the step stops again - (shorts) the three short
+    questions; (first-long) a 24K-token FIRST question on a fresh start; (chat-beside) a chat beside that read
+    - first words and pause; (restart) a restart, then the chat goes on with its cached tokens (the engine's
+    own save line before the stop, its restore line after - saves without a restore line FAIL: the turn re-read
+    from 0). PASS rules are about behaviour - answered, cached, no error line, no hang - never about identical
+    text; speeds are written, not judged. The whole within 6 minutes a model (the plan's figure), and the step
+    stops only the server it started itself; nothing selected is a line and a pass, not a fail. The win host
+    SKIPs without a card, as its other model steps do,
+ 12. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
+    tree has no such tool),
+ 13. the soak - for rc tags by default (`--soak` forces it on any ref, `--no-soak` skips it; `--soak-min N`,
    15-30, default 20): the install's own server, then `tools/qwen4/ckpt_reuse_bench.py` in a loop for N
    minutes - the host's slot count + 2 conversations at once (overloaded on purpose), 12K-token system
    prompts, 1.5K tool results, 5-40 s gaps, 8 turns, 1024-token answers - plus the long answer (the
@@ -123,7 +137,7 @@ Each host, in order:
 
 **Production comes off the cards before the model steps** (the plan gate-prod-stop: 1.3.4's mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine). Around the model steps
-(served-smoke, monitor, page, restart-saves, long-answer, long-ctx, ram-growth, small-ram, load, soak), per host: the cards are claimed (a
+(served-smoke, monitor, page, restart-saves, long-answer, long-ctx, ram-growth, small-ram, families, load, soak), per host: the cards are claimed (a
 `CLAIM release-gate: <ref> <date>` line in the
 host's `/tmp/gpu-status`, removed after), production is stopped - mangonel: its model unloaded through llama-swap, which
 itself stays up (with `/tmp/mangonel.hold` holding its agents), mortar: the `saguaro` service, stopped only if it was active,
