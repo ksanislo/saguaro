@@ -8969,9 +8969,11 @@ struct Model::Impl {
     // SAGUARO_DS4_DRAFT_VRAM=n, or n0,n1,.. a block (read as SAGUARO_DS4_DRAFT_VRAM, or DS4_DRAFT_VRAM): the most VRAM
     // experts each DSpark block keeps - its profile's hottest (place_experts' order), the rest on the CPU lane - so the
     // trunk takes the room; one value: every block.  Unset: placed as before.  Not whole numbers 0 .. the block's
-    // experts, a count of values neither 1 nor the blocks', or no blocks (--dspark none): the load fails - and so does
-    // a cap under a block's experts on a mixed-precision block (n_cls > 1), which place_experts keeps whole in VRAM,
-    // its experts in no other tier
+    // experts, or a count of values neither 1 nor the blocks': the load fails - and so does a cap under a block's
+    // experts on a mixed-precision block (n_cls > 1), which place_experts keeps whole in VRAM, its experts in no other
+    // tier.  No blocks to cap (the pack's carry no mtp.* tensors, or the setting asks for none - --dspark none): a
+    // note, not a failed start (PLAN-ds4-pack-path-144 step 3) - the value's own syntax is still refused, a typo
+    // would act on another machine's pack
     bool draft_caps(std::string& err) {
         draft_vram.clear();
         const char* v = saguaro_env("DS4_DRAFT_VRAM");
@@ -8991,7 +8993,16 @@ struct Model::Impl {
                 ok = false;
             }
         }
-        ok = ok && g.n_mtp > 0 && (n.size() == 1 || n.size() == (size_t) g.n_mtp);
+        if (g.n_mtp == 0) {
+            if (!ok) {
+                err = std::string("DS4_DRAFT_VRAM=") + v + ": not one whole number";
+                return false;
+            }
+            std::fprintf(stderr, "saguaro ds4: DS4_DRAFT_VRAM=%s: no DSpark blocks loaded (the pack carries no "
+                                 "mtp.* tensors, or --dspark none): nothing to cap\n", v);
+            return true;
+        }
+        ok = ok && (n.size() == 1 || n.size() == (size_t) g.n_mtp);
         for (int i = 0; ok && i < g.n_mtp; ++i) {
             const long c = n[n.size() == 1 ? 0 : (size_t) i];
             ok = c <= L[(size_t) (g.nl + i)].n_exp;
@@ -8999,10 +9010,8 @@ struct Model::Impl {
         }
         if (!ok) {
             draft_vram.clear();
-            err = std::string("DS4_DRAFT_VRAM=") + v + ": " +
-                  (g.n_mtp == 0 ? std::string("no DSpark blocks loaded (--dspark none)")
-                                : "not one whole number, or one a block (" + std::to_string(g.n_mtp) + "), each 0 .. " +
-                                      std::to_string(g.d_n_exp));
+            err = std::string("DS4_DRAFT_VRAM=") + v + ": not one whole number, or one a block (" +
+                  std::to_string(g.n_mtp) + "), each 0 .. " + std::to_string(g.d_n_exp);
             return false;
         }
         for (int i = 0; i < g.n_mtp; ++i) {
