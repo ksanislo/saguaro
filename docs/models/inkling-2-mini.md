@@ -56,8 +56,8 @@ an AMD card that holds every expert) keeps the whole model in VRAM.
 ## Context
 
 The menu runs from 32,768 to 1,048,576 tokens. What the setup writes follows the cards: 32K on one 16 GB card,
-131,072 on two cards holding every expert, up to 256K on one NVIDIA card of 24 GB or more (128K with the FP16
-cache), up to 128K on one AMD card of 24 GB or more. The K/V is FP16 by default; the Models page offers FP8 for half
+131,072 on two cards holding every expert, up to 256K on one card of 24 GB or more that holds every expert - on
+NVIDIA and on AMD. The K/V is FP16 by default; the Models page offers FP8 for half
 the bytes.
 
 ## Several cards
