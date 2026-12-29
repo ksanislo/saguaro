@@ -83,9 +83,13 @@ struct Rec : sched::Events {
     std::vector<conv::Sent> moved;
     void sent(const conv::Sent& m) override { moved.push_back(m); }
     std::vector<int> reads;         // the slots' read calls and steps in order (a token: -1)
+    // (PLAN-read-company-144) (slot, at): a read chunk ended at `at`, a done at -1 - the done-before-chunk
+    // ordering of the log's cancel in one sequence (a chunk's position is never negative; a done is -1)
+    std::vector<std::pair<int, int64_t>> order;
     void read_progress(int slot, int64_t pos, int64_t, double, int64_t) override {
         s[slot].read.push_back(pos);
         reads.push_back(slot);
+        order.push_back({slot, pos});
     }
     void read_done(int slot, int64_t, int64_t reused, double, double) override { s[slot].reused = reused; }
     void token(int slot, int32_t tok) override {
@@ -100,6 +104,7 @@ struct Rec : sched::Events {
         s[slot].finish = finish;
         s[slot].accepted = a;
         s[slot].offered = o;
+        order.push_back({slot, -1});   // (PLAN-read-company-144)
     }
     void failed(int slot, const std::string& m) override { s[slot].error = m; }
     std::string lost_msg;
@@ -4305,6 +4310,179 @@ void read_wait_cases(bool device) {
     }
 }
 
+// (PLAN-read-company-144) The P40's log's shape (ref/p40-ikwon-engine.log): a chat's budget ends, the server
+// cancels its slot and sends the rest as a new request.  The cancelled row does not count in decoding(), the
+// queue is still empty - without the rule the long read's next chunk was a whole one (21 s on the card) and the
+// chat stood still.  With the rule the read that had company keeps short chunks for 20 s after the company
+// left.  (read_hold_ms 600: the beside chunks' 512 tokens measure 0.853 tok/ms, so the company chunk is 3328 =
+// 0.853 x 4000 ms rounded down to 256 - the read's own measured rate, as on the card.)
+void read_company_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a read that had company" : "host seat, a read that had company";
+    using V = std::vector<int64_t>;
+    constexpr int64_t kChunk = 4096;
+    const auto fmt = [](const V& v) {
+        std::string s;
+        for (int64_t x : v) s += std::to_string(x) + " ";
+        return s;
+    };
+    // the cancelled slot's done before the long read's next chunk past 1024 (the log's 21 s late done), in order
+    const auto done_before_chunk = [](const Rec& e, int slot) {
+        size_t i = 0;
+        for (; i < e.order.size() && !(e.order[i].first == slot && e.order[i].second == -1); ++i) {}
+        for (; i < e.order.size(); ++i)
+            if (e.order[i].first == 0 && e.order[i].second > 1024) return true;   // (the done came before it)
+        return false;
+    };
+    {   // 1. the log's cancel + resubmit: the cancelled row's done goes out before the long read's next chunk
+         // (item 3, both ways), and the chunk itself the company's 3328, not the whole 4096 (item 1).  (beside_ms
+         // 250: the beside chunks stay at the 512 floor, so the measured rate stays 0.853 tok/ms - a 768-token
+         // beside chunk would measure 1.28 and lift the company chunk to the whole chunk.  The reads are the chunk
+         // ENDS, and the read's last chunk ends at the reply-start checkpoint, prompt's end - 1.)
+        V reads_off, reads_on;
+        bool order_off = false, order_on = false;
+        for (const bool on : {false, true}) {
+            toy::faults().read_hold_ms = 600;
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", (int) kChunk, -1, 8192, nullptr, 2048,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_company = on, hc.beside_ms = 250; }, 1, 1);
+            const auto p1 = prompt_of(71, 20), long_p = prompt_of(72, 5120);
+            r->submit(1, p1, 300);
+            while (r->ev.s[1].toks.empty() && r->ev.s[1].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[1].toks.empty());
+            r->submit(0, long_p, 3);
+            for (int i = 0; i < 20 && r->ev.s[0].read.size() < 2; ++i) r->loop->step();
+            CHECK(r->ev.s[0].read.size() == 2 && r->ev.s[0].error.empty());
+            r->loop->cancel(1);
+            r->loop->step();   // (drain: the cancel; note_company: the cancelled row is still in use - it IS the
+                               //  company; end_cancelled: its done goes out; then the read's next chunk)
+            CHECK(r->ev.s[0].read.size() == 3 && r->ev.s[0].error.empty());
+            CHECK(r->ev.s[0].read[2] == (on ? 4352 : 5119));   // (on: the company's 3328; off: to the checkpoint)
+            r->run();
+            toy::faults().read_hold_ms = 0;
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3));
+            CHECK(r->ev.s[1].finish == "cancel" && !r->ev.s[1].toks.empty());
+            (on ? reads_on : reads_off) = r->ev.s[0].read;
+            (on ? order_on : order_off) = done_before_chunk(r->ev, 1);
+            const auto next = cat(cat(p1, r->ev.s[1].toks), prompt_of(73, 4));   // (the log's rest: a new request)
+            r->ev.s[1].toks.clear();   // (the slot's tokens start fresh: the record's history carries the rest)
+            r->submit(1, next, 3);
+            r->run();
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(next, 3) && r->ev.s[1].finish == "length");
+        }
+        std::fprintf(stderr, "[read-company] the log's cancel: the long read's chunks %s-> %s; the cancelled slot's "
+                     "done before its next chunk: %d-> %d\n", fmt(reads_off).c_str(), fmt(reads_on).c_str(),
+                     (int) order_off, (int) order_on);
+        CHECK((reads_off == V{512, 1024, 5119, 5120}));   // (off: the whole chunk to the checkpoint - the P40's 21 s)
+        CHECK((reads_on == V{512, 1024, 4352, 5119, 5120}));   // (on: the company's chunk, then the rest)
+        CHECK(order_off && order_on);
+    }
+    {   // 2. the gap: a tool call of 5 s - the chunks stay the company's; 30 s more - the whole chunk again.
+         // (The test clock the file already has: the window is measured by it, not by the wall.  (beside_least 256:
+         // the beside chunks stay under the 512-token measuring floor, so the first company chunk comes at the
+         // unmeasured rate - 0.512 x 4000 ms = 2048, kReadCompanyLeast itself.  Its 3600 ms hold measures 0.569
+         // tok/ms, which keeps the 5 s-in chunk a company-sized 2048 instead of the whole 4096; that chunk's
+         // 1800 ms hold lifts the rate to 0.853, so a window that never ended would size the 35 s-in chunk 3328
+         // instead of the whole 4095 to the checkpoint.))
+        using namespace std::chrono;
+        auto now = steady_clock::now();
+        toy::faults().read_hold_ms = 3600;
+        auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", (int) kChunk, -1, 12288, nullptr, 2048,
+              [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                  sc.clock = [&now] { return now; };
+                  hc.read_company = true, hc.beside_least = 256;
+              }, 1, 1);
+        const auto p1 = prompt_of(74, 20), long_p = prompt_of(75, 8704);
+        r->submit(1, p1, 300);
+        while (r->ev.s[1].toks.empty() && r->ev.s[1].error.empty()) r->loop->step();
+        CHECK(!r->ev.s[1].toks.empty());
+        r->submit(0, long_p, 3);
+        for (int i = 0; i < 20 && r->ev.s[0].read.size() < 2; ++i) r->loop->step();
+        CHECK((r->ev.s[0].read == V{256, 512}));   // (the beside chunks: under the measuring floor, unmeasured)
+        r->loop->cancel(1);
+        r->loop->step();
+        toy::faults().read_hold_ms = 1800;
+        CHECK((r->ev.s[0].read == V{256, 512, 2560}));   // (the company's chunk at once: the window starts now)
+        now += seconds(5);
+        r->loop->step();
+        CHECK(r->ev.s[0].read.size() == 4 && r->ev.s[0].read[3] == 4608);   // (5 s in: still the company's 2048)
+        toy::faults().read_hold_ms = 0;
+        now += seconds(30);
+        r->loop->step();
+        CHECK(r->ev.s[0].read.size() == 5 && r->ev.s[0].read[4] == 8703);   // (35 s: the whole chunk to the
+                                                                             //  checkpoint - the window is over)
+        r->run();
+        CHECK(r->ev.s[0].read.size() == 6 && r->ev.s[0].read[5] == 8704);
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3) && r->ev.s[0].error.empty());
+        std::fprintf(stderr, "[read-company] the gap: the chunks %s (5 s in, 35 s out)\n",
+                     fmt(r->ev.s[0].read).c_str());
+    }
+    {   // 3. a read that never had company: the whole chunk from the first to the last - the same calls as the
+         // switch off (item 2)
+        V reads_off, reads_on;
+        for (const bool on : {false, true}) {
+            toy::faults().read_hold_ms = 0;
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", (int) kChunk, -1, 8192, nullptr, 2048,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_company = on; }, 1, 1);
+            const auto long_p = prompt_of(76, 6144);
+            r->submit(0, long_p, 3);
+            r->run();
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3) && r->ev.s[0].error.empty());
+            (on ? reads_on : reads_off) = r->ev.s[0].read;
+        }
+        std::fprintf(stderr, "[read-company] a read that never had company: %s-> %s\n", fmt(reads_off).c_str(),
+                     fmt(reads_on).c_str());
+        CHECK((reads_off == V{4096, 6143, 6144}));   // (the whole chunk, then to the checkpoint and its last token)
+        CHECK(reads_on == reads_off);
+    }
+    {   // 4. two long reads at once: each had the other as company, and the rule is for a read ALONE again -
+         // both keep their whole chunks, the same calls as the switch off
+        for (const bool on : {false, true}) {
+            toy::faults().read_hold_ms = 0;
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", (int) kChunk, -1, 8192, nullptr, 2048,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_company = on; }, 1, 1);
+            const auto p0 = prompt_of(77, 6144), p1 = prompt_of(78, 6144);
+            r->submit(0, p0, 3);
+            r->submit(1, p1, 3);
+            r->run();
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(p0, 3) && r->ev.s[1].toks == toy::toy_greedy(p1, 3));
+            CHECK(r->ev.s[0].error.empty() && r->ev.s[1].error.empty());
+            std::fprintf(stderr, "[read-company] two long reads (%s): s0 %s s1 %s\n", on ? "on" : "off",
+                         fmt(r->ev.s[0].read).c_str(), fmt(r->ev.s[1].read).c_str());
+            CHECK((r->ev.s[0].read == V{4096, 6143, 6144} && r->ev.s[1].read == V{4096, 6143, 6144}));
+        }
+    }
+    {   // 5. (item 4) lone_chunk (Ling's, Model::lone_read): no lone call within the company's window - a family
+         // that says it can (reads_yield, the "toy-join" pack).  The read that had company takes the company
+         // chunk; the switch off takes the lone one (max(4096, 8192) asked, the 5120 left)
+        V reads_off, reads_on;
+        for (const bool on : {false, true}) {
+            toy::faults().read_hold_ms = 600;
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", (int) kChunk, -1, 8192, nullptr, 2048,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_company = on, hc.lone_chunk = 8192, hc.beside_ms = 250; },
+                  1, 1, "toy-join");
+            const auto p1 = prompt_of(79, 20), long_p = prompt_of(80, 6144);
+            r->submit(1, p1, 300);
+            while (r->ev.s[1].toks.empty() && r->ev.s[1].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[1].toks.empty());
+            r->submit(0, long_p, 3);
+            for (int i = 0; i < 20 && r->ev.s[0].read.size() < 2; ++i) r->loop->step();
+            CHECK(r->ev.s[0].read.size() == 2 && r->ev.s[0].error.empty());
+            r->loop->cancel(1);
+            r->loop->step();
+            CHECK(r->ev.s[0].read.size() == 3 && r->ev.s[0].error.empty());
+            r->run();
+            toy::faults().read_hold_ms = 0;
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3));
+            (on ? reads_on : reads_off) = r->ev.s[0].read;
+        }
+        std::fprintf(stderr, "[read-company] lone_chunk after a cancel: %s-> %s\n", fmt(reads_off).c_str(),
+                     fmt(reads_on).c_str());
+        CHECK((reads_off == V{512, 1024, 6143, 6144}));   // (off: the lone call - max(4096, 8192), to the
+                                                          //  checkpoint in one go)
+        CHECK((reads_on == V{512, 1024, 4352, 6143, 6144}));   // (on: no lone call within the window - the
+                                                               //  company's 3328, then the rest)
+    }
+}
+
 int main() {
     sweep_stale_temp_dirs();
 #ifndef _WIN32
@@ -4349,6 +4527,8 @@ int main() {
     read_join_fault_cases(true);
     read_wait_cases(false);
     read_wait_cases(true);
+    read_company_cases(false);
+    read_company_cases(true);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;
