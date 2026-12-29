@@ -1,145 +1,162 @@
-VERDICT: FIX-FIRST
+VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - PLAN-turn-reuse-families-144 (the next turn does not read the last answer again, for every family)
+# REVIEW-RESULT - PLAN-turn-reuse-families-144 (re-review after the coder's FIX-REPORT)
 
-Diff reviewed: `git diff c648f3bfb1a46a50d4fad897cba625451446279a..HEAD` (76050c08d3 the guard's family readers,
-b50fce621a the host's families + the tests, 6d183e3162 the REPORT). Five files: serve/model_host.py,
-serve/qfn_engine.py, serve/test_host_turn_reuse.py (new), serve/test_model_host.py, REPORT-...144.md. Read against
-PLAN-turn-reuse-families-144.md and REPORT-turn-reuse-families-144.md. Everything below re-run here, CPU only, no
-GPU, no engine, no nvidia-smi/rocm-smi.
+Diff reviewed: `git diff c648f3bfb1a46a50d4fad897cba625451446279a..HEAD` at 3769df4035 - the original three commits
+(76050c08d3 the guard's family readers, b50fce621a the host's families + the tests, 6d183e3162 the REPORT), this
+review's prior FIX-FIRST round (F1, nits N1-N5, committed as 270b0de29a's REVIEW-RESULT.md), and the coder's fix
+round: b86b3acdcc (F1 + N2 + the two tests), 526161dbb8 (N1, the REPORT's sentence), 3769df4035 (FIX-REPORT.md).
+Seven files in the whole diff: serve/model_host.py, serve/qfn_engine.py, serve/test_host_turn_reuse.py (new),
+serve/test_model_host.py, REPORT-/FIX-REPORT/REVIEW-RESULT .md. Read against PLAN-turn-reuse-families-144.md,
+REPORT-turn-reuse-families-144.md and FIX-REPORT.md. Everything below re-run here, CPU only, no GPU, no engine, no
+nvidia-smi/rocm-smi, worktree-contained, scratch/ for logs and probes.
 
-## The one blocking finding (correctness)
+## The prior FIX-FIRST (F1): resolved, verified independently
 
-**F1 - the new call readers drop text after the last call, so an edited reply is spliced over (FIX-FIRST).**
+The prior review's F1 - the three call readers this branch adds (NemoChonk's `[TOOL_CALLS]`, Muse Glimmer's
+`<atem:invoke>`, Inkling 2's `<|content_invoke_tool_json|>`) each set `said` to the text before the first call and
+dropped any text after the last call block, so a client that stripped trailing prose after a tool call was taken for
+"the engine's own" and the splice put the engine's original back over the edit, against `reply_carried`'s stated
+invariant ("text after the last call is another reply", serve/qfn_engine.py:1261-1262) - is fixed in b86b3acdcc:
 
-`reply_carried`'s contract (serve/qfn_engine.py:1237-1243): "A changed word, a changed tool call (its name or
-arguments, added or dropped), **or text after the last call is another reply** - the splice must not put the
-engine's original back in place of an edit." The qwen tag path honours it: `said = text[:first] + text[last_close:]`
-keeps everything after the last `</tool_call>` (serve/qfn_engine.py:1169).
+- the `[TOOL_CALLS]` branch tracks the last block's end (`after`, the `[ARGS]` object's end when it decodes) and
+  returns `said + " " + text[after:]` (serve/qfn_engine.py:1129-1142), mirroring the tag path's `text[last_close:]`;
+- the tag branch tracks the same (`after = max(after, end)`, :1181) and where no `/tool_call` close set
+  `last_close` - Glimmer's and Inkling 2's blocks have none - keeps `text[after:]` in `said` (:1184-1190); the
+  qwen/glm/ling/mm3 `last_close > first` path is the old expression unchanged (:1182-1183);
+- Inkling 2's block span is capped at the JSON object's end (`raw_decode` at the block start, :1174-1179), so prose
+  between the `{...}` and `<|end_message|>` reaches the word comparison instead of being swallowed by the span;
+- the `" "` where a block was keeps two words from joining as the marks come out - verified: without it Inkling 2's
+  `<|message_model|>bash` mark + tail joined to one word the name-mark regex then ate (the FIX-REPORT's account,
+  :34-38; my probe's ik2-join row pins the fixed shape: folded = 'and also read README').
 
-The three readers this branch adds do not. Each sets `said` to the text **before** the first call and never keeps
-the text **after** the last call block:
+Verified here, not taken on report:
 
-- NemoChonk `[TOOL_CALLS]` - serve/qfn_engine.py:1122-1137: `said = text[:pos.start()]` (line 1125); the loop
-  spans each `[TOOL_CALLS]name[ARGS]{json}` but any text after the last JSON (up to the next marker / end of text)
-  is in neither `said` nor a span, so it never reaches the word comparison.
-- Muse Glimmer `<atem:invoke>` - serve/qfn_engine.py:1147-1151 + 1169: blocks start at the invoke tag, but
-  `last_close` is only ever set by a `/tool_call` close (line 1141-1142), which Glimmer never writes, so
-  `said = text[:first]` and text after the last `</atem:invoke>` is dropped.
-- Inkling 2 `<|content_invoke_tool_json|>` - serve/qfn_engine.py:1152-1156 + 1169: same shape, same drop.
+- my own probe (scratch/review_f1_probe.py, written for this review): for all six families plus the qwen tag path,
+  engine-wrote call+tail -> client kept the tail in content: carried True; client sent the bare call back: carried
+  False; clean call sent back bare: carried True. ALL OK, all eight rows.
+- the two new tests pin it at both levels: ReplyCarriedPerFamily.test_text_after_the_last_call_is_another_reply
+  (serve/test_host_turn_reuse.py:102, per family) and PrepareSplicesPerFamily.
+  test_text_after_the_last_call_keeps_the_edit (:174, through the real Service.prepare: "the reply was edited",
+  the request's own prompt back). Both pass.
+- the fix commit's test change is additive only (git show b86b3acdcc -- serve/test_host_turn_reuse.py: two new test
+  methods, no existing line touched); no assertion weakened anywhere in the branch's test diff.
+- reachability of the old bug, for the record: the pinned mistral5 template renders the call last then EOS
+  (tools/mistral5/chat_template.jinja:82), so a tail after a call is not the template's own shape - the fix covers
+  the model-outputs-prose-after-its-call case and any hand-built spelling, which is the invariant's shape.
 
-Measured (scratch/tail_after_call.py, scratch/tail_check2.py - the test file's own FAMILIES notation plus a tail):
+## Nits from the prior round: dispositions checked
 
-| case | carried? | should be |
-|---|---|---|
-| nemochonk, engine wrote call + `" and also read README"`, client sent the bare call back | **True** | False |
-| glimmer, engine wrote call + tail, client sent the bare call back | **True** | False |
-| ik2, engine wrote call + tail, client sent the bare call back | **True** | False |
-| qwen, same edit (text after `</tool_call>`) | False (correct) | False |
+- **N1 (the REPORT overstated the guard gap) - FIXED, 526161dbb8, verified.** Both places (REPORT:14-18 "the four
+  whose notation is not Qwen's - NemoChonk, Inkling 2, MiniMax-M3.1, Muse Glimmer"; REPORT:61-65) now say four with
+  the measurement cited. Re-ran scratch/failbefore_check.py against the base guard: glm/ling base=True new=True
+  (they write Qwen's own notation), nemochonk/ik2/mm3/glimmer base=False new=True - exactly the corrected sentence.
+- **N2 (the `[TOOL_CALLS]` branch is family-blind) - answered by comment, b86b3acdcc, accepted.** The comment is at
+  the branch (serve/qfn_engine.py:1125-1127): it fires on any text holding the literal, and the failure mode is a
+  safe miss (said then disagrees with the client's content -> not carried, never a false splice). Threading the
+  family into `_split_calls` would widen the change past what the nit asks; the qfn suites passing unchanged pin the
+  safe-miss shape.
+- **N3 (the invented family marks can match prose) - no change, stands as the prior review routed it.** Both sides
+  are folded identically, so a false carry needs an edit landing exactly inside a stripped mark; the REPORT discloses
+  the marks are invented here (REPORT:122-125) and ReplyCarriedPerFamily pins each family's spelling. Noted only so
+  the manager knows.
+- **N4 (the `-f` commits vs ref/RULES.md 12-28's exclude) - no change, the manager's standing decision.** The
+  12-28 rule ("REPORT-, REVIEW-RESULT, FIX-REPORT and PLAN- files are never committed into the branch's tree") and
+  the branch's own practice (every prior review/report commits itself with `-f` past the shared git dir's exclude,
+  lines 42-43 of .git/info/exclude) point apart; the coder disclosed it (REPORT:5-6) and the FIX-REPORT follows the
+  same pattern rather than settling it. This review commits itself the same way (named-path `-f` add).
+- **N5 (no switch, no load-time log line vs ref/RULES.md:7) - no change, the manager's to settle; not a conformance
+  failure.** The plan's step 3 says "Turn it on for the families where 2 is clear" (PLAN:11) and the branch's base
+  (c648f3bfb1) turned turn-reuse on for qfn with neither a switch nor a load line - the precedent the coder followed,
+  disclosed at REPORT:126-130. A SAGUARO_* switch is not a cheap edit (a new env read owes config/env_reads_allow.txt
+  + tools/gen_env_switch_table.py + docs/SETTINGS.md per RULES.md 12-28) and OFF-until-measured would contradict the
+  plan's step 3. The plan item is done; the rule tension is disclosed and routed, which is what RULES.md's "invent
+  only where neither has an answer, and say so" asks for.
 
-So for these three families a client that strips text following the last tool call is taken for "the engine's own",
-and `TurnReuse.splice` puts the engine's original tokens - the dropped text and all - back over the edit. That is
-exactly the failure the guard exists to prevent, and exactly the class fixed as REVIEW-RESULT M3
-(serve/qfn_engine.py:1390: "without this a client that edits its last answer had the engine's original tokens put
-back in place of the edit"). The new branches reintroduce it.
+## Findings of this round
 
-Reachability, stated plainly so the manager can weigh it: the edit must be text after the last call, which for
-NemoChonk means the model emitting prose after the `[TOOL_CALLS]` JSON - the pinned template renders the call last
-then EOS (tools/mistral5/chat_template.jinja:82), so it is off-distribution and uncommon; Glimmer's and Inkling 2's
-notations end the turn with a terminator right after the call, making it rarer still. It is narrow, but it is a
-reproduced violation of the guard's stated safety invariant, in code this branch turns on for six more families,
-and no test covers it (the per-family tests send clean calls with no trailing text). The fix is small: in all three
-readers, keep the text after the last call block in `said`, mirroring the tag path's `text[last_close:]`
-(serve/qfn_engine.py:1169) - track the last block's end and append `text[that:]` to `said` - and add a
-trailing-text-edited case to serve/test_host_turn_reuse.py's ReplyCarriedPerFamily for each family.
+None blocking, none correctness. One observation:
 
-## Nits (non-blocking)
-
-- **N1 - the REPORT overstates the guard gap.** "before serve/qfn_engine.py's extension, every non-Qwen family
-  missed with 'the reply was edited'" (REPORT:60-61). Measured against the base guard
-  (scratch/failbefore_check.py): GLM and Ling were **already carried** by the base (they use Qwen's `<think>` +
-  `<tool_call>` notation, so the old readers read them - base=True for both). The extension was load-bearing for
-  NemoChonk, Inkling 2, MiniMax-M3.1 and Glimmer (base=False -> new=True), four families, not "every non-Qwen
-  family". The code is fine (the extension is additive and correct for all); only the report's sentence is off.
-- **N2 - the `[TOOL_CALLS]` branch is family-blind.** It fires on any text containing the literal `[TOOL_CALLS]`
-  (serve/qfn_engine.py:1123), including a qfn reply where the model merely wrote that string. The failure mode is
-  a safe miss (the branch's `said` then disagrees with the client's content -> not carried), not a false splice,
-  and the qfn suites pass unchanged - but a qfn-shaped reply is routed through the NemoChonk reader. Worth a
-  comment or a family hint when F1 is fixed.
-- **N3 - the invented family marks can match prose.** `_FAMILY_MARKS_RE`'s `\]~!?b...`, `]<]...[>` etc.
-  (serve/qfn_engine.py:1075-1080) strip from both sides identically, so a false carry needs an edit landing exactly
-  inside a stripped mark - contrived. The REPORT already discloses the readers are "invented here" and pinned by
-  tests; noted only so the manager knows the marks are best-effort.
-- **N4 - the REPORT's `-f` commit vs ref/RULES.md 12-28.** "REPORT-, REVIEW-RESULT, FIX-REPORT and PLAN- files are
-  never committed into the branch's tree" (ref/RULES.md:14). The REPORT was committed with `-f`; the branch's
-  exclude does list REPORT-turn-reuse-families-144.md and the plan names the report a deliverable, and the coder
-  disclosed it (REPORT:5-6, the commit message). Same pattern the prior reviews routed to the manager
-  (37ed0ea257, 21cddc7bc9) - not re-litigated here, flagged for the manager's standing decision.
-- **N5 - no switch, no load-time log line.** ref/RULES.md:7 wants "every change behind its own switch, OFF until
-  measured, and one log line at load". This turns the feature on at load with no switch and no load line. The
-  REPORT discloses the tension and follows the qfn precedent (c648f3bfb1, this branch's base, has neither) and the
-  plan's explicit "turn it on" (PLAN:11); it offers a per-family SAGUARO_* switch as a later unit. The plan item is
-  done; the rule tension is the manager's to settle, as the REPORT frames it.
+- **O1 (the REPORT's test table predates the F1 tests).** REPORT:85 still says serve.test_host_turn_reuse "7 OK";
+  the module now has 9 (the two F1 tests). The FIX-REPORT documents the delta ("9 OK (was 7; the two new F1 tests)"),
+  so the record is traceable - noted only so the manager is not surprised by the two numbers.
 
 ## Plan conformance
 
-Every numbered item the PLAN (and the ref/RULES.md it names as binding) requires, each marked done (commit) or
-missing. None missing, none deferred by the coder.
+| item | state |
+|---|---|
+| 1. read each template: an earlier answer's thinking (dropped/kept/tool-loop-only) and the next prompt without thinking, with it, and with a tool call - all eight families | done (6d183e3162, REPORT:24-35; the cited template lines re-verified here for all eight: serve/glm5_chat_template.jinja:143-153, tools/ling/chat_template.jinja:118-135, tools/mistral5/chat_template.jinja:68-72, tools/ik2/chat_template.jinja:70-72, tools/mm3/chat_template.jinja:177-182, tools/glimmer/chat_template.jinja:256-258, serve/ds41_encoding.py:697+790-795, serve/fixtures/hy4_flash/chat_template.jinja:30-35+286-289) |
+| 2. per family: how many tokens the next turn reads again today (real tokenizers under /opt/llm/models where present, else the test tokenizers), and whether the splice is right for that model | done (6d183e3162, REPORT:37-65; scratch/turn_reuse_measure.py - the test tokenizer, the plan's own fallback, the real ones being outside the worktree this run may not read; the six keepers splice with hits=1, ds4/hy4 the table's two questions) |
+| 3. turn it on for the families where 2 is clear; the others as a table with the question for the manager; pictures: a chat with pictures behaves as before | done (b50fce621a: TURN_REUSE_FAMILIES serve/model_host.py:62 + the load's gate :385 - qfn, glm, ling, mm3, ik2, nemochonk, glimmer on; ds4/hy4 the table REPORT:76-79; the picture chat pinned by PicturesKeepTheirPlace serve/test_host_turn_reuse.py:210-259, passing: the splice hits, the marker's span stays, the IMG1 blob carries the picture) |
+| tests per family like serve/test_qfn_turn_reuse.py's | done (b50fce621a + b86b3acdcc: serve/test_host_turn_reuse.py, 9 tests - the guard's reading per family, the prepare-level splice per family, edited replies and dropped tails refused, history-moved fallback, the picture chat; plus the gate test serve/test_model_host.py:622-641) |
+| REPORT-turn-reuse-families-144.md | done (6d183e3162, corrected 526161dbb8 per N1; the fix round recorded in FIX-REPORT.md 3769df4035) |
 
-| # | PLAN item | status |
-|---|---|---|
-| 1 | Read each template: what it does with an earlier answer's thinking, and the next prompt's shape (reply w/o thinking, with it, with a tool call) | done - REPORT step 1's table; the cited template lines re-verified here for all eight families (glm5_chat_template.jinja:149-153, ling:127-135, mistral5:68-72, ik2:70-72, mm3:177-182, glimmer:256-258, ds41_encoding.py:790-795, hy4_flash:30-35/286-289) |
-| 2 | Per family: how many tokens the next turn reads again today, and whether the splice is right (real tokenizers under /opt/llm/models where present, else the test tokenizers) | done - REPORT step 2's measured table; the test tokenizer was used because the real ones live outside the worktree (PLAN allows "else the test tokenizers"); the measurement script is scratch/turn_reuse_measure.py (scratch/ is gitignored, so uncommitted - the plan does not require it in the tree) |
-| 3 | Turn it on for the families where 2 is clear; the others as a table with the question for the manager; pictures: a chat with pictures must behave as before | done - TURN_REUSE_FAMILIES (serve/model_host.py:60, gate at :385) on qfn/glm/ling/mm3/ik2/nemochonk/glimmer; ds4 + hy4 in the REPORT's table as questions; pictures covered by PicturesKeepTheirPlace (serve/test_host_turn_reuse.py) which re-runs a picture chat through the real prepare branch |
-| 3a | Tests per family like serve/test_qfn_turn_reuse.py's | done - serve/test_host_turn_reuse.py (new, 7 tests); fail-before confirmed here (scratch/failbefore_check.py): the base guard misses nemochonk/ik2/mm3/glimmer and the new one reads them, glm/ling/qwen unchanged, edited calls refused by both |
-| - | REPORT-turn-reuse-families-144.md | done - committed 6d183e3162 (with -f, see N4) |
+Every numbered plan item is done on a commit; the ds4/hy4 rows are the plan's own "table with the question for the
+manager", not a deferral. The prior round's single FIX-FIRST rests on F1 alone, and F1 is fixed and verified above -
+so no conformance ground for FIX-FIRST remains.
 
-The FIX-FIRST verdict is **not** a plan-conformance failure - every item above is done. It rests entirely on the
-correctness defect F1, reported per the brief's "correctness bugs ... by severity": a reproduced violation of the
-guard's stated safety invariant, in code this branch turns on for six more families, and the same class the repo
-fixed as M3. F1 is narrow (its reachability is set out in the finding), so the fix is small and the unit is
-otherwise merge-ready; but a guard that can be bypassed is not merged as-is. Fix F1 (and add its test) and this is
-a MERGE.
+## Re-run here (CPU only, one module at a time, venv python)
 
-## What was checked and re-run here (CPU only)
+| module | result |
+|---|---|
+| serve.test_host_turn_reuse | 9 OK (the two F1 tests included) |
+| serve.test_qfn_turn_reuse | 34 OK - qfn unchanged by the guard extension and the F1 fix |
+| serve.test_qfn_turn_reuse_stop | 12 OK |
+| serve.test_model_host | 70 OK, 59 skipped (the card toy) - incl. the gate test |
+| serve.test_turn3_reasoning_prefix | 2 OK - uses TurnReuse |
+| serve.test_vision_elastic | 34 OK - uses TurnReuse |
 
-- **Tests, one at a time, venv python** (all re-run, all pass): serve.test_host_turn_reuse 7 OK;
-  serve.test_qfn_turn_reuse 34 OK (qfn unchanged by the guard extension); serve.test_qfn_turn_reuse_stop 12 OK;
-  serve.test_model_host 70 OK / 59 skipped (the card toy), incl. the new gate test; serve.test_turn3_reasoning_prefix
-  2 OK; serve.test_vision_elastic 34 OK. These match the REPORT's table exactly.
-- **Fail-before** (scratch/failbefore_check.py): the new tests exercise the change - the base c648f3bfb1 guard
-  returns False for the nemochonk/ik2/mm3/glimmer plain and call spellings, the new one True; glm/ling True under
-  both (no regression); an edited call is refused under both. No test was weakened (the diff only adds
-  serve/test_host_turn_reuse.py and the gate test to serve/test_model_host.py; no existing assertion changed).
-- **Feature OFF unchanged**: a family outside TURN_REUSE_FAMILIES gets no `turn_reuse` (serve/model_host.py:385),
-  so `Service.prepare`'s whole reuse block is skipped (`turn_reuse is not None` gate, serve/server.py:7073-7087) -
-  byte-identical to before. qfn is still in the set, so its path is unchanged; the guard edits are additive and the
-  qfn suites pass unmodified. ds4/hy4/toy confirmed absent from the set and from turn_reuse by the new gate test.
-- **Locks / threads / stdout**: the diff adds no lock, no thread, no `print`. `TurnReuse.lock` is acquired in
-  `remember` and (to copy the ring) in `splice`; `reply_carried` runs outside the lock (serve/qfn_engine.py:1363-1392)
-  - no nested acquire of the non-reentrant lock. The model_host gate runs once at load, single-threaded. The splice's
-  one print keeps its `flush=True` (serve/server.py:7085-7086), so stdout lines do not interleave.
-- **Generated file**: serve/qfn_engine.py is edited directly here. Per the standing instruction its generator has
-  been gone since 12-05; no generator produces it (the only tools/ references are the historical rename rules), so
-  the direct edit is the current convention, not a generated-file violation.
-- **No C++ / HIP / CUDA in the diff** (`git diff --name-only`: two .py source, two .py tests, the REPORT). No HIP
-  syntax check is owed - the branch changes no HIP file - and no CUDA target is touched, so no CUDA build is owed.
-  Nothing deferred. (The 668-file sweep belongs to the integration, per ref/RULES.md:4.)
-- **check_env_ban** rc 0 (3204 reads, all allowlisted): no new SAGUARO_* setting is read, so no
-  config/env_reads_allow.txt or docs/SETTINGS.md change is owed (REPORT:98 confirmed).
-- **Paths / secrets**: the diff reads and writes only repo-relative paths and tempfile.mkdtemp; the new tests clean
-  up what they make (the model_host helper rmtree's its tempdir; the picture test unlinks the IMG1 blob and relies
-  on picture_dir's atexit rmtree, serve/server.py:3286-3292 - the existing convention). No secret, key or token.
-- **D-069**: no decision is made by a card's product name. TURN_REUSE_FAMILIES is chosen by each template's
-  thinking behaviour, not by a card; the REPORT names cards only in the manager's card-run instructions. Clean.
+All match the FIX-REPORT's table. Also here: scratch/review_f1_probe.py (the F1 invariant, eight rows, ALL OK);
+scratch/failbefore_check.py re-run (the N1-corrected guard-gap facts, FAILS: 0); tools/check_env_ban.py rc 0
+(3204 reads, all in the allowlist - the diff reads no new SAGUARO_*); tools/review_lint.py on this file (OK, run
+after writing it); the step-1 template citations re-read for all eight families.
 
-## The card runs left for the manager (none ran here - no GPU)
+Correctness checks behind the verdict: feature OFF unchanged - a family outside TURN_REUSE_FAMILIES gets no
+turn_reuse at the load (serve/model_host.py:385, the gate test pins ds4/hy4/toy None) and Service.prepare's reuse
+block is skipped for it (serve/server.py:7073-7087, untouched by the diff); for qfn the gate is the old `== "qfn"`
+equivalently and the guard's extensions are additive to Qwen's spellings (the 34+12 qfn tests pass unchanged, and
+the fail-before run shows glm/ling carried by the base as before). Locks: no new lock or thread in the diff; the
+guard runs outside TurnReuse.lock (records copied under it, serve/qfn_engine.py:1384-1385; reply_carried at :1413
+after the release; hits/missed updated under it); no nested acquire. Stdout: no new print; the splice's line keeps
+flush=True (serve/server.py:7085). Generated file: serve/qfn_engine.py edited directly per the standing instruction
+(its generator is gone since 12-05; nothing in tools/ produces it). Test hygiene: the new tests clean what they make
+(addCleanup rmtree at serve/test_model_host.py:623-624, the picture blob's addCleanup unlink at
+serve/test_host_turn_reuse.py:229-230, picture_dir's atexit rmtree at serve/server.py:3286-3292) - RULES.md 12-28's
+"also when it fails" covered by addCleanup. No path outside the repo in the diff, no secrets. D-069: the families are
+chosen by template behaviour, no card product name in the diff (grep clean).
 
-As the REPORT lists (REPORT:100-113): for each family now on, a two-turn agent chat with the reasoning sent back
-must log the splice and hold the prompt's prefix; a picture chat must keep its picture's span and blob; ds4/hy4 must
-behave exactly as before (the feature is off); a tool-loop chat per family on must keep the call's tokens the
-engine's own. These need the manager's cards; this review ran no engine, no GPU, no nvidia-smi/rocm-smi.
+## HIP / CUDA
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent in this worktree - verified); ref/RULES.md
-1.4.1, the 12-28 additions, and D-069 checked instead (the switch/log-line rule N5, the report-commit rule N4, and
-the card-name rule are the three that bear on this diff). tools/review_lint.py run on this file: see below.
+The diff touches no C++/HIP/CUDA file - serve/model_host.py, serve/qfn_engine.py and the two test modules are all
+Python (git diff --name-only: four .py, three .md). No HIP part in any changed file, so no HIP syntax check is owed
+and no compile_commands.json entry is touched; no CUDA target is touched, so no CUDA build is owed. The 668-file
+sweep belongs to the integration (ref/RULES.md:4). Nothing deferred, nothing blocked - no BLOCKED.md written.
+
+## The GPU tests left for the manager (none ran here - no card, no engine, no GPU)
+
+The REPORT's four card runs stand (REPORT:104-117), and the FIX-REPORT's fifth:
+
+1. per family now on (qfn, glm, ling, mm3, ik2, nemochonk, glimmer), a two-turn agent chat with the reasoning sent
+   back: turn 2 logs the splice line, the BRA shows the prompt's prefix holding (reused > 0), and the answer equals
+   the same chat with the client carrying the reasoning verbatim.
+2. a picture chat per tower family: the picture's span and IMG1 blob kept, the splice hitting - as before.
+3. ds4 and hy4 on a card: the feature off, answers exactly as before (regression).
+4. a tool-loop chat per family on: the call's tokens stay the engine's own across the loop (argument order must not
+   matter).
+5. new with F1: a chat where the answer carries prose after its last tool call - client sends the call back with the
+   prose dropped: must NOT splice (the edit stands); with the prose kept in content: must splice.
+
+## Rules checked
+
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md 1.4.1 + 12-28 and
+D-069 checked instead (the switch/load-line tension at RULES.md:7 routed to the manager as N5, the -f commit pattern
+at 12-28 as N4, both disclosed by the coder); review_lint OK.
+
+---
+
+Process: REVIEW-RESULT.md the only file written and committed (named-path add, `-f` past the shared git dir's
+exclude entry the way every prior review on this branch commits it); no code edited; worktree-contained (no path
+outside it read, listed or written); scratch/ for every log and the one new probe script; relative paths only; no cd,
+no git stash, no pkill -f/pgrep -f; no sub-agents; the plan's test modules run one at a time; no GPU, no engine, no
+nvidia-smi/rocm-smi; no Co-Authored-By/Claude-Session/Assisted-by lines; no git add -A; nothing pushed (the
+manager's job - the branch's commits are the plan's push step satisfied, per the brief of 12-20).
