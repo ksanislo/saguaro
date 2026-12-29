@@ -1473,7 +1473,10 @@ void Store::add_points(Record& r, std::list<Point>& points) {
 
 Record* Store::fork(Record& r, int64_t pos, int64_t hint, std::string& err) {
     const auto* fixed = point(r, pos);
-    if (!fixed || r.tier != Tier::device || pos > (int64_t) r.fed.size()) {
+    // a parked chat is copied from its bytes in RAM (a kept host tier's cells are not among them: that one comes back first)
+    const bool parked = r.tier == Tier::host && r.parked.size() == spec_.state.size() &&
+                        std::none_of(r.kept.begin(), r.kept.end(), [](const model::PartRegion& k) { return k.base != nullptr; });
+    if (!fixed || (r.tier != Tier::device && !parked) || pos > (int64_t) r.fed.size()) {
         err = "conv: no restore point at " + std::to_string(pos);
         return nullptr;
     }
@@ -1482,12 +1485,20 @@ Record* Store::fork(Record& r, int64_t pos, int64_t hint, std::string& err) {
     bool ok = ensure_cells(*x, std::min(pos + 1, cfg_.max_cells), err);
     for (size_t i = 0; ok && i < spec_.state.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
-        const model::PartView &a = r.views[i], &b = x->views[i];
+        const model::PartView& b = x->views[i];
         if (!per_cell(p)) {
             ok = fixed_in(i, primary(p, b), pos, (*fixed)[i]);
             continue;
         }
         const int64_t n = up(p, pos);
+        model::PartView a;
+        if (parked) {
+            a.split = (int64_t) (r.parked[i].size() / std::max<uint64_t>(1, p.bytes_per_cell));
+            a.host = model::PartRegion{r.parked[i].data(), r.parked[i].size(), a.split, -1};
+            ok = n <= a.split;
+        } else {
+            a = r.views[i];
+        }
         // (each side's cells below its split lie in its host region)
         for (int64_t at = 0; ok && at < n;) {
             const int64_t as = at < a.split ? a.split : n, bs = at < b.split ? b.split : n, k = std::min({n, as, bs}) - at;

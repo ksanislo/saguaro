@@ -299,8 +299,8 @@ public:
     int64_t points_fit(const Record& r) const;
     void point_part(const Record& r, int dev, std::span<const uint8_t> host, Point& q);
     void add_points(Record& r, std::list<Point>& points);
-    // A new conversation that starts as r's first `pos` tokens (its checkpoint or a point; r on the device tier and
-    // unchanged): another chat's history stays its own. Null with `err`.
+    // A new conversation that starts as r's first `pos` tokens (its checkpoint or a point; r on the device tier, or parked
+    // and copied from RAM, and unchanged): another chat's history stays its own. Null with `err`.
     Record* fork(Record& r, int64_t pos, int64_t hint, std::string& err);
     // The next write at `pos` (a reuse that rolled back: a checkpoint restore, a shorter match): every windowed
     // part that slid past it brings [max(0, pos - window / 2), pos) back onto the card from its host tier, so
