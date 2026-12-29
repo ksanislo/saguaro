@@ -668,9 +668,14 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
                            ? ", the MTP block drafts"
                            : (f.mtp.present && cfg.drafter ? ", no room for the MTP block on the head card: no drafter"
                                                            : ", no drafter")));
-    // the copies of the experts outside VRAM, whole layers; what the plan does not grant is read from the drive
+    // The RAM store's ask: every expert at its real size (the ceiling - the ask itself).  The store's grant is
+    // the experts OFF the card: grant_expert_ram's out path (planner.hpp:245-260) takes the ask past what the
+    // cards hold, the real number on the card from the plan's own cache (host_main.cpp re-grants with
+    // cards_experts, cache_fit's full-context slots).  Not the whole ask: expert_ram_whole = true booked every
+    // expert in RAM where 14 GiB were free - the P40's plan asked 26.51 GiB and left the conversations 0.49 GiB
+    // while the engine's store took 12.65 GiB (ling-plan-figures-144 step 2).  What the grant does not hold is
+    // read from the drive.
     for (const LayerFacts& l : f.layers) p.expert_ram_bytes += l.blob * (uint64_t) f.c.n_expert;
-    p.expert_ram_whole = true;
     // (unit 3 step 4: the drive's read cache behind the experts - 16 whole slots of the largest expert, the one
     //  figure ::ling::expert_file_bytes gives and the engine opens with (src/ling/ling_expert_tier.hpp), as
     //  nemochonk books its own (models/nemochonk/model/nc_spec.hpp:208))
