@@ -805,6 +805,9 @@ bool HostLoop::open(Row& r) {
             rec->busy = true;
             mt.rec = copy;
             mt.from_ckpt = false;
+        } else {
+            std::fprintf(stderr, "[host] slot %d: no room for a copy of the chat it starts like (%s): it goes on in that chat's place, "
+                         "from token %lld of %lld\n", slot, err.c_str(), (long long) mt.reuse, (long long) rec->fed.size());
         }
         err.clear();
     }
