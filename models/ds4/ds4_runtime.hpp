@@ -3,7 +3,8 @@
 // (maya::ds4::Options::host_state). Every call attaches its rows' regions to an engine conversation, so the engine
 // keeps nothing of a conversation between calls. Served so far: one card, one token a row a step, and - with
 // SAGUARO_DS4_HOST_DRAFT on (unit 4) - verify windows of several cells a row the host's own verdict commits over the
-// DSpark drafter; no pictures; everything else is refused by name (docs/design/DS4-ON-HOST.md has the units left).
+// DSpark drafter; pictures through the pack's own vision tower (ds4-pictures-144 unit 6, ds4_tower.hpp); everything
+// else is refused by name (docs/design/DS4-ON-HOST.md has the units left).
 #pragma once
 
 #include "saguaro/model/model.hpp"
@@ -34,6 +35,10 @@ public:
     // always kept, so a row that took no draft still commits its token.
     Status keep(int lane, std::span<const int> cells) override;
     spec::ModelDrafter* drafter() override;   // (unit 4) the DSpark drafter; null without the switch or the blocks
+    // (ds4-pictures-144 unit 6) the seat adapter over the engine's vision tower (ds4_tower.hpp): the host's
+    // picture step encodes a request's pictures through it.  Null without a tower (the pack carries none, or the
+    // engine's load_vision failed): the host serves text only.
+    vision::Tower* tower() override;
     int read_chunk() const override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
