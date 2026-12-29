@@ -4,15 +4,16 @@ Today `saguaro-ds4` (target `maya-ds4`, `src/ds4/`) is a whole program: engine, 
 On the host the engine keeps the model and its experts; the host keeps the conversations, the queue, the sampler and
 the protocol. This file says who does what, what the host lacks for this model, and the units left.
 
-State 2026-12-28 (ds4-joined-144): the serve side is ported - a `saguaro-ds4` config runs on the model host with
+State 2026-12-28 (ds4-pictures-144, unit 6): the serve side is ported - a `saguaro-ds4` config runs on the model host with
 `SAGUARO_DS4_HOST=1` (`serve/families/ds4.py`; the shared machinery is `serve/families/host_port.py`): every old setting
 is translated to the host's own way or refused BY NAME (this file's open units are refused by name - tensor parallel,
-several cards, pictures, the RAM/SSD expert store, ERNIE; the drafters are the host's now - `--dspark on/off/none`
+several cards, the RAM/SSD expert store, ERNIE; the drafters are the host's now - `--dspark on/off/none`
 maps onto `SAGUARO_DS4_HOST_DRAFT` and the config's `draft` width one to one, `--dspark-conf` is refused with a note
-that the host has no confidence floor to set); a layout the host does not run yet falls back to `saguaro-ds4` with one
-log line. `saguaro-ds4` stays the default (`DEFAULT_HOST` in `serve/families/ds4.py`, flipped after the card tests
-below). Setup pairs the DS4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS`
-in `saguaro.py`). No card has run any of this.
+that the host has no confidence floor to set - and the pictures are the host's now, unit 6 below: `--vision on/off`
+is a note either way, the tower standing or falling with the pack); a layout the host does not run yet falls back to
+`saguaro-ds4` with one log line. `saguaro-ds4` stays the default (`DEFAULT_HOST` in `serve/families/ds4.py`, flipped
+after the card tests below). Setup pairs the DS4 build with a `saguaro-model` that carries the family
+(`HOST_FAMILY_TARGETS` in `saguaro.py`). No card has run any of this.
 
 ds4-joined-144's review read the four jobs together and answered with file:line, in `REPORT-ds4-joined-144.md`: the
 give-way is safe while a drafted step runs - it moves expert granules only, never a conversation's state or a draft ring
@@ -35,7 +36,7 @@ seeds the blocks' rings with them, `models/ds4/ds4_runtime.cpp:343-361`). The ca
 | `ds4_main.cpp`: arch defaults, NUMA policy, shipped expert profile, module warm-up | `ds4_startup.cpp` + `ds4_module_warm.cpp`, called by both programs (unit 1b, done) |
 | `ds4_model.cu`: load, dense layers, experts in VRAM / RAM / SSD store, CPU lane, prompt chunks, decode | stays: called, not copied |
 | `ds4_model.cu`: DSpark drafter, verify windows, draft cost | `Model::drafter()` + host draft widths (unit 4, done) |
-| `ds4_vision.cu` | `Model::tower()` (unit 6) |
+| `ds4_vision.cu` | `Model::tower()` - the seat, `models/ds4/ds4_tower.hpp` (unit 6, done) |
 | `ds4_model.cu`: layer split, TP, EP pairs, read helper, piped decode | stays in the engine; the placement reports it (unit 5) |
 
 ## How a conversation's state is the host's
@@ -128,7 +129,8 @@ Each is at most about 2,000 moved lines and builds alone. Every new behaviour be
    `spec_bufs()` already stands with the drafter, so the backups are booked either way).
 5. **Several cards.** Layer split first (one part a source per card that reads it), then TP, then EP pairs 0-1 / 2-3;
    `Placement` from the engine's split.
-6. **Pictures.** The tower as `Model::tower()`; picture rows as `PictureRows`.
+6. **Pictures: done** on the host branch (the state below), the tower standing or falling with the pack - not run
+   on a card, the report's commands.
 7. **RAM and SSD store:** `--ssd-cache` and `--mmap-experts` as family settings.
 8. **HIP.** Link the same objects on RDNA4; the seam uses only calls the engine already makes there.
 9. **Switch-over.** Setup and server configs, saved conversations, then delete the serve loop, slots, sampler and
@@ -302,3 +304,53 @@ than run, and `max_drafts()` keeps the host's widths inside it.
 
 **Card test.** In the one list above - its second test's four arms (the same prompts, the same temperature 0), and its
 fifth for the acceptance and the verify cost per depth and the speed.
+
+## Unit 6: pictures (state)
+
+**State.** Steps are in on the host branch: the tower's facts sized pure and booked (`src/ds4/ds4_vision.cuh`'s
+`vision_room_max` / `vision_host_bytes`, transcribed from `VisionTower::load`'s put order and pinned against an
+independent hand count by `ds4_pack_test` - at the fixture's geometry, a room of 112980480 and 3523328 bytes of
+pinned weights); the pack declaring them (`ds4_spec.hpp`, `ds4_pack.hpp`: `caps.images`, the plan's `Work::vision`
+in `host()`); the seat (`models/ds4/ds4_tower.{hpp,cpp}`, new: the IMG1 read with the engine's own bounds, the
+BF16 widening, the SVE1 answer - the encoder a `Ds4SpanEncoder` seam, so the tower carries no engine include);
+and the runtime's seating (`models/ds4/ds4_runtime.cpp`: the tower made at the bind when the pack carries one and
+the engine loaded it - `image_token() >= 0`, a tower that failed to load leaving the engine reading text,
+`src/ds4/ds4_model.cu:5055-5063`; `Model::encode_image` behind `Impl::engine_mu`, the lock named at every entry -
+`propose()` :125, `prefill()` :331, `decode()` :369, `keep()` :432, the seat's encoder :246; the read's picture
+rows placed at the prompt's place). The server's half: `serve/families/ds4_pictures.py` (new: the family's grid
+and span over `serve/ds4_vision.py`'s picture code, so both paths size a picture the same way) in the shared IMG1
+step (`serve/server.py`'s dispatch, `engine.family` "ds4"), `--vision` translated in `serve/families/ds4.py`.
+Each step built alone; the CPU tests green - `ds4_tower_test` (new) fails when the seat's arithmetic is taken out -
+CUDA and HIP clean on the changed files. The card test has not run - no card - its commands are in
+`REPORT-ds4-pictures-144.md`.
+
+**What moved, and what did not.** `vision_room_max` / `vision_host_bytes` in `src/ds4/ds4_vision.cuh`,
+`vision_room()` / `vision_device()` on the engine's `Model`, the vision facts in `models/ds4/ds4_spec.hpp` and
+`ds4_pack.hpp`; `models/ds4/ds4_tower.{hpp,cpp}` (new) and the seating and the mutex in
+`models/ds4/ds4_runtime.{hpp,cpp}`; `serve/families/ds4_pictures.py` (new), the dispatch's ds4 branch and
+`serve/families/ds4.py`'s `--vision`. Nothing of `src/ds4/ds4_main.cpp`'s picture path (`--images`,
+`--encode-image`, its GENI file) is called or wrapped; the old program keeps its own and stays the default.
+
+**The mutex, and the gap beside it.** The host's picture step runs the encode on its own thread, beside every
+other row's reads and steps (`runtime/sched/src/host_loop.cpp:730-733`), and the engine is single-threaded by
+origin - so every engine entry point and the seat's encoder take `Impl::engine_mu`. No call site nests, so there
+is no deadlock. The gap, stated not hidden: `give_way()` / `take_back()` do not take it - they are the loop's
+`card_lend` / `card_back` (unit 2, behind `DS4_HOST_GIVE_WAY`, off by default), and locking them would block the
+loop's own memory management. The vision-while-giving-way combination is therefore not serialized; a single
+feature's use is. When the give-way's switch is measured, its fourth test's procedure with a picture chat beside
+it is the pair's card test.
+
+**A picture that does not fit ends that request alone.** The seat's `encode` answers false on any picture the
+encoder refuses or an abandon arrives, and removes its partial output; the host's picture step then ends that one
+request with the tower's own words (`host_loop.cpp`'s `pic_build` at :942, the encode's failure at :1334-1340)
+while every other row's read and step carries on - a text answer never waits for an encode (:1279-1280), and an
+encode that fails on the card runs again on the CPU (:1393-1402, the room measured, not reserved). A request that
+arrives where no tower loaded is refused by name at the admission (:616-621, "its pack carries no vision tower"),
+as every admission refusal is. A picture over IMG1's bounds is refused by name before the blob is written
+(`serve/img1.py`'s check, the same figures the tower's reader bounds), and the server sizes every picture to the
+tower's grid first - the seat's contract (`include/saguaro/model/model.hpp:485`), so the loan covers the worst
+case by construction.
+
+**Card test.** In `REPORT-ds4-pictures-144.md`: the build, the start and its load line, the picture request and
+its parity against the old program over the same HTTP request, and the concurrency check. The one list above's
+tests 1-5 are untouched by this unit (no drafter, no give-way in any of them).
