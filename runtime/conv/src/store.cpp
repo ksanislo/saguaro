@@ -1881,7 +1881,7 @@ std::vector<OldFile> old_files(const StoreConfig& c) {
 }
 }  // namespace
 
-bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err) {
+bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFreed* freed) {
     std::vector<OldFile> old = old_files(cfg_);
     uint64_t avail = 0;
     if (cfg_.disk_free) {
@@ -1934,19 +1934,34 @@ bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err) {
     });
     auto left = [&](uint64_t n) { avail += std::min(n, UINT64_MAX - avail), over -= std::min(over, n); };
     int gone = 0;
+    uint64_t old_bytes = 0;
     for (const OldFile& f : old) {   // (older than any file written here)
         std::error_code ec;
         if (avail >= want && over == 0) break;
-        if (fs::remove(f.path, ec)) left(f.bytes), ++gone;
+        if (fs::remove(f.path, ec)) left(f.bytes), ++gone, old_bytes += f.bytes;
     }
-    if (gone) std::fprintf(stderr, "[host] the session folder needs room: %d of saguaro-qfn's oldest chat files left\n", gone);
+    if (gone && !freed) std::fprintf(stderr, "[host] the session folder needs room: %d of saguaro-qfn's oldest chat files left\n", gone);
     for (auto& [r, n] : may) {
         if (avail >= want && over == 0) break;
-        std::fprintf(stderr, "[host] the session folder %s: a saved conversation of %zu tokens leaves\n",
-                     over ? "is at its size limit" : "has a disk that is short", r->fed.size());
+        if (!freed)   // (the write's own check says each one; the start's pass says one line for them all)
+            std::fprintf(stderr, "[host] the session folder %s: a saved conversation of %zu tokens leaves\n",
+                         over ? "is at its size limit" : "has a disk that is short", r->fed.size());
         left(n);
         drop(*r);
+        if (freed) ++freed->convs, freed->bytes += n;
     }
+    if (freed) freed->old_files = gone, freed->bytes += old_bytes;
+    return true;
+}
+
+bool Store::start_room(std::string& err) {
+    if (cfg_.dir.empty()) return true;
+    RoomFreed freed;
+    if (!dir_room(0, 0, err, &freed)) return false;
+    if (freed.old_files || freed.convs)
+        std::fprintf(stderr, "[host] the session folder at the start: %d of saguaro-qfn's chat files and %d saved "
+                             "conversations left, %.1f GiB freed\n",
+                     freed.old_files, freed.convs, (double) freed.bytes / (1ull << 30));
     return true;
 }
 

@@ -213,6 +213,14 @@ struct Match {
     const char* mode = "new"; // conv_identity's Mode names: new / continue
 };
 
+// What a dir_room pass let go: saguaro-qfn's chat files, the saved conversations, and their bytes together
+// (Store::start_room's one line; the write's own check counts for itself).
+struct RoomFreed {
+    int old_files = 0;
+    int convs = 0;
+    uint64_t bytes = 0;
+};
+
 // send_out's answer: the file the conversation is in, no longer this store's.
 struct Sent {
     int64_t id = 0;
@@ -349,6 +357,13 @@ public:
     void save_all(bool under_way_only = false);
     double exit_save_s() const;
     int load_dir();
+    // The folder's size limit holds from the start, not from the next save: the check a write runs (dir_room), once
+    // with nothing to write. Files over the limit - or on a disk under its reserve - leave in the write's own order:
+    // saguaro-qfn's old files, then the oldest chats, shared openings last. Never a chat in use (a busy record, one
+    // being read or one being saved stays) and never a delay of the start or of a request: the host calls it once,
+    // after it said ready (HostLoop::run's first turn). One line with the count and the GiB freed. False with `err`
+    // when the limit leaves files that could not all go.
+    bool start_room(std::string& err);
 
     model::KvView kv(const Record& r) const { return model::KvView{std::span<const model::PartView>(r.views)}; }
     std::vector<Record*> records();
@@ -456,7 +471,7 @@ private:
     bool read_commit(const LogFile& f, const LogCommit& c, const std::string& path, Record& r, bool index_only,
                      std::vector<std::vector<uint8_t>>* bytes, std::string& err) const;
     bool read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes, std::string& err) const;
-    bool dir_room(uint64_t need, uint64_t replaces, std::string& err);   // `replaces`: the file this save takes the place of   // QFN's make_room_locked
+    bool dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFreed* freed = nullptr);   // `replaces`: the file this save takes the place of   // QFN's make_room_locked
     void leave(Record& r);      // its memory goes: to its file, or for good
     void to_file(Record& r);
     void lose(Record& r);       // its memory goes and could not be saved: it stays as its file has it, without one it is dropped

@@ -1660,6 +1660,125 @@ int main() {
         CHECK(!tight.save(*ts[0], err) && has(err, "size limit"), "larger than the limit: %s", err.c_str());
     }
 
+    // the limit holds from the start (PLAN-session-cap-start-144): Store::start_room - the check a write runs
+    // (dir_room), once with nothing to write. Over the limit the files leave at the start in the write's order and
+    // one line says it; within it, and with no limit at all, nothing leaves; a chat in use never leaves.
+    {
+        const fs::path d = root / "limit_start";
+        fs::create_directories(d);
+        auto old = [&](const char* name, size_t bytes, int days) {
+            std::ofstream(d / name, std::ios::binary) << std::string(bytes, 'x');
+            fs::last_write_time(d / name, fs::file_time_type::clock::now() - std::chrono::hours(24 * days));
+        };
+        old("a.session", 30000, 9);
+        old("b.session", 30000, 2);
+        old("notes.txt", 10, 90);   // (not a chat: never touched)
+        uint64_t one = 0;
+        std::vector<std::string> names;
+        {
+            conv::StoreConfig c = cfg(d, 4, 10);
+            c.old_dir = d.string();
+            c.old_days = 30;   // (none leaves by age: the limit alone decides)
+            c.dir_keep_free = 0;
+            conv::Store st(s, mem, c);
+            auto rs = make_records(st, 3);
+            std::string err;
+            for (conv::Record* r : rs) CHECK(st.save(*r, err), "save: %s", err.c_str());
+            one = fs::file_size(rs[0]->file);
+            for (const auto& e : fs::directory_iterator(d))
+                if (e.path().extension() == ".sgcv") names.push_back(e.path().filename().string());
+        }
+        CHECK(names.size() == 3 && one > 0, "%zu files, %llu bytes", names.size(), (unsigned long long) one);
+        std::sort(names.begin(), names.end());
+        auto sgcv = [&](const fs::path& at) {
+            std::vector<std::string> v;
+            for (const auto& e : fs::directory_iterator(at))
+                if (e.path().extension() == ".sgcv") v.push_back(e.path().filename().string());
+            return v;
+        };
+
+        // over the limit at the start: saguaro-qfn's files first, then the oldest chats, shared openings last
+        {
+            conv::StoreConfig c = cfg(d, 4, 10);
+            c.old_dir = d.string();
+            c.old_days = 30;
+            c.dir_keep_free = 0;
+            c.dir_cap = one;   // (one chat's worth: two chats and both old files are over it)
+            conv::Store st(s, mem, c);
+            CHECK(st.load_dir() == 3, "load_dir");
+            std::string err;
+            const std::string said = capture_stderr(root, [&] { CHECK(st.start_room(err), "start_room: %s", err.c_str()); });
+            CHECK(err.empty(), "start_room: %s", err.c_str());
+            CHECK(has(said, "the session folder at the start") && has(said, "2 of saguaro-qfn's chat files and 2 saved conversations left"),
+                  "%s", said.c_str());
+            const auto left = sgcv(d);
+            CHECK(left.size() == 1 && std::find(names.begin(), names.end(), left[0]) != names.end(), "%zu chats left", left.size());
+            CHECK(!fs::exists(d / "a.session") && !fs::exists(d / "b.session") && fs::exists(d / "notes.txt"), "the old files leave first");
+        }
+        // within the limit: nothing leaves and nothing is said
+        {
+            conv::StoreConfig c = cfg(d, 4, 10);
+            c.old_dir = d.string();
+            c.old_days = 30;
+            c.dir_keep_free = 0;
+            c.dir_cap = 10 * one + 100000;
+            conv::Store st(s, mem, c);
+            CHECK(st.load_dir() == 1, "load_dir");
+            std::string err;
+            const std::string said = capture_stderr(root, [&] { CHECK(st.start_room(err), "start_room: %s", err.c_str()); });
+            CHECK(err.empty() && said.empty(), "within the limit: %s / %s", err.c_str(), said.c_str());
+            CHECK(st.records().size() == 1 && sgcv(d).size() == 1, "nothing leaves");
+        }
+        // no limit (dir_cap 0: the disk alone decides): nothing leaves however full the folder is
+        {
+            conv::StoreConfig c = cfg(d, 4, 10);
+            c.old_dir = d.string();
+            c.old_days = 30;
+            c.dir_keep_free = 0;
+            c.dir_cap = 0;
+            conv::Store st(s, mem, c);
+            CHECK(st.load_dir() == 1, "load_dir");
+            std::string err;
+            const std::string said = capture_stderr(root, [&] { CHECK(st.start_room(err), "start_room: %s", err.c_str()); });
+            CHECK(err.empty() && said.empty(), "no limit: %s / %s", err.c_str(), said.c_str());
+            CHECK(st.records().size() == 1 && sgcv(d).size() == 1, "nothing leaves");
+        }
+        // never a chat in use: every chat busy, the limit refuses and nothing leaves
+        {
+            conv::StoreConfig c = cfg(d, 4, 10);
+            c.old_dir = d.string();
+            c.old_days = 30;
+            c.dir_keep_free = 0;
+            c.dir_cap = one / 2;   // (less than one chat, and none of it may go)
+            conv::Store st(s, mem, c);
+            CHECK(st.load_dir() == 1, "load_dir");
+            for (conv::Record* r : st.records()) r->busy = true;
+            std::string err;
+            const std::string said = capture_stderr(root, [&] { CHECK(!st.start_room(err), "start_room refuses"); });
+            CHECK(has(err, "size limit"), "%s", err.c_str());
+            CHECK(said.empty() && st.records().size() == 1 && sgcv(d).size() == 1, "a chat in use stays: %s", said.c_str());
+        }
+        // a disk under its reserve: the same check with the cap at 0 - the files that can cover the shortfall leave
+        {
+            const fs::path e = root / "limit_reserve";
+            fs::create_directories(e);
+            std::ofstream(e / "big.session", std::ios::binary) << std::string(2u << 20, 'x');
+            fs::last_write_time(e / "big.session", fs::file_time_type::clock::now() - std::chrono::hours(48));
+            conv::StoreConfig c = cfg(e, 4, 10);
+            c.old_dir = e.string();
+            c.old_days = 30;
+            c.dir_cap = 0;
+            c.dir_keep_free = 1ull << 20;   // (1 MiB kept free of a disk with 1 KiB)
+            c.disk_free = [] { return 1000; };
+            conv::Store st(s, mem, c);
+            CHECK(st.load_dir() == 0, "load_dir");
+            std::string err;
+            const std::string said = capture_stderr(root, [&] { CHECK(st.start_room(err), "start_room: %s", err.c_str()); });
+            CHECK(err.empty() && has(said, "1 of saguaro-qfn's chat files"), "%s / %s", said.c_str(), err.c_str());
+            CHECK(!fs::exists(e / "big.session"), "the disk's reserve");
+        }
+    }
+
     exit_save_cases(root, s, mem);
 
 #ifndef _WIN32
