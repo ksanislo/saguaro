@@ -107,6 +107,14 @@ every chat at the whole context, less 1.25 GiB for the engine's reserve: rows th
 takes no longer default chunk than the one planned (`Options::host_chunk`), so it can not choose rows the plan did not see. On
 a card near the limit that is a shorter chunk than `saguaro-ds4` would take, and slower long reads. An EXL3 pack's are always booked.
 
+With the give-way on (`SAGUARO_DS4_HOST_GIVE_WAY`, off until measured) that price is the load's, not the whole context's
+(`ds4-read-yield-145`): the chats' K/V is booked at the load's cells - the Store's first size, `min(ctx, 4096)` - because the
+experts give their room back as the chats grow (unit 2), so the room `chunk_pick()` prices against is the bigger one and the
+chunk longer. Its buffers must still fit when the chats have grown, so the rows must then lie in expert slots - the lent
+buffers above, borrowed for the run and handed back after (the engine's loan guard gives the conversations' given granules
+back first) - and where they cannot lend the chunk keeps the whole context's price and its own buffers, the worst case it
+always was. One clause of the load's line says which price the chunk took.
+
 **Host RAM** (`DevicePlace::host_bytes`): the embedding, three sets of a chunk's rows, the ring's stage in RAM, the request
 ring, the swap, refill and pull stages, and the Engram rows' cache at its most (256 MiB, not pinned).
 

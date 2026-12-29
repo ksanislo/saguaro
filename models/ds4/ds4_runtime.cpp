@@ -278,10 +278,15 @@ Status Ds4Model::bind(const BindInput& in) {
         if (o.host_cache_bytes >= 0) {
             const uint64_t planned = (uint64_t) std::min(p.cfg.cache_slots[0], p.pack.experts) * p.pack.expert_max;
             p.room.init(p.pack.expert_max, planned, u.experts);
+            // (ds4-read-yield-145 step 2) with the give-way on the chunk is priced at the load's cells, the chats
+            // growing from there into the experts' room; off, every chat stands at the whole context
+            const std::string priced = host_give_way() ? "priced at the load's cells (the give-way on: the chats' "
+                                                         "K/V grows from there into the experts' room)"
+                                                       : "priced at every chat's whole context";
             std::fprintf(stderr, "[ds4] the plan's experts at the load %.1f GiB: %.1f GiB of it stays free for the growing "
-                                 "conversations; prompt chunks of at most %d tokens, their buffers %s\n",
+                                 "conversations; prompt chunks of at most %d tokens, their buffers %s, %s\n",
                          (double) planned / mib / 1024, (double) p.room.left / mib / 1024, o.host_chunk,
-                         w.lends ? "in expert slots" : "booked as the engine's own");
+                         w.lends ? "in expert slots" : "booked as the engine's own", priced.c_str());
         }
     }
     p.bound = true;

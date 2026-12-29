@@ -370,6 +370,51 @@ int main(int argc, char** argv) {
         const size_t slab = maya::ds4::chunk_work_bytes(g, 0, 0), r16 = maya::ds4::chunk_work_bytes(g, 0, 16384) - slab;
         CHECK(maya::ds4::chunk_pick(g, 0, 2 * r16, 0).rows == 16384 && maya::ds4::chunk_pick(g, 0, 2 * r16 - 1, 0).rows == 8192);
 
+        // (ds4-read-yield-145 step 2) the read chunk's price, by card size and by chats: with the give-way on
+        // (SAGUARO_DS4_HOST_GIVE_WAY) the conversations' K/V is booked at the load's cells - the chats grow from there and
+        // the experts give their room back (unit 2) - so the chunk is priced off those cells and its rows lie in
+        // the experts' slots (the lent buffers, SAGUARO_DS4_BORROW); with it off, and wherever the rows cannot
+        // lend, every chat stands at the whole context and the chunk is the worst case it always was.
+        {
+            CHECK(ds4::load_cells(131072) == 4096 && ds4::load_cells(4096) == 4096 && ds4::load_cells(1024) == 1024 &&
+                  ds4::load_cells(0) == 1);
+            CHECK(!ds4::host_give_way());
+            setenv("SAGUARO_DS4_HOST_GIVE_WAY", "0", 1);
+            CHECK(!ds4::host_give_way());
+            setenv("SAGUARO_DS4_HOST_GIVE_WAY", "1", 1);
+            CHECK(ds4::host_give_way());
+            unsetenv("SAGUARO_DS4_HOST_GIVE_WAY");
+            CHECK(!ds4::host_give_way());   // (the switch reads clean again: every check below runs both ways)
+            const uint64_t slabs24 = maya::ds4::chunk_work_bytes(g, 24ull << 30, 0);
+            int raised = 0, cards = 0;
+            for (int64_t ctx : {131072, 1048576}) {   // (the audited context, and 1M where the K/V is the room's master)
+                for (uint64_t vram : {6ull, 8ull, 10ull, 12ull, 16ull, 20ull, 24ull, 32ull}) {
+                    for (int chats : {1, 2, 8}) {
+                        const uint64_t v = vram << 30;
+                        maya::ds4::WorkGeo gg = q.work;
+                        gg.ctx = (size_t) ctx;   // (work_of's own: chunk_work_bytes reads g.ctx)
+                        unsetenv("SAGUARO_DS4_HOST_GIVE_WAY");
+                        const ds4::Work off = ds4::work_of(q, l, ctx, v, chats);
+                        setenv("SAGUARO_DS4_HOST_GIVE_WAY", "1", 1);
+                        const ds4::Work on = ds4::work_of(q, l, ctx, v, chats);
+                        unsetenv("SAGUARO_DS4_HOST_GIVE_WAY");
+                        CHECK(on.rows >= off.rows);                 // (the room the give-way frees is never less)
+                        CHECK(on.lends >= off.lends);
+                        if (on.rows > off.rows || (on.lends && !off.lends)) ++raised;
+                        if (on.lends) CHECK(on.chunk == maya::ds4::chunk_work_bytes(gg, v, 0));   // (its rows are the experts')
+                        if (!on.lends) CHECK(on.chunk == maya::ds4::chunk_work_bytes(gg, v, on.rows));   // (its own)
+                        if (!off.lends && !on.lends) {               // (a card that cannot lend either way: the price stands)
+                            CHECK(on.rows == off.rows && on.chunk == off.chunk);
+                            ++cards;
+                        }
+                    }
+                }
+            }
+            CHECK(raised > 0);   // (a card where the load's cells take a longer chunk, or the rows into the experts')
+            CHECK(cards > 0);
+            CHECK(slabs24 > 0);
+        }
+
         // in host RAM: a third set of the chunk's rows, the ring's stage, the Engram rows' cache
         CHECK(wide.pinned > (uint64_t) g.vocab * g.dim * 2 + maya::ds4::chunk_pinned_bytes(g, wide.rows) + wide.rows * g.dim * 2 +
                                 maya::ds4::ring_work_bytes(q.expert_max));
