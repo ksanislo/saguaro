@@ -56,6 +56,17 @@ namespace saguaro::sched {
 inline constexpr double kReadWaitChunkMs = 1000.0;
 inline constexpr double kReadWaitUnmeasuredTokensPerMs = 0.512;
 
+// (PLAN-read-company-144) A read that HAD company - another row was in use (a cancelled one too) or a request was
+// queued during this read - keeps short chunks for a while after the company left: about kReadCompanyMs at the
+// read's own measured rate (kReadWaitUnmeasuredTokensPerMs until measured) for kReadCompanyS from the last moment
+// of company, never below kReadCompanyLeast and never above the whole chunk.  The log's shape (P40,
+// ref/p40-ikwon-engine.log): a chat's budget ends, the server cancels its slot and sends the rest as a new
+// request; the cancelled row does not count in decoding(), the queue is still empty, and the read's next chunk
+// was a whole one - the chat stood still for 21 s.  An agent between two tool calls meets the same.
+inline constexpr double kReadCompanyMs = 4000.0;
+inline constexpr int64_t kReadCompanyLeast = 2048;
+inline constexpr double kReadCompanyS = 20.0;
+
 struct HostConfig {
     int rows = 2;            // decode rows (the conversations decoded at once; SCHED-3's free rows)
     int max_draft = 0;       // drafts a row a step (0: off; capped by the drafter's max_drafts())
@@ -94,6 +105,10 @@ struct HostConfig {
     // that arrives during a long read gets its first window after about a second instead of after the whole chunk
     // (the P40's 3.94 s, ref/p40-ling-parallel2.txt).  A lone read keeps its whole chunk.  Off until measured.
     bool read_wait_chunk = false;
+    // (PLAN-read-company-144) A read that had company keeps short chunks for a while after the company left: the
+    // cancelled slot of the P40's log - its chat's rest, sent as a new request, waited a whole 21 s chunk.  A read
+    // that never had company keeps its whole chunk from the first to the last token.  Off until measured.
+    bool read_company = false;
     size_t keep_freed = (size_t) 1 << 30;   // so much memory chats gave up is kept beside steps before they land for it (quiet_memory.hpp)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)
@@ -319,6 +334,9 @@ private:
         int64_t fault_at = -1;      // the tokens its state held at the last fault
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
+        // (PLAN-read-company-144) the last moment another row was in use (a cancelled one too) or a request was
+        // queued during this read (epoch: never - the read keeps its whole chunk)
+        Clock::time_point company_at{};
     };
     // One step under way: a group of the decoding chats, from its drafts to its picks.
     struct Group {
@@ -381,8 +399,12 @@ private:
     bool any_row() const;
     bool open_with_root(Row& r);   // at position 0: a kept root copied in; true: another row reads it now, wait
     bool decoding() const;
-    int64_t read_chunk() const;
+    int64_t read_chunk(const Row& r) const;
     int64_t read_wait_chunk() const;   // (PLAN-read-beside-chunk-145) ... while somebody waits or answers: ~a second of the read's own rate
+    int64_t read_company_chunk() const;   // (PLAN-read-company-144) ... while the read is alone again but had company within kReadCompanyS
+    bool company_recent(const Row& r) const;   // (PLAN-read-company-144) r had company within kReadCompanyS
+    void note_company();   // (PLAN-read-company-144) marks the reading rows that had company this step
+    void end_cancelled(bool& worked);   // (PLAN-read-company-144) a cancelled row outside a lane ends: its done goes out now
     bool lone_read(const Row& r) const;   // r's read is all there is to do
     /// Fills the free lanes: each takes the free decoding chats that waited longest, an even share of all of them.
     bool start_groups();
