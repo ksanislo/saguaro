@@ -191,6 +191,9 @@ Fixed:
   GGUF, a missing shard, a header it does not serve) used to leave two cards saying `reports no placement, so it
   serves one card`; each family now passes the load's own words on, so the host says the real reason - NemoChonk's
   UD-Q8_K_XL, say, `a split GGUF of 2 shards: N0.2 reads a single shard` (#67, thanks to Bg983HjPD992).
+- **Muse Glimmer's catalog lists a file as running only when the loader takes it** - a test builds every published
+  file's own GGUF header, its weight types over the real geometry, and loads the spec through `glimmer_describe`,
+  so the catalog and the loader cannot disagree about which files run (#65, thanks to Bg983HjPD992).
 
 The model host's saved chats:
 
