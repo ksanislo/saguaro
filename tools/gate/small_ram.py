@@ -587,6 +587,14 @@ def scenario_b(srv: StartedServer, port: int, bounds: dict, engine_log: str) -> 
                      "capped start", speeds)
 
 
+# (c)'s clock (the plan: a short chat 2 s and 20 s into a long read, with a pause of 3 s between its two
+# turns).  Module constants so the tests run the shapes without paying the clock; a test pins them at the
+# plan's numbers.
+C_TURN1_S = 2.0
+C_TURN2_S = 20.0
+C_PAUSE_S = 3.0
+
+
 def scenario_c(port: int, bounds: dict, engine_log: str, srv: StartedServer | None = None,
                read_start: float | None = None) -> dict:
     """(c) a short chat 2 s and 20 s into a long read, with a pause of 3 s between its two turns: the first
@@ -611,23 +619,23 @@ def scenario_c(port: int, bounds: dict, engine_log: str, srv: StartedServer | No
         if left > 0:
             time.sleep(left)
 
-    at(2.0)
+    at(C_TURN1_S)
     turn1 = ask(port, [{"role": "user", "content": _SHORT_PROMPTS[0]}], max_tokens=64, timeout=SHORT_TIMEOUT)
     speeds["turn1"] = {"ttft_s": turn1.ttft_s, "tok_s": turn1.tok_s, "n_tokens": turn1.n_tokens,
                        "at_s": time.time() - read_start}
-    why = answer_verdict(turn1, "(c) chat turn 1", bounds.get("min_tok_s", MIN_TOK_S),
+    why = answer_verdict(turn1, "(c) chat turn 1", bounds.get("min_tok_s", C_MIN_TOK_S),
                          bounds.get("max_first_s", C_MAX_FIRST_S), engine_alive=srv.alive() if srv else True)
     if why is None:
         # (the plan: a pause of 3 s between its two turns - and the second turn goes 20 s into the read)
-        pause_until = time.time() + 3.0
-        at(20.0)
+        pause_until = time.time() + C_PAUSE_S
+        at(C_TURN2_S)
         left = pause_until - time.time()
         if left > 0:
             time.sleep(left)
         turn2 = ask(port, [{"role": "user", "content": _SHORT_PROMPTS[1]}], max_tokens=64, timeout=SHORT_TIMEOUT)
         speeds["turn2"] = {"ttft_s": turn2.ttft_s, "tok_s": turn2.tok_s, "n_tokens": turn2.n_tokens,
                            "at_s": time.time() - read_start}
-        why = answer_verdict(turn2, "(c) chat turn 2", bounds.get("min_tok_s", MIN_TOK_S),
+        why = answer_verdict(turn2, "(c) chat turn 2", bounds.get("min_tok_s", C_MIN_TOK_S),
                              bounds.get("max_first_s", C_MAX_FIRST_S), engine_alive=srv.alive() if srv else True)
     th.join(timeout=REQ_TIMEOUT)
     read = read_out.get("a")
