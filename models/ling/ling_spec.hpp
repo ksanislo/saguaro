@@ -559,6 +559,27 @@ inline bool drafter_on(const Facts& f, const ModelConfig& cfg, uint64_t head_roo
     return head_room == 0 || head_room >= need;
 }
 
+// One cache slot's price: the card's average expert - its experts' bytes over its slots, rounded up (the
+// average hy4_spec.hpp:505-506 takes, ik2_spec.hpp's expert_slot the same over the layers).  The engine keeps
+// the same share of every layer's experts, so the card's experts are a pool of average slots, not of the
+// largest one: the plan books the slots at this figure and the engine's pool budget is priced with the one
+// figure (ling_host.cu's bind).  Before, the plan priced every slot at the largest expert while the engine
+// filled its pool with the layers' own sizes, and the two met as "5825 of 20480 slots" against "12680 of
+// 40960" (the engine's own count was also double - src/ling/ling_model.cu's total_experts; ling-plan-figures-144
+// step 1).  `drafter`: the MTP block's own experts ride the card's slots (placement_of's last card).
+inline uint64_t avg_slot_bytes(const Facts& f, LayerRange r, bool drafter) {
+    const StageShape sh = stage_shape(f.c, r);
+    const uint64_t NE = (uint64_t) f.c.n_expert;
+    uint64_t b = 0;
+    for (int il = r.begin; il < r.end; ++il) b += f.layers[(size_t) il].blob * NE;
+    int64_t slots = (int64_t) sh.moe * (int64_t) NE;
+    if (drafter) {
+        b += f.mtp.blob * NE;
+        slots += (int64_t) NE;
+    }
+    return slots > 0 ? (b + (uint64_t) slots - 1) / (uint64_t) slots : 0;
+}
+
 inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out) {
     Shape s;
     s.devices = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
@@ -580,8 +601,11 @@ inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out
     for (size_t i = 0; i < s.devices.size(); ++i) {
         uint64_t dense = (i == 0 ? f.emb : 0) + (i + 1 == s.devices.size() ? f.head : 0), vram = 0;
         for (int il = s.split[i].begin; il < s.split[i].end; ++il) dense += f.layers[(size_t) il].dense;
+        // (ling-plan-figures-144 step 3: the chunk and the drafter are priced off the card's MEASURED FREE room -
+        //  topology_of's vram_free_bytes, the figure the plan's capacity is - not its total: a desktop's 1-2 GiB
+        //  is not the family's to book (ports-hip-paths-144's MEDIUM finding).  0: not known, the total stands)
         for (const exec::DeviceFact& d : cfg.topology.devices)
-            if (d.id == s.devices[i]) vram = d.vram_bytes;
+            if (d.id == s.devices[i]) vram = d.vram_free_bytes ? d.vram_free_bytes : d.vram_bytes;
         if (vram == 0) continue;
         const uint64_t left = vram > dense ? vram - dense : 1;
         if (i + 1 == s.devices.size()) head_left = left;
@@ -632,14 +656,12 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
         d.scratch_bytes = late_bytes(cfg.parallel, false);
 #endif
         d.host_bytes = pinned_bytes(f, n, s.chunk, rows);
-        d.cache_slot_bytes = f.max_blob;
-        d.cache_slots = (int64_t) sh.moe * f.c.n_expert;
-        d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c);
-        if (last && s.drafter) {   // (after the block's share: the cache's own counts)
-            d.cache_slot_bytes = std::max(d.cache_slot_bytes, f.mtp.blob);
-            d.cache_slots += f.c.n_expert;
-            d.cache_min_slots += pool_floor(f.c);
-        }
+        // (ling-plan-figures-144 step 1: a slot is the card's average expert, avg_slot_bytes - not every slot at
+        // the largest; the drafter's block's own experts ride the same price on the last card)
+        const bool mtp_here = last && s.drafter;
+        d.cache_slot_bytes = avg_slot_bytes(f, r, mtp_here);
+        d.cache_slots = (int64_t) sh.moe * f.c.n_expert + (mtp_here ? f.c.n_expert : 0);
+        d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c) + (mtp_here ? pool_floor(f.c) : 0);
         p.devices.push_back(d);
     }
     p.logits_dev = s.devices.back();
@@ -649,9 +671,14 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
                            ? ", the MTP block drafts"
                            : (f.mtp.present && cfg.drafter ? ", no room for the MTP block on the head card: no drafter"
                                                            : ", no drafter")));
-    // the copies of the experts outside VRAM, whole layers; what the plan does not grant is read from the drive
+    // The RAM store's ask: every expert at its real size (the ceiling - the ask itself).  The store's grant is
+    // the experts OFF the card: grant_expert_ram's out path (planner.hpp:245-260) takes the ask past what the
+    // cards hold, the real number on the card from the plan's own cache (host_main.cpp re-grants with
+    // cards_experts, cache_fit's full-context slots).  Not the whole ask: expert_ram_whole = true booked every
+    // expert in RAM where 14 GiB were free - the P40's plan asked 26.51 GiB and left the conversations 0.49 GiB
+    // while the engine's store took 12.65 GiB (ling-plan-figures-144 step 2).  What the grant does not hold is
+    // read from the drive.
     for (const LayerFacts& l : f.layers) p.expert_ram_bytes += l.blob * (uint64_t) f.c.n_expert;
-    p.expert_ram_whole = true;
     // (unit 3 step 4: the drive's read cache behind the experts - 16 whole slots of the largest expert, the one
     //  figure ::ling::expert_file_bytes gives and the engine opens with (src/ling/ling_expert_tier.hpp), as
     //  nemochonk books its own (models/nemochonk/model/nc_spec.hpp:208))

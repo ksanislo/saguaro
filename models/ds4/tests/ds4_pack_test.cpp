@@ -338,6 +338,20 @@ int main(int argc, char** argv) {
         CHECK(maya::ds4::ring_work_bytes(300u << 20) == 4ull * (300u << 20));
         const ds4::Work w = ds4::work_of(p, l, 1048576, 0);
         CHECK(s.placement->devices[0].work_bytes == w.card() && s.placement->devices[0].host_bytes == w.host());
+        // (ling-plan-figures-144 step 4) vram_of reads the measured free room when the host measured it
+        // (topology_of's vram_free_bytes - the prompt chunk's buffers are priced off it, the way Ling's are),
+        // else the total (0: unknown)
+        {
+            sm::ModelConfig t = cfg;
+            saguaro::exec::DeviceFact f;
+            f.id = 0;
+            f.vram_bytes = 24ull << 30;
+            t.topology.devices = {f};
+            CHECK(ds4::vram_of(t) == 24ull << 30);
+            f.vram_free_bytes = 8ull << 30;
+            t.topology.devices = {f};
+            CHECK(ds4::vram_of(t) == 8ull << 30);
+        }
         // (at the experts' own sizes, not the largest one's)
         CHECK(s.placement->expert_ram_bytes == p.expert_bytes + 2ull * (uint64_t) p.g.layers * p.expert_max + (1ull << 30) &&
               p.expert_bytes <= (uint64_t) p.experts * p.expert_max && !s.placement->expert_ram_whole);

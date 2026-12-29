@@ -318,7 +318,9 @@ inline std::string place(const ModelConfig& cfg, const Pack& p, std::vector<Card
         for (int i = 0; i < n; ++i) {
             double vram = 0;
             for (const exec::DeviceFact& f : cfg.topology.devices)
-                if (f.id == devs[(size_t) i]) vram = (double) f.vram_bytes;
+                // (ling-plan-figures-144 step 4: the measured free room when the host measured it - the figure the
+                //  plan's capacity is; else the total, as before)
+                if (f.id == devs[(size_t) i]) vram = (double) (f.vram_free_bytes ? f.vram_free_bytes : f.vram_bytes);
             cap.push_back(std::max(1.0e9, vram - 2.0e9));   // (glm_auto_bounds' figure)
         }
         bounds = maya::core::glm_proportional_bounds(cost, cap);
@@ -410,7 +412,9 @@ inline PoolBytes pool_bytes(const ModelConfig& cfg, const Geometry& g, const Car
     } else {
         uint64_t vram = 0;
         for (const exec::DeviceFact& f : cfg.topology.devices)
-            if (f.id == c.dev) vram = (uint64_t) f.vram_bytes;
+            // (ling-plan-figures-144 step 4: the measured free room when the host measured it - the figure the
+            //  plan's capacity is; else the total, as before)
+            if (f.id == c.dev) vram = f.vram_free_bytes ? f.vram_free_bytes : f.vram_bytes;
         const uint64_t chat = c.fixed + (uint64_t) context_of(g, cfg.max_context) * (uint64_t) c.dsa * (kv_row_bytes(g) + pool_row_bytes(g));
         if (c.weights + c.work + kCardLate + (256ull << 20) + (uint64_t) std::max(1, cfg.parallel) * chat + (uint64_t) all * c.slot <= vram)
             n = all;

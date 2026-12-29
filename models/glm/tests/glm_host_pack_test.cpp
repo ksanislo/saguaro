@@ -273,6 +273,12 @@ int main() {
         CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).load == 21 * 2176);   // (... too small beside the prompt path)
         k.topology.devices[0].vram_bytes = 8ull << 30;
         CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).load == 48 * 2176);
+        // (ling-plan-figures-144 step 4) the measured free room prices the pool, not the total: the 8 GiB card
+        // with 1 free (the figure above that does not hold them all) books the floor's pool, not all of it
+        // (0: the total stands, as above)
+        k.topology.devices[0].vram_free_bytes = 1ull << 30;
+        CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).load == 21 * 2176);
+        k.topology.devices[0].vram_free_bytes = 0;
         k.cache_slots = {5, 5, 30};
         CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).load == 30 * 2176);
         saguaro::mem::PlanResult plan;

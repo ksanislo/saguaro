@@ -34,7 +34,7 @@ static const Row kRows[] = {
     {"nemochonk", 2, 14336, 2396744, 2490493736, 34359738368, 0, false, false},     // Preview-UD-Q2_K_XL (a slot: the average)
     {"nemo-tier", 2, 14336, 2396744, 2490493736, 34359738368, 1 * G, false, false}, // SAGUARO_NC_EXPERT_TIER=1 (a round read cache)
     {"ik2", 1, 3072, 4478976, 2670007296, 12306874368, 0, true, false, true},        // T4-NVFP4-IQ3_XXS (asked in whole pages)
-    {"ling", 1, 20480, 1520640, 4552567296, 31142707200, 0, true, false},           // air-Maya-S-IQ2_XXS
+    {"ling", 1, 20480, 1520640, 4552567296, 31142707200, 0, false, false},          // air-Maya-S-IQ2_XXS (the grant: the experts off the cards)
     {"ds4", 1, 15360, 11335680, 6675329984, 151040917504, 0, false, false},         // 1017-GSQ-RCO-IQ2_XS
     {"mm3", 4, 7296, 15074142, 4905370624, 109980942336, 0, false, true},           // Flash-Maya-S-IQ2_XXS (a slot: the average)
     {"glm", 4, 12096, 12976480, 2881977088, 125467397888, 0, false, true},          // Flash-Maya-L-IQ3_S (the tier: part of them)
@@ -220,7 +220,9 @@ int main() {
     // asks less before the plan: the grant is min(capped ask, the room), the chats get the rest, and a cap above the
     // ask (or 0) changes nothing - the behaviour before the key existed.
     {
-        const Row r = kRows[3];   // ling: whole (the store asks for every expert off the cards), air-Maya-S-IQ2_XXS
+        // ling: the ask is every expert at its real size; the grant is the experts OFF the cards (whole=false,
+        // ling-plan-figures-144 step 2), air-Maya-S-IQ2_XXS
+        const Row r = kRows[3];
         CHECK(std::string(r.family) == "ling", "cap: the row is Ling's");
         const uint64_t all = (uint64_t) r.slots * r.slot_bytes;
         const uint64_t vram = r.dense + 4 * G + all / (uint64_t) r.cards / 3;   // a card that holds a part
