@@ -259,10 +259,11 @@ public:
     std::optional<SavedConversation> fetch(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
                                            bool cvec, int64_t beat, int64_t& tokens, bool* in_ram = nullptr,
                                            bool landed_only = false);
-    // A track for a place that took the whole conversation of `path` as read at `commit`: its first turn save is then
-    // a delta onto that file, as its next ones are.  Only for all of it - a chat that only starts like the file's must
-    // not write there.  Another save that moves the file first breaks the track (the next capture is whole).
-    // nullptr: no such file.
+    // A track for a place that took `tokens` of `path`'s conversation as read at `commit` - all of it, or the file
+    // holding more than it took (the chat came back with its tail gone, P40 12-28): its first turn save is then
+    // a delta onto that file from the common length, as its next ones are; a file holding more than the place took
+    // has its part past the common length replaced, as an ordinary next turn after a step back does.  Another save
+    // that moves the file first breaks the track (the next capture is whole).  nullptr: no such file.
     std::shared_ptr<SessionTurnTrack> follow(const std::string& path, uint64_t commit, int64_t tokens);
     // How far the folder - its files, and the writer's queued and running images - continues `ids`, without reading
     // anything (the index and the images' tokens only): for a caller deciding where a request goes (a batch slot's

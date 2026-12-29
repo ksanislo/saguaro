@@ -951,6 +951,76 @@ int main() {
             check(save(l, a, 3400, 3, "slot1") && !a->broken.load() && file_is(a->path, l.s), "follow: the next turn is a delta too");
         }
     }
+    {   // a chat that comes back with its tail gone (the client left the last answer's thinking out, P40 12-28: 59084
+        // of the file's 59387 tokens taken): the file holds more than the request took and the request is the file's
+        // first tokens - the first save is still a delta from the common length, the file's part past it replaced
+        // (SAGUARO_TURN_SAVE_VERIFY's claim checked across the replacement)
+        Live l;
+        l.turn(0, 3000, 91);
+        l.s.checkpoints[0].ids.resize(2800);   // (the last message's start: the match a tail-gone chat takes - the file's
+                                               // deepest checkpoint is the file's first 2800 tokens, and the file holds 200 more)
+        SessionDir::Options o2 = so;
+        o2.dir = (dir / "follow-partial").string();
+        {
+            SessionDir sd(o2);
+            sd.open();
+            SessionTurnJob j1;
+            j1.turn = l.capture(0); j1.track = std::make_shared<SessionTurnTrack>(); j1.seq = 1; j1.base_seq = 0; j1.label = "slot0";
+            sd.write_turn(std::move(j1));
+            sd.flush();
+        }
+        SessionDir sd(o2);   // (another run: nothing but the file is left)
+        sd.open();
+        std::vector<int32_t> gone = l.s.live.ids;
+        gone.resize(2800);   // the chat came back with its tail gone: it diverges from the file at 2800 ...
+        for (int32_t i = 0; i < 100; ++i) gone.push_back(500000 + i);   // ... and goes on with its own (a new turn's tokens)
+        int64_t got = 0;
+        auto im = sd.fetch(gone, {}, l.s.cvec, 0, got);
+        check(im && got == 2800 && !im->file.empty() && im->file_commit != 0, "follow-partial: the read names its file and commit");
+        if (im) {
+            auto a = sd.follow(im->file, im->file_commit, got);
+            check(a && !a->broken.load() && a->followed.load() && a->saved_tokens.load() == 2800,
+                  "follow-partial: a partly taken file is followed, at the tokens taken");
+            Live cont = l;
+            cont.turn(2800, 3300, 92);   // the gone tail is replaced: [2800, 3300) is the chat's way on
+            const auto save = [&](Live& x, const std::shared_ptr<SessionTurnTrack>& tr, size_t unchanged, uint64_t sq,
+                                  bool verify, const char* label) {
+                SessionTurnJob j;
+                j.turn = x.capture(unchanged, verify); j.track = tr; j.seq = sq; j.base_seq = sq - 1; j.label = label;
+                const bool delta = j.turn->delta();
+                sd.write_turn(std::move(j));
+                sd.flush();
+                return delta;
+            };
+            check(save(cont, a, 2800, 2, false, "slot1"), "follow-partial: the first save after the read is a delta");
+            check(sd.files() == 1 && !a->broken.load() && !a->followed.load() && a->saved_tokens.load() == 3300 &&
+                  file_is(a->path, cont.s),
+                  "follow-partial: it lands on the file, the part past the common length replaced, whole when read back");
+            // SAGUARO_TURN_SAVE_VERIFY: the claim (everything the file keeps) is true across the replaced tail
+            Live more = cont;
+            more.turn(3300, 3400, 93);
+            size_t said0 = said.size();
+            save(more, a, 3300, 3, true, "slot1");
+            {
+                std::lock_guard<std::mutex> g(said_mu);
+                bool bad = false;
+                for (size_t i = said0; i < said.size(); ++i)
+                    if (said[i].find("VERIFY") != std::string::npos) bad = true;
+                check(!bad, "follow-partial: verify: a right claim across the replaced tail is silent");
+            }
+            // and a claim that reaches into bytes the file does not hold any more is reported (the whole capture fixes it)
+            said0 = said.size();
+            save(l, a, 3000, 4, true, "slot2");   // the old tail (seed 91) the file replaced with seed 92
+            {
+                std::lock_guard<std::mutex> g(said_mu);
+                bool bad = false;
+                for (size_t i = said0; i < said.size(); ++i)
+                    if (said[i].find("VERIFY") != std::string::npos) bad = true;
+                check(bad, "follow-partial: verify: a stale claim across the replaced tail is reported");
+            }
+            check(file_is(a->path, l.s), "follow-partial: the whole capture after it is the file's");
+        }
+    }
     {   // a resume that arrives while its turn save is still on its way to the file (the P40, 12-22: a prompt read
         // paused at 26,624 tokens was asked for 64 ms before its save landed, found nothing and read from 0)
         using TurnWait = SessionDir::TurnWait;

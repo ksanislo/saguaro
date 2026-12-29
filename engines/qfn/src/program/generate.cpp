@@ -10400,7 +10400,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             return 1;
         };
         // a request that rewrote slot b starts its turn saves over (PLAN-p124a2) - on the file its conversation was read
-        // from, when it took all of it and goes on at its end
+        // from, when it takes the conversation that file holds (all of it, or the file holding more than it took: the
+        // chat came back with its tail gone) and goes on with its own
         auto turn_restart = [&](int b, const AdmJob& j) {
             TurnHold& h = turn_slot[(size_t) b];
             h.reset();
@@ -10784,7 +10785,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                     j.resume = got > 0 ? saved.tokens : 0;
                     j.ck = ck;
                     j.src_copy = true;
-                    if (got > 0 && saved.image && saved.tokens == (int64_t) saved.image->live.ids.size()) {
+                    // the place took the conversation its session file holds and goes on with its own: the first save
+                    // is a delta from the common length either way - the file's whole conversation taken (the request
+                    // goes on at its end), or the file holding more than the request took (the chat came back with its
+                    // tail gone - the client left the last answer's thinking out, P40 12-28: 59084 of the file's 59387
+                    // tokens): the file's part past the common length is replaced as an ordinary next turn after a
+                    // step back does (session_log: a rewound conversation stops naming the chunks past its
+                    // divergence).  A chat that only starts like the file's writes there all the same - the trade the
+                    // plan of 12-28 takes: the file's tail is the chat's own stale part in the case it is for.
+                    if (got > 0 && saved.image && !saved.image->file.empty() && saved.image->file_commit != 0) {
                         j.src_file = saved.image->file;
                         j.src_commit = saved.image->file_commit;
                     }
