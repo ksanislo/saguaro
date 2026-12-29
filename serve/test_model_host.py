@@ -594,6 +594,177 @@ class FakeHostTest(unittest.TestCase):
         self.assertTrue(e.alive())
 
 
+# host-slow-read-144: a long read call is not a dead engine.  A wire-3 stand-in whose first request's
+# prompt read runs for a while, beating (brp) the whole time - the sign of a read under way - while a
+# second request waits for its place.  A reader thread takes the frames in (as the real host's does), so
+# a bstop for the reading request lands while its read runs: the read ends at its next beat and the
+# waiting request is placed after.  CPU only: no card, no model.
+LIVE_FAKE_HOST = r'''#!@PY@
+import queue, struct, sys, threading, time
+sys.path.insert(0, "@ROOT@")
+from serve import wire
+from serve.wire import handshake
+
+READ_S = float("@READ_S@")
+BEAT_S = 0.05
+
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+wlock = threading.Lock()
+reqs, cancels = queue.Queue(), queue.Queue()
+
+
+def reader():
+    try:
+        while True:
+            head = inp.read(4)
+            if len(head) < 4:
+                break
+            (n,) = struct.unpack("<I", head)
+            data = inp.read(n)
+            if len(data) < n:
+                break
+            name, f = wire.decode_frame(head + data)
+            if name in ("bgen", "bgeni"):
+                reqs.put((name, f))
+            elif name == "bstop":
+                cancels.put(int(f.get("slot", 0)))
+            elif name == "quit":
+                reqs.put((None, None))
+    except (EOFError, OSError, ValueError):
+        pass
+    reqs.put((None, None))
+
+
+def say(name, **f):
+    with wlock:
+        out.write(wire.encode(name, f))
+        out.flush()
+
+
+def read_frame():
+    head = inp.read(4)
+    if len(head) < 4:
+        raise EOFError
+    (n,) = struct.unpack("<I", head)
+    data = inp.read(n)
+    if len(data) < n:
+        raise EOFError
+    return head + data
+
+
+out.write(handshake.engine_hello("toy", "0", "fake"))
+out.flush()
+read_frame()                                          # (the hello_ack)
+say("info", entries={"family": "toy", "multi": "2"})
+say("ready", max_context=1024, stop=True)
+threading.Thread(target=reader, daemon=True).start()
+
+slot = 0
+while True:
+    name, f = reqs.get()
+    if name is None:
+        break
+    if slot == 0:                                     # (the reading request: a long read that beats)
+        say("bplace", slot=0, mode="new", tier="none")
+        t0, pos, total, stopped = time.monotonic(), 0, 1024, False
+        while time.monotonic() - t0 < READ_S:
+            try:                                      # (a bstop for this slot ends the read at its next beat)
+                if cancels.get_nowait() == 0:
+                    stopped = True
+                    break
+            except queue.Empty:
+                pass
+            pos += 64
+            el = (time.monotonic() - t0) * 1000.0
+            say("brp", slot=0, pos=pos, total=total, mib=0.0, ms=el, new_read=64, read_ms=el)
+            time.sleep(BEAT_S)
+        say("bdone", slot=0, produced=0, finish="cancel" if stopped else "length",
+            ms=(time.monotonic() - t0) * 1000.0)
+    else:                                             # (the waiting request: placed once the read ended)
+        say("bplace", slot=slot, mode="new", tier="none")
+        for i in range(2):
+            say("batch_token", req=0, tokens=[100 + i], flags=slot)
+        say("bdone", slot=slot, produced=2, finish="length", ms=1.0)
+    slot += 1
+'''
+
+
+@unittest.skipIf(sys.platform == "win32", "a shell script as the host")
+class HostSlowReadTest(unittest.TestCase):
+    """host-slow-read-144: a request that waits for its place while another's prompt read runs is not a
+    dead engine's victim - it keeps waiting while the host shows a sign of life (the read's brp beats), and
+    only a host with no sign of life at all is ended.  A cancel during the read ends it at its next beat;
+    the waiting request is then placed and answered whole, and the host never ends (no restart, no reload)."""
+
+    def engine(self, read_s, place_s=0.4):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        script = d / "fake_host"
+        script.write_text(LIVE_FAKE_HOST.replace("@PY@", sys.executable).replace("@ROOT@", str(ROOT))
+                          .replace("@READ_S@", str(read_s)))
+        script.chmod(0o755)
+        cfg = {"engine": "model-host", "exe": str(script), "pack": "toy", "family": "toy"}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(d / "host.log"))
+        e.PLACE_S = place_s
+        self.addCleanup(e.close)
+        return e
+
+    def test_a_wait_outlives_a_slow_read(self):
+        # the first request's read beats for 1.5 s while the second waits for its place: PLACE_S is 0.4 s,
+        # so the old fixed wait would have ended the host at 0.4 s.  The beats are the sign of life: the
+        # wait keeps going, both answers end right, and the host never ends.
+        e = self.engine(read_s=1.5)
+        res = {}
+
+        def take(key, ids):
+            try:
+                res[key] = [int(t) for t in e.generate(ids, 4, {}, threading.Event()) if t is not None]
+            except Exception as exc:                   # noqa: BLE001 - the test asserts on it
+                res[key] = exc
+
+        t1 = threading.Thread(target=take, args=("a", [5, 6]))
+        t1.start()
+        time.sleep(0.3)                                # (the read is under way when the second arrives)
+        t2 = threading.Thread(target=take, args=("b", [7, 8]))
+        t2.start()
+        t1.join(30)
+        t2.join(30)
+        self.assertIsNone(e.proc.poll(), "the host ended under a waiting request")
+        self.assertNotIsInstance(res.get("a"), Exception, res.get("a"))
+        self.assertNotIsInstance(res.get("b"), Exception, res.get("b"))
+        self.assertEqual(res["b"], [100, 101])
+
+    def test_a_cancel_ends_the_read_and_the_wait_goes_on(self):
+        # a cancel during the read ends it at its next beat (the host's stop flag between pieces); the
+        # waiting request - already waiting on the read's beats - is then placed and answered whole, and
+        # the host goes on (no restart).  READ_S is long: only the cancel ends the read, so a broken cancel
+        # shows as finish "length" and a join that runs to the read's end.
+        e = self.engine(read_s=30.0)
+        cancel = threading.Event()
+        res = {}
+
+        def read_req():
+            try:
+                res["a"] = [int(t) for t in e.generate([5, 6], 4, {}, cancel) if t is not None]
+                res["a_finish"] = e.last.get("finish")
+            except Exception as exc:                   # noqa: BLE001
+                res["a"] = exc
+
+        t1 = threading.Thread(target=read_req)
+        t1.start()
+        time.sleep(0.3)                                # (the read is under way)
+        t2 = threading.Thread(target=lambda: res.__setitem__(
+            "b", [int(t) for t in e.generate([7, 8], 4, {}, threading.Event()) if t is not None]))
+        t2.start()                                    # (the second waits for its place beside the read)
+        time.sleep(0.3)
+        cancel.set()                                   # (the client leaves: a bstop for the reading slot)
+        t1.join(30)
+        t2.join(30)
+        self.assertIsNone(e.proc.poll(), "the host ended")
+        self.assertEqual(res.get("a_finish"), "cancel", "the cancel ended the read, not its length")
+        self.assertEqual(res.get("b"), [100, 101])
+
+
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
 class HostPicturesTest(unittest.TestCase):
     """host-pictures-141 step 1, the driver's half: a picture request is the wire's bgeni - bgen's form
