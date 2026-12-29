@@ -2659,7 +2659,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `--rope-scale F` | the model file's factor, else 1 | the extension factor for `linear` / `yarn` |
 | `--yarn-orig-ctx N` | the model's, else 262144 | the trained context the YaRN correction targets (`--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-fast`, `--yarn-beta-slow` are its knobs) |
 | `--mtp DIR` | unset (the setup writes `<pack>/mtp`) | the MTP draft layer's folder; the server's drafting and every `parallel` setup need it |
-| `--spec N` | the setup's (3 on the T4 configs) | the tokens an MTP window proposes per check (up to 8; `--suffix-draft` lets prompt-lookup drafts grow it) |
+| `--spec N` | the setup's (3 on the T4 configs; on the model host 3 means up to 3 drafts, the step picks fewer when they do not pay) | the tokens an MTP window proposes per check (up to 8; `--suffix-draft` lets prompt-lookup drafts grow it) |
 | `--spec-min-p P` | 0.0 (the setup writes 0.5-0.7) | how sure the draft layer must be to extend a window by another guess |
 | `--mtp-max-t M` | 0: `--spec` | cap the windows at M tokens - `1`: drafts off, prompt-lookup drafts only |
 | `--prefill CHUNK\|auto` | unset (the setup writes `auto`) | batched prompt processing in chunks; `auto`: the largest chunk up to 8192 whose buffers the expert cache can lend (`auto:16384`, `auto:32768` or `SAGUARO_PREFILL_AUTO_MAX` allow bigger ones) |

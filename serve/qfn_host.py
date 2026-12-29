@@ -277,7 +277,9 @@ def to_host(cfg: dict, args: list, folder) -> dict:
         out["kv_window"] = window
     spec = _whole(rest, "--spec")
     if spec and "--mtp" in load:
-        load["--spec"] = str(spec)   # the drafter's own width; the load itself adds the copies' two
+        # the drafter's own width; the load itself adds the copies' two.  3 is what every setup writes: one more here, the
+        # step picks its length by acceptance and cost (P40, a chat alone: +5..10 %; T4: level)
+        load["--spec"] = str(4 if spec == 3 else spec)
     # a chat alone may copy drafts from its text (on unless --suffix-draft 0): windows up to 2 tokens longer, as the load has them
     if spec and spec >= 2 and str(load.get("--suffix-draft", 3)) != "0" and str(load.get("--mtp-max-t", 0)) == "0":
         spec = min(spec + 2, 8)
