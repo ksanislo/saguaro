@@ -455,6 +455,24 @@ int main() {
         // (a keep() that does not match the step it commits is refused)
         const std::vector<int> wide{4};
         CHECK(!hf::keep_window(en, sh, log, wide, book, ke).ok);
+        // (review F2) a width-1 step right after the partial refusal: the rejected cell's host-side state is gone -
+        // its token (2107, the window's third cell) in neither the tail nor the book, and nowhere in the tail the
+        // next forward reads - and the next step binds at the kept end with the mark there (keep_window's catch-up
+        // above re-derived the block's rows to it, so no catch-up is owed again).  The trunk rows the rejected cell
+        // wrote are written again by this call (the engine's contract, hy4_run.hpp's run_window); that they leave
+        // nothing readable needs a card - REPORT's card command.
+        row.pos = 9;
+        std::vector<float> lg1(1000, 0.0f);
+        const std::vector<int32_t> one = {3106};
+        const std::vector<int32_t> book_t = *book.find(7);
+        CHECK(hf::run_window(en, sh, row, one, lg1.data(), false, book_t.data(), (int64_t) book_t.size(),
+                             book.mark_of(row)).ok);
+        CHECK(en.forward_want == 1 && en.pos == 9 && en.catch_calls == 1);   // (a width-1 step, at the kept end)
+        CHECK(en.mark_seen == 9 && en.text_n_seen == 9 && en.text_seen == book_t.data());   // (the kept-end mark)
+        CHECK(tail[9 % 8] == -1 && book.find(7) && book.find(7)->size() == 9);   // (the refused cell's token: nowhere)
+        bool refused_seen = false;
+        for (int32_t x : en.seen) refused_seen = refused_seen || x == 2107;
+        CHECK(!refused_seen);   // (the tail the forward reads holds no refused-cell token)
         // (a drafter that cannot run turns off once: the counts zeroed, the answer goes on, the engine not asked again)
         FakeEngine en2;
         en2.draft_ok = false;
