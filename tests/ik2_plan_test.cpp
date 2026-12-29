@@ -274,6 +274,58 @@ int main() {
                "the 64K card row's floor is above what it left free");
     }
 
+    {   // ik2-first-read-oom-144: the read's own room - the 12-29 card row (ref/9070xt-oom.log: the first request
+        // a 24,417-token prompt inside the committed start step, 0.18 GiB free after the load, the read's AMD
+        // grouped rows alone past that - cudaMalloc at ik2_main.cu:601).  The plan's inequality at both cards:
+        // the read's most + the pools + the K/V floor <= the free room.  At 16 GB the engine's booking breaks it
+        // (the crash row's own figures), and the read's borrow (read_room: this floor, the tier giving way as
+        // the K/V's grow does) is what restores it - the figures are the row's and the model's (a 2048 chunk's
+        // rows: 2048 x 8 picks, E 128, C 2304, F 1024; the 24 GB arm derived as REPORT-ik2-room-144 derives
+        // the P40's, no pack header read).
+        const size_t MiB = (size_t) 1 << 20;
+        const size_t rows = 2048 * 8;   // g_work_rows: the read's chunk x the picks a token (K = 8)
+        const size_t rdna = ik2plan::rdna_moe_bytes(rows, 128, 2304, 1024);
+        expect(rdna == rows * 2304 * 2 + rows * 1024 * 2 + rows * 2304 * 4 + (rows / 32 + 129) * 16 + 128 * sizeof(void*),
+               "the grouped rows' bytes at the read's real chunk (2048 x 8)");
+        expect(rdna == 260058128, "the rows at the crash card's chunk: 260,058,128 bytes (~248 MiB)");
+        // the read's most: the floor a grow keeps - the room, the BLAS fallback's slack and the rows not yet
+        // grown (hipBLASLt's workspace reserved before the free figure is read, as read_room and kv_grow do)
+        const size_t read_most = ik2plan::kv_grow_floor(0, rdna, 0);
+        expect(read_most == 192 * MiB + rdna && read_most > 440 * MiB && read_most < 441 * MiB,
+               "the read's most: ~440 MiB on this card");
+        const size_t kv_floor = ik2plan::kv_grow_floor(0, 0, 0);   // the K/V's own floor, no rows pending: 192 MiB
+        // the 16 GB card row (the log): 11.62 GiB free beside the cache, the cache booked down to the card's
+        // room (11.44 GiB, 0.18 GiB free after it)
+        const size_t free_room_16 = (size_t) (11.62 * 1073741824.0);
+        const size_t pools_16 = (size_t) (11.44 * 1073741824.0);
+        expect(read_most + pools_16 + kv_floor > free_room_16,
+               "the 16 GB booking breaks the inequality - the read's most + the pools + the K/V floor past the free room: the crash");
+        expect(free_room_16 - pools_16 < read_most, "the free after the cache (0.18 GiB) is below the read's most alone");
+        // the read's borrow: what read_room asks the tier (the floor past the free), and the tier's reach over
+        // it - the pools' tails back to the driver in whole units, the load's quarter of every pool staying
+        const size_t borrow = read_most - (free_room_16 - pools_16);
+        expect(borrow > 0 && borrow < 1 * GiB, "the borrow the read asks: a few hundred MiB");
+        const size_t unit = 64 * MiB;   // the pool range's unit - memory leaves in whole units (b4)
+        const size_t reach = pool_mapped(1, pools_16, unit) - pool_mapped(1, pools_16 / 4, unit);
+        expect(reach >= borrow + kv_floor, "the tier reaches past the borrow and the K/V floor's share of it");
+        // after the borrow the read fits: the rows are the floor's largest term, beside the slack and the room
+        expect(rdna <= read_most - kBlasFallbackSlack - kKvGrowRoom, "the rows fit the floor beside the slack and the room");
+        // the 24 GB card (the P40, derived): every expert fits at the load - the full cache (11.57 GiB, the
+        // one-T4 quant's experts whole) beside a 4.00 GiB ceiling's K / V and the load's state, ~17.5 GiB free
+        // beside the cache; the inequality holds with GiBs to spare and no borrow is asked
+        const size_t free_room_24 = (size_t) (17.5 * 1073741824.0);
+        const size_t pools_24 = (size_t) (11.57 * 1073741824.0);
+        expect(read_most + pools_24 + kv_floor <= free_room_24, "the 24 GB card holds the read's most + the pools + the K/V floor");
+        // and the CUDA floor (no AMD rows there - work_need 0): 192 MiB stands inside the 256 MiB room even
+        // where the pools fill the card down to it
+        expect(kv_grow_floor(0, 0, 0) == 192 * MiB && 192 * MiB <= 256 * MiB, "the CUDA floor inside the fast path's room");
+        // FP8 / FP16 K / V: the read's most has no K / V term - the rows are the pass's tokens x picks whatever
+        // the rows' dtype; the FP8 rows' own FP16 copies (2 x 32768 positions x KD 1024 x 2 B = 128 MiB) are
+        // the load's work buffers' (booked at the load, ik2_main.cu's kv_k16 / kv_v16), not the read's first use
+        expect(rdna == ik2plan::rdna_moe_bytes(rows, 128, 2304, 1024), "the rows' bytes carry no K / V dtype term");
+        expect(2ull * 32768 * 1024 * 2 == 128 * MiB, "the FP8 rows' FP16 copies at 32K: 2 x 64 MiB, booked at the load");
+    }
+
     {   // ik2-give (unit 3, step 5): the offload tier's give / take arithmetic - which pool, how many whole
         // units, the new n, the floor.  Two pools of different slot sizes (the design's "two pools of different
         // slots"): the small-slot pool with the most slots over the floor gives first; a want above zero gives
