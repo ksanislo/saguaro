@@ -15,6 +15,12 @@ one log line. `saguaro-hy4` stays the default (`DEFAULT_HOST` in `serve/families
 tests). Setup pairs the Hy4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in
 `saguaro.py`). No card has run any of this.
 
+State 2026-12-28 (hy4-joined-144): the family's joined pass - a step's rows, several chats', in ONE window over the
+conversations' memory each (the engine's `forward_rows`), a chat alone the same path at its full speed - is behind
+`SAGUARO_HY4_HOST_JOIN=1` (off until measured on a card; unit 3's `SAGUARO_HY4_ROWS=1` enables the same pass). With
+the drafter on, the rows run one after the other whichever switch is on: the engine's `forward_rows` refuses the
+drafter's hring, so the joined pass cannot carry the drafts. `REPORT-hy4-joined-144.md`.
+
 ## 1. Who does what
 
 | Today (`src/hy4/`) | On the host |
@@ -68,9 +74,13 @@ On the host the Store owns those bytes and a call points the layers at them (`Mo
 2. **The CPU lane's RAM.** `DevicePlace::host_bytes` carries the pinned staging (`hy4_scratch.hpp` `pinned_bytes`). The
    mapped model file (43 to 90 GB, plus the n-gram table) is page cache; the host has no line for "wants to stay cached".
    Said in the placement's notes only. The lane's 4-bit copies need `Placement::expert_ram_bytes` (the ports' merge).
- 3. **A step of several chats.** The engine's `forward()` runs one conversation; `forward_rows()` (unit 3, built here)
-    runs a step's rows in one window over the conversations' memory each. The adapter's default still runs the rows one
-    after the other until a card run measures `SAGUARO_HY4_ROWS=1` (off until then).
+3. **A step of several chats.** The engine's `forward()` runs one conversation; `forward_rows()` (unit 3, built here)
+   runs a step's rows in one window over the conversations' memory each. The family's joined pass - a step's rows,
+   several chats', in one window, a chat alone the same path at its full speed (hy4-joined-144, as the other host
+   families run it: ik2's `SAGUARO_IK2_HOST_JOIN` path, ds4's engine window) - is behind `SAGUARO_HY4_ROWS=1` (unit 3's
+   own switch) and `SAGUARO_HY4_HOST_JOIN=1`; the adapter's default still runs the rows one after the other until a
+   card run measures either (off until then). With the drafter on, the rows run one after the other whichever is on:
+   the engine's `forward_rows` refuses the drafter's hring (unit 6), so the joined pass cannot carry the drafts.
 4. **Reads beside decode.** `reads_beside()` stays false: one scratch, one stream.
  5. **Logits on the card.** `forward()` copies the logits to the host by default; with `logits_dev` (unit 2, built
     here) the copy stays on the card and the placement says `logits_dev`, so the host picks on the head's card. Off
@@ -88,7 +98,7 @@ Each at most about 2,000 moved lines, each builds alone.
 |---|---|---|
 | 1 | `models/hy4/`: spec, reader (folder and GGUF header), placement, registration, CPU tests; the engine's external state (`Options::external_state`, `Model::bind_state`); load, prefill and decode of one chat on one card | this branch, see `REPORT-hy4-host-143.md` |
 | 2 | the logits left on the card in the host's window; the stop flag between chunks | this branch, see `REPORT-hy4-rows-144.md` (`SAGUARO_HY4_DEV_LOGITS=1`, off until measured on a card) |
-| 3 | rows of several chats in one step: `forward_rows()` over (chat, position) rows; `attn_core` takes the state a row | this branch, see `REPORT-hy4-rows-144.md` (`SAGUARO_HY4_ROWS=1`, off until measured on a card) |
+| 3 | rows of several chats in one step: `forward_rows()` over (chat, position) rows; `attn_core` takes the state a row | this branch, see `REPORT-hy4-rows-144.md` (`SAGUARO_HY4_ROWS=1`, off until measured on a card); the family's joined pass - the same window behind `SAGUARO_HY4_HOST_JOIN=1` too (hy4-joined-144) |
 | 4 | `give_way` / `take_back` over `kv_give_experts`; the placer driven by the host's slots; `HY4_HOT` in `quiet()` | this branch, see `REPORT-hy4-give-144.md` (`SAGUARO_HY4_GIVE_WAY=1`, off until measured on a card) |
 | 5 | several cards: the layer split first (parts per card, `StatePart::dev`), then tensor parallel | open |
 | 6 | the drafters: `hring` as a part, the MTP block's rows as parts, then DFly2 | this branch, see `REPORT-hy4-draft-144.md` (the MTP drafter, `--draft` the switch, off until measured on a card; DFly2 waits for a part) |
