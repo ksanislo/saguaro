@@ -354,6 +354,10 @@ if(MAYA_BUILD_TESTS)
              COMMAND ${MAYA_PYTHON3} ${PROJECT_SOURCE_DIR}/tools/nemochonk/test_loader.py
                      --describe-bin $<TARGET_FILE:nemochonk_describe>)
     set_tests_properties(nemochonk_loader_py PROPERTIES LABELS nemochonk)
+    add_test(NAME nemochonk_split_py
+             COMMAND ${MAYA_PYTHON3} ${PROJECT_SOURCE_DIR}/tools/nemochonk/test_split.py
+                     --run-bin $<TARGET_FILE:nemochonk_model_run> --fixtures ${PROJECT_BINARY_DIR}/nemochonk-fixtures)
+    set_tests_properties(nemochonk_split_py PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
 
     add_executable(nemochonk_gdp_fixture_test tests/gdp_fixture_test.cpp)
     target_link_libraries(nemochonk_gdp_fixture_test PRIVATE nemochonk_ref nemochonk_kernels)
