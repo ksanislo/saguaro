@@ -176,6 +176,9 @@ Fixed:
   conversions: the loader takes the vocabulary from the token list's length, as the drafter's path already did with
   its selector tensors; a file with neither the key nor a token list is refused by name (#65, thanks to
   Bg983HjPD992).
+- **Muse Glimmer accepts the `llama4` tokenizer label** that ggml-org's conversions (and the pack's own drafter)
+  carry: it is the same split as `inkling2` - GPT-4o's o200k - which the tree already read, so the files' token
+  ids are the ones they always were (#65, thanks to Bg983HjPD992).
 
 The model host's saved chats:
 
