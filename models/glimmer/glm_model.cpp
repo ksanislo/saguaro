@@ -81,6 +81,7 @@ namespace {
 
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
+constexpr int kTypeQ8_0 = 8;
 // A read's sub-batch: the ring's slack (capacity - window = 16), so one layer call's appends never
 // overwrite a position its own rows still read.
 constexpr int64_t kReadSub = 16;
@@ -873,10 +874,20 @@ struct GlimmerModel::Impl {
             if (acct) *acct += n * sizeof(float);
             return (const float*) keep(dev, w.data(), n * sizeof(float));
         }
+        if ((int) t->type == kTypeQ8_0) {
+            // the drafter's Q8_0 convolution weights (issue #65), dequantised to F32 at load - the very bits
+            // the gemv would have decoded, so the widened weights lose nothing against the file's precision
+            const size_t n = (size_t) t->elements();
+            if (listing) return (const float*) keep(dev, nullptr, n * sizeof(float));
+            std::vector<float> w(n);
+            gk::df2_widen_q8_0((const uint8_t*) f.file->tensor_data(*t), w.data(), (int64_t) n);
+            if (acct) *acct += n * sizeof(float);
+            return (const float*) keep(dev, w.data(), n * sizeof(float));
+        }
         int type = 0;
         const void* p = upload(dev, f, name, &type, acct);
         if (type != kTypeF32)
-            throw std::runtime_error(name + ": type " + std::to_string(type) + " where F32 (or BF16) is read");
+            throw std::runtime_error(name + ": type " + std::to_string(type) + " where F32 (or BF16 / Q8_0) is read");
         return (const float*) p;
     }
 
