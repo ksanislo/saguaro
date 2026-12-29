@@ -4103,6 +4103,12 @@ def child_env(cfg: dict) -> dict:
         lt = ik2_lt_store(cfg)
         if lt is not None:
             env["SAGUARO_IK2_LT_STORE"] = str(lt)
+    if models.family(cfg) == "ling" and cfg.get("backend") == "hip" and "GPU_MAX_HW_QUEUES" not in env:
+        # Ling's step runs on three streams at once; on ROCm's 4 hardware queues two of them can share a pipe, from the
+        # start or once a chat is read back (RX 9070 XT: 40 tok/s for 75, on the model host 36 for 59)
+        from serve.qfn_engine import hip_gpu_archs
+        if any(str(a).startswith("gfx120") for a in (hip_gpu_archs() or {}).values()):
+            env["GPU_MAX_HW_QUEUES"] = "8"
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"

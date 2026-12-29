@@ -13,6 +13,8 @@ and runs on Saguaro's own `saguaro-ling` engine.
 - **Speed:** with Maya-S, writing / reading in tokens/s: 4x Tesla T4 32.0 at a 131,072-token context (25.2 with
   drafting off); RX 9070 XT 37.5 / 1806 at its 32K context - that read is a 2K prompt. All figures:
   [SPEEDS.md](../SPEEDS.md).
+- **RX 9000:** the server starts the engine with `GPU_MAX_HW_QUEUES=8` (since 1.4.4; ROCm's own default, 4, wrote at 40
+  tokens/s where 8 writes at 75). A value in the config's `"env"` or the shell wins.
 - **The default file:** there is no fixed default - the setup takes the largest size that fits (see The files). Pick Ling-3.2-air in the setup's model list, or run
   `./saguaro.sh --setup --model ling-3.2-air-maya-s` (`--setup --backend hip --model ling-3.2-air-maya-s` on an
   AMD GPU).
