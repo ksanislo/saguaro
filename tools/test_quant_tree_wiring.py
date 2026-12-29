@@ -13,6 +13,7 @@ import pathlib
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
@@ -144,11 +145,13 @@ class TreeRecIsTheFlowPick(unittest.TestCase):
     def test_ik2_tree_rec_matches_the_flow(self):
         # (F2 on Inkling 2: tree_rec("ik2") reads ik2_recommend through the cards the flow hands it, so the tree's
         #  mark and the files question's answer are one computation - the table's rec was "ud-q4_k_xl" for every PC
-        #  while the flow recommends strata-sq-20 on a 24 GB card that holds the original weights' experts)
+        #  while the flow recommends strata-sq-20 on a 24 GB card that holds the original weights' experts.
+        #  zstd is patched on: the Strata recommendation is this PC's only where a build would find zstd (#70))
         cards = [{"vram_gb": 23.5, "unified_memory": False}]
         pc = {"vram_gb": 23.5, "ram_gb": 64.0, "backend": "cuda"}
-        self.assertEqual(maya.tree_rec(_A(), "ik2", pc, cards=cards), maya.ik2_recommend(cards, False))
-        self.assertEqual(maya.tree_rec(_A(), "ik2", pc, cards=cards), "strata-sq-20")
+        with patch.object(maya, "zstd_available", lambda *a, **k: True):
+            self.assertEqual(maya.tree_rec(_A(), "ik2", pc, cards=cards), maya.ik2_recommend(cards, False))
+            self.assertEqual(maya.tree_rec(_A(), "ik2", pc, cards=cards), "strata-sq-20")
 
 
 class TreeLeafSetupPreview(unittest.TestCase):
@@ -724,17 +727,18 @@ class ChooseIk2Tree(unittest.TestCase):
         base.update(kw)
         return types.SimpleNamespace(**base)
 
-    def _run(self, prev=None, cards=None, amd=False, ram=64.0, **kw):
+    def _run(self, prev=None, cards=None, amd=False, ram=64.0, zstd=True, **kw):
         cards = cards if cards is not None else [{"vram_gb": 24.0, "unified_memory": False}]
         orig = _patch_hardware(cards, ram)
         oc, ob = maya.choose, maya.menu_budget_bytes
         maya.choose = lambda q, intro, options, default, yes, outro=(): default
         maya.menu_budget_bytes = lambda p: 1e13               # (isolate the size question: the pick is offered)
-        try:
-            return maya.choose_ik2_quant(self._args(**kw), prev or {}, cards, amd)
-        finally:
-            maya.choose, maya.menu_budget_bytes = oc, ob
-            _restore_hardware(orig)
+        with patch.object(maya, "zstd_available", lambda *a, **k: zstd):   # (#70: the Strata offer needs zstd)
+            try:
+                return maya.choose_ik2_quant(self._args(**kw), prev or {}, cards, amd)
+            finally:
+                maya.choose, maya.menu_budget_bytes = oc, ob
+                _restore_hardware(orig)
 
     def test_a_fresh_install_takes_the_recommendation(self):
         # (tree_rec reads ik2_recommend, choose_ik2_quant's own rule: a 24 GB card holds the original weights'
@@ -745,6 +749,22 @@ class ChooseIk2Tree(unittest.TestCase):
     def test_a_setup_again_keeps_the_file_before(self):
         self.assertEqual(self._run(prev={"installer": {"ik2_quant": "ud-q4_k_xl"}},
                                    cards=[{"vram_gb": 23.5, "unified_memory": False}]), "ud-q4_k_xl")
+
+    def test_without_zstd_the_strata_pack_is_refused_and_the_gguf_offered(self):
+        # (issue #70: no zstd.h + libzstd - a Strata pack named past the menu is refused with the package that
+        #  fills the gap, and the recommendation is the unsloth GGUF)
+        ended = []
+        oc, of = maya.fail, maya.choose
+        maya.fail = lambda msg, hint=None, end=None: (ended.append(msg), sys.exit(1))
+        try:
+            with self.assertRaises(SystemExit):
+                self._run(cards=[{"vram_gb": 23.5, "unified_memory": False}], zstd=False,
+                          **{"ik2_quant": "strata-sq-20"})
+        finally:
+            maya.fail, maya.choose = oc, of
+        self.assertTrue(ended and "libzstd-dev" in ended[0], ended)
+        self.assertEqual(self._run(cards=[{"vram_gb": 23.5, "unified_memory": False}], zstd=False),
+                         "ud-q4_k_xl")
 
 
 class ChooseQfnTree(unittest.TestCase):

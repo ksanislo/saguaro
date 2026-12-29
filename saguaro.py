@@ -3502,6 +3502,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     same = old.get("src") == src and old.get("archs") == archs and old.get("nvcc") == nvcc
     meta = {"src": src, "archs": archs, "gpu_ids": list(gpu_ids), "nvcc": nvcc, "host_compiler": host_compiler,
             "llama": str(llama), "lib_dirs": cuda_lib_dirs(nvcc), "date": time.strftime("%Y-%m-%d %H:%M"),
+            "zstd": zstd_available(),   # (issue #70: whether this build found zstd - the Strata packs' codec)
             "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     for t in targets:                                  # (item 1: build/<target>.stamp, + .clean)
@@ -3860,6 +3861,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     meta = {"backend": "hip", "src": src, "archs": pc["archs"], "rocm": str(root),
             "gpu_ids": [g["index"] for g in pc["gpus"]], "llama": str(llama),
             "lib_dirs": [str(bindir if WIN else root / "lib")], "date": time.strftime("%Y-%m-%d %H:%M"),
+            "zstd": zstd_available(),   # (issue #70: whether this build found zstd - the Strata packs' codec)
             "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     for t in targets:                                  # (item 1: build/<target>.stamp, + .clean)
@@ -4071,16 +4073,22 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
         if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
                 and meta.get("archs") == pc["archs"] and meta.get("rocm") == pc["rocm"]
                 and set(engine_targets(target, "hip", pc["archs"])) <= set(meta.get("targets") or ["maya"])):
-            ok(f"HIP engine already compiled: {exe}")
-            return meta
+            # (built without zstd and the headers are installed now: once more, to read Strata packs - #70)
+            if not (target == IK2_TARGET and meta.get("zstd") is False and zstd_available()):
+                ok(f"HIP engine already compiled: {exe}")
+                return meta
+            say("  the zstd headers are installed now: the engine is compiled once more to read Strata packs")
         return compile_with_migration(bcfg, setup_build_meta(a, pc, meta), backend, src, llama, target,
                                       lambda: compile_engine_hip(pc, llama, src, target=target, clean=clean))
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(pc["archs"]) <= set(meta.get("archs", []))
             and set(engine_targets(target, "cuda", meta.get("archs"))) <= set(meta.get("targets") or ["maya"])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
             and (not a.host_compiler or a.host_compiler == meta.get("host_compiler"))):
-        ok(f"engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
-        return meta
+        # (built without zstd and the headers are installed now: once more, to read Strata packs - #70)
+        if not (target == IK2_TARGET and meta.get("zstd") is False and zstd_available()):
+            ok(f"engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
+            return meta
+        say("  the zstd headers are installed now: the engine is compiled once more to read Strata packs")
     nvcc, hc = toolchain_for(pc["archs"], a.nvcc, a.host_compiler)
     pc["nvcc"] = nvcc or pc["nvcc"]
     return compile_with_migration(bcfg, setup_build_meta(a, pc, meta, hc), backend, src, llama, target,
@@ -16701,6 +16709,38 @@ def clock_note(cards: list) -> None:
         "keep the driver's)")
 
 
+# (issue #70: CMake's strata_fmt block looks for zstd.h + libzstd (CMakeLists.txt's find_path/find_library);
+#  without them the engine builds without SF_HAVE_ZSTD and refuses a .strata pack at load - "this build reads
+#  .strata packs without zstd: rebuild with libzstd", src/strata_fmt/strata_pack.cpp:135.  The setup checks the
+#  same two before it recommends or accepts a Strata pack, and --check lists the package that fills the gap.)
+ZSTD_INCLUDE_DIRS = ("/usr/include", "/usr/local/include", "/opt/homebrew/include")
+ZSTD_LIB_DIRS = ("/usr/lib", "/usr/lib64", "/usr/local/lib", "/lib", "/lib64", "/opt/homebrew/lib")
+ZSTD_PACKAGES = "libzstd-dev (Debian/Ubuntu), libzstd-devel (Fedora) or zstd (Arch)"
+
+
+def zstd_available(inc_dirs=None, lib_dirs=None) -> bool:
+    """Whether a build on this PC would find zstd - CMake's find_path(zstd.h) + find_library(zstd): the header in
+    a standard include dir and the library in a standard lib dir (libzstd.so / .a / .dylib; the runtime's
+    libzstd.so.1 alone is not what CMake's find_library takes, as the reporter's libzstd1 showed).  False: the
+    setup recommends the unsloth GGUF instead of a Strata pack and names the package that fills the gap."""
+    import glob
+    inc_dirs = ZSTD_INCLUDE_DIRS if inc_dirs is None else inc_dirs
+    lib_dirs = ZSTD_LIB_DIRS if lib_dirs is None else lib_dirs
+    if not any(os.path.isfile(os.path.join(d, "zstd.h")) for d in inc_dirs):
+        return False
+    names = ("libzstd.so", "libzstd.a", "libzstd.dylib")
+    return any(glob.glob(os.path.join(d, n)) for d in lib_dirs for n in names)
+
+
+def ik2_strata_refusal(quant: str) -> str:
+    """The refusal's words for a Strata pack this PC cannot build or read (issue #70): what is missing, the
+    package that fills it, and the unsloth GGUF the setup offers instead."""
+    return (f"{Q.shown('ik2', quant)} is a .strata pack and this PC has no zstd.h + libzstd: an engine built "
+            f"here reads .strata packs without zstd only by refusing them at load.  Install the development "
+            f"package - {ZSTD_PACKAGES} - and run the setup again; meanwhile the unsloth GGUF "
+            f"({Q.shown('ik2', Q.IK2_QUANT)}) is the same model without zstd.")
+
+
 def ik2_entry(quant: str | None = None) -> dict:
     """Inkling 2 Mini's download as offer_download reads it (tools/ik2/download.json): unsloth's UD-Q4_K_XL, or one of
     Strata's packs (quant strata-sq-*: the pack, the repo's tokenizer.json, config.json and special_tokens_map.json).
@@ -16752,8 +16792,10 @@ def ik2_recommend(cards: list, amd: bool) -> str:
     """The files for these cards: the closest to the original weights among those whose experts all stay in VRAM at
     32K (and within IK2_KL_FAST of the original); else, on the offload path, unsloth's UD-Q4_K_XL (measured: KL 0.004
     from the original against SQ-15's 0.017, the same speed on a T4 and an RX 9070 XT); a card under 13 GB the
-    smallest file.  Two NVIDIA cards count together where the split holds every expert."""
-    keys = [k for k in Q.IK2_QUANTS if ik2_published(k)]
+    smallest file.  Two NVIDIA cards count together where the split holds every expert.  Without zstd.h + libzstd a
+    Strata pack is never recommended (issue #70): an engine built here would refuse it at load, so the unsloth GGUF
+    takes its place."""
+    keys = [k for k in Q.IK2_QUANTS if ik2_published(k) and (not k.startswith("strata-") or zstd_available())]
     gib = {k: ik2_entry(k)["experts_gib"] for k in keys}
     kl = {k: (ik2_entry(k)["kl"] if ik2_entry(k)["kl"] is not None else 1.0) for k in keys}
     vr = sorted((float(g.get("vram_gb") or 0) for g in cards), reverse=True)
@@ -16776,17 +16818,23 @@ def ik2_recommend(cards: list, amd: bool) -> str:
 
 def choose_ik2_quant(a, prev: dict, cards: list, amd: bool) -> str:
     """--ik2-quant (or --model inkling-2-mini-sq-15 ...), a Strata pack in --model-dir, else asked among the files
-    published - the one for these cards recommended (ik2_recommend)."""
+    published - the one for these cards recommended (ik2_recommend).  Without zstd.h + libzstd a Strata pack is
+    never accepted (issue #70): named or found, it is refused with the package that fills the gap, and the menu
+    offers the unsloth GGUF alone."""
     if getattr(a, "ik2_quant", None):
+        if a.ik2_quant.startswith("strata-") and not zstd_available():
+            fail(ik2_strata_refusal(a.ik2_quant), f"or set up the unsloth GGUF: {ME} --setup --model {IK2}")
         return a.ik2_quant
     if a.model_dir:
         md = Path(a.model_dir).expanduser()
         k = ik2_pack_in(md)
         if k:
+            if k.startswith("strata-") and not zstd_available():
+                fail(ik2_strata_refusal(k), f"or set up the unsloth GGUF: {ME} --setup --model {IK2}")
             return k
         if md.is_dir() and any(not f.name.startswith("mmproj") for f in md.glob("*.gguf")):
             return Q.IK2_QUANT                         # (a GGUF there: UD-Q4_K_XL, or one of your own)
-    keys = [k for k in Q.IK2_QUANTS if ik2_published(k)]
+    keys = [k for k in Q.IK2_QUANTS if ik2_published(k) and (not k.startswith("strata-") or zstd_available())]
     before = (prev.get("installer") or {}).get("ik2_quant")
     # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
     # recommendation for this PC first and marked (tree_rec: ik2_recommend over the cards handed here, this
@@ -16796,12 +16844,19 @@ def choose_ik2_quant(a, prev: dict, cards: list, amd: bool) -> str:
     # open-item note (tree_route).  No tree (no catalog): the menu below stands.
     model_id = tree_model_id(a, "ik2")
     backend = "hip" if amd else "cuda"
+    def ik2_gate(l):
+        if not tree_leaf_is_flow(model_id, l):
+            return None
+        if not ik2_published(l):
+            return f"{Q.shown('ik2', l)} is not published yet"
+        if l.startswith("strata-") and not zstd_available():   # (issue #70: the refusal names the package)
+            return ik2_strata_refusal(l)
+        return None
     leaf = tree_choose(a, model_id, before,
                        pc={"vram_gb": sum(float(g.get("vram_gb") or 0) for g in cards),
                            "ram_gb": mem_gb()[0], "backend": backend},
                        backend=backend, cards=cards,
-                       gate=lambda l: f"{Q.shown('ik2', l)} is not published yet"
-                       if tree_leaf_is_flow(model_id, l) and not ik2_published(l) else None)
+                       gate=ik2_gate)
     if leaf is not None:
         return tree_route(a, model_id, leaf)
     rec = ik2_recommend(cards, amd)   # (the menu's recommendation - the tree's mark reads the same rule, tree_rec)
@@ -19550,6 +19605,11 @@ def main() -> int:
                 say(f"{IK2_SHOWN}: the first card chosen holds every expert alone - it runs on that one card (one "
                     "card is faster there); the second is not used")
             say(f"{IK2_SHOWN} on these cards - {lay['said']}" + (f": {IK2F.speeds(lay)}" if IK2F.speeds(lay) else "") + ".")
+            if not zstd_available():                   # (issue #70: --check lists the package that fills the gap)
+                say(f"{IK2_SHOWN}'s Strata packs are not offered here: this PC has no zstd.h + libzstd, and an "
+                    f"engine built without them reads .strata packs only by refusing them at load.  Install the "
+                    f"development package - {ZSTD_PACKAGES} - and the setup recommends the Strata packs again; "
+                    f"meanwhile {Q.shown('ik2', Q.IK2_QUANT)} is offered")
         elif fam == "hy4":
             quant = getattr(a, "hy4_quant", None) or HY4_DEFAULT_QUANT
             lay = HY4F.layout(pc["gpus"], hy4_quant_table(quant).get("plan") or {}, quant)
