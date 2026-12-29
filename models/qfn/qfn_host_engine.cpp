@@ -644,11 +644,12 @@ private:
         pressure_->start();
     }
     // Once a second, also while nothing runs (macOS asks then too); nothing is on the GPU between two of the host's calls,
-    // but for a read's chunks.  The seconds to the next look.
+    // but for a read's chunks.  The arena's regrow does not come between a read's checkpoint and its last tokens (0.1 s, and
+    // their window shares the drive with the refill).  The seconds to the next look.
     double arena_tick(const Model::IdleChats& chats) {
         if (!pressure_) return -1;
         const auto now = std::chrono::steady_clock::now();
-        if (now - arena_seen_ >= std::chrono::seconds(1) && !(read_ && read_->reading())) {
+        if (now - arena_seen_ >= std::chrono::seconds(1) && !(read_ && (read_->reading() || read_->end_due()))) {
             const strata::core::OnDevice on_main(main_);
             arena_seen_ = now;
             arena_->tick(chats);
