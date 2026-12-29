@@ -1,232 +1,126 @@
-# REVIEW-RESULT-return-save2-144
+# REVIEW-RESULT-return-save3-144
 
-Verdict: FIX-FIRST
+Verdict: MERGE-WITH-NITS
 
-The diff `0088fbadb79473ec2b4dc804e0ce496a74635ec9..HEAD` (four commits: 9544fb0034 the QFN rule, 99edd90134 the
-model host, 66257d3b9b the QFN tests, a26e666464 the comments; 792c88fd01 the REPORT) read against
-PLAN-return-save2-144.md and REPORT-return-save2-144.md. The plan's four numbered items and its REPORT are all
-done on commits, the host's hole is shown and closed with tests, both engines' four cases are pinned, and every
-build and test check I ran here is clean (below). The FIX-FIRST ground is one correctness hole the plan's own
-words forbid and the REPORT says does not exist: **a session file written from a conversation with a pinned
-prefix (pin=N) records the pin as its deepest checkpoint, not the last reply's start - and the new rule reads
-that pin as the reply start, so a chat sharing only the pinned opening still takes the file over** (F1). The
-hole is latent (pin=N is unused end to end today) and the branch is strictly safer than its base, but the plan's
-absolute - "chat B, opened from chat A's file, would throw A's saved turns away. That must not happen." - is not
-met for pin-truncated files, and closing the hole needs a write-side change to the pin rule that an existing test
-pins as "unchanged": a scope decision only the manager can make. ./BLOCKED.md names it; the manager decides
-before the merge.
-
-## What I verified (file:line)
-
-**The QFN rule (step 1).** session_dir.hpp:130 `session_last_reply_start` (the deepest recorded checkpoint that
-is a strict start of the file's live conversation - ids a prefix, pictures the live ones below it, the
-`session_peek_start` rule of conversation_file.cpp:1400-1406) and :149 `session_file_followable` (whole taken, or
-part taken at least up to that figure; -1/no checkpoint: not followed) are pure inline helpers with no locks,
-threads or output. The admission at generate.cpp:10801-10805 adds `&& session_file_followable(*saved.image,
-saved.tokens)` to f352499b99's condition; `saved.tokens` is the folder match (session_dir.cpp:951-967: live, then
-the file's deepest checkpoint, then floor/starts) and `saved.image->live` the file's whole conversation, so the
-helper's `tokens`/`live` pair is the plan's "took / holds" pair. The refusal course is unchanged from before
-f352499b99: no `src_file`, `turn_restart` returns on the empty string (generate.cpp:10411), the first capture is
-whole on a file of its own.
-
-**Feature OFF (QFN).** The new condition is a pure call; the fields it feeds are consumed only in `turn_restart`,
-gated by `turn_save_on` (generate.cpp:10411) - with SAGUARO_TURN_SAVE=0 the path is byte-identical, as the base
-review verified.
-
-**The host rule (step 2).** `record_followable` (store.hpp:224-229) is QFN's rule on the record's reply-start
-checkpoint `ckpt_tokens` (the prompt-end figure `Store::checkpoint` assigns, store.cpp:1549; no checkpoint: not
-followable). The guard (host_loop.cpp:698) fires on any partial, not-followable match - the old hint/point_every
-conditions are gone, which is the plan's ask ("the same rule"): a chat with no hint of its own, a `point_every` 0
-config, and the record's own chat stepping back are all covered now. The old hole is real and shown end to end by
-the new store_test case (1) (store_test.cpp:755-783: the other chat's save lands on A's file, `read_file(a_file)
-!= a_first`, the file reads back 625 - the other chat). I re-traced the guard's surroundings: `mt.rec` implies
-`rec` non-null at :698 (every path that nulls `rec` also resets `mt`, host_loop.cpp:669-670, 687-689; the
-img-keys path returns at :678); the fork-failure course (rec->busy = false, `mt = Match{}`, fall to
-take_over/create at :712-718) lands on a NEW empty record - `take_over` builds one with the victim's views and
-parks the victim (store.cpp:700-735), `create` a fresh one (:737-748) - so "reads anew" cannot write on the old
-record's file; `claim` needs no un-claiming (store.cpp:2079-2086 acts only on a running save). The tail-gone
-continuation is unchanged: the match lands on `ckpt_tokens` (store.cpp:339 - a strict prefix of the prompt) and
-`record_followable` says yes, so the chat restores and writes on as the P40 case wants (pinned by store_test (3),
-:849-857: one delta, "compared, 0 differ", reads back 1825). The whole-taken case never reaches the guard
-(`rec->fed.size() > mt.reuse` false). One owner held: the guard runs on the sched thread, `Store::fork` takes no
-locks (store.hpp:42-44), no lock/thread/print added anywhere in the diff.
-
-**The tests (step 3) really exercise the change.** turn_save_test: the follow-partial case now pins
-`session_file_followable` true on the tail-gone read (turn_save_test.cpp:982-983) and the new `follow-rule` block
-pins it false on the same-opening-only (2800 of 3000, :1087), the two-turn step back (:1134) and two chats at once
-(:1180), each with the write side end to end - whole save a file of its own, A's file compared byte for byte
-(`bytes_of`), A fetched back whole (ids, state, both checkpoints, K/V). store_test: `record_followable` pinned in
-all directions on a loaded record (store_test.cpp:796-798: whole/reply-start yes; step back/opening only/nothing/
-more-than-there no), the two-chat fork with A byte for byte and A whole after (:786-830), the hole shown (1), the
-tail-gone delta with append_verify (3). The diff is additive only - no line of either test removed or weakened
-(`git diff` has no `-` lines in the test files), the contributor's cases untouched, 73a17226bb (StrikeDeader) an
-ancestor of the base with its authorship intact.
-
-**The comments (step 4).** a26e666464 is comment-only: session_dir.hpp's `follow()` text (:295-303) states the
-rule, generate.cpp's TurnHold::follow (:2075-2076), the `src_file` field (:9729-9730), `turn_restart`
-(:10404-10406) and the src_file site (:10790-10800) name the admission - the base review's N1 (the two stale
-"whole conversation" comments) is fixed.
-
-**Hygiene.** serve/qfn_engine.py and all of serve/ untouched (0 files under serve/ in the diff); no generated
-file, no new SAGUARO_* read (check_env_ban rc 0, 3204 reads / 2350 pairs - the report's figure; gen_env_switch_
-table --check rc 0); no secrets; no path outside the repo in the code (the REPORT's toolchain paths are the
-configure commands' own provenance). D-069 clean: no decision by a card's product name - the P40 mentions are
-measurement provenance in comments/report prose, the conditions read no card identity. check_tests_leave_nothing:
-rc 0, 16 clean, 0 bad; both test runs left my TMPDIR empty.
-
-## Findings
-
-### F1 - FIX-FIRST ground (blocked on a manager scope decision; ./BLOCKED.md): a pin-truncated file is still taken over - the plan's refused trade remains for pin=N conversations
-
-The rule reads "the start of the file's LAST reply" as the deepest RECORDED checkpoint that is a start of the
-file's conversation (session_dir.hpp:130-142, 153). But with SAGUARO_CKPT_SPREAD=0 - the default (conversation_
-cache.hpp:90-96; config/names.csv:93 "0 (off)") - a file written from a chain holding a pinned prefix records the
-pin ALONE, not the last reply's start: `session_deepest_checkpoint` keeps the deepest PINNED checkpoint (conversation_
-file.cpp:1418-1428), `session_floor_checkpoint` returns nullptr (conversation_file.cpp:1430-1439), and
-session_checkpoint_indexes adds only the root (conversation_file.cpp:1381-1395) - "a pinned prefix: it alone, no
-floor", pinned by conversation_file_test.cpp:455-459 ("the pin rule, unchanged"). The run-time `pinned` mark is
-not in the file, so the read-back set ({pin, root}) cannot be told apart from an ordinary file's recorded pair -
-the follow-partial case itself is exactly that shape (one checkpoint at the reply's start, live 200 past it,
-turn_save_test.cpp:959-962).
-
-The consequence, traced end to end: chat B sharing only the pinned opening matches the file AT THE PIN
-(`SessionDir::match`'s `peek.deepest` arm, session_dir.cpp:956; peek_of stamps the pin as the file's deepest at
-write, session_dir.cpp:75-77), takes the pin's tokens, and `session_file_followable` says yes (tokens >= at = the
-pin) - the admission at generate.cpp:10801-10804 follows it, its first save replaces everything from the pin on:
-the pinned conversation's saved turns are thrown away. That is the plan's refused trade - "any conversation that
-shares a prefix with a file takes the file over at its next save ... That must not happen" - and the plan's
-"When the file does not tell where its last reply starts: not followed" is not honoured: the file does not tell
-(the pin sits below the last reply's start; what the save recorded at the last prompt's end was dropped by the pin
-rule). pin=N is the engine's shared-document cut for exactly the plan's scenario - "a long document that many
-short queries follow ... N queries cost one prefix" (docs/research/SHARED-OPENINGS.md:49-53) - and that doc's
-next step is the server resolver that would name it (SHARED-OPENINGS.md:57-59: "The Qwen path is complete in the
-engine, unused end to end"; `Service.resolve_prefix` does not exist - I verified, serve/ has no definition). So
-the hole is LATENT today: reachable only by a client sending `pin=N` on the wire (the engine parses it,
-generate.cpp:14816), not by the server's own flow.
-
-Why this is FIX-FIRST and not a nit: the plan's requirement is absolute and its purpose clause ("so that what is
-replaced is the last reply alone") is violated for these files - what is replaced is every turn since the pin;
-and the REPORT states the opposite - "The QFN side has no such window (the file records the checkpoint set the
-save made)" (REPORT:173) - which is wrong for pin-truncated chains: the recorded set CAN be pin-truncated, and
-the pin is not the reply start. The report flags the host's analogous coarseness (the file_ckpt 1024 window,
-store.cpp:1191-1198, REPORT:166-172) but misses QFN's, which is sharper - the pin can sit arbitrarily far below
-the last reply's start.
-
-Why the coder cannot fix it here (the BLOCKED ground): the truncation is undetectable at read time - {pin, root}
-is structurally an ordinary recorded pair, and refusing single/low checkpoints would break the plan's own
-tail-gone case (one checkpoint at the reply's start). Enforcing the plan's rule needs the file to record the true
-reply start (or the true deepest checkpoint) alongside the pin - a write-side change to the pin rule that
-conversation_file_test.cpp:455-459 pins as unchanged, at ~118 MB of read cost per extra checkpoint
-(SHARED-OPENINGS.md:11-13) - a design decision, not a review-fixable slip.
-
-Mitigation, for the manager's weigh: against the base (f352499b99 followed ANY partial take) this branch is
-strictly safer - the pin case is unchanged from the base, not worsened; against the pre-f352499b99 behaviour the
-plan restores ("as before f352499b99"), the pin case is the one not restored. What would unblock: (a) accept the
-residual - state it in the branch's docs/REPORT and pin it with a test or comment, to be revisited when the
-SHARED-OPENINGS resolver lands and pin=N becomes a live cut; or (b) widen the scope - record the reply-start
-figure (or the true deepest) in pin-truncated files too, changing the pin rule and its test, with the RAM cost
-booked. Either way the REPORT:173 claim should be corrected.
-
-### F2 - info (routed by the REPORT, as before): the host's guard has no OFF switch (ref/RULES.md:7)
-
-The guard at host_loop.cpp:698 runs unconditionally - there is no switch that restores the old course. The
-REPORT's routing (REPORT:182-185) says the rule "sits under the existing SAGUARO_TURN_SAVE gate on the QFN side
-and the host's append/save path on the host side"; the QFN half is exact (feature OFF byte-identical,
-generate.cpp:10411), the host half is imprecise: `session_append` (app/model_host/host_main.cpp:330) gates the
-appending SAVE, not the guard - a not-followable chat forks even with append off, so the guard's behaviour change
-is live without any switch. The same standing tension as the base review's N2, routed with the c648f3bfb1
-precedent - the manager's call whether an OFF-until-measured switch with a load line is wanted.
-
-### F3 - info (routed by the REPORT): the fork-failure course and the record's own chat stepping back
-
-Both are behaviour changes the rule requires and the REPORT flags honestly (REPORT:174-181): a not-followable
-chat with no room for a copy now reads anew (take_over/create) instead of taking the record over, and the
-record's own chat stepping back forks (the old guard's hint-mismatch condition is gone - the plan's "a step back
-of two turns -> as the rule says"). The old record stays whole in the store; the extra file per step back is the
-manager's to weigh. Noted so they stay in view; not defects.
-
-### O1 - observation: the two condition lines have no unit harness
-
-generate.cpp:10801's added condition and host_loop.cpp:698's guard are exercised through the helpers (both
-directions, both engines) and the write/fork behaviour at the SessionDir/Store level; the lines themselves have no
-unit harness (generate.cpp has none in this repo; the plan names the conv-level store_test, and host_loop_test -
-CMakeLists.txt:4024 - is not a plan module, so I did not run it). Consistent with the repo's testing style and
-the base review's O1; noted so the card tests' weight is visible.
+The diff `15f325505f05e192ff24e5e84d94ac272de40c93..HEAD` (six commits: 51b04ae02a the preamble, beb9c42072 step 1's
+figure, 253c7894da + cee1886315 step 2's rule and gates, 6398e6dbb3 step 4's tests, c232428193 step 5's BLOCKED.md
+removal + REPORT) read against PLAN-return-save3-144.md and REPORT-return-save3-144.md. F1's hole (a pinned
+conversation's file read as followed on a chat sharing only the pinned opening, both at the admission and at the
+writer's extension) is closed on the write side with the file's own header figure; every plan item is done on a
+commit; every check re-run here CPU-only clean. No FIX-FIRST ground: nothing required is absent, no test weakened.
 
 ## Plan conformance
 
-| PLAN item | State |
+| Item (PLAN-return-save3-144.md) | Status |
 |---|---|
-| 1. QFN: a partly taken file followed only at or past the file's last reply start; the file not telling -> not followed; everything else a file of its own, A untouched | done (9544fb0034; comments a26e666464) for the plan's scenarios - with the hole at F1: pin-truncated files are followed ON THE PIN, where the plan says "not followed"; that is the FIX-FIRST ground, blocked on the manager's scope decision (BLOCKED.md) |
-| 2. The model host: does a chat opened from another chat's record/file ever write into that file? Show it with a test; the same rule if it does | done (99edd90134): it did (the old fork's hint/point_every coverage - REPORT:46-54); shown end to end by store_test follow_rule (1) (store_test.cpp:755-783); the same rule applied (record_followable + the guard at host_loop.cpp:698, regardless of hints or point_every) |
-| 3. Tests, both engines: thinking gone -> one delta in the same file; the same opening only -> a new file, A byte for byte, A whole after; a step back of two turns -> as the rule says; two chats opened from the same file at once | done (99edd90134 host side, 66257d3b9b QFN side): all four cases on both engines - QFN turn_save_test.cpp:982 (tail-gone), :1087 (opening only), :1134 (step back), :1180 (two chats); host store_test.cpp:849-857 (tail-gone delta), :796-798 + :786-830 (opening only, step back, two chats); both modules pass here (below), nothing weakened |
-| 4. generate.cpp's comment and session_dir.hpp's follow() text tell the rule; PR #58's commit and its author stay as they are | done (a26e666464, comment-only; 73a17226bb an ancestor of the base, StrikeDeader's authorship intact, untouched) |
-| REPORT-return-save2-144.md | done (792c88fd01): the report, the four card tests and the open questions; committed into the tree against ref/RULES.md 12-28 per the branch's standing pattern (2245065358, 3c06a1c2b8) - the manager's routing, as the base review left it (the report's own last open question) |
+| Header correction: confirm with a Python test of the line that goes to the engine that pin=N is reachable (the plan's :2512; the report says it moved) | done — 51b04ae02a; serve/test_server.py:2023 `test_the_clients_own_strata_prefix_rides_to_the_engine` (the client's own `"strata_prefix": {"tokens": 42}` rides to the engine's sampling dict and turns into `pin=42`, bad shapes refused); the cited line verified at serve/qfn_engine.py:2425-2431; re-run here: serve.test_server 254 tests OK, the preamble test passes |
+| 1. The file says where its last reply starts as a small figure of its own (no extra checkpoint, no 118 MB), written from the conversation at the save, also when a pin cut the recorded checkpoints; the format's own way for an added field; 1.4.3-or-older files still open; an older engine still opens a new file or reads it anew without an error, said which with file:line | done — beb9c42072; v3's header reserved[0] (the layout's own reserved place): written by header_bytes at file creation (session_log.cpp:418), read by open_log (:465) into SavedConversation::reply_start (session_log_read :1075, conversation_cache.hpp:271), answered by the capture from the conversation's WHOLE chain before the pick and the pin cut (generate.cpp:2243, :2265), the park's fallback deriving the same (session_file_figure, conversation_file.hpp:395; save_core's write at session_log.cpp:779); the compatibility answer is given with file:line and re-verified here against tag v1.4.3: an OLDER ENGINE STILL OPENS A NEW FILE, both formats (v1.4.3 session_log.cpp open_log checks magic :450, the header hash :451 over bytes 0..55 - which cover reserved[0], version :455, hsize, model/config and chunk - no reserved check, so the figure is invisible-but-valid; v1/v2 byte-identical, conversation_file.cpp untouched by the diff); 1.4.3-or-older files open here (their reserved[0] is 0: the figure absent, the no-figure course applies), pinned by tests (3a)/(3b) |
+| 2. session_file_followable uses the figure; a file without it: followed on a part taken only when that is still safe to know, if it cannot be told, not followed; the cost for 1.4.3 files said | done — 253c7894da (the rule) + cee1886315 (the writer's extension gates, F1's second face); session_dir.hpp:139-147: a part taken is followed when it reaches max(SavedConversation::reply_start, session_last_reply_start), a file carrying no figure (:143) is not followed on a part taken; the cost for a 1.4.3 file is said (REPORT:80-85: one whole save on a file of its own, then the next v3 save writes the figure and the file is followed) |
+| 3. The pin rule for the recorded checkpoints stays as it is (conversation_file_test.cpp:455-459 unchanged) | done — conversation_file_test.cpp has an empty diff against the base; :455-459 (the pinned-prefix check) intact; the golden passes: re-run here conversation_file_test 293 checks rc 0 |
+| 4. Tests: a pinned conversation and a second chat over the same pinned opening (the first one's file untouched, whole, still opens; the pinned chat itself coming back with its tail gone; an old file); correct the REPORT's "no such window" line | done — 6398e6dbb3: the return-save3-144 block in turn_save_test.cpp:1202, four cases, 34 checks (the second chat refused and given its own file, A's file byte for byte as before, whole and still opens; the figure is the line 2900/2899; the tail-gone owner lands replacing the last reply alone; the old v1 and the hand-patched old v3 with reserved[0] zeroed and the hash recomputed); REPORT-return-save2-144.md:173's "The QFN side has no such window" corrected in place (c232428193); re-run here: turn_save_test 352 checks rc 0 |
+| 5. git rm BLOCKED.md; REPORT-return-save3-144.md | done — c232428193; BLOCKED.md absent from HEAD (the reference copy under ref/ untouched); REPORT-return-save3-144.md committed |
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified - the plans/ tree does not exist in
-this worktree); ref/RULES.md 1.4.1 + 12-28 and D-069 checked instead - D-069 clean (no decision by a card's
-product name; the P40 mentions are measurement provenance), RULES.md:7's switch tension routed (F2), 12-28's
-cleanup honoured (both runs left TMPDIR empty; check_tests_leave_nothing rc 0).
+No PLAN-UPDATE or RCA file is named by the plan; ref/RULES.md binds (checked below).
 
-## What I ran (CPU only, one at a time; no GPU of any kind - no card test, no engine, no nvidia-smi/rocm-smi; the top-level CUDA configure never saw a card - its native detection found none and I named -DCMAKE_CUDA_ARCHITECTURES=75)
+## What was verified beyond the report's own claims
 
-- **turn_save_test** (the plan's QFN module; built via the engines/qfn CMake target with
-  SAGUARO_BUILD_CONVERSATION_TESTS=ON, scratch/review-2-144/qfn-test-build, -j6 nice -n 10; TMPDIR inside the
-  worktree): **318 checks passed**, rc 0 - the report's figure, the new follow-rule cases among them.
-- **store_test** (the plan's host module; built via the top-level CMake target, -j6 nice -n 10): **ok**, rc 0 -
-  the report's figure, the follow_rule cases among them (the 625-token hole save, the two forked files, the 1825
-  tail-gone read-back in the log).
-- **HIP** (the branch's one-time configure reused as-is - scratch/hip-syntax/configure/compile_commands.json, 757
-  entries, rocm-7.1-syntax + llama.cpp-3cf03257 at gfx1201; no re-configure, no sweep - the integration runs the
-  sweep once): `-fsyntax-only` through the database's own commands (tools/hip_syntax_check.py's entry_command) on
-  the branch's changed files that have an entry: **engines/qfn/src/program/generate.cpp rc 0**,
-  **runtime/sched/src/host_loop.cpp rc 0** (driver: scratch/review-2-144/hip_changed.py). No HIP part, said:
-  session_dir.hpp and store.hpp are headers (inline functions and comments), covered through the two .cpp files
-  that include them (generate.cpp:86, host_loop.cpp:22); turn_save_test.cpp and store_test.cpp are CPU-only tests
-  with no compile entry in the database.
-- **CUDA** (-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc, only the targets the change touches, -j6 nice
-  -n 10): (a) engines/qfn standalone (the branch's scratch/step1/cuda-build configure, sm_75, SAGUARO_ENABLE_CUDA=
-  ON, GGML at the 3cf03257 pin): the changed target's changed object `CMakeFiles/strata.dir/src/program/generate.
-  cpp.o` removed and rebuilt fresh under the build's own flags: **rc 0, 0 warnings**. (b) The top-level CUDA
-  configure (scratch/review-2-144/top-cuda-build, MAYA_ENABLE_CUDA=ON, arch 75) building the changed target
-  `saguaro_host` (host_loop.cpp's library, CMakeLists.txt:3925-3930): **rc 0**; host_loop.cpp itself compiled with
-  **no warnings**; the two warnings in the log are in untouched files (store.cpp:1441 points_fit's unused
-  parameter - last touched by 9576d2f555, pre-existing; engine_server.cpp:52). The change is host .cpp code (a
-  condition, a guard and comments - no device code, no new symbol); the .cu kernel objects of strata are unchanged
-  and independent. The full saguaro-qfn rebuild and the card's own arch remain card test 4 below - stated, not a
-  deferral of anything owed here.
-- **check_env_ban.py**: rc 0 (3204 reads, all allowlisted, 2350 pairs - the report's figure). **gen_env_switch_
-  table.py --check**: rc 0. **check_tests_leave_nothing.py**: rc 0 (16 clean, 0 bad).
-- **tools/review_lint.py**: OK on this file (run before committing).
+- The v1.4.3 citations checked against tag v1.4.3, not taken on trust: v1.4.3 session_log.cpp's open_log (magic,
+  hash over 0..55, version, hsize, model/config, chunk - no reserved check) and v1.4.3 conversation_file.cpp's
+  `r0 || r1` refusals at :1536/:1712 ("invalid header fields" - the reason the figure rides v3 alone); the current
+  conversation_file.cpp still holds both refusals (:1536, :1712) and is untouched by the diff, so an old file with
+  reserved 0 opens and a figure could never ride v1/v2.
+- Every file:line the REPORT cites spot-verified at its line (session_log.cpp:418/:465/:779/:1075/:1111,
+  conversation_cache.hpp:271, conversation_file.hpp:354/:367/:387/:395, session_dir.hpp:139/:143,
+  session_dir.cpp:66/:85/:100/:590/:769, generate.cpp:2243/:2265, serve/qfn_engine.py:2425-2431).
+- Locks, threads, stdout: shared_start (session_dir.cpp:66), extension_safe (:85) and peek_of (:100) are pure
+  functions called under the writer thread's own lock (writer_loop's park gate, turn_write's fresh-track gate); no
+  nested acquire of a non-reentrant lock, no new thread, no new stdout line (no say() added by the diff). The delta
+  (followed-track) branch carries no new gate by design - the admission (session_file_followable at the fetch,
+  generate.cpp:10810) already applied the rule to the image read from the file.
+- The extension gates consult only v3 index entries (`entries_[i].log`), so v1/v2 files (which never carry the
+  figure) are never extended; a just-written file's index peek carries the same figure the header will hold
+  (peek_of through session_file_figure, the one rule save_core's header write uses), and a re-indexed file reads it
+  from the header (session_log_peek:1111); session_file_peek leaves figure 0 for v1/v2.
+- The tests exercise the change at the folder level: the block drives the real SessionDir/write_turn/session_log_capture
+  path (header write, read-back, both gates, the old-file courses). Additive only - no existing check changed, no
+  assertion weakened; the two FAIL logs under scratch/return-save3-144/ (turn_save_test_step4/4b) are the coder's
+  pre-final iterations, the committed test passes (re-run here).
+- Generated file: serve/qfn_engine.py is not in the diff (the preamble test exercises its existing line).
+- No secrets, no paths outside the repo in the diff; D-069 clean (the six P40 mentions are measurement provenance
+  and test labels, no decision by a card's product name).
+- Behaviour where the change does not bite is unchanged: a whole-taking chat, and the same conversation's own
+  continuation (the file's live IS the shared start - extension_safe's first course, session_dir.cpp:87), take the
+  same paths as before; the deliberate behaviour change (a no-figure file not followed on a part taken) is plan
+  item 2's ask. There is no OFF state - see R1.
 
-## Card tests for the manager (ordered; none run here - no GPU on this host; the REPORT's four, restated)
+## Findings
 
-1. **QFN, the plan's case**: a ~59K chat returns after a restart with the client leaving the last answer's
-   thinking out. The first turn save after the return is a delta on the SAME file - the file carries a checkpoint
-   at the last reply's start (its deepest recorded checkpoint; with SAGUARO_CKPT_SPREAD off the file carries the
-   deepest + floor, the deepest being the save's prompt-end checkpoint - see F1 for the pin-truncated exception).
-   The `turn save (slot N)` line shows most MiB "already in its file", few "written"; SAGUARO_TURN_SAVE_VERIFY=1
-   reports no differing chunk. Time the first save against the 686/709 ms baseline.
-2. **QFN, the refusal**: an agent helper sharing the file's opening (a truly other conversation) - it gets a file
-   of its own (its first turn save a whole capture on a new file), A's file byte for byte as before, A comes back
-   whole. (Before this branch the helper took A's file over - f352499b99's trade.)
-3. **Model host, the tail-gone return and the second chat**: a chat returns, rolls back to its reply-start
-   checkpoint and goes on - the first save is a delta on the same file (`[host] conv: ... saved: X of Y MB` with X
-   small, VERIFY reports no differing piece). Then a second chat opened from the first's file (a different hint,
-   point_every on or off) - it forks: its save goes to a new file, the first chat's file untouched, the first chat
-   comes back whole.
-4. **The builds**: the full saguaro-qfn CUDA rebuild (sm_75 and the card's arch), the top-level build carrying
-   the host_loop change (the review built `saguaro_host` here, rc 0 - the full integration build remains), the
-   integration's one 668/757-file HIP sweep, then the 1.4.0 card soak.
+### Routed to the manager (not FIX-FIRST)
 
-(If the manager takes F1's option (b) - record the reply start in pin-truncated files - a card test for it
-follows with that change, not with this one.)
+- **R1 - no dedicated switch (ref/RULES.md:7).** The change rides the session-dir save path with no new
+  SAGUARO_* read (check_env_ban: 3204 reads, all allowlisted; gen_env_switch_table --check rc 0). Routed as save2's
+  was and as c648f3bfb1 set the precedent - the plan directs the change and carries no switch item; the manager's
+  call (REPORT:201-205 states it).
+- **R2 - the figure is stale on a pin-cut file extended past its creation (the REPORT's own residual, REPORT:188-196).**
+  The header is written at file creation only; for a pin-cut file the owner's continuation saves grow it, and a chat
+  sharing an opening t in [R_0, R_now) passes the writer's extension gate and its save lands, replacing [t, live) -
+  more than the last reply alone. The window is strictly narrower than save2's [pin, R_now) (everything below R_0 is
+  refused now - test (1) pins it), and the admission still refuses such a chat outright; closing it entirely would
+  need the figure per commit, a format revision beyond this plan's "small figure of its own". Accepted scope, stated.
 
-## Review process
+### Nits
 
-Read-only on the code: REVIEW-RESULT.md and BLOCKED.md the only files written and committed (named-path adds
-past the exclude, the branch's way); no code edited. Worktree-contained: scratch/review-2-144/ for my driver,
-logs, builds and TMPDIR (the branch's own scratch/hip-syntax configure database and scratch/step1/cuda-build
-CUDA configure reused as-is); relative paths only; no cd, no git stash, no pkill -f/pgrep -f; no sub-agents; the
-plan's test modules run one at a time; no Co-Authored-By/Claude-Session/Assisted-by lines; no git add -A;
-nothing pushed (the manager's job).
+- **N1 - dead loop structure, session_dir.cpp:76-77.** shared_start's second check is a `for` whose body returns -1
+  on its first pass - equivalent to the `if` it spells. Harmless; read as a style note only.
+
+### Observations
+
+- **O1 - the capture site is exercised only on a card.** generate.cpp:2243/:2265 (the answer from the whole chain,
+  set on the image after the snapshot) has no unit test of its own: the turn_save_test block sets
+  SavedConversation::reply_start by hand (turn_save_test.cpp:1227). The mechanism it feeds IS unit-tested
+  (session_reply_start_of through session_last_reply_start, turn_save_test.cpp:1258) and the folder-level
+  write/read/gates end-to-end; the card test 1 (the header hexdump on a real pin flow) is the capture site's proof.
+- **O2 - the REPORT/REVIEW-RESULT commit pattern vs ref/RULES.md:14** is the branch's standing way (the plan's item 5
+  itself requires the REPORT commit; named-path -f past the git-dir exclude); the manager already owns it from the
+  save reviews.
+
+## Card tests for the manager (ordered; none run here - no GPU on this host, and no GPU command was run)
+
+1. **QFN, the pin flow**: a client sends its own `"strata_prefix": {"tokens": N}`; the conversation turn-saves; the
+   file's header figure (reserved[0], bytes 40..47 little endian) holds the last reply's start, NOT the pin (hexdump
+   or a debug read of the image's reply_start). A second chat over the same pinned opening gets a file of its own;
+   A's file is byte for byte as before, whole and still opens; A comes back whole.
+2. **QFN, the pinned chat's own tail-gone return** (the P40 shape on a pin file): the first save after the return
+   lands on the SAME file (the `turn save (slot N)` line shows most MiB "already in its file") and replaces the last
+   reply alone; SAGUARO_TURN_SAVE_VERIFY=1 reports no differing chunk.
+3. **QFN, an old file** (written before the upgrade, reserved[0] = 0): a part-taking chat is not followed (its first
+   save is whole on a new file - one whole save - and the NEW file carries the figure, so a further return is
+   followed); a whole-taking chat is; the old file still opens.
+4. **The builds**: the full saguaro-qfn CUDA rebuild (sm_75 and the card's arch), the integration's one 757-file HIP
+   sweep, then the 1.4.0 card soak.
+
+## Checks re-run here (CPU only, one at a time; TMPDIR inside the worktree; logs under scratch/review-save3-144/)
+
+- **HIP** -fsyntax-only through the branch's one-time configure's own 757-entry compile database (the prescribed
+  `tools/hip_syntax_check.py --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257
+  --arch gfx1201` configure; its full sweep not re-run - the integration runs it once), the branch's changed files
+  only: engines/qfn/src/program/generate.cpp **rc 0**, engines/qfn/src/core/session_log.cpp **rc 0**,
+  engines/qfn/src/core/session_dir.cpp **rc 0** (scratch/review-save3-144/hip_driver.py). No HIP part, said:
+  turn_save_test.cpp (a CPU test - no entry in the database); the changed headers (conversation_cache.hpp,
+  conversation_file.hpp, session_dir.hpp - no entries of their own) ride the three sources above, which include
+  them; conversation_file.cpp's own compatibility with them is proven by conversation_file_test (293 checks).
+- **CUDA**: engines/qfn standalone (the branch's own configure re-used - nvcc 13.1 at
+  /usr/local/cuda-13.1/bin/nvcc, sm_75, -DSAGUARO_ENABLE_CUDA=ON, -DSAGUARO_GGML_DIR at the 3cf03257 pin - with the
+  test targets enabled), the changed targets' changed objects removed and rebuilt fresh, -j6 nice -n 10:
+  CMakeFiles/strata.dir/src/program/generate.cpp.o, CMakeFiles/strata_engine.dir/src/core/session_log.cpp.o,
+  CMakeFiles/strata_engine.dir/src/core/session_dir.cpp.o - **rc 0, no warnings**
+  (scratch/review-save3-144/cuda-build.log); turn_save_test and conversation_file_test built fresh from the same
+  configure (conversation_file.cpp compiled against the changed headers). The .cu objects are untouched by the diff
+  and independent (no .cu includes the changed sources); the full rebuild is card test 4.
+- **turn_save_test**: 352 checks passed, rc 0 (the 34 new return-save3-144 checks included).
+- **conversation_file_test**: 293 checks passed, rc 0 (the golden and the pin rule unchanged).
+- **serve.test_server**: 254 tests OK (the preamble test passes).
+- review_lint OK (this file); check_env_ban: 3204 reads, all in the allowlist; gen_env_switch_table --check rc 0.
+
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md 1.4.1 + 12-28 and D-069
+checked instead.
