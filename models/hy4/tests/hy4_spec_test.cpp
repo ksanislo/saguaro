@@ -810,7 +810,12 @@ int main() {
     for (const char* bad : {"other.gguf", "odd", "missing"}) {
         sm::ModelConfig b = cfg;
         b.pack = (dir / bad).string();
-        CHECK(hf::describe_config(b).state.empty() && !hf::describe_config(b).placement);
+        const sm::ModelSpec bs = hf::describe_config(b);
+        CHECK(bs.state.empty());
+        // the load's own words ride the placement's note (layout "none", no card), so the host reports the
+        // error and not "reports no placement" (issue #65, #67)
+        CHECK(bs.placement && bs.placement->layout == "none" && bs.placement->devices.empty() &&
+              !bs.placement->notes.empty() && bs.placement->notes.front().find("hy4:") != std::string::npos);
         CHECK(refuses(b, "hy4: "));
     }
     ::unsetenv("SAGUARO_HY4_HOST");

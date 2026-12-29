@@ -424,6 +424,119 @@ class Refusals(unittest.TestCase):
         self.assertIn("dflash.vocab_size", r.stderr)
 
 
+class VocabFromTokenList(unittest.TestCase):
+    """issue #65: the published files split on the vocab_size key - Meta's INT4 carries it, unsloth's UD and
+    ggml-org's conversions do not.  Without it the trunk's vocab is the token list's length (QFN's source:
+    engines/qfn's n_vocab is "the length of tokenizer.ggml.tokens"; the drafter's path above takes its vocab
+    from the selector tensors the same way).  Every offered file carries the token list."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = pathlib.Path(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _meta_no_vocab(self):
+        return [x for x in real_glimmer_meta() if x[0] != "muse-glimmer.vocab_size"]
+
+    def test_token_list_length_is_the_vocab(self):
+        meta = self._meta_no_vocab()
+        meta.append(("tokenizer.ggml.tokens", [f"t{i}" for i in range(V)], "array:string"))
+        p = self.d / "trunk-novocab.gguf"
+        write_synth_gguf(p, meta, real_glimmer_tensors())
+        s = describe(p)
+        self.assertEqual(s["model"]["vocab"], V)
+        # (the same numbers as with the key: the derived vocab is the shape check's own)
+        self.assertEqual(s["bytes"]["head"], 756467712)
+        self.assertEqual(s["bytes"]["embedding"], 756467712)
+
+    def test_key_present_stays_strict(self):
+        meta = self._meta_no_vocab()
+        meta.append(("tokenizer.ggml.tokens", [f"t{i}" for i in range(V)], "array:string"))
+        meta.insert(2, ("muse-glimmer.vocab_size", V - 1, "u32"))   # (the key there: it wins, the shape check says so)
+        p = self.d / "trunk-vocab-wrong.gguf"
+        write_synth_gguf(p, meta, real_glimmer_tensors())
+        r = run_cli(["--describe", str(p)])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("shape", r.stderr)
+
+    def test_neither_key_nor_list_refused(self):
+        p = self.d / "trunk-novocab-nolist.gguf"
+        write_synth_gguf(p, self._meta_no_vocab(), real_glimmer_tensors())
+        r = run_cli(["--describe", str(p)])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("muse-glimmer.vocab_size", r.stderr)
+
+
+class CatalogVerdicts(unittest.TestCase):
+    """glimmer-files-144 step 6: all_quants.json's "runs" is what the loader takes and nothing more - the
+    runtime deciding, not the list, the principle tools/glimmer/supported.py states.  Every entry's own weight
+    types (its "types" summary, read from that file's GGUF header by HTTP range) are laid over the real geometry
+    as a fake GGUF and loaded through glimmer_describe: the loader takes a file exactly where the catalog says it
+    runs and refuses it - one line naming tensor and type - where it says it does not.  The verdict is the
+    loader's own type gate (models/glimmer/loader/gguf_loader.hpp's unsupported_type_line), the gate each entry's
+    "gate" names."""
+
+    @classmethod
+    def setUpClass(cls):
+        if DESCRIBE_BIN is None:
+            raise unittest.SkipTest("glimmer_describe not passed in (--describe-bin)")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = pathlib.Path(cls.tmp.name)
+        # name -> ggml id from the tree's own table, the one glimmer_describe gates on.  The single type the
+        # table does not name - IQ1_M, a block geometry it reports as "?" at id 29 - the catalog still calls by
+        # its ggml name, so that id is pinned here; every other name the catalog uses the table gives us.
+        from glimmer import supported
+        cls.name_to_id = {n: i for i, n in supported.type_names().items()}
+        cls.name_to_id["IQ1_M"] = 29
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _type_ids(self, types, key):
+        ids = []
+        for group in (types or {}).values():
+            for t in (group or []):
+                self.assertIn(t, self.name_to_id,
+                              f"{key}: the catalog names type {t!r} and the tree has no id for it")
+                if self.name_to_id[t] not in ids:
+                    ids.append(self.name_to_id[t])
+        self.assertTrue(ids, f"{key}: the entry summarises no weight types")
+        return ids
+
+    def test_every_entry_runs_exactly_where_the_loader_takes_it(self):
+        cat = json.loads((pathlib.Path(__file__).resolve().parent / "all_quants.json").read_text(encoding="utf-8"))
+        quants = cat.get("quants") or {}
+        self.assertTrue(quants, "the glimmer catalog lists no files")
+        for key, e in sorted(quants.items()):
+            with self.subTest(entry=key):
+                # the entry's types cycled over the matmul tensors, so every one of them is in the header; the
+                # verdict turns on the set of types the file carries, not on which tensor carries which
+                ids = self._type_ids(e.get("types"), key)
+                state = {"i": 0}
+
+                def type_of(name, ids=ids, state=state):
+                    t = ids[state["i"] % len(ids)]
+                    state["i"] += 1
+                    return t
+
+                p = write_pack(self.d, name="cat-" + key.replace("/", "_").replace(":", "_"), type_of=type_of)
+                r = run_cli(["--describe", str(p)])
+                takes = (r.returncode == 0)
+                runs = e.get("runs") or {}
+                for b in ("cuda", "hip"):
+                    self.assertEqual(takes, runs.get(b) == "yes",
+                                     f"{key}: the loader {'takes' if takes else 'refuses'} it but runs.{b} is "
+                                     f"{runs.get(b)!r}")
+                if not takes:
+                    self.assertIn("is not a type we run", r.stderr,
+                                  f"{key}: the loader refuses it, but not by the type gate")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--describe-bin", default=None)

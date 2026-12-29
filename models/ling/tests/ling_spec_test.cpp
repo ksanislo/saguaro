@@ -514,6 +514,18 @@ int main() {
     };
     CHECK(throws(model("llama"), "not a bailingmoe3"));
     CHECK(throws(model("bailingmoe3", false), "no routed experts in block 3"));
+    // describe() over a header this family will not read: the empty shape with the load's own words as the
+    // placement's note, so the host reports the error and not "reports no placement" (issue #65, #67)
+    {
+        const std::string badp = (dir / "bad-arch.gguf").string();
+        model("llama").write(badp);
+        sm::ModelConfig bcfg;
+        bcfg.pack = badp, bcfg.devices = {0};
+        const sm::ModelSpec bs = lg::describe_config(bcfg);
+        CHECK(bs.placement.has_value() && bs.placement->layout == "none");
+        CHECK(bs.placement.has_value() && !bs.placement->notes.empty() && has(bs.placement->notes[0], "ling:") &&
+              has(bs.placement->notes[0], "not a bailingmoe3"));
+    }
     if (std::getenv("LING_KEEP")) std::printf("%s\n", pack.c_str());
     else fs::remove_all(dir);
     std::printf("ling_spec_test: %d checks, %d failed\n", checks, failures);

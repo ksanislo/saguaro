@@ -537,11 +537,16 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
 inline ModelSpec describe_config(const ModelConfig& cfg) {
     Geometry g;
     std::string err;
+    bool ok = false;
     try {
-        if (!read_geometry(cfg.pack, g, err)) return empty_spec();
-        g.set_chunk(auto_chunk(cfg.read_chunk, g, cfg));
-    } catch (const std::exception&) {
-        return empty_spec();
+        ok = read_geometry(cfg.pack, g, err);
+        if (ok) g.set_chunk(auto_chunk(cfg.read_chunk, g, cfg));
+    } catch (const std::exception& e) {
+        err = e.what();
+        ok = false;
+    }
+    if (!ok) {
+        return refused_spec(empty_spec(), "ik2: " + err);
     }
     return describe(g, cfg);
 }

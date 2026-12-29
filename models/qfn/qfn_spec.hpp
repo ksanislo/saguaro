@@ -494,10 +494,15 @@ inline sm::Placement place_split(const sm::ModelConfig& cfg, const Geometry& geo
 inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
     Geometry geo;
     std::string err;
+    bool ok = false;
     try {
-        if (!read_geometry(cfg.pack, geo, err)) return empty_spec();
-    } catch (const std::exception&) {
-        return empty_spec();
+        ok = read_geometry(cfg.pack, geo, err);
+    } catch (const std::exception& e) {
+        err = e.what();
+        ok = false;
+    }
+    if (!ok) {
+        return sm::refused_spec(empty_spec(), "qfn: " + err);
     }
     // (the K/V window below the context: ours is the streaming one, not the store's)
     const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : geo.trained_context;

@@ -176,6 +176,50 @@ static void test_widen() {
     CHECK(in_range > 0, "the random sweep found no exactly-representable value");
 }
 
+// ---- 2b. the Q8_0 widening (issue #65's drafter conv weights): the linear kernels' own dequant, block
+// by block - 32 elements as an fp16 scale then 32 int8 codes.  The scales here are exact in fp16, so the
+// reference is the codes times the scale, worked by hand; an 8-bit code over a power-of-two (or 1.5/2.5)
+// scale is exact in f32, so the comparison is bitwise.
+static void test_widen_q8_0() {
+    const float scales[] = {1.0f, 0.5f, 2.0f, 0.25f, 4.0f, 0.125f};
+    for (const float s : scales) {
+        const uint16_t sb = maya::kernels::f16_from_f32(s);
+        std::vector<uint8_t> block(34, 0);
+        std::memcpy(block.data(), &sb, 2);
+        std::vector<int8_t> codes(32);
+        for (int j = 0; j < 32; ++j) {
+            const int c = (j % 4 == 0) ? -128 : (j % 4 == 1 ? 127 : (j % 4 == 2 ? 0 : j - 16));
+            codes[(size_t) j] = (int8_t) c;
+            block[(size_t) 2 + (size_t) j] = (uint8_t) codes[(size_t) j];
+        }
+        std::vector<float> got(32);
+        df2_widen_q8_0(block.data(), got.data(), 32);
+        for (int j = 0; j < 32; ++j) {
+            const float want = (float) codes[(size_t) j] * s;
+            CHECK(got[(size_t) j] == want, "widen q8_0 scale %g code %d: got %g want %g", s,
+                  (int) codes[(size_t) j], got[(size_t) j], want);
+        }
+    }
+    // the stride: 34 bytes per 32-element block, and the last block read whole (five blocks here)
+    const int64_t nb = 5;
+    const float es[] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f};   // exact in fp16
+    std::vector<uint8_t> t((size_t) nb * 34, 0);
+    std::vector<float> want((size_t) nb * 32);
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint16_t sb = maya::kernels::f16_from_f32(es[b]);
+        std::memcpy(t.data() + (size_t) b * 34, &sb, 2);
+        for (int j = 0; j < 32; ++j) {
+            const int8_t c = (int8_t) (((int) (b * 37 + j * 13)) % 255 - 127);   // -127..127
+            t[(size_t) b * 34 + 2 + (size_t) j] = (uint8_t) c;
+            want[(size_t) b * 32 + (size_t) j] = (float) c * es[b];
+        }
+    }
+    std::vector<float> got((size_t) nb * 32);
+    df2_widen_q8_0(t.data(), got.data(), (int64_t) want.size());
+    for (size_t i = 0; i < got.size(); ++i)
+        CHECK(got[i] == want[i], "widen q8_0 stride at %zu: got %g want %g", i, got[i], want[i]);
+}
+
 // ---- 3. the convolution: the header's contract, written plainly, taps outside, residual optional
 static void test_conv() {
     const int64_t H = 8, group = 4, kernel = 2, rows = 3;
@@ -698,6 +742,7 @@ static void test_class() {
 int main() {
     test_gate();
     test_widen();
+    test_widen_q8_0();
     test_conv();
     test_rope_table();
     test_norm_rope();

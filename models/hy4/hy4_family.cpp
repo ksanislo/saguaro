@@ -44,7 +44,7 @@ ModelSpec describe_config(const ModelConfig& cfg) {
     std::string err;
     if (!read_geometry(cfg.pack, geo, err)) {
         std::fprintf(stderr, "hy4: %s\n", err.c_str());
-        return empty_spec();
+        return refused_spec(empty_spec(), "hy4: " + err);
     }
     return describe(geo, cfg);
 }

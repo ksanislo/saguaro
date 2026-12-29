@@ -122,12 +122,15 @@ inline int64_t dflash2_conv_stride(const DFlash2Geometry& g) {
 /// check), the GQA ratio and the ring - returning the first reason it is not supported.
 bool dflash2_gate_ok(const DFlash2Geometry& g, std::string& why);
 
-// ---- the load-time widening of the BF16 conv / selector weights (the plan's load rule)
+// ---- the load-time widening of the drafter's non-F32 conv / selector / codebook weights (the plan's
+// load rule; the Q8_0 case is issue #65)
 
 /// BF16 -> F32, exact (the CPU backend's and the sm_60/61 card's form).
 void df2_widen_bf16(const uint16_t* src, float* dst, int64_t n);
 /// BF16 -> FP16, out-of-range values clamped to +/-65504 (the sm_70+ card's form; exact in range).
 void df2_widen_bf16_fp16(const uint16_t* src, uint16_t* dst, int64_t n);
+/// Q8_0 -> F32, through the linear kernels' own dequant (the drafter's Q8_0 conv weights, issue #65).
+void df2_widen_q8_0(const uint8_t* src, float* dst, int64_t n);
 
 // ---- the drafter's kernels.  One API per entry, the CPU backend (df2_* in dflash2_cpu.cpp) or the
 // CUDA / HIP single source (dflash2.cu) per build; both run the same body (dflash2_body.inc).

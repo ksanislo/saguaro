@@ -454,6 +454,11 @@ static void registry() {
     cfg.pack = "/nonexistent.gguf";
     const sm::ModelSpec s3 = fam->describe(cfg);
     CHECK(s3.info.family == "nemochonk" && s3.state.empty(), "the empty spec");
+    // the load's own words ride the placement's note, so the host reports the error and not
+    // "reports no placement" (issue #65, #67)
+    CHECK(s3.placement && s3.placement->layout == "none" && !s3.placement->notes.empty() &&
+              s3.placement->notes[0].find("nemochonk:") != std::string::npos,
+          "the load's error rides the placement's note, not 'reports no placement'");
     auto bad = fam->factory(cfg);
     const sm::Status st = bad->bind({});
     CHECK(!st.ok && !st.message.empty(), "bind on a missing pack names the error");
