@@ -42,7 +42,8 @@ they do not all fit beside the state at the full context (`Config.keep`, from `h
 `HostExperts` (ik2_experts.hpp) loads every expert into the RAM store in layer order, so a layer's experts lie at one
 stride, and the engine pins them and fills its cache from there. Too little RAM is refused by name (2 GiB stay free),
 before the card takes any weights where the plan's slots already say that experts go to RAM.
-The state is reserved at the full context from the start; under `SAGUARO_IK2_HOST_GIVE` the pool gives way to chats
+The state grows with the chats and the pool gives way to them (`SAGUARO_IK2_HOST_GIVE`, on unless `0`: then the state is
+reserved at the full context from the start)
 (`hosted_give` / `hosted_take`, unit 3, done) and under `SAGUARO_IK2_HOST_DRIVE` the experts' RAM gives back too - every
 expert is then served through the host and no page of the store is registered, so a give-way never returns a page the
 card reads, and the miss re-reads the pack file (`hosted_give_ram`; ik2-drive-144, done).
@@ -290,7 +291,11 @@ answer depends on it. Where every expert fits beside the full context nothing ch
 it can not go back to the driver. The one-token graphs hold `OffCache` by value (`dc.n`, `dc.data`), and the kernels
 hold the slots' owners on the card (`dc.owner`, `dc.loc`), not `EC.loc`.
 
-**Steps.** Switch `SAGUARO_IK2_HOST_GIVE=1`, off. Each step builds alone.
+**Steps.** Switch `SAGUARO_IK2_HOST_GIVE`: on since 1.4.4 (`0`: off). Each step builds alone.
+
+**Measured** on a Tesla P40 (IQ3_XXS, two chats at once): every expert on the card at the start, 42 tok/s alone, 27 + 27 for two
+short chats. Two chats of 73K and 49K tokens: the experts gave 4.7 GiB as the first grew, both answered from their own text and
+wrote side by side at 17 + 17, none refused, and a short chat after them wrote at 35.
 
 1. `Config` gets `keep_now` (the state at the load's cells) beside `keep`. The choice between "all in VRAM" and the offload
    path keeps using `keep`; only the offload path's cache is sized with `keep_now`.

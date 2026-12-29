@@ -169,8 +169,8 @@ std::function<uint64_t(uint64_t, std::vector<const uint8_t*>&)> g_drive_give;
 std::string g_drive_err;             // (a drive read that failed: the step ends with it, never with wrong numbers)
 cudaEvent_t g_drive_ev = nullptr;    // (the last gone expert's copy: its staging slot is free once it has landed)
 #endif
-// (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE=1, hosted only - the offload tier's pools stand on reclaimable ranges
-//  and give way to the conversations.  OFF until measured on a card (ref/RULES.md); one line at the load says it
+// (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE, hosted only - the offload tier's pools stand on reclaimable ranges
+//  and give way to the conversations.  On unless =0; one line at the load says it
 //  is on.  Declared beyond the HOSTED guard because the pool planning reads it on every build; only the hosted
 //  load ever sets it.)
 bool g_host_give = false;
@@ -13254,18 +13254,18 @@ int main(int argc, char** argv) {
                         "cache path instead)\n");
 #endif
 #ifdef SAGUARO_IK2_HOSTED
-        // (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE=1, hosted only - the offload tier's pools stand on reclaimable
+        // (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE, hosted only - the offload tier's pools stand on reclaimable
         //  ranges and give way to the conversations' growth (hosted_give / hosted_take), and the offload path's
-        //  cache is sized with the state at the load's cells (Config::keep_now).  OFF until measured on a card
-        //  (ref/RULES.md); this is the one line at the load that says it is on.  The conditions below are checked
+        //  cache is sized with the state at the load's cells (Config::keep_now).  On since 1.4.4 (=0: the cache
+        //  leaves room for the full context from the start); this is the one line at the load that says it is on.  The conditions below are checked
         //  again where the pools open and where a give runs - a start that does not run the offload path's
         //  dynamic cache keeps its size and gives no way.)
-        if (const char* v = getenv("SAGUARO_IK2_HOST_GIVE"); v && std::atoi(v) != 0) {
+        if (const char* v = getenv("SAGUARO_IK2_HOST_GIVE"); !v || !*v || std::atoi(v) != 0) {
             g_host_give = true;
-            if (!g_off_want || !g_off_dynamic)
-                maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_GIVE is on, but this start does not run the offload "
+            if (!g_off_want || !g_off_dynamic) {
+                if (v && *v) maya::platform::protocol_printf("NOTE saguaro ik2: SAGUARO_IK2_HOST_GIVE is on, but this start does not run the offload "
                             "path's dynamic cache - the expert tier keeps its size and gives no way\n");
-            else
+            } else
                 maya::platform::protocol_printf("SAGUARO_IK2_HOST_GIVE is on: the offload tier's pools stand on reclaimable ranges; the "
                             "cache is sized with the state at the load's cells and gives way as the chats grow\n");
         }
