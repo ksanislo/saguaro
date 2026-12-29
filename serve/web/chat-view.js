@@ -6,7 +6,7 @@ import {SPRITE, api, coarse, ctxfmt, esc, fmt, isPhone, modelLabel, timeStr, tok
 import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn, switchingView} from "./server.js";
 import {prioCapped, priorityTag} from "./monitor.js";
-import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters, regenerate,
+import {addFiles, answerFooter, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters, regenerate,
         removeAttachment, scrollDown, send, setChatTurbo, setThinking, stopAnswer, thinkingOf, turboOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
@@ -266,7 +266,7 @@ class Answer extends Component {
     if (!this.base) return;
     const streaming = !!S.busy && S.busy.msg === m;
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show, turboMark(m)].join("|");
+                 m.error, m.meta, m.stopped, m.limit, streaming, last, !!S.busy, P.show, turboMark(m)].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
     const det = this.det;
@@ -302,8 +302,8 @@ class Answer extends Component {
     const label = turboMark(m);
     mark.hidden = !label;
     if (mark.textContent !== label) mark.textContent = label;
-    // (a stop stays in sight; the numbers go behind the info button, a line each)
-    acts.querySelector(".answer__meta").textContent = !streaming && m.stopped ? "Stopped" : "";
+    // (a stop - or a turn the tool-round cap ended (#71) - stays in sight; the numbers go behind the info button)
+    acts.querySelector(".answer__meta").textContent = answerFooter(m, streaming);
     const lines = streaming ? [] : (m.meta || "").split(" · ").filter(Boolean).map((t) => t[0].toUpperCase() + t.slice(1));
     this.infoBtn.hidden = !lines.length;
     if (!lines.length) this.info(false);
