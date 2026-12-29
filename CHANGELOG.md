@@ -14,7 +14,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 ### Saguaro 1.4.4 (draft)
 
 Fixes since 1.4.3-rc1, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
-plus six more models ported to the model host and new settings for Pascal cards - all off by default:
+plus six more models ported to the model host and new settings for Pascal cards - the switches off by default, the
+fixes on:
 
 New:
 
@@ -59,7 +60,7 @@ and bit for bit the same results, thanks to Bg983HjPD992:
 Each of these, with `prefill_mmq_skip`, `sm61_dense_mmq` and `sm61_dense_mmq_skip` and `--vram-elastic`, now says at
 the load what it took or why it did not - `ACTIVE` or the reason - when it is on, and is silent when off.
 
-Three switches, all off until measured:
+Four switches, all off until measured:
 
 - `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
   as `saguaro-qfn` feeds waiting reads with the running ones.
@@ -68,12 +69,24 @@ Three switches, all off until measured:
 - `SAGUARO_READ_STOP_LAYER`: a cancelled long prompt read stops between two layers of its chunk instead of at the
   chunk's end - before, the chunk ran to its end first (4.6 s on two and four Tesla T4s, 3.1 s on an RX 9070 XT;
   `saguaro-qfn` stops in 2.5 s).
+- `SAGUARO_HY4_HOST_JOIN`: Hy4's several chats' rows share one pass over the conversations' memory each, as the other
+  host families run; with its drafter on, the rows run one after the other whichever switch is on.
 
 Faster:
 
 - **Inkling's expert cache fills the card on the model host.** The plan took the largest expert for every cache slot -
   it booked 15.8 GiB for 9.5 GiB of experts on a Tesla P40 and left the rest of the card unused. It sizes the slots by
-  the average expert now, and the cache fills the card.
+  the average expert now, and the cache fills the card. The chats' memory grows with the chats and the cache gives way
+  as it grows, on by default (`SAGUARO_IK2_HOST_GIVE=0` keeps the full context's room free from the start, as before):
+  on a Tesla P40, two chats that grew to 73K and 49K tokens took 4.7 GiB from the experts as the first grew, and both
+  answered from their own text and wrote side by side at 17 tokens/s each.
+- **Ling's memory plan books what Ling uses.** The plan priced every cache slot at the largest expert and asked the
+  room for every expert up front, so on a Tesla P40 it booked 18.00 GiB of expert cache where the engine took 12.65,
+  and left the chats 0.49 GiB of RAM where 14 were free. It books the experts' real sizes and count now, and the room
+  it measures free on the card: the plan's line and the engine's meet, and the chats get the room that is left.
+- **A short prompt that arrives during a long read is read first**, on every engine on the model host: GLM, DeepSeek,
+  Hy4, MiniMax, Inkling, Glimmer and NemoChonk as Ling and Qwen did. Before, it waited for the whole read; the long
+  read's own tokens are the same.
 - **Qwen on the model host honours the config's `--spec`.** Before, every machine drafted 3 for a chat alone whatever
   the config said. The setup's 3 leaves room for three drafts, as in 1.4.3, and the step takes fewer when they do not
   pay (on a Tesla P40 with a chat alone: 5-10 % slower without it; on T4 pairs: level).
@@ -90,6 +103,12 @@ The model host's ported models, measured against their old engines on Tesla T4s:
 
 Fixed:
 
+- **The server waits for a model host that shows life.** A wide prompt read off a slow drive runs for minutes inside
+  one call; before, a request that arrived during it waited a fixed 120 s and then ended the host however alive it
+  was, and the model loaded again. The wait now keeps going while the host shows a frame of the read or disk or CPU
+  work, says so to the client while it waits, and ends only a host that shows no sign of life at all.
+- **A DeepSeek, MiniMax or Hy4 pack finds its model files beside it when the folder was moved**, as GLM's pack always
+  did: the shards are taken from the pack's own folder by name and size when the path the pack was made with is stale.
 - **Inkling and Ling with experts outside the card's memory: a few experts could be wrong, without an error**
   (up to 39 of 2,289 with Inkling, 106 of 6,641 with Ling in our checks; 1.3.12 to 1.4.3). Fixed.
 - **Inkling with pictures starts again:** once the picture reader's memory had been measured, the server passed the
@@ -106,9 +125,11 @@ Fixed:
   cut at 0.95, a `min_p` above 1 is limited to 1, and a `penalty_last_n` outside 0 to 4,096 is limited to those
   values; a `penalty_last_n` of -1 - the whole context - now counts over the whole context instead of the last 64
   tokens. The same request answered differently on the two engines; it no longer does.
-- **Qwen on the model host no longer reads the last answer again on the next turn.** Its driver remembers the tokens
-  of a finished answer, as `saguaro-qfn`'s does, so a client that sends the reply back without its thinking goes on
-  where the chat stands; 1.4.3 on Linux read every last answer again.
+- **The model host's next turn no longer reads the last answer again** - Qwen, Ling, Inkling, GLM, MiniMax,
+  NemoChonk and Glimmer. The driver remembers the tokens of a finished answer, as `saguaro-qfn`'s does, so a client
+  that sends the reply back without its thinking goes on where the chat stands; 1.4.3 on Linux read every last answer
+  again. On a Tesla P40 a follow-up turn reads 22 to 26 tokens where 1.4.3 read 75 to 128. DeepSeek and Hy4 stay as
+  they were: without tools their templates drop earlier thinking.
 - A refused picture file now reaches the page like every refusal, and a host that ends before its hello says why
   there. A video sent to a model without its picture file is told that, not that pictures work.
 - The picture readers: with `--gpu` and no GPU device, one plain line says pictures are read on the CPU instead of
@@ -125,6 +146,13 @@ Fixed:
 
 The model host's saved chats:
 
+- **The session folder's size limit holds from the start.** A folder over `--session-dir-gib`, or on a disk under its
+  reserve, now sheds its old files at the start - the write's own order, one line with the count and the GiB freed -
+  instead of staying over until the first save runs the room check.
+- The line that leaves a saved chat no longer says "0 tokens" for one that holds a file: it gives the file's size and
+  says the chat holds no tokens of its own.
+- A re-setup keeps the session folder's size limit the config before carries; before, every setup wrote `auto` back
+  over a limit lowered by hand or by an older setup.
 - Two chats with the same beginning no longer save over one file's name; before, one of them could be gone after a
   restart.
 - After you went back to an earlier message in a chat, or stopped before the next save, a restart could bring back
