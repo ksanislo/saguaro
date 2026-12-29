@@ -16,7 +16,10 @@ its VRAM, and be found in under five seconds (the searches may grow with the num
     past 16 the refusal names the cards;
   - the card-over-a-limit refusals of many-cards-145 item 2 (tools/config_values.py check_gpu_cap,
     serve/qfn_engine.py engine_args, saguaro.py choose_gpus): 17 named cards are refused by name, never mapped
-    to card 0.
+    to card 0;
+  - the plan's FIRST TARGET - the 6x Tesla T10 machine (cc 7.5, 16 GB each, host RAM priced at 64, 128 and
+    256 GB; D-069: decided by compute capability and VRAM, never by the name): FirstTarget pins every family's
+    answer on exactly that box.
 
 The C++ planners (the engines' own split_search and the hosts' placements) need a GPU; the GPU tests they join are
 listed in REPORT-many-cards-145.md for the volunteers.  The two Qwens' setup cap of four (qfn.py MAX_GROUP) is
@@ -339,6 +342,59 @@ class QwenCap(unittest.TestCase):
                 self.assertIn("up to 16 GPUs", out.getvalue())
                 self.assertIn("planned but not measured by us", out.getvalue())
                 self.assertIn("GPU 16", out.getvalue())
+
+
+class FirstTarget(unittest.TestCase):
+    """The plan's FIRST TARGET (PLAN-many-cards-145.md, the 6x Tesla T10 machine): a user has six Tesla T10s -
+    compute capability 7.5, 16 GB each, no peer copies assumed - and host RAM unknown, so the plan is priced at
+    64, 128 and 256 GB.  D-069: never decide by the name T10 - the cards are named "Tesla T10" here, and every
+    answer below comes from their compute capability and VRAM, as it does in the code (no name is keyed on)."""
+
+    T10 = [{"index": i, "name": "Tesla T10", "vram_gb": 16.0, "arch": "75"} for i in range(6)]
+    RAMS = (64.0, 128.0, 256.0)
+
+    def pick(self, family, **kw):
+        with patch.object(maya, "mem_gb", return_value=(200.0, 190.0)), patch.object(maya, "WIN", False):
+            return [g["index"] for g in maya.choose_gpus(args(**kw), self.T10, maya.QF.MIN_CC, family)]
+
+    def test_qfn_plan_on_the_six_t10s(self):
+        for ram in self.RAMS:
+            with self.subTest(ram=ram):
+                p = QF.plan(self.T10, ram, QWEN4_QUANT)
+                self.assertTrue(p["fits"], f"the 6x T10 layout does not fit at {ram} GB")
+                bounds = [int(b) for b in p["layer_split"].split(",")]
+                line = [0] + bounds + [QF.LAYERS]
+                self.assertEqual(len(bounds), 5, "five bounds for six cards")
+                self.assertTrue(all(line[i] < line[i + 1] for i in range(len(line) - 1)), f"bounds: {line}")
+                self.assertEqual(line[-1], QF.LAYERS, "every layer placed once")
+                for g, need in zip(self.T10, QF.card_min_gib(self.T10)):
+                    self.assertLessEqual(need, float(g["vram_gb"]), "a card is over its VRAM")
+                # (the plan's own note: at 64 GB the experts do not all pin - the layout is slow, not refused;
+                #  at 128 and 256 GB it is the comfortable layout)
+                self.assertEqual(bool(p.get("slow")), ram == 64.0, f"slow at {ram} GB: {p.get('slow')}")
+
+    def test_qwen4_fit_on_the_six_t10s(self):
+        for ram in self.RAMS:
+            with self.subTest(ram=ram):
+                f = Q4F.fit(QWEN4_KEY, QWEN4_QUANT, [16.0] * 6, ram)
+                self.assertTrue(f["runs"], f"the 6x T10 fit does not run at {ram} GB")
+                self.assertLessEqual(f["per_card_gib"], 16.0, "a card is priced over its VRAM")
+
+    def test_ling_and_hy4_on_the_six_t10s(self):
+        lp = LINGF.plan([16.0] * 6, 32768)
+        self.assertTrue(lp["fits_trunk"], "Ling's trunk does not fit the six T10s")
+        ranges = [tuple(g["layers"]) for g in lp["per_gpu"]]
+        self.assertTrue(contiguous(ranges, 42), f"Ling's layers not placed once: {ranges}")
+        lay = HY4F.layout(self.T10, HY4_PLAN)
+        self.assertTrue(lay["fits"], "Hy4 does not fit the six T10s")
+        self.assertEqual(lay["args"], [], "six cards take the engine's own split, not the four-card layout")
+
+    def test_the_pickers_take_all_six(self):
+        """The cap step 4 lifted: both Qwens' pickers take all six T10s (the engine's reach, 16), and QFN's fit
+        agrees - six equal cards, no big-card-alone rule (16 GB is under the 20 GB it would take alone)."""
+        self.assertEqual(len(QF.best_gpus(self.T10)), 6)
+        self.assertEqual(self.pick("qfn"), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(self.pick("qwen4"), [0, 1, 2, 3, 4, 5])
 
 
 class CapRefusals(unittest.TestCase):

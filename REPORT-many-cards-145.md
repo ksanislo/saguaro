@@ -11,6 +11,16 @@ glm_model.hpp:136 (`kMaxParts = 16`), the engines' per-device tables (step 2 rai
 tools/config_values.py:105 (the server's figure, new in this job). A card over a limit is refused by name,
 never mapped to card 0 (step 2).
 
+The plan's FIRST TARGET - a user with 6x Tesla T10 (compute capability 7.5, 16 GB each, no peer copies assumed,
+host RAM unknown, so priced at 64, 128 and 256 GB) - is covered by the table below and pinned by its own tests
+(tools/test_many_cards.py FirstTarget).  D-069: never decide by the name T10 - the cards are named "Tesla T10"
+in those tests and every answer comes from their compute capability and VRAM, as in the code (no name is keyed
+on).  On that machine, from the planners (no GPU run): QFN lays the 48 layers out six ways (split 8,16,24,32,40)
+and fits at 64, 128 and 256 GB - slow at 64 (the experts do not all pin; the layout scales down, never refused),
+the comfortable layout at 128 and 256; Qwen4's 35b-a3b runs with everything on the cards at all three (2.4 GB a
+card); Ling's trunk fits and Hy4 takes the engine's own split (six cards are not the measured four); and both
+Qwens' pickers take all six (step 4's lifted cap - the engine's reach is 16).
+
 ### Summary (what the setup offers -> what the engine and the host accept)
 
 | family | 5 / 6 / 7 equal | 8 equal | 16 equal | 8 = 2 kinds x 4 | the cap that binds today |
@@ -239,7 +249,15 @@ choose_gpus pickers, 4 OK), serve.test_qfn_pool_cores and serve.test_qfn_q36_con
 
 ## 3. Step 3 - the planner tests with 6 and 8 fake cards
 
-New module tools/test_many_cards.py (fake PCs only - no GPU, no engine, no network; 30 tests, all OK, 0.31 s):
+New module tools/test_many_cards.py (fake PCs only - no GPU, no engine, no network; the step 3 planner tests
+below, plus step 4's QwenCap and the plan's first target's FirstTarget - 39 tests in all, all OK, under 0.4 s):
+
+- The plan's FIRST TARGET - the 6x Tesla T10 machine (cc 7.5, 16 GB each, host RAM priced at 64, 128 and 256 GB;
+  D-069: named "Tesla T10", decided by compute capability and VRAM, never by the name): QFN lays the 48 layers
+  out six ways (split 8,16,24,32,40), fits at all three RAMs - slow at 64 (the experts do not all pin, the layout
+  scales down, never refused), comfortable at 128 and 256 - with no card over its VRAM; Qwen4's 35b-a3b runs with
+  everything on the cards at all three; Ling's trunk fits and the 42 layers are placed once; Hy4 takes the
+  engine's own split; both Qwens' pickers take all six (step 4's lifted cap).
 
 - QFN (families/qfn.py): QF.plan over 6, 8 and 16 equal 15 GB sm_75 cards, over 8 = 2 kinds x 4 (4x 24 GB +
   4x 16 GB) and over the uneven 5 and 7: every plan fits, the split's bounds are one per later card,
@@ -298,9 +316,10 @@ glm_model.hpp:136 kMaxParts, the two workspace tables step 2 raised):
   tests below); the pair/group models' uneven layouts were checked in step 3 (Hy4 5 and 7: the engine's own
   split, fits; MM3's and DS4's group shapes are the engines'/setup's own, cited in section 1).
 
-Tests (one at a time, CPU-only): tools.test_many_cards 35 OK - the five new QwenCap tests: both Qwens' pickers
-take 5, 6, 7, 8 and 16 equal cards, --gpus 0,1,2,3,4 is accepted now, 17 cards refused naming GPU 16 and the
-"planned but not measured by us" words; best_gpus/max_cards reach 16 while MAX_GROUP stays 4.  tools.test_setup_qwen4
+Tests (one at a time, CPU-only): tools.test_many_cards 35 OK at this step - the five new QwenCap tests: both Qwens'
+pickers take 5, 6, 7, 8 and 16 equal cards, --gpus 0,1,2,3,4 is accepted now, 17 cards refused naming GPU 16 and the
+"planned but not measured by us" words; best_gpus/max_cards reach 16 while MAX_GROUP stays 4.  (The plan's first
+target's FirstTarget - four more, section 3 - joins the module after this step: 39 in all.)  tools.test_setup_qwen4
 133 OK (its three pins updated: max_cards == MAX_SPLIT, six cards all taken, five named cards accepted and 17
 refused).  tools.test_setup_qfn 241 OK (the "up to 4 GPUs" pin is now "up to 16 GPUs" with the not-measured
 words; five cards accepted).  tools.test_setup_all_gpus 4 OK (the 4-card boxes' answers unchanged).
