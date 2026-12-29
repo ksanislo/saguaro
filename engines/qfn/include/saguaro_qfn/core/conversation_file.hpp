@@ -351,6 +351,10 @@ struct SessionPeek {
     bool cvec = false;
     uint64_t bytes = 0;
     uint32_t version = 0;
+    uint64_t figure = 0;                    // return-save3-144: where the file's last reply starts - the appending
+                                            // file's header figure (session_log's reserved[0]), or for a just-written
+                                            // image session_file_figure's answer; 0: the file does not tell (v1/v2,
+                                            // a v3 written before return-save3-144, or no checkpoint of it)
 };
 // `c`, a checkpoint of the file `p` describes, goes into p.starts when it is a start of its live conversation.
 void session_peek_start(SessionPeek& p, const ConversationCheckpoint& c);
@@ -382,6 +386,16 @@ inline int64_t session_reply_start_of(const std::vector<ConversationCheckpoint>&
 // header, SavedConversation::reply_start) is the sound answer there.
 inline int64_t session_last_reply_start(const SavedConversation& s) {
     return session_reply_start_of(s.checkpoints, s.live.ids, s.live.imgs);
+}
+// The figure a session file's write carries for `s` (return-save3-144): the conversation's own answer
+// (SavedConversation::reply_start, the capture's from its whole chain), else the deepest recorded checkpoint
+// that is a start of it (session_last_reply_start - a park's image holds the whole chain), 0 when neither
+// tells.  The appending file's header (session_log's reserved[0]) and the index's peek (SessionPeek::figure)
+// both carry it.
+inline uint64_t session_file_figure(const SavedConversation& s) {
+    if (s.reply_start > 0) return (uint64_t) s.reply_start;
+    const int64_t at = session_last_reply_start(s);
+    return at > 0 ? (uint64_t) at : 0;
 }
 bool session_file_peek(const std::string& path, const SessionFileIdentity& id, SessionPeek& out, std::string& error);
 // `path` holds a save (.session or .sessionlog: the identity sits at the same place) of `id.retired`.  Header only, so

@@ -775,10 +775,8 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
         // return-save3-144: the figure this file's header carries - what the save answered for the conversation
         // (SavedConversation::reply_start), else the deepest recorded checkpoint that is a start of it
         // (session_last_reply_start; a pin cut makes that the pin, the capture's own answer being the sound one).
-        // 0: the file does not say.
-        uint64_t figure = 0;
-        if (image.reply_start > 0) figure = (uint64_t) image.reply_start;
-        else if (const int64_t at = session_last_reply_start(image); at > 0) figure = (uint64_t) at;
+        // 0: the file does not say.  session_file_figure is the one rule; the index's peek carries the same.
+        const uint64_t figure = session_file_figure(image);
         header_bytes(h, id, chunk, figure);
         if (!pwrite_all(fd, h, kData, 0)) return fail_errno("write error", errno);
     } else if (::ftruncate(fd, (off_t) start) != 0) {   // (what a save that died left past the commit)
@@ -1110,6 +1108,7 @@ bool session_log_peek(const std::string& path, const SessionFileIdentity& id, Se
     if (deepest != SIZE_MAX && !read_ids(deepest_a)) return fail();
     if (floor != SIZE_MAX && !read_ids(floor_a)) return fail();
     out = {};
+    out.figure = o.figure;   // (return-save3-144: the header's figure, for the writer's extension gate)
     out.live.ids = std::move(sk.images[0].live.c.ids);
     out.live.imgs = std::move(sk.images[0].live.c.imgs);
     for (size_t j = 0, a = 6; j < sk.images[0].cks.size(); ++j, a += 6) {
