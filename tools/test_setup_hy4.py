@@ -287,7 +287,7 @@ LOOP
 '''.replace("PARSE_LIST", parse_list).replace("DECLS", decls).replace("LOOP", loop).replace("FLAGS", flags)
         # (the loop is the engine's main() prefix: its locals are the figures main() reads on past the parser,
         #  so the fixture - which stops at the loop - sets them without reading them)
-        run = engine_lines.run_fixture(fixture, includes=(str(ROOT / "src" / "hy4"),),
+        run = engine_lines.run_fixture(fixture, includes=(str(ROOT / "src" / "hy4"), str(ROOT / "src" / "mm3")),
                                        extra_flags=("-std=c++20", "-Wno-unused-but-set-variable"))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         # (and the engine reads SAGUARO_HY4_HOT by its prefixed name - the rename rule, run)
