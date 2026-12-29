@@ -458,9 +458,9 @@ def start_failure_hint(log: str | None, offset: int) -> str:
         return ""
     try:
         with open(log, "rb") as f:
-            f.seek(0, 2)
-            f.seek(min(offset, f.tell()))        # (PLAN-log-size-145: the log may have moved at its cap - read what it holds)
-            text = f.read().decode("utf-8", "replace")
+            size = f.seek(0, 2)
+            f.seek(0 if offset > size else offset)   # (PLAN-log-size-145: the log moved at its cap - the offset is
+            text = f.read().decode("utf-8", "replace")  #  past the new file's end, so read it from its start)
     except (OSError, ValueError):
         return ""
     if DRAFT_HEAD_FAIL not in text:
@@ -475,9 +475,9 @@ def start_log_text(log: str | None, offset: int, limit: int = 1 << 20) -> str:
         return ""
     try:
         with open(log, "rb") as f:
-            f.seek(0, 2)
-            f.seek(min(max(0, offset), f.tell()))   # (PLAN-log-size-145: a moved log is read from where it starts)
-            return f.read(limit).decode("utf-8", "replace")
+            size = f.seek(0, 2)
+            f.seek(0 if offset > size else max(0, offset))   # (PLAN-log-size-145: a moved log - the offset is past
+            return f.read(limit).decode("utf-8", "replace")  #  the new file's end - is read from its start)
     except (OSError, ValueError):
         return ""
 
@@ -589,9 +589,9 @@ def start_log_marks(log: str | None, offset: int) -> list:
         return []
     try:
         with open(log, "rb") as f:
-            f.seek(0, 2)
-            f.seek(min(offset, f.tell()))        # (PLAN-log-size-145: a moved log is read from where it starts)
-            text = f.read(64 * 1024).decode("utf-8", "replace")
+            size = f.seek(0, 2)
+            f.seek(0 if offset > size else offset)   # (PLAN-log-size-145: a moved log - the offset is past the new
+            text = f.read(64 * 1024).decode("utf-8", "replace")  #  file's end - is read from its start)
     except (OSError, ValueError):
         return []
     return [m for m in TRANSIENT_START_MARKS if m in text]
@@ -610,9 +610,9 @@ def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: 
         return False
     try:
         with open(log, "rb") as f:
-            f.seek(0, 2)
-            f.seek(min(offset, f.tell()))        # (PLAN-log-size-145: a moved log is read from where it starts)
-            text = f.read(64 * 1024).decode("utf-8", "replace")
+            size = f.seek(0, 2)
+            f.seek(0 if offset > size else offset)   # (PLAN-log-size-145: a moved log - the offset is past the new
+            text = f.read(64 * 1024).decode("utf-8", "replace")  #  file's end - is read from its start)
     except (OSError, ValueError):
         return False
     lines = [x.strip() for x in text.splitlines() if x.strip()]
@@ -835,9 +835,9 @@ def read_engine_stage_log(path: str | None, start: int, limit: int = 2 << 20) ->
         return []
     try:
         with open(path, "rb") as source:
-            source.seek(0, 2)
-            source.seek(min(start, source.tell()))   # (PLAN-log-size-145: a log that moved at its cap is read
-            data = source.read(limit + 1)            #  from where it starts; oversized stays unknown)
+            size = source.seek(0, 2)
+            source.seek(0 if start > size else start)   # (PLAN-log-size-145: a log that moved at its cap - the offset
+            data = source.read(limit + 1)            #  is past the new file's end - is read from its start)
     except OSError:
         return []
     if len(data) > limit:

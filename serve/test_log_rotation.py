@@ -153,6 +153,19 @@ class ReadersGoOnAcrossTheMoveTest(unittest.TestCase):
         tail = start_log_tail(self.log, offset)            # (the offset is past the new file's end)
         self.assertIn("after the move", tail)
 
+    def test_the_hint_readers_read_the_new_file_after_the_move(self):
+        """Finding 3 of REVIEW-RESULT-log-size-145: the clamp-to-EOF readers (the start hint / marks / stage / cost
+        readers) clamped `min(offset, size)`, so after a move - the offset past the new file's end - they read from
+        the new file's END, i.e. nothing.  They now reset to the new file's start, like the tail readers above."""
+        from serve.qfn_engine import start_log_marks, start_log_text
+        Path(self.log).write_text("before the move\n" * 10, encoding="utf-8")
+        offset = os.path.getsize(self.log)                 # where an engine start began
+        log = logctx.RotatingLog(self.log, max_bytes=100)  # the file is past the cap: it moves at the open
+        log.write("hsa_exception during start\n")          # the new file's content, past the old offset
+        log.close()
+        self.assertIn("hsa_exception", start_log_text(self.log, offset))   # (reads the new file, not nothing)
+        self.assertIn("hsa_exception", start_log_marks(self.log, offset))
+
     def test_the_momitors_engine_log_figures_restart_on_the_new_file(self):
         from serve.engine_stats import EngineLog
         Path(self.log).write_text("[saguaro] decode expert cache hit rate: 50.0% (5 hits / 10 lookups)\n",

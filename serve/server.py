@@ -2159,9 +2159,9 @@ class StrataEngine:
         sizes it offers (measured here, so it fits this model, this split and these cards)."""
         try:
             with open(self.log_path, "rb") as f:
-                f.seek(0, 2)
-                f.seek(min(offset, f.tell()))        # (PLAN-log-size-145: a log that moved at its cap is read
-                text = f.read(8 << 20).decode("utf-8", "replace")   #  from where it starts)
+                size = f.seek(0, 2)
+                f.seek(0 if offset > size else offset)   # (PLAN-log-size-145: a log that moved at its cap - the
+                text = f.read(8 << 20).decode("utf-8", "replace")   #  offset is past the new file's end - from its start)
         except OSError:
             return
         per = {}
