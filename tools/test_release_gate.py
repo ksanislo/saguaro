@@ -43,11 +43,12 @@ BASH_SKIP = ("Windows' bash is the WSL stub - with no distribution installed, ev
              "store message")
 WIN_BETA = r"C:\llm\saguaro-beta"
 STEP_NAMES = ("update", "stock-start", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
-              "restart-saves", "long-answer", "long-ctx", "ram-growth")
+              "restart-saves", "long-answer", "long-ctx", "ram-growth", "small-ram")
 # the win host's steps, in order: the cardless-VM steps the plan names (update, check, setup, build-log, probe,
 # update-running), then the model steps, which SKIP while nvidia-smi does not answer
 WIN_STEP_NAMES = ("update", "stock-start", "check", "setup", "build-log", "probe", "update-running",
-                  "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth")
+                  "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth",
+                  "small-ram")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
 PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
@@ -556,6 +557,42 @@ class LongCtxStep(unittest.TestCase):
         self.assertLess(s.index("SKIP long-ctx:"), s.index("saguaro-*.json"))   # (the SKIP precedes the work)
 
 
+class SmallRamStep(unittest.TestCase):
+    """The small-RAM step (PLAN-gate-small-ram-144): tools/gate/small_ram.py per model - the install's own
+    model list (every config it serves plus the tree's Inkling reference configs), each skipped with a line
+    where the model is not on the host machine, the whole within the deadline a model, and the four scenarios
+    on fresh starts the step stops again."""
+
+    def test_the_step_runs_the_tool_per_model_with_the_skip_line(self):
+        s = steps()["small-ram"]
+        self.assertIn('tools/gate/small_ram.py --root "$BETA" --list-models', s)
+        self.assertIn("SKIP small-ram [$NAME]: the model $MODEL is not on this host", s)
+        self.assertIn('--config "$CFG" --root "$BETA" --port 8091', s)
+        self.assertIn(f"--deadline-s {RG.SMALL_RAM_DEADLINE_S}", s)
+        self.assertEqual(RG.SMALL_RAM_DEADLINE_S, 900)          # (the plan: 15 minutes a model on a P40)
+
+    def test_the_step_is_a_model_step_after_ram_growth(self):
+        names = [name for name, _ in RG.steps_for("mangonel", "v1.3.0-rc8", knobs())]
+        self.assertIn("small-ram", names)
+        self.assertIn("small-ram", RG.MODEL_STEPS)              # (prod-clear around it, the holds, the win card gate)
+        self.assertGreater(names.index("small-ram"), names.index("ram-growth"))
+
+    def test_the_win_step_skips_without_a_card_and_runs_the_tool(self):
+        s = win_steps()["small-ram"]
+        self.assertIn("SKIP small-ram:", s)
+        self.assertIn('tools\\gate\\small_ram.py --root "$BETA" --list-models', s)
+        self.assertLess(s.index("SKIP small-ram:"), s.index("small_ram.py --config"))
+
+    def test_the_tool_s_own_model_list_runs_here_and_names_inkling(self):
+        """The tool's --list-models, run here (pure: it reads the configs, it starts nothing): this tree's own
+        configs/ folder carries the Inkling reference configs, so the list names Inkling."""
+        p = subprocess.run([sys.executable, str(ROOT / "tools" / "gate" / "small_ram.py"),
+                            "--root", str(ROOT), "--list-models"], capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        names = [ln.split("\t")[0] for ln in p.stdout.splitlines() if ln.strip()]
+        self.assertIn("Inkling-2-Mini", names)
+
+
 class EnginePlan(unittest.TestCase):
     """tools/config_names.py's engine_plan (the plan p0-gm-per-engine item 1): the GM step's per-engine list -
     one config per production engine family (qfn / deepseek / glm), the most recently used per family, the
@@ -691,7 +728,7 @@ class ProdClear(unittest.TestCase):
             for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
                 self.assertEqual("CLAIM release-gate" in script,
                                  name in ("stock-start", "served-smoke", "monitor", "page", "restart-saves",
-                                          "long-answer", "long-ctx", "ram-growth", "soak"),
+                                          "long-answer", "long-ctx", "ram-growth", "small-ram", "soak"),
                                  (host, name))
             d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
             self.assertIn("CLAIM release-gate", d["load"])
@@ -886,7 +923,7 @@ class InflightWait(unittest.TestCase):
             self.assertLess(s.index("gate_metrics_idle() {"), s.index(stop), host)
         d = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs()))
         for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth",
-                     "soak"):   # (every model step, not only the smoke)
+                     "small-ram", "soak"):   # (every model step, not only the smoke)
             self.assertIn("gate_metrics_idle", d[name], name)
 
     def test_the_wait_is_ten_minutes_then_away_never_a_stop(self):
@@ -1329,10 +1366,10 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "PASS")
         calls = without_cleanup(self.calls)
         holds = [s for h, s in calls if h == "mangonel"]
-        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"] * 10)   # (10 model steps: stock-start, smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"] * 11)   # (11 model steps: stock-start, smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, small-ram, load, soak)
         # (the hold pairs around each model step, in order)
         for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "long_ctx_check.py",
-                     "ram_growth.py run", "parity_load.py", "ckpt_reuse_bench.py"):
+                     "ram_growth.py run", "small_ram.py", "parity_load.py", "ckpt_reuse_bench.py"):
             i = next(i for i, (h, s) in enumerate(calls) if h == "paul" and tool in s)
             self.assertEqual(calls[i - 1], ("mangonel", RG._hold_take_script("/tmp/paul.hold")), tool)
             self.assertEqual(calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
@@ -1343,7 +1380,7 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(rows[-1]["verdict"], "PASS")
         holds = [s for h, s in self.calls if h == "mangonel"]
-        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold")] * 9)   # (stock-start too; no rm: not ours)
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold")] * 10)   # (stock-start too; no rm: not ours)
 
     def test_the_other_hosts_need_no_hold_over_ssh(self):
         for host in ("mangonel", "mortar", "mac"):
@@ -2298,7 +2335,7 @@ class RamGrowthStep(unittest.TestCase):
         self.assertLess(s.index("kill -9 -- -"), s.index("cat saguaro-gate-ram.out"))   # (the verdict comes last)
         self.assertTrue(s.rstrip().endswith("exit $rc"))
         names = [n for n, _ in RG.steps_for("mangonel", "v1.3.0-beta.1", knobs())]
-        self.assertEqual(names[-1], "ram-growth")                        # (betas run it too)
+        self.assertEqual(names[-1], "small-ram")                        # (betas run it too: the plan gate-small-ram-144's step, after ram-growth)
 
     def test_no_proc_is_not_run_before_any_load(self):
         s = steps(host="mac")["ram-growth"]
