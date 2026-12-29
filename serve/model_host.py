@@ -645,12 +645,16 @@ class ModelHostEngine:
             last_life = time.monotonic()
             last_heard, act, act_t = client.last_heard, self._activity(), time.monotonic()
             beat, placed, q, dead = last_life, None, None, False
+            left, closed = False, False   # (place-wait-cancel-144 L2: the client cancelled or closed the
+                                          #  generator during the wait: the request stops at the host)
             while True:
                 try:
                     placed, q = answers.get(timeout=min(1.0, self.PLACE_S))
                     break
                 except queue.Empty:
                     if client.ended:                   # (it died before it answered: nothing to wait for)
+                        if closed:
+                            return         # (the client is gone and so is the host: the request went with it)
                         raise self._gone() from None
                     now, lived = time.monotonic(), False
                     if client.last_heard != last_heard:
@@ -665,14 +669,54 @@ class ModelHostEngine:
                     elif now - last_life >= self.PLACE_S:
                         dead = True                    # (no sign of life for PLACE_S: frozen or gone)
                         break
-                    if now - beat >= self.QUIET_S:
+                    if cancel.is_set():
+                        left = True                    # (a cancel during the wait: no more heartbeats - the
+                                                       #  main loop's first turn stops the request at its place)
+                    elif now - beat >= self.QUIET_S and not left:
                         beat = now
-                        yield None                     # (a heartbeat: the host lives, its place is coming)
+                        try:
+                            yield None                 # (a heartbeat: the host lives, its place is coming)
+                        except GeneratorExit:
+                            # (place-wait-cancel-144 L2: the client closed the generator during the wait.  The
+                            #  request is sent already, so the wait runs to the place without yielding again -
+                            #  a closing generator yields nothing - and the request is stopped there through
+                            #  the main loop's own _stop path below.  QFN's own wait ends the same way from
+                            #  the other side: it checks the cancel every round and simply never sends what
+                            #  has no place yet (qfn_engine.py's _take_control, "if cancel.is_set():
+                            #  return False", and the room wait's "if cancel.is_set(): return").  The host
+                            #  drops a request that has no place yet at once - a bstop answered from its
+                            #  queue ends it unread (host_loop.cpp's queued-cancel branch, bdone "cancel") -
+                            #  and ends one already reading at its next piece, so the slot is free again and
+                            #  the conversation's record stands as before the request.)
+                            left, closed = True, True
             if dead:
                 # (F14: a late bplace would answer the NEXT request and every placement after it: the stream is out
                 #  of step for good - the host is stopped, its exit save kept, and the next request starts a fresh one)
                 self._stop_host()
+                if closed:
+                    return             # (the client is gone: the host is ended cleanly, nothing to tell it)
                 raise self._gone("did not place the request in time") from None
+            if closed:
+                # (the place came after the close: stop the request through the main loop's _stop path and
+                #  drain the slot's queue to its bdone - "STOP + drain to this slice's DONE", the header's
+                #  rule - so nothing of it is left for the handle's next request.  A refusal or a bad handle
+                #  placed nothing: there is no request to stop.)
+                if placed.get("ok") is not False and q is not None:
+                    try:
+                        self._stop(int(placed["slot"]), q)
+                    except EngineGone:
+                        return         # (the host went with the request: nothing left to stop or drain)
+                    end = time.monotonic() + self.DRAIN_S
+                    while time.monotonic() < end:
+                        try:
+                            item = q.get(timeout=0.5)
+                        except queue.Empty:
+                            if not self.alive():
+                                break
+                            continue
+                        if item is None or item[0] == "bdone":
+                            break
+                return
         if placed.get("ok") is False:
             raise ValueError(f"the model host refused the request ({placed.get('reason')})")
         if q is None:
