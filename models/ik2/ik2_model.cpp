@@ -15,7 +15,7 @@ namespace saguaro::model::ik2 {
 
 Ik2Model::Ik2Model(const ModelConfig& cfg) : cfg_(cfg) {
     try {
-        if (read_geometry(cfg.pack, geo_, why_)) geo_.set_chunk(cfg.read_chunk), why_ = layout_of(cfg, geo_, tp_), ctx_ = context_of(cfg, geo_);
+        if (read_geometry(cfg.pack, geo_, why_)) geo_.set_chunk(auto_chunk(cfg.read_chunk, geo_, cfg)), why_ = layout_of(cfg, geo_, tp_), ctx_ = context_of(cfg, geo_);
     } catch (const std::exception& e) {
         why_ = std::string("reading ") + cfg.pack + ": " + e.what();
     }

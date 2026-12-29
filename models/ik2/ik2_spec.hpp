@@ -206,7 +206,16 @@ inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp)
 }
 
 // The VRAM one member allocates at load beside the weights: ik2_main.cu's "the work buffers" in its order, at the hosted
-// chunk and with no layer-major pass (T_sup 0). Where a path takes less (the offload path's compact buffers), the larger.
+// chunk and with no layer-major pass (T_sup 0), with the grouped batch prefill's tiles (W.ex16 / W.w16, :14292) booked -
+// the cards the host runs all take the !grp path (g_grp false below sm_80 on NVIDIA and on HIP, ik2_main.cu:12876 /
+// :12502), so those two stand and the FP16 terms' 5 C and 2 F C are exact for them; where the grouped path runs (sm_80
+// and above, grp_all) the engine takes less by ex16 + w16 and this stays their upper bound.  dense16 - a layer's dense
+// products' FP16 decode - is booked in no term: the host keeps the dense weights as the GGUF's blocks on every path
+// (g_dense_q8, ik2_main.cu:13140 / :13213; a --tp member's rows die without them, :1124), so it survives only in the
+// Pascal term's upcasts.  The pair's extra terms are tp_init's (ik2_main.cu:9959): the receive slots and the send
+// slots' two [C]; W.tp_h / W.xq16_sup belong to the older SAGUARO_IK2_TP / _EP modes the host refuses
+// (serve/families/ik2.py's REFUSED_ENV; dual() is those two, ik2_main.cu:502), so they are booked in none.
+// Where a path takes less (the offload path's compact buffers), the larger.
 // `window` > 0 (ik2-kvstream-144): the K/V window is on - the engine's staging pair is booked too (its own --kv-streaming
 // books the same figure as the swing visit's VRAM, ik2_main.cu:12927's vis_b): a prompt chunk's attention over a host
 // visit reads every row many times, so the rows so far go to one VRAM staging pair first and the kernels read those
@@ -225,16 +234,76 @@ inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volt
         const uint64_t core = (uint64_t) (c.core1 - c.core0), rank = (uint64_t) c.rank;
         f += T * C * (10 + core / (uint64_t) c.block) + 4 * core * C + 3 * T * (3 * rank + 2);
     }
-    uint64_t h = T * (std::max(C, HD) + 5 * C) + 2 * F * C + S * F + dense16;           // FP16: inputs, limbs, h16, a layer's decode
-    if (tp > 1) h += T * C + S * F;
+    uint64_t h = T * (std::max(C, HD) + 5 * C) + 2 * F * C + S * F;                     // FP16: inputs, limbs, the !grp tiles, h16
     const uint64_t G = E + S / 8, rg = std::min<uint64_t>(96 * (uint64_t) c.K, T);      // the experts' groups
     uint64_t b = 4 * f + 2 * h + 4 * (5 * S + 2 * T) + 8 * S + 76 * G + 76 * (E + rg / 8) + 16 * rg;
     b += 4 * 8192 + 4 * (2 + 2 * 4096) + 4 * (((uint64_t) c.n_vocab + 8191) / 8192 * 1024);   // the packs, a token's candidates
-    if (kv_value_bytes() == 1) b += 4 * (uint64_t) std::min<int64_t>(ctx, 32768) * KD;  // FP8 rows unpacked for cuBLAS
-    if (tp > 1) b += 2 * (uint64_t) (tp - 1) * T * C * 4;                               // the sums' receive slots
-    if (pre_volta) b += 4 * (std::min<uint64_t>(dense16, 20000000) + T * C);               // its prompt products' F32 upcasts
+    if (kv_value_bytes() == 1) b += 4 * (uint64_t) std::min<int64_t>(ctx, 32768) * KD;  // FP8 rows unpacked for cuBLAS - the path the fused attention does not read them (Volta, SAGUARO_IK2_FLASH=0 / _RELB=0)
+    if (tp > 1) b += 2 * (uint64_t) (tp - 1) * T * C * 4 + 8 * C;                       // tp_init's receive slots, and the send slots' two [C]
+    if (pre_volta) b += 4 * (std::min<uint64_t>(dense16, 20000000) + T * C);            // its prompt products' F32 upcasts
     if (window > 0) b += 2 * (uint64_t) ctx * KD * (uint64_t) std::max(1, kv_value_bytes());   // the staging pair
     return b;
+}
+
+// The engine's K/V cache (ik2_main.cu:12915), one conversation's: every layer's visits (n_pass over the looped core,
+// one past it) x its rows x KV x D x the value's bytes x 2 (K and V).  A sliding layer's rows are the ring's (window
+// + the chunk, ring_rows' own figure - the engine's max(chunk, kBlock) is the chunk, kBlock being 8); a full layer's
+// the whole context.  `chunk` is the prompt chunk the rings are sized at.
+inline uint64_t kv_cache_bytes(const Geometry& g, int64_t ctx, int chunk) {
+    const auto& c = g.c;
+    const uint64_t el = (uint64_t) std::max(1, kv_value_bytes()), row = (uint64_t) c.KV * c.D * el * 2;
+    uint64_t b = 0;
+    for (int l = 0; l < c.n_layer; ++l) {
+        const uint64_t visits = (l >= c.core0 && l < c.core1) ? (uint64_t) c.n_pass : 1;
+        const uint64_t rows = c.sliding[(size_t) l] ? (uint64_t) std::min<int64_t>(ctx, c.window + chunk) : (uint64_t) ctx;
+        b += visits * rows * row;
+    }
+    return b;
+}
+
+// (ik2-booking-144 step 3) The engine's pre-Volta auto-chunk rule (ik2_main.cu:13215 "the auto chunk"): on a Pascal
+// card, one card, with no --chunk, the largest prompt chunk in {8192, 4096} whose K/V at that chunk, the work
+// buffers' growth past the base chunk, the other conversations' rings and the engine's reserve leave half a GiB to
+// spare beside every expert resident; 2048 (kChunk) otherwise.  The engine measures it on a P40 (an 8K read
+// 374 -> 451 -> 503 tok/s at 2048 / 4096 / 8192).  read_chunk 0 ("the family's own", model.hpp:727) now means this
+// where the card is Pascal, not always 2048.  The figure is the family's own - the weights, the K/V at the chunk,
+// the work buffers' growth, the engine's 1.5 GiB reserve and its half-GiB spare, against the card's VRAM - and the
+// host's plan (host_plan.hpp's card_demand over the card's free room) stays the authority: a card that does not hold
+// the larger chunk's buffers refuses the load by name as it refuses an explicit --chunk.  The card's VRAM here is the
+// topology's figure (host_plan.hpp's topology_of: the card's total, not its free room at this instant); the engine's
+// reserve and spare - 2 GiB between them, against the plan's few hundred MiB of slack, scratch and logits past the
+// weights and the driver's own share of the card - cover that difference, which is why this stays the base chunk
+// where it is not sure.  host_main.cpp's need_at step-down tries sizes for an explicit --chunk; it does not re-try
+// the family's own choice, so this never reaches past what the reserve and the spare hold.
+inline int auto_chunk(int asked, const Geometry& g, const ModelConfig& cfg) {
+    if (asked > 0) return asked;   // --chunk given: honoured (set_chunk clamps it to 256..8192)
+    // The engine's gate (ik2_main.cu:13215): one GPU, no tensor parallel, Pascal (arch_class 60).  The family knows
+    // pre-Volta (cc_major < 7, describe's own rule); a card whose capability is not known (cc_major 0), more than one
+    // card, or no VRAM figure: no auto - the engine's arch_class is known where this runs, and the pair and the
+    // unknown cases keep the base chunk as they always have.
+    if (cfg.topology.devices.size() != 1) return 0;
+    const auto& f = cfg.topology.devices[0];
+    if (f.cc_major == 0 || f.cc_major >= 7 || f.vram_bytes == 0) return 0;
+    const int64_t ctx = context_of(cfg, g);
+    const int64_t window = window_cells(cfg, ctx);
+    const int base = g.chunk;   // kChunk (2048): read_geometry leaves the default, set_chunk has not run yet
+    const uint64_t work0 = work_bytes(g, ctx, 1, true, window);
+    uint64_t slide_vis = 0;
+    for (int l = 0; l < g.c.n_layer; ++l)
+        if (g.c.sliding[(size_t) l]) slide_vis += (l >= g.c.core0 && l < g.c.core1) ? (uint64_t) g.c.n_pass : 1;
+    const uint64_t kv_row = (uint64_t) g.c.KV * g.c.D * (uint64_t) std::max(1, kv_value_bytes()) * 2;
+    const uint64_t others = cfg.parallel > 1 ? (uint64_t) (cfg.parallel - 1) : 0;   // the engine's par: the other conversations' rings
+    for (const int c2 : {8192, 4096}) {
+        if (c2 <= base) continue;
+        Geometry gg = g;
+        gg.chunk = c2;
+        const uint64_t work1 = work_bytes(gg, ctx, 1, true, window);
+        const uint64_t ring1 = (uint64_t) std::min<int64_t>(ctx, g.c.window + c2) - (uint64_t) std::min<int64_t>(ctx, g.c.window + base);
+        const uint64_t need = g.dense_bytes + g.expert_bytes + kv_cache_bytes(g, ctx, c2) + kReserve +
+                              (work1 - work0) + others * slide_vis * ring1 * kv_row + (1ull << 29);
+        if (need <= f.vram_bytes) return c2;
+    }
+    return 0;   // 2048 (kChunk, via set_chunk)
 }
 
 // The pinned host memory of a member's work buffers.
@@ -418,7 +487,7 @@ inline ModelSpec describe_config(const ModelConfig& cfg) {
     std::string err;
     try {
         if (!read_geometry(cfg.pack, g, err)) return empty_spec();
-        g.set_chunk(cfg.read_chunk);
+        g.set_chunk(auto_chunk(cfg.read_chunk, g, cfg));
     } catch (const std::exception&) {
         return empty_spec();
     }
