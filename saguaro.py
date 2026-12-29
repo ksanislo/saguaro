@@ -14252,6 +14252,20 @@ def session_saves_mode(a, old: dict | None):
     return mode
 
 
+def session_cap_kept(old: dict | None, args: list, saves) -> list:
+    """PLAN-session-cap-start-144 step 3: the session folder's size limit the config before carries - a number the
+    user set by hand or an older setup wrote.  Both write_config_qfn and write_config_qwen4 write "auto" (the disk
+    decides, under its 16 GB floor); a config before that names a number keeps it, so a re-setup or an --update does
+    not put the limit back where the user lowered it.  "auto" is what is written anyway, and "0" is --session-saves
+    off's own marker (session_saves_mode reads it back), never a cap of its own: neither is kept.  `args` is changed
+    in place (keep_args); what was kept is returned for the one line."""
+    if saves == "off":
+        return []
+    if flag_value((old or {}).get("args") or [], "--session-dir-gib") in (None, "auto", "0"):
+        return []
+    return keep_args((old or {}).get("args") or [], args, ("--session-dir-gib",))
+
+
 def session_saves_env(mode) -> dict:
     """--session-saves (issue #6) as the config's env layer, merged after the config before's env and before the
     command line's --env (which still wins): evict - SAGUARO_TURN_SAVE=0, a conversation is written only when it
@@ -14503,6 +14517,11 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
         args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
+    # (PLAN-session-cap-start-144 step 3: the cap the config before carries survives the setup again.)
+    cap_kept = session_cap_kept(old, args, saves)
+    if cap_kept:
+        ok("kept from the config before: " + ", ".join(cap_kept) +
+           " (the session folder's size limit; the setup's own is auto - the disk decides, under its 16 GB floor)")
     # (PLAN-ple-disk-stalls item 1: the setup writes no --ple-io - the engine's own default is auto, which
     #  chooses at start whether the table fits the RAM the install may use (ram) or not (direct with a row
     #  cache sized from the spare RAM).  A config before that carries one - set by hand, or by an older
@@ -15413,6 +15432,11 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
         args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
+    # (PLAN-session-cap-start-144 step 3: the cap the config before carries survives the setup again.)
+    cap_kept = session_cap_kept(old, args, saves)
+    if cap_kept:
+        ok("kept from the config before: " + ", ".join(cap_kept) +
+           " (the session folder's size limit; the setup's own is auto - the disk decides, under its 16 GB floor)")
     # (PLAN-ple-disk-stalls item 1: the setup writes no --ple-io - the engine's own default is auto, which
     #  chooses at start whether the table fits the RAM the install may use (ram) or not (direct with a row
     #  cache sized from the spare RAM).  A config before that carries one - set by hand, or by an older

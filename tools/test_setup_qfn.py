@@ -1959,6 +1959,44 @@ class SessionSaves(unittest.TestCase):
             self.assertEqual(cfg["env"]["SAGUARO_TURN_SAVE"], "1")
 
 
+class SessionCapKept(unittest.TestCase):
+    """PLAN-session-cap-start-144 step 3: a re-setup over a config whose --session-dir-gib is a number keeps that
+    number - the setup writes "auto" (the disk decides, under its 16 GB floor) and must not put the limit back where
+    the user lowered it.  "auto" and "0" are not kept: "0" is --session-saves off's own marker."""
+
+    def test_a_number_the_config_before_carries_survives_the_setup(self):
+        for cap in ("64", "8"):
+            with tempfile.TemporaryDirectory() as t:
+                prev = {"installer": {"family": "qfn"}, "args": ["--session-dir-gib", cap], "env": {}}
+                for a in (args(), args(session_saves="on"), args(session_saves="evict")):
+                    with tempfile.TemporaryDirectory() as u:
+                        cfg = written_cfg(Path(u), a, old=prev)
+                    va = cfg["args"]
+                    self.assertEqual(va[va.index("--session-dir-gib") + 1], cap)
+                    self.assertEqual(va.count("--session-dir-gib"), 1)   # (no auto beside it)
+
+    def test_auto_and_zero_are_not_kept(self):
+        for before, want in ((["--session-dir-gib", "auto"], "auto"), ([], "auto")):
+            with tempfile.TemporaryDirectory() as t:
+                cfg = written_cfg(Path(t), args(), old={"installer": {"family": "qfn"}, "args": before, "env": {}})
+                self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], want)
+        # (0 with --session-saves on: the folder is opened again at the setup's own cap)
+        with tempfile.TemporaryDirectory() as t:
+            prev = {"installer": {"family": "qfn"}, "args": ["--session-dir-gib", "0"], "env": {}}
+            cfg = written_cfg(Path(t), args(session_saves="on"), old=prev)
+            self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")
+        # (and with no flag at all it stays off, as session_saves_mode reads it back)
+        with tempfile.TemporaryDirectory() as t:
+            prev = {"installer": {"family": "qfn"}, "args": ["--session-dir-gib", "0"], "env": {}}
+            cfg = written_cfg(Path(t), args(), old=prev)
+            self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "0")
+
+    def test_a_setup_that_does_not_write_the_flag_keeps_none(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = written_cfg(Path(t), args())
+            self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")
+
+
 class Layouts1To4T4(unittest.TestCase):
     """U7 step 3, judged by the v1.2.1-B policy: one case per (1, 2, 3, 4 Tesla T4) x (UD-Q4_K_XL, Q8_0,
     CYBER-FROST Q5_K_M) x (32, 64, 96, 256 GB RAM), as a fresh setup writes it on a single-socket CPU (no NUMA
