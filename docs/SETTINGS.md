@@ -2921,6 +2921,24 @@ Engine `saguaro-ling` (`src/ling`), run and set up per [LING.md](LING.md). The e
 | `SAGUARO_LING_YARN_ELASTIC` | on when the context passes the trained length (`--ctx` > 262144) | the Ling rope has no trained extension; past 262144 the engine runs elastic YaRN (QFN's scheme): below the trained length every bit is the plain rotation, a conversation that crosses it re-rotates its stored k_pe rows to the YaRN level once (factor `--ctx` / 262144) and walks on - the continuation answers like the same conversation on a yarn-off start up to the crossing. Restore points that run past the trained length need it: loading one into a start without it is refused (ERR, the request alone) rather than read through the wrong rotation. `0`: past the trained length the context simply fills |
 | `SAGUARO_LING_RESTORE_BG` | 1 | restore points' disk writes (`.lingrp`) run on a writer thread's queue (the shared BgWriter, `include/saguaro/program/bg_writer.hpp`), so a request's first token never waits for the write: the startup save and every cut mark's save go out behind the engine's back, a failed write is said on the serve thread ("ling restore: skipping save"), and the exits flush what is queued within 45 s and drop the rest, noting the drop. `0`: the synchronous write as before - the serve thread waits for the `.lingrp` write |
 
+## Which program serves the config: the model host's family switches
+
+The six model-host ports - Inkling 2, Ling-3.2-air, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-Flash and
+MiniMax-M3.1-Flash - each sit behind one switch: `SAGUARO_IK2_HOST`, `SAGUARO_LING_HOST`, `SAGUARO_DS4_HOST`,
+`SAGUARO_GLM_HOST`, `SAGUARO_HY4_HOST` and `SAGUARO_MM3_HOST`. The switch goes in the config's `"env"` or in the
+shell; the config wins.
+
+| `SAGUARO_*_HOST` | What serves the config |
+| --- | --- |
+| not set | Ling-3.2-air on one or two NVIDIA cards under Linux: the model host. Every other config: the old engine |
+| `0` | the old engine: `saguaro-ik2`, `saguaro-ling`, `saguaro-ds4`, `saguaro-glm`, `saguaro-hy4`, `saguaro-mm3` |
+| `1` | the model host, `saguaro-model`. A config it cannot serve does not start, and the message says why; without the `1` the same config falls back to the old program with one line at the start. A Mac: the old engine, whatever the switch says |
+
+The setup builds the model host carrying Inkling 2 and Ling only - the other four are not proven on a card yet - so
+`1` where the installed `saguaro-model` does not carry the family is refused in plain words, with the way back beside
+it (`SAGUARO_*_HOST=0` in the config's `"env"` or in the shell starts the old engine). On the host every option of
+the old engine is translated or refused by name, never dropped in silence.
+
 ## Live API prices (`live_prices`, `SAGUARO_LIVE_PRICES`) - off by default
 
 The web page's Saved line counts what the same tokens would have cost on each model's own API. **Off by default, and

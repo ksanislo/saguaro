@@ -69,8 +69,8 @@ conversation writes them.
 ## Several cards
 
 One GPU or several, the layers split across them (tensor parallel is not there yet). Several conversations at once
-(`--parallel N`, the Models page's "Answers at once") run on ONE GPU, each its span of the elastic cache - the card's
-memory is the limit: a 24 GB-class card takes 16 conversations at 32K and 3-4 at the full 262K, an 8 GB-class card
+(`--parallel N`, the Models page's "Answers at once") run on ONE GPU with `saguaro-ling`, on one or two with the model host, each its span of the elastic cache - the card's
+memory is the limit: a 24 GB-class card takes 16 conversations at 32K and 3 at the full 262K, an 8 GB-class card
 usually one. The setup refuses a number the card does not back.
 
 ## Thinking and sampling

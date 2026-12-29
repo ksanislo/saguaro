@@ -16,7 +16,7 @@ engine, the same one Qwen3.8-Flash-Next runs on.
   ([METAL.md](../METAL.md#qwen4)). Windows builds, not yet run with a graphics card
   ([WINDOWS.md](../WINDOWS.md)).
 - **One GPU and RAM is enough.** The experts a card does not hold are computed on the CPU from RAM - one Tesla T4
-  with 70 % of them in pinned RAM writes 43.6 tokens/s ([MODELS.md](../MODELS.md)). UD-IQ2_XXS fits a 16 GB card
+  with 70 % of them in pinned RAM writes 43.6 tokens/s ([SETUP.md](../SETUP.md)). UD-IQ2_XXS fits a 16 GB card
   whole.
 - **Speed:** with the default file and MTP drafting, writing / reading in tokens/s: 2x Tesla T4 86-94 / 1535-1635;
   RX 9070 XT 108.6 / 4438; Tesla P40 84.0 / 917; 2x Tesla P40 87.0 / 1409; Apple M2 Max 62.0 / 635 with UD-IQ3_XXS
@@ -29,7 +29,7 @@ Back to [the models](../MODELS.md) and the [README](../../README.md).
 
 ## What it is
 
-40 layers, 10 of them full attention. The 20 B n-gram table sits at layer 2 and is looked up a few rows a token: it
+40 layers, 10 of them full attention. The 20 B n-gram table sits at layer 1 and is looked up a few rows a token: it
 stays in RAM and never takes VRAM. The 2 B MTP layer drafts tokens ahead. Every unsloth quant is a folder of two
 files - the model, and its n-gram table.
 
