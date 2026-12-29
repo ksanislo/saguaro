@@ -341,6 +341,10 @@ public:
         }
         const sm::Status st = run(row, chunk, out, false, false);
         if (st.ok) ++counts.parts, ++counts.by_conv[row.conv];
+        // (PLAN-read-beside-chunk-145) the tests' slow read: the host measures the rate over this call (read_one,
+        // chunks of at least 512), so the sleep makes the measured rate slow enough for the by-time sizing to bite
+        if (st.ok && faults().read_hold_ms > 0 && chunk.size() >= 512)
+            std::this_thread::sleep_for(std::chrono::milliseconds(faults().read_hold_ms));
         return st;
     }
 

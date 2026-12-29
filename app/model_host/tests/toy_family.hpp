@@ -168,6 +168,10 @@ struct Faults {
     int join_hold_ms = 0;
     std::function<bool(uint64_t conv)> join_refuse = nullptr;
     std::function<bool(uint64_t conv)> join_fail = nullptr;
+    // (PLAN-read-beside-chunk-145) a prefill of at least 512 tokens (the host's rate-measurement threshold)
+    // sleeps this long before it returns: the read's own measured rate becomes slow enough for the by-time
+    // chunk sizing to bite (the tests' window into "about a second of the read's own rate").
+    int read_hold_ms = 0;
 };
 Faults& faults();
 // What a call that never ended leaves of a chat: its fixed parts and the cells from its position on are anything.
