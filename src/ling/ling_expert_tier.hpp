@@ -19,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ling {
@@ -73,6 +74,85 @@ inline constexpr int kExpertCacheSlots = 16;
 // the engine opens with (the one number).
 inline uint64_t expert_file_bytes(uint64_t max_blob) {
     return (uint64_t) kExpertCacheSlots * ((max_blob + experts::kPage - 1) / experts::kPage * experts::kPage);
+}
+
+// The drive's read cache, sized by what must come from the drive (PLAN-ling-drive-experts-144 step 2).  While RAM
+// and the cards hold every expert the cache is touched only by a give-way's read-back, so kExpertCacheSlots (16)
+// whole slots stand - the figure the family books.  When experts must come from the drive, the cache takes a share
+// of the RAM so that the hot ones stay: saguaro-ling's SSD tier read the drive's experts through the OS page cache
+// - a share of RAM that yields at need - and bounded the experts' RAM at min(booking, free less an 8 GiB spare)
+// (ling_model.cu's own ram_budget, ram_cap_gib's auto).  The share here is that same room - what is free less the
+// spare and the store's own budget, in whole slots - never below the 16-slot floor and never above the
+// drive-resident experts (a cache larger than the drive's own share holds nothing the store has not already).
+// `ram_for_experts` is the store's budget, `cards_hold_bytes` what the VRAM slots hold, `all_expert_bytes` the
+// model's experts whole, `free_ram` what is free for the tiers (the engine's avail: free less the host's room).
+// The result is what the engine opens with; expert_ram_budget (tier_need.hpp) then gives the store only what is
+// left of `free_ram` after this cache, so the two never pass the RAM there is - the plan's RAM never over the cap.
+inline uint64_t drive_cache_bytes(uint64_t max_blob, uint64_t ram_for_experts, uint64_t cards_hold_bytes,
+                                  uint64_t all_expert_bytes, uint64_t free_ram) {
+    const uint64_t slot = (max_blob + experts::kPage - 1) / experts::kPage * experts::kPage;
+    if (slot == 0) return 0;
+    const uint64_t held = cards_hold_bytes + ram_for_experts;   // (what RAM and the cards hold between them)
+    if (held >= all_expert_bytes) return (uint64_t) kExpertCacheSlots * slot;   // (every expert: 16 slots stand)
+    const uint64_t spare = 8ull << 30;   // (saguaro-ling's ram_spare)
+    const uint64_t room = free_ram > spare + ram_for_experts ? free_ram - spare - ram_for_experts : 0;
+    const uint64_t drive = all_expert_bytes > held ? all_expert_bytes - held : 0;
+    uint64_t slots = room / slot;
+    const uint64_t drive_slots = drive / slot;   // (no sense caching past the drive's own share)
+    if (slots > drive_slots) slots = drive_slots;
+    if (slots < (uint64_t) kExpertCacheSlots) slots = (uint64_t) kExpertCacheSlots;
+    return slots * slot;
+}
+
+// Serving a layer whose cold experts outnumber the drive cache's slots, in parts (PLAN-ling-drive-experts-144
+// step 1): `entries` split so that each part's COLD experts - those `is_cold` marks, i.e. the ones not in the RAM
+// store that TieredSource::begin must hold in the cache - number at most `slots`, and every token's entries stay
+// in ONE part.  Keeping a token whole is what makes the parts bit-identical to a single call with every expert in
+// memory: hy4::cpu_experts (and par::cpu_experts_parity) zero the output and add each token's weighted rows in
+// their entries' order, so a token summed within one part sees exactly the entries, and the order, it would have
+// seen in one call.  Returns each part's entry indices into `entries`, parts in order, every index exactly once.
+// A token whose own cold experts exceed `slots` forms a part on its own (it cannot be served any smaller).
+// Pure - the caller reads, computes and releases part by part; tests/ling_expert_tier_test drives it without a card.
+template <class Entry>
+inline std::vector<std::vector<size_t>> split_cold_parts(
+        const std::vector<Entry>& entries, const std::function<bool(int)>& is_cold, int64_t slots) {
+    std::vector<std::vector<size_t>> parts;
+    if (entries.empty()) return parts;
+    // The tokens in first-appearance order, each with its entry indices in order.
+    std::vector<std::vector<size_t>> by_token;
+    std::unordered_map<int, size_t> tok_of;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const int t = entries[i].t;
+        const auto it = tok_of.find(t);
+        if (it == tok_of.end()) {
+            tok_of[t] = by_token.size();
+            by_token.push_back({i});
+        } else {
+            by_token[it->second].push_back(i);
+        }
+    }
+    std::vector<int> part_cold;   // the part being built: its cold experts, deduplicated, in first-seen order
+    std::vector<size_t> cur;      // the part's entry indices
+    for (const auto& grp : by_token) {
+        std::vector<int> grp_cold;   // the token group's cold experts, deduplicated
+        for (size_t idx : grp) {
+            const int e = entries[idx].e;
+            if (is_cold(e) && std::find(grp_cold.begin(), grp_cold.end(), e) == grp_cold.end()) grp_cold.push_back(e);
+        }
+        int64_t union_size = (int64_t) part_cold.size();
+        for (int e : grp_cold)
+            if (std::find(part_cold.begin(), part_cold.end(), e) == part_cold.end()) ++union_size;
+        if (!cur.empty() && union_size > slots) {   // the group does not fit: the part is full, start the next
+            parts.push_back(std::move(cur));
+            cur.clear();
+            part_cold.clear();
+        }
+        for (size_t idx : grp) cur.push_back(idx);
+        for (int e : grp_cold)
+            if (std::find(part_cold.begin(), part_cold.end(), e) == part_cold.end()) part_cold.push_back(e);
+    }
+    if (!cur.empty()) parts.push_back(std::move(cur));
+    return parts;
 }
 
 // The expert pool's slot mechanics, host side (unit 3 step 3): what a give-way and a take-back do to one
