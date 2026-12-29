@@ -1277,6 +1277,9 @@ bool Glm5Model::host_draft_batch_run(const std::vector<HostDraftReq>& reqs, Host
         f.text_len = (int64_t) reqs[i].text.size();
     }
     const glmhost::DraftPlan plan = glmhost::plan_draft_batch(facts, host_drafts_, stride, slots);
+    cudaSetDevice(L->dev_);            // (the drafts' event below is made on this part's card: the serial chain in
+                                       //  host_draft_run sets the device before its own, and a caller that came here
+                                       //  through another part's work would otherwise make it on the wrong one)
     cudaEvent_t ev = nullptr;
     if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();

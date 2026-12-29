@@ -1864,6 +1864,9 @@ int main() {
       # metadata leaves out, a profile of another size): host code only, no GPU
       enable_testing()
       add_executable(ds4_packinfo_test tests/ds4_packinfo_test.cpp src/ds4/ds4_packinfo.cpp)
+      # (src/ds4/ds4_packinfo.cpp takes each file's place from the load's own lookup -
+      #  include/saguaro/core/pack_model_dir.hpp - so the header is on this target too)
+      target_include_directories(ds4_packinfo_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
       add_test(NAME ds4_packinfo_test COMMAND ds4_packinfo_test)
       set_tests_properties(ds4_packinfo_test PROPERTIES TIMEOUT 60)
     endif()
