@@ -1053,6 +1053,108 @@ class Steps(unittest.TestCase):
         self.assertEqual((seen["drafting"], seen["drafter"]), ("off", None))   # (two GPUs: the engine does not draft yet)
 
 
+class Zstd(unittest.TestCase):
+    """The setup's zstd check (issue #70): CMake's find_path(zstd.h) + find_library(zstd) mirrored - the header in
+    a standard include dir and the library in a standard lib dir; the runtime's libzstd.so.1 alone is not what
+    find_library takes.  Fake dirs only: no system read, no card, no network."""
+
+    def probe(self, tmp, header=True, lib=None):
+        root = Path(tempfile.mkdtemp(dir=tmp))          # (one probe's own dirs: the fakes never mix)
+        inc, libs = [], []
+        if header:
+            (root / "inc").mkdir(parents=True, exist_ok=True)
+            (root / "inc" / "zstd.h").write_text("/* fake */", encoding="utf-8")
+            inc = [str(root / "inc")]
+        if lib:
+            (root / "lib").mkdir(parents=True, exist_ok=True)
+            (root / "lib" / lib).write_bytes(b"")
+            libs = [str(root / "lib")]
+        return maya.zstd_available(inc_dirs=inc, lib_dirs=libs)
+
+    def test_the_probe_reads_the_fake_dirs(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertTrue(self.probe(t, header=True, lib="libzstd.so"))
+            self.assertTrue(self.probe(t, header=True, lib="libzstd.a"))
+            self.assertFalse(self.probe(t, header=False, lib="libzstd.so"))
+            self.assertFalse(self.probe(t, header=True, lib=None))
+            self.assertFalse(self.probe(t, header=False, lib=None))
+            # (the reporter's machine: libzstd1 and the zstd program, but no libzstd-dev - libzstd.so.1 alone is
+            #  not the library CMake's find_library takes)
+            self.assertFalse(self.probe(t, header=True, lib="libzstd.so.1"))
+
+    def test_the_refusal_names_the_packages_and_the_gguf(self):
+        why = maya.ik2_strata_refusal("strata-sq-20")
+        self.assertIn("Strata SQ-20", why)
+        for pkg in ("libzstd-dev", "libzstd-devel", "zstd (Arch)"):
+            self.assertIn(pkg, why)
+        self.assertIn("UD-Q4_K_XL", why)
+
+
+class ZstdRebuild(unittest.TestCase):
+    """The engine built without zstd is rebuilt once the headers are there (issue #70, the oneMKL precedent in
+    build_step): the build record names whether the build found zstd, and the skip reads it for the Inkling target
+    only.  Fakes only: no compile, no card."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.exe = self.dir / "saguaro-ik2"
+        self.exe.write_bytes(b"x")
+        self.stamp = self.dir / "MAYA-BUILD.json"
+        for name in ("step", "ok", "warn"):
+            p = patch.object(maya, name, lambda *a, **kw: None)
+            p.start()
+            self.addCleanup(p.stop)
+        self.said = []
+        p = patch.object(maya, "say", self.said.append)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(maya.S, "source_hash", lambda *a, **kw: "src")
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(maya, "STAMP", self.stamp)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(maya, "exe_for_target", lambda t: self.exe)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(maya, "engine_targets", lambda *a, **kw: ["saguaro-ik2"])
+        p.start()
+        self.addCleanup(p.stop)
+        self.compiled = []
+        p = patch.object(maya, "compile_with_migration",
+                         lambda bcfg, meta, backend, src, llama, target, fn: self.compiled.append(target) or {})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_build(self, zstd_recorded, zstd_now):
+        self.stamp.write_text(json.dumps({"src": "src", "archs": ["75"], "targets": ["saguaro-ik2"],
+                                          "zstd": zstd_recorded}), encoding="utf-8")
+        a = args(ik2_quant=None, host_compiler=None, rebuild=False)
+        a.nvcc = None
+        pc = {"backend": "cuda", "gpus": [{"index": 0}], "archs": ["75"], "nvcc": None}
+        with patch.object(maya, "zstd_available", lambda *x, **k: zstd_now), \
+                patch.object(maya, "toolchain_for", lambda *x, **k: (None, None)):
+            maya.build_step(a, pc, self.dir / "llama", target="saguaro-ik2")
+        return self.compiled
+
+    def test_built_without_zstd_and_now_there_is_rebuilt_once(self):
+        self.assertEqual(self.run_build(False, True), ["saguaro-ik2"])
+        self.assertTrue(any("zstd headers are installed now" in s for s in self.said), self.said)
+
+    def test_built_without_zstd_and_still_missing_stays(self):
+        self.assertEqual(self.run_build(False, False), [])
+
+    def test_built_with_zstd_stays(self):
+        self.assertEqual(self.run_build(True, True), [])
+
+    def test_an_older_record_without_the_key_is_left_alone(self):
+        # (a build record from before #70 carries no "zstd": the skip reads it as it reads oneMKL's - only an
+        #  explicit False rebuilds)
+        self.assertEqual(self.run_build(None, True), [])
+
+
 class StrataPacks(unittest.TestCase):
     """Strata's packs of Inkling-2-Mini beside UD-Q4_K_XL: names, the table, the pick for the cards, a pack folder."""
 
@@ -1077,10 +1179,16 @@ class StrataPacks(unittest.TestCase):
 
     def test_recommended(self):
         rec = lambda v, n=1: maya.ik2_recommend([t4(i, v) for i in range(n)], False)   # noqa: E731
-        self.assertEqual(rec(11.0), "strata-sq-10")    # (12 GB: Strata's 12 GB pack)
-        self.assertEqual(rec(15.0), "ud-q4_k_xl")      # (a T4: the offload path either way; UD the closest there)
-        self.assertEqual(rec(23.5), "strata-sq-20")    # (24 GB: the original weights, every expert on the card)
-        self.assertEqual(rec(15.0, 2), "ud-q4_k_xl")    # (two T4s: UD-Q4_K_XL faster than SQ-20 there)
+        with patch.object(maya, "zstd_available", lambda *a, **k: True):   # (#70: the Strata offer needs zstd)
+            self.assertEqual(rec(11.0), "strata-sq-10")    # (12 GB: Strata's 12 GB pack)
+            self.assertEqual(rec(15.0), "ud-q4_k_xl")      # (a T4: the offload path either way; UD the closest there)
+            self.assertEqual(rec(23.5), "strata-sq-20")    # (24 GB: the original weights, every expert on the card)
+            self.assertEqual(rec(15.0, 2), "ud-q4_k_xl")    # (two T4s: UD-Q4_K_XL faster than SQ-20 there)
+        # (issue #70: without zstd the Strata packs are never recommended - the 24 GB card's SQ-20 becomes the
+        #  unsloth GGUF, the same model without zstd)
+        with patch.object(maya, "zstd_available", lambda *a, **k: False):
+            self.assertEqual(rec(23.5), "ud-q4_k_xl")
+            self.assertEqual(rec(11.0), "ud-q4_k_xl")
 
     def test_pack_folder(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1088,7 +1196,19 @@ class StrataPacks(unittest.TestCase):
             (d / "Inkling-2-Mini-SQ-15.strata").write_bytes(b"STRATA\x00\x01")
             a = args(model_dir=str(d))
             self.assertEqual(maya.ik2_pack_in(d), "strata-sq-15")
-            self.assertEqual(maya.choose_ik2_quant(a, {}, [t4()], False), "strata-sq-15")
+            with patch.object(maya, "zstd_available", lambda *a, **k: True):
+                self.assertEqual(maya.choose_ik2_quant(a, {}, [t4()], False), "strata-sq-15")
+            # (issue #70: a Strata pack already on disk is still refused without zstd - the engine built here
+            #  would refuse it at load; the refusal names the package)
+            ended = []
+            oc = maya.fail
+            maya.fail = lambda msg, hint=None, end=None: (ended.append(msg), sys.exit(1))
+            try:
+                with self.assertRaises(SystemExit):
+                    maya.choose_ik2_quant(a, {}, [t4()], False)
+            finally:
+                maya.fail = oc
+            self.assertTrue(ended and "libzstd-dev" in ended[0], ended)
             self.assertIsNone(maya.ik2_local_gguf(a, d))   # (not taken for a GGUF of your own, nor UD offered)
 
     def test_pieces(self):

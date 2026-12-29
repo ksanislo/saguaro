@@ -181,6 +181,11 @@ Fixed:
   only, so the two-part file downloaded whole (58 GB) and then failed to start; the setup leaves split files off
   this family's menu and refuses one before the download, in words. The single-file packs are as before.
   (#67, thanks to Bg983HjPD992)
+- **Inkling 2's setup checks for zstd before it offers a Strata pack.** A build without `zstd.h` + `libzstd` reads
+  `.strata` packs only by refusing them at load, and the setup built such an engine and recommended SQ-20 anyway;
+  now it checks the same two things CMake does, recommends the unsloth GGUF without them and names the package
+  that fills the gap (`libzstd-dev` on Debian/Ubuntu, `libzstd-devel` on Fedora, `zstd` on Arch), `--check` lists
+  it, and an engine already built without zstd is rebuilt once the headers are there. (#70, thanks to Bg983HjPD992)
 
 The model host's saved chats:
 
