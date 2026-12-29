@@ -18088,8 +18088,13 @@ def nemochonk_entry(geometry: str, pack_name: str) -> dict:
     """A geometry's pack as offer_download reads it (tools/nemochonk/setup.py entry()): the pack's model file(s)
     and the MTP head, every file pinned by revision and sha256 - no mmproj (the model host serves no pictures in
     this release, text only).  The catalog's gate holds a pack whose pins are not filled - the refusal names what
-    to fill, from where (Q2/Q11)."""
+    to fill, from where (Q2/Q11).  A split pack is refused here too, before any download (issue #67: the engine's
+    loader reads one shard only; choose_nemochonk_pack leaves such packs off the menu, and a pack named past it -
+    --quant, a tree leaf - stops here with the refusal's words, not after a 58 GB download that cannot start)."""
     from tools.nemochonk import setup as NC
+    if pack_name in NC.packs(geometry) and NC.pack_is_split(geometry, pack_name):
+        fail(NC.split_refusal(geometry, pack_name),
+             f"set up a single-file pack instead: {ME} --setup --model nemochonk-nano")
     try:
         return NC.entry(geometry, pack_name)
     except ValueError as e:
@@ -18204,10 +18209,19 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
     before this one (choose_nemochonk_geometry), and the tree's catalog is Nano's, so Flash keeps the flat menu
     (its files are pinned and return as published); a pack the tree offers goes through this menu's own size
     warning and confirm, a catalog file the setup does not pack is taken with its companions and the setup ends
-    with the open-item note (tree_route)."""
+    with the open-item note (tree_route).  A split pack is off this menu (issue #67: the engine's loader reads one
+    shard only - UD-Q8_K_XL's two parts are refused by nemochonk_entry before a download, and the tree's gate
+    names the same refusal)."""
     from tools.nemochonk import setup as NC
-    offered = [p for p in NC.packs(geometry) if not NC.unpinned(NC.pack_files(geometry, p))]
+    # (a split pack is off the menu too - issue #67: the engine's loader reads one shard only, so UD-Q8_K_XL's two
+    #  parts would download whole and then fail to start; nemochonk_entry refuses one named past this menu)
+    offered = [p for p in NC.packs(geometry)
+               if not NC.unpinned(NC.pack_files(geometry, p)) and not NC.pack_is_split(geometry, p)]
     if not offered:
+        if NC.packs(geometry) and all(NC.pack_is_split(geometry, p) for p in NC.packs(geometry)):
+            fail(f"NemoChonk {geometry}'s packs all come in several parts and the engine's loader reads one "
+                 "shard only (issue #67), so none is offered",
+                 f"set up NemoChonk Nano's single-file packs: {ME} --setup --model nemochonk-nano")
         fail(f"NemoChonk {geometry}'s packs are not pinned yet - {NC.CATALOG.name}'s gate holds them",
              f"fill {NC.CATALOG.name}'s pins from the repos' trees, or set up another model: {ME} --setup")
     pre = getattr(a, "_tree_pack", None)               # (--quant named one of the tree's packs: take it, no menu)
@@ -18224,6 +18238,12 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
     shown = {p: NC.pack(geometry, p).get("shown") or p for p in offered}
     blurb = {p: NC.pack(geometry, p).get("blurb") or "" for p in offered}
     screen, more = first, [p for p in offered if p not in first]
+    def nc_gate(l):                                   # (the tree's gate: a pack this menu does not offer - an
+        if not tree_leaf_is_flow(model_id, l) or l in offered:   #  unpinned one, or a split one (#67) - is
+            return None                               #  refused here with its own reason, before any download)
+        if l in NC.packs(geometry) and NC.pack_is_split(geometry, l):
+            return NC.split_refusal(geometry, l)
+        return f"{l} is not a pinned pack of NemoChonk {NC.model(geometry)['name']}"
     while True:
         options, keys, default = _menu_screen(screen, more, budget, before, shown, blurb,
                                               lambda p: NC.main_gb(geometry, p),
@@ -18242,9 +18262,7 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
         if pick == "all files":
             leaf = tree_choose(a, model_id, before, pc=pc,
                                backend=(pc or {}).get("backend"), cards=(pc or {}).get("gpus"),
-                               gate=lambda l: None
-                               if not tree_leaf_is_flow(model_id, l) or l in offered
-                               else f"{l} is not a pinned pack of NemoChonk {NC.model(geometry)['name']}")
+                               gate=nc_gate)
             if leaf is None:
                 continue                                        # (backed out of the tree: the pack menu again)
             if not tree_leaf_is_flow(model_id, leaf):
