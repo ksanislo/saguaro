@@ -580,6 +580,12 @@ public:
     // host's own share).
     virtual double read_turn_ms() const { return 0; }
     virtual int64_t read_turn_least() const { return 1024; }   // ... and the fewest tokens such a turn takes
+    // The fewest tokens this family's reads can take when the host sizes a read's next chunk by TIME while somebody
+    // waits or answers (HostConfig::read_wait_chunk; QFN's rule for the same gap, batch_read.hpp's beside_chunk): a
+    // chunk under it trades the read's fixed cost for the answers' gaps.  0: the host's own floor
+    // (HostConfig::beside_least).  QFN's floors: 512 beside answers (kBesideChunkFloor), max(1024, sp.chunk) for its
+    // turns (read_turn_least).
+    virtual int64_t read_chunk_least() const { return 0; }
     virtual Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) { return prefill(row, chunk, ctx); }
     virtual bool read_landed() { return true; }
     virtual Status read_finish() { return {}; }

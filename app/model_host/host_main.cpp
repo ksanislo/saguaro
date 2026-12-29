@@ -1331,6 +1331,16 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::fprintf(stderr, "[host] SAGUARO_HOST_READ_JOIN is on: a prompt that arrives while another is read joins "
                              "that read at the next chunk boundary (only with a family that reads prompts together; Qwen does with SAGUARO_BATCH_READS=1)\n");
     }
+    // (PLAN-read-beside-chunk-145) a read's next chunk is sized by TIME while somebody waits or answers: about a
+    // second at the read's own measured rate, never below the family's smallest good chunk, the whole chunk again
+    // when nobody is there - a prompt that arrives during a long read gets its first word after ~1 s, not after
+    // the whole chunk (the P40's 3.94 s); a lone read keeps its whole chunk.  Off until measured on a card.
+    if (const char* v = std::getenv("SAGUARO_HOST_READ_WAIT_CHUNK"); v && v[0] == '1') {
+        hc.read_wait_chunk = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_READ_WAIT_CHUNK is on: a read's next chunk is about a second of "
+                             "the read's own rate while somebody waits or answers (a queued prompt's first word comes "
+                             "after ~1 s, not after the whole chunk; a lone read keeps its whole chunk)\n");
+    }
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     // PLAN-session-cap-start-144: the folder's limit is checked once at the start, on the loop's first turn (after
     // es.ready below): files over --session-gib leave before the first request instead of at the next save.
