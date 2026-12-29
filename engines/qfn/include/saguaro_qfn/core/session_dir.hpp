@@ -15,6 +15,7 @@
 #include "saguaro_qfn/core/session_log.hpp"
 #include "saguaro_qfn/core/write_pacer.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -120,6 +121,38 @@ using FetchJobPtr = std::shared_ptr<FetchJob>;
 // How long a request waits for the turn save it would continue from (wait_turn_save) before it reads its prompt
 // instead: a save lands far faster than its tokens are read again, and this stays under the watchdog's 60 s.
 constexpr std::chrono::seconds kTurnSaveWait{30};
+
+// return-save2-144: where the session file `s`'s LAST reply starts - the deepest checkpoint that is a start of
+// the file's conversation (the one the save made at a prompt's end, session_peek_start's rule: its ids a prefix
+// of the live ids and its pictures the live ones below it), -1 when the file does not tell (no checkpoint of
+// it).  A save replaces what is past the place's divergence; following the file is only sound when the replaced
+// part is the last reply alone, which needs this figure.
+inline int64_t session_last_reply_start(const SavedConversation& s) {
+    int64_t at = -1;
+    for (const ConversationCheckpoint& c : s.checkpoints) {
+        const size_t n = c.ids.size();
+        if (n == 0 || n >= s.live.ids.size() || !std::equal(c.ids.begin(), c.ids.end(), s.live.ids.begin())) continue;
+        size_t below = 0;
+        while (below < s.live.imgs.size() && s.live.imgs[below].start < (int64_t) n) ++below;
+        if (c.imgs.size() != below || !std::equal(c.imgs.begin(), c.imgs.end(), s.live.imgs.begin())) continue;
+        if ((int64_t) n > at) at = (int64_t) n;
+    }
+    return at;
+}
+// Whether a place that took `tokens` of the session file's conversation may write on that file (its turn saves
+// follow it, SessionDir::follow): all of it (its next turn goes on at the file's end), or part of it but at
+// least up to the start of the file's LAST reply (`session_last_reply_start`) - so that what the file's save
+// replaces is the last reply alone (a chat that came back with its tail gone, P40 12-28).  Less than that - a
+// chat that only starts like the file's (agents share a 10-20K token opening), an edit further back - gets a
+// file of its own and leaves the file untouched, as before the widening of 12-28 (f352499b99).  A file that
+// does not tell where its last reply starts is not followed on a part taken.
+inline bool session_file_followable(const SavedConversation& s, int64_t tokens) {
+    const int64_t live = (int64_t) s.live.ids.size();
+    if (tokens <= 0 || live <= 0 || tokens > live) return false;
+    if (tokens >= live) return true;   // took all of it
+    const int64_t at = session_last_reply_start(s);
+    return at >= 0 && tokens >= at;
+}
 
 // The exit save's time budget for `bytes` at `rate` bytes/s (0: none measured - kExitSaveAssumedRate, a slow SATA
 // disk's): half again the plain write time plus 5 s, in [kExitSaveMinS, kExitSaveMaxS].
