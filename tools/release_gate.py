@@ -1633,7 +1633,7 @@ def _step_small_ram(beta: str, a) -> str:
 cd "$BETA" || exit 1
 {_out_block(a)}
 PLAN=$("$BETA/.venv/bin/python" tools/gate/small_ram.py --root "$BETA" --list-models) || exit 1
-if [ -z "$PLAN" ]; then echo "small-ram: no model config in $BETA: the install is not set up for any model"; exit 1; fi
+if [ -z "$PLAN" ]; then echo "small-ram: no model config in $BETA - the install is not set up for any model"; exit 1; fi
 RC=0
 while IFS=$'\\t' read -r NAME CFG MODEL; do
   if [ -n "$MODEL" ] && [ ! -e "$MODEL" ]; then
@@ -2664,7 +2664,7 @@ def _step_small_ram_win(beta: str, a) -> str:
             + _win_gpu_gate("small-ram") + _win_out()
             + '$PLAN = & ".venv\\Scripts\\python.exe" tools\\gate\\small_ram.py --root "$BETA" --list-models\n'
             + "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-            + 'if (-not $PLAN) { Write-Output "small-ram: no model config in $BETA: the install is not set up for any model"; exit 1 }\n'
+            + 'if (-not $PLAN) { Write-Output "small-ram: no model config in $BETA - the install is not set up for any model"; exit 1 }\n'
             + "$rc = 0\n"
             + "foreach ($line in @($PLAN)) {\n"
             + "  if (-not $line) { continue }\n"
