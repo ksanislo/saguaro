@@ -43,11 +43,12 @@ BASH_SKIP = ("Windows' bash is the WSL stub - with no distribution installed, ev
              "store message")
 WIN_BETA = r"C:\llm\saguaro-beta"
 STEP_NAMES = ("update", "stock-start", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
-              "restart-saves", "long-answer", "long-ctx", "ram-growth")
+              "restart-saves", "long-answer", "long-ctx", "ram-growth", "small-ram")
 # the win host's steps, in order: the cardless-VM steps the plan names (update, check, setup, build-log, probe,
 # update-running), then the model steps, which SKIP while nvidia-smi does not answer
 WIN_STEP_NAMES = ("update", "stock-start", "check", "setup", "build-log", "probe", "update-running",
-                  "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth")
+                  "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth",
+                  "small-ram")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
 PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
@@ -691,7 +692,7 @@ class ProdClear(unittest.TestCase):
             for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
                 self.assertEqual("CLAIM release-gate" in script,
                                  name in ("stock-start", "served-smoke", "monitor", "page", "restart-saves",
-                                          "long-answer", "long-ctx", "ram-growth", "soak"),
+                                          "long-answer", "long-ctx", "ram-growth", "small-ram", "soak"),
                                  (host, name))
             d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
             self.assertIn("CLAIM release-gate", d["load"])
