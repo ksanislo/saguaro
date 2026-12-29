@@ -119,6 +119,11 @@ struct HostConfig {
     int pic_cache_cap = 64;           // the picture-encoding cache's entries (QFN's Vision cap, serve/qfn_engine.py):
                                       // host RAM, oldest out; 0: every request encodes again
     uint64_t pic_cache_bytes = kPicCacheBytes;   // ... and its bytes: the oldest leave past either
+    // PLAN-session-cap-start-144: the session folder's size limit holds from the start, not from the next save.
+    // run()'s first turn runs Store::start_room - the check a write runs (dir_room), once with nothing to write -
+    // so files over the limit leave before the first request, in the write's own order and never a chat in use.
+    // host_main sets it; the loops of the tests leave it off (a Rig's folder is its own business).
+    bool start_room = false;
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by
@@ -495,6 +500,7 @@ private:
     uint64_t lone_seq_ = 0;
     bool ended_ = false;   // an answer ended since on_ended
     Clock::time_point t_ended_{};
+    bool room_done_ = false;   // run()'s first turn ran the session folder's start check (cfg_.start_room)
     int64_t starved_part_ = 0;   // > 0: starved rows go before others, for this much each (read_rows)
     bool starved(const Row& r, Clock::time_point now) const { return std::chrono::duration<double>(now - r.t_read).count() >= cfg_.read_starve_s; }
     static bool goes_before(size_t left, size_t lone) { return left * 2 <= lone; }

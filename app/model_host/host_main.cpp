@@ -1332,6 +1332,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                              "that read at the next chunk boundary (only with a family that reads prompts together; Qwen does with SAGUARO_BATCH_READS=1)\n");
     }
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
+    // PLAN-session-cap-start-144: the folder's limit is checked once at the start, on the loop's first turn (after
+    // es.ready below): files over --session-gib leave before the first request instead of at the next save.
+    hc.start_room = true;
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
     if (a.chunk <= 0) hc.lone_chunk = std::min(model->lone_read(), chunk_max);

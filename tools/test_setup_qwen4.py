@@ -2101,5 +2101,49 @@ class PeerTier(unittest.TestCase):
         self.assertNotIn("--expert-profile", cfg["args"])
 
 
+class SessionCapKept(unittest.TestCase):
+    """PLAN-session-cap-start-144 step 3 in the compiled config: a re-setup over a config whose --session-dir-gib is
+    a number keeps that number (write_config_qwen4 writes "auto" - the disk decides, under its 16 GB floor - and must
+    not put the limit back where the user lowered it).  "auto" and "0" are not kept."""
+
+    GPU = [{"index": 0, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"}]
+
+    def write(self, old=None, **kw):
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            t = Path(t)
+            d = t / "models" / F.model("35b-a3b")["name"]
+            gguf = d / F.file_name("35b-a3b", "ud-q4_k_xl")
+            pack = d / "pack"
+            (pack / "tokenizer").mkdir(parents=True)
+            gguf.write_bytes(b"")
+            pc = {"backend": "cuda", "gpus": self.GPU}
+            with mock.patch.object(maya, "ROOT", t), \
+                    mock.patch.object(maya, "QWEN4_PROFILE", t / "none.bin"), \
+                    mock.patch.object(maya, "write_run_script", lambda p, port: p):
+                out = maya.write_config_qwen4(args(**kw), pc, {}, "35b-a3b", "ud-q4_k_xl", [gguf], pack, 65536,
+                                              t / "models", d, old or {})
+            return json.loads(out.read_text(encoding="utf-8"))
+
+    def test_a_number_survives_the_setup(self):
+        for cap in ("64", "8"):
+            cfg = self.write(old={"installer": {"qwen4_model": "35b-a3b", "qwen4_quant": "ud-q4_k_xl"},
+                                  "args": ["--session-dir-gib", cap], "env": {}})
+            a = cfg["args"]
+            self.assertEqual(a[a.index("--session-dir-gib") + 1], cap)
+            self.assertEqual(a.count("--session-dir-gib"), 1)   # (no auto beside it)
+
+    def test_auto_and_zero_are_not_kept(self):
+        for before, want in ((["--session-dir-gib", "auto"], "auto"), ([], "auto")):
+            cfg = self.write(old={"installer": {"qwen4_model": "35b-a3b", "qwen4_quant": "ud-q4_k_xl"},
+                                  "args": before, "env": {}})
+            self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], want)
+        old = {"installer": {"qwen4_model": "35b-a3b", "qwen4_quant": "ud-q4_k_xl"},
+               "args": ["--session-dir-gib", "0"], "env": {}}
+        on = self.write(old=old, session_saves="on")["args"]
+        self.assertEqual(on[on.index("--session-dir-gib") + 1], "auto")   # (the folder is opened at the setup's cap)
+        off = self.write(old=old)["args"]
+        self.assertEqual(off[off.index("--session-dir-gib") + 1], "0")    # (session_saves_mode reads it back)
+
+
 if __name__ == "__main__":
     unittest.main()
