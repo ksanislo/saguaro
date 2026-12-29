@@ -1,6 +1,9 @@
 // Session files that grow by appending (session_log.hpp), format v3.
 //
 //   header  64 B  magic[8] version:u32 header_size:u32 model:u64 config:u64 chunk_bytes:u64 reserved:u64[2] hash:u64
+//                 reserved[0] (return-save3-144): where the file's last reply starts, in tokens - the figure the
+//                 save answered for the conversation (SavedConversation::reply_start), 0: the file does not say.
+//                 The header hash covers it, so a reader that does not know the figure still opens the file.
 //   slot A  64 B  \ the two commit pointers, written in turn (seq odd: A, even: B): magic:u64 seq:u64 commit_off:u64
 //   slot B  64 B  / commit_len:u64 commit_hash:u64 file_end:u64 named_bytes:u64 hash:u64
 //   data          chunks (raw bytes, back to back) and commit records, in the order they were written
@@ -405,13 +408,14 @@ struct Fd {
     ~Fd() { if (fd >= 0) ::close(fd); }
 };
 
-void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t chunk) {
+void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t chunk, uint64_t figure) {
     std::memset(h, 0, kHeader);
     std::memcpy(h, kMagic, 8);
     const uint32_t size = (uint32_t) kData;
     std::memcpy(h + 8, &kVersion, 4);
     std::memcpy(h + 12, &size, 4);
     put64(h + 16, id.model); put64(h + 24, id.config); put64(h + 32, chunk);
+    put64(h + 40, figure);   // (reserved[0]: where the file's last reply starts, return-save3-144; 0: not told)
     put64(h + 56, session_hash64(h, 56, 0));
 }
 struct Slot { uint64_t seq = 0, off = 0, len = 0, hash = 0, end = 0, named = 0; };
@@ -424,7 +428,7 @@ void slot_bytes(uint8_t* b, const Slot& s) {
 // A file opened and its newest readable commit found.
 struct Opened {
     Fd f;
-    uint64_t size = 0, chunk = 0;
+    uint64_t size = 0, chunk = 0, figure = 0;
     Slot slot;
     std::vector<uint8_t> meta;
 };
@@ -458,6 +462,8 @@ bool open_log(const std::string& path, const SessionFileIdentity& id, bool rw, O
         return fail("saved with another model or configuration than this runtime's");
     o.chunk = get64(h + 32);
     if (o.chunk < 4096 || o.chunk > (64u << 20)) return fail("invalid chunk size");
+    o.figure = get64(h + 40);   // (reserved[0], return-save3-144: 0 in a file written before it - the figure is
+                                //  covered by the header hash above, so the check passed whatever it holds)
     Slot cand[2];
     int n = 0;
     for (int k = 0; k < 2; ++k) {
@@ -766,7 +772,12 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
         fd = fresh.fd;
         uint8_t h[kData];
         std::memset(h, 0, sizeof h);
-        header_bytes(h, id, chunk);
+        // return-save3-144: the figure this file's header carries - what the save answered for the conversation
+        // (SavedConversation::reply_start), else the deepest recorded checkpoint that is a start of it
+        // (session_last_reply_start; a pin cut makes that the pin, the capture's own answer being the sound one).
+        // 0: the file does not say.  session_file_figure is the one rule; the index's peek carries the same.
+        const uint64_t figure = session_file_figure(image);
+        header_bytes(h, id, chunk, figure);
         if (!pwrite_all(fd, h, kData, 0)) return fail_errno("write error", errno);
     } else if (::ftruncate(fd, (off_t) start) != 0) {   // (what a save that died left past the commit)
         return fail_errno("truncate error", errno);
@@ -1061,6 +1072,7 @@ bool session_log_read(const std::string& path, const SessionFileIdentity& id, Sa
     image = std::move(out);
     image.file = path;
     image.file_commit = o.slot.hash;
+    image.reply_start = o.figure > 0 ? (int64_t) o.figure : -1;   // (return-save3-144; 0 in the header: not told)
     bytes = (size_t) o.size;
     return true;
 }
@@ -1096,6 +1108,7 @@ bool session_log_peek(const std::string& path, const SessionFileIdentity& id, Se
     if (deepest != SIZE_MAX && !read_ids(deepest_a)) return fail();
     if (floor != SIZE_MAX && !read_ids(floor_a)) return fail();
     out = {};
+    out.figure = o.figure;   // (return-save3-144: the header's figure, for the writer's extension gate)
     out.live.ids = std::move(sk.images[0].live.c.ids);
     out.live.imgs = std::move(sk.images[0].live.c.imgs);
     for (size_t j = 0, a = 6; j < sk.images[0].cks.size(); ++j, a += 6) {

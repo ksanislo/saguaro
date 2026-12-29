@@ -113,6 +113,9 @@ The model host's ported models, measured against their old engines on Tesla T4s:
 
 Fixed:
 
+- **A chat that comes back without its last answer's thinking saves only what is new.** The first save after a restart or
+  a parked chat's return wrote the whole conversation again (hundreds of MB on a long chat). A chat that only shares
+  the opening with a saved one still gets a file of its own.
 - **Inkling 2 on a 16 GB AMD card no longer runs out of GPU memory when the first question is a long one**: the read asks
   for its work memory first, and the least used experts make room. 1.4.3 has the same fault.
 - A chat a server hands over at the start is no longer removed by the check of the session folder's size.

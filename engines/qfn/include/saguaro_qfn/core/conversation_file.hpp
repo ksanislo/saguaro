@@ -11,6 +11,7 @@
 
 #include "saguaro_qfn/core/conversation_cache.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -350,9 +351,52 @@ struct SessionPeek {
     bool cvec = false;
     uint64_t bytes = 0;
     uint32_t version = 0;
+    uint64_t figure = 0;                    // return-save3-144: where the file's last reply starts - the appending
+                                            // file's header figure (session_log's reserved[0]), or for a just-written
+                                            // image session_file_figure's answer; 0: the file does not tell (v1/v2,
+                                            // a v3 written before return-save3-144, or no checkpoint of it)
 };
 // `c`, a checkpoint of the file `p` describes, goes into p.starts when it is a start of its live conversation.
 void session_peek_start(SessionPeek& p, const ConversationCheckpoint& c);
+
+// return-save3-144: where `chain`'s deepest checkpoint that is a start of the live conversation (`live_ids`,
+// `live_imgs` - session_peek_start's rule: its ids a prefix of the live ids, below it exactly the live pictures)
+// begins: its token count, or -1 when no checkpoint of the chain is such a start.  Answered for a capture from its
+// WHOLE chain, before the file's pick (session_checkpoint_indexes) cuts it down - a pin cut keeps the pin, and the
+// figure a file's header carries must be the reply's start even where the recorded checkpoints no longer hold it.
+inline int64_t session_reply_start_of(const std::vector<ConversationCheckpoint>& chain,
+                                      const std::vector<int32_t>& live_ids,
+                                      const std::vector<ConversationImageKey>& live_imgs) {
+    int64_t at = -1;
+    for (const ConversationCheckpoint& c : chain) {
+        const size_t n = c.ids.size();
+        if (n == 0 || n >= live_ids.size() || !std::equal(c.ids.begin(), c.ids.end(), live_ids.begin())) continue;
+        size_t below = 0;
+        while (below < live_imgs.size() && live_imgs[below].start < (int64_t) n) ++below;
+        if (c.imgs.size() != below || !std::equal(c.imgs.begin(), c.imgs.end(), live_imgs.begin())) continue;
+        if ((int64_t) n > at) at = (int64_t) n;
+    }
+    return at;
+}
+// return-save2-144: where the session file `s`'s LAST reply starts - the deepest checkpoint that is a start of
+// the file's conversation (the one the save made at a prompt's end, session_peek_start's rule), -1 when the file
+// does not tell (no checkpoint of it).  A save replaces what is past the place's divergence; following the file is
+// only sound when the replaced part is the last reply alone, which needs this figure.  Where a pin cut the recorded
+// checkpoints the deepest one is the pin, not the reply's start (F1) - session_file_followable's figure (a file's
+// header, SavedConversation::reply_start) is the sound answer there.
+inline int64_t session_last_reply_start(const SavedConversation& s) {
+    return session_reply_start_of(s.checkpoints, s.live.ids, s.live.imgs);
+}
+// The figure a session file's write carries for `s` (return-save3-144): the conversation's own answer
+// (SavedConversation::reply_start, the capture's from its whole chain), else the deepest recorded checkpoint
+// that is a start of it (session_last_reply_start - a park's image holds the whole chain), 0 when neither
+// tells.  The appending file's header (session_log's reserved[0]) and the index's peek (SessionPeek::figure)
+// both carry it.
+inline uint64_t session_file_figure(const SavedConversation& s) {
+    if (s.reply_start > 0) return (uint64_t) s.reply_start;
+    const int64_t at = session_last_reply_start(s);
+    return at > 0 ? (uint64_t) at : 0;
+}
 bool session_file_peek(const std::string& path, const SessionFileIdentity& id, SessionPeek& out, std::string& error);
 // `path` holds a save (.session or .sessionlog: the identity sits at the same place) of `id.retired`.  Header only, so
 // a retired file damaged further in still counts as one.

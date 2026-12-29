@@ -15,6 +15,7 @@
 #include "saguaro_qfn/core/session_log.hpp"
 #include "saguaro_qfn/core/write_pacer.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -120,6 +121,30 @@ using FetchJobPtr = std::shared_ptr<FetchJob>;
 // How long a request waits for the turn save it would continue from (wait_turn_save) before it reads its prompt
 // instead: a save lands far faster than its tokens are read again, and this stays under the watchdog's 60 s.
 constexpr std::chrono::seconds kTurnSaveWait{30};
+
+// Whether a place that took `tokens` of the session file's conversation may write on that file (its turn saves
+// follow it, SessionDir::follow): all of it (its next turn goes on at the file's end), or part of it but at
+// least up to the start of the file's LAST reply - so that what the file's save replaces is the last reply alone
+// (a chat that came back with its tail gone, P40 12-28).  The start is the figure the file's own header carries
+// where it has one (SavedConversation::reply_start, return-save3-144: the save's answer from the conversation's
+// WHOLE chain, sound even where a pin cut the recorded checkpoints down to the pin, F1), else the deepest
+// recorded checkpoint that is a start of it (session_last_reply_start); the two take the deeper, a figure left
+// stale by a step back not admitting what the recorded checkpoints no longer would.  A file that carries no
+// figure - v1/v2, or a v3 written before return-save3-144 - does not tell where its last reply starts and cannot
+// be made to: a pin's cut and an ordinary recorded pair are the same bytes at read time, so it is not followed
+// on a part taken (its chat goes on with a file of its own; the next save writes the figure, and the file is
+// followed after that).  Less than the start - a chat that only starts like the file's (agents share a 10-20K
+// token opening), an edit further back - gets a file of its own and leaves the file untouched, as before the
+// widening of 12-28 (f352499b99).
+inline bool session_file_followable(const SavedConversation& s, int64_t tokens) {
+    const int64_t live = (int64_t) s.live.ids.size();
+    if (tokens <= 0 || live <= 0 || tokens > live) return false;
+    if (tokens >= live) return true;   // took all of it
+    if (s.reply_start <= 0) return false;   // the file does not tell (return-save3-144)
+    int64_t at = s.reply_start;
+    if (const int64_t derived = session_last_reply_start(s); derived > at) at = derived;
+    return tokens >= at;
+}
 
 // The exit save's time budget for `bytes` at `rate` bytes/s (0: none measured - kExitSaveAssumedRate, a slow SATA
 // disk's): half again the plain write time plus 5 s, in [kExitSaveMinS, kExitSaveMaxS].
@@ -259,10 +284,17 @@ public:
     std::optional<SavedConversation> fetch(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
                                            bool cvec, int64_t beat, int64_t& tokens, bool* in_ram = nullptr,
                                            bool landed_only = false);
-    // A track for a place that took the whole conversation of `path` as read at `commit`: its first turn save is then
-    // a delta onto that file, as its next ones are.  Only for all of it - a chat that only starts like the file's must
-    // not write there.  Another save that moves the file first breaks the track (the next capture is whole).
-    // nullptr: no such file.
+    // A track for a place that took `tokens` of `path`'s conversation as read at `commit`: its first turn save
+    // is a delta onto that file from the common length, as its next ones are; a file holding more than the place
+    // took has its part past the common length replaced, as an ordinary next turn after a step back does.  The
+    // caller follows only what session_file_followable admits (return-save2-144): the whole conversation, or a
+    // part taken at least up to the start of the file's LAST reply (the figure the file's header carries for it,
+    // SavedConversation::reply_start, return-save3-144; else the deepest recorded checkpoint that is a start of
+    // it, session_last_reply_start) - so what the file's save replaces is the last reply alone (a chat that came
+    // back with its tail gone, P40 12-28).  A file that carries no figure is not followed on a part taken.  A
+    // place that took less - a chat that only starts like the file's (agents share a 10-20K token opening), an
+    // edit further back - takes no track and gets a file of its own, the file untouched.  Another save that
+    // moves the file first breaks the track (the next capture is whole).  nullptr: no such file.
     std::shared_ptr<SessionTurnTrack> follow(const std::string& path, uint64_t commit, int64_t tokens);
     // How far the folder - its files, and the writer's queued and running images - continues `ids`, without reading
     // anything (the index and the images' tokens only): for a caller deciding where a request goes (a batch slot's
