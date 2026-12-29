@@ -12,7 +12,7 @@ the chat's first window. The same shape on Inkling (4096 at ~350 tok/s) waited 5
 ### saguaro-qfn bounds it three ways, all quoted
 
 **(a) The chunk beside running answers, sized by TIME - the exact rule this plan asks the host for.**
-`engines/qfn/include/saguaro_qfn/program/batch_read.hpp:44-56`:
+`engines/qfn/include/saguaro_qfn/program/batch_read.hpp:31-38`:
 
 > "PLAN gate-read-stall (b), MANAGER FINDING 12-08 13:20): the real 3.2 s gap of the 1.3.5 gate was one 16K prompt
 > chunk read beside live slots - the slots get a window only between chunks, so one chunk must stay under ~1 s at the
@@ -22,7 +22,7 @@ the chat's first window. The same shape on Inkling (4096 at ~350 tok/s) waited 5
 > smallest chunk (a chunk under it trades its fixed cost for decode gaps - SAGUARO_GLM_PREFILL_MIN_CHUNKS' 512).
 > Returns the chunk the read takes: never above `chunk` (a solo read's big chunk stands), never under `floor`."
 
-with the named constants at `batch_read.hpp:51-53`:
+with the named constants at `batch_read.hpp:39-41`:
 
 ```cpp
 inline constexpr double kBesideChunkBudgetMs = 1000.0;
@@ -98,11 +98,13 @@ int64_t ReadPath::lone_read() const { return st_.stages.empty() ? 0 : std::max<i
 
 `SAGUARO_READ_YIELD` (`generate.cpp:9500-9504`): "the reads beside the slots go in pieces of at most
 SAGUARO_READ_YIELD_CHUNK tokens (2048), the read with the least left first (one not fed for
-SAGUARO_READ_YIELD_STARVE_S, 20, goes first); at a piece boundary they yield to a waiting text request".
+SAGUARO_READ_YIELD_STARVE_S, 20, goes first); at a piece boundary they yield to a waiting text request`.
 `SAGUARO_BATCH_DECODE_SHARE` (`generate.cpp:16377ff`): decoding gets up to this share of the read's time (0.5; 1.0 on
-Metal). The family's smallest-good-chunk declarations: `beside_chunk`'s floor 512 (`batch_read.hpp:52`, the GLM
+Metal). The family's smallest-good-chunk declarations: `beside_chunk`'s floor 512 (`batch_read.hpp:40`, the GLM
 `SAGUARO_GLM_PREFILL_MIN_CHUNKS`'s 512), the turns' floor 1024 (`read_turns.hpp:24`), and
-`qfn_host_engine.cpp:265`: `read_turn_least() = max(1024, sp.chunk())`.
+`qfn_host_engine.cpp:263-266` (Metal-only, `#if defined(SAGUARO_GPU_METAL)`):
+`read_turn_least() = max(1024, sp.chunk())`; on CUDA qfn takes Model's default 1024 (`model.hpp:582`), and its
+`beside_least` stays the host's 512 - the wiring at `host_main.cpp:1298` is turn families && `!reads_beside()` only.
 
 ### What the host already has (runtime/sched), family by family
 
@@ -161,7 +163,7 @@ The rest of the machinery, all in `host_loop.cpp` unless noted:
 
 | family | reads_beside | read_turn_ms | reads_yield | reads_together | smallest-good-chunk declarations |
 |---|---|---|---|---|---|
-| qfn | engine's (`qfn_host_engine.cpp:261`) | engine's (`:262`) | via engine | engine's (`:285`, >1 when beside) | floor 512 / turns 1024 / `read_turn_least = max(1024, sp.chunk)` (`:265`); caps its own pieces (generate.cpp:16973+) |
+| qfn | engine's (`qfn_host_engine.cpp:261`) | engine's (`:262`) | via engine | engine's (`:285`, >1 when beside) | floor 512 / turns 1024 / `read_turn_least = max(1024, sp.chunk)` (`:263-266`, **Metal-only** - on CUDA qfn takes Model's default 1024); caps its own pieces (generate.cpp:16973+) |
 | ling | false (`ling_host.cu:457-460`: "a read and a step cannot run at once") | `read_turn_ms_env()`, default 1000 (`ling_host.cu:151`, `ling_spec.hpp:65-68`, env `SAGUARO_LING_READ_TURN_MS`) | true (`:453`, yields at `:253`) | 1 | `read_turn_least`'s 1024 (the default, wired into `beside_least` at `host_main.cpp:1299`) |
 | ik2 | false | 1000 (`ik2_model.hpp:52`) | true (`:59`) | 1 | `read_turn_least`'s 1024 (the default, wired). `models/ik2/ik2_spec.hpp` is being edited by ik2-room-144 - NOT touched here; ik2 needs only a `read_chunk_least()` number if its smallest good chunk is above 1024 (today it declares none and takes 1024) |
 | glm | engine's (`glm_model.cpp:34` false, `:396` bound) | 0 | true (`glm_model.hpp:52`) | 1 | engine's `SAGUARO_GLM_PREFILL_MIN_CHUNKS` / `SAGUARO_GLM_PREFILL_BESIDE` 1024 (`src/core/glm_prefill.cu:4589-4665`) |
@@ -171,8 +173,10 @@ The rest of the machinery, all in `host_loop.cpp` unless noted:
 | mm3 | engine && stages (`mm3_runtime.cpp:341`) | 0 | engine (`:246`) | 1 | host's 512 |
 | nemochonk | false | 0 | true (`nc_model.hpp:211`) | 1 | `read_chunk() = max_chunk * 4` (`nc_model.hpp:206`) |
 
-Only QFN overrides `read_turn_least` (`model.hpp:582` default 1024); the turn families (ling, ik2) take that default
-1024, wired into `beside_least` at `host_main.cpp:1299`; the families with `read_turn_ms() = 0` take the HostConfig
+Only QFN overrides `read_turn_least` - and only on Metal (`qfn_host_engine.cpp:263-266`,
+`#if defined(SAGUARO_GPU_METAL)`); on CUDA qfn takes Model's default 1024 (`model.hpp:582`), as the turn families
+(ling, ik2) do - wired into `beside_least` at `host_main.cpp:1299` (turn families && `!reads_beside()` only, so
+qfn's `beside_least` stays the host's 512 either way); the families with `read_turn_ms() = 0` take the HostConfig
 default 512. No family declares a "smallest good chunk" for the HOST's by-time sizing beyond that.
 
 ### The gap this plan closes
@@ -273,7 +277,7 @@ The chunk a read takes with the switch on is `min(whole, max(floor, ~1 s of its 
 by-time size is 310 -> 256 after the `kPass` rounding, **below both families' 1024 floors** - so Ling and Inkling
 read in 1024-token chunks (~3.3 / ~2.9 s), not a literal second. That is the plan's own bound ("never below the
 family's smallest good chunk"): the floors exist because a smaller chunk pays the pass over the streamed experts too
-often (`read_turns.hpp:24`, `kChunkFloor` 1024; QFN's beside floor is 512, `batch_read.hpp:52`). The wait halves
+often (`read_turns.hpp:24`, `kChunkFloor` 1024; QFN's beside floor is 512, `batch_read.hpp:40`). The wait halves
 (Ling) to a quarter (Inkling); a Qwen read was already capped by its engine, the host's switch is the same rule on
 the outside.
 
