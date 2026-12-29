@@ -50,6 +50,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(ling_rows_test tests/ling_rows_test.cpp)
   target_include_directories(ling_rows_test PRIVATE ${_ling_inc})
   add_test(NAME ling_rows_test COMMAND ling_rows_test)
+  # pictures' positions: a prompt read in pieces, cut or stopped anywhere, has the positions of one whole read
+  add_executable(ling_mrope_test tests/ling_mrope_test.cpp)
+  target_include_directories(ling_mrope_test PRIVATE ${_ling_inc})
+  add_test(NAME ling_mrope_test COMMAND ling_mrope_test)
   # LingTower's place() (REVIEW-RESULT F1, unit 5): R1's order as a pure function of the facts - a request the
   # facts place off the card ends that request only, so the next request with the room it needs now is placed on
   # the card again.  place() reads the facts and the backend flag alone: no card, no encode, the tower never
