@@ -78,6 +78,19 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 growth by the known pools: it ends when the named holders are full, never by "other" itself, and is
                 capped (that tool's docstring).  The Mac
                 and the win host have no /proc, so their engines print no ledger line: NOT-RUN, recorded as that
+  small-ram    tools/gate/small_ram.py (PLAN-gate-small-ram-144: found 12-29 by hand, by no gate step - Ling on
+                the host fails every short prompt when GPU + RAM do not hold the model, saguaro-ik2 runs out of GPU
+                memory when the FIRST request is a long prompt, a short chat stands still beside a long read):
+                every model the install serves by default plus the tree's Inkling reference configs, each skipped
+                with a line where the model is not on the host machine, four scenarios per model on fresh starts
+                the step stops again: (a) a fresh start whose first request is a 20K+ prompt; (b) a start with the
+                experts' RAM capped so some come from the drive (the cap from the load's own figures), then three
+                short prompts, a long read, a follow-up; (c) a short chat 2 s and 20 s into a long read, 3 s
+                between its two turns - first words and tok/s; (d) the start from the STOCK setup's own config,
+                unchanged.  An error, an empty or broken answer, an engine that ended = FAIL; speeds print beside
+                their per-step bound and FAIL only past it; greedy texts are never compared for equality.  The
+                whole within SMALL_RAM_DEADLINE_S (900: the plan's 15 minutes a model on a P40) a model, and the
+                step stops only the server it started itself
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
   soak          (rc tags by default; --soak forces it on any ref, --no-soak skips it; --soak-min N, 15-30,
                 default 20) the install's own server started like the other steps, then
@@ -89,7 +102,7 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 the report carries TTFT p50/p90 first-turn vs resume and the total answers.  Its own ledger
                 lines are judged by the ram-growth step's two rules too
 
-Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer, long-ctx, ram-growth and the load step (1.3.4: its mangonel rc1 and
+Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer, long-ctx, ram-growth, small-ram and the load step (1.3.4: its mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine; Paul had to stop his Qwen4
 by hand) - the gate clears production off the cards first, per host: a CLAIM line in the host's /tmp/gpu-status
 (removed after), the host's agents held, production stopped, and ALWAYS restored (a trap EXIT - the script's
@@ -158,7 +171,7 @@ probe PATH, the reserve and the sm_86 arch bugs).  In order:
                 --update --config <the gate's own config> must replace the held engine through the file-in-use rule
                 (the one from before aside as <exe>.update-running) and exit 0 - a ref without the rule fails here
                 (the link cannot write the held file; the update rolls back)
-  served-smoke, monitor, page, restart-saves, long-answer, long-ctx, load
+  served-smoke, monitor, page, restart-saves, long-answer, long-ctx, small-ram, load
                 the model steps - the same steps the Linux hosts run, with the install's own commands - SKIP
                 (and pass) while nvidia-smi does not answer: they apply once the VM gets a GPU.  Each prints its
                 SKIP line before anything else, so a cardless VM never pays for a model load
@@ -274,7 +287,10 @@ HOSTS = {
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
 MODEL_STEPS = ("stock-start", "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx",
-               "ram-growth", "load", "soak")   # monitor/page/ram-growth/soak start the server when none is up
+               "ram-growth", "small-ram", "load", "soak")   # monitor/page/ram-growth/soak start the server when none is up; small-ram starts and stops its own per scenario
+# The small-ram step's deadline per model (PLAN-gate-small-ram-144 item 3: the whole of the new steps within
+# 15 minutes a model on a P40).  The tool FAILs with the figures when a scenario would run past it.
+SMALL_RAM_DEADLINE_S = 900
 # The soak step's minutes (the plan gate-soak-betas: every RC that looks ready to go gets a 15-30 minute load
 # test): --soak-min N, allowed 15-30, default 20.  The step runs for rc tags by default; --soak forces it on
 # any ref (a beta's run), --no-soak skips it (a beta run, or a quick rc re-check - which then makes the rc
@@ -571,9 +587,10 @@ def derive_longctx_config(cfg_path, log_path, out_path):
 
 # ------------------------------------------------------------------------------------------------ the steps
 _BASE_LINUX_STEPS = ("update", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
-                     "restart-saves", "long-answer", "long-ctx", "ram-growth", "soak")
+                     "restart-saves", "long-answer", "long-ctx", "ram-growth", "small-ram", "soak")
 _BASE_WIN_STEPS = ("update", "check", "setup", "build-log", "probe", "update-running", "served-smoke",
-                   "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth", "soak")
+                   "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth", "small-ram",
+                   "soak")
 
 
 def _parse_step_names(value, flag: str) -> list | None:
@@ -659,7 +676,8 @@ def steps_for(host: str, ref: str, a) -> list:
              ("restart-saves", _step_restart_saves(beta, a)),
              ("long-answer", _step_long_answer(beta, a)),
              ("long-ctx", _step_long_ctx(beta, a)),
-             ("ram-growth", _step_ram_growth(beta, a))]
+             ("ram-growth", _step_ram_growth(beta, a)),
+             ("small-ram", _step_small_ram(beta, a))]
     # --only names a conditional step to run alone (--only soak on a commit, --only load): naming it
     # brings it in even when its default rule would leave it out; --no-soak still vetoes a named soak.
     if a.load or (only and "load" in only):
@@ -1605,6 +1623,30 @@ def _step_ram_growth_win() -> str:
     return f'Write-Output "ram-growth {RAM_NOT_RUN}"\nexit 0\n'
 
 
+def _step_small_ram(beta: str, a) -> str:
+    """The small-RAM step (PLAN-gate-small-ram-144): tools/gate/small_ram.py per model - every model the
+    install serves by default plus the tree's Inkling reference configs (the tool's --list-models), each
+    skipped with a line where the model file is not on the host machine, four scenarios per model on fresh
+    starts the step stops again.  The whole within SMALL_RAM_DEADLINE_S a model (the plan's 15 minutes on a
+    P40); the step stops only the server it started itself."""
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+{_out_block(a)}
+PLAN=$("$BETA/.venv/bin/python" tools/gate/small_ram.py --root "$BETA" --list-models) || exit 1
+if [ -z "$PLAN" ]; then echo "small-ram: no model config in $BETA - the install is not set up for any model"; exit 1; fi
+RC=0
+while IFS=$'\\t' read -r NAME CFG MODEL; do
+  if [ -n "$MODEL" ] && [ ! -e "$MODEL" ]; then
+    echo "SKIP small-ram [$NAME]: the model $MODEL is not on this host"
+    continue
+  fi
+  echo "small-ram [$NAME]: $CFG"
+  "$BETA/.venv/bin/python" tools/gate/small_ram.py --config "$CFG" --root "$BETA" --port {a.port} --out "$GATE_OUT" --deadline-s {SMALL_RAM_DEADLINE_S}{_keep_work_arg(a)} || RC=1
+done <<< "$PLAN"
+exit $RC
+"""
+
+
 def _step_load(beta: str, a) -> str:
     """The short load run, for the engines that changed (--load): tools/parity_load.py --steady-s <n>."""
     return f"""cd {beta} || exit 1
@@ -2315,7 +2357,8 @@ def steps_for_win(ref: str, a) -> list:
              ("restart-saves", _step_restart_saves_win(beta, a)),
              ("long-answer", _step_long_answer_win(beta, a)),
              ("long-ctx", _step_long_ctx_win(beta, a)),
-             ("ram-growth", _step_ram_growth_win())]
+             ("ram-growth", _step_ram_growth_win()),
+             ("small-ram", _step_small_ram_win(beta, a))]
     if a.load or (only and "load" in only):
         steps.append(("load", _step_load_win(beta, a)))
     if soak_wanted(ref, a) or (only and "soak" in only and not getattr(a, "no_soak", False)):
@@ -2610,6 +2653,31 @@ def _step_load_win(beta: str, a) -> str:
             + 'if (-not (Test-Path "tools\\parity_load.py")) { Write-Output "SKIP load: tools/parity_load.py is not in this tree"; exit 0 }\n'
             + f'& ".venv\\Scripts\\python.exe" tools\\parity_load.py --steady-s {a.steady_s}\n'
             + "exit $LASTEXITCODE\n")
+
+
+def _step_small_ram_win(beta: str, a) -> str:
+    """The small-RAM step on the Windows VM (PLAN-gate-small-ram-144): the same step as the Linux hosts, in
+    PowerShell - the tool's own model list, each model the tool runs its four scenarios on.  SKIPs without a
+    card (the VM has no GPU passthrough yet; a SKIP is a pass, not a failed release)."""
+    return (f"$BETA = {_psq(beta)}\n"
+            + "Set-Location $BETA\n"
+            + _win_gpu_gate("small-ram") + _win_out()
+            + '$PLAN = & ".venv\\Scripts\\python.exe" tools\\gate\\small_ram.py --root "$BETA" --list-models\n'
+            + "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+            + 'if (-not $PLAN) { Write-Output "small-ram: no model config in $BETA - the install is not set up for any model"; exit 1 }\n'
+            + "$rc = 0\n"
+            + "foreach ($line in @($PLAN)) {\n"
+            + "  if (-not $line) { continue }\n"
+            + '  $parts = $line -split "`t"\n'
+            + "  $name, $cfg, $model = $parts[0], $parts[1], $parts[2]\n"
+            + "  if ($model -and -not (Test-Path $model)) {\n"
+            + '    Write-Output "SKIP small-ram [$name]: the model $model is not on this host"\n'
+            + "    continue\n"
+            + "  }\n"
+            + f'  & ".venv\\Scripts\\python.exe" tools\\gate\\small_ram.py --config "$cfg" --root "$BETA" --port {a.port} --out "$GATE_OUT" --deadline-s {SMALL_RAM_DEADLINE_S}{_keep_work_arg(a)}\n'
+            + "  if ($LASTEXITCODE -ne 0) { $rc = 1 }\n"
+            + "}\n"
+            + "exit $rc\n")
 
 
 def _step_soak_win(beta: str, a) -> str:
