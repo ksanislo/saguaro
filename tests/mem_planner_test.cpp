@@ -150,6 +150,38 @@ int main() {
         CHECK(8ull * 152520ull <= 8ull * 1048576ull);  // the pair's product stays under the request's
     }
 
+    // ---- PLAN-small-machines-144 step 4: the plan with GPU + RAM below the model - the verdict on a machine too
+    // small for the model, for the two default families the qfn engine serves.  Qwen4's default file (UD-Q4_K_XL,
+    // the paul fixture's own demand) at the family's default 64K context with 2 chats: valid - the card holds the
+    // dense weights and the resident window, and the experts split three ways (VRAM, the RAM store, the drive) and
+    // stream as they route.  Qwen3.8-Flash-Next's biggest file (q8_0, the family's own figures: dense_gib /
+    // quant_gib, K/V 12672 B/token) on the same 8 GB card: refused by the card that cannot hold its dense weights
+    // - the same PC the setup refuses by name (families/qfn.py's unsupported()). ----
+    {
+        const auto f = discrete({8 * GiB}, {0}, 16 * GiB);
+        ModelDemand d = demand(1407835755, 23311270389, 11616, 32768, 2237241754);
+        d.kv_slot_slack = 1;
+        const auto r = plan(f, d, config(65536, 2, 0));
+        CHECK(r.valid);
+        CHECK(r.expert_vram == 3802957819ull);
+        CHECK(r.expert_ram == 10601103360ull);
+        CHECK(r.expert_ssd == 8907209210ull);
+        CHECK(r.expert_vram + r.expert_ram + r.expert_ssd == 23311270389ull);   // the experts split three ways
+        CHECK(r.devices.size() == 1 && r.devices[0].ok);
+        CHECK(r.host_capacity == 12884901888ull);   // 16 GiB - max(4 GiB, 10 %)
+        CHECK(r.pinned_need == 2283798528ull);      // (2 + 1) x 65536 x 11616
+    }
+    {
+        const auto f = discrete({8 * GiB}, {0}, 16 * GiB);
+        ModelDemand d = demand(7079645188, 181145388059, 12672, 32768, 2237241753);
+        d.kv_slot_slack = 1;
+        const auto r = plan(f, d, config(65536, 2, 0));
+        CHECK(!r.valid);
+        CHECK(r.largest_term == "device 0");
+        CHECK(r.shortfall == 1972660637ull);        // the dense share + the window over the card's room
+        CHECK(r.devices.size() == 1 && !r.devices[0].ok);
+    }
+
     // ---- CTX-3a's asymmetric two-node host (ARCH 5.2's second test): only node 1 is full ----
     {
         // 2 cards of 8 GiB, one per node; 9 GiB of RAM over nodes {8 GiB, 1 GiB}: node 1 keeps 596523236 B
