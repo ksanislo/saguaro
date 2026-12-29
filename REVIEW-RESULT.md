@@ -1,95 +1,107 @@
-# REVIEW-RESULT-ds4-joined-144
+# REVIEW-RESULT-ds4-pictures-144
 
 Verdict: MERGE-WITH-NITS
 
-Reviewed `git diff 74c010cc3432541e8b158d4483a0dc645a6ccd2e..HEAD` against PLAN-ds4-joined-144.md and
-REPORT-ds4-joined-144.md. The branch's own work is three commits on top of the required merge:
-`16f5a58936` (item 4), `9d8d793ad1` (item 5), `08bee36c03` (the report). The merge `c650141a50` brings in
-`saguaro/q1-int-144` (223 commits, tip `f51aaccda1`, verified an ancestor of HEAD) and was checked clean:
-the only files both sides touched are `config/env_reads_allow.txt`, `docs/design/DS4-ON-HOST.md` and
-`serve/env_switches.py`, and in all three the merge preserves both sides' additions byte for byte
-(side-1-only lines verified present against side 2); no C++ file was touched by both sides, so every C++
-blob in the tree is one reviewed branch's own, as compiled there.
+Reviewed `git diff f45cbfd4a7d2d44a6466502ab2f0f9bce60b0eaf..HEAD` against PLAN-ds4-pictures-144.md and
+REPORT-ds4-pictures-144.md. The branch's own work is the required FIRST merge plus four commits: `1acb507fa9`
+(the merge of `saguaro/q1-int-144`), `be06ef4116` (step 1, the tower's facts sized/declared/booked),
+`b00237ba07` (step 2, the seat and the runtime's seating), `417955327b` (step 3, the serve side), `78d25a34b3`
+(step 4, the state and the report). The unit's own contribution is `1acb507fa9..HEAD` - 20 files, all
+DeepSeek's pictures (`src/ds4`, `models/ds4`, `serve/families/ds4*`, the tests, the doc, the report); the
+merge's other content is `q1-int-144`'s integration, reviewed per commit in its own units. The old program
+(`src/ds4/ds4_main.cpp`) is not in the diff.
+
+The merge `1acb507fa9` (parents `f45cbfd4a7`, `2407dd0bc1`) was checked clean: `2407dd0bc1`
+(`saguaro/q1-int-144`'s tip) is an ancestor of HEAD, no conflict marker anywhere in the tree, and of the
+seven files both sides touched six (`models/ds4/ds4_runtime.{cpp,hpp}`, `ds4_pack.hpp`,
+`tests/ds4_pack_test.cpp`, `src/ds4/ds4_model.{cu,hpp}`) are byte-identical across both sides and the merge
+result, so no code could be lost. The seventh, `docs/design/DS4-ON-HOST.md`, took side-1's newer version;
+the 22 side-2 lines it drops are superseded older prose (an older state header, the pre-consolidation
+give-way/drafter card-test paragraphs), not current content.
 
 ## Plan conformance
 
 | # | PLAN item | State |
 |---|---|---|
-| 0 | FIRST merge `saguaro/q1-int-144` | done (`c650141a50`; clean merge verified above) |
-| 1 | give-way while a drafted step runs / a draft ring is live - answered with file:line, fix what is wrong | done - answered safe, no code change; the cited lines verified here (below) |
-| 2 | the plan books drafter, rings and take slots each once, drafting on and off | done - answered safe and pinned: `models/ds4/tests/ds4_pack_test.cpp:145-203` re-run green (40/40 below) |
-| 3 | width-1 step after a partly refused window: every recurrent state rolled back | done - answered safe with the reason; `keep()` verified at `models/ds4/ds4_runtime.cpp:343-361` (commits kept rows via `spec_commit`, resets `spec_windows`/`spec_tails`), `decode()` resets at entry (`:280`) |
-| 4 | `serve/families/ds4.py`: drafting settings translated, nothing refused the host now does | done (`16f5a58936`) |
-| 5 | `docs/design/DS4-ON-HOST.md`: state of every unit + ONE ordered card test list with commands and expected results | done (`9d8d793ad1`; the list "The card tests, in order" holds five ordered tests, each with command and expected result, smallest machine first) |
-| 6 | commit per step | done (items 1-3 change no code - nothing to commit; 4, 5, and the report each their own commit) |
-| 7 | REPORT-ds4-joined-144.md: answers, done/not done honest, known gaps | done (`08bee36c03`, `git add -f` per ref/RULES.md, precedent cited) |
-| 8 | CPU build and tests, CUDA + HIP compile of the changed files | done - CPU build and the family's tests re-run here (below); CUDA/HIP: the branch changed no C++/CUDA file (its whole diff is `serve/families/ds4.py`, `serve/test_ds4_host.py`, `docs/design/DS4-ON-HOST.md`, `REPORT-ds4-joined-144.md`), so there are no changed CUDA targets and no changed file with a HIP part; the merge's C++ is `q1-int-144`'s, compiled and reviewed per commit there |
+| 0 | FIRST merge `saguaro/q1-int-144` into the branch | done (`1acb507fa9`; clean, verified above) |
+| 1 | CPU build and tests | done - rebuilt and re-run here (below), all green |
+| 2 | CUDA + HIP compile of the changed files; NO card, no model start | done - CUDA rc 0 (nvcc 13.1, `-j6`), HIP `-fsyntax-only` PASS on the three changed files; nothing with a GPU run here |
+| 3 | `ref/RULES.md` binds (book every new buffer, one load line, commit per piece, no push) | done - the loan and the pinned weights booked (`ds4_vision.cuh:37,85`, `ds4_pack.hpp:197-198,388`), the one load line carries pictures (`ds4_runtime.cpp:290-298`), four commits, nothing pushed |
+| 4 | a REAL port on the shared parts; the old program's loop never called or wrapped, keeps working unchanged, stays the default | done - `DEFAULT_HOST` stays `False` (`serve/families/ds4.py:23`); `ds4_main.cpp` untouched; the seat is a callback seam (`Ds4SpanEncoder`), the old GENI path neither called nor wrapped |
+| 5 | the tower behind `vision::Tower` as `models/mm3/mm3_tower` does it: memory booked, picture rows at the prompt's place with the picture keys, a picture that does not fit ends that request alone | done - `Ds4Tower` (`models/ds4/ds4_tower.{hpp,cpp}`) over the full `vision::Tower` interface, the host takes it at `runtime/sched/src/host_loop.cpp:181`; rows seated at each picture's `start` (`ds4_runtime.cpp:308-332`); a refusal removes the partial file and ends that request (`ds4_tower.cpp:80-83`, admission `host_loop.cpp:621`) |
+| 6 | `serve/families/ds4.py` passes pictures on | done - `--vision` translated, not refused (`ds4.py:110-117`); the family's facts in `serve/families/ds4_pictures.py` in the shared IMG1 step (`serve/server.py:7106`) |
+| 7 | tests on the fake card, one that fails without the change | done - `ds4_tower_test` (a fake span encoder; `ds4_tower.{hpp,cpp}` are new, so it cannot build without the change) |
+| 8 | commit per step, state in `DS4-ON-HOST.md`, `REPORT-...md`: done/not done honest, memory booked, exact card test commands, known gaps | done - four commits; `docs/design/DS4-ON-HOST.md` § "Unit 6: pictures (state)"; the report's gaps and the manager's card commands |
 
-No required item is absent, and no test was weakened: the two `--dspark` rows leaving the refusal test
-(`serve/test_ds4_host.py:112-115`) is the plan asking for exactly that (item 4: the flag must no longer be
-refused), and the new `test_dspark_is_translated_not_refused` (`:122-140`) pins all three values end to end
-(env, `out["draft"]`, the host's `--draft 15`, the notes, the off/none shapes).
+No required item is absent or deferred, and no test was weakened: `--vision on` leaving the refusal test
+(`serve/test_ds4_host.py:112-116`) is the plan asking for exactly that (item 6), and the new
+`test_vision_is_translated_not_refused` (`:122-131`) pins both values end to end; the pack test's
+`w.pinned + w.engram` -> `w.host()` (`ds4_pack_test.cpp:340`) is equal for a tower-less pack
+(`Work::vision` is 0 then, `ds4_pack.hpp:326`), not a loosening.
 
 ## What was verified, with file:line
 
-- Item 4's mapping matches the old program one to one: `src/ds4/ds4_main.cpp:5407-5412` treats any value
-  other than `none`/`off` as on (`spec = v != "off"; o.dspark = v != "none"`), and
-  `serve/families/ds4.py:132-144` does the same (anything else -> env + `DRAFT_WIDTH`). `DRAFT_WIDTH = 15`
-  against `kWin = 16` (`src/ds4/ds4_kernels.cuh:22`). `off` -> env alone: the host's default `draft` is 0
-  (`app/model_host/host_main.cpp:101`), so the drafter loads and offers nothing - the old `off`'s meaning.
-  `none` -> neither. `SAGUARO_DS4_DRAFT_COST` is read by `src/ds4/ds4_main.cpp` alone (grep clean);
-  `SAGUARO_DS4_DRAFT_VRAM` by the engine (`src/ds4/ds4_model.cu:8943`); the host offers drafts only with
-  `max_draft > 0` (`runtime/sched/src/host_loop.cpp:175-177`), clamped to the drafter's width.
-- Item 1's safety citations spot-checked: `el_layers_ok()` skips `l.mtp` layers
-  (`src/ds4/ds4_model.cu:2071-2089`), the take pool carries the expert tail's granules
-  (`:2091-2102`), `store_.ensure_cells` runs at the top of `begin_group`
-  (`runtime/sched/src/host_loop.cpp:1814,1816`) before `m_.begin` (`:1945`), `under_way_` pushed at begin
-  (`:1965`) and erased at keep (`:1975`); DS4 overrides no side-thread shape, so no give-way lands inside a
-  step.
-- Item 2's booking citations spot-checked: `dalloc(d, l.win, g.win*win_rb(), ...)` for every layer including
-  mtp (`src/ds4/ds4_model.cu:8630`), the `!l.mtp` guard covers only the spec backups (`:8631-8635`);
-  `Work::spec`'s ring term and `drafter_rings` part (`models/ds4/ds4_pack.hpp:268,322`); `o.dspark =
-  p.lay.drafter_rings > 0` (`models/ds4/ds4_runtime.cpp:171`); `bind()` matches `u.buffers + u.caches`
-  (`:216-222`).
-- Feature OFF unchanged: `DEFAULT_HOST` stays `False` (`serve/families/ds4.py:22`); the whole translation runs
-  only inside `to_host()`, reached only when the host is wanted (`serve/families/host_port.py:152-168,177-189`),
-  so a `saguaro-ds4` config with the switch unset or 0 takes the old program's untouched path.
-- No generated file touched (`serve/qfn_engine.py` is not in the branch's diff); no locks, threads or stdout
-  changes (no C++); no path outside the repo read by any changed code (the doc's `/data/llm/models/...` and
-  `scratch/draft_measure` are commands for the manager's card box, as the plan's card-test list asks); no
-  secrets.
-- The report's open question 1 checked: the `check_env_ban` "stale" warning is the generator's, not a false
-  entry - `models/ds4/ds4_pack.hpp:28` really reads `SAGUARO_DS4_HOST_DRAFT`, and
-  `tools/gen_env_switch_table.py:23`'s `TREES` excludes `models/ds4`. Leaving the entry is right.
+- Locks (the brief's nested-acquire check): `Impl::engine_mu` (`models/ds4/ds4_runtime.cpp:37`) is taken at
+  five sites - `propose()` `:125`, the seated encoder `:246`, `prefill()` `:331`, `decode()` `:369`,
+  `keep()` `:432`. Every locked body calls only `Impl`/engine methods (`regions`, `attach`, `window`,
+  `engine.seq_attach/feed/step/...`, `engine.encode_image`), none of which takes `engine_mu`, so no call
+  site nests and a `std::mutex` (non-reentrant) cannot deadlock. The encoder runs on the host's picture-step
+  thread beside the loop's reads/steps (`host_loop.cpp:730-733`); the mutex keeps the single-threaded engine
+  single-threaded. `keep()` returns before the lock for a one-cell step (`:424`). No nested acquire.
+- Feature OFF unchanged: `DEFAULT_HOST` stays `False` (`ds4.py:23`); `describe_host` no longer forces
+  `g.vision = false` but a tower-less pack leaves it false anyway (`ds4_pack.hpp` read_pack's coverage guard
+  sets `p.g.vision = false`), so `describe()` builds no `VisionSpec` and `caps.images` stays false
+  (`ds4_pack.hpp:422`); `prefill`'s added `set_images({})` is a no-op on an empty set and the lock is
+  uncontended with no encoder thread. The load line's wording moves from "no pictures yet" to "no pictures"
+  (`ds4_runtime.cpp:290-298`) - cosmetic, the one load line `ref/RULES.md` asks for.
+- `describe()`'s new `served/on_card/in_pack = true` (`ds4_spec.hpp:240-242`) reaches only the host: its
+  callers are `describe_host`, the `ds4-describe` CLI (`models/ds4/describe_main.cpp:74`) and
+  `ds4_spec_test` - never the old program (`src/ds4/`, namespace `maya::ds4`), which keeps its own path.
+- The seat is a seam, not the engine: `Ds4Tower` names no `maya::ds4` symbol (the encode is the seated
+  callback), so the tower is pure CPU and its test seats a fake; `Model::vision_room()/vision_device()`
+  (`src/ds4/ds4_model.cu:30228-30229`) and the drift note (`ds4_runtime.cpp:251-254`) tie the plan's loan to
+  the engine's own room by name.
+- The serve side sizes a picture the same way both paths do: `ds4_pictures.py` reuses `serve/ds4_vision.py`'s
+  `prepare`/`plan`/`span_tokens` and the image token 129264 (pinned by `serve/test_ds4_vision.py`); the
+  dispatch's ds4 branch (`server.py:7106`) is reached only under `engine.images` (`:7080`), so feature-off and
+  the other families take the untouched path.
+- No generated file touched (`serve/qfn_engine.py` is not in the branch's diff); no path outside the repo read
+  by any changed code (the report's `/data/llm/...` and arch figures are the manager's card-box commands); no
+  secrets (scan clean); no new `SAGUARO_*` read (`tools/check_env_ban.py` rc 0, 3201 reads all allowlisted).
+- D-069: no card product name in any changed code; the report's "75 is the T4's, 61 the P40's" is operator
+  guidance for picking `CMAKE_CUDA_ARCHITECTURES`, not a runtime decision. D-069 checked: clean.
+- stdout/threads: the only new prints are at `bind()` (load time, single-threaded) - the load line and the
+  drift note - so no interleaving is introduced; the per-request path prints nothing.
 
 ## What was run here (CPU only, no GPU)
 
-- `cmake --build scratch/build-cpu -j6` (existing configure: `MAYA_BUILD_TESTS=ON`, `SAGUARO_HOST_DS4=ON`,
-  CUDA off): rc 0, no warnings of ours.
-- `ctest --test-dir scratch/build-cpu -R ds4`: 40/40 passed (4.4 s) - the report's figure, re-proven.
-- `/opt/llm/saguaro/.venv/bin/python -m unittest serve.test_ds4_host`: Ran 21, OK, 2 skipped
-  (`MODEL_HOST_TEST_TOY` names no toy; pre-existing).
-- `tools/check_env_ban.py`: rc 0, 3204 reads all in the allowlist, the one known stale-entry warning above.
-- CUDA: no target to build - the branch changed no CUDA/C++ file (its diff is four files, none compiled).
-- HIP: no file to check - same reason; none of the four has a HIP part.
-- `tools/review_lint.py` on this file: see below.
+- CUDA - the changed targets, nvcc 13.1, `-j6`, never deferred: the three `maya-ds4` objects the unit touched
+  (`src/ds4/ds4_model.cu`, `models/ds4/ds4_runtime.cpp`, `models/ds4/ds4_tower.cpp`) were removed and rebuilt
+  fresh in `scratch/build-cuda` (existing configure: `MAYA_ENABLE_CUDA=ON`, arch 80): rc 0, no warnings.
+- HIP - `tools/hip_syntax_check.py`'s configure was already present (`scratch/hip-syntax/configure`,
+  rocm-7.1-syntax + ggml llama.cpp-3cf03257, gfx1201); its full 668-file sweep was NOT re-run (the
+  integration runs that once). `-fsyntax-only` through that configure's `compile_commands.json` on exactly
+  the three compile targets the branch changed - `ds4_model.cu`, `ds4_runtime.cpp`, `ds4_tower.cpp`: all
+  PASS. The two `*_test.cpp` are CPU-only and excluded from the configure (`MAYA_BUILD_TESTS=OFF`); step 3
+  changed no C++, so neither has a HIP part - stated, not deferred.
+- CPU tests - the five unit targets rebuilt fresh (`scratch/build-cpu`, `SAGUARO_HOST_DS4=ON`, tests on),
+  then run one at a time: `ds4_spec_test`, `ds4_mem_route_test`, `ds4_describe_test`, `ds4_pack_test`,
+  `ds4_tower_test` - 5/5 Passed.
+- `/opt/llm/saguaro/.venv/bin/python -m unittest serve.test_ds4_pictures`: Ran 8, OK.
+- `... serve.test_ds4_host`: Ran 22, OK, 2 skipped (`MODEL_HOST_TEST_TOY` names no toy; pre-existing).
+- `... serve.test_ds4_vision`: Ran 5, OK, 2 skipped (no DeepSeek pack; pre-existing).
+- `tools/check_env_ban.py`: rc 0. `tools/review_lint.py` on this file: see below.
 - Nothing with a GPU was run: no CUDA/HIP test binary, no engine, no `nvidia-smi`.
 
 ## GPU tests left to the manager
 
-None run here. The ONE ordered list is `docs/design/DS4-ON-HOST.md` § "The card tests, in order" - run in
-order, each answer compared against the one before:
-
-1. serve parity (unit 1a): `bench/ds4_host_check.py` old vs host, exit 0, answers match within the old-vs-old spread.
-2. the four drafting arms (unit 4 + item 3's parked/ending chats): same tokens drafts on and off (greedy),
-   one seed one text, two chats at once, a parked chat resuming to its text.
-3. the give-way alone: `DS4_HOST_GIVE_WAY=1 DS4_CHECK_ELASTIC=1`, "every byte as given", no "PAST THE PLAN",
-   free VRAM back at its first figure.
-4. both switches at once (item 1): test 3's procedure drafting throughout, answers identical to test 2's third arm.
-5. the measurement: `tools/card_tests/draft_measure.py` + the speed runs (each switch on against off).
-
-Pack: `/data/llm/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/pack-maya` (the one with the DSpark blocks; the load's
-`[ds4]` line says which ran). One 16 GB card holds every test; 24 GB runs all with its own free-VRAM figure.
+None run here (no card). The report's ordered card tests are the ones to run, each against the pack that
+carries the tower (`ds4.txt`'s `vision.*` keys / `image_token_id`): (1) the start and its load line -
+`pictures on (the engine's tower: a loan of K MiB ...)` or a named `no pictures`, no drift NOTE; (2) a picture
+request answered (temperature 0, the answer describes the picture); (3) parity against the old program over the
+same HTTP request; (4) the concurrency (a text chat never waits for an encode, every request answered);
+(5) the bounds (a large picture resized within IMG1's bounds; an extreme-aspect one refused by name). The
+report lists the exact commands.
 
 ## Findings
 
@@ -97,20 +109,33 @@ Critical: none. Major: none. Medium: none.
 
 Nits:
 
-1. `docs/design/DS4-ON-HOST.md:11` says "`--dspark-conf` is refused with a note that the host has no
-   confidence floor to set" - the code no longer refuses it: `serve/families/ds4.py:105-107` takes the flag
-   and appends the note to `host_notes` (no ValueError; the test at `serve/test_ds4_host.py:138-139` pins
-   the note, not a refusal). The doc should say "carries a note", matching the code.
-2. `REPORT-ds4-joined-144.md:86` says "21 tests OK, 2 skipped"; the run is 21 tests, OK, 2 skipped (19
-   passed + 2 skipped). The commit message's phrasing ("21 tests OK (2 skipped)") is the accurate one.
+1. The serve side sizes a picture with the standard DeepSeek grid - `serve/ds4_vision.py`'s `Geometry`
+   defaults (patch 14, merge 3, max_tokens 1024, image_token 129264) - because the host's announcement carries
+   no vision geometry (`serve/families/ds4_pictures.py:40-46` reads `engine.info`, which names none). A pack
+   whose `vision.*` keys differ from the standard would size and splice pictures against a different grid than
+   the engine's tower encodes, and the loan (`vision_room_max` of the pack's geometry) would not cover what the
+   server sends. The report states this honestly (the host names no vision geometry; which pack carries the
+   tower was not verifiable here); every real DeepSeek pack carries the standard grid, so the intended path is
+   consistent. A later unit could have the host announce the pack's vision geometry to make this robust.
+2. `docs/design/DS4-ON-HOST.md`'s state header and the report both describe the loan as taken "during an
+   encode" and given back after; the engine's `take_vis_room`/give-back is the mechanism, but nothing here
+   reserves it (Q9, reported not planned) - worth one clause so a reader does not look for a reservation at
+   the load. (The report's "Memory booked" section already says this; the doc could match.)
 
 Observations (not defects):
 
-- The card list's build paragraph names T4/P40 architectures ("75 is the T4's, 61 the P40's",
-  `docs/design/DS4-ON-HOST.md`): descriptive guidance for the operator picking `CMAKE_CUDA_ARCHITECTURES`,
-  not a runtime decision on a card's product name - D-069 targets behaviour, and nothing here branches on a
-  name. D-069 checked: clean.
-- The two skipped serve tests need `MODEL_HOST_TEST_TOY`; pre-existing, not caused here.
+- `engine_mu` is taken on every `prefill`/`decode`/`keep`/`propose` even with the feature off (no encoder
+  thread then, so the lock is uncontended); the cost is negligible and the alternative (a conditional lock)
+  would complicate the five sites. Necessary for the feature-on correctness.
+- The report's known gaps are stated, not hidden: the vision-while-giving-way pair is not serialized
+  (`give_way`/`take_back` take no `engine_mu`; the give-way is `DS4_HOST_GIVE_WAY`, off by default),
+  `caps.images` is announced before the load's outcome is known (a failed tower still announces `images=1`,
+  the request is refused by name at the admission), and extreme-aspect pictures are refused by name on the
+  host path where the old DSI1 path has no such bound (a product decision left to Ken).
+- The two skipped serve test groups need `MODEL_HOST_TEST_TOY` / a DeepSeek pack; pre-existing, not caused here.
+- The merge's `DS4-ON-HOST.md` handling (side-1's version kept) is correct: side-2's dropped lines are
+  superseded older prose, and the unit's step-4 additions sit on top.
 
 Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); D-069 and the feature-OFF,
-locks/threads, generated-file and outside-path checks above done instead; review_lint run on this file.
+locks/threads/stdout, generated-file and outside-path/no-secrets checks above done instead;
+`tools/check_env_ban.py` rc 0; `tools/review_lint.py` run on this file.
