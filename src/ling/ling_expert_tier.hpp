@@ -76,37 +76,8 @@ inline uint64_t expert_file_bytes(uint64_t max_blob) {
     return (uint64_t) kExpertCacheSlots * ((max_blob + experts::kPage - 1) / experts::kPage * experts::kPage);
 }
 
-// The drive's read cache, sized by what must come from the drive (PLAN-ling-drive-experts-144 step 2).  While RAM
-// and the cards hold every expert the cache is touched only by a give-way's read-back, so kExpertCacheSlots (16)
-// whole slots stand - the figure the family books.  When experts must come from the drive, the cache takes a share
-// of the RAM so that the hot ones stay: saguaro-ling's SSD tier read the drive's experts through the OS page cache
-// - a share of RAM that yields at need - and bounded the experts' RAM at min(booking, free less an 8 GiB spare)
-// (ling_model.cu's own ram_budget, ram_cap_gib's auto).  The share here is that same room - what is free less the
-// spare and the store's own budget, in whole slots - never below the 16-slot floor and never above the
-// drive-resident experts (a cache larger than the drive's own share holds nothing the store has not already).
-// `ram_for_experts` is the store's budget, `cards_hold_bytes` what the VRAM slots hold, `all_expert_bytes` the
-// model's experts whole, `free_ram` what is free for the tiers (the engine's avail: free less the host's room).
-// The result is what the engine opens with; expert_ram_budget (tier_need.hpp) then gives the store only what is
-// left of `free_ram` after this cache, so the two never pass the RAM there is - the plan's RAM never over the cap.
-inline uint64_t drive_cache_bytes(uint64_t max_blob, uint64_t ram_for_experts, uint64_t cards_hold_bytes,
-                                  uint64_t all_expert_bytes, uint64_t free_ram) {
-    const uint64_t slot = (max_blob + experts::kPage - 1) / experts::kPage * experts::kPage;
-    if (slot == 0) return 0;
-    const uint64_t held = cards_hold_bytes + ram_for_experts;   // (what RAM and the cards hold between them)
-    if (held >= all_expert_bytes) return (uint64_t) kExpertCacheSlots * slot;   // (every expert: 16 slots stand)
-    const uint64_t spare = 8ull << 30;   // (saguaro-ling's ram_spare)
-    const uint64_t room = free_ram > spare + ram_for_experts ? free_ram - spare - ram_for_experts : 0;
-    const uint64_t drive = all_expert_bytes > held ? all_expert_bytes - held : 0;
-    uint64_t slots = room / slot;
-    const uint64_t drive_slots = drive / slot;   // (no sense caching past the drive's own share)
-    if (slots > drive_slots) slots = drive_slots;
-    if (slots < (uint64_t) kExpertCacheSlots) slots = (uint64_t) kExpertCacheSlots;
-    return slots * slot;
-}
-
-// Serving a layer whose cold experts outnumber the drive cache's slots, in parts (PLAN-ling-drive-experts-144
-// step 1): `entries` split so that each part's COLD experts - those `is_cold` marks, i.e. the ones not in the RAM
-// store that TieredSource::begin must hold in the cache - number at most `slots`, and every token's entries stay
+// Serving a layer whose cold experts outnumber the drive cache's slots, in parts: `entries` split so that each
+// part's COLD experts - those `is_cold` marks, i.e. the ones not in the RAM store that TieredSource::begin must hold in the cache - number at most `slots`, and every token's entries stay
 // in ONE part.  Keeping a token whole is what makes the parts bit-identical to a single call with every expert in
 // memory: hy4::cpu_experts (and par::cpu_experts_parity) zero the output and add each token's weighted rows in
 // their entries' order, so a token summed within one part sees exactly the entries, and the order, it would have
@@ -261,6 +232,13 @@ public:
         std::memcpy(dst, b.blobs[0].p, (size_t) b.blobs[0].bytes);
         if (ram != nullptr) *ram = b.blobs[0].from == experts::Tier::Ram;
         return true;
+    }
+
+    // Many experts of one layer at once, each into its own place: the store's copies copied, the drive's in one bulk
+    // read past the cache (a prompt read's staging: one after the other the drive serves a fraction of its rate).
+    bool read_many(int64_t layer, const int32_t* ids, uint8_t* const* dst, size_t n, std::string& err) {
+        const std::vector<int32_t> layers(n, (int32_t) layer);
+        return src_->copy_many(layers.data(), ids, dst, n, err);
     }
 
     // The lane's way: n experts of one layer held in one Batch - their places stay until the Batch is released,

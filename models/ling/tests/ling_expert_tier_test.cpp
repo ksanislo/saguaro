@@ -256,6 +256,16 @@ int main() {
         CHECK(tier.read(L - 2, NE - 1, got.data(), nullptr, err) && std::memcmp(got.data(), want.data(), kBlob) == 0);
         bool ram = true;
         CHECK(tier.read(L - 2, NE - 1, got.data(), &ram, err) && !ram);   // (served from the drive now)
+        {   // (a prompt read's staging: one from the store and one from the drive in one call, each into its place)
+            std::vector<uint8_t> two(2 * kBlob);
+            const int32_t ids[2] = {NE - 1, 0};
+            uint8_t* const dst[2] = {two.data(), two.data() + kBlob};
+            CHECK(tier.read_many(L - 2, ids, dst, 2, err));
+            CHECK(std::memcmp(dst[0], want.data(), kBlob) == 0);
+            expect_expert(c.n_dense_lead + L - 2, 0);
+            CHECK(std::memcmp(dst[1], want.data(), kBlob) == 0);
+            expect_expert(c.n_dense_lead + L - 2, NE - 1);
+        }
         const uint64_t taken = tier.source().take_back(kSpan, err);
         CHECK(taken >= kSpan);
         CHECK(tier.source().ram().find(L - 2, NE - 1) != nullptr);   // (its place is read in again)
@@ -570,44 +580,6 @@ int main() {
             // (b releases here: its slots free for the next part's reads)
         }
         CHECK(served == NE);
-    }
-
-    // ---- PLAN-ling-drive-experts-144 step 2: drive_cache_bytes - the drive's read cache sized by what must
-    //      come from the drive.  16 slots stand while RAM and the cards hold every expert; else a share of the
-    //      RAM so that the hot ones stay - never under the 16-slot floor, never over the drive's own share, and
-    //      never so much that the cache and the store pass the RAM there is (expert_ram_budget gives the store
-    //      only what is left).  The plan's figures at a 16 GB card and 16, 32 and 64 GB of RAM.
-    {
-        const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
-        const uint64_t max_blob = 2 * MiB;          // (a 2 MiB expert, already a whole page-multiple)
-        const uint64_t cards = 16 * GiB;            // (the 16 GB card's share of the experts)
-        const uint64_t store = 8 * GiB;             // (the store's budget: --ram-cap-gib 8)
-        const uint64_t floor16 = lg::expert_file_bytes(max_blob);   // (16 slots)
-        // (a) RAM and the cards hold every expert: 16 slots stand, whatever the RAM.
-        CHECK(lg::drive_cache_bytes(max_blob, store, cards, 20 * GiB, 16 * GiB) == floor16);
-        CHECK(lg::drive_cache_bytes(max_blob, store, cards, 24 * GiB, 64 * GiB) == floor16);
-        // (b) a 100 GiB model, the card and the store holding 24 of it: the rest comes from the drive, and the
-        //     cache takes the share of the RAM that is left after the 8 GiB spare and the store's own budget.
-        const uint64_t all = 100 * GiB, held = cards + store;   // (24 GiB)
-        const uint64_t c16 = lg::drive_cache_bytes(max_blob, store, cards, all, 16 * GiB);
-        const uint64_t c32 = lg::drive_cache_bytes(max_blob, store, cards, all, 32 * GiB);
-        const uint64_t c64 = lg::drive_cache_bytes(max_blob, store, cards, all, 64 * GiB);
-        CHECK(c16 == floor16);                                  // (16 GiB of RAM: the spare and store leave no room)
-        CHECK(c32 == 16 * GiB);                                 // (32 - 8 - 8 = 16 GiB of room, 8192 slots)
-        CHECK(c64 == 48 * GiB);                                 // (64 - 8 - 8 = 48 GiB of room, 24576 slots)
-        CHECK(c16 <= c32 && c32 <= c64);                        // (more RAM, no less cache)
-        // (c) the cache never passes the drive's own share: a 30 GiB model leaves 6 GiB for the drive, and the
-        //     cache stops there however much RAM there is.
-        const uint64_t c64_small = lg::drive_cache_bytes(max_blob, store, cards, 30 * GiB, 64 * GiB);
-        CHECK(c64_small == 6 * GiB);
-        CHECK(c64_small <= 30 * GiB - held);
-        // (d) the cache and the store never pass the RAM there is: expert_ram_budget gives the store only what
-        //     is left of the free RAM after this cache, so the two together stay within it at every size.
-        for (uint64_t free_ram : {16 * GiB, 24 * GiB, 32 * GiB, 48 * GiB, 64 * GiB, 128 * GiB}) {
-            const uint64_t cache = lg::drive_cache_bytes(max_blob, store, cards, all, free_ram);
-            CHECK(cache <= free_ram);
-            CHECK(cache + store <= free_ram);
-        }
     }
 
     // ---- PLAN-ling-drive-experts-144 step 5: the split is transparent.  A layer served in parts - the cold
