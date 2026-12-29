@@ -81,9 +81,10 @@ Faster:
   on a Tesla P40, two chats that grew to 73K and 49K tokens took 4.7 GiB from the experts as the first grew, and both
   answered from their own text and wrote side by side at 17 tokens/s each.
 - **Ling's memory plan books what Ling uses.** The plan priced every cache slot at the largest expert and asked the
-  room for every expert up front, so on a Tesla P40 it booked 18.00 GiB of expert cache where the engine took 12.65,
-  and left the chats 0.49 GiB of RAM where 14 were free. It books the experts' real sizes and count now, and the room
-  it measures free on the card: the plan's line and the engine's meet, and the chats get the room that is left.
+  room for every expert up front, so on a Tesla P40 it booked 18.00 GiB of expert cache on the card and a 26.51 GiB
+  RAM store that left the chats 0.49, where the engine's RAM store took 12.65 and 14 were free. It books the experts'
+  real sizes and count now, and the room it measures free on the card: the plan's line and the engine's meet, and the
+  chats get the room that is left.
 - **A short prompt that arrives during a long read is read first**, on every engine on the model host: GLM, DeepSeek,
   Hy4, MiniMax, Inkling, Glimmer and NemoChonk as Ling and Qwen did. Before, it waited for the whole read; the long
   read's own tokens are the same.
