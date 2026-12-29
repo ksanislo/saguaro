@@ -10,10 +10,12 @@ Today's engine stays the default. The host path is off until it is measured on a
 State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-hy4` config runs on the model host with
 `SAGUARO_HY4_HOST=1` (the same name the family's own C++ gate reads, so the translated config carries it): every old
 setting is translated to the host's own way or refused BY NAME (this file's open units are refused by name - several
-cards, drafters, pictures, the K/V streaming path); a layout the host does not run yet falls back to `saguaro-hy4` with
+cards, drafters, the K/V streaming path); a layout the host does not run yet falls back to `saguaro-hy4` with
 one log line. `saguaro-hy4` stays the default (`DEFAULT_HOST` in `serve/families/hy4.py`, flipped after the card
 tests). Setup pairs the Hy4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in
-`saguaro.py`). No card has run any of this.
+`saguaro.py`). No card has run any of this. Pictures are served now (unit 7, `hy4-pictures-144`, section 8): the
+pack's own vision tower behind the host's `vision::Tower` seat, `--vision` the host's way, still off until a card
+run measures it.
 
 ## 1. Who does what
 
@@ -92,7 +94,7 @@ Each at most about 2,000 moved lines, each builds alone.
 | 4 | `give_way` / `take_back` over `kv_give_experts`; the placer driven by the host's slots; `HY4_HOT` in `quiet()` | this branch, see `REPORT-hy4-give-144.md` (`SAGUARO_HY4_GIVE_WAY=1`, off until measured on a card) |
 | 5 | several cards: the layer split first (parts per card, `StatePart::dev`), then tensor parallel | open |
 | 6 | the drafters: `hring` as a part, the MTP block's rows as parts, then DFly2 | this branch, see `REPORT-hy4-draft-144.md` (the MTP drafter, `--draft` the switch, off until measured on a card; DFly2 waits for a part) |
-| 7 | pictures: `hy4_vision.cu` behind `vision::Tower` | open |
+| 7 | pictures: `hy4_vision.cu` behind `vision::Tower` | this branch, see `REPORT-hy4-pictures-144.md` (the pack's own tower behind the host's seat, `--vision` the host's way, off until measured on a card) |
 | 8 | 8-bit rows picked by the host's plan (F16 where the context fits, as `--kv auto`), K/V streaming to RAM as `Tier::both` | open |
 | 9 | `families/hy4.py` and the setup start `saguaro-model`; `hy4_main.cpp` retires after the card gates | open |
 
@@ -190,3 +192,51 @@ drafter's state conversation-owned and the window exact.
    card run is left to the manager (the report's commands).
  Size: about 120 lines in the engine, 560 in the family (the drafter's header among them), 410 of tests. No change to
 `saguaro-hy4`.
+
+## 8. Unit 7 in detail: pictures (built - this branch)
+
+The engine's own vision tower behind the host's `vision::Tower` seat, as `models/mm3` does it.  No new `SAGUARO_*`
+is read, so no line joins `config/env_reads_allow.txt`: the host path's gate (`SAGUARO_HY4_HOST=1`) is the switch,
+and inside it the pack's tower loads when the pack carries one - declared by `describe()`, lent by the plan, one log
+line at the load - and a request's pictures ride the server's picture step (`serve/families/hy4_pictures.py`, the
+`FAMILY_PICTURES["hy4"]` `serve/server.py` names) to the seat over the engine's tower.  `--vision` is the host's own
+way (a note, never a refusal - mm3's shape).  `REPORT-hy4-pictures-144.md`.  Off until a card run measures it.
+
+Before the unit the family refused `o.vision` (`external_refusal`), `describe()` declared no picture fact, and
+`serve/families/hy4.py` refused `--vision on`: the engine's tower (`src/hy4/hy4_vision.cu`) existed, but nothing on
+the host path called it.  The unit seats it, and the loan is booked where the plan can see it.
+
+1. **The tower's pure facts are header-only** (`src/hy4/hy4_vision.hpp`, mm3's `mm3_vision.hpp`'s shape):
+   `vision_in_pack` / `vision_geometry` (the engine's `Vision::in_pack` / `geometry` now delegate to them - one
+   source), `vision_room` / `vision_room_max` (`Vision::Impl::layout`'s carve re-derived term for term, so the
+   plan's loan and the tower's room are one number) and `vision_tokens_per_picture` (the worst case of
+   `VisionGeo::tokens`' rule - a picture one factor wide at the pixel bound, `2 * max_pixels / factor^2`, 8192 for
+   the released geometry; a square picture of it carries `64 * 65 = 4160`).  `describe()` and the host's planner
+   read these without a GPU.
+2. **The picture fact** (`models/hy4/hy4_spec.hpp`): where the pack carries the tower and its geometry runs,
+   `describe()` declares `caps.images`, a `VisionSpec` (`peak_bytes = vision_room_max`, `tokens_per_picture`,
+   `served` / `on_card` / `in_pack`) and the placement's note; a pack whose tower's geometry is unexpected serves
+   text only and says why, by name (mm3's shape).  `external_refusal` no longer refuses `o.vision`.
+3. **The seat adapter** (`models/hy4/hy4_tower.{hpp,cpp}`, mm3's `mm3_tower`'s shape): the request's IMG1 blob's
+   pictures in prompt order -> one SVE1 record each (the host's `sve1_read` reads it back and splices the rows at
+   each picture's `start`).  Hy4's tower lives behind the engine's `Model`, whose methods are not virtual, so the
+   seat's answers come through a `TowerEngine` seam the family's bind fills from the loaded `::hy4::Model` and a
+   test fills with a fake - the one departure from mm3's direct-pointer shape, and why this seat is testable on
+   CPU.  Nothing is resident between pictures (the engine's tower takes its room and gives it back); a picture the
+   room will not hold is refused and that request alone ends (`place`: the card, no park - the loan is not the
+   chats' K/V's, and the room is the engine's to give).
+4. **The family loads and seats it** (`models/hy4/hy4_family.cpp`): bind loads the engine with `o.vision` where the
+   gate passed, seats the loaded tower, reconciles the loan the plan booked against the tower's own room (a NOTE on
+   drift) and says in one log line that pictures are on and the loan it booked.  `prefill` seats the read's pictures
+   as the engine's images (`set_images`, cleared per call - `SeatEnd`, mm3_runtime.cpp:498's shape), so each chunk
+   splices its own intersection; inert on a text read.
+5. **Tests without a card** (`models/hy4/tests/hy4_spec_test.cpp`, 225 checks; `serve/test_hy4_pictures.py`): the
+   picture fact (a pack that carries the tower is declared, a bad geometry is text only saying why), the released
+   geometry's figures pinned straight from the header (8192 tokens a picture at the most, the room 869188096 - the
+   carve `Impl::layout`'s), `external_refusal` passing `o.vision`, and the seat's file logic on the fake card
+   (`Hy4Tower` over a fake `TowerEngine`: the IMG1 read, the per-picture encode, the SVE1 answer, the refusal and
+   abandon checks).  **On a card**: the card run is left to the manager (the report's commands).
+ Size: about 95 lines in the engine's header (the tower's pure facts - the .cu's `in_pack` / `geometry` delegate to
+ them), about 385 in the family (the seat adapter's 257 among them), about 275 of tests, and the serve side
+ (`serve/families/hy4_pictures.py`, `hy4.py`'s `--vision`, `hy4_vision.py`'s `expand_ids`, `server.py`'s table).
+ No change to `saguaro-hy4`: its loop is never called or wrapped, and it stays the default.
