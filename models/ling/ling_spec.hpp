@@ -679,13 +679,9 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
     // while the engine's store took 12.65 GiB (ling-plan-figures-144 step 2).  What the grant does not hold is
     // read from the drive.
     for (const LayerFacts& l : f.layers) p.expert_ram_bytes += l.blob * (uint64_t) f.c.n_expert;
-    // (unit 3 step 4: the drive's read cache behind the experts - 16 whole slots of the largest expert, the floor
-    //  ::ling::expert_file_bytes gives, as nemochonk books its own (models/nemochonk/model/nc_spec.hpp:208).
-    //  PLAN-ling-drive-experts-144 step 2: this is the figure that stands while RAM and the cards hold every
-    //  expert; the engine sizes the cache it actually opens from the load's own RAM facts - a share of the RAM
-    //  when experts must come from the drive (::ling::drive_cache_bytes, src/ling/ling_expert_tier.hpp, called
-    //  at ling_model.cu's tier open) - bounded by the host's expert room, so the store and the cache together
-    //  never pass the RAM there is.  The plan books the floor; the machine's RAM is known only at the load.)
+    // (unit 3 step 4: the drive's read cache behind the experts - 16 whole slots of the largest expert, the one
+    //  figure ::ling::expert_file_bytes gives and the engine opens with (src/ling/ling_expert_tier.hpp), as
+    //  nemochonk books its own (models/nemochonk/model/nc_spec.hpp:208))
     p.expert_file_bytes = ::ling::expert_file_bytes(f.max_blob);
     return p;
 }

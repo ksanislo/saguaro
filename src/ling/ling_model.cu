@@ -2610,28 +2610,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::function<uint64_t()> free_ram;
         if (book != nullptr && book->free) free_ram = book->free;
         else if (book == nullptr) free_ram = [] { return hy4::ram_available(); };
-        // (PLAN-ling-drive-experts-144 step 2: the drive's read cache is sized by what must come from the drive -
-        //  16 slots while RAM and the cards hold every expert, else a share of the RAM so that the hot ones stay
-        //  (drive_cache_bytes).  The facts are the load's own: what the VRAM slots hold, the store's budget, the
-        //  model's experts whole, and the RAM free for the tiers (the host's room less what the conversations were
-        //  promised).  expert_ram_budget then gives the store only what is left of it after this cache, so the two
-        //  never pass the RAM there is - the plan's RAM never over the cap.)
-        uint64_t cards_hold_bytes = 0;
-        for (int il = c_.n_dense_lead; il < c_.n_layers; ++il) {
-            const Layer& l = layers_[(size_t) il];
-            const uint64_t bb = layout.blob_bytes(il - c_.n_dense_lead);
-            for (int e = 0; e < c_.n_expert; ++e)
-                if (l.h_slot[(size_t) e] >= 0) cards_hold_bytes += bb;
-        }
-        const uint64_t room_now = book ? book->expert_room() : ~uint64_t{0};
-        const uint64_t free_now = free_ram ? free_ram() : ~uint64_t{0};
-        const uint64_t cache_bytes =
-            drive_cache_bytes(layout.max_blob(), ram_budget_bytes, cards_hold_bytes, layout.total_bytes(),
-                              std::min(free_now, room_now));
         tier_pins_ = std::make_unique<TierPins>();
         tier_ = std::make_unique<HostExpertTier>();
         std::string terr;
-        if (!tier_->open(layout, ranked, ram_budget_bytes, cache_bytes, layer_node,
+        if (!tier_->open(layout, ranked, ram_budget_bytes, expert_file_bytes(layout.max_blob()), layer_node,
                          free_ram, o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
                          book ? book->expert_room() : ~uint64_t{0}, tier_pins_.get()))
             throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
@@ -5284,20 +5266,29 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                                    cudaMemcpyHostToDevice, g.s_copy));
             }
         } else if (l.tier_pinned && il < c.n_layers) {   // (the model host's store: pinned copies go up from where they lie)
-            bool waited = false;
-            for (int b = 0; b < Bn; ++b) {
-                const int e = blist[(size_t) b];
-                const uint8_t* src = tier_->pinned(il - c.n_dense_lead, e);
-                if (src != nullptr) {
-                    ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
-                } else {   // (one the store does not hold: read into the staging buffer, once that is free)
-                    if (!waited) CK(cudaEventSynchronize(g.ev_copy[buf]));
-                    waited = true;
-                    uint8_t* const via = g.h_pf_stage[buf] + (size_t) b * l.blob;
-                    if (!read_expert_blob(l, e, via)) throw std::runtime_error("prefill SSD expert read failed");
-                    src = via;
-                }
+            const auto up = [&](int b, const uint8_t* src) {
                 CK(cudaMemcpyAsync(g.pf_stage[buf] + (size_t) b * l.blob, src, l.blob, cudaMemcpyHostToDevice, g.s_copy));
+            };
+            std::vector<int> cold;
+            for (int b = 0; b < Bn; ++b) {
+                const uint8_t* src = tier_->pinned(il - c.n_dense_lead, blist[(size_t) b]);
+                if (src == nullptr) { cold.push_back(b); continue; }
+                ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+                up(b, src);
+            }
+            if (!cold.empty()) {   // (the ones the store does not hold: one bulk read into the staging buffer, once that is free)
+                CK(cudaEventSynchronize(g.ev_copy[buf]));
+                std::vector<int32_t> ids;
+                std::vector<uint8_t*> dst;
+                for (int b : cold) {
+                    ids.push_back(blist[(size_t) b]);
+                    dst.push_back(g.h_pf_stage[buf] + (size_t) b * l.blob);
+                }
+                std::string err;
+                if (!tier_->read_many(il - c.n_dense_lead, ids.data(), dst.data(), ids.size(), err))
+                    throw std::runtime_error("prefill SSD expert read failed: " + err);
+                ssd_fetch_picks_.fetch_add(ids.size(), std::memory_order_relaxed);
+                for (size_t k = 0; k < cold.size(); ++k) up(cold[k], dst[k]);
             }
         } else {
             CK(cudaEventSynchronize(g.ev_copy[buf]));
