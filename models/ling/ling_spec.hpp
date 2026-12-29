@@ -559,6 +559,27 @@ inline bool drafter_on(const Facts& f, const ModelConfig& cfg, uint64_t head_roo
     return head_room == 0 || head_room >= need;
 }
 
+// One cache slot's price: the card's average expert - its experts' bytes over its slots, rounded up (the
+// average hy4_spec.hpp:505-506 takes, ik2_spec.hpp's expert_slot the same over the layers).  The engine keeps
+// the same share of every layer's experts, so the card's experts are a pool of average slots, not of the
+// largest one: the plan books the slots at this figure and the engine's pool budget is priced with the one
+// figure (ling_host.cu's bind).  Before, the plan priced every slot at the largest expert while the engine
+// filled its pool with the layers' own sizes, and the two met as "5825 of 20480 slots" against "12680 of
+// 40960" (the engine's own count was also double - src/ling/ling_model.cu's total_experts; ling-plan-figures-144
+// step 1).  `drafter`: the MTP block's own experts ride the card's slots (placement_of's last card).
+inline uint64_t avg_slot_bytes(const Facts& f, LayerRange r, bool drafter) {
+    const StageShape sh = stage_shape(f.c, r);
+    const uint64_t NE = (uint64_t) f.c.n_expert;
+    uint64_t b = 0;
+    for (int il = r.begin; il < r.end; ++il) b += f.layers[(size_t) il].blob * NE;
+    int64_t slots = (int64_t) sh.moe * (int64_t) NE;
+    if (drafter) {
+        b += f.mtp.blob * NE;
+        slots += (int64_t) NE;
+    }
+    return slots > 0 ? (b + (uint64_t) slots - 1) / (uint64_t) slots : 0;
+}
+
 inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out) {
     Shape s;
     s.devices = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
@@ -632,14 +653,12 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
         d.scratch_bytes = late_bytes(cfg.parallel, false);
 #endif
         d.host_bytes = pinned_bytes(f, n, s.chunk, rows);
-        d.cache_slot_bytes = f.max_blob;
-        d.cache_slots = (int64_t) sh.moe * f.c.n_expert;
-        d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c);
-        if (last && s.drafter) {   // (after the block's share: the cache's own counts)
-            d.cache_slot_bytes = std::max(d.cache_slot_bytes, f.mtp.blob);
-            d.cache_slots += f.c.n_expert;
-            d.cache_min_slots += pool_floor(f.c);
-        }
+        // (ling-plan-figures-144 step 1: a slot is the card's average expert, avg_slot_bytes - not every slot at
+        // the largest; the drafter's block's own experts ride the same price on the last card)
+        const bool mtp_here = last && s.drafter;
+        d.cache_slot_bytes = avg_slot_bytes(f, r, mtp_here);
+        d.cache_slots = (int64_t) sh.moe * f.c.n_expert + (mtp_here ? f.c.n_expert : 0);
+        d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c) + (mtp_here ? pool_floor(f.c) : 0);
         p.devices.push_back(d);
     }
     p.logits_dev = s.devices.back();
