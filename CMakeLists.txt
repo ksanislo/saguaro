@@ -1219,7 +1219,7 @@ endif()
 # the pack's weight files beside the pack when the pack's text header's model_dir is stale
 # (include/saguaro/core/pack_model_dir.hpp, PLAN-ds4-pack-path-144 step 1); host code only
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/pack_model_dir_test.cpp")
-  add_executable(pack_model_dir_test EXCLUDE_FROM_ALL tests/pack_model_dir_test.cpp)
+  add_executable(pack_model_dir_test tests/pack_model_dir_test.cpp)
   target_include_directories(pack_model_dir_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   target_link_libraries(pack_model_dir_test PRIVATE maya_warnings)
   add_test(NAME pack_model_dir_test COMMAND pack_model_dir_test)
