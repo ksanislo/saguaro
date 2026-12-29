@@ -60,6 +60,34 @@ bool head_prefix(const ConversationCheckpoint& a, const ConversationCheckpoint& 
            std::equal(a.imgs.begin(), a.imgs.end(), b.imgs.begin());
 }
 
+// the shared start of two conversations: the token count they agree on from 0, with the pictures below it
+// agreeing (-1 when they do not - the conversations are not the same there).  Where a save's delta diverges:
+// the part of the older file its save replaces starts there.
+int64_t shared_start(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+    int64_t n = 0;
+    const size_t m = std::min(a.ids.size(), b.ids.size());
+    while ((size_t) n < m && a.ids[n] == b.ids[n]) ++n;
+    size_t j = 0;
+    for (const auto& k : b.imgs) {
+        if (k.start >= n) break;
+        if (j >= a.imgs.size() || !(a.imgs[j++] == k)) return -1;
+    }
+    for (; j < a.imgs.size() && a.imgs[j].start < n; ++j) return -1;   // a picture of a's below the start that b lacks
+    return n;
+}
+// return-save3-144: whether extending `older` (an appending file) with a fresh-track save of `newer` is safe by
+// the admission's rule (session_file_followable): the save replaces the file's live past the shared start, so
+// the replaced part is the last reply alone when the shared start reaches the file's last reply's start - its
+// header's figure - and nothing at all when the file's live IS the shared start (the same conversation grown).
+// A file that carries no figure allows the pure continuation alone: a pin's cut and an ordinary recorded pair
+// are the same bytes at read time, so a replaced part cannot be told safe.  (The file's recorded deepest is no
+// answer where a pin cut it: it is the pin, and every chat over the pinned opening starts with it - F1.)
+bool extension_safe(const SessionPeek& older, const ConversationCheckpoint& newer) {
+    const int64_t shared = shared_start(older.live, newer);
+    if (shared == (int64_t) older.live.ids.size()) return true;   // (the file's live is the shared start: nothing replaced)
+    return older.figure > 0 && shared >= (int64_t) older.figure;
+}
+
 // what a file written from `image` (its kept checkpoints: the spread set, or the deepest one alone) holds, for the
 // index - without reading it back
 SessionPeek peek_of(const SavedConversation& image, uint64_t bytes) {
@@ -69,6 +97,7 @@ SessionPeek peek_of(const SavedConversation& image, uint64_t bytes) {
     p.cvec = image.cvec;
     p.bytes = bytes;
     p.version = image.stage_images.empty() ? 1 : 2;
+    p.figure = session_file_figure(image);   // (return-save3-144: the figure the file's header will carry)
     bool aligned = !image.checkpoints.empty();
     for (const auto& st : image.stage_images) aligned = aligned && st.checkpoints.size() == image.checkpoints.size();
     if (aligned) {
@@ -556,6 +585,9 @@ void SessionDir::writer_loop() {
             for (size_t i = 0; i < entries_.size(); ++i)
                 if (entries_[i].log && entries_[i].state == State::idle && entries_[i].peek.cvec == job.image->cvec &&
                     supersedes(job.image->live, job.image->checkpoints, entries_[i].peek) &&
+                    // return-save3-144: the write replaces the file's live past the shared start - safe only by
+                    // the admission's rule (extension_safe): the file's own figure, or nothing replaced
+                    extension_safe(entries_[i].peek, job.image->live) &&
                     (best == entries_.size() || entries_[i].seq > entries_[best].seq))
                     best = i;
             if (best != entries_.size()) {
@@ -730,6 +762,11 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
                 // (also a file whose deepest checkpoint starts this conversation: the same one after a rewind, when the
                 // chain's copy of that checkpoint is gone - a turn save names only the newest, a restore keeps what it reused)
                 (supersedes(meta.live, meta.checkpoints, entries_[i].peek) || head_prefix(entries_[i].peek.deepest, meta.live)) &&
+                // return-save3-144: the save replaces the file's live past the shared start - safe only by the
+                // admission's rule (extension_safe): the file's own figure, or nothing replaced.  Where a pin cut
+                // the recorded checkpoints the file's deepest is the pin, and every chat over the pinned opening
+                // starts with it: without this the refused chat's turn save would take the file over after all (F1)
+                extension_safe(entries_[i].peek, meta.live) &&
                 (best == entries_.size() || entries_[i].seq > entries_[best].seq))
                 best = i;
         if (best != entries_.size()) take(best);

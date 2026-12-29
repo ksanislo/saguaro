@@ -262,6 +262,13 @@ struct SavedConversation {
     // stamp (Match::parked_at).  0: unknown.  Wall-clock (system) seconds; the disk age is measured against
     // system_clock::now().  A run-time figure only, like `pinned`: never in the session file.
     double saved_at = 0;
+    // return-save3-144: where this conversation's LAST reply starts - the token count at the end of its last
+    // prompt (the save's prompt-end checkpoint, the deepest checkpoint that is a start of the live conversation,
+    // session_last_reply_start's rule).  The capture sets it from the conversation's WHOLE chain, so an appending
+    // file's header carries it even where a pin cut the recorded checkpoints down to the pin (F1); a read sets it
+    // from the file's header (0 there: absent).  -1: the conversation does not tell.  Unlike `saved_at` this one
+    // IS written - the appending file's header (session_log.cpp), the v1/v2 format staying frozen without it.
+    int64_t reply_start = -1;
     // the appending session file this image was read from and the commit it was read at (SessionDir::follow): a place
     // that takes all of it goes on saving onto that file.  Run-time only, never in the session file.
     std::string file;

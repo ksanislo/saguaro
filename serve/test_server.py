@@ -2020,6 +2020,22 @@ class SharedSettings(unittest.TestCase):
         self.assertEqual(self.svc.with_shared({"reasoning_effort": "high"}, "openai")["reasoning_effort"], "high")
         self.assertEqual(self.svc.with_shared({}, "anthropic")["output_config"], {"effort": "low"})
 
+    def test_the_clients_own_strata_prefix_rides_to_the_engine(self):
+        """PLAN-return-save3-144's correction to REVIEW-RESULT F1 ("pin=N is unused end to end today"): the server
+        hands a client's own request fields on in the sampling dict (the request body IS the sampling Service.run
+        takes), so a client sending "strata_prefix": {"tokens": N} itself reaches the QFN engine's pin= key with
+        no resolver in between - serve/qfn_engine.py's strata_prefix read turns it into pin=N on the GEN line,
+        which the engine parses (generate.cpp's pin= key)."""
+        from serve import qfn_engine as QE
+        code, _ = self.chat(strata_prefix={"tokens": 42})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.engine.last_sampling.get("strata_prefix"), {"tokens": 42})
+        keys = QE.StrataEngine.sampling_keys(self.engine.last_sampling)   # the QFN engine's line
+        self.assertIn("pin=42", keys)
+        for bad in ({"tokens": 0}, {"tokens": True}, {"tokens": "42"}, {}):
+            self.assertNotIn("pin=", QE.StrataEngine.sampling_keys({"strata_prefix": bad}), repr(bad))
+        self.assertNotIn("pin=", QE.StrataEngine.sampling_keys({}))
+
     def test_top_k_and_min_p_off_win_over_the_run_config(self):
         """The page's Top-k / Min-p "off" (0, sent as such): the run config's or the shared ones applied while the page
         said off; and /health shows the config's min-p, so the page's slider starts at the model's own."""

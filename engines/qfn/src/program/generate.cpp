@@ -2072,7 +2072,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (dir && track) dir->cancel_turn(track.get(), "parked");
                 forget();
             }
-            // the place took the whole conversation its session file holds: the file stands for the first capture
+            // the place took the conversation its session file holds - all of it, or a part taken at least up to
+            // the file's last reply's start (session_file_followable): the file stands for the first capture
             void follow(std::shared_ptr<strata::core::SessionTurnTrack> t, std::vector<int32_t> held) {
                 forget();
                 track = std::move(t);
@@ -2236,6 +2237,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             try {
                 const size_t n_st = stages.size();
                 std::vector<ConvCheckpoint> disk_checks = strata::conv::disk_checks_of(session_identity_state, f, "turn save");
+                // return-save3-144: where this conversation's last reply starts - from its WHOLE chain, before the
+                // pick below (and a pin's cut of it, session_deepest_checkpoint) drops the prompt-end checkpoint
+                // the file's header figure is meant to hold (F1).
+                const int64_t reply_start = strata::core::session_reply_start_of(f.checks, f.ids, f.imgs);
                 strata::core::ConversationCheckpointSplit dcs;
                 if (n_st > 0) dcs = strata::core::conversation_checkpoints_split(std::move(disk_checks), n_st);
                 const strata::core::ConversationView view{f.ids, f.imgs, n_st > 0 ? dcs.stage0 : disk_checks, f.cvec,
@@ -2257,6 +2262,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         return false;
                     }
                 }
+                meta.reply_start = reply_start;   // (return-save3-144: the figure this file's header carries)
                 for (auto& src : sources) {   // read on stage 0's GPU (the capture and the folder's writer pull the blocks)
                     auto inner = std::move(src.read);
                     src.read = [inner, dev0](size_t part_, size_t at, void* dst, size_t n) {
@@ -9725,7 +9731,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // over (what its own session file holds is the conversation it kept before)
             std::string src_note;
             bool src_copy = false;
-            std::string src_file;                 // the session file whose whole conversation it took (TurnHold::follow)
+            std::string src_file;                 // the session file it goes on writing (all of it, or a part taken
+                                                  // at least up to the file's last reply's start; TurnHold::follow)
             uint64_t src_commit = 0;
             bool other_conv = false;              // it only opens like the slot's conversation (slot_leaves_conversation)
             int yarn_to = 0;                      // SAGUARO_YARN_ELASTIC: its level from the first read on
@@ -10400,7 +10407,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             return 1;
         };
         // a request that rewrote slot b starts its turn saves over (PLAN-p124a2) - on the file its conversation was read
-        // from, when it took all of it and goes on at its end
+        // from, when session_file_followable admits it (return-save2-144: all of it, or a part taken at least up to
+        // the file's last reply's start - the chat came back with its tail gone) and it goes on with its own
         auto turn_restart = [&](int b, const AdmJob& j) {
             TurnHold& h = turn_slot[(size_t) b];
             h.reset();
@@ -10784,7 +10792,22 @@ vs.d_skip_usage = gs.d_skip_usage;
                     j.resume = got > 0 ? saved.tokens : 0;
                     j.ck = ck;
                     j.src_copy = true;
-                    if (got > 0 && saved.image && saved.tokens == (int64_t) saved.image->live.ids.size()) {
+                    // the place takes the conversation its session file holds and goes on with its own: the first
+                    // save is a delta from the common length when it took the file whole (its next turn goes on at
+                    // the file's end) or partly but at least up to the start of the file's LAST reply - the figure
+                    // the file's header carries for it, the save's answer from the conversation's whole chain where
+                    // a pin cut the recorded checkpoints down to the pin (session_file_followable,
+                    // return-save3-144) - so that what the file's save replaces is the last reply alone: the chat
+                    // came back with its tail gone, the client left the last answer's thinking out (P40 12-28:
+                    // 59084 of the file's 59387 tokens), and the file's part past the common length is replaced as
+                    // an ordinary next turn after a step back does (session_log: a rewound conversation stops
+                    // naming the chunks past its divergence).  A chat that only starts like the file's (agents
+                    // share a 10-20K token opening) or an edit further back gets a file of its own and leaves this
+                    // one untouched, as before f352499b99; a file that carries no figure - v1/v2, or written
+                    // before return-save3-144 - does not tell where its last reply starts and is not followed on a
+                    // part taken.
+                    if (got > 0 && saved.image && !saved.image->file.empty() && saved.image->file_commit != 0 &&
+                        strata::core::session_file_followable(*saved.image, saved.tokens)) {
                         j.src_file = saved.image->file;
                         j.src_commit = saved.image->file_commit;
                     }
