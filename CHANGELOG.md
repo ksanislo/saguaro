@@ -14,14 +14,18 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 ### Saguaro 1.4.4 (draft)
 
 Fixes since 1.4.3-rc1, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
-plus six more models ported to the model host and new settings for Pascal cards - the switches off by default, the
-fixes on:
+plus Ling-3.2-air on the model host by default on NVIDIA cards, five more models ported to it, and new settings for
+Pascal cards - these off by default, the fixes on:
 
 New:
 
-- **Six more models are ported to the model host, all off by default** - the old engine serves them until their card
-  tests pass. `SAGUARO_IK2_HOST=1` and `SAGUARO_LING_HOST=1` serve Inkling 2 and Ling-3.2-air on `saguaro-model`, and
-  the setup builds that host for these two, so an ordinary install has them. `SAGUARO_DS4_HOST`, `SAGUARO_GLM_HOST`,
+- **Ling-3.2-air runs on the model host** on one or two NVIDIA cards under Linux; your config starts without a change.
+  On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to 27, and two chats are answered at once
+  where the config allows them (`--parallel 2`). AMD cards, three and more cards and Windows stay on `saguaro-ling`;
+  `SAGUARO_LING_HOST=0` goes back to it, `=1` asks for the host.
+- **Five more models are ported to the model host, off by default** - the old engine serves them until their card
+  tests pass. `SAGUARO_IK2_HOST=1` serves Inkling 2 on `saguaro-model`, and the setup builds that host for it and for
+  Ling, so an ordinary install has both. `SAGUARO_DS4_HOST`, `SAGUARO_GLM_HOST`,
   `SAGUARO_HY4_HOST` and `SAGUARO_MM3_HOST` port DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-Flash and MiniMax-M3.1-Flash
   too; they are not proven on a card yet, so an install does not build a host that carries them - a plain line says
   so and names the way back. The switches go in the config's `"env"` or in the shell; `0` or unset starts the old

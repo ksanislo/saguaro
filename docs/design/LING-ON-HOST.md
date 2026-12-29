@@ -203,7 +203,7 @@ manager runs and what each must show. `DEFAULT_HOST` stays `False` until step E3
 - **E1.** Serve the new path: `SAGUARO_LING_HOST=1 ./saguaro.sh` (the switch read from the environment or the config's
   `env`). Send one fixed greedy request (temperature 0, a fixed seed) and a second the model would end on
   `<|im_end|>` / `<|endoftext|>`; record both answers, the usage figures and `nvidia-smi`'s VRAM.
-- **E2.** Serve the old path: `./saguaro.sh` with `SAGUARO_LING_HOST` unset (or `=0`) - `saguaro-ling`, the default.
+- **E2.** Serve the old path: `SAGUARO_LING_HOST=0 ./saguaro.sh` - `saguaro-ling` (unset: the host on one or two NVIDIA cards, since 1.4.4).
   Send the same two requests; record the same.
 - **E3.** The parity checks: (a) the greedy answers from E1 and E2 are byte-identical; (b) the stop-set request ends
   where `saguaro-ling`'s does (Ling's template uses neither `<|im_end|>` nor `<|endoftext|>`, so the host's extra stop
