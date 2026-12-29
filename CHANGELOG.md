@@ -187,6 +187,10 @@ Fixed:
   Q8_0, which the load read as F32 (or BF16) and refused the file on (`blk.0.attn_conv_proj.weight: type 8 where
   F32 (or BF16) is read`); they are dequantised to F32 at load now, the very bits the kernel would have decoded
   (#65, thanks to Bg983HjPD992).
+- **The model host names why a model will not load, for every family** - a pack the family will not read (a split
+  GGUF, a missing shard, a header it does not serve) used to leave two cards saying `reports no placement, so it
+  serves one card`; each family now passes the load's own words on, so the host says the real reason - NemoChonk's
+  UD-Q8_K_XL, say, `a split GGUF of 2 shards: N0.2 reads a single shard` (#67, thanks to Bg983HjPD992).
 
 The model host's saved chats:
 

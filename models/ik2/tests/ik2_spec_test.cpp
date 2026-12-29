@@ -396,6 +396,19 @@ static void check_cache_fit_booking() {
     give_on();
 }
 
+// describe() over a pack that will not read: the empty shape with the load's own words as the placement's
+// note, so the host reports the error and not "reports no placement" (issue #65, #67)
+static void check_bad_pack() {
+    ModelConfig cfg;
+    cfg.pack = (std::filesystem::temp_directory_path() / "ik2_no_such_pack.gguf").string();
+    cfg.max_context = 4096, cfg.devices = {0};
+    const ModelSpec s = fam::describe_config(cfg);
+    CHECK(s.state.empty(), "a pack that will not read declares nothing");
+    CHECK(s.placement && s.placement->layout == "none" && !s.placement->notes.empty() &&
+              s.placement->notes[0].find("ik2:") != std::string::npos,
+          "the load's error rides the placement's note, so the host says it and not 'reports no placement'");
+}
+
 int main() {
     ::unsetenv("SAGUARO_IK2_KV");   // the engine's loop books no FP8 rows on the fused path the host runs
     std::string err;
@@ -416,6 +429,7 @@ int main() {
     check_describe(g);
     check_cache_fit_family(g);
     check_cache_fit_booking();
+    check_bad_pack();
     ::unsetenv("SAGUARO_IK2_HOST_GIVE");
     std::printf("ik2_spec_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0;

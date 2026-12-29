@@ -705,6 +705,11 @@ int main(int argc, char** argv) {
                 cfg.pack = fixture("no-such-pack.gguf");
                 const sm::ModelSpec e = f->describe(cfg);
                 CHECK(e.info.family == "glimmer" && e.state.empty(), "describe() on a missing pack is the empty spec");
+                // the load's own words ride the placement's note, so the host reports the error and not
+                // "reports no placement" (issue #65, #67)
+                CHECK(e.placement && e.placement->layout == "none" && !e.placement->notes.empty() &&
+                          e.placement->notes[0].find("glimmer:") != std::string::npos,
+                      "the load's error rides the placement's note, not 'reports no placement'");
                 auto bad = f->factory(cfg);
                 CHECK(bad && !bad->bind(sm::Model::BindInput{}).ok, "bind names a missing pack");
             }
