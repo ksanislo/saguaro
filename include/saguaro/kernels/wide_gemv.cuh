@@ -1,6 +1,6 @@
 // include/saguaro/kernels/wide_gemv.cuh - y = W x for float matrices (BF16 or F32) held as the model file has them, one
 // source for CUDA (sm_61+) and HIP (wave32).  Included by the .cu file that launches it: Glimmer's drafter and
-// NemoChonk's dense layers.
+// NemoChonk's dense layers, shared expert and projections.
 //
 //   * sm_75+, BF16, more than 4 rows: FP16 matrix cores, 8 G rows a block.
 //   * everything else: f32 sums, a warp for 8 outputs by 1 / 4 / 16 rows.
@@ -19,6 +19,11 @@ namespace {
 
 constexpr int kWideOut = 8;
 
+/// What becomes of a sum before it is written at y[at]; a caller's own (a clamp, an add) is a struct like this one.
+struct WideNoTail {
+    __device__ __forceinline__ float operator()(float v, size_t) const { return v; }
+};
+
 __device__ __forceinline__ float bf16_dev(uint32_t hi) { return __uint_as_float(hi); }
 __device__ __forceinline__ void wide_w4(const float* w, float (&v)[4]) {
     const float4 f = *(const float4*) w;
@@ -32,8 +37,8 @@ __device__ __forceinline__ void wide_w4(const uint16_t* w, float (&v)[4]) {
 
 /// A warp owns kWideOut outputs for up to R rows at once: the weights - far larger than the L2 - are read once for
 /// the whole block of rows and each row's x feeds every output.
-template <int R, typename W>
-__global__ void wide_gemv_kernel(const W* w, const float* x, float* y, int n_in, int n_out, int rows) {
+template <int R, typename W, typename Tail>
+__global__ void wide_gemv_kernel(const W* w, const float* x, float* y, int n_in, int n_out, int rows, Tail tail) {
     const int lane = threadIdx.x & 31;
     const int out0 = (int) (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * kWideOut;
     const int row0 = blockIdx.y * R;
@@ -67,8 +72,10 @@ __global__ void wide_gemv_kernel(const W* w, const float* x, float* y, int n_in,
             float s = acc[o][r];
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
-            if (lane == 0 && out0 + o < n_out && r <= last)
-                y[(size_t) (row0 + r) * (size_t) n_out + (size_t) (out0 + o)] = s;
+            if (lane == 0 && out0 + o < n_out && r <= last) {
+                const size_t at = (size_t) (row0 + r) * (size_t) n_out + (size_t) (out0 + o);
+                y[at] = tail(s, at);
+            }
         }
 }
 
@@ -87,9 +94,9 @@ __device__ __forceinline__ uint32_t bf16_pair_half(uint32_t u) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-template <int G>
+template <int G, typename Tail>
 __global__ __launch_bounds__(kTcTiles * kTcParts * 32, 2) void wide_gemv_tc_kernel(
-    const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int rows) {
+    const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int rows, Tail tail) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     __shared__ uint4 s_x[kTcParts][G * 8 * 4];   // [part][row][lane & 3]: 8 inputs
     __shared__ float s_sum[kTcTiles * (kTcParts - 1)][G * 4][32];
@@ -140,7 +147,8 @@ __global__ __launch_bounds__(kTcTiles * kTcParts * 32, 2) void wide_gemv_tc_kern
 #pragma unroll
         for (int p = 0; p < kTcParts - 1; ++p) s += s_sum[tile * (kTcParts - 1) + p][k][l];
         const int out = out0 + 8 * ((k >> 1) & 1) + l / 4, row = row0 + 8 * (k / 4) + 2 * q + (k & 1);
-        if (out < n_out && row < rows) y[(size_t) row * n_out + out] = s;
+        const size_t at = (size_t) row * n_out + out;
+        if (out < n_out && row < rows) y[at] = tail(s, at);
     }
 #endif
 }
@@ -160,17 +168,18 @@ inline int wide_gemv_cc() {
 }
 #endif
 
-template <int R, typename W>
-void wide_gemv_go(const W* w, const float* x, float* y, int n_in, int n_out, int rows, cudaStream_t s) {
+template <int R, typename W, typename Tail>
+void wide_gemv_go(const W* w, const float* x, float* y, int n_in, int n_out, int rows, cudaStream_t s, Tail tail) {
     constexpr int warps = 4;
     const dim3 grid((unsigned) ((n_out + kWideOut * warps - 1) / (kWideOut * warps)), (unsigned) ((rows + R - 1) / R));
-    wide_gemv_kernel<R><<<grid, warps * 32, 0, s>>>(w, x, y, n_in, n_out, rows);
+    wide_gemv_kernel<R><<<grid, warps * 32, 0, s>>>(w, x, y, n_in, n_out, rows, tail);
 }
 
 /// Launches y = W x on `s`; the caller checks for errors.  False: a shape the kernels do not take (n_in not a multiple
 /// of 32, or a pointer off its 16 bytes), nothing launched.
-inline bool wide_gemv(bool bf16, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t rows,
-                      cudaStream_t s) {
+template <typename Tail = WideNoTail>
+bool wide_gemv(bool bf16, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t rows,
+               cudaStream_t s, Tail tail = {}) {
     if (rows <= 0 || n_out <= 0 || n_in <= 0) return true;
     if (n_in % 32 != 0 || (uintptr_t) x % 16 != 0 || (uintptr_t) w % 16 != 0) return false;
     const int in = (int) n_in, out = (int) n_out, r = (int) rows;
@@ -178,7 +187,7 @@ inline bool wide_gemv(bool bf16, const void* w, const float* x, float* y, int64_
     if (bf16 && r > 4 && n_in % kTcStep == 0 && wide_gemv_cc() >= 75) {
         const auto go = [&]<int G>() {
             const dim3 grid((unsigned) ((out + 16 * kTcTiles - 1) / (16 * kTcTiles)), (unsigned) ((r + 8 * G - 1) / (8 * G)));
-            wide_gemv_tc_kernel<G><<<grid, kTcTiles * kTcParts * 32, 0, s>>>((const uint16_t*) w, x, y, in, out, r);
+            wide_gemv_tc_kernel<G><<<grid, kTcTiles * kTcParts * 32, 0, s>>>((const uint16_t*) w, x, y, in, out, r, tail);
         };
         if (r <= 16) go.template operator()<2>();
         else go.template operator()<4>();
@@ -186,9 +195,9 @@ inline bool wide_gemv(bool bf16, const void* w, const float* x, float* y, int64_
     }
 #endif
     const auto run = [&](const auto* wt) {
-        if (r == 1) wide_gemv_go<1>(wt, x, y, in, out, r, s);
-        else if (r <= 4) wide_gemv_go<4>(wt, x, y, in, out, r, s);
-        else wide_gemv_go<16>(wt, x, y, in, out, r, s);
+        if (r == 1) wide_gemv_go<1>(wt, x, y, in, out, r, s, tail);
+        else if (r <= 4) wide_gemv_go<4>(wt, x, y, in, out, r, s, tail);
+        else wide_gemv_go<16>(wt, x, y, in, out, r, s, tail);
     };
     if (bf16) run((const uint16_t*) w);
     else run((const float*) w);

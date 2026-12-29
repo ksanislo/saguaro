@@ -25,6 +25,7 @@
 // IQ1_S's grid: ggml-common.h compiles iq1s_grid for the C / C++ impls only, so the device reads the verbatim
 // copy tools/nemochonk/gen_iq1s_grid.py generates from it
 #include "nemochonk/moe/moe_iq1s_grid_d.h"
+#include "saguaro/kernels/wide_gemv.cuh"
 
 #include <cuda_fp16.h>
 
@@ -45,13 +46,7 @@ __device__ __forceinline__ float e8m0_half_d(uint8_t x) {
     return __uint_as_float(x < 2 ? (0x00200000u << x) : ((uint32_t)(x - 1) << 23));
 }
 __device__ __forceinline__ float f16_d(uint16_t h) { return __half2float(__ushort_as_half(h)); }
-__device__ __forceinline__ float bf16_d(uint16_t b) { return __uint_as_float((uint32_t)b << 16); }
 __device__ __forceinline__ float f16_round_d(float f) { return __half2float(__float2half_rn(f)); }
-__device__ __forceinline__ float bf16_round_d(float f) {   // ggml_compute_fp32_to_bf16: nearest even
-    const uint32_t u = __float_as_uint(f);
-    const uint32_t hi = ((u & 0x7fffffff) > 0x7f800000) ? ((u >> 16) | 64) : (u + (0x7fff + ((u >> 16) & 1))) >> 16;
-    return __uint_as_float(hi << 16);
-}
 __device__ __forceinline__ float relu2_d(float x, float limit) {
     float t = tanhf(x * (1.0f / limit)) * limit;
     t = fmaxf(t, 0.0f);
@@ -532,12 +527,10 @@ __global__ void __launch_bounds__(kThreads) dense_kernel(const DenseArgs a) {
         } else {
             double s = 0;
             for (int k = 0; k < a.in; ++k) {
-                float wv, xv = x[k];
+                float wv;
                 if (WT == kTypeF32) wv = *(const float*)(row + (size_t)k * 4);
-                else if (WT == kTypeF16) wv = f16_d((uint16_t)(row[2 * k] | ((uint16_t)row[2 * k + 1] << 8)));
-                else wv = bf16_d((uint16_t)(row[2 * k] | ((uint16_t)row[2 * k + 1] << 8)));
-                if (WT == kTypeBF16) xv = bf16_round_d(xv);
-                s += (double)wv * (double)xv;
+                else wv = f16_d((uint16_t)(row[2 * k] | ((uint16_t)row[2 * k + 1] << 8)));
+                s += (double)wv * (double)x[k];
             }
             acc = (float)s;
         }
@@ -1474,7 +1467,22 @@ void launch_tile(int epi, const TileArgs& a, dim3 grid, cudaStream_t s) {
     else tile_kernel<WT, 2><<<grid, kTO, 0, s>>>(a);
 }
 
+// the shared float product's last step here: EPI 1's clamp, EPI 2's add
+struct DenseTail {
+    const float* add;
+    float clamp;
+    int epi;
+    __device__ __forceinline__ float operator()(float v, size_t at) const {
+        return epi == 1 ? relu2_d(v, clamp) : epi == 2 ? add[at] + v : v;
+    }
+};
+
 void launch_dense(uint32_t wt, int epi, const DenseArgs& a, size_t T, cudaStream_t s) {
+    if (wt == kTypeBF16) {
+        if (!maya::kernels::wide_gemv(true, a.w, a.x, a.y, a.in, a.out, (int64_t) T, s, DenseTail{a.add, a.clamp, epi}))
+            throw std::runtime_error("nemochonk moe: a BF16 matrix off its 16 bytes");
+        return;
+    }
     if (T > (size_t) kGvRows && T <= 8 * (size_t) kGvRows && (wt == kTypeF32 || wt == kTypeQ8_0)) {
         // more rows than one GEMV takes: a few of them, still far under the tiled form's time
         for (size_t i = 0; i < T; i += kGvRows) {
@@ -1571,10 +1579,6 @@ void launch_dense(uint32_t wt, int epi, const DenseArgs& a, size_t T, cudaStream
         if (epi == 0) dense_kernel<kTypeF16, 0><<<grid, thr, sh, s>>>(a);
         else if (epi == 1) dense_kernel<kTypeF16, 1><<<grid, thr, sh, s>>>(a);
         else dense_kernel<kTypeF16, 2><<<grid, thr, sh, s>>>(a);
-    } else if (wt == kTypeBF16) {
-        if (epi == 0) dense_kernel<kTypeBF16, 0><<<grid, thr, sh, s>>>(a);
-        else if (epi == 1) dense_kernel<kTypeBF16, 1><<<grid, thr, sh, s>>>(a);
-        else dense_kernel<kTypeBF16, 2><<<grid, thr, sh, s>>>(a);
     } else if (wt == kTypeQ8_0) {
         if (epi == 0) dense_kernel<kTypeQ8_0, 0><<<grid, thr, sh, s>>>(a);
         else if (epi == 1) dense_kernel<kTypeQ8_0, 1><<<grid, thr, sh, s>>>(a);
