@@ -13,8 +13,9 @@ branch's precedent: ref/RULES.md 12-28's exclude, the plan names the report a de
   exactly as for qfn.  **On: qfn, glm, ling, mm3, ik2, nemochonk, glimmer.  Off: ds4, hy4** (the table below).
 - **serve/qfn_engine.py** - the reply guard (`reply_carried` and its helpers) now reads the other families'
   spellings; additive, Qwen's spellings match as before (the qfn suites pass unchanged).  Without this the splice
-  never fired for these families: the guard compared the client's reply against the engine's raw notation and
-  refused it as "the reply was edited" (measured, below).
+  never fired for the four whose notation is not Qwen's - NemoChonk, Inkling 2, MiniMax-M3.1, Muse Glimmer: the
+  guard compared the client's reply against the engine's raw notation and refused it as "the reply was edited"
+  (measured, below; GLM and Ling write Qwen's own notation, so the base guard already read them).
 - **serve/test_host_turn_reuse.py** (new) - the per-family tests, like serve/test_qfn_turn_reuse.py's.
 - **serve/test_model_host.py** - the gate at the host's load: the reuse families remember, ds4/hy4/toy do not.
 - Plan steps 1-2 changed no tree file (the analysis is this report; the measurement script is scratch/
@@ -57,8 +58,11 @@ minus what its prefix with the engine's own tokens holds):
 
 Verdicts: the six families whose template keeps the thinking splice (the plan's rule: "where the template KEEPS
 thinking and only the client's spelling differs, the splice is always right").  ds4 and hy4 are the table below.
-The guard gap was real: before serve/qfn_engine.py's extension, every non-Qwen family missed with "the reply was
-edited" (the first measurement run showed it for glimmer, and the same for the others' notations).
+The guard gap was real, for four of the six: before serve/qfn_engine.py's extension the base guard missed
+NemoChonk, Inkling 2, MiniMax-M3.1 and Glimmer with "the reply was edited" (measured against the base,
+scratch/failbefore_check.py: base=False, new=True for all four - their notations are not Qwen's `<think>` +
+`<tool_call>`); GLM and Ling write Qwen's own notation, so the base guard already read them (base=True for both,
+new=True unchanged - the extension is additive for them too).
 
 ## Step 3 - what is on, and the table for the manager
 
