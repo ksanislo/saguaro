@@ -59,7 +59,7 @@ class QfnHost(unittest.TestCase):
             out, load = self.convert(config(), ARGS + more)
             self.assertEqual(out["draft"], draft, more)
             self.assertEqual("--suffix-draft" in load["args"], "--suffix-draft" in more)
-            self.assertEqual(load["args"][load["args"].index("--spec") + 1], "3", more)   # (the drafter's own width, as configured)
+            self.assertEqual(load["args"][load["args"].index("--spec") + 1], "4", more)   # (the setup's 3: up to 3 drafts here)
 
     def test_a_mac_config_names_no_kv(self):
         bare = [x for i, x in enumerate(ARGS) if x != "--kv" and (i == 0 or ARGS[i - 1] != "--kv")]
