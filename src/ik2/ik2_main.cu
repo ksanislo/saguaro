@@ -2900,7 +2900,7 @@ bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
         maya::platform::protocol_printf("NOTE kv: the prompt read's work buffers need %.2f GiB free and the card had"
                     " %.2f - the expert tier gave way: %d experts moved to host RAM, %.2f GiB returned to the card"
                     " (free now %.2f GiB); their picks read through the bus until the cache is reloaded\n",
-                    floor_b / 1073741824.0, fr / 1073741824.0, g_kv_taken_experts - taken0,
+                    need_b / 1073741824.0, fr / 1073741824.0, g_kv_taken_experts - taken0,
                     gave / 1073741824.0, fr2 / 1073741824.0);
     return true;
 }
