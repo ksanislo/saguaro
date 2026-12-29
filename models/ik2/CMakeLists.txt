@@ -27,6 +27,13 @@ if(MAYA_BUILD_TESTS AND NOT WIN32)
   target_include_directories(ik2_host_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/conv/include
                                                    ${PROJECT_SOURCE_DIR}/runtime/sched/include)
   add_test(NAME ik2_host_test COMMAND ik2_host_test)
+  # (ik2-room-144: the plan's bookings under the give-way - the chunk auto_chunk takes, the expert cache's slots and
+  # the card's bytes left, for both cards, one and two chats, give on and off; it includes the store's headers too)
+  add_executable(ik2_spec_test tests/ik2_spec_test.cpp)
+  target_link_libraries(ik2_spec_test PRIVATE ik2_model maya_warnings)
+  target_include_directories(ik2_spec_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/conv/include
+                                                   ${PROJECT_SOURCE_DIR}/runtime/sched/include)
+  add_test(NAME ik2_spec_test COMMAND ik2_spec_test)
   # a conversation's save and restore through the host's store, in host memory
   add_executable(ik2_store_test tests/ik2_store_test.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
                  ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)

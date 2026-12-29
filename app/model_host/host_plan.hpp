@@ -178,6 +178,10 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
         if (p.bytes_per_cell > 0) transient[(size_t) i] = std::max(transient[(size_t) i], (full + 1) / 2);
     }
     for (size_t i = 0; i < devices.size(); ++i) d.device_must_bytes[i] += transient[i];
+    // (ik2-room-144 part B) the growth transient is said, not only folded into the must: a family whose cache gives
+    // way as the conversations grow (DevicePlace::cache_gives_at_load) sizes its cache at load past the must less
+    // this - the give-way covers the growth (cache_fit).
+    d.device_transient_bytes = std::move(transient);
     if (pl.logits_dev >= 0) {
         const int i = index_of(devices, pl.logits_dev);
         if (i < 0)
@@ -396,6 +400,7 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
     f.width.assign(devices.size(), 0);
     std::vector<uint64_t> stream(devices.size(), 0), st_fixed(devices.size(), 0), st_expert(devices.size(), 0);
     std::vector<int64_t> st_width(devices.size(), 0), st_turns(devices.size(), 0);
+    std::vector<char> gives(devices.size(), 0);   // (ik2-room-144) the cards whose cache gives way at load
     if (!s.placement) return f;
     if (!r.expert_ram_asked) f.rest = "the file";
     for (const model::DevicePlace& dp : s.placement->devices) {
@@ -405,6 +410,7 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
         f.all[(size_t) i] += dp.cache_slots;
         f.floor[(size_t) i] += dp.cache_min_slots;
         f.slot_bytes[(size_t) i] = std::max<uint64_t>(f.slot_bytes[(size_t) i], dp.cache_slot_bytes);
+        gives[(size_t) i] = dp.cache_gives_at_load ? 1 : 0;
         stream[(size_t) i] += dp.cache_stream_bytes;
         st_fixed[(size_t) i] += dp.cache_stream_fixed_bytes;
         st_expert[(size_t) i] = std::max(st_expert[(size_t) i], dp.cache_stream_expert_bytes);
@@ -434,7 +440,18 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
             }
             f.full[i] = slots_in(l.need, f.stream[i]);
         }
-        const uint64_t at_load = i < load_state.size() ? std::min(l.need, l.must + load_state[i]) : l.need;
+        // (ik2-room-144 part B) a card whose cache gives way as the conversations grow (DevicePlace::
+        // cache_gives_at_load): the cache at load is booked past what the load takes - the must less the growth
+        // transient the give-way covers (the Store grows a part through a copy of the largest part's half; the
+        // cache's slots give that room back as the chats grow, and the engine's own reserve stands in the must as
+        // the work buffers' floor) and the load's state - never below what the first chat's start needs without a
+        // give: the load's state stands in full.  What comes later (a second chat, a longer one, a picture) is
+        // taken back from the cache's slots.  False (every family but Inkling 2 with the give-way on): the whole
+        // must stands beside the cache at load, as before.  No load_state: the cache at load is the one at full
+        // length, and there is nothing the growth gives back.
+        uint64_t at_load = i < load_state.size() ? l.must + load_state[i] : l.need;
+        if (gives[i] && i < load_state.size()) at_load -= std::min(at_load, l.transient);
+        at_load = std::min(at_load, l.need);
         f.slots[i] = std::max(f.full[i], slots_in(at_load, f.stream[i]));
         if (r.valid && f.full[i] < f.floor[i])
             f.why += std::string(f.why.empty() ? "" : "; ") + "card " + std::to_string(devices[i]) + " holds " +
