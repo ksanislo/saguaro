@@ -172,6 +172,14 @@ struct DevicePlace {
     uint64_t cache_stream_fixed_bytes = 0, cache_stream_expert_bytes = 0;
     int64_t cache_stream_width = 0;
     int cache_stream_turns = 0;
+    // (ik2-room-144) the card's cache gives way as the conversations grow (the family's give-way - Inkling 2's
+    // SAGUARO_IK2_HOST_GIVE): the host sizes the cache at load past what the load takes - the card's must less the
+    // growth transient booked in it (ModelDemand::device_transient_bytes: the Store grows a part through a copy of
+    // the largest part's half; the cache's slots give that room back as the chats grow) and the load's state - plus
+    // the engine's own reserve (the work buffers' floor, in the must); what comes later (a second chat, a longer
+    // one, a picture) is taken back from the cache's slots (host_plan.hpp's cache_fit).  False (every family but
+    // Inkling 2 with the give-way on): the cache at load is sized past the whole must, as before.
+    bool cache_gives_at_load = false;
 };
 
 struct Placement {

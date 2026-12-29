@@ -49,6 +49,16 @@ inline bool host_drive() {
     const char* v = std::getenv("SAGUARO_IK2_HOST_DRIVE");
     return v && *v && std::atoi(v) != 0;
 }
+// (ik2-room-144: SAGUARO_IK2_HOST_GIVE, on by default since 078611112f - the engine reads it at its load
+// (ik2_main.cu:13263, =0 the only off) and sizes the offload cache with the state at the load's cells.  The family
+// reads it the same way (ik2_spec.hpp's own read, as host_drive's): with it on the plan prices the load the way the
+// engine sizes it - auto_chunk's K/V at the load's cells, describe's cache at the engine's merged pool's size, and
+// the host's cache_fit books the cache past what the load takes (host_plan.hpp).  With it off every figure is as
+// before this unit.)
+inline bool host_give() {
+    const char* v = std::getenv("SAGUARO_IK2_HOST_GIVE");
+    return !v || !*v || std::atoi(v) != 0;
+}
 // The drive's read cache: whole slots of the largest expert's size (SAGUARO_IK2_DRIVE_SLOTS of them, 8 by default).
 // What the plan books beside the store (Placement::expert_file_bytes).
 inline constexpr uint64_t kDriveSlotsDefault = 8;
@@ -264,6 +274,25 @@ inline uint64_t kv_cache_bytes(const Geometry& g, int64_t ctx, int chunk) {
     return b;
 }
 
+// (ik2-room-144 part A) The K/V the load really holds: the full-attention visits' K and V at `cells` rows a visit -
+// the Store's first size the chats grow from, what keep_now prices (ik2_model.cpp's c.keep_now, at load_cells) -
+// and every sliding visit's ring at its full rows (a fixed part, standing at the conversation's start).  `cells`
+// at the context is kv_cache_bytes' own figure; the give-way on prices the load's K/V at the load's cells, as the
+// engine's own rule prices its start (its elastic start lays the global K/V out for the committed start step and
+// the experts keep the freed room, ik2_main.cu's fits_start / the elastic start's NOTE).
+inline uint64_t kv_hold_bytes(const Geometry& g, int64_t ctx, int64_t cells, int chunk) {
+    const auto& c = g.c;
+    const uint64_t el = (uint64_t) std::max(1, kv_value_bytes()), row = (uint64_t) c.KV * c.D * el * 2;
+    uint64_t b = 0;
+    for (int l = 0; l < c.n_layer; ++l) {
+        const uint64_t visits = (l >= c.core0 && l < c.core1) ? (uint64_t) c.n_pass : 1;
+        const uint64_t rows = c.sliding[l] ? (uint64_t) std::min<int64_t>(ctx, c.window + chunk)
+                                           : (uint64_t) std::max<int64_t>(0, cells);
+        b += visits * rows * row;
+    }
+    return b;
+}
+
 // (ik2-booking-144 step 3) The engine's pre-Volta auto-chunk rule (ik2_main.cu:13215 "the auto chunk"): on a Pascal
 // card, one card, with no --chunk, the largest prompt chunk in {8192, 4096} whose K/V at that chunk, the work
 // buffers' growth past the base chunk, the other conversations' rings and the engine's reserve leave half a GiB to
@@ -278,6 +307,9 @@ inline uint64_t kv_cache_bytes(const Geometry& g, int64_t ctx, int chunk) {
 // weights and the driver's own share of the card - cover that difference, which is why this stays the base chunk
 // where it is not sure.  host_main.cpp's need_at step-down tries sizes for an explicit --chunk; it does not re-try
 // the family's own choice, so this never reaches past what the reserve and the spare hold.
+// (ik2-room-144 part A: with SAGUARO_IK2_HOST_GIVE on the K/V priced here is the load's - kv_hold_bytes at the
+// load's cells, the rings at the chunk's rows - not the full context's: the give-way covers the growth, and the
+// bigger chunk's rings and work buffers are in the plan either way (describe's parts follow g.chunk).)
 inline int auto_chunk(int asked, const Geometry& g, const ModelConfig& cfg) {
     if (asked > 0) return asked;   // --chunk given: honoured (set_chunk clamps it to 256..8192)
     // The engine's gate (ik2_main.cu:13215): one GPU, no tensor parallel, Pascal (arch_class 60).  The family knows
@@ -289,6 +321,12 @@ inline int auto_chunk(int asked, const Geometry& g, const ModelConfig& cfg) {
     if (f.cc_major == 0 || f.cc_major >= 7 || f.vram_bytes == 0) return 0;
     const int64_t ctx = context_of(cfg, g);
     const int64_t window = window_cells(cfg, ctx);
+    // (ik2-room-144 part A: with the give-way on the load holds the K/V at the load's cells - the Store's first
+    // size, what keep_now prices (ik2_model.cpp's c.keep_now) - the chats' growth taking the rest back from the
+    // experts (hosted_give), so the rule must not price this chat's full-attention K/V at the full context: two
+    // chats on a P40 took 2048-token chunks there where the old engine and --parallel 1 take 4096.  The rings
+    // stand at their full rows either way (a fixed part) and the work buffers' growth is the chunk's.)
+    const int64_t kv_cells = host_give() ? load_cells(ctx) : ctx;
     const int base = g.chunk;   // kChunk (2048): read_geometry leaves the default, set_chunk has not run yet
     const uint64_t work0 = work_bytes(g, ctx, 1, true, window);
     uint64_t slide_vis = 0;
@@ -302,7 +340,7 @@ inline int auto_chunk(int asked, const Geometry& g, const ModelConfig& cfg) {
         gg.chunk = c2;
         const uint64_t work1 = work_bytes(gg, ctx, 1, true, window);
         const uint64_t ring1 = (uint64_t) std::min<int64_t>(ctx, g.c.window + c2) - (uint64_t) std::min<int64_t>(ctx, g.c.window + base);
-        const uint64_t need = g.dense_bytes + g.expert_bytes + kv_cache_bytes(g, ctx, c2) + kReserve +
+        const uint64_t need = g.dense_bytes + g.expert_bytes + kv_hold_bytes(g, ctx, kv_cells, c2) + kReserve +
                               (work1 - work0) + others * slide_vis * ring1 * kv_row + (1ull << 29);
         if (need <= f.vram_bytes) return c2;
     }
@@ -444,10 +482,21 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
         d.layers = LayerRange{0, c.n_layer};
         d.weight_bytes = g.dense_bytes + (tp > 1 ? g.expert_bytes / (uint64_t) tp : 0);   // (the dense counted whole)
         if (tp == 1) {   // one card: the experts as a cache, all of them where they fit
-            d.cache_slot_bytes = g.expert_slot;
+            // (ik2-room-144 part C: with the give-way on the engine's offload pools stand in the largest expert's
+            // size - the dynamic cache's smart groups merge into one pool at the core's largest (ExpertCache::init,
+            // ik2_main.cu:1812's groups), and the plan's ONE slot size prices the cache at what the engine's slots
+            // really are: the plan said 2471 slots where the engine made 2208 of the same bytes on the RX 9070 XT.
+            // QFN books the largest expert too (qfn_spec.hpp:478).  The average (a cache slot on average, the
+            // engine's pools by size) stays for the switch off, as before.)
+            d.cache_slot_bytes = host_give() ? (g.expert_max + 255) / 256 * 256 : g.expert_slot;
             d.cache_slots = (int64_t) c.n_layer * c.E;
             d.cache_min_slots = c.E;
             d.cache_stream_bytes = offload_bytes(g);
+            // (ik2-room-144 part B: the cache gives way as the conversations grow - the host's cache_fit books the
+            // cache at load past what the load takes (the must less the growth transient, the load's state) and the
+            // engine's own reserve, the rest taken back from the cache's slots as the chats grow (hosted_give).
+            // Where every expert fits the cache stands full either way - the figure changes nothing there.)
+            d.cache_gives_at_load = host_give();
         }
         d.scratch_bytes = 256ull << 20;                                    // cuBLAS, the kernels' code, a token's graph
         d.work_bytes = std::max(work_bytes(g, ctx, tp, pre_volta, window), kReserve - d.scratch_bytes);
