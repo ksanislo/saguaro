@@ -377,6 +377,11 @@ class StartedServer:
 
 
 # ------------------------------------------------------------- the requests
+# The step's deadline (item 3: the whole within --deadline-s a model): run_model sets it for its run, ask()
+# checks it - a hung stream does not run the step past the plan's 15 minutes.  None outside a run.
+_DEADLINE: float | None = None
+
+
 class Answer:
     """One request's shape: the text, the finish, the first words' time, the decode speed, the tokens, the
     error (None when it came back).  A broken answer (no choices, no text, a stream that ended without its
@@ -398,10 +403,12 @@ class Answer:
         return not self.error and not self.broken and bool(self.text.strip())
 
 
-def long_prompt(n_tokens: int = LONG_PROMPT_TOKENS) -> str:
+def long_prompt(n_tokens: int | None = None) -> str:
     """The read's prompt: the sentence repeated to n_tokens tokens' worth of text (about its word count plus
     the punctuation's tokens a repetition), then the ask.  The server's prompt_tokens is recorded when it
-    reports one; the bound is the plan's 20K+."""
+    reports one; the bound is the plan's 20K+ (LONG_PROMPT_TOKENS at call time - the toy-engine tests run a
+    smaller read: the byte tokenizer of a configless mock counts bytes as tokens)."""
+    n_tokens = n_tokens or LONG_PROMPT_TOKENS
     per_rep = len(_READ_SENTENCE.split()) + 2          # (the sentence's words, plus the period's)
     reps = max(1, int(n_tokens / per_rep))
     return (_READ_SENTENCE * reps +
@@ -412,8 +419,11 @@ def ask(port: int, messages: list, max_tokens: int, timeout: float = REQ_TIMEOUT
         model: str = "small-ram") -> Answer:
     """One chat completion, streamed or not: the first content delta's time is the first words, the tokens the
     server reports (usage) or the deltas' count, the speed the decode's own (tokens over first words to last).
-    An error (HTTP, connection, a broken body) comes back in .error - never raised: the scenario's verdict is
-    the step's, not an exception's."""
+    An error (HTTP, connection, a broken body, the step's deadline over) comes back in .error - never
+    raised: the scenario's verdict is the step's, not an exception's."""
+    if _DEADLINE is not None and time.time() >= _DEADLINE:
+        return Answer(error="the step's deadline is over (the plan's 15 minutes a model) - the request did not "
+                            "start; the run FAILs with the figures")
     body = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
     if stream:
         body["stream"] = True
@@ -429,6 +439,10 @@ def ask(port: int, messages: list, max_tokens: int, timeout: float = REQ_TIMEOUT
             text, finish, done, chunks = "", None, False, 0
             ttft, last = None, t0
             for raw in r:
+                if _DEADLINE is not None and time.time() >= _DEADLINE:
+                    return Answer(text=text, finish=finish, ttft_s=ttft, n_tokens=chunks,
+                                  error="the step's deadline is over (the plan's 15 minutes a model) - the "
+                                        "stream was cut; the run FAILs with the figures")
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
@@ -674,12 +688,25 @@ def server_cmd(root, python: str, cfg_path, port: int) -> list:
             "--port", str(port), "--host", "127.0.0.1"]
 
 
+def mock_server_cmd(root, python: str, cfg_path, port: int) -> list:
+    """The TOY engine's start (the plan's item 4: the tests run the step against it, no card, no model):
+    serve/server.py --engine mock - the scripted engine (serve/server.py's MockEngine: it replays a scripted
+    answer, SAGUARO_MOCK_TOK_S sets its speed).  The config is passed too: the step's own derived configs are
+    what it must start from whatever the engine behind them."""
+    return [python, str(pathlib.Path(root) / "serve" / "server.py"), "--engine", "mock",
+            "--config", str(cfg_path), "--port", str(port), "--host", "127.0.0.1"]
+
+
 def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0, wait_s: float = 600.0,
               min_tok_s: float = MIN_TOK_S, c_max_first_s: float = C_MAX_FIRST_S, python: str | None = None,
-              probe=None, work: pathlib.Path | None = None, keep_work: bool = False) -> dict:
+              probe=None, work: pathlib.Path | None = None, keep_work: bool = False,
+              launcher=None) -> dict:
     """One model's four scenarios, in the plan's order (a, b, c, d), each on its own fresh start.  The result
     dict (also written to --out's small-ram-<stem>.json): the model's name, the config, every scenario's
-    verdict, the cap (b) worked out and its flag, the elapsed seconds, and the whole's ok."""
+    verdict, the cap (b) worked out and its flag, the elapsed seconds, and the whole's ok.  `launcher` names
+    the start command builder (root, python, cfg_path, port) -> cmd: server_cmd by default, the toy engine's
+    mock_server_cmd in the tests (the plan's item 4)."""
+    global _DEADLINE
     root = pathlib.Path(root)
     cfg_path = pathlib.Path(cfg_path)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -690,6 +717,7 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
     work.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     deadline_at = t_start + deadline_s
+    started_servers = []                     # (item 3: only the servers this run started are stopped, in the finally)
     # (the plan's item 2: a bound given per step - --min-tok-s moves every step's decode bound,
     #  --c-max-first-s (c)'s chat first-words bound)
     bounds = {k: dict(v) for k, v in BOUNDS.items()}
@@ -728,95 +756,109 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
 
     # (a) first-long-read: the fresh start whose first request is the 20K+ prompt.  Its log is also (b)'s cap
     # source (the load's own figures), so (a) runs first.
-    b = budget("a")
-    if b is not None:
-        results["a"] = b
-    if b is None:
-        cfg_a = derived_cfg(cfg, root, work, port)
-        path_a = work / "a.json"
-        path_a.write_text(json.dumps(cfg_a, indent=1), encoding="utf-8")
-        srv = StartedServer(server_cmd(root, python, path_a, port), root, work / "a-server.out", port,
-                            min(wait_s, max(1.0, deadline_at - time.time())), deadline_at)
-        ok, why = srv.start()
-        if not ok:
-            results["a"] = _scenario("a", False, f"(a) first-long-read: the start failed: {why}", {})
-        else:
-            print(f"small-ram [{name}] (a) first-long-read: started ({why})", flush=True)
-            results["a"] = scenario_a(srv, port, bounds["a"], str(work / "a-server.out"))
-            print_result(name, "a", results["a"])
-        srv.stop()
-
-    # (b) capped: the cap from (a)'s load's own figures; the flag the config or the engine's --help names.
-    b = budget("b")
-    if b is not None:
-        results["b"] = b
-    if b is None:
-        log_a = ""
-        try:
-            log_a = (work / "a-server.out").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
-        cap = ram_cap_from(log_a)
-        flag = cap_flag_for(cfg, root, probe)
-        if cap is None or flag is None:
-            why = (f"(b) capped: skipped - " +
-                   ("the load prints no RAM store line (no figure to cap from)" if cap is None else
-                    "the config's engine takes no expert RAM cap of the plan's two (--expert-ram-gib / "
-                    "--ram-cap-gib)"))
-            notes.append(why)
-            print(f"SKIP small-ram [{name}] {why}", flush=True)
-            results["b"] = _scenario("b", True, why, {})
-        else:
-            cap_cfg = derived_cfg(cfg, root, work, port, cap=cap, cap_flag=flag)
-            path_b = work / "b.json"
-            path_b.write_text(json.dumps(cap_cfg, indent=1), encoding="utf-8")
-            srv = StartedServer(server_cmd(root, python, path_b, port), root, work / "b-server.out", port,
+    #
+    # (item 3: the whole within the deadline, and only the servers THIS run started are stopped - the finally
+    #  below stops them however the run ends: a verdict, an exception, a signal (GW.run_main's SystemExit))
+    old_deadline = _DEADLINE
+    _DEADLINE = deadline_at
+    try:
+        b = budget("a")
+        if b is not None:
+            results["a"] = b
+        if b is None:
+            cfg_a = derived_cfg(cfg, root, work, port)
+            path_a = work / "a.json"
+            path_a.write_text(json.dumps(cfg_a, indent=1), encoding="utf-8")
+            srv = StartedServer((launcher or server_cmd)(root, python, path_a, port), root, work / "a-server.out", port,
                                 min(wait_s, max(1.0, deadline_at - time.time())), deadline_at)
+            started_servers.append(srv)
             ok, why = srv.start()
             if not ok:
-                results["b"] = _scenario("b", False, f"(b) capped: the start failed: {why}", {})
+                results["a"] = _scenario("a", False, f"(a) first-long-read: the start failed: {why}", {})
             else:
-                print(f"small-ram [{name}] (b) capped: started with {flag} {cap:g} (the load asked "
-                      f"{ram_store_asked(log_a):g} GiB; half stays, the rest is read from the drive)", flush=True)
-                results["b"] = scenario_b(srv, port, bounds["b"], str(work / "b-server.out"))
-                print_result(name, "b", results["b"])
+                print(f"small-ram [{name}] (a) first-long-read: started ({why})", flush=True)
+                results["a"] = scenario_a(srv, port, bounds["a"], str(work / "a-server.out"))
+                print_result(name, "a", results["a"])
             srv.stop()
 
-    # (c) wait: the chat beside the read - --parallel at least 2, or no chat can run beside it.
-    b = budget("c")
-    if b is not None:
-        results["c"] = b
-    if b is None:
-        cfg_c = derived_cfg(cfg, root, work, port, parallel2=True)
-        path_c = work / "c.json"
-        path_c.write_text(json.dumps(cfg_c, indent=1), encoding="utf-8")
-        srv = StartedServer(server_cmd(root, python, path_c, port), root, work / "c-server.out", port,
-                            min(wait_s, max(1.0, deadline_at - time.time())), deadline_at)
-        ok, why = srv.start()
-        if not ok:
-            results["c"] = _scenario("c", False, f"(c) wait: the start failed: {why}", {})
-        else:
-            print(f"small-ram [{name}] (c) wait: started (the chat's turns go 2 s and 20 s into the read, "
-                  f"3 s between them)", flush=True)
-            results["c"] = scenario_c(port, bounds["c"], str(work / "c-server.out"), srv=srv)
-            print_result(name, "c", results["c"])
-        srv.stop()
+        # (b) capped: the cap from (a)'s load's own figures; the flag the config or the engine's --help names.
+        b = budget("b")
+        if b is not None:
+            results["b"] = b
+        if b is None:
+            log_a = ""
+            try:
+                log_a = (work / "a-server.out").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+            cap = ram_cap_from(log_a)
+            flag = cap_flag_for(cfg, root, probe)
+            if cap is None or flag is None:
+                why = (f"(b) capped: skipped - " +
+                       ("the load prints no RAM store line (no figure to cap from)" if cap is None else
+                        "the config's engine takes no expert RAM cap of the plan's two (--expert-ram-gib / "
+                        "--ram-cap-gib)"))
+                notes.append(why)
+                print(f"SKIP small-ram [{name}] {why}", flush=True)
+                results["b"] = _scenario("b", True, why, {})
+            else:
+                cap_cfg = derived_cfg(cfg, root, work, port, cap=cap, cap_flag=flag)
+                path_b = work / "b.json"
+                path_b.write_text(json.dumps(cap_cfg, indent=1), encoding="utf-8")
+                srv = StartedServer((launcher or server_cmd)(root, python, path_b, port), root, work / "b-server.out", port,
+                                    min(wait_s, max(1.0, deadline_at - time.time())), deadline_at)
+                started_servers.append(srv)
+                ok, why = srv.start()
+                if not ok:
+                    results["b"] = _scenario("b", False, f"(b) capped: the start failed: {why}", {})
+                else:
+                    print(f"small-ram [{name}] (b) capped: started with {flag} {cap:g} (the load asked "
+                          f"{ram_store_asked(log_a):g} GiB; half stays, the rest is read from the drive)", flush=True)
+                    results["b"] = scenario_b(srv, port, bounds["b"], str(work / "b-server.out"))
+                    print_result(name, "b", results["b"])
+                srv.stop()
 
-    # (d) stock: the STOCK setup's own config, unchanged - only the command line's --port names the gate's port.
-    b = budget("d")
-    if b is not None:
-        results["d"] = b
-    if b is None:
-        srv = StartedServer(server_cmd(root, python, cfg_path, port), root, work / "d-server.out", port,
-                            min(wait_s, max(1.0, deadline_at - time.time())), deadline_at)
-        ok, why = srv.start()
-        if not ok:
-            results["d"] = _scenario("d", False, f"(d) stock: the start failed: {why}", {})
-        else:
-            print(f"small-ram [{name}] (d) stock: started from the stock config {cfg_path} unchanged", flush=True)
-            results["d"] = scenario_d(srv, port, bounds["d"])
-            print_result(name, "d", results["d"])
-        srv.stop()
+        # (c) wait: the chat beside the read - --parallel at least 2, or no chat can run beside it.
+        b = budget("c")
+        if b is not None:
+            results["c"] = b
+        if b is None:
+            cfg_c = derived_cfg(cfg, root, work, port, parallel2=True)
+            path_c = work / "c.json"
+            path_c.write_text(json.dumps(cfg_c, indent=1), encoding="utf-8")
+            srv = StartedServer((launcher or server_cmd)(root, python, path_c, port), root, work / "c-server.out", port,
+                                min(wait_s, max(1.0, deadline_at - time.time())), deadline_at)
+            started_servers.append(srv)
+            ok, why = srv.start()
+            if not ok:
+                results["c"] = _scenario("c", False, f"(c) wait: the start failed: {why}", {})
+            else:
+                print(f"small-ram [{name}] (c) wait: started (the chat's turns go 2 s and 20 s into the read, "
+                      f"3 s between them)", flush=True)
+                results["c"] = scenario_c(port, bounds["c"], str(work / "c-server.out"), srv=srv)
+                print_result(name, "c", results["c"])
+            srv.stop()
+
+        # (d) stock: the STOCK setup's own config, unchanged - only the command line's --port names the gate's port.
+        b = budget("d")
+        if b is not None:
+            results["d"] = b
+        if b is None:
+            srv = StartedServer((launcher or server_cmd)(root, python, cfg_path, port), root, work / "d-server.out", port,
+                                min(wait_s, max(1.0, deadline_at - time.time())), deadline_at)
+            started_servers.append(srv)
+            ok, why = srv.start()
+            if not ok:
+                results["d"] = _scenario("d", False, f"(d) stock: the start failed: {why}", {})
+            else:
+                print(f"small-ram [{name}] (d) stock: started from the stock config {cfg_path} unchanged", flush=True)
+                results["d"] = scenario_d(srv, port, bounds["d"])
+                print_result(name, "d", results["d"])
+            srv.stop()
+    finally:
+        for s in started_servers:
+            s.stop()                       # (idempotent: a server already stopped stays stopped)
+        _DEADLINE = old_deadline
 
     elapsed = time.time() - t_start
     ok = all(r.get("ok") for r in results.values()) and len(results) == 4
