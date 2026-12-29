@@ -50,9 +50,12 @@ DONTNEED, bit for bit as before).
 Checked: HIP -fsyntax-only gfx1201 rc 0, no new warning; ling_expert_tier_test 6123 checks 0 failed (the parts
 machinery the decision gates); CUDA ling_engine's objects rc 0.
 
-Note for the card run (item 3 below): in the review's window the load line may now read plain "off" (the direct
-reads resume) where it read the page-cache line before - that is the fix: pages OFF where the cache cannot hold
-the remainder, as Qwen's is.
+Note for the card run (item 3 below), corrected per the round-2 review's F3: in the review's window - and with
+SAGUARO_HOST_EXPERT_PAGES=0 - pages is now false where the cache cannot hold the remainder, as Qwen's is. The
+load line (ling_model.cu:2670) then reads "O_DIRECT=on" where the file system opens the O_DIRECT fd (the direct
+reads resume - that is the fix, matching Qwen), and plain "O_DIRECT=off" only where the O_DIRECT fd cannot open
+(buffered reads then; FileTier's note for it is nowhere surfaced). The old wording here paired the resumed direct
+reads with "off" - F3: that string cannot coexist with them (file_tier.cpp:108-118, file_tier.hpp:69).
 
 ## N1 - the bulk path counted unpinned store copies as SSD fetches - FIXED (071f1eb6b1, src/ling/ling_model.cu)
 
@@ -145,11 +148,13 @@ check_env_ban above confirms the tree's reads).
    GiB", naming the rows' shortfall plus the 128 MiB first-use slack (0.12 GiB on CUDA) - and the engine and
    every other chat must stand.
 3. ling / the small-RAM row (ref/9070xt-ram8.txt:54-59: 18/21/22 cold experts against the 16-slot cache): the
-   chat must answer, the output must be bit-identical to the every-expert-in-memory run (lane parity); the load
-   line reads "O_DIRECT=off (through the page cache; SAGUARO_HOST_EXPERT_PAGES=0: past it)" where free RAM holds
-   store + cache + remainder - and with F2's fix may read plain "off" (the direct reads resume) in the cache-wide
-   window where it cannot: that is the fix, matching Qwen. With SAGUARO_HOST_EXPERT_PAGES=0 it must read "off"
-   and the direct reads resume, as before.
+   chat must answer, the output must be bit-identical to the every-expert-in-memory run (lane parity). The load
+   line (src/ling/ling_model.cu:2670), corrected per F3 - where free RAM holds store + cache + remainder the line
+   reads "O_DIRECT=off (through the page cache; SAGUARO_HOST_EXPERT_PAGES=0: past it)" (pages on); with
+   SAGUARO_HOST_EXPERT_PAGES=0, or in F2's cache-wide window where pages is now false, it reads "O_DIRECT=on"
+   where the file system opens the O_DIRECT fd (the direct reads resume - that is the fix, matching Qwen), and
+   plain "O_DIRECT=off" only where the O_DIRECT fd cannot be opened (buffered reads then; FileTier's note for it
+   is nowhere surfaced). Do not read the "on" as a failure.
 4. ling / two cards: the load's rest/store figures appear once (the tier opens once) and no double count.
 5. the model host / a slot under memory pressure where store_.fork fails: the stderr line "[host] slot N: no room
    for a copy of the chat it starts like (...): it goes on in that chat's place, from token R of F" must print,
