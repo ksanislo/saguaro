@@ -75,7 +75,7 @@ below, or says what is done.
 | Sampling | the GEN line's keys (temperature, top_p, top_k, min_p, seed, penalties); the engine samples | the bgen's sampling kv; the host samples; no temperature = greedy on both | done |
 | Usage figures | the DONE line (generated, prompt_tokens, prompt_ms, decode_ms, finish, hits, lookups) | the bdone (the same keys but hits/lookups) | done; the Monitor's expert panel stays empty (no hits/lookups) |
 | One card / a pair | `--gpus 1` / `--gpus 2` (the engine's own split) | layout `single` / `tp2`; `--tp 1` on a pair, `--tp 2` on one card, >2 cards: refused by name | done |
-| The chunk | `--chunk 1024/2048/8192`, auto on Pascal | `--chunk N` up to 8192 (ModelConfig::read_chunk: buffers and rings are booked at it); auto is 2048 | auto on Pascal |
+| The chunk | `--chunk 1024/2048/8192`, auto on Pascal | `--chunk N` up to 8192 (ModelConfig::read_chunk: buffers and rings are booked at it); auto (0) is the engine's pre-Volta rule (`auto_chunk`, ik2_spec.hpp): on a known pre-Volta single card the largest of 8192/4096 the K/V at the chunk, the work buffers' growth, the other conversations' rings and the engine's reserve leave half a GiB beside every expert - with the give-way on the K/V is priced at the load's cells (`kv_hold_bytes`, ik2-room-144) - else 2048 | auto on Pascal |
 | Experts in RAM behind a VRAM cache | the engine's dynamic offload path | `HostExperts` over runtime/experts' RAM store, the cache's slots from the plan (ik2_model.cpp:33) | done |
 | Several chats in a step | `par_step` | `decode` with several rows (`hosted_par`, ik2_model.cpp:93) | done |
 | Saved conversations | `SAGUARO_IK2_SLOT_DIR` | the host's `--session-dir`: a `host` folder beside the old engine's, its files never read by the other | done |
@@ -296,6 +296,17 @@ hold the slots' owners on the card (`dc.owner`, `dc.loc`), not `EC.loc`.
 **Measured** on a Tesla P40 (IQ3_XXS, two chats at once): every expert on the card at the start, 42 tok/s alone, 27 + 27 for two
 short chats. Two chats of 73K and 49K tokens: the experts gave 4.7 GiB as the first grew, both answered from their own text and
 wrote side by side at 17 + 17, none refused, and a short chat after them wrote at 35.
+
+**The plan's half** (ik2-room-144, done). The engine's cache is sized with `keep_now`; the host's plan still booked the
+whole must beside the cache at load, priced its slots at the average expert's bytes where the engine's pools stand in the
+largest, and priced the read chunk's K/V at the full context for every chat - on the RX 9070 XT that left the plan at
+9.21 GiB of cache where the old engine kept 11.44, and two chats on a P40 taking 2048-token chunks where the engine and
+`--parallel 1` take 4096. With the give-way on, `cache_fit` sizes the cache at load past the must less the growth
+transient (`card_demand` says it in `ModelDemand::device_transient_bytes`, carried by the plan's `DeviceLine`) and the
+load's state - never below what the first chat's start needs without a give (`DevicePlace::cache_gives_at_load`);
+`describe`'s one slot size stands in the largest expert's bytes rounded to 256, as the engine's one pool does; and
+`auto_chunk` prices the K/V at the load's cells (`kv_hold_bytes`). `SAGUARO_IK2_HOST_GIVE=0` leaves all three as they
+were. Where every expert fits the card the cache stands full either way - the figures change nothing there.
 
 1. `Config` gets `keep_now` (the state at the load's cells) beside `keep`. The choice between "all in VRAM" and the offload
    path keeps using `keep`; only the offload path's cache is sized with `keep_now`.
