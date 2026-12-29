@@ -482,7 +482,13 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
         d.layers = LayerRange{0, c.n_layer};
         d.weight_bytes = g.dense_bytes + (tp > 1 ? g.expert_bytes / (uint64_t) tp : 0);   // (the dense counted whole)
         if (tp == 1) {   // one card: the experts as a cache, all of them where they fit
-            d.cache_slot_bytes = g.expert_slot;
+            // (ik2-room-144 part C: with the give-way on the engine's offload pools stand in the largest expert's
+            // size - the dynamic cache's smart groups merge into one pool at the core's largest (ExpertCache::init,
+            // ik2_main.cu:1812's groups), and the plan's ONE slot size prices the cache at what the engine's slots
+            // really are: the plan said 2471 slots where the engine made 2208 of the same bytes on the RX 9070 XT.
+            // QFN books the largest expert too (qfn_spec.hpp:478).  The average (a cache slot on average, the
+            // engine's pools by size) stays for the switch off, as before.)
+            d.cache_slot_bytes = host_give() ? (g.expert_max + 255) / 256 * 256 : g.expert_slot;
             d.cache_slots = (int64_t) c.n_layer * c.E;
             d.cache_min_slots = c.E;
             d.cache_stream_bytes = offload_bytes(g);
