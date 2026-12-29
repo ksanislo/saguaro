@@ -33,6 +33,9 @@ public:
         std::function<void(std::string_view)> log;
     };
     static constexpr double kSeenMs = 2000;   // macOS counts unmapped pages as free about a second late (M2 Max)
+    // The least a chat's ask takes: a give costs about 85 ms whatever its size (the GPU's buffer over the rest of the arena
+    // is made anew), and a new chat asks for its parts one by one - eight asks, 114 MiB, 0.7 s before its first token.
+    static constexpr uint64_t kGiveLeast = 128ull << 20;
 
     explicit ArenaHost(Ops ops, bool pressure = true) : o_(std::move(ops)), pressure_(pressure), drain_(drain_ops()) {}
     ArenaHost(const ArenaHost&) = delete;
@@ -40,18 +43,19 @@ public:
 
     // What the arena should give before a chat takes `bytes` more, so that macOS keeps its part: at most those bytes, as
     // kv_read_give has it - what macOS lacks beyond them it asks for itself (post), or every short chat empties the arena.
-    uint64_t short_of(uint64_t bytes) const {
+    // Asked once for each allocation: what the give before left over serves it first.
+    uint64_t short_of(uint64_t bytes) {
+        if (o_.now_ms() - spare_at_ >= kSeenMs) spare_ = 0;
+        if (bytes <= spare_) return spare_ -= bytes, 0;
         double avail = 0, keep = 0;
         if (!o_.room(avail, keep)) return 0;
         if (o_.now_ms() - gave_at_ < kSeenMs) avail += (double) gave_;
         return std::min({experts_give((uint64_t) std::max(0.0, avail), bytes, (uint64_t) std::max(0.0, keep)), bytes, o_.used()});
     }
+    // For a chat, kGiveLeast or more; the bytes it gave, all of them.
     uint64_t give_way(uint64_t bytes) {
-        const uint64_t got = bytes ? o_.give(bytes) : 0;
-        if (got == 0) return 0;
-        const double now = o_.now_ms();
-        gave_ = (now - gave_at_ < kSeenMs ? gave_ : 0) + got;
-        gave_at_ = now;
+        const uint64_t got = bytes ? give(std::max(bytes, kGiveLeast)) : 0;
+        if (got > bytes) spare_ = got - bytes, spare_at_ = o_.now_ms();
         return got;
     }
     // Of what came back since the last call, up to `bytes`.
@@ -74,6 +78,14 @@ public:
     const saguaro::mem::UnifiedGiveDrain& drain() const { return drain_; }
 
 private:
+    uint64_t give(uint64_t bytes) {
+        const uint64_t got = o_.give(bytes);
+        if (got == 0) return 0;
+        const double now = o_.now_ms();
+        gave_ = (now - gave_at_ < kSeenMs ? gave_ : 0) + got;
+        gave_at_ = now;
+        return got;
+    }
     void look() {
         std::vector<saguaro::mem::PressureRequest> asks;
         {
@@ -89,7 +101,7 @@ private:
     }
     saguaro::mem::UnifiedGiveDrain::Ops drain_ops() {
         saguaro::mem::UnifiedGiveDrain::Ops d;
-        d.give = [this](size_t n) { return (size_t) give_way(n); };   // (a chat asking next counts it too)
+        d.give = [this](size_t n) { return (size_t) (n ? give(n) : 0); };   // (a chat asking next counts it too)
         d.regrow = [this](size_t n) { back_ += o_.grow(n); };
         d.arena_given = o_.given, d.cap_room = o_.cap_room, d.pct = o_.pct, d.level = o_.level, d.now_ms = o_.now_ms, d.phys = o_.phys;
         if (o_.held) d.held = [this](size_t n) { return (size_t) o_.held(n); };
@@ -105,6 +117,8 @@ private:
     const Model::IdleChats* chats_ = nullptr;   // (while tick() runs)
     double gpu_at_ = 0, gave_at_ = -1e18;
     uint64_t gave_ = 0, back_ = 0;   // given in the last moments; come back and not booked yet
+    double spare_at_ = -1e18;
+    uint64_t spare_ = 0;             // of a chat's give, what no part of it has taken yet
     std::mutex mu_;
     std::vector<saguaro::mem::PressureRequest> asks_;
     saguaro::mem::UnifiedGiveDrain drain_;

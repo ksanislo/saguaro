@@ -61,6 +61,29 @@ int main() {
         m.known = false;
         check(a.short_of((uint64_t) (90 * GB)) == 0, "no figure from macOS: nothing asked");
     }
+    {   // a new chat's parts, macOS short: one give for all of them, each byte of it once
+        Mac m;
+        m.other = 27 * GB, m.arena = 6 * GB, m.see();
+        ArenaHost a(m.ops());
+        int gives = 0;
+        uint64_t given = 0, parts = 0;
+        const auto chat = [&] {
+            for (const double mib : {40.0, 1.25, 5.0, 62.81, 0.28, 0.02, 4.0, 0.12}) {
+                const uint64_t n = (uint64_t) (mib * 1048576);
+                parts += n;
+                if (const uint64_t want = a.short_of(n)) ++gives, given += a.give_way(want);
+            }
+        };
+        chat();
+        check(gives == 1 && given == ArenaHost::kGiveLeast && given >= parts, "a new chat's eight parts take one give");
+        chat();
+        check(gives == 2 && given >= parts, "the next chat right after: its own, nothing counted twice");
+        m.now += ArenaHost::kSeenMs;
+        check(a.short_of(1 << 20) == 1 << 20, "what was left over is not kept for later");
+        const double at = m.arena;
+        m.level = 1, a.post(ask(8e6)), m.now += 1000, m.gpu += 1, a.tick();
+        check(m.arena < at && a.short_of(1 << 20) == 1 << 20, "what macOS asked for is macOS's");
+    }
     {   // the chat went: the arena comes back while answers run, and the host's budget books just that
         Mac m;
         m.see();
