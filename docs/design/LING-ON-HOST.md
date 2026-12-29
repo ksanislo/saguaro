@@ -108,8 +108,15 @@ The gaps in detail:
    `step_window` / `commit_window` run `Step.width > 1` (unit 4); `serve/families/ling.py` translates the old settings
    to the host's `draft` (ling-joined-144). The block's experts are booked in the head card's pool
    (`Options::host_mtp_slots`) and are never given way - the drafter's is the one part of the pool that is pinned.
-5. **Rows in one step.** A step runs its rows one after another (as `--parallel` does today): N chats share one
-   chat's speed.
+5. **Rows in one step.** A step still runs its rows one after another by default (as `--parallel` has always done):
+   N chats share one chat's speed. It is no longer the only mode, though (ling-batch-144, unit 6): the engine's
+   `host_bind_rows` / `step_rows` run a step's R rows x W cells in ONE forward - every row's attention on its own
+   state, every layer's expert work grouped over all the rows' tokens, R == 1 the single-row path at full speed -
+   and the step's rows' drafts go through one engine call (`mtp_draft_rows`). The family runs them behind
+   `SAGUARO_LING_SHARED_STEP` (OFF until measured: unset or 0 the rows run one after another as before, and it only
+   engages above `--parallel` 1), the plan books the multi-row buffers with it on, and a step that cannot share - a
+   turning row, rows at another rope level, a fresh row at pos 0 - runs a row at a time. Unit 6's card measure
+   ("2 and 4 chats faster than taking turns") is what turns it on.
 6. (closed) **A client's cancel inside a read call.** The host raises the stop flag for the chat being read too (`HostLoop::cancel`),
    so a read on several cards ends between blocks.
 7. **Reads beside answers** (`reads_beside`); pictures with their 3-axis positions are unit 5 (written, not run on a card).
@@ -125,7 +132,7 @@ The gaps in detail:
 | 3 | Onto `runtime/experts`: RAM by expert, give-way, the drive's cache (done, not run on a card) | ~600 | no slower than `saguaro-ling` with a third of the experts outside VRAM |
 | 4 | Drafter: two parts, `ModelDrafter`, windows (done, not run on a card) | ~900 | greedy text the same with drafts on and off |
 | 5 | Pictures through the host's tower lending (done, not run on a card) | ~800 | the picture smoke of `saguaro-ling` |
-| 6 | One forward for several rows; reads beside answers | ~1,500 | 2 and 4 chats faster than taking turns |
+| 6 | One forward for several rows; reads beside answers (done, not run on a card; behind `SAGUARO_LING_SHARED_STEP`, off until measured - ling-batch-144) | ~1,500 | 2 and 4 chats faster than taking turns |
 | 7 | `families/ling.py` and the server use the host (done, not run on a card; the drafting translation is ling-joined-144) | ~200 | no target slower than `saguaro-ling` |
 
 Each unit builds alone and leaves `saguaro-ling` as it is. Tensor parallel (`--tp 2`) follows unit 6.
