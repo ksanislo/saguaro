@@ -396,6 +396,11 @@ bool HostLoop::step() {
         if (r.used && r.phase == Phase::opening && !r.cancel && !r.hold.sits_out(now_ms())) worked |= open(r);
     worked |= pic_turn();
     note_company();   // (PLAN-read-company-144) the reading rows that had company this step, before any read is sized
+    // (PLAN-read-company-144 item 3) a cancelled row ends before the reads: its done goes out before the next
+    // read's chunk, not a whole chunk after it (the log's 21 s: slot 7's done at 01:45:27.613, its chat's chunk
+    // under way since 01:45:06.5).  note_company() above saw it in use - a cancelled row IS the company of the
+    // log's shape, and ending it first keeps that mark.
+    end_cancelled(worked);
     double model_ms = 0;
     read_rows(model_ms, worked);
     {
@@ -407,8 +412,7 @@ bool HostLoop::step() {
         model_ms += ms;
         decode_due_ms_ -= ms;
     }
-    for (Row& r : rows_)
-        if (r.used && r.cancel && r.lane < 0 && !reads(&r)) finish(r, "cancel"), worked = true;
+    end_cancelled(worked);   // (PLAN-read-company-144) the rows whose read was still under way at the call above: it landed during the step
     if (ended_ && cfg_.on_ended && decoding() && ms_between(t_ended_, t0) >= cfg_.ended_every_s * 1000 &&
         std::none_of(rows_.begin(), rows_.end(), [](const Row& r) { return r.used && (r.phase == Phase::opening || r.phase == Phase::reading); })) {
         ended_ = false, t_ended_ = t0;
@@ -569,6 +573,15 @@ void HostLoop::note_company() {
         if (queued || std::any_of(rows_.begin(), rows_.end(), [&](const Row& o) { return o.used && &o != &r; }))
             r.company_at = now;
     }
+}
+
+// (PLAN-read-company-144 item 3) A cancelled row outside a lane group ends here - step() calls it before the
+// reads too, so a cancel that arrives between two of a read's chunks ends its row first: the done goes out before
+// the next chunk, not a whole chunk after it (the log's 21 s, ref/p40-ikwon-engine.log).  A row whose read is
+// still under way waits for it to land (reads()); the call after decode_turn() ends those.
+void HostLoop::end_cancelled(bool& worked) {
+    for (Row& r : rows_)
+        if (r.used && r.cancel && r.lane < 0 && !reads(&r)) finish(r, "cancel"), worked = true;
 }
 
 bool HostLoop::lone_read(const Row& r) const {

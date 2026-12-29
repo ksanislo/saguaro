@@ -401,6 +401,7 @@ private:
     int64_t read_company_chunk() const;   // (PLAN-read-company-144) ... while the read is alone again but had company within kReadCompanyS
     bool company_recent(const Row& r) const;   // (PLAN-read-company-144) r had company within kReadCompanyS
     void note_company();   // (PLAN-read-company-144) marks the reading rows that had company this step
+    void end_cancelled(bool& worked);   // (PLAN-read-company-144) a cancelled row outside a lane ends: its done goes out now
     bool lone_read(const Row& r) const;   // r's read is all there is to do
     /// Fills the free lanes: each takes the free decoding chats that waited longest, an even share of all of them.
     bool start_groups();
