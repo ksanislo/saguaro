@@ -52,6 +52,7 @@
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_read_group.hpp"        // (SAGUARO_DS4_READ_GROUP: the layer-major chunk groups - the order and the byte maths)
+#include "ds4_read_yield.hpp"        // (ds4-read-yield-145: the read's give-way - a yield waits for the first chunk)
 #include "ds4_reader_pin.hpp"        // (SAGUARO_DS4_READER_PIN: the prompt path's readers on the GPU's own NUMA node)
 #include "ds4_ram_slice.hpp"
 #include "ds4_tp_kind.hpp"
@@ -25748,15 +25749,23 @@ struct Model::Impl {
             // a Stop, or a yield (a chunk run layer by layer has no chunk to end at; every row's logits: tests): the
             // devices end the run early
             const bool stop = !all && !stopping && cancel && cancel();
-            const bool yield = !bgr && !all && !halting && !lm && !logits_all && yield_to && yield_to();
-            if (stop || yield) {
-                stopping = stopping || stop;
-                yielding.store(!stopping, std::memory_order_release);
-                halting = true;
+            const bool asked = !bgr && !all && !halting && !lm && !logits_all && yield_to && yield_to();
+            if (stop || asked) {
+                // (ds4-read-yield-145) Ling's guard on the yield (ReadYield::takes, src/ling/ling_host_seam.hpp:51's
+                // `blk > 0`): the first chunk is always read, so a yield seen before it cannot end the call with
+                // fed() 0 - the host reads a stopped call with done 0 and no parts as a cancel
+                // (host_loop.cpp read_ended), ending a read the plan meant to keep.  A Stop is never held.
+                // halt_seen is the device threads' (chunk_go), so it is read under halt_mu.
                 std::lock_guard<std::mutex> lk(halt_mu);
-                if (halt_k == INT_MAX) halt_k = halt_seen + 1;
-                halt.store(true, std::memory_order_release);
-                if (eg_pf != nullptr) eg_pf->wake();
+                const bool end = ReadYield::takes(stop, asked, halt_seen);
+                if (end) {
+                    stopping = stopping || stop;
+                    yielding.store(!stopping, std::memory_order_release);
+                    halting = true;
+                    if (halt_k == INT_MAX) halt_k = ReadYield::halt_at(halt_seen, (int) run.T.size());
+                    halt.store(true, std::memory_order_release);
+                    if (eg_pf != nullptr) eg_pf->wake();
+                }
             }
             if (ly_run && !bgr && !all && !halting && !lend_broken && now_ms() - ly_last >= layer_yield_ms && between_wants()) {   // (DS4_LAYER_YIELD: the others' round between layers; !bgr as the yield's - a DS4_READER run's pauses are its pieces')
                 ly_req.store(true, std::memory_order_release);
@@ -25851,8 +25860,8 @@ struct Model::Impl {
                 return false;
             }
         // (a yield: the chunks before halt_k read, every device through them; none past it - all of them when every
-        //  chunk had started)
-        const int took = yielded && halt_k < (int) run.T.size() ? (int) (run.p0[(size_t) halt_k] - run.p0[0]) : n;
+        //  chunk had started.  ReadYield::tokens_read: never 0 for a yield, the first chunk's guard)
+        const int took = yielded ? (int) ReadYield::tokens_read(run.p0, halt_k, n) : n;
         fed_n = took;
         // (before the cache looks at the slots again; no decode after a mismatch or a failure) - or, a part of a prompt
         // read in parts with more to come, its room kept for the next part (DS4_PROMPT_KEEP_LEND=0: handed back)

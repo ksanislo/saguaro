@@ -327,6 +327,24 @@ struct Work {
 };
 inline constexpr int64_t kOwnKvPositions = 4096;     // (ds4_model.cu's kHostScratch)
 
+inline constexpr int64_t kLoadCells = 4096;
+
+// (ds4-read-yield-145 step 2) The load's cells: what a conversation holds when the read starts - the host's Store
+// begins every chat at min(ctx, 4096) (host_main.cpp's cells0 / StoreConfig::initial_cells) and it grows from
+// there.  With the give-way on the experts give their room back to the growing chats (SAGUARO_DS4_HOST_GIVE_WAY,
+// unit 2), so the load's cells - not the whole context - are what the card really holds beside the experts at the
+// load.
+inline int64_t load_cells(int64_t ctx) { return std::max<int64_t>(1, std::min<int64_t>(ctx, kLoadCells)); }
+
+// (ds4-read-yield-145 step 2) SAGUARO_DS4_HOST_GIVE_WAY, the engine's own switch (src/ds4/ds4_model.cu's
+// host_give_way_env reads it through saguaro_env, so the name carries the prefix; unset or 0 the only off, off
+// until measured on a card).  The family reads it the same way, so the plan prices the load the way the engine
+// sizes it - as ik2's host_give() does for its own (ik2_spec.hpp).
+inline bool host_give_way() {
+    const char* v = std::getenv("SAGUARO_DS4_HOST_GIVE_WAY");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
 // vram 0: not known, the rows booked as the engine's own
 inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t vram, int chats = 1) {
     maya::ds4::WorkGeo g = p.work;
@@ -366,16 +384,36 @@ inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t v
         sum.add((size_t) s.drafter_rings, round256(s.drafter_ring_bytes));   // the blocks' own window rings
         w.spec = sum.n;
     }
-    // what the card has for experts with every chat at the whole context, as bind() keeps it free
+    // what the card has for experts, as bind() keeps it free: every chat's whole context's K/V with the give-way
+    // off (the worst case, and what bind()'s host_state_bytes reserves), the load's cells with it on - the chats
+    // grow from there and the experts give their room back as they do (unit 2), so the read chunk is priced off
+    // the load's too (ds4-read-yield-145 step 2: the documented "shorter chunk than saguaro-ds4, slower long
+    // reads" was this price)
+    const bool give = host_give_way();
     const uint64_t slabs = maya::ds4::chunk_work_bytes(g, (size_t) vram, 0);
-    uint64_t taken = p.dense_bytes + w.window + slabs + w.ring + w.multi + w.own_kv + w.lane, cells = 0;
-    for (const auto& c : s.sources)
-        cells += (uint64_t) (ctx / c.ratio + 1) * (s.ckv_row + (c.ik ? s.ik_row : 0));
     const uint64_t n = (uint64_t) std::max(1, chats);
-    taken += n * (s.rings_bytes + cells) + (n + 1) * g.vocab * 4;
-    maya::ds4::ChunkPick pick;
-    if (files && on("SAGUARO_DS4_BORROW") && on("SAGUARO_DS4_FLOW") && vram > taken)
-        pick = maya::ds4::chunk_pick(g, (size_t) vram, (size_t) (vram - taken));
+    const auto taken_at = [&](int64_t cells_at) {
+        uint64_t cells = 0;
+        for (const auto& c : s.sources)
+            cells += (uint64_t) (cells_at / c.ratio + 1) * (s.ckv_row + (c.ik ? s.ik_row : 0));
+        return p.dense_bytes + w.window + slabs + w.ring + w.multi + w.own_kv + w.lane + n * (s.rings_bytes + cells) +
+               (n + 1) * g.vocab * 4;
+    };
+    const auto pick_of = [&](uint64_t taken) {
+        maya::ds4::ChunkPick q;
+        if (files && on("SAGUARO_DS4_BORROW") && on("SAGUARO_DS4_FLOW") && vram > taken)
+            q = maya::ds4::chunk_pick(g, (size_t) vram, (size_t) (vram - taken));
+        return q;
+    };
+    uint64_t taken = taken_at(give ? load_cells(ctx) : ctx);
+    maya::ds4::ChunkPick pick = pick_of(taken);
+    // (the chunk's buffers must still fit when the chats have grown) With the give-way on the rows must lie in the
+    // experts' slots - saguaro-ds4's lent buffers (SAGUARO_DS4_BORROW): the engine borrows the tail for the run's
+    // rows and hands it back after (Impl::borrow_begin / borrow_end, its loan guard giving the conversations'
+    // given granules back first), the room the give-way already manages.  Where they cannot lend, the chunk keeps
+    // the whole context's price and its own buffers, booked as before - the worst case, never a chunk the grown
+    // chats' room cannot stand.
+    if (give && !pick.lends) pick = pick_of(taken = taken_at(ctx));
     w.rows = pick.rows, w.lends = pick.lends;
     w.chunk = w.lends ? slabs : maya::ds4::chunk_work_bytes(g, (size_t) vram, w.rows);
     w.pinned = (uint64_t) g.vocab * g.dim * 2 + maya::ds4::chunk_pinned_bytes(g, w.rows) +
