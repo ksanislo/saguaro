@@ -50,6 +50,44 @@ static const sm::StatePart* by_name(const std::vector<sm::StatePart>& parts, con
     return nullptr;
 }
 
+// (split-free-room-145 step 2) The split prices each card at its measured free room (exec::plan_room_bytes).
+// Cards with EQUAL free room must keep exactly today's split: the cut with the free figure set equal to the total
+// is the cut with the free figure unknown (0 - plan_room_bytes falls back to the total, today's path).  Pinned at
+// 1, 2 and 4 cards, and the even split's cuts named so the pin is not vacuous.
+static void test_split_free_room() {
+    constexpr int64_t kLayers = 48;
+    constexpr uint64_t kVram = 16ull << 30;
+    for (int n : {1, 2, 4}) {
+        auto build = [&](uint64_t free_bytes) {
+            sm::ModelConfig cfg;
+            for (int i = 0; i < n; ++i) {
+                cfg.devices.push_back(i);
+                saguaro::exec::DeviceFact f;
+                f.id = i;
+                f.vram_bytes = kVram;
+                f.vram_free_bytes = free_bytes;
+                cfg.topology.devices.push_back(f);
+            }
+            cfg.drafter = false;   // (the cut counts the drafter's extra layer; off keeps the even split exact)
+            return cfg;
+        };
+        std::vector<int64_t> cuts_free, cuts_total;
+        std::string err_free, err_total;
+        const bool ok_free = saguaro::model::qfn::split_cuts(build(kVram), kLayers, cuts_free, err_free);
+        const bool ok_total = saguaro::model::qfn::split_cuts(build(0), kLayers, cuts_total, err_total);
+        check(ok_free && ok_total, "qfn: the split answers on equal and unknown free room");
+        check(cuts_free == cuts_total, "qfn: equal free room keeps today's split");
+        if (n == 1) {
+            check(cuts_free.empty(), "qfn: one card, no cut");
+        } else if (n == 2) {
+            check_eq(cuts_free.size() == 1 ? (uint64_t) cuts_free[0] : 0, 24, "qfn: two cards cut at the middle layer");
+        } else {
+            check(cuts_free.size() == 3 && cuts_free[0] == 12 && cuts_free[1] == 24 && cuts_free[2] == 36,
+                  "qfn: four cards cut at 12 / 24 / 36");
+        }
+    }
+}
+
 // One shape's declaration: the parts, the binding's order and names, the per-cell and fixed figures
 // as explicit constants, the run structure and the tiers.
 static void check_shape(const strata::core::ModelGeometry& g, const char* shape, uint64_t kv_q8_cell,
@@ -240,6 +278,8 @@ int main() {
               "ROCm's least reserve stands beside the chats' room, not in it");
     }
 
+
+    test_split_free_room();
 
     if (failures != 0) {
         std::fprintf(stderr, "qfn_spec_test: %d failure(s)\n", failures);

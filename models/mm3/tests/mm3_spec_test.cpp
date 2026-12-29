@@ -404,6 +404,51 @@ static void test_take() {
 }
 
 // A bad layer behind good ones is found before any layer is written (Model::set_host_kv asks this first).
+// (split-free-room-145 step 2) The split prices each card at its measured free room (card_vram -> exec::plan_room_bytes).
+// Cards with EQUAL free room keep exactly today's split: stages_of with the free figure set equal to the total gives
+// the same stages (or the same refusal) as with the free figure unknown (0 - the total stands, today's path).  Pinned
+// at 1, 2 and 4 cards; where the split answers, the layers are covered and rise, so the pin is not vacuous.
+static void test_free_room_split(const std::string& pack) {
+    std::string err;
+    const auto sh = fam::read_shape(pack, err);
+    CHECK(sh != nullptr);   // (the split test reads the pack)
+    if (!sh) return;
+    for (int n : {1, 2, 4}) {
+        auto build = [&](uint64_t free_bytes) {
+            sm::ModelConfig c;
+            c.pack = pack;
+            c.max_context = 8192;
+            c.parallel = 2;
+            for (int i = 0; i < n; ++i) {
+                c.devices.push_back(i);
+                saguaro::exec::DeviceFact f;
+                f.id = i;
+                f.vram_bytes = 16ull << 30;
+                f.vram_free_bytes = free_bytes;
+                f.numa_node = i / 2;
+                c.topology.devices.push_back(f);
+            }
+            return c;
+        };
+        std::string why_f, why_t;
+        const std::vector<fam::Stage> sf = fam::stages_of(*sh, build(16ull << 30), 8192, why_f);
+        const std::vector<fam::Stage> st = fam::stages_of(*sh, build(0), 8192, why_t);
+        CHECK(why_f == why_t);   // (equal free room keeps today's split: the refusal, if any)
+        CHECK(sf.size() == st.size());   // (... the stages)
+        bool same = sf.size() == st.size();
+        for (size_t i = 0; same && i < sf.size(); ++i)
+            same = sf[i].dev == st[i].dev && sf[i].begin == st[i].begin && sf[i].end == st[i].end;
+        CHECK(same);   // (... the layer ranges)
+        if (!sf.empty()) {   // (where the split answers: every card a layer, the ranges cover 0..kLayers and rise)
+            CHECK(sf.size() == (size_t) n);
+            bool covers = sf.front().begin == 0 && sf.back().end == kLayers;
+            for (size_t i = 1; i < sf.size(); ++i)
+                covers = covers && sf[i].begin == sf[i - 1].end && sf[i].end > sf[i].begin;
+            CHECK(covers);
+        }
+    }
+}
+
 static void test_host_kv_fault() {
     uint8_t b[4];
     uint16_t ic[1];
@@ -875,6 +920,7 @@ int main() {
     const std::string pack = write_pack(dir / "pack"), broken = write_pack(dir / "short", true);
     test_declaration(pack);
     test_placement(pack);
+    test_free_room_split(pack);
     test_refusals(pack, broken);
     test_caches(pack);
     test_window(pack);
