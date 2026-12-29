@@ -87,10 +87,16 @@ _FOLLOW_UP = "Now name the key idea of the text I just gave you, in one sentence
 # The per-step bounds (the plan's item 2: FAIL only past the bound given per step; the speeds print beside
 # them and into the --out JSON, to be read beside the last release's figures).  --min-tok-s and
 # --c-max-first-s move them (the toy-engine tests pin the verdicts with moved bounds, no slow card needed).
-MIN_TOK_S = 2.0            # a decode slower than this fails (a): (a) and (b)'s read, (b)'s shorts, (c)'s chats, (d)
+# One bound per scenario: a decode bound per step, and (c)'s chat first-words bound.
+MIN_TOK_S = 2.0            # a decode slower than this fails (a) and (b)'s read, (b)'s shorts, (d)
+C_MIN_TOK_S = 0.5          # (c)'s chats: a chat beside a read decodes slower than a lone one - its own bound
 C_MAX_FIRST_S = 180.0      # (c): a chat's first words later than this fail - the chat stood still (the read
                            # starvation's pathological end; the 16.8 s of ref/p40-wait-chunk.txt prints, it
                            # does not fail: the bound catches a chat that never comes)
+BOUNDS = {"a": {"min_tok_s": MIN_TOK_S},
+          "b": {"min_tok_s": MIN_TOK_S},
+          "c": {"min_tok_s": C_MIN_TOK_S, "max_first_s": C_MAX_FIRST_S},
+          "d": {"min_tok_s": MIN_TOK_S}}
 REQ_TIMEOUT = 1800.0       # one request's own timeout (a 20K+ prompt's prefill is minutes on the slow hosts)
 SHORT_TIMEOUT = 300.0
 
@@ -373,8 +379,9 @@ class StartedServer:
 # ------------------------------------------------------------- the requests
 class Answer:
     """One request's shape: the text, the finish, the first words' time, the decode speed, the tokens, the
-    error (None when it came back).  A broken answer (no choices, no text) keeps finish=None and the error
-    names it - the verdicts judge these, never the text's equality (the plan's item 2)."""
+    error (None when it came back).  A broken answer (no choices, no text, a stream that ended without its
+    [DONE]) keeps finish=None and .broken says so - the verdicts judge these, never the text's equality (the
+    plan's item 2: greedy texts are never compared for equality)."""
 
     def __init__(self, **kw):
         self.text = kw.get("text", "")
@@ -384,10 +391,11 @@ class Answer:
         self.n_tokens = kw.get("n_tokens", 0)
         self.prompt_tokens = kw.get("prompt_tokens")
         self.error = kw.get("error")
+        self.broken = kw.get("broken", False)
 
     @property
     def ok(self) -> bool:
-        return not self.error and bool(self.text.strip())
+        return not self.error and not self.broken and bool(self.text.strip())
 
 
 def long_prompt(n_tokens: int = LONG_PROMPT_TOKENS) -> str:
@@ -450,8 +458,10 @@ def ask(port: int, messages: list, max_tokens: int, timeout: float = REQ_TIMEOUT
             n = chunks
             span = (last - (t0 + (ttft or 0))) if ttft is not None and last - (t0 + (ttft or 0)) > 0.05 \
                 else max(1e-6, last - t0)
+            broken = bool(text.strip()) and not done and finish is None
             return Answer(text=text, finish=finish, ttft_s=ttft, tok_s=(n / span) if n else None,
-                          n_tokens=n, error=None if (text.strip() or done) else "the stream ended without an answer")
+                          n_tokens=n, broken=broken,
+                          error=None if (text.strip() or done) else "the stream ended without an answer")
     except urllib.error.HTTPError as e:
         detail = ""
         try:
@@ -490,20 +500,15 @@ def answer_verdict(a: Answer, what: str, min_tok_s: float = MIN_TOK_S, max_first
         return f"{what}: the request failed: {a.error}"
     if not a.text.strip():
         return f"{what}: the answer is empty"
+    if a.broken:
+        return (f"{what}: the answer is broken (the stream ended without its [DONE] or a finish_reason; "
+                f"finish={a.finish})")
     if max_first_s is not None and a.ttft_s is not None and a.ttft_s > max_first_s:
         return (f"{what}: the first words came after {a.ttft_s:.1f} s, past the {max_first_s:.1f} s bound - "
                 f"the chat stood still beside the read")
     if a.tok_s is not None and a.tok_s < min_tok_s:
         return f"{what}: {a.tok_s:.1f} tok/s is under the {min_tok_s:.1f} tok/s bound"
     return None
-
-
-def speed_line(a: Answer, bound: str) -> str:
-    """The speeds beside their bound (the plan's item 2: printed beside the last release's figures): first
-    words, tokens, tok/s, and the bound they are read against."""
-    first = f"{a.ttft_s:.1f} s" if a.ttft_s is not None else "?"
-    tok = f"{a.tok_s:.1f} tok/s" if a.tok_s is not None else "?"
-    return f"first words {first}, {a.n_tokens} tokens at {tok} ({bound})"
 
 
 # ------------------------------------------------------------- the scenarios
@@ -685,7 +690,14 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
     work.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     deadline_at = t_start + deadline_s
-    bounds = {"min_tok_s": min_tok_s, "max_first_s": c_max_first_s}
+    # (the plan's item 2: a bound given per step - --min-tok-s moves every step's decode bound,
+    #  --c-max-first-s (c)'s chat first-words bound)
+    bounds = {k: dict(v) for k, v in BOUNDS.items()}
+    if min_tok_s != MIN_TOK_S:
+        for k in bounds:
+            bounds[k]["min_tok_s"] = min_tok_s
+    if c_max_first_s != C_MAX_FIRST_S:
+        bounds["c"]["max_first_s"] = c_max_first_s
     results = {}
     notes = []
 
@@ -730,7 +742,7 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
             results["a"] = _scenario("a", False, f"(a) first-long-read: the start failed: {why}", {})
         else:
             print(f"small-ram [{name}] (a) first-long-read: started ({why})", flush=True)
-            results["a"] = scenario_a(srv, port, bounds, str(work / "a-server.out"))
+            results["a"] = scenario_a(srv, port, bounds["a"], str(work / "a-server.out"))
             print_result(name, "a", results["a"])
         srv.stop()
 
@@ -766,7 +778,7 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
             else:
                 print(f"small-ram [{name}] (b) capped: started with {flag} {cap:g} (the load asked "
                       f"{ram_store_asked(log_a):g} GiB; half stays, the rest is read from the drive)", flush=True)
-                results["b"] = scenario_b(srv, port, bounds, str(work / "b-server.out"))
+                results["b"] = scenario_b(srv, port, bounds["b"], str(work / "b-server.out"))
                 print_result(name, "b", results["b"])
             srv.stop()
 
@@ -786,7 +798,7 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
         else:
             print(f"small-ram [{name}] (c) wait: started (the chat's turns go 2 s and 20 s into the read, "
                   f"3 s between them)", flush=True)
-            results["c"] = scenario_c(port, bounds, str(work / "c-server.out"), srv=srv)
+            results["c"] = scenario_c(port, bounds["c"], str(work / "c-server.out"), srv=srv)
             print_result(name, "c", results["c"])
         srv.stop()
 
@@ -802,14 +814,14 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
             results["d"] = _scenario("d", False, f"(d) stock: the start failed: {why}", {})
         else:
             print(f"small-ram [{name}] (d) stock: started from the stock config {cfg_path} unchanged", flush=True)
-            results["d"] = scenario_d(srv, port, bounds)
+            results["d"] = scenario_d(srv, port, bounds["d"])
             print_result(name, "d", results["d"])
         srv.stop()
 
     elapsed = time.time() - t_start
     ok = all(r.get("ok") for r in results.values()) and len(results) == 4
     result = {"model": name, "config": str(cfg_path), "scenarios": results, "notes": notes,
-              "elapsed_s": round(elapsed, 1), "deadline_s": deadline_s, "ok": ok}
+              "bounds": bounds, "elapsed_s": round(elapsed, 1), "deadline_s": deadline_s, "ok": ok}
     if out_dir:
         out_dir = pathlib.Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
