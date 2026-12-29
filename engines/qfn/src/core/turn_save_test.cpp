@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -978,6 +979,8 @@ int main() {
         auto im = sd.fetch(gone, {}, l.s.cvec, 0, got);
         check(im && got == 2800 && !im->file.empty() && im->file_commit != 0, "follow-partial: the read names its file and commit");
         if (im) {
+            check(session_file_followable(*im, got),
+                  "follow-partial: the rule (return-save2-144) follows it: it took the file up to its last reply's start");
             auto a = sd.follow(im->file, im->file_commit, got);
             check(a && !a->broken.load() && a->followed.load() && a->saved_tokens.load() == 2800,
                   "follow-partial: a partly taken file is followed, at the tokens taken");
@@ -1019,6 +1022,181 @@ int main() {
                 check(bad, "follow-partial: verify: a stale claim across the replaced tail is reported");
             }
             check(file_is(a->path, l.s), "follow-partial: the whole capture after it is the file's");
+        }
+    }
+    {   // return-save2-144: only the same chat may write on in a saved chat's file.  A chat that only starts like
+        // the file's (agents share a 10-20K token opening), or that steps back further than the file's last
+        // reply, is not followed: session_file_followable says no (it took less than the file's last reply's
+        // start), so the admission takes no track on the file and its first save is whole on a file of its own -
+        // the file stays byte for byte as before, and its own chat comes back whole after.
+        auto bytes_of = [](const std::string& path) {
+            std::ifstream in(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        };
+        // A's file: a chat of 3000 tokens, its last reply's start at the deepest checkpoint (2900) and an
+        // earlier turn's start at the next (1000) - within the opening another chat of the same agent shares.
+        // A read that diverges below the last reply's start can only match at the 1000 checkpoint.
+        auto build = [](Live& l) {
+            l.turn(0, 3000, 91);
+            l.s.checkpoints[0].ids.resize(2900);
+            l.s.checkpoints.push_back(l.s.checkpoints[0]);
+            l.s.checkpoints[1].ids.resize(1000);
+        };
+        auto a_whole = [](const Live& want, const std::optional<SavedConversation>& got, int64_t t) {
+            return got && t == 3000 && got->live.ids == want.s.live.ids && got->live.gdn == want.s.live.gdn &&
+                   got->checkpoints.size() == want.s.checkpoints.size() &&
+                   std::equal(want.s.checkpoints.begin(), want.s.checkpoints.end(), got->checkpoints.begin(),
+                              [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) { return a.ids == b.ids; }) &&
+                   got->kv.size() == 1 && got->kv[0].k == want.s.kv[0].k && got->kv[0].v == want.s.kv[0].v &&
+                   got->kv[0].cells == want.s.kv[0].cells;
+        };
+        // (1) the same opening only: 2800 of the file's 3000 tokens, then its own way on - it matches at the
+        // 1000 checkpoint, below the last reply's start: not followed, a file of its own
+        {
+            SessionDir::Options o = so;
+            o.dir = (dir / "follow-rule").string();
+            Live l;
+            build(l);
+            {
+                SessionDir sd(o);
+                sd.open();
+                SessionTurnJob j1;
+                j1.turn = l.capture(0); j1.track = std::make_shared<SessionTurnTrack>(); j1.seq = 1; j1.base_seq = 0; j1.label = "slot0";
+                sd.write_turn(std::move(j1));
+                sd.flush();
+            }
+            SessionDir sd(o);   // (another run: nothing but the file is left)
+            sd.open();
+            check(sd.files() == 1, "follow-rule: A's file is there");
+            std::vector<int32_t> whole = l.s.live.ids;
+            whole.push_back(7);
+            int64_t t = 0;
+            auto im0 = sd.fetch(whole, {}, l.s.cvec, 0, t);
+            check(im0 && t == 3000 && !im0->file.empty(), "follow-rule: the read names the file");
+            if (!im0) return 1;
+            const std::string a_path = im0->file;
+            const std::string a_bytes = bytes_of(a_path);
+            std::vector<int32_t> shallow = l.s.live.ids;
+            shallow.resize(2800);   // the same opening only: 2800 of the file's 3000 tokens
+            for (int32_t i = 0; i < 50; ++i) shallow.push_back(600000 + i);   // ... and its own way on
+            int64_t got = 0;
+            auto im = sd.fetch(shallow, {}, l.s.cvec, 0, got);
+            check(im && got == 1000 && !im->file.empty() && im->file_commit != 0,
+                  "follow-rule: the shallow chat reads the file's opening (at its 1000 checkpoint)");
+            if (im) {
+                check(!session_file_followable(*im, got), "follow-rule: the same opening only is not followed");
+                // (the admission's course when it is not followed: no track on the file, its first capture whole)
+                Live b;
+                b.s = l.s;
+                b.turn(2800, 2850, 95);   // its slot took the file's state and goes on with its own
+                SessionTurnJob j;
+                j.turn = b.capture(0); j.track = std::make_shared<SessionTurnTrack>(); j.seq = 1; j.base_seq = 0; j.label = "slot1";
+                sd.write_turn(std::move(j));
+                sd.flush();
+                check(sd.files() == 2, "follow-rule: the shallow chat's whole save is a file of its own");
+                check(bytes_of(a_path) == a_bytes, "follow-rule: A's file is byte for byte as before");
+                int64_t t2 = 0;
+                auto back = sd.fetch(whole, {}, l.s.cvec, 0, t2);
+                check(a_whole(l, back, t2), "follow-rule: A comes back whole after");
+            }
+        }
+        // (2) a step back of two turns by the file's own chat: it diverges below the last reply's start - as the
+        // rule says, not followed: a file of its own, the file untouched
+        {
+            SessionDir::Options o = so;
+            o.dir = (dir / "follow-rule-back").string();
+            Live l;
+            build(l);
+            {
+                SessionDir sd(o);
+                sd.open();
+                SessionTurnJob j1;
+                j1.turn = l.capture(0); j1.track = std::make_shared<SessionTurnTrack>(); j1.seq = 1; j1.base_seq = 0; j1.label = "slot0";
+                sd.write_turn(std::move(j1));
+                sd.flush();
+            }
+            SessionDir sd(o);
+            sd.open();
+            std::vector<int32_t> whole = l.s.live.ids;
+            whole.push_back(7);
+            int64_t t = 0;
+            auto im0 = sd.fetch(whole, {}, l.s.cvec, 0, t);
+            if (!im0) return 1;
+            const std::string a_path = im0->file;
+            const std::string a_bytes = bytes_of(a_path);
+            std::vector<int32_t> stepped = l.s.live.ids;
+            stepped.resize(2000);   // the last two turns left out: it diverges below the last reply's start
+            for (int32_t i = 0; i < 40; ++i) stepped.push_back(700000 + i);
+            int64_t got = 0;
+            auto im = sd.fetch(stepped, {}, l.s.cvec, 0, got);
+            check(im && got == 1000, "follow-rule-back: the step back reads the file to its 1000 checkpoint");
+            if (im) {
+                check(!session_file_followable(*im, got), "follow-rule-back: a step back below the last reply is not followed");
+                Live c;
+                c.s = l.s;
+                c.turn(2000, 2040, 96);
+                SessionTurnJob j;
+                j.turn = c.capture(0); j.track = std::make_shared<SessionTurnTrack>(); j.seq = 1; j.base_seq = 0; j.label = "slot1";
+                sd.write_turn(std::move(j));
+                sd.flush();
+                check(sd.files() == 2, "follow-rule-back: the step back's whole save is a file of its own");
+                check(bytes_of(a_path) == a_bytes, "follow-rule-back: A's file is byte for byte as before");
+            }
+        }
+        // (3) two chats opened from the same file at once: both read it, both are below the last reply's start -
+        // neither is followed, each gets a file of its own, and the file stays byte for byte as before
+        {
+            SessionDir::Options o = so;
+            o.dir = (dir / "follow-rule-two").string();
+            Live l;
+            build(l);
+            {
+                SessionDir sd(o);
+                sd.open();
+                SessionTurnJob j1;
+                j1.turn = l.capture(0); j1.track = std::make_shared<SessionTurnTrack>(); j1.seq = 1; j1.base_seq = 0; j1.label = "slot0";
+                sd.write_turn(std::move(j1));
+                sd.flush();
+            }
+            SessionDir sd(o);
+            sd.open();
+            std::vector<int32_t> whole = l.s.live.ids;
+            whole.push_back(7);
+            int64_t t = 0;
+            auto im0 = sd.fetch(whole, {}, l.s.cvec, 0, t);
+            if (!im0) return 1;
+            const std::string a_path = im0->file;
+            const std::string a_bytes = bytes_of(a_path);
+            std::vector<int32_t> p1 = l.s.live.ids;
+            p1.resize(2800);
+            for (int32_t i = 0; i < 60; ++i) p1.push_back(800000 + i);
+            std::vector<int32_t> p2 = l.s.live.ids;
+            p2.resize(1500);
+            for (int32_t i = 0; i < 30; ++i) p2.push_back(900000 + i);
+            int64_t t1 = 0, t2 = 0;
+            auto i1 = sd.fetch(p1, {}, l.s.cvec, 0, t1);
+            auto i2 = sd.fetch(p2, {}, l.s.cvec, 0, t2);
+            check(i1 && t1 == 1000 && i2 && t2 == 1000, "follow-rule-two: both chats read the file");
+            check(i1 && i2 && !session_file_followable(*i1, t1) && !session_file_followable(*i2, t2),
+                  "follow-rule-two: neither is followed");
+            Live d1;
+            d1.s = l.s;
+            d1.turn(2800, 2860, 97);
+            Live d2;
+            d2.s = l.s;
+            d2.turn(1500, 1530, 98);
+            SessionTurnJob j1;
+            j1.turn = d1.capture(0); j1.track = std::make_shared<SessionTurnTrack>(); j1.seq = 1; j1.base_seq = 0; j1.label = "slot1";
+            sd.write_turn(std::move(j1));
+            SessionTurnJob j2;
+            j2.turn = d2.capture(0); j2.track = std::make_shared<SessionTurnTrack>(); j2.seq = 1; j2.base_seq = 0; j2.label = "slot2";
+            sd.write_turn(std::move(j2));
+            sd.flush();
+            check(sd.files() == 3, "follow-rule-two: each chat's whole save is a file of its own");
+            check(bytes_of(a_path) == a_bytes, "follow-rule-two: A's file is byte for byte as before");
+            int64_t t3 = 0;
+            auto back = sd.fetch(whole, {}, l.s.cvec, 0, t3);
+            check(a_whole(l, back, t3), "follow-rule-two: A comes back whole after");
         }
     }
     {   // a resume that arrives while its turn save is still on its way to the file (the P40, 12-22: a prompt read
