@@ -389,8 +389,8 @@ inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
             s.placement->notes.push_back("nemochonk: " + why);
         }
         return s;
-    } catch (const std::exception&) {
-        return empty_spec();
+    } catch (const std::exception& e) {
+        return sm::refused_spec(empty_spec(), "nemochonk: " + std::string(e.what()));
     }
 }
 

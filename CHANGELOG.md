@@ -213,6 +213,27 @@ Fixed:
   family's own check - NemoChonk's loader's own refusals (a part missing or out of place, another architecture) and Inkling 2's
   `.strata` pack header - so a file that cannot start is reported in words, with the setup's exit code not 0,
   instead of after a 20-60 GB download and a failed start. (#67, #70; thanks to Bg983HjPD992)
+- **Muse Glimmer loads the published files that carry no `vocab_size` key** - unsloth's UD files and ggml-org's
+  conversions: the loader takes the vocabulary from the token list's length, as the drafter's path already did with
+  its selector tensors; a file with neither the key nor a token list is refused by name (#65, thanks to
+  Bg983HjPD992).
+- **Muse Glimmer accepts the `llama4` tokenizer label** that ggml-org's conversions (and the pack's own drafter)
+  carry: it is the same split as `inkling2` - GPT-4o's o200k - which the tree already read, so the files' token
+  ids are the ones they always were (#65, thanks to Bg983HjPD992).
+- **Muse Glimmer runs the unsloth files whose attention weights are not all one type** - their q, k, v, gate and output
+  projections carry different quantisations (the Q4_K + Q5_K + Q6_K mixes): the model binds them now, each projection
+  run by its own type as the other engines do, while a file whose four already share one type keeps the one fused step
+  exactly as it was (#65, thanks to Bg983HjPD992).
+- **Muse Glimmer runs the Q8_0 drafter** - ggml-org's Q8_0 conversion stores the drafter's convolution weights as
+  Q8_0, which the load read as F32 (or BF16) and refused the file on (`blk.0.attn_conv_proj.weight: type 8 where
+  F32 (or BF16) is read`); they are dequantised to F32 at load now, the very bits the kernel would have decoded
+  (#65, thanks to Bg983HjPD992).
+- **The model host names why a model will not load, for every family** - a pack the family will not read (a split
+  GGUF, a missing shard, a header it does not serve) used to leave two cards saying `reports no placement, so it
+  serves one card`; the loader's own words are shown now (#67, thanks to Bg983HjPD992).
+- **Muse Glimmer's catalog lists a file as running only when the loader takes it** - a test builds every published
+  file's own GGUF header, its weight types over the real geometry, and loads the spec through `glimmer_describe`,
+  so the catalog and the loader cannot disagree about which files run (#65, thanks to Bg983HjPD992).
 
 The model host's saved chats:
 
