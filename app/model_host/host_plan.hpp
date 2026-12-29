@@ -190,6 +190,21 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     return {};
 }
 
+// The config's expert RAM cap (--expert-ram-gib; serve/families/ling.py translates saguaro-ling's --ram-cap-gib to
+// it): the experts' RAM store asks for at most this much, and the plan grants what it leaves of the room - the rest
+// is read from the drive, as the old engine's ram_cap_gib does (src/ling/ling_model.cu:2246, models/ling/
+// ling_host.cu:170 hands the plan's grant to the engine the same way).  0 (or nothing asked): no cap, the family's
+// ask stands - the behaviour before the key existed.  A cap above the ask changes nothing (the ask is the most the
+// store may take either way); the grant is min(capped ask, the room), and expert_ram_cut / expert_ram_short /
+// chats_room follow it.  One figure the planner does not recompute: expert_ssd - below the ask it is want - granted,
+// so a cap under the experts' off-card bytes (out) shows 0 there while the engine still reads the rest from the
+// drive (the grant, not the figure, is what the engine's tier is capped at).
+inline void cap_expert_ram(mem::ModelDemand& d, double gib) {
+    if (gib <= 0 || !d.expert_ram_bytes) return;
+    const uint64_t cap = (uint64_t) (gib * (double) (1ull << 30));
+    if (cap < d.expert_ram_bytes) d.expert_ram_bytes = cap;
+}
+
 // ROCm's TTM pages_limit in bytes (DMA-pinned host memory is at most it: /sys/module/ttm's parameter, else
 // amdgpu's; 0 = unknown, the term does not bind) - QFN's probe_ttm_pinned_limit, engines/qfn/src/program/generate.cpp.
 inline uint64_t probe_ttm_pinned_limit() {

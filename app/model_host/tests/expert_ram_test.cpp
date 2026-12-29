@@ -47,7 +47,7 @@ struct Out {
     app::CacheFit cache;
 };
 
-static Out plan(const Row& r, uint64_t vram, uint64_t ram, uint64_t ttm = 0) {
+static Out plan(const Row& r, uint64_t vram, uint64_t ram, uint64_t ttm = 0, double cap_gib = 0) {
     sm::ModelSpec s;
     s.info.vocab = 1;
     s.placement.emplace();
@@ -85,6 +85,7 @@ static Out plan(const Row& r, uint64_t vram, uint64_t ram, uint64_t ttm = 0) {
     Out o;
     const std::string why = app::card_demand(s, devs, 2, 1, &d, 32768);
     CHECK(why.empty(), "%s: %s", r.family, why.c_str());
+    app::cap_expert_ram(d, cap_gib);   // (the host's --expert-ram-gib: the config's cap on the ask, before the plan)
     o.plan = mem::plan(f, d, pc);
     o.cache = app::cache_fit(s, devs, o.plan);
     mem::grant_expert_ram(o.plan, d, app::cards_experts(o.cache));
@@ -213,6 +214,41 @@ int main() {
                                     : 0;
         const auto fit0 = app::cache_take_fits(none.cache, none.plan, r.pinned);
         CHECK(none.plan.valid && head0 == 0 && fit0[0] == 0, "step 6: no headroom - no take");
+    }
+    // ---- ports-hip-paths-144 step 2: the config's expert RAM cap (--expert-ram-gib; serve/families/ling.py
+    // translates saguaro-ling's --ram-cap-gib to it, and saguaro.py's ling_ram_question writes the flag).  The cap
+    // asks less before the plan: the grant is min(capped ask, the room), the chats get the rest, and a cap above the
+    // ask (or 0) changes nothing - the behaviour before the key existed.
+    {
+        const Row r = kRows[3];   // ling: whole (the store asks for every expert off the cards), air-Maya-S-IQ2_XXS
+        CHECK(std::string(r.family) == "ling", "cap: the row is Ling's");
+        const uint64_t all = (uint64_t) r.slots * r.slot_bytes;
+        const uint64_t vram = r.dense + 4 * G + all / (uint64_t) r.cards / 3;   // a card that holds a part
+        const Out none = plan(r, vram, 1024 * G);
+        CHECK(none.plan.expert_ram_asked == r.asked, "cap: the uncapped ask is the family's");
+        const uint64_t cap_b = 4 * G;
+        const Out capped = plan(r, vram, 1024 * G, 0, 4.0);
+        CHECK(capped.plan.valid, "cap: the capped plan is valid");
+        CHECK(capped.plan.expert_ram_asked == cap_b, "cap: the ask is the cap");
+        CHECK(capped.plan.expert_ram == cap_b, "cap: the grant is the cap (the room is past it)");
+        CHECK(capped.plan.expert_ram < none.plan.expert_ram, "cap: the grant is under the uncapped one");
+        CHECK(app::chats_room(capped.plan) + capped.plan.expert_ram == capped.plan.host_capacity,
+              "cap: the chats get the rest");
+        // a cap above the ask: nothing changes (the ask is the most the store may take either way)
+        const Out over = plan(r, vram, 1024 * G, 0, 1e9);
+        CHECK(over.plan.expert_ram == none.plan.expert_ram && over.plan.expert_ram_asked == none.plan.expert_ram_asked,
+              "cap: above the ask, nothing changes");
+        // 0: no cap (the behaviour before the key existed)
+        const Out zero = plan(r, vram, 1024 * G, 0, 0.0);
+        CHECK(zero.plan.expert_ram == none.plan.expert_ram && zero.plan.expert_ram_asked == r.asked, "cap: 0 is no cap");
+        // a small machine: the room binds below the cap - the cap is a ceiling, never a floor
+        const Out tiny = plan(r, vram, 12 * G, 0, 64.0);
+        CHECK(tiny.plan.expert_ram < 64 * G, "cap: the room binds below the cap");
+        CHECK(tiny.plan.expert_ram <= none.plan.expert_ram, "cap: never past the uncapped grant");
+        // a cap under the experts' off-card bytes: the grant is the cap; the planner's ssd figure is want - granted
+        // (0 here) while the engine reads the rest from the drive - the grant, not the figure, caps the tier
+        const Out under = plan(r, vram, 1024 * G, 0, 1.0);
+        CHECK(under.plan.expert_ram == G && under.plan.expert_ram_asked == G, "cap: a cap under the off-card experts");
     }
     std::fprintf(stderr, "expert_ram_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
