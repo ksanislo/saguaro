@@ -1,5 +1,6 @@
 // src/ling/ling_model.cu - Ling-3.2-air (bailingmoe3) loader, decode (CUDA graph / GPU cache / CPU lane),
 // double-buffered batched prefill (KDA + MLA WMMA + grouped MoE), multi-GPU layer split, and optional MTP block.
+#include "ling_mrope.hpp"
 #include "ling_model.hpp"
 
 #include "ling_capture.hpp"
@@ -5603,50 +5604,28 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         mtp_pf_pos0_ = pos0;
     }
 
-    // Build 3D M-RoPE position table [3][n] if this prompt has multimodal images (body-diagonal symmetry).
+    // Build 3D M-RoPE position table [3][n] if this prompt has multimodal images (ling_mrope.hpp).
     bool use_mrope = false;
-    if (!images_.empty() || rope_delta_ != 0) {
-        use_mrope = true;
-        conv_mrope_ = true;   // (a conversation with M-RoPE rows never re-rotates: its rows' positions are not indices)
-        std::vector<int> h_mrope((size_t) 3 * (size_t) n, 0);
-        int st_idx = pos0 + rope_delta_;
-        const int merge_f = vision_ ? vision_->geo().factor() : 32;
-        int i = 0;
-        while (i < n) {
-            const int64_t gpos = (int64_t) pos0 + i;
-            const Image* hit = nullptr;
-            for (const auto& im : images_) {
-                if (im.start == gpos && !im.rows.empty()) {
-                    hit = &im;
-                    break;
-                }
-            }
-            if (hit != nullptr) {
-                const int gh = hit->height / merge_f;
-                const int gw = hit->width / merge_f;
-                const int ntok = gh * gw;
-                const int t_idx = st_idx;
-                for (int r = 0; r < gh; ++r) {
-                    for (int col = 0; col < gw; ++col) {
-                        const int k = r * gw + col;
-                        if (i + k < n) {
-                            h_mrope[(size_t) (i + k)] = t_idx;
-                            h_mrope[(size_t) n + (size_t) (i + k)] = r - (gh - 1) / 2 + t_idx;
-                            h_mrope[(size_t) 2 * (size_t) n + (size_t) (i + k)] = col - (gw - 1) / 2 + t_idx;
-                        }
-                    }
-                }
-                st_idx = t_idx + 1;
-                i += std::max(1, ntok);
-            } else {
-                h_mrope[(size_t) i] = st_idx;
-                h_mrope[(size_t) n + (size_t) i] = st_idx;
-                h_mrope[(size_t) 2 * (size_t) n + (size_t) i] = st_idx;
-                ++st_idx;
-                ++i;
-            }
+    std::vector<int> h_mrope;
+    std::vector<MropeSpan> spans;
+    struct MropeEnd {   // (the delta stands where the read ended: a read the host stops has fewer tokens than n)
+        Model* m;
+        const bool& on;
+        const std::vector<MropeSpan>& spans;
+        const std::vector<int>& table;
+        int pos0, n;
+        ~MropeEnd() {
+            if (on) m->rope_delta_ = mrope_delta(spans, pos0, n, m->host_read_, table);
         }
-        rope_delta_ = st_idx - (pos0 + n);
+    } mrope_end{this, use_mrope, spans, h_mrope, pos0, n};
+    if (!images_.empty() || rope_delta_ != 0) {
+        conv_mrope_ = true;   // (a conversation with M-RoPE rows never re-rotates: its rows' positions are not indices)
+        const int merge_f = vision_ ? vision_->geo().factor() : 32;
+        for (const auto& im : images_)
+            if (!im.rows.empty()) spans.push_back({im.start, im.height / merge_f, im.width / merge_f});
+        mrope_table(spans, pos0, n, rope_delta_, h_mrope);
+        use_mrope = true;
+        rope_delta_ = mrope_delta(spans, pos0, n, n, h_mrope);
         for (int gi = 0; gi < ngpu; ++gi) {
             Gpu& gp = gpus_[(size_t) gi];
             set_dev(gp.dev);
