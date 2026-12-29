@@ -76,6 +76,27 @@ def prepare(data: bytes, g: Geometry) -> Picture:
     return Picture(a.tobytes(), w, h, g.rows(h, w))
 
 
+def expand_ids(ids: list[int], pictures: list[Picture], g: Geometry) -> tuple[list[int], list[int]]:
+    """Each image pad token the template wrote (a single pad between its start and end tokens, in order) -> its
+    picture's image tokens; -> (ids, the positions of the spans' first image tokens).  The one source: the server's
+    picture step (serve/families/hy4_pictures.py) and Vision.expand (saguaro-hy4's own path) both call this, so the
+    widening and the positions are the same on both."""
+    out, starts, k = [], [], 0
+    for i, t in enumerate(ids):
+        if t == g.image_token:
+            if k >= len(pictures) or i == 0 or ids[i - 1] != g.image_start or i + 1 >= len(ids) or \
+                    ids[i + 1] != g.image_end:
+                raise ValueError("the prompt and its images do not match")
+            starts.append(len(out))
+            out += [g.image_token] * pictures[k].n
+            k += 1
+        else:
+            out.append(t)
+    if k != len(pictures):
+        raise ValueError("the prompt and its images do not match")
+    return out, starts
+
+
 class Vision(mm3_vision.Vision):
     """The server's side of saguaro-hy4's pictures: the resize (cached by the picture's bytes) and the GENI file."""
 
@@ -94,19 +115,6 @@ class Vision(mm3_vision.Vision):
 
     def expand(self, ids: list[int], pictures: list[Picture]) -> tuple[list[int], list[int]]:
         """Each image pad token the template wrote (between its start and end tokens, in order) -> its picture's image
-        tokens; -> (ids, the positions of the spans' first image tokens)."""
-        g = self.g
-        out, starts, k = [], [], 0
-        for i, t in enumerate(ids):
-            if t == g.image_token:
-                if k >= len(pictures) or i == 0 or ids[i - 1] != g.image_start or i + 1 >= len(ids) or \
-                        ids[i + 1] != g.image_end:
-                    raise ValueError("the prompt and its images do not match")
-                starts.append(len(out))
-                out += [g.image_token] * pictures[k].n
-                k += 1
-            else:
-                out.append(t)
-        if k != len(pictures):
-            raise ValueError("the prompt and its images do not match")
-        return out, starts
+        tokens; -> (ids, the positions of the spans' first image tokens).  The widening lives in expand_ids (the one
+        source, serve/families/hy4_pictures.py uses it too)."""
+        return expand_ids(ids, pictures, self.g)
