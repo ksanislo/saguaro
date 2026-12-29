@@ -3204,6 +3204,18 @@ class VisionRoomOnDemand(unittest.TestCase):
         ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("/var/", ignore)
 
+    def test_ling_on_an_rx_9000_gets_eight_hardware_queues(self):
+        from unittest import mock
+        from serve import server as S
+        for fam, backend, archs, own, want in (("ling", "hip", {0: "gfx1201"}, None, "8"), ("ling", "hip", {0: "gfx1201"}, "4", "4"),
+                                               ("ling", "hip", {0: "gfx1100"}, None, None), ("ling", "hip", None, None, None),
+                                               ("ling", "cuda", {0: "gfx1201"}, None, None), ("glm", "hip", {0: "gfx1201"}, None, None)):
+            cfg = {"exe": "/none/engine", "backend": backend, "env": {"GPU_MAX_HW_QUEUES": own} if own else {}}
+            base = {k: v for k, v in os.environ.items() if k != "GPU_MAX_HW_QUEUES"}
+            with mock.patch("serve.server.models.family", return_value=fam), mock.patch.dict(os.environ, base, clear=True), \
+                    mock.patch("serve.qfn_engine.hip_gpu_archs", return_value=archs):
+                self.assertEqual(S.child_env(cfg).get("GPU_MAX_HW_QUEUES"), want, (fam, backend, archs, own))
+
 
 class LifecycleEngine(MockEngine):
     """The mock engine with StrataEngine's lifecycle: alive / close (QUIT) / restart, counted."""

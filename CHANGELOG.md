@@ -139,6 +139,8 @@ The model host's saved chats:
 
 For AMD:
 
+- **Ling writes at 75 tokens/s instead of 40 on a Radeon RX 9070 XT** (Ling-3.2-air Maya-S, one chat): the server starts
+  its engine with `GPU_MAX_HW_QUEUES=8` on the RX 9000 cards. Your own value in the config's `"env"` or the shell wins.
 - **Ling on the model host takes the setup's `--ram-cap-gib`.** The setup's Ling RAM question - how much RAM Saguaro
   may use - writes `--ram-cap-gib` into the config; the model host had no key for it and refused the config, so a
   config that answered the question on an AMD card could not start there. The host takes the cap now: the plan gives
