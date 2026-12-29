@@ -2616,14 +2616,20 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         for (int il = c_.n_dense_lead; il < c_.n_layers; ++il)
             for (int e = 0; e < c_.n_expert; ++e)
                 if (layers_[(size_t) il].h_slot[(size_t) e] < 0) rest += layout.blob_bytes(il - c_.n_dense_lead);
+        const uint64_t cache_b = expert_file_bytes(layout.max_blob());   // (the drive cache's bytes - the one number the family books and the engine opens with)
         const uint64_t store = std::min(rest, ram_budget_bytes), have = hy4::ram_available();
+        // (as Qwen's (qfn_shared_experts.cpp:122-126): the drive's remainder is read through the page cache only
+        //  where the free RAM holds it less what the tiers themselves take - the store's bytes and the cache's,
+        //  QFN's take.  Where they do not, the cache cannot hold the remainder: its pages get reclaimed and the
+        //  affected experts re-read from the drive on every pick - thrashing.  The old form's last two conjuncts
+        //  cancelled `store` (rest <= have) and dropped the cache's bytes - the review's F2)
+        const uint64_t left = have > store + cache_b ? have - store - cache_b : 0;
         const char* pg = std::getenv("SAGUARO_HOST_EXPERT_PAGES");
-        const bool pages = (pg == nullptr || *pg == 0 || std::atoi(pg) != 0) && rest > store && have > store &&
-                           rest - store <= have - store;
+        const bool pages = (pg == nullptr || *pg == 0 || std::atoi(pg) != 0) && rest > store && rest - store <= left;
         tier_pins_ = std::make_unique<TierPins>();
         tier_ = std::make_unique<HostExpertTier>();
         std::string terr;
-        if (!tier_->open(layout, ranked, ram_budget_bytes, expert_file_bytes(layout.max_blob()), layer_node,
+        if (!tier_->open(layout, ranked, ram_budget_bytes, cache_b, layer_node,
                          free_ram, o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
                          book ? book->expert_room() : ~uint64_t{0}, tier_pins_.get(), pages))
             throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
