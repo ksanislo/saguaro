@@ -88,7 +88,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import glimmer, ik2_vision, ling_pictures, mistral5, mm3_pictures, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's and Ling's picture facts)
+from serve.families import glimmer, glm_pictures, ik2_vision, ling_pictures, mistral5, mm3_pictures, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's, Ling's and GLM's picture facts)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -98,6 +98,21 @@ import settings_schema  # noqa: E402  tools/settings_schema.py: the settings sch
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
 HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loaded: the errors' name for it)
+# (glm-host-pictures-server-144 item 2) the model host's picture step's family module by the engine's family
+# name (Service.prompt's host-pictures-141 branch): a family that is not here is refused with its own name,
+# never served by another family's module - the MiniMax-M3.1 fall-through that mm3-pictures-144 fixed.  Glimmer
+# keeps its template's step (its videos ride the family's own prepare_videos); an engine that names no family
+# at all keeps NemoChonk's, as before.  DeepSeek (ds4-pictures-144) and Hy4 (hy4-pictures-144) are other jobs':
+# when their modules land, their family names ("ds4", "hy4") go here.
+FAMILY_PICTURES = {
+    "qfn": qwen4,
+    "ling": ling_pictures,
+    "mm3": mm3_pictures,
+    "glm": glm_pictures,
+    "ik2": ik2_vision,
+    "nemochonk": nemochonk,
+    "glimmer": glimmer,
+}
 # the engines without the live per-request Turbo (saguaro-ik2 stops at its keys, saguaro-hy4 ignores them, and
 # saguaro-ling reads the plain sampling keys but has no cvec= projection: its requests run exact either way): exact
 NO_LIVE_TURBO = {"ik2": "Inkling 2", "hy4": "Hy4-Flash", "ling": "Ling-3.2-air"}
@@ -7095,11 +7110,19 @@ class Service:
             # (ik2-pictures-144: Inkling 2's pictures ride the same step - its tower is the external reader
             #  vision-glm behind the host's seat (models/ik2/ik2_tower.hpp), and serve/families/ik2_vision.py
             #  carries the family's facts: the marker pair, the mmproj's geometry, the span's rule)
-            prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
-                    else ling_pictures if getattr(self.engine, "family", None) == "ling"
-                    else mm3_pictures if getattr(self.engine, "family", None) == "mm3"
-                    else glimmer if getattr(self.template, "glimmer", False)
-                    else ik2_vision if getattr(self.engine, "family", None) == "ik2" else nemochonk)
+            # (glm-host-pictures-server-144 item 2: the choice is FAMILY_PICTURES, the table by the engine's
+            #  family name - a family that is not in it is refused with its own name, never served by another
+            #  family's module; a Glimmer template keeps its own step, and an engine that names no family at
+            #  all keeps NemoChonk's, as before)
+            family = getattr(self.engine, "family", None)
+            if getattr(self.template, "glimmer", False):
+                prep = glimmer
+            elif family is not None and family not in FAMILY_PICTURES:
+                raise ValueError(f"{self.model} on the model host has no picture module for its family "
+                                 f"({family}), so it cannot read images: send the request without them "
+                                 "(describe the picture in text instead)")
+            else:
+                prep = FAMILY_PICTURES.get(family, nemochonk)
             # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
             #  leaves during a decode stops it instead of paying it; prepare_videos checks it between its
             #  videos and inside the decode, and the branch's own check below covers the pictures)
