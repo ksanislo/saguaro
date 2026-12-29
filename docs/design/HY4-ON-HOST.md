@@ -44,9 +44,13 @@ On the host the Store owns those bytes and a call points the layers at them (`Mo
 - Ring rows = window + max(slack, chunk) (`hy4_model.cu`, `ring = ...`). Today's slack is 16384 positions because a
   rewind reads the ring. The host copies the fixed parts whole at every checkpoint, so its slack is one chunk.
   `ModelSpec::rewind` stays 0 until a card run has shown a rewind (the slack would serve up to one chunk).
-- `hring` (the trunk's last states) is read by the drafters only: not a part before unit 6. Its absence is a refusal of
-  the drafters, not a silent zero.
-- `mtp_done`, `snaps`, `imgs`, `df`: drafters, restore points, pictures. Off on this path.
+- `hring` (the trunk's last states) is read by the drafters only: unit 6 makes it a part, with the MTP block's rows
+  (`hring`, `mtp_latent`, `mtp_pool`, `mtp_ring` beside the conversation's four, `parts_of(true)`). Its absence is a
+  refusal of the drafters, not a silent zero. The MTP drafter is on (`--draft`, off until measured on a card); DFly2
+  waits for a part.
+- `mtp_done` - the drafter's mark, the block's rows valid up to it - rides the conversation's `SeqView::mark`, the slot
+  the Store carries through parks and saves (QFN's RoPE level rides the same one). `snaps`, `imgs`, `df`: restore
+  points, pictures. Off on this path.
 
 ## 3. What the host lacks for this model
 
@@ -79,7 +83,7 @@ Each at most about 2,000 moved lines, each builds alone.
 | 3 | rows of several chats in one step: `forward_rows()` over (chat, position) rows; `attn_core` takes the state a row | this branch, see `REPORT-hy4-rows-144.md` (`SAGUARO_HY4_ROWS=1`, off until measured on a card) |
 | 4 | `give_way` / `take_back` over `kv_give_experts`; the placer driven by the host's slots; `HY4_HOT` in `quiet()` | this branch, see `REPORT-hy4-give-144.md` (`SAGUARO_HY4_GIVE_WAY=1`, off until measured on a card) |
 | 5 | several cards: the layer split first (parts per card, `StatePart::dev`), then tensor parallel | open |
-| 6 | the drafters: `hring` as a part, the MTP block's rows as parts, then DFly2 | open |
+| 6 | the drafters: `hring` as a part, the MTP block's rows as parts, then DFly2 | this branch, see `REPORT-hy4-draft-144.md` (the MTP drafter, `--draft` the switch, off until measured on a card; DFly2 waits for a part) |
 | 7 | pictures: `hy4_vision.cu` behind `vision::Tower` | open |
 | 8 | 8-bit rows picked by the host's plan (F16 where the context fits, as `--kv auto`), K/V streaming to RAM as `Tier::both` | open |
 | 9 | `families/hy4.py` and the setup start `saguaro-model`; `hy4_main.cpp` retires after the card gates | open |
@@ -129,4 +133,52 @@ already moves slots both ways between answers.
    permutation, never an expert without a slot and without a lane row); a fake family in `host_loop_test` that is asked
    while a chat grows. **On a card**: one chat grown to 200K beside a full card, answers equal to a load whose experts
    were fewer from the start only up to rounding (an expert's sums differ between the card and the lane).
-Size: about 350 lines in the engine, 60 in the family, 200 of tests. No change to `saguaro-hy4`.
+ Size: about 350 lines in the engine, 60 in the family, 200 of tests. No change to `saguaro-hy4`.
+
+## 7. Unit 6 in detail: the MTP drafter (built - this branch)
+
+Built behind `--draft` (the host's switch, `cfg.draft`; default 0 - off until measured on a card); no new `SAGUARO_*`
+is read, so no line joins `config/env_reads_allow.txt`. `REPORT-hy4-draft-144.md`. The drafter is the family behind
+`spec::ModelDrafter` (the table at the top): the engine's MTP block proposes, the host verifies, picks and keeps. DFly2
+waits for a part (its state is not a part yet); this unit is unit 6's first half.
+
+Before the unit the engine's `Model::draft` existed but nothing on the host path called it: `hring` and the MTP block's
+rows were not state parts, the mark had nowhere to ride, and a width > 1 window had no rollback. The unit makes the
+drafter's state conversation-owned and the window exact.
+
+1. **The state rides the view** (`src/hy4/hy4_state.hpp:90`). `StateView` gains `mtp_done` (the mark - the block's rows
+   valid up to it, contiguous from 0), `text`/`text_n` (the conversation's tokens beyond the tail's 8). The mark rides
+   `SeqView::mark`, the slot the Store carries through parks and saves (`runtime/conv/src/store.cpp:1117`, `:1169`,
+   `:1551`, `:1649`, `:2034`) - the same slot QFN's RoPE level rides (`models/qfn/qfn_host_engine.cpp:323`,
+   `kv = want ? 1 : 0`). The text rides the view because the engine's own `tokens` hold only the tail's 8 after a bind,
+   while the block's catch-up rows read `tokens[q]` for `q` in `[mtp_done, pos)` - a gap of up to `W-1` after a verify
+   and up to the ring's reach after a restart - and zeros there corrupt the block's pooled keys.
+2. **The engine binds and catches up** (`src/hy4/hy4_model.cu`). `bind_state` (`:13927`) binds the drafter's parts
+   (`hring`, the block's `kv`/`pooled`/`ivg`) when the MTP block is loaded, fills `tokens` from the view's text and sets
+   `mtp_done` clamped to `pos`. `Model::mtp_catch_up(upto)` (`:13995`) advances the block's rows to a bound
+   conversation's end - idempotent below the mark, refused beyond the text's reach - so the mark the Store carries says
+   exactly what the block's rows hold. `forward_rows` (`:14970`) refuses a drafter's bind (`:14982`): the batched
+   window's `store_rows` would write several conversations' states into one `hring`, so with the drafter on the step's
+   rows run one after the other (mm3's precedent, `models/mm3/mm3_runtime.cpp:220`).
+3. **The family's drafter** (`models/hy4/hy4_draft.hpp`). `Hy4Drafter::propose` (`:46`) seats the row's state
+   (`seat_view`, `hy4_run.hpp:23`), binds, asks `Model::draft` (`hy4_model.cu:15076`) for `W` drafts, writes them and
+   their probabilities out, raises the mark to `pos + 1` and keeps the request's tokens in the `DraftBook`
+   (`hy4_run.hpp:72`, keyed by conversation). A drafter error never ends an answer: it is said once, every count is
+   zeroed and the drafter stays off until the next load (mm3's shape, `mm3_runtime.cpp:41`).
+4. **The window and its rollback** (`models/hy4/hy4_run.hpp`). `run_window` (`:170`) runs the row's `W` tokens and
+   commits nothing (the tail and the mark stay - the host picks yet). `keep_window` (`:197`) commits the kept cells:
+   their tokens into the tail and the book, the conversation bound at the kept end, `mtp_catch_up` to it and the mark to
+   it. A row count or width mismatch is refused before anything moves.
+5. **The gate** (`models/hy4/hy4_spec.hpp:210`). `draft_on` - asked (`cfg.drafter && cfg.draft > 0`) and the pack
+   carries the MTP block as an indexed layer (`mtp_block`, `:184`; every Hy4-Flash pack's is, `tools/hy4/pack_gguf.py`)
+   - else why, by name, text only (mm3's shape). Bind no longer refuses `--draft`; a pack without the block serves text
+   only and the placement's note says why.
+6. **Tests without a card** (`models/hy4/tests/hy4_spec_test.cpp`, 186 checks): the drafter proposes twice at width 2
+   with the mark and the text riding the view, `run_window` binds and forwards the rows one at a time, `keep_window`
+   catches the block up to the kept end and puts the mark there; beside several chats each conversation's mark and book
+   stand through the other's; after park and restore a fresh engine over the restored mark proposes with the gap empty
+   (and the restart that zeroes the mark proposes over the whole context); after a give-way the chat's mark and book
+   stand. Reverting the mark's ride over the view (`seat_view`'s `mtp_done`) turns 8 of them red. **On a card**: the
+   card run is left to the manager (the report's commands).
+ Size: about 120 lines in the engine, 560 in the family (the drafter's header among them), 410 of tests. No change to
+`saguaro-hy4`.
