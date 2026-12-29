@@ -180,7 +180,7 @@ Fixed:
 
 The model host's saved chats:
 
-- **The session folder's size limit holds from the start.** A folder over `--session-dir-gib`, or on a disk under its
+- **The session folder's size limit holds from the start.** A folder over `--session-gib`, or on a disk under its
   reserve, now sheds its old files at the start - the write's own order, one line with the count and the GiB freed -
   instead of staying over until the first save runs the room check.
 - The line that leaves a saved chat no longer says "0 tokens" for one that holds a file: it gives the file's size and
