@@ -167,6 +167,7 @@ private:
 
     std::vector<Layer> L_;
     std::vector<std::vector<int>> slot_of_;                   // (layer, expert) -> the card pool's slot, -1 none
+    void copy_to_ram(std::vector<std::pair<int, int>> want);   // (layer, expert)
     std::vector<std::vector<std::vector<uint8_t>>> ram_;      // (layer, expert) -> the RAM copy (empty none)
     std::unique_ptr<saguaro::experts::HostMem> tier_mem_;     // SAGUARO_NC_EXPERT_TIER: the shared store, ram_ stays empty
     std::unique_ptr<saguaro::experts::TieredSource> tier_;
