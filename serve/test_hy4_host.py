@@ -125,7 +125,7 @@ class Hy4HostTranslation(WithFolder):
         self.assertEqual(out["env"]["SAGUARO_HY4_Q4X"], "0")     # (the engine's CPU lane reads it wherever it runs)
 
     def test_what_the_host_does_not_do_is_refused_by_name(self):
-        for extra, flag in ((["--vision", "on"], "--vision"), (["--tp", "4"], "--tp"), (["--mtp"], "--mtp"),
+        for extra, flag in ((["--tp", "4"], "--tp"), (["--mtp"], "--mtp"),
                             (["--dfly2"], "--dfly2"), (["--drafting", "auto"], "--drafting"),
                             (["--draft", "3"], "--draft"), (["--kv-streaming", "on"], "--kv-streaming"),
                             (["--kv-resident", "8"], "--kv-resident"), (["--profile", "/p"], "--profile"),
@@ -135,6 +135,15 @@ class Hy4HostTranslation(WithFolder):
                 with self.assertRaises(ValueError) as cm:
                     self.convert(config(self), ONE_ARGS + extra)
                 self.assertIn(flag, str(cm.exception))
+
+    def test_the_picture_switch_is_the_hosts_way_not_a_refusal(self):
+        """(unit 7: --vision on and --vision off are the host's own way - a note, never a refusal; the pack's own
+        tower serves pictures, mm3's shape at families/mm3.py.  ONE_ARGS carries --vision off, and options() keeps
+        the last spelling, so --vision on here wins.)"""
+        out = self.convert(config(self), ONE_ARGS + ["--vision", "on"])
+        notes = dict(n.split(": ", 1) for n in out["host_notes"] if ": " in n)
+        self.assertIn("--vision on", notes)
+        self.assertIn("vision tower", notes["--vision on"])
 
     def test_the_gguf_is_refused_needing_its_packed_folder(self):
         d = self.folder()
