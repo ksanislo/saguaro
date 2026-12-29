@@ -19,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ling {
@@ -73,6 +74,57 @@ inline constexpr int kExpertCacheSlots = 16;
 // the engine opens with (the one number).
 inline uint64_t expert_file_bytes(uint64_t max_blob) {
     return (uint64_t) kExpertCacheSlots * ((max_blob + experts::kPage - 1) / experts::kPage * experts::kPage);
+}
+
+// Serving a layer whose cold experts outnumber the drive cache's slots, in parts (PLAN-ling-drive-experts-144
+// step 1): `entries` split so that each part's COLD experts - those `is_cold` marks, i.e. the ones not in the RAM
+// store that TieredSource::begin must hold in the cache - number at most `slots`, and every token's entries stay
+// in ONE part.  Keeping a token whole is what makes the parts bit-identical to a single call with every expert in
+// memory: hy4::cpu_experts (and par::cpu_experts_parity) zero the output and add each token's weighted rows in
+// their entries' order, so a token summed within one part sees exactly the entries, and the order, it would have
+// seen in one call.  Returns each part's entry indices into `entries`, parts in order, every index exactly once.
+// A token whose own cold experts exceed `slots` forms a part on its own (it cannot be served any smaller).
+// Pure - the caller reads, computes and releases part by part; tests/ling_expert_tier_test drives it without a card.
+template <class Entry>
+inline std::vector<std::vector<size_t>> split_cold_parts(
+        const std::vector<Entry>& entries, const std::function<bool(int)>& is_cold, int64_t slots) {
+    std::vector<std::vector<size_t>> parts;
+    if (entries.empty()) return parts;
+    // The tokens in first-appearance order, each with its entry indices in order.
+    std::vector<std::vector<size_t>> by_token;
+    std::unordered_map<int, size_t> tok_of;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const int t = entries[i].t;
+        const auto it = tok_of.find(t);
+        if (it == tok_of.end()) {
+            tok_of[t] = by_token.size();
+            by_token.push_back({i});
+        } else {
+            by_token[it->second].push_back(i);
+        }
+    }
+    std::vector<int> part_cold;   // the part being built: its cold experts, deduplicated, in first-seen order
+    std::vector<size_t> cur;      // the part's entry indices
+    for (const auto& grp : by_token) {
+        std::vector<int> grp_cold;   // the token group's cold experts, deduplicated
+        for (size_t idx : grp) {
+            const int e = entries[idx].e;
+            if (is_cold(e) && std::find(grp_cold.begin(), grp_cold.end(), e) == grp_cold.end()) grp_cold.push_back(e);
+        }
+        int64_t union_size = (int64_t) part_cold.size();
+        for (int e : grp_cold)
+            if (std::find(part_cold.begin(), part_cold.end(), e) == part_cold.end()) ++union_size;
+        if (!cur.empty() && union_size > slots) {   // the group does not fit: the part is full, start the next
+            parts.push_back(std::move(cur));
+            cur.clear();
+            part_cold.clear();
+        }
+        for (size_t idx : grp) cur.push_back(idx);
+        for (int e : grp_cold)
+            if (std::find(part_cold.begin(), part_cold.end(), e) == part_cold.end()) part_cold.push_back(e);
+    }
+    if (!cur.empty()) parts.push_back(std::move(cur));
+    return parts;
 }
 
 // The expert pool's slot mechanics, host side (unit 3 step 3): what a give-way and a take-back do to one
