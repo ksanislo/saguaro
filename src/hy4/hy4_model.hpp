@@ -84,8 +84,10 @@ struct Options {
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
     bool verbose = false;
     bool external_state = false;  // the caller owns the conversations' memory (the model host): no cache is allocated or
-                                  // planned here, every forward runs over what Model::bind_state named (one GPU, no
-                                  // drafter, no KV streaming, no restore points; no warm-up: there is nothing to run on)
+                                  // planned here, every forward runs over what Model::bind_state named (one GPU, no KV
+                                  // streaming, no restore points; no warm-up: there is nothing to run on).  The MTP block's
+                                  // drafts ride with it (unit 6): the block's rows are a conversation's state (bind_state names
+                                  // them, Model::mtp_catch_up carries the mark) - DFly2 keeps its own rows and waits for a part.
     bool give_way = false;        // (Options::external_state; unit 4) the expert VRAM gives way to a growing chat: the
                                   // load reserves each layer's expert slots in blocks behind one range each, and
                                   // Model::give_vram / take_vram move them between answers (the family reads
@@ -97,7 +99,8 @@ struct Options {
 /// adapter sets exactly these (models/hy4/hy4_family.cpp)
 inline const char* external_refusal(const Options& o) {
     if (o.gpus.size() != 1 || o.tp != 0 || !o.layer_split.empty()) return "one GPU, no split";
-    if (o.mtp || o.dfly2) return "no drafter";
+    if (o.dfly2) return "no DFly2 drafter";   // (unit 6: the MTP block's rows are a conversation's state - o.mtp rides with
+                                              //  them; DFly2's pass reads the trunk's caches as they stand and waits for a part)
     if (o.kv != 0) return "F16 rows";
     if (o.kv_streaming != 0 || o.kv_resident != 0 || o.kv_spill != 0) return "no KV streaming";
     if (o.snap_every > 0) return "no restore points";
@@ -207,6 +210,12 @@ public:
     StateShape state_shape() const;
     bool bind_state(const StateView& v, int64_t pos, std::string& err);
     bool settle(std::string& err);
+    /// (Options::external_state; unit 6) The MTP block's rows ahead to `upto`: the conversation bound (bind_state
+    /// named it - its tokens reach `upto`, in v.text or the caches' own sequence), the block's rows [mtp_done, upto) are
+    /// computed from the trunk's states and those tokens, and the mark stands at `upto`.  The family's keep() calls it
+    /// after a partly accepted window: the kept cells' rows are the block's, the rejected cells' stay past the mark
+    /// (rewritten before any pass reads them, draft()'s contract).  upto below the mark: nothing runs.  false: err says why.
+    bool mtp_catch_up(int64_t upto, std::string& err);
     /// (Options::external_state + Options::give_way; unit 4) the expert VRAM gives way to a growing chat: whole
     /// blocks of the load's expert reservations go back - their physical bytes to the card, the block's most routed
     /// experts moved into the remaining slots, the rest to the CPU lane (Model::give_vram) - and come back with the

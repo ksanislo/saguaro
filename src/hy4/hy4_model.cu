@@ -13909,6 +13909,18 @@ StateShape Model::state_shape() const {
     s.kpool = m->g.ix_kpool;
     s.ring = m->ring;
     s.swa.assign(m->g.swa.begin(), m->g.swa.begin() + m->g.n_layer);
+    // (unit 6) the drafter's state: hring and the MTP block's rows, as the block's geometry lays them (an indexed
+    // layer's: rows by position, pooled keys by group, the value | gate ring; a sliding-window block's latent rows
+    // are a ring's).  The family declares the parts by the same sums (models/hy4/hy4_spec.hpp's state_shape).
+    if (m->M.mtp) {
+        const auto r256 = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+        s.draft = true;
+        s.mtp_swa = m->M.swa;
+        s.hring_b = (size_t) m->ring * (size_t) m->g.n_embd * 4;
+        s.mtp_kv_b = m->M.swa ? r256((size_t) m->ring * s.row_b) : s.latent_cell();
+        s.mtp_pool_b = m->M.swa ? 0 : s.pool_cell();
+        s.mtp_ring_b = m->M.swa ? 0 : r256((size_t) m->ring * 2 * (size_t) m->g.ix_dim * s.pool_b);
+    }
     return s;
 }
 
@@ -13948,16 +13960,54 @@ bool Model::bind_state(const StateView& v, int64_t pos, std::string& err) {
         }
         at += s.ring_bytes(il);
     }
+    // (unit 6) the drafter's state: hring - the trunk's final states the MTP block reads a position later - and the
+    // block's own rows, as StateShape's draft fields lay them (the gate's block is an indexed layer: rows by position,
+    // pooled keys by group, the value | gate ring; a sliding-window block's latent rows would be a ring's).  The shape
+    // says draft where the block is loaded, and state_holds above refused a view without them: their absence is a
+    // refusal of the drafters, not a silent zero.
+    if (x.M.mtp) {
+        x.hring = (float*) v.hring;
+        x.M.kv = (uint16_t*) v.mtp_kv;
+        x.M.pooled = (float*) v.mtp_pool;
+        x.M.ivg = (float*) v.mtp_ivg;
+    }
     // (the rings stand at pos: they hold the ring's rows before it)
     x.end = pos;
     x.ring_lo = std::max<int64_t>(0, pos - x.ring);
-    x.tokens.resize((size_t) pos);
-    for (int64_t p = std::max<int64_t>(0, pos - kStateTail); p < pos; ++p)
-        x.tokens[(size_t) p] = v.tail[p % kStateTail];
-    x.mtp_done = 0;
+    // (unit 6) the conversation's tokens and the drafter's mark: the family's seat helper carries both - the tokens
+    // (the request's text, or the family's book) so a catch-up row reads them where the tail's 8 do not reach, and the
+    // mark (SeqView::mark, which the Store keeps through parks and saves) so the block's rows stand valid up to where
+    // the conversation says they do.  Without them: the tail's 8 and a fresh start's 0, as before - the next pass
+    // re-derives what the rings still hold.
+    if (v.text != nullptr && v.text_n >= pos)
+        x.tokens.assign(v.text, v.text + (size_t) pos);
+    else {
+        x.tokens.resize((size_t) pos);
+        for (int64_t p = std::max<int64_t>(0, pos - kStateTail); p < pos; ++p)
+            x.tokens[(size_t) p] = v.tail[p % kStateTail];
+    }
+    x.mtp_done = (x.M.mtp && v.mtp_done >= 0) ? std::min<int64_t>(v.mtp_done, pos) : 0;
     x.mtp_apos = -1;
     x.bound = true;
     return true;
+}
+
+bool Model::mtp_catch_up(int64_t upto, std::string& err) {
+    Impl& x = *m;
+    if (!x.o.external_state || !x.bound) {
+        err = "mtp_catch_up: no conversation is bound";
+        return false;
+    }
+    if (!x.M.mtp) {
+        err = "mtp_catch_up: this start carries no MTP block";
+        return false;
+    }
+    if (upto < x.mtp_done) return true;   // (nothing to do: the rows stand to there already)
+    if (upto > (int64_t) x.tokens.size()) {
+        err = "mtp_catch_up: the conversation's tokens do not reach the rows' positions";
+        return false;
+    }
+    return x.mtp_catch_up(upto, err);
 }
 
 bool Model::settle(std::string& err) {
@@ -14922,6 +14972,14 @@ bool Model::forward_rows(std::span<const RowCall> rows, const int* ids, int want
     Impl& x = *m;
     if (!x.o.external_state) {
         err = "forward_rows: this start keeps its own conversation";
+        return false;
+    }
+    // (unit 6) the drafter's hring: head_tail's store writes the window's rows into ONE conversation's ring at the
+    // window's positions - a rows window over several conversations would write them into whichever bound last.  The
+    // family runs the step's rows one after the other where the drafter is on (the engine holds one conversation at
+    // a time for the drafts, as mm3's does, models/mm3/mm3_runtime.cpp); the batched window is the no-drafter path.
+    if (x.M.mtp && x.hring) {
+        err = "forward_rows: the drafter's hring is one conversation's - the step's rows run one after the other";
         return false;
     }
     if (rows.empty()) {

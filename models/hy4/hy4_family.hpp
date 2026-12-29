@@ -20,6 +20,17 @@ public:
     Status bind(const BindInput& in) override;
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override;
     Status decode(const Step& step, StepOut& out) override;
+    // (unit 6) the host has chosen: each row keeps `cells` of the step's width - the kept cells' tokens into the
+    // tail (the Engram's history) and the MTP block's rows to the kept end (Model::mtp_catch_up), the mark the
+    // Store carries saying what the block's rows hold.  Without the drafter the tails were written at decode's
+    // rows and there is nothing to commit.
+    Status keep(int lane, std::span<const int> cells) override;
+    // (unit 6) the MTP drafter (null where drafting is off: --draft 0, or the pack carries no block the gate
+    // accepts - the placement's note says why).  Valid after bind(), owned by the model.
+    spec::ModelDrafter* drafter() override;
+    // (unit 6) returns once nothing of the conversation's state is still being written (the engine's settle: every
+    // GPU's stream) - before the host moves, copies or frees it.
+    void settle(uint64_t conv) override;
     int read_chunk() const override;
     // The host's stop flag (a quit, or the cancel of the chat being read): a read's prefill looks at it before its
     // chunk (between the chunks) and ends the read there (unit 2; the engine's chunk is this call's whole chunk).
