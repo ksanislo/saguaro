@@ -528,6 +528,9 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
         s.caps.drafts.clear();
         while (!s.state.empty() && s.state.back().name.rfind("mtp_", 0) == 0) s.state.pop_back();
     }
+#if defined(__APPLE__)
+    s.state_order = "cell-head-dim";   // (Metal's K/V, a card's: page-head-cell-value; a save of the other kind is not read)
+#endif
     return s;
 }
 

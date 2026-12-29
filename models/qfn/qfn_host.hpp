@@ -64,6 +64,7 @@ public:
     virtual int64_t lone_read() const { return 0; }
     virtual bool reads_beside() const { return false; }
     virtual double read_turn_ms() const { return 0; }
+    virtual int64_t read_turn_least() const { return 1024; }
     virtual Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
         (void) row, (void) chunk, (void) ctx;
         return Status::fail("qfn: this engine reads no prompts");
@@ -87,6 +88,7 @@ public:
     virtual int64_t expert_ram_held() const { return -1; }
     virtual uint64_t expert_cache_held() const { return 0; }
     virtual void quiet() {}
+    virtual double turn(const Model::IdleChats& chats) { return (void) chats, -1; }
     virtual int64_t progress() const { return -1; }   // Model's calls of the same names
     virtual void stalled() {}
     virtual void side_thread() {}   // Model's call of the same name

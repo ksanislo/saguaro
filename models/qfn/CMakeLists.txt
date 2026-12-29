@@ -57,4 +57,29 @@ if(MAYA_BUILD_TESTS)
                                                      ${PROJECT_SOURCE_DIR}/runtime/conv/include)
   target_link_libraries(qfn_store_test PRIVATE Threads::Threads maya_warnings)
   add_test(NAME qfn_store_test COMMAND qfn_store_test)
+  # Metal's window on the store's parts (its slot's own copies against them): a toy window, no GPU
+  add_executable(qfn_host_slot_test tests/qfn_host_slot_test.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
+                 ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
+                 ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
+  target_include_directories(qfn_host_slot_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                                                     ${PROJECT_SOURCE_DIR}/engines/qfn/include
+                                                     ${PROJECT_SOURCE_DIR}/runtime/mem/include
+                                                     ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                                                     ${PROJECT_SOURCE_DIR}/runtime/sample/include
+                                                     ${PROJECT_SOURCE_DIR}/runtime/conv/include)
+  target_link_libraries(qfn_host_slot_test PRIVATE Threads::Threads maya_warnings)
+  add_test(NAME qfn_host_slot_test COMMAND qfn_host_slot_test)
+  # Metal's batch windows that wait for their verdict beside each other: a toy window, no GPU
+  add_executable(qfn_open_windows_test tests/qfn_open_windows_test.cpp)
+  target_link_libraries(qfn_open_windows_test PRIVATE maya_warnings)
+  add_test(NAME qfn_open_windows_test COMMAND qfn_open_windows_test)
+  # a Mac's expert arena under the host: gives for a chat and for macOS, comes back while answers run (a toy macOS)
+  add_executable(qfn_arena_host_test tests/qfn_arena_host_test.cpp)
+  target_include_directories(qfn_arena_host_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                                                          ${PROJECT_SOURCE_DIR}/engines/qfn/include
+                                                          ${PROJECT_SOURCE_DIR}/runtime/mem/include
+                                                          ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                                                          ${PROJECT_SOURCE_DIR}/runtime/sample/include)
+  target_link_libraries(qfn_arena_host_test PRIVATE Threads::Threads maya_warnings)
+  add_test(NAME qfn_arena_host_test COMMAND qfn_arena_host_test)
 endif()

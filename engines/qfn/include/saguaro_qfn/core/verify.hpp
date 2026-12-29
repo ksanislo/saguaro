@@ -138,10 +138,7 @@ public:
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// The same row where it lies on the head's card (null before a window; the model host copies it into its own).
-    const float* device_logits(int t) const {
-        if (next_ != nullptr) return next_->device_logits(t);
-        return head_logits_ == nullptr || t < 0 ? nullptr : head_logits_ + (size_t) t * (size_t) n_vocab_;
-    }
+    const float* device_logits(int t) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -256,6 +253,10 @@ public:
     //
     // `init_slots` once after `init` (S <= max_t); a layer split's stages each get their own sessions.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+    /// Metal under the model host (Step::window_slot_adopt / _settle): the slot works on the memory its session points at;
+    /// settled, that memory holds the whole state.  Elsewhere the kernels write there at once: nothing to do.
+    bool slot_adopt(int slot, int64_t cells, bool fresh, bool clear, std::string& err);
+    bool slot_settle(int slot, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
     /// The device addresses of `slot`'s session changed (its arrays grew elsewhere, or it holds another conversation):
     /// the batch graphs with a row of it are captured again.  No window or deferred commit of the slot may be pending.

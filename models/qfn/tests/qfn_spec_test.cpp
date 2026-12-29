@@ -240,6 +240,7 @@ int main() {
               "ROCm's least reserve stands beside the chats' room, not in it");
     }
 
+
     if (failures != 0) {
         std::fprintf(stderr, "qfn_spec_test: %d failure(s)\n", failures);
         return 1;

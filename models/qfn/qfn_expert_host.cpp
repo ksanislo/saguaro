@@ -45,6 +45,12 @@ ExpertHost::~ExpertHost() = default;
 
 void ExpertHost::before_load(const ExpertPlan& plan) {
     plan_ = plan;
+#if defined(SAGUARO_GPU_METAL)
+    // the experts are the window's arena, which gives way itself (qfn_arena_host.hpp)
+    for (const char* name : {"SAGUARO_QFN_GIVE_WAY", "SAGUARO_QFN_SHARED_EXPERTS"})
+        if (std::getenv(name) != nullptr) std::fprintf(stderr, "[host] %s has no effect on Metal\n", name);
+    return;
+#endif
     st_.host_vmm = !off("SAGUARO_QFN_GIVE_WAY");
     if (!off("SAGUARO_QFN_SHARED_EXPERTS"))
         st_.shared_experts = [this](const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) { return open(ranked, err); };

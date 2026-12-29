@@ -88,6 +88,9 @@ bool ReadPath::init(std::string& err) {
     const char* fl = std::getenv("SAGUARO_FAST_LANE");   // (generate.cpp's: on by default with one card)
     lane_max_ = (fl != nullptr ? std::atoi(fl) != 0 : st_.stages.empty()) ? num("SAGUARO_FAST_LANE_MAX", 96) : 0;
     if (lane_max_ > 0) std::fprintf(stderr, "[host] QFN: SAGUARO_FAST_LANE: a read of at most %lld tokens goes through the decode windows\n", (long long) lane_max_);
+#if defined(SAGUARO_GPU_METAL)
+    if (serial_ == nullptr) serial_ = "Metal runs one window or read at a time";
+#endif
     decode_turns_ = strata::sched::br_dec_windows() > 0;   // (as saguaro-qfn: with SAGUARO_BATCH_READS and its _MULTI alone)
     yield_chunk_ = num("SAGUARO_READ_YIELD", 0) != 0 ? num("SAGUARO_READ_YIELD_CHUNK", 2048) : 0;
     // qfn-read-stop-144: a cancelled read (the stop flag) stops between two layers of its chunk instead of

@@ -23,6 +23,14 @@
 
 namespace saguaro::model::qfn {
 
+// Metal's window works on copies of a chat's conv history and indexer tail (engines/qfn/metal/src/engine/host_slot.hpp): the
+// chat's own memory holds them after settle() only.  And it reads the drafter's rows on the host, past any stream.
+#if defined(SAGUARO_GPU_METAL)
+inline constexpr bool kWorksOnCopies = true;
+#else
+inline constexpr bool kWorksOnCopies = false;
+#endif
+
 // SAGUARO_QFN_STEP_TRACE=<file>: what the host's thread did when, a line an event, written at the end (nothing without it).
 void step_mark(const char* what, int lane);
 
@@ -131,6 +139,7 @@ private:
     bool land(Window& w, std::string& err);
     bool land_runs(Window& w, std::string& err);
     bool logits_down(int t, float* host);                    // on copy_: there when it was waited for
+    bool logits_across(int t, float* card);
     void feed_runs();
     bool commit_ran(int hbase);
     void graphs_of(const RowState& row, uint64_t conv);

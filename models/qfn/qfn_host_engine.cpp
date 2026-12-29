@@ -9,6 +9,13 @@
 #include "qfn_split.hpp"
 #include "qfn_draft.hpp"
 #include "qfn_expert_host.hpp"
+#if defined(SAGUARO_GPU_METAL)
+#include "qfn_arena_host.hpp"
+#include "platform/mac/mac_memory.hpp"
+#include "saguaro/mem/mac_pressure_mac.hpp"
+#include "saguaro_qfn/core/idle_host_ram.hpp"
+#include "saguaro_qfn/core/step.hpp"
+#endif
 #include "qfn_turbo.hpp"
 #include "qfn_step.hpp"
 #include "qfn_read.hpp"
@@ -38,6 +45,16 @@
 #include <cstring>
 #include <functional>
 #include <thread>
+
+#if defined(SAGUARO_GPU_METAL)
+namespace strata::metal_engine {   // (metal/src/engine/window.cpp)
+bool window_room(double* available, double* keep);
+uint64_t window_arena_given();
+void window_load_done();   // before the first chat's memory: the load's unused copies go back
+uint64_t window_arena_regrow_room();
+double window_gpu_at();   // when the last window or prompt chunk ended (ms)
+}  // namespace strata::metal_engine
+#endif
 
 namespace saguaro::model::qfn {
 
@@ -131,6 +148,7 @@ public:
                               &st.stages[i]->ss});
         room_note("before the chats' seats");
         if (!seats_.init(*st.g, stages, parts, seats, st.options->max_context, err)) return false;
+        seats_.works_beside = kWorksOnCopies;
 #if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
         seats_.grows = [this] { (void) pipe_.drain(); };   // (a map and its zero fill go behind the steps' commands on AMD)
 #endif
@@ -162,6 +180,7 @@ public:
             pipe_.told_more = [this] { return tier_->told(); };
         }
         if (!draft_init(err) || !read_init(err)) return false;
+        arena_init();
         if (experts_ && st.host_vmm) {
             std::string keep;
             for (size_t k = 0; k <= st.stages.size(); ++k) keep += (k ? ", " : "") + std::to_string(keep_of(k) >> 20);
@@ -201,8 +220,16 @@ public:
     bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
     bool settle(uint64_t conv, std::string& err) override {
         const strata::core::OnDevice on_main(main_);
-        if (!pipe_.settle(conv, err) || (drafts_ && !drafts_->idle(conv, err))) return false;
+        if (!pipe_.settle(conv, err) || (drafts_ && !drafts_->idle(conv, err)) || !stands_in_parts(conv, err)) return false;
         profile_due();
+        return true;
+    }
+    // The host copies the parts next (a restore point, a park): Metal's window keeps some of the state beside them.
+    bool stands_in_parts(uint64_t conv, std::string& err) {
+        const int seat = seats_.seat_of(conv);
+        for (size_t k = 0; seat >= 0 && k <= engine_.state().stages.size(); ++k)
+            if (!stage_ver(k).slot_settle(seat, err)) return false;
+        if (seat >= 0) seats_.settled(seat);
         return true;
     }
     void on_host() {
@@ -232,11 +259,18 @@ public:
     int64_t lone_read() const override { return read_ ? read_->lone_read() : 0; }
     bool reads_beside() const override { return read_ && read_->beside(); }
     double read_turn_ms() const override { return read_ ? read_->turn_ms() : 0; }
+#if defined(SAGUARO_GPU_METAL)
+    // a whole chunk: each turn is a pass over the streamed experts, whatever its size
+    int64_t read_turn_least() const override { return read_ ? std::max<int64_t>(1024, read_->prompt.sp.chunk()) : 1024; }
+#endif
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         const strata::core::OnDevice on_main(main_);
         on_host();
         pipe_.clear_host_core();
-        return read_ ? read_->read(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
+        if (!read_) return Status::fail("qfn: prefill: not bound");
+        const Status s = read_->read(row, chunk, ctx);
+        std::string err;
+        return !s.ok || stands_in_parts(row.conv, err) ? s : Status::fail("qfn: prefill: " + err);
     }
     Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         const strata::core::OnDevice on_main(main_);
@@ -306,6 +340,8 @@ public:
     bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) override {
         const strata::core::OnDevice on_main(main_);
         if (!seats_.bind(row, out, err)) return false;
+        for (size_t k = 0; k < out.stages.size(); ++k)
+            if (!stage_ver(k).slot_adopt(out.seat, out.cells, out.fresh, out.clear, err)) return !(out.lost = true);
         LoadState& st = engine_.state();
         int dev = 0;
         const auto room = [this](int d, uint64_t more) { if (const uint64_t n = short_of(d, more); n > 0) (void) give_way(d, n); };
@@ -404,6 +440,9 @@ public:
     // A chat's memory comes from the expert cache once the card is down to what it keeps free (saguaro-qfn: the slots'
     // budget is small, the cache gives the rest).  Beside a read, which a give stops, the floor alone counts.
     uint64_t short_of(int dev, uint64_t bytes) override {
+#if defined(SAGUARO_GPU_METAL)
+        if (arena_) return arena_->short_of(bytes);
+#endif
         if (!experts_ || !engine_.state().host_vmm) return 0;
         for (size_t k = 0; k <= engine_.state().stages.size(); ++k)
             if (stage_dev(k) == dev) {
@@ -412,12 +451,24 @@ public:
             }
         return 0;
     }
-    uint64_t give_way(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->give_way(dev, bytes) : 0; }
+    uint64_t give_way(int dev, uint64_t bytes) override {
+        const strata::core::OnDevice on_main(main_);
+#if defined(SAGUARO_GPU_METAL)
+        if (arena_) return still() ? arena_->give_way(bytes) : 0;
+#endif
+        return experts_ && still() ? experts_->give_way(dev, bytes) : 0;
+    }
     bool gives_chunks() const override {
         const char* v = std::getenv("SAGUARO_QFN_GIVE_WAY");
         return (v == nullptr || std::atoi(v) != 0) && strata::core::vmm_available(main_);
     }
-    uint64_t take_back(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && !(read_ && read_->reading()) && still() ? experts_->take_back(dev, std::min(bytes, above_floor(dev))) : 0; }
+    uint64_t take_back(int dev, uint64_t bytes) override {
+        const strata::core::OnDevice on_main(main_);
+#if defined(SAGUARO_GPU_METAL)
+        if (arena_) return arena_->take_back(bytes);
+#endif
+        return experts_ && !(read_ && read_->reading()) && still() ? experts_->take_back(dev, std::min(bytes, above_floor(dev))) : 0;
+    }
     uint64_t give_ram(uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && experts_->can_give_ram() && still() ? experts_->give_ram(bytes) : 0; }
     uint64_t expert_cache_held() const override { return experts_ ? experts_->cache_held() : 0; }
     int64_t expert_ram_held() const override { return experts_ ? experts_->ram_held() : -1; }
@@ -426,6 +477,7 @@ public:
         if (experts_) experts_->quiet();
         profile_due();
     }
+    double turn(const Model::IdleChats& chats) override { return arena_tick(chats); }
 
     int64_t vocab() const override { return vocab_; }
     std::vector<int64_t> split() const override {
@@ -434,6 +486,9 @@ public:
     }
 
     ~Engine() override {
+#if defined(SAGUARO_GPU_METAL)
+        pressure_.reset();   // (its thread asks the window)
+#endif
         if (relief_) strata::core::set_vram_relief(nullptr);
         (void) cudaSetDevice(main_);   // (the parts below go with it current)
         if (tier_) tier_->save_profile("exit");
@@ -559,6 +614,54 @@ private:
             }
         return ~0ull;
     }
+#if defined(SAGUARO_GPU_METAL)
+    // The window's expert arena gives way for the chats and for macOS (SAGUARO_METAL_UNIFIED_DRAIN=0: for the chats alone).
+    void arena_init() {
+        namespace me = strata::metal_engine;
+        const auto step = []() -> strata::core::Step& { return strata::core::model_step(); };
+        const char* v = std::getenv("SAGUARO_METAL_UNIFIED_DRAIN");
+        const bool drain = v == nullptr || std::atoi(v) != 0;
+        me::window_load_done();
+        ArenaHost::Ops o;
+        o.give = [step](uint64_t n) { return step().window_arena_give(n); };
+        o.grow = [step](uint64_t n) { return step().window_arena_grow(n); };
+        o.used = [step] { return step().window_unified_used(); };
+        o.given = [] { return me::window_arena_given(); };
+        o.cap_room = [] { return me::window_arena_regrow_room(); };
+        o.room = [](double& avail, double& keep) { return me::window_room(&avail, &keep); };
+        o.pct = [] { return (double) saguaro::mem::mac_pressure_state().pct; };
+        o.level = [] { const int l = saguaro::mem::mac_pressure_state().level; return l >= 4 ? 2 : l >= 2 ? 1 : 0; };
+        o.now_ms = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        o.gpu_at = [] { return me::window_gpu_at(); };
+        o.held = [](uint64_t) { return (uint64_t) strata::core::give_idle_host_ram().total(); };
+        o.phys = saguaro::mem::mac_phys_bytes();
+        arena_ = std::make_unique<ArenaHost>(std::move(o), drain);
+        if (!drain) return;
+        saguaro::mem::PressureMonitor::Config c;   // (no cards: another program shows in macOS's level)
+        saguaro::mem::PressureMonitor::Samplers s;
+        s.mac = [step] { return saguaro::mem::mac_sample_pressure(step().window_unified_used()); };
+        pressure_ = std::make_unique<saguaro::mem::PressureMonitor>(c, s, [a = arena_.get()](saguaro::mem::PressureRequest r) { a->post(r); });
+        pressure_->start();
+    }
+    // Once a second, also while nothing runs (macOS asks then too); nothing is on the GPU between two of the host's calls,
+    // but for a read's chunks.  The seconds to the next look.
+    double arena_tick(const Model::IdleChats& chats) {
+        if (!pressure_) return -1;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - arena_seen_ >= std::chrono::seconds(1) && !(read_ && read_->reading())) {
+            const strata::core::OnDevice on_main(main_);
+            arena_seen_ = now;
+            arena_->tick(chats);
+        }
+        return 1;
+    }
+    std::unique_ptr<ArenaHost> arena_;
+    std::unique_ptr<saguaro::mem::PressureMonitor> pressure_;   // (posts to arena_: gone before it)
+    std::chrono::steady_clock::time_point arena_seen_{};
+#else
+    void arena_init() {}
+    double arena_tick(const Model::IdleChats&) { return -1; }
+#endif
     // Looked at once a second, at a step's start; beside a read only a card that has nearly nothing left waits for its part.
     void vram_floor() {
         LoadState& st = engine_.state();

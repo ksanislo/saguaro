@@ -237,6 +237,27 @@ inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMe
     return f;
 }
 
+// One memory for the card and the host (PartMemory::unified): what the host's side needs comes out of the card's room.
+// `cap`: the most this process may hold of it, on a Mac (0: another machine).  There the experts have one copy, the
+// family's arena on the card's side, read from the pack's file.
+inline void one_pool(mem::ModelDemand& d, mem::MachineFacts& f, uint64_t cap) {
+    if (d.device_must_bytes.empty() || f.devices.empty()) return;
+    d.device_must_bytes[0] += d.overhead_host_bytes;
+    d.overhead_host_bytes = 0;
+    if (!cap) return;
+    f.devices[0].vram_bytes = std::min(f.devices[0].vram_bytes, cap);
+    d.expert_ram_bytes = 0;
+    d.expert_ram_always = d.expert_ram_whole = d.expert_ram_pinned = d.expert_ram_must = false;
+}
+
+// ... and the RAM left for parked chats (chats_room) is what the card's side and its experts leave.
+inline void one_pool_left(mem::PlanResult& r, uint64_t experts) {
+    uint64_t used = experts;
+    for (const mem::DeviceLine& l : r.devices) used += l.need;
+    r.host_capacity -= std::min(r.host_capacity, used);
+    if (!r.expert_ram_asked) r.expert_ssd += std::exchange(r.expert_ram, 0);   // (no copy in RAM: the rest is read from the file)
+}
+
 // What the host serves of a family's tower: pictures only where the config names the mmproj, or the tower is the
 // pack's own and the family's Model encodes them (mm3's, mm3-pictures-144 unit 4 - a file beside the pack is not
 // enough), and a loan of VRAM only for a tower that computes on a card.
@@ -323,6 +344,7 @@ struct CacheFit {
     bool any = false;
     std::string why;
     std::string name = "expert cache", one = "expert";
+    std::string rest = "host RAM";   // where the experts past it are read
 };
 
 // The state the conversations hold at load per card (book as used): `rows` conversations at `cells` positions
@@ -355,6 +377,7 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
     std::vector<uint64_t> stream(devices.size(), 0), st_fixed(devices.size(), 0), st_expert(devices.size(), 0);
     std::vector<int64_t> st_width(devices.size(), 0), st_turns(devices.size(), 0);
     if (!s.placement) return f;
+    if (!r.expert_ram_asked) f.rest = "the file";
     for (const model::DevicePlace& dp : s.placement->devices) {
         const int i = index_of(devices, dp.dev);
         if (i < 0 || dp.cache_slots <= 0 || dp.cache_slot_bytes == 0) continue;
@@ -456,7 +479,7 @@ inline std::string cache_lines(const CacheFit& f, const std::vector<int>& device
             o += "card " + std::to_string(devices[i]) + ": " + f.name + " " + std::to_string(f.slots[i]) + " of " +
                  std::to_string(f.all[i]) + " slots at load (" + gib((uint64_t) f.slots[i] * f.slot_bytes[i]) +
                  ", floor " + std::to_string(f.floor[i]) + ")" +
-                 (f.slots[i] < f.all[i] ? "; the rest from host RAM" : "; every " + f.one + " on the card") +
+                 (f.slots[i] < f.all[i] ? "; the rest from " + f.rest : "; every " + f.one + " on the card") +
                  (f.full[i] < f.slots[i] ? "; at the full context " + std::to_string(f.slots[i] - f.full[i]) +
                                                " give way (" + std::to_string(f.full[i]) + " left)"
                   : f.full[i] == f.all[i] ? std::string() : "; the same at the full context") +

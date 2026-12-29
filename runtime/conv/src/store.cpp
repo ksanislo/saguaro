@@ -207,6 +207,7 @@ std::string spec_identity(const model::ModelSpec& spec, const std::string& pack)
              std::to_string((int) p.tiers) + (p.blocks > 1 ? ":b" + std::to_string(p.blocks) : "") +
              (p.unit > 1 ? ":u" + std::to_string(p.unit) : "") +
              (p.ring > 0 ? ":r" + std::to_string(p.ring) + "/" + std::to_string(p.ring_live) : "");
+    if (!spec.state_order.empty()) s += "|order:" + spec.state_order;
     return s;
 }
 
@@ -1807,6 +1808,20 @@ bool Store::rest(Record& r, std::string& err) {
     if (r.dirty || r.save || r.file.empty()) return false;
     to_file(r);
     return true;
+}
+
+uint64_t Store::rest_in_file(Record& r, std::string& err) {
+    if (r.busy || r.root || r.save || r.fetch || r.tier != Tier::device) return 0;
+    std::error_code ec;
+    if (r.dirty || r.file.empty() || !fs::exists(r.file, ec)) {
+        (void) begin_save(r, err);
+        return 0;
+    }
+    const uint64_t n = device_bytes(r);
+    to_file(r);
+    for (const int d : cfg_.part_dev)
+        if (d >= 0) (void) mem_.reclaim(d);
+    return n;
 }
 
 uint64_t Store::host_bytes() const {

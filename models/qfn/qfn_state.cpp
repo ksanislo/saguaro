@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 
 namespace saguaro::model::qfn {
 
@@ -37,7 +38,9 @@ struct StateBinding::Impl {
         int64_t cells = 0, fitted = 0;                    // fitted: the cells its own arrays were last grown to
         uint64_t version = 0, used = 0;
         bool busy = false;
+        bool beside = false;                              // bound and not settled since (works_beside)
     };
+    std::map<uint64_t, uint64_t> left;                    // conversations that lost their seat so, with their state's stamp
 
     strata::core::ModelGeometry g;
     std::vector<StateStage> stages;
@@ -271,6 +274,12 @@ bool StateBinding::fit_window(const RowState& row, int64_t end, int& dev, const 
     return true;
 }
 
+int StateBinding::seat_of(uint64_t conv) const {
+    for (size_t i = 0; p_ && conv != 0 && i < p_->seats.size(); ++i)
+        if (p_->seats[i].conv == conv) return (int) i;
+    return -1;
+}
+void StateBinding::settled(int seat) { p_->seats[(size_t) seat].beside = false; }
 int StateBinding::seats() const { return p_ ? (int) p_->seats.size() : 0; }
 SessionState& StateBinding::session(size_t stage, int seat) const { return *p_->seats[(size_t) seat].ses[stage]; }
 uint64_t StateBinding::device_bytes(size_t stage) const { return p_->bytes[stage]; }
@@ -288,6 +297,8 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
     }
     Impl::Seat& s = m.seats[(size_t) i];
     const bool other = s.conv != row.conv;
+    if (other && s.conv != 0 && s.beside) m.left[s.conv] = s.stamp;
+    if (other) s.beside = false;
     s.conv = 0;   // (an error on the way leaves the seat to nobody)
     s.used = ++m.tick;
     bool moved = false;
@@ -295,6 +306,7 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
         s.at.clear();
         return false;
     }
+    if (!other && moved && s.beside) m.left[row.conv] = s.stamp;   // (its memory went elsewhere before settled())
     s.seq = (SeqState*) row.kv.parts[m.seq_part].host.base;
     if (s.seq == nullptr) {
         err = "the state part seq has no memory";
@@ -328,6 +340,15 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
                   ", its state stands at " + std::to_string(s.seq->bound == 0 ? 0 : s.seq->pos);
             return false;
         }
+        if (const auto it = m.left.find(row.conv); it != m.left.end()) {
+            const bool old = it->second == s.seq->stamp;
+            m.left.erase(it);
+            if (old) {
+                err = "conversation " + std::to_string(row.conv) + " lost its seat or moved before its state was settled";
+                s.seq->bound = 0;   // (no later call may take it for whole)
+                return false;
+            }
+        }
         m.stamps = std::max(m.stamps, s.seq->stamp);   // (one read back from disk)
         if (other || moved || s.stamp != s.seq->stamp) {   // set back, restored or moved since
             m.forget_pages(s);
@@ -342,9 +363,14 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
             u->rope_level = s.seq->rope_level;
         }
     }
+    out.cells = s.cells / m.g.idx_block * m.g.idx_block;
+    out.clear = row.pos == 0;
+    out.fresh = other || moved || s.stamp != s.seq->stamp;
+    if (row.pos == 0) m.left.erase(row.conv);
     s.stamp = s.seq->stamp;
     s.pos = row.pos;
     s.conv = row.conv;
+    s.beside = works_beside;
     if (moved || s.version == 0) s.version = ++m.versions;
     out.seat = i;
     out.stages = s.view;
