@@ -48,6 +48,14 @@
 
 namespace saguaro::sched {
 
+// (PLAN-read-beside-chunk-145) What one chunk of a read may take while somebody waits or answers (HostConfig::
+// read_wait_chunk): about kReadWaitChunkMs at the read's own measured rate (read_rate_), and kReadWaitUnmeasured-
+// TokensPerMs until it is measured - QFN's conservative default for the same rule (batch_read.hpp's
+// kBesideUnmeasuredTokensPerS, under the slowest rate the gate's hosts measured; 0.512 tokens per ms is 512 tok/s).
+// A family that declares read_turn_ms() sizes its chunks to that instead (HostConfig::beside_ms).
+inline constexpr double kReadWaitChunkMs = 1000.0;
+inline constexpr double kReadWaitUnmeasuredTokensPerMs = 0.512;
+
 struct HostConfig {
     int rows = 2;            // decode rows (the conversations decoded at once; SCHED-3's free rows)
     int max_draft = 0;       // drafts a row a step (0: off; capped by the drafter's max_drafts())
@@ -80,6 +88,12 @@ struct HostConfig {
     // say it can (Model::reads_yield: a read ends at a chunk boundary for a waiting request) and to read
     // together (Model::reads_together > 1).  Off until measured on a card.
     bool read_join = false;
+    // (PLAN-read-beside-chunk-145) A read's next chunk is sized by TIME while somebody waits or answers: about
+    // kReadWaitChunkMs at the read's own measured rate, never below the family's smallest good chunk (Model::
+    // read_chunk_least, else this loop's beside_least), and the whole chunk again when nobody is there - a prompt
+    // that arrives during a long read gets its first window after about a second instead of after the whole chunk
+    // (the P40's 3.94 s, ref/p40-ling-parallel2.txt).  A lone read keeps its whole chunk.  Off until measured.
+    bool read_wait_chunk = false;
     size_t keep_freed = (size_t) 1 << 30;   // so much memory chats gave up is kept beside steps before they land for it (quiet_memory.hpp)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)
@@ -365,6 +379,7 @@ private:
     bool open_with_root(Row& r);   // at position 0: a kept root copied in; true: another row reads it now, wait
     bool decoding() const;
     int64_t read_chunk() const;
+    int64_t read_wait_chunk() const;   // (PLAN-read-beside-chunk-145) ... while somebody waits or answers: ~a second of the read's own rate
     bool lone_read(const Row& r) const;   // r's read is all there is to do
     /// Fills the free lanes: each takes the free decoding chats that waited longest, an even share of all of them.
     bool start_groups();

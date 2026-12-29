@@ -1375,6 +1375,16 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     // (ling-step-144 step 2) the step profile's switch (Ling's, read by the engine at its load): the loop prints
     // one line per step beside the engine's and the family's, so one token's cost stands in three lines
     if (const char* v = std::getenv("SAGUARO_LING_STEP_PROFILE"); v && v[0] != '0') hc.profile_steps = true;
+    // (PLAN-read-beside-chunk-145) a read's next chunk is sized by TIME while somebody waits or answers: about a
+    // second at the read's own measured rate, never below the family's smallest good chunk, the whole chunk again
+    // when nobody is there - a prompt that arrives during a long read gets its first word after ~1 s, not after
+    // the whole chunk (the P40's 3.94 s); a lone read keeps its whole chunk.  Off until measured on a card.
+    if (const char* v = std::getenv("SAGUARO_HOST_READ_WAIT_CHUNK"); v && v[0] == '1') {
+        hc.read_wait_chunk = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_READ_WAIT_CHUNK is on: a read's next chunk is about a second of "
+                             "the read's own rate while somebody waits or answers (a queued prompt's first word comes "
+                             "after ~1 s, not after the whole chunk; a lone read keeps its whole chunk)\n");
+    }
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     // PLAN-session-cap-start-144: the folder's limit is checked once at the start, on the loop's first turn (after
     // es.ready below): files over --session-gib leave before the first request instead of at the next save.
