@@ -298,9 +298,9 @@ class PrepareBranchTest(unittest.TestCase):
 
     def test_a_family_without_a_module_is_refused_with_its_own_name(self):
         # (glm-host-pictures-server-144 item 2: the chain is the table by family name - a family that is not
-        #  in it is refused with its own name, never served by another family's module.  DeepSeek and Hy4 are
-        #  other jobs' until their modules land.)
-        for family in ("ds4", "hy4"):
+        #  in it is refused with its own name, never served by another family's module.  Hy4 is
+        #  another job's until its module lands.)
+        for family in ("hy4",):
             svc, _ = self.service(family=family)
             with self.assertRaises(ValueError) as cm:
                 self.prepare(svc, [{"type": "image_url", "image_url": {"url": data_url(448, 448)}}])

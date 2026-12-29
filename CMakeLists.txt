@@ -1678,9 +1678,11 @@ int main() {
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                           ${_maya_gpu_blas_target})
     # the DS4 family's Model on the model host (models/ds4/ds4_runtime.cpp), built with the engine it wraps; this
-    # program's own path never calls it (SAGUARO_HOST_DS4=ON links these objects into saguaro-model)
+    # program's own path never calls it (SAGUARO_HOST_DS4=ON links these objects into saguaro-model).  The seat
+    # adapter over the engine's vision tower (models/ds4/ds4_tower.cpp, ds4-pictures-144 unit 6) is pure CPU - the
+    # encode is the seated callback's - so it compiles here and into the family's CPU test below.
     set_source_files_properties(models/ds4/register.cpp PROPERTIES COMPILE_DEFINITIONS SAGUARO_HOST_DS4=1)
-    target_sources(maya-ds4 PRIVATE models/ds4/ds4_runtime.cpp models/ds4/register.cpp)
+    target_sources(maya-ds4 PRIVATE models/ds4/ds4_runtime.cpp models/ds4/ds4_tower.cpp models/ds4/register.cpp)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs: ds4_lt.cu)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
       target_link_libraries(maya-ds4 PRIVATE roc::hipblaslt)

@@ -65,7 +65,8 @@ struct Geometry {
     // scratch + vision
     int64_t scratch_bytes_per_slot = 0;  // per (row, token) slot's scratch estimate
     bool vision = false;                 // the pack carries a vision tower (vision.* keys / image_token_id)
-    int64_t vision_peak_bytes = 0;       // the tower's peak at its max input (D-031; unit 2 sizes it)
+    int64_t vision_peak_bytes = 0;       // the tower's peak at its max input (D-031; unit 6 sizes it: the engine's carve)
+    int64_t vision_host_bytes = 0;       // (unit 6) the tower's pinned weights: host RAM the load allocates (0: no tower)
     int vision_tokens_per_picture = 1;
 };
 
@@ -232,6 +233,13 @@ inline ModelSpec describe(const Geometry& g) {
         VisionSpec v;
         v.peak_bytes = (uint64_t) std::max<int64_t>(0, g.vision_peak_bytes);
         v.tokens_per_picture = g.vision_tokens_per_picture;
+        // (ds4-pictures-144 unit 6) the tower is the pack's own and it runs: the host serves it (picture_facts
+        // keeps the fact for an in-pack tower with no mmproj file) and its peak is a loan of the card's VRAM -
+        // the engine's room, lent per picture from the engine's own lenders (the prompt buffers, the expert slots,
+        // free memory) beside what the loop lent (pic_place's card_lend of this loan).
+        v.served = true;
+        v.on_card = true;
+        v.in_pack = true;
         s.vision = v;
     }
 
@@ -371,7 +379,9 @@ inline std::string to_json(const ModelSpec& s) {
     o << "  ]\n";
     if (s.vision)
         o << "  ,\"vision\": {\"peak_bytes\": " << s.vision->peak_bytes << ", \"tokens_per_picture\": "
-          << s.vision->tokens_per_picture << "}\n";
+          << s.vision->tokens_per_picture << ", \"served\": " << (s.vision->served ? "true" : "false")
+          << ", \"on_card\": " << (s.vision->on_card ? "true" : "false") << ", \"in_pack\": "
+          << (s.vision->in_pack ? "true" : "false") << "}\n";
     o << "}\n";
     return o.str();
 }

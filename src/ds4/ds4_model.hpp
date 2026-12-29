@@ -556,6 +556,12 @@ public:
     /// The pictures of the prompt about to be fed ({}: none): positions inside a span read its rows (and route with
     /// the image bias, and take no part in the Engram n-grams); the rest the embedding table's.
     void set_images(std::vector<Image> images);
+    /// (ds4-pictures-144 unit 6) The GPU memory one encode of the tower lays itself out in (VisionTower::room_bytes;
+    /// 0: no tower).  The plan books it as the pictures' loan (the same figure the family's describe declares); the
+    /// runtime says a difference at the load, by name.
+    size_t vision_room() const;
+    /// (ds4-pictures-144 unit 6) The card the tower is on, as this process numbers it (-1: no tower).
+    int vision_device() const;
 
     void save_profile() const;
     const Stats& stats() const;
