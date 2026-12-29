@@ -110,6 +110,10 @@ PLE_ROW_CACHE_GIB = (1 << 20) * 90 / (1 << 30)         # the engine's default --
 KV_RESIDENT_MIN = 4096                                 # the smallest resident K/V window a layout is laid out with
 SCALED_CONTEXT = 32768                                 # the context a scaled-down layout gets (QFN_CONTEXTS' smallest)
 MAX_GROUP = 4                                         # a layer split runs on up to four cards (the live configs)
+MAX_SPLIT = 16                                        # the cards the engine's layer split runs on in one process
+                                                      # (saguaro.py's MAX_GPUS, kMaxParts, the workspace tables -
+                                                      # many-cards-145): more than MAX_GROUP are planned but not
+                                                      # measured by us (the measured layout is 4x Tesla T4)
 SPLIT_CONTEXT = 262144                                # a split whose RAM cannot pin the YaRN reach's K/V: the
 #                                                     #  K/V's RAM is cheap, the cards do not notice - but a PC
 #                                                     #  that cannot pin a full context's stays at 256K
@@ -616,19 +620,21 @@ def split_args_out(args: list) -> list:
 
 def best_gpus(cards: list) -> list:
     """The cards the setup takes without being told: one big card alone (it caches its experts without a split
-    over the bus), else up to MAX_GROUP equal cards for a split - more cards, more experts in VRAM - else simply
+    over the bus), else up to MAX_SPLIT equal cards for a split - more cards, more experts in VRAM - else simply
     the largest one (one 16 GB card runs it).  [] for no cards.  v1.2.1-B: no size filter - a card below the
     comfortable 16 GB is the layout's "slow", not a refusal (unsupported() refuses only under the true
     minimum).  v1.2.1-B review finding 1: equal_group ranks by count, not size, so beside one comfortable card
     the "equal group" can be two tiny cards that cannot hold their own share of the split - when the group
     stands below its own card_min_gib and the largest card alone stands above its single-card minimum, the
-    single card is taken; a pair of tiny cards with nothing better keeps the split, which is what gets refused."""
+    single card is taken; a pair of tiny cards with nothing better keeps the split, which is what gets refused.
+    many-cards-145: up to MAX_SPLIT (the engine's reach) rather than MAX_GROUP - more than four are planned but
+    not measured by us."""
     have = sorted(cards, key=lambda g: (-round(float(g.get("vram_gb") or 0)), g.get("index", 0)))
     if not have:
         return []
     if float(have[0].get("vram_gb") or 0) >= 20.0 or len(have) == 1:
         return have[:1]
-    group = equal_group(have)
+    group = equal_group(have, MAX_SPLIT)
     if group and not _layout_runs(group) and _layout_runs(have[:1]):
         return have[:1]
     return group or have[:1]
@@ -679,8 +685,9 @@ def plan(cards: list, ram_gb: float, quant: str = "ud-q4_k_xl", cpu: dict | None
     handed in -
     best_gpus() picks those, plan() lays them out; nothing is read from the hardware (the CPU's socket/core counts
     come in as `cpu` - saguaro.py's qfn_cpu_info reads them from /sys)."""
-    why = ("Qwen3.8-Flash-Next on saguaro-qfn runs on one GPU, or up to " + str(MAX_GROUP) +
-           " equal ones splitting the layers: no cards were named") if not cards else unsupported(cards, ram_gb, quant)
+    why = ("Qwen3.8-Flash-Next on saguaro-qfn runs on one GPU, or up to " + str(MAX_SPLIT) +
+           " equal ones splitting the layers (more than " + str(MAX_GROUP) +
+           " are planned but not measured by us): no cards were named") if not cards else unsupported(cards, ram_gb, quant)
     # v1.2.1-B: between the minimum (unsupported) and the comfortable layout (comfortable) the setup scales the
     # layout down - drafting off, a smaller --kv-resident, a context that fits - says what it turned off and asks
     # for a loud confirmation; it does not refuse what can run.  v1.2.1-D: comfortable() now weighs in the quant,

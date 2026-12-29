@@ -41,6 +41,8 @@ from strata_control import drafting  # noqa: E402
 from strata_control import user_args  # noqa: E402
 from strata_control import gpu_roles  # noqa: E402
 from calibrate_driver import profile as machine_profile  # noqa: E402  (the machine tuning profile's reader, CFG-6)
+from config_values import MAX_GPUS  # noqa: E402  (the cards a layer split runs on: one figure for setup, server
+#                                                     and the engines' tables - many-cards-145 item 2)
 from serve import logit_bias as bias_api  # noqa: E402
 from serve.engine_stats import EngineLog, EngineStats  # noqa: E402
 from serve import logctx  # noqa: E402
@@ -4767,6 +4769,12 @@ def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value)."""
+    gpus = gpu_list(cfg)
+    if len(gpus) > MAX_GPUS:                       # (many-cards-145 item 2: a card over the engine's reach is
+        named = ", ".join(str(i) for i in gpus[MAX_GPUS:])   # refused by name, never mapped to card 0)
+        raise ValueError(f'the config names {len(gpus)} GPUs, but the engine runs a layer split over at most '
+                         f'{MAX_GPUS}: GPU {named} are past the limit and would not run - name at most '
+                         f'{MAX_GPUS} cards ("gpu" in the config, or --gpus at setup)')
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)

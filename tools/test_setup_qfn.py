@@ -2499,8 +2499,15 @@ class QfnGpus(unittest.TestCase):
             big = four + [{"index": 4, "name": "RTX A5000", "vram_gb": 24.0, "arch": "86"}]
             self.assertEqual([g["index"] for g in maya.choose_gpus(args(backend="cuda"), big, maya.QF.MIN_CC, "qfn")],
                              [4])                                           # (24 GB alone: no split over the bus)
-            self.assertIn("up to 4 GPUs", refusal(lambda: maya.choose_gpus(args(backend="cuda", gpus="0,1,2,3,4"),
-                                                                           big, maya.QF.MIN_CC, "qfn")))
+            # (many-cards-145: the split's reach is QF.MAX_SPLIT, 16 - five cards are within it now; past 16 the
+            #  refusal says more than four are planned but not measured by us)
+            self.assertEqual([g["index"] for g in maya.choose_gpus(args(backend="cuda", gpus="0,1,2,3,4"),
+                                                                    big, maya.QF.MIN_CC, "qfn")], [0, 1, 2, 3, 4])
+            wide = big + [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(5, 12)]
+            self.assertIn("up to 16 GPUs", refusal(lambda: maya.choose_gpus(
+                args(backend="cuda", gpus=",".join(str(i) for i in range(17))), wide, maya.QF.MIN_CC, "qfn")))
+            self.assertIn("planned but not measured by us", refusal(lambda: maya.choose_gpus(
+                args(backend="cuda", gpus=",".join(str(i) for i in range(17))), wide, maya.QF.MIN_CC, "qfn")))
 
     def test_two_p40s_keep_qfn_s_own_fit(self):
         """issue #4's box, for QFN itself: QFN's fit (best_gpus) takes one card of 20 GB or more alone - no split

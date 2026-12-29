@@ -597,8 +597,9 @@ NO_ENGINE = {
     # (no model is HIP-less since G11: saguaro-hy4 builds for HIP like DeepSeek's and MiniMax's engines, and it has
     #  run on one since: Maya-S IQ2_S on the RX 9070 XT, 17.3 tok/s writing / 445 reading - the model list's line
     #  says so; nothing here stops it; the four-equal-cards recommendation still waits on HY4_AMD_RECOMMENDED)
-    # (saguaro-qfn runs on NVIDIA too since T2: one card, or the layers split across up to four - families.qfn; the
-    #  live 4x Tesla T4 server's hand-made configs remain the reference for what the setup writes)
+    # (saguaro-qfn runs on NVIDIA too since T2: one card, or the layers split across up to QF.MAX_SPLIT (16) -
+    #  families.qfn; more than four are planned but not measured by us; the live 4x Tesla T4 server's hand-made
+    #  configs remain the reference for what the setup writes)
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
     # (Qwen4-35B-A3B: the same saguaro-qfn, which reads its sizes from the GGUF: set_up_qwen4_mac)
     # (Inkling 2 Mini: saguaro-ik2-metal, src/ik2/metal, once families.ik2.METAL_READY: set_up_ik2_metal)
@@ -1545,7 +1546,10 @@ def check_hip_pc(a, installed=False, text_only=True, family: str = "glm", gguf: 
         except ValueError:
             fail(f"--gpus takes GPU numbers as --check shows them, e.g. --gpus 0,1, not {a.gpus!r}")
         if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
-            fail("Saguaro's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3")
+            over = want[MAX_GPUS:] if len(want) > MAX_GPUS else []   # (the entries past the split's reach,
+            fail("Saguaro's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3"  #  named, not dropped
+                 + (f" - GPU {', '.join(str(i) for i in over)} are past the {MAX_GPUS} the split runs on"
+                    if over else ""))
         picked = [next((g for g in usable if g["index"] == i), None) for i in want]
         for i, g in zip(want, picked):
             if g is None:
@@ -2079,14 +2083,21 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
             fail(f"--gpus takes GPU numbers as nvidia-smi numbers them, e.g. --gpus 0,1, not {a.gpus!r}")
         if family == "ik2" and len(want) > 2:
             fail(f"{IK2_SHOWN} runs on one GPU or two: --gpu 0, or --gpus 0,1")
-        if family in ("qfn", "qwen4") and len(want) > QF.MAX_GROUP:
-            fail(f"{QFN_SHOWN} splits its layers across up to {QF.MAX_GROUP} GPUs (the measured layout: 4x Tesla T4): "
-                 "--gpus 0,1,2,3")
+        if family in ("qfn", "qwen4") and len(want) > QF.MAX_SPLIT:
+            over = want[QF.MAX_SPLIT:]                  # (the entries past the split's reach, named, not dropped -
+            fail(f"{QFN_SHOWN} splits its layers across up to {QF.MAX_SPLIT} GPUs - more than {QF.MAX_GROUP} are "  #  many-cards-145 item 2's word
+                 "planned but not measured by us (the measured layout: 4x Tesla T4)"
+                 + (f" - GPU {', '.join(str(i) for i in over)} are past the {QF.MAX_SPLIT} the split runs on"
+                    if over else "")
+                 + ": --gpus 0,1,2,3")
         if family == "ik2" and len(want) == 2:         # (the split: the larger card first - it holds the dense weights)
             want = sorted(want, key=lambda i: -float(byid.get(i, {}).get("vram_gb") or 0))
         if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
-            fail(f"Saguaro runs on one GPU or splits the model's layers across up to {MAX_GPUS}: --gpu 0, or "
-                 "--gpus 0,1,2,3 (each number once)")
+            over = want[MAX_GPUS:] if len(want) > MAX_GPUS else []   # (the entries past the split's reach,
+            fail(f"Saguaro runs on one GPU or splits the model's layers across up to {MAX_GPUS}: --gpu 0, or "  #  named, not dropped
+                 "--gpus 0,1,2,3 (each number once)"
+                 + (f" - GPU {', '.join(str(i) for i in over)} are past the {MAX_GPUS} the split runs on"
+                    if over else ""))
         for i in want:
             if i not in byid or int(byid[i]["arch"]) < min_cc:
                 fail(f"GPU {i} cannot be used" + ("" if i in byid else " (not found)"),
@@ -2167,8 +2178,9 @@ def choose_ik2_gpus(a, usable: list) -> list:
 
 def choose_qfn_gpus(a, usable: list) -> list:
     """Qwen3.8-Flash-Next's cards (NVIDIA): one card of 20 GB or more alone (no split over the bus), else up to
-    four equal ones taking the layers in turn (the more cards, the more experts in VRAM - the live server: 4x
-    Tesla T4), else the largest one; asked when the PC has both (families.qfn.best_gpus)."""
+    QF.MAX_SPLIT equal ones taking the layers in turn (the more cards, the more experts in VRAM - more than
+    QF.MAX_GROUP are planned but not measured by us; the measured layout: 4x Tesla T4, the live server), else the
+    largest one; asked when the PC has both (families.qfn.best_gpus)."""
     big = sorted(usable, key=lambda g: (-round(float(g.get("vram_gb") or 0)), g.get("index", 0)))
     best = QF.best_gpus(usable) or big[:1]             # (no size filter: a small card is the layout's "slow",
                                                        #  unsupported() refused only the ones that cannot run)
@@ -2178,25 +2190,28 @@ def choose_qfn_gpus(a, usable: list) -> list:
     rows = [(" + ".join(gpu_label(g) for g in o), "recommended" if i == 0 else None, QF.plan(o, mem_gb()[0])["said"])
             for i, o in enumerate(opts)]
     pick = choose("Which GPUs?", [f"{QFN_SHOWN} runs on one GPU, or splits its {QF.LAYERS} layers across up to "
-                                  f"{QF.MAX_GROUP} equal cards:"], rows, 0, a.yes or a.check)
+                                  f"{QF.MAX_SPLIT} equal cards (more than {QF.MAX_GROUP} are planned but not "
+                                  "measured by us):"], rows, 0, a.yes or a.check)
     return opts[pick]
 
 
 def choose_qwen4_gpus(a, usable: list) -> list:
     """Qwen4's cards (NVIDIA): the compiled engine splits the model's layers across every card it is given, up to
-    QF.MAX_GROUP, in proportion to each card's VRAM (Q4F.layer_split) - a box of matching ones never lost a card to
+    QF.MAX_SPLIT (more than QF.MAX_GROUP are planned but not measured by us; the measured layout: 4x Tesla T4), in
+    proportion to each card's VRAM (Q4F.layer_split) - a box of matching ones never lost a card to
     more of them (measured on 4x Tesla T4).  The picker takes every suitable card up to the split's reach, the best
     first (Q4F.card_rank), and offers the best card alone as the other choice; asked when the PC has more than one,
     the whole set recommended - the choice --yes takes too (issue #4: Qwen4's cards were picked by QFN's fit, whose
     one-big-card-of-20-GB rule left a 2x Tesla P40 box on GPU 0 alone while --gpus 0,1 split it)."""
-    best = Q4F.best_cards(usable, QF.MAX_GROUP)
+    best = Q4F.best_cards(usable, QF.MAX_SPLIT)
     if len(usable) == 1:
         return best
     opts = [best, best[:1]]
     rows = [(" + ".join(gpu_label(g) for g in o), "recommended" if i == 0 else None, None)
             for i, o in enumerate(opts)]
     pick = choose("Which GPUs?", [f"{QWEN4_SHOWN} runs on one GPU, or splits its layers across up to "
-                                  f"{QF.MAX_GROUP} cards, each its share of the layers by its VRAM (the more cards, the "
+                                  f"{QF.MAX_SPLIT} cards - more than {QF.MAX_GROUP} are planned but not measured "
+                                  "by us - each its share of the layers by its VRAM (the more cards, the "
                                   "more experts in VRAM):"],
                   rows, 0, a.yes or a.check)
     return opts[pick]
@@ -14743,8 +14758,9 @@ def qfn_dir(a, models: Path, quant: str) -> Path:
 
 
 def set_up_qfn(a, prev: dict) -> Path | None:
-    """Qwen3.8-Flash-Next on saguaro-qfn, steps 1-9: the PC (AMD: one RDNA GPU; NVIDIA: one card, or up to four
-    equal ones taking the layers in turn - families.qfn; v1.2.1-B: refused only where it cannot run at all, and a PC
+    """Qwen3.8-Flash-Next on saguaro-qfn, steps 1-9: the PC (AMD: one RDNA GPU; NVIDIA: one card, or up to
+    QF.MAX_SPLIT equal ones taking the layers in turn - families.qfn; more than four are planned but not measured
+    by us; v1.2.1-B: refused only where it cannot run at all, and a PC
     between the true minimum and the measured layout gets the scaled-down layout with a loud warning and a
     confirmation), the quant and the context, the engine (<build>/qfn/saguaro-qfn), the files (pinned,
     sha256-checked; --gguf-dir: yours, in place), the pack, the picture tower, the MTP draft layer, the config.
@@ -15558,7 +15574,8 @@ def qwen4_dir(a, models: Path, m: str, q: str) -> Path:
 
 
 def set_up_qwen4(a, prev: dict) -> Path | None:
-    """A Qwen4 model on saguaro-qfn, steps 1-9: the PC (NVIDIA up to four cards, or one AMD GPU; no Mac), the model,
+    """A Qwen4 model on saguaro-qfn, steps 1-9: the PC (NVIDIA up to QF.MAX_SPLIT cards - more than four are
+    planned but not measured by us - or one AMD GPU; no Mac), the model,
     quant and context, the engine, the files (made by tools/qwen4_dayone.py when missing), the pack, the config."""
     inst = prev.get("installer") or {}
     keep_config_gpus(a, prev)                          # (a setup again: the cards the config ran on, unless told)

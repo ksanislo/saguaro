@@ -3927,6 +3927,8 @@ gpu_list = CV.gpu_list                               # (the config's "gpu" as a 
 def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
+    CV.check_gpu_cap(cfg)   # (many-cards-145 item 2: a config naming more cards than the engines run is refused
+                            # by name, never mapped to card 0)
     args = list(cfg["args"])
     # (saguaro-ik2 deals its layers itself, --gpus, and so does saguaro-ling: both stop at a flag they do not know)
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and maya_quants.family_of(cfg) not in ("ik2", "ling"):

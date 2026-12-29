@@ -168,8 +168,8 @@ class Fit(unittest.TestCase):
             self.assertTrue(F.fit("next", "q4_k_m", [15.0] * 2, 64)["runs"])
             self.assertTrue(F.fit("next", "q6_k", [24.0], 32)["runs"])       # (a Tesla P40)
             self.assertFalse(F.fit("next", "q8_0", [15.0] * 2, 64)["runs"])
-            self.assertEqual(F.max_cards("next"), F.MAX_GROUP)
-        self.assertEqual(F.max_cards("35b-a3b"), F.MAX_GROUP)          # (the compiled MoE splits too)
+            self.assertEqual(F.max_cards("next"), F.MAX_SPLIT)
+        self.assertEqual(F.max_cards("35b-a3b"), F.MAX_SPLIT)          # (the compiled MoE splits too)
 
     def test_print_path(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1132,8 +1132,8 @@ class Qwen4Gpus(unittest.TestCase):
     or more) alone - "no split over the bus" - which left a 2x Tesla P40 box on GPU 0 under --yes while --gpus 0,1
     split it.  The compiled engine splits its layers across every card it is given (measured on 4x
     Tesla T4: more cards never lost), so choose_qwen4_gpus takes every suitable card up to the split's reach
-    (QF.MAX_GROUP), best first, and offers the best card alone as the other choice.  --yes takes the recommended
-    one - the same the interactive default shows."""
+    (QF.MAX_SPLIT, 16 - more than QF.MAX_GROUP are planned but not measured by us), best first, and offers the best
+    card alone as the other choice.  --yes takes the recommended one - the same the interactive default shows."""
 
     P40 = [{"index": i, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"} for i in range(2)]
     T4 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(4)]
@@ -1151,10 +1151,12 @@ class Qwen4Gpus(unittest.TestCase):
     def test_four_t4s_all_together(self):
         self.assertEqual(self.pick(self.T4), [0, 1, 2, 3])
 
-    def test_more_cards_than_the_split_caps_at_max_group(self):
-        """Six cards: the split's reach is QF.MAX_GROUP (4), the best four by card_rank (ties keep the PC's order)."""
-        self.assertEqual(self.pick(self.T4_6), [0, 1, 2, 3])
-        self.assertEqual(maya.QF.MAX_GROUP, 4)
+    def test_six_cards_all_take_the_split(self):
+        """Six cards (many-cards-145): the split's reach is QF.MAX_SPLIT (16, the engine's - more than MAX_GROUP
+        are planned but not measured by us), so all six are taken, best first (ties keep the PC's order)."""
+        self.assertEqual(self.pick(self.T4_6), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(maya.QF.MAX_GROUP, 4)          # (the measured layout stays four)
+        self.assertEqual(maya.QF.MAX_SPLIT, 16)
 
     def test_mixed_cards_take_every_suitable_one_best_first(self):
         """Mixed cards: the picker proposes all of them, best first (Q4F.card_rank: VRAM, then compute capability);
@@ -1183,11 +1185,14 @@ class Qwen4Gpus(unittest.TestCase):
         self.assertEqual(seen[0]["options"][1][1], None)                   # (the best card alone: not recommended)
 
     def test_named_gpus_still_win(self):
-        """--gpus / --gpu name the cards themselves, past the picker (as before)."""
+        """--gpus / --gpu name the cards themselves, past the picker (as before).  Five cards (past the old cap
+        of four) are now within the split's reach (QF.MAX_SPLIT, 16 - many-cards-145); past 16 still refused."""
         self.assertEqual(self.pick(self.P40, gpus="1,0"), [1, 0])
         self.assertEqual(self.pick(self.P40, gpu=1), [1])
-        with self.assertRaises(SystemExit):                                # (past the split's reach)
-            self.pick(self.T4_6, gpus="0,1,2,3,4")
+        self.assertEqual(self.pick(self.T4_6, gpus="0,1,2,3,4"), [0, 1, 2, 3, 4])
+        t4_17 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(17)]
+        with self.assertRaises(SystemExit):                                # (past the split's reach of 16)
+            self.pick(t4_17, gpus=",".join(str(i) for i in range(17)))
 
     def test_the_rerun_keeps_the_install_gpu_set(self):
         """plan qfn-ram-tier-overcommit part 3: a --yes re-run keeps the install's own GPU set - any size - unless
