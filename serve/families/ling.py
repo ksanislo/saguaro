@@ -1,9 +1,8 @@
 """serve/families/ling.py - a saguaro-ling config served by the shared model host (saguaro-model) instead.
 
-One switch, SAGUARO_LING_HOST (in the config's "env", or in the shell): not set, saguaro-ling serves - the plan's
-default until the card tests pass (DEFAULT_HOST below is the one constant that flips it, to the model host where
-this install's saguaro-model carries the Ling family, as SAGUARO_QFN_HOST's unset switch does); 0: saguaro-ling;
-1: the model host or no start.  On a Mac or Windows saguaro-ling serves unless asked.  to_host() gives the
+One switch, SAGUARO_LING_HOST (in the config's "env", or in the shell): not set, the model host serves on one or two
+NVIDIA cards where this install's saguaro-model carries the Ling family, as SAGUARO_QFN_HOST's unset switch does, and
+saguaro-ling elsewhere (AMD, more cards, a Mac, Windows); 0: saguaro-ling; 1: the model host or no start.  to_host() gives the
 model-host config that serve/model_host.py starts, from the same file saguaro-ling is started from: every engine
 option the config makes is either the host's (a key of the model-host config), the engine's own (an environment
 variable ling::Model reads wherever it runs: LING_CAL_FILE, LING_PROFILE), the host's own way (the host plans it -
@@ -23,9 +22,9 @@ import sys
 from pathlib import Path
 
 SWITCH = "SAGUARO_LING_HOST"
-DEFAULT_HOST = False        # (PLAN-ling-server-144 step 1, the one constant: True serves a Ling config on the model
-                            #  host by default where this install's saguaro-model carries the family; False - until
-                            #  the card tests pass - keeps saguaro-ling the default)
+DEFAULT_HOST = True         # (1.4.4: False would keep saguaro-ling the default everywhere)
+HOST_CARDS = 2              # (measured on a T4, a pair of T4s and a P40; an RX 9070 XT writes at 36 to 59 tokens/s on
+                            #  the host where saguaro-ling writes at 75, so AMD stays there until that is fixed)
 DRAFT_MAX = 3               # (kWindow - 1: models/ling/ling_spec.hpp:44's window holds kWindow = 4 tokens a step, so
                             #  a row drafts at most 3; the host's scheduler caps cfg_.max_draft at the drafter's own
                             #  most - LingDrafter's is kWindow - 1 - and the plan books 1 + draft cells a row)
@@ -129,8 +128,11 @@ def wanted(cfg: dict) -> bool:
     if v:
         return v == "1"
     if not DEFAULT_HOST:
-        return False                       # (the plan: the default stays saguaro-ling until the card tests pass)
-    if sys.platform == "win32" or cfg.get("backend", "cuda") not in ("cuda", "hip"):
+        return False
+    if sys.platform == "win32" or cfg.get("backend", "cuda") != "cuda":
+        return False
+    cards = cfg.get("gpu")
+    if isinstance(cards, (list, tuple)) and len(cards) > HOST_CARDS:
         return False
     try:
         return carries_ling(host_exe(cfg))

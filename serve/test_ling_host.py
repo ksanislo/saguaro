@@ -302,17 +302,18 @@ class LingHostDrafting(unittest.TestCase):
 
 
 class LingHostSwitch(unittest.TestCase):
-    def test_the_default_stays_saguaro_ling(self):
-        """(PLAN-ling-server-144 step 1: the default stays saguaro-ling until the card tests pass.)"""
-        self.assertFalse(ling.DEFAULT_HOST)
-        cfg = config()
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(ling.SWITCH, None)
-            cfg.pop("env", None)
-            self.assertFalse(ling.wanted(cfg))
-            out, why = ling.served(cfg, cfg["args"])
-        self.assertIs(out, cfg)
-        self.assertEqual(why, "")
+    def test_the_default_is_the_host_on_one_or_two_nvidia_cards(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "saguaro-ling").write_bytes(b"x")
+        (d / "saguaro-model").write_bytes(b"x " + ling.CARRIES)
+        env = {k: v for k, v in os.environ.items() if k != ling.SWITCH}
+        for backend, cards, system, want in (("cuda", [0], "linux", True), ("cuda", 0, "linux", True), ("cuda", [0, 1], "linux", True),
+                                             ("cuda", [0, 1, 2, 3], "linux", False), ("hip", [0], "linux", False), ("cuda", [0], "win32", False)):
+            cfg = {"exe": str(d / "saguaro-ling"), "backend": backend, "gpu": cards, "args": list(ARGS), "installer": {"family": "ling"}}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "platform", system):
+                self.assertEqual(ling.wanted(cfg), want, (backend, cards, system))
+                self.assertTrue(ling.wanted(dict(cfg, env={ling.SWITCH: "1"})))
+                self.assertFalse(ling.wanted(dict(cfg, env={ling.SWITCH: "0"})))
 
     def test_the_switch_in_the_config_or_the_shell(self):
         cfg = config(env={ling.SWITCH: "1"})
