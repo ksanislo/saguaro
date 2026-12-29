@@ -88,8 +88,10 @@ SLOW_FIRST = ("test_rename_upstream", "card_tests.test_port_batch", "test_page_c
 #  TMPDIR whether the parent ran discovery or not).  The fix is the worker temp dirs moving to the system temp
 #  (run_parallel below: 34 chars, 28 under the cap at any checkout depth, the serial path's own precedent); the
 #  module shares the machine again.)
-# (test_setup_preview compares the whole install tree before and after: another module's build files would show in it)
-ALONE_MODULES = ("test_setup_preview",)
+# (test_setup_preview was on it while it compared the whole install tree before and after - another module's build
+#  files would show in it.  PLAN-small-leftovers-144 item 1: it now copies the install it walks into its own
+#  temporary folder and runs there, reading and writing nothing of this tree, so it shares the machine again.)
+ALONE_MODULES = ()
 
 
 def venv_python() -> str:
