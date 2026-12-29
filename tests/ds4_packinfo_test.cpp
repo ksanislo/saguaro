@@ -1,8 +1,10 @@
 // maya-ds4 --pack-info (src/ds4/ds4_packinfo.cpp) on small packs written here: a healthy GGUF-style pack and an EXL3
-// one load (0, every file there); a pack whose model_dir is gone, or whose file is short, is a dead pack (2); a type no
-// kernel takes stops it (2); a drafter its metadata leaves unloaded (dspark_block_size 0) and an expert profile of
-// another size are warned about; the profile's most-routed experts are counted; no ds4.txt is not a pack (1).  The
-// kernels' types come from a stand-in KernelTypes (the engine asks its own).  Host code only, no GPU.
+// one load (0, every file there); a pack whose model_dir is gone, or whose file is short, is a dead pack (2); a model
+// folder moved - its shard beside the pack, where the load's own lookup (include/saguaro/core/pack_model_dir.hpp)
+// takes it - loads (0); a type no kernel takes stops it (2); a drafter its metadata leaves unloaded (dspark_block_size
+// 0) and an expert profile of another size are warned about; the profile's most-routed experts are counted; no ds4.txt
+// is not a pack (1).  The kernels' types come from a stand-in KernelTypes (the engine asks its own).  Host code only,
+// no GPU.
 #include "../src/ds4/ds4_packinfo.hpp"
 
 #include <cstdint>
@@ -194,6 +196,22 @@ int main() {
         expect(rc == 2, "model_dir gone: 2\n" + out);
         expect(has(out, "DEAD PACK") && has(out, "is not there") && has(out, "1 of the 1 files it lists are missing"),
                "model_dir gone: called a dead pack\n" + out);
+    }
+    {   // the model folder moved: its shard sits beside the pack, where the load's own lookup takes it
+        // (include/saguaro/core/pack_model_dir.hpp) - so it is not missing and the pack still loads
+        Pack p(base / "i");
+        p.standard();
+        p.write();
+        fs::rename(p.root / "model" / "w.bin", p.root / "w.bin");
+        fs::remove_all(p.root / "model");
+        const int rc = run(p, out);
+        expect(rc == 0, "a moved model folder: 0\n" + out);
+        expect(has(out, "files: 1, 1 of them beside the pack, all there and long enough"),
+               "a moved model folder: the shard counted beside the pack\n" + out);
+        expect(has(out, "WARNING:") && has(out, "beside the pack"),
+               "a moved model folder: said where the file was taken from\n" + out);
+        expect(!has(out, "DEAD PACK") && !has(out, "MISSING") && !has(out, "cannot load"),
+               "a moved model folder: not a dead pack\n" + out);
     }
     {   // the weights' file shorter than its tensors
         Pack p(base / "c");
