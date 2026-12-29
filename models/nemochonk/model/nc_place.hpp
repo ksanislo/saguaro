@@ -642,7 +642,7 @@ inline std::string place_tp(const NcCosts& c, const ex::Plan& plan, const ex::To
     for (const auto& g : groups)
         for (int d : g) {
             const ex::DeviceFact* f = fact(d);
-            cards.push_back(NcCard{d, f ? f->numa_node : -1, f ? f->vram_bytes : 0});
+            cards.push_back(NcCard{d, f ? f->numa_node : -1, f ? ex::plan_room_bytes(*f) : 0});
         }
     if (!o.rooms.empty()) {
         if (o.rooms.size() != cards.size())
@@ -757,7 +757,7 @@ inline std::string place(const NcCosts& c, const ex::Plan& plan, const ex::Topol
     for (const ex::StagePlan& st : plan.stages) {
         for (int d : st.devs) {
             const ex::DeviceFact* f = fact(d);
-            cards.push_back(NcCard{d, f ? f->numa_node : -1, f ? f->vram_bytes : 0});
+            cards.push_back(NcCard{d, f ? f->numa_node : -1, f ? ex::plan_room_bytes(*f) : 0});
             if (peer_tier) break;
         }
     }
@@ -1008,7 +1008,7 @@ inline void ep_parts(const NcCosts& c, const ex::TopologyFacts& topo, const std:
             if ((size_t) at < balance.size()) o += (double) balance[(size_t) at];
         }
         for (const ex::DeviceFact& d : topo.devices)
-            if (d.id == st.dev) o -= (double) d.vram_bytes;
+            if (d.id == st.dev) o -= (double) ex::plan_room_bytes(d);   // (split-free-room-145: the free room)
         return o;
     };
     for (int s = 0; s + 1 < p->n(); s += 2) {

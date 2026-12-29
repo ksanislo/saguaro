@@ -421,8 +421,11 @@ inline bool split_cuts(const sm::ModelConfig& cfg, int64_t n_layers, std::vector
     }
     double total = 0, at = 0;
     std::vector<double> room(n, 1.0);
+    // (split-free-room-145 step 1, REPORT-int-review4-144's L1) The split prices each card at its measured free
+    // room when known, else its total (exec::plan_room_bytes) - the fixed layout above still wins, and equal
+    // free room keeps exactly today's split.
     if (cfg.topology.devices.size() == n)
-        for (size_t i = 0; i < n; ++i) room[i] = std::max(1.0, (double) cfg.topology.devices[i].vram_bytes);
+        for (size_t i = 0; i < n; ++i) room[i] = std::max(1.0, (double) exec::plan_room_bytes(cfg.topology.devices[i]));
     for (const double r : room) total += r;
     for (size_t i = 0; i + 1 < n; ++i) {
         at += room[i];
