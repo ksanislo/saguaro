@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -148,11 +149,17 @@ def copy_lines(stream, log: StampedLog) -> None:
 
 
 def copy_bytes(stream, log) -> None:
-    """A thread: a binary stream's chunks into a log (the model host's stderr, which has no lines of its own to read).
-    The same rule as copy_lines: never stops while the child runs; a closed log only drops the bytes."""
-    for chunk in iter(lambda: stream.read(65536), b""):
+    """A thread: a binary stream's lines into a log - the model host's stderr, the binary twin of copy_lines above
+    (its lines are the "saguaro-model: ..." the crash page reads back).  The same rule: never stops reading while the
+    child runs (a full pipe would stop it); a closed log only drops the bytes.  Lines, not raw chunks: a 64 KiB chunk
+    can end mid-line and the server's tee - a second writer on the same handle - can land between the chunks and
+    split the line in the log (REVIEW-RESULT-log-size-145 finding 5).  The host's pipe is raw (it runs with bufsize=0)
+    and a raw FileIO's readline is a syscall per byte, so the stream is buffered here for readline's sake."""
+    reader = stream if isinstance(stream, io.BufferedReader) else io.BufferedReader(stream)
+    for line in iter(reader.readline, b""):
         try:
-            log.write(chunk)
+            log.write(line)
+            log.flush()
         except (OSError, ValueError):
             pass
 
