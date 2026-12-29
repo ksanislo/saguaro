@@ -184,6 +184,7 @@ NcModel::~NcModel() {   // the ops' scratch, the MoE arenas and the pair split's
             dev::free_pinned(s.pin);
         }
     for (void* e : pass_ev_) dev::event_free(e);
+    dev::event_free(landed_ev_);
     if (const char* p = std::getenv("NEMOCHONK_SAVE_PROFILE"); p && *p && experts_) {
         experts_->save_profile(p);
         if (dev::switches().count_use) {
@@ -2594,6 +2595,14 @@ int NcModel::read_pass() const {
             return (int) moe::kPickRows;
     return step;
 }
+// The host reads the logits and the chat's state on streams of its own, which wait for nothing here: a call returns with
+// its last work done.  (On the head's card, where a pass ends; the cards before it were waited for by the hand-offs.)
+void NcModel::landed() {
+    if (!landed_ev_) landed_ev_ = dev::event_new(dev::current_device());
+    dev::event_record(landed_ev_);
+    dev::event_host_wait(landed_ev_);
+}
+
 sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) {
     if (!bound_) return sm::Status::fail("nemochonk: prefill before bind");
     if (chunk.empty()) return {};
@@ -2630,10 +2639,9 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
             // call ends at a pass's end, never inside one; at least one pass has run by here, so done is never 0.
             if (done + (size_t) n < chunk.size() &&
                 ((stop_flag_ && stop_flag_->load()) || (ctx.yield && ctx.yield->load(std::memory_order_relaxed))))
-                return sm::Status{true, "", true, (int64_t) (done + (size_t) n)};
+                return landed(), sm::Status{true, "", true, (int64_t) (done + (size_t) n)};
         }
-        // beside chats that decode the host sizes the next chunk by this call's time: the passes end within it
-        if (std::exchange(stepped_, false)) dev::event_host_wait(pass_ev_[(passes_ - 1) % kReadPasses]);
+        landed();
         return {};
     } catch (const std::exception& e) {
         return sm::Status::fail(std::string("nemochonk prefill: ") + e.what());
@@ -2723,7 +2731,6 @@ sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
     if (R <= 0 || w <= 0) return sm::Status::fail("nemochonk: an empty step shape");
     if ((int) step.rows.size() != R || step.tokens.size() != (size_t) R * w)
         return sm::Status::fail("nemochonk: the step's rows / tokens do not match its shape");
-    stepped_ = true;
     struct InStep {   // the picks from here on are a step's
         bool* p;
         ~InStep() {
@@ -2784,6 +2791,7 @@ sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
             if (graph_cache_.run(key, nullptr, body, err)) return {};
         }
         body();
+        landed();
         return {};
     } catch (const std::exception& e) {
         return sm::Status::fail(std::string("nemochonk decode: ") + e.what());

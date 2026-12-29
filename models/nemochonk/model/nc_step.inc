@@ -496,7 +496,6 @@ sm::Status NcModel::begin(int lane, const sm::Step& step, sm::StepOut& out) {
         (layout_.windows && w > layout_.max_window))
         return decode(step, out);   // (names what is wrong)
     try {
-        stepped_ = true;
         step_tails();
         stage_scratch(&step.scratch);
         std::vector<Row> rows((size_t) R);

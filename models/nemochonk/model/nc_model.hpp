@@ -314,6 +314,7 @@ private:
     void step_head(int lane, std::vector<Row>& rows, const int32_t* tokens, int R, int w, float* logits);
     void step_launch(int lane, int group);
     void step_tails();
+    void landed();
     void step_group(int g, int R, int w, float* logits);
     void step_gdp(int blk, const float* cur, float* y, int R, int w);
     void step_attn(int blk, const float* cur, float* y, int R, int w);
@@ -360,7 +361,7 @@ private:
     // a read's passes under way (the next one starts on the first cards while the last cards finish the one before)
     static constexpr int kReadPasses = 2;
     void* pass_ev_[kReadPasses] = {};
-    bool stepped_ = false;   // a step ran since the last read
+    void* landed_ev_ = nullptr;
     std::atomic<int64_t> passes_{0};
     dev::Buf argmax_d_;   // the drafter's pick on its card
     std::vector<dev::Buf> gdp_o_;   // N2's replay readout seats, one per card (replay_o)
