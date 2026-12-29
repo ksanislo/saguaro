@@ -158,6 +158,18 @@ struct HostConfig {
     // fails) and the check runs at the first turn, as before.
     // host_main sets it; the loops of the tests leave it off (a Rig's folder is its own business).
     bool start_room = false;
+    // PLAN-adopt-room2-144 (ref/REPORT-int-review5-144 finding S2-3): the in_moves_ wait above cannot fire on the
+    // start-up path it names - the server sends adopt_strays' conv_in only after it has read the host's ready, so
+    // the loop's first turn always found in_moves_ empty and the check shed the file the hand-over was bringing
+    // (the adoption then fails "take in: ..." and the chat is lost).  The check now also waits this long from the
+    // loop's start: the server's hand-overs land within that window (milliseconds after ready for one engine, the
+    // case S2-3 names), so no order is left in which the check runs before them.  A quiet minute, the plan's
+    // option B - no wire change, because the handshake's schema_hash (sha256 of wire/schema.toml, refused on a
+    // mismatch) must not move: a new frame would break an old server with a new host and the other way round.  So
+    // the server says nothing new and the window is the wait; an old server and a new host, and the other way
+    // round, behave the same.  host_main leaves the 60 s; the test loops shorten it (a Rig's folder is its own
+    // business, and 60 s would outlast their first turn).
+    double start_room_wait_s = 60.0;
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by
