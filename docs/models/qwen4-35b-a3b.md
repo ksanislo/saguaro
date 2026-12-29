@@ -77,7 +77,7 @@ pinned K/V inside the RAM the CPU's experts, the n-gram table and 8 GB leave: 1M
 
 ## Several cards
 
-On NVIDIA, the layers split over up to four cards, in proportion to each card's VRAM - the last card, which runs the
+On NVIDIA, the layers split over up to 16 cards (more than four are not measured), in proportion to each card's VRAM - the last card, which runs the
 output head, takes fewer. On mixed cards the setup takes the fewest that hold the model's experts. A split runs
 several conversations at once, pipelined through the cards. Tesla T4s: lock their clocks for any layer split
 (`sudo nvidia-smi -lgc 1590,1590`, undo `-rgc`) - the setup says so. What to set and what to expect:

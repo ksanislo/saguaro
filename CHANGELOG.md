@@ -47,6 +47,11 @@ What changes for whom:
   - MiniMax-M3.1-Flash: the CPU lane, pictures through the pack's own vision tower, and on several cards its stages
     run at once, on by default. The drafters, tensor parallel and the measuring modes are refused by name.
 
+- **More than four cards for the two Qwens.** The setup laid Qwen4 and Qwen3.8-Flash-Next over four NVIDIA cards at
+  most; it now takes up to 16, as the engine does. More than four are planned, not measured by us: reports are welcome.
+  Two work buffers (the Qwens' and NemoChonk's prompt reads) had room for eight cards, and a ninth shared the first
+  card's; they have room for 16, and a card past a limit is refused by name.
+
 Four new settings for Pascal cards (compute capability 6.x; only the Tesla P40 is measured), all off by default
 and bit for bit the same results, thanks to Bg983HjPD992:
 
