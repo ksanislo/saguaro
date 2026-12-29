@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.mcp import McpCancelled, McpHub, StdioTransport, hub_from_config  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, run_with_mcp, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = str(ROOT / "serve" / "mcp_fake_server.py")
@@ -522,7 +522,9 @@ class ToolLoop(unittest.TestCase):
         self.assertNotIn('"call"', Path(self.log.name).read_text())
 
     def test_stop_during_a_tool(self):
-        """Closing the connection while a slow tool runs stops the tool (notifications/cancelled) and the loop."""
+        """Closing the connection while a slow tool runs stops the tool (notifications/cancelled) and the loop.
+        (The skipped result the server then closes the turn's call with goes to the closed stream, so this test
+        cannot see it - test_a_cancelled_turns_skipped_call_keeps_not_run pins that text on run_with_mcp itself.)"""
         self.start(call_script("fake__sleep", seconds=8), "</think>\n\nnever")
         body = {"messages": [{"role": "user", "content": "x"}], "stream": True, "strata_mcp": True}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
@@ -543,6 +545,42 @@ class ToolLoop(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(len(self.engine.prompts), 1)                # no second round
         self.assertFalse(self.svc.status["busy"])
+
+    def test_a_cancelled_turns_skipped_call_keeps_not_run(self):
+        """(#71's pin, the half test_stop_during_a_tool cannot see: its client is gone before the server closes
+        the turn's call, so the skipped result lands on the closed stream.  Here the cancel lands while the
+        answer is still read - the call is parsed - and run_with_mcp's own yields are watched, so the cancelled
+        turn's skipped call is seen closed with "not run", never the cap's.)"""
+        self.start(call_script("fake__echo", text="hello"), "</think>\n\nnever")
+        cancel = threading.Event()
+        real_run = self.svc.run
+
+        def run(*a, **k):
+            for item in real_run(*a, **k):
+                yield item
+                if item[0] == "event" and getattr(item[1], "kind", "") == "tool_call":
+                    cancel.set()                          # the client went away: the call is parsed, the answer cut
+
+        self.svc.run = run
+        req = {"messages": [{"role": "user", "content": "check it"}], "stream": True, "strata_mcp": True}
+        messages = req["messages"]
+        tools = self.hub.template_tools()                 # (the request's tools: the hub's, as the handler builds them)
+        kw = {}
+        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, 0, cancel=cancel,
+                                                  guard=self.svc._loop_guard_on(req))
+        try:
+            got = list(run_with_mcp(self.svc, self.hub, messages, tools, kw, ids, thinking, max_new, 0, req,
+                                    cancel, {t["name"] for t in tools}))
+        finally:
+            self.svc.run = real_run
+        mcp = [x for kind, x in got if kind == "mcp"]
+        self.assertEqual([m["event"] for m in mcp], ["start", "result"])
+        self.assertEqual(mcp[-1]["id"], mcp[0]["id"])                    # the call the turn announced is the one closed
+        self.assertTrue(mcp[-1].get("skipped"))
+        self.assertEqual(mcp[-1]["text"], "not run")                     # (#71: a cancelled turn is not the cap's)
+        self.assertFalse(any("Tool-round limit" in str(x) for _, x in got))
+        self.assertEqual(got[-1][0], "done")                             # (the turn ends, cleanly)
+        self.assertEqual(len(self.engine.prompts), 1)                    # (and no second round runs)
 
     def test_only_from_the_app_s_own_page(self):
         self.start("</think>\n\nhi")
