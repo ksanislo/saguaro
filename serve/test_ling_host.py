@@ -313,7 +313,7 @@ class LingHostSwitch(unittest.TestCase):
         (d / "saguaro-model").write_bytes(b"x " + ling.CARRIES)
         env = {k: v for k, v in os.environ.items() if k != ling.SWITCH}
         for backend, cards, system, want in (("cuda", [0], "linux", True), ("cuda", 0, "linux", True), ("cuda", [0, 1], "linux", True),
-                                             ("cuda", [0, 1, 2, 3], "linux", False), ("hip", [0], "linux", False), ("cuda", [0], "win32", False)):
+                                             ("cuda", [0, 1, 2, 3], "linux", False), ("cuda", "0,1", "linux", True), ("cuda", "0,1,2", "linux", False), ("hip", [0], "linux", False), ("cuda", [0], "win32", False)):
             cfg = {"exe": str(d / "saguaro-ling"), "backend": backend, "gpu": cards, "args": list(ARGS), "installer": {"family": "ling"}}
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "platform", system):
                 self.assertEqual(ling.wanted(cfg), want, (backend, cards, system))

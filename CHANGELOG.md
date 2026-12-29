@@ -68,8 +68,9 @@ and bit for bit the same results, thanks to Bg983HjPD992:
 Each of these, with `prefill_mmq_skip`, `sm61_dense_mmq` and `sm61_dense_mmq_skip` and `--vram-elastic`, now says at
 the load what it took or why it did not - `ACTIVE` or the reason - when it is on, and is silent when off.
 
-Four switches, all off until measured:
+Switches, all off until measured:
 
+- `SAGUARO_HOST_READ_WAIT_CHUNK`: a long read takes short chunks while another chat waits, not only while one writes.
 - `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
   as `saguaro-qfn` feeds waiting reads with the running ones.
 - `SAGUARO_HOST_POINTS`: Glimmer and NemoChonk declare a restore point every 16,384 tokens of a read, as Qwen's

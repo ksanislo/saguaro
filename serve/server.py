@@ -13432,7 +13432,7 @@ def main() -> int:
     #  the default until its card tests pass (the family's DEFAULT_HOST flips it); a layout the host does not run
     #  yet falls back to the old engine with one log line, unless the family's switch asks for the host.)
     for host_fam in (ik2_host, ling_host, glm_host, ds4_host, hy4_host, mm3_host):
-        if kind == "line" and host_fam.wanted(cfg):
+        if kind == "line" and host_fam.wanted(cfg if a.gpu is None else {**cfg, "gpu": a.gpu}):
             if a.gpu is not None:                           # (the cards of the host's layout, before it is made)
                 cfg["gpu"] = a.gpu
             try:
