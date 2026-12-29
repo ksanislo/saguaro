@@ -249,6 +249,18 @@ static void declaration_mtp(const std::string& pack) {
     few_ram.topology.devices[0].vram_bytes = dense + need;
     CHECK(lg::describe_config(few_ram).caps.drafts.size() == 1);
 
+    // (ling-plan-figures-144 step 3) the head card's room is the measured free room too: a card with the room
+    // in its total but not free gets no drafter, and one with it free does
+    sm::ModelConfig free_tight = cfg;
+    free_tight.topology.devices.push_back({});
+    free_tight.topology.devices[0].id = 0;
+    free_tight.topology.devices[0].vram_bytes = 24ull << 30;
+    free_tight.topology.devices[0].vram_free_bytes = dense + need - 1;
+    const sm::ModelSpec tight_free = lg::describe_config(free_tight);
+    CHECK(tight_free.caps.drafts.empty() && has(tight_free.placement->notes[0], "no room for the MTP block"));
+    free_tight.topology.devices[0].vram_free_bytes = dense + need;
+    CHECK(lg::describe_config(free_tight).caps.drafts.size() == 1);
+
     // a pack with no MTP block never drafts, whatever the config asks
     lg::register_ling();
     CHECK(sm::find_family("ling") != nullptr);
@@ -364,6 +376,14 @@ static void declaration(const std::string& pack) {
     t.topology.devices[0].id = 0, t.topology.devices[0].vram_bytes = 4ull << 30;
     CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 256);
     t.topology.devices[0].vram_bytes = 24ull << 30;
+    CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 2048);
+    // (ling-plan-figures-144 step 3) the measured free room prices the chunk, not the total: a card that is
+    // 24 GiB but has 5 free books a 5 GiB card's chunk - the desktop's room is not the family's to book
+    t.topology.devices[0].vram_free_bytes = 5ull << 30;
+    CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 256);
+    t.topology.devices[0].vram_free_bytes = 12ull << 30;
+    CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 1024);
+    t.topology.devices[0].vram_free_bytes = 0;   // (not known: the total stands, as before)
     CHECK(lg::make_shape(f, t, &sh).empty() && sh.chunk == 2048);
 
     lg::register_ling();
