@@ -411,12 +411,11 @@ sm::Status NcModel::bind(const BindInput& in) {
 
         w_ = std::make_unique<Weights>();
         Weights& W = *w_;
-        const maya::GgufFile& file = *loaded_->file;
         // A tensor resolves from the main pack, or from the MTP file when the two-file layout put it there; the
         // pair carries the owning file so tensor_data reads the right mapping (the MoE rows point into them).
         auto resolve = [&](const std::string& n) -> const std::pair<const maya::GgufFile*, const maya::TensorInfo*> {
             auto it = loaded_->tensors.find(n);
-            if (it != loaded_->tensors.end() && it->second) return {loaded_->file.get(), it->second};
+            if (it != loaded_->tensors.end() && it->second) return {&loaded_->shard(loaded_->shard_of(*it->second)), it->second};
             if (mtp_loaded_) {
                 auto j = mtp_loaded_->tensors.find(n);
                 if (j != mtp_loaded_->tensors.end() && j->second) return {mtp_loaded_->file.get(), j->second};
@@ -579,7 +578,7 @@ sm::Status NcModel::bind(const BindInput& in) {
             m.in = (int64_t) t.shape.at(0);
             m.out = r1 - r0;
             const size_t rb = moe::row_bytes(t.type, (size_t) m.in);
-            W.bufs.push_back(dev::upload(static_cast<const uint8_t*>(file.tensor_data(t)) + (size_t) r0 * rb,
+            W.bufs.push_back(dev::upload(static_cast<const uint8_t*>(tdata(n)) + (size_t) r0 * rb,
                                          rb * (size_t) m.out));
             stages_[(size_t) rt].weights += W.bufs.back().size();
             m.w = W.bufs.back().get();
@@ -659,7 +658,7 @@ sm::Status NcModel::bind(const BindInput& in) {
                     hp.m.type = ht.type;
                     hp.m.in = hin;
                     hp.m.out = r1 - hp.row0;
-                    W.bufs.push_back(dev::upload(static_cast<const uint8_t*>(file.tensor_data(ht)) + (size_t) hp.row0 * rb,
+                    W.bufs.push_back(dev::upload(static_cast<const uint8_t*>(tdata("output.weight")) + (size_t) hp.row0 * rb,
                                                  rb * (size_t) hp.m.out));
                     hp.m.w = W.bufs.back().get();
                     hp.h = dev::Buf((size_t) kHeadTile * (size_t) hin * 4);
@@ -687,7 +686,7 @@ sm::Status NcModel::bind(const BindInput& in) {
                 const size_t rb = moe::row_bytes(ht.type, (size_t) hin);
                 std::vector<uint8_t> rows(dv.size() * rb);
                 for (size_t i = 0; i < dv.size(); ++i)
-                    std::memcpy(&rows[i * rb], static_cast<const uint8_t*>(file.tensor_data(ht)) + (size_t) dv[i] * rb, rb);
+                    std::memcpy(&rows[i * rb], static_cast<const uint8_t*>(tdata("output.weight")) + (size_t) dv[i] * rb, rb);
                 W.bufs.push_back(dev::upload(rows.data(), rows.size()));
                 W.draft_head = {W.bufs.back().as<const uint8_t>(), ht.type, hin, (int64_t) dv.size()};
                 stages_[(size_t) stage_first_.back()].weights += W.bufs.back().size();
@@ -977,8 +976,13 @@ sm::Status NcModel::bind(const BindInput& in) {
                 el.n = mp.experts;
                 el.up_e = moe::row_bytes(Lm.t_up, mp.latent) * mp.ffn;
                 el.down_e = moe::row_bytes(Lm.t_down, mp.ffn) * mp.latent;
-                el.off_up = file.data_start() + tu.offset;
-                el.off_down = file.data_start() + td.offset;
+                const auto place = [&](const std::string& n, const maya::TensorInfo& t, int& f, uint64_t& off) {
+                    const maya::GgufFile* g = resolve(n).first;
+                    f = mtp_loaded_ && g == mtp_loaded_->file.get() ? (int) loaded_->paths.size() : loaded_->shard_of(t);
+                    off = g->data_start() + t.offset;
+                };
+                place(p + "ffn_up_exps.weight", tu, el.file_up, el.off_up);
+                place(p + "ffn_down_exps.weight", td, el.file_down, el.off_down);
                 el.map_up = Lm.up;
                 el.map_down = Lm.down;
                 el.cache = card_ok;
@@ -1012,7 +1016,9 @@ sm::Status NcModel::bind(const BindInput& in) {
         took("dense weights");
         if (experts_) {
             opt_.res.host = in.ram;
-            experts_->build(opt_.res, cfg_.pack);
+            std::vector<std::string> files = loaded_->paths;
+            if (mtp_loaded_) files.push_back(mtp_loaded_->path);
+            experts_->build(opt_.res, files);
             took("experts");
             for (size_t si = 0; si < stages_.size(); ++si) stages_[si].weights += experts_->vram_bytes(stages_[si].dev);
             // EP's work buffers for every pair EP was planned on (on or not after build: a take_back may turn it on),
