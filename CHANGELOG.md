@@ -172,6 +172,10 @@ Fixed:
 - Qwen on `saguaro-qfn`: a chat read back from its session file now saves only what is new; before, the first save
   after the read copied the whole conversation again on the serve thread - 4 s for 500K tokens, every slot stopped -
   though the file already held it. (#58, thanks to StrikeDeader)
+- **Muse Glimmer loads the published files that carry no `vocab_size` key** - unsloth's UD files and ggml-org's
+  conversions: the loader takes the vocabulary from the token list's length, as the drafter's path already did with
+  its selector tensors; a file with neither the key nor a token list is refused by name (#65, thanks to
+  Bg983HjPD992).
 
 The model host's saved chats:
 
