@@ -2169,7 +2169,6 @@ bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, int64_t kv_run, i
         return false;
     }
     const strata::kernels::QsaShapes s = shapes_of(*g_);
-    const bool as_long = ext_cells_ == cells;
     ext_cells_ = cells;
     if (!host) st_.n_slots = cells / s.page_size;
 #if defined(SAGUARO_GPU_METAL)
@@ -2177,8 +2176,10 @@ bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, int64_t kv_run, i
 #else
     const bool metal = false;
 #endif
+    // (Metal binds buffers, not addresses: memory freed and allocated again often has the old address and another buffer,
+    // so the same address is looked up again each time - the released buffer's writes landed in the next chat's K/V)
     if (kv == ext_at_[0] && scale == ext_at_[1] && kv_run == ext_run_[0] && scale_run == ext_run_[1])
-        return !metal || as_long || strata::core::model_step().mtp_point(&st_, cells, err);
+        return !metal || strata::core::model_step().mtp_point(&st_, cells, err);
     const OnDevice on_device(device_);
     uint8_t *k = (uint8_t*) kv, *sc = (uint8_t*) scale;
     if (host) {
