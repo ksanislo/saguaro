@@ -255,24 +255,14 @@ void mx_rows_n(const uint8_t* wrow, size_t rb, int nb, int r0, int r1, const int
 // for the type falls through to the next tier down that has one (an AVX-512 CPU's Q2_K rows run the AVX1
 // kernel, as DS4's do), and only then to the scalar row
 #if defined(NL_VECTOR)
-// NEMOCHONK_LANE_VECTOR: off until its KL check on a card has passed (ref/RULES.md:7 - the
-// vector rows are not bit-identical to the scalar row; P40 speed is measured, 304 -> 162 ms
-// a step, the KL is still owed).  The KL check, on a card, with the lane forced (VRAM
-// experts 0, a prompt under 64 tokens so the read goes through the lane, not the stream
-// stage), run twice with the switch off (reference, then floor) and once with it on:
-//   NEMOCHONK_LANE_VECTOR=0 nemochonk_model_run --pack <GGUF> --tokens <tokens> --devices 0 \
-//       --vram-experts 0 --ram-experts -1 --dump-positions <all positions> \
-//       --dump-logits scratch/kl_ref.bin --decode 48
-//   (same, =1 -> scratch/kl_vec.bin; =0 again -> scratch/kl_floor.bin)
-//   /opt/llm/saguaro/.venv/bin/python tools/card_tests/p100_kl.py --ref scratch/kl_ref.bin \
-//       --test scratch/kl_vec.bin --floor scratch/kl_floor.bin
-// One log line whenever it is on; off (unset / 0) prints nothing.
+// NEMOCHONK_LANE_VECTOR=0 turns the vector rows off (the scalar rows, for comparison).  They round like the cards' own
+// kernels: Nano Q2_K with every expert on the lane, 240 positions, KL to the cards 0.0087 (the scalar rows 0.0091), at
+// 26 against 7 tokens/s read and 9.9 against 4.0 written (2 x E5-2660 v2, AVX1).
 bool vector_on() {
     static const bool on = [] {
         const char* e = std::getenv("NEMOCHONK_LANE_VECTOR");
-        const bool v = e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
-        if (v)
-            std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_VECTOR=%s: the Q8_K vector rows are on\n", e);
+        const bool v = e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        if (!v) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_VECTOR=%s: the Q8_K vector rows are off\n", e);
         return v;
     }();
     return on;
