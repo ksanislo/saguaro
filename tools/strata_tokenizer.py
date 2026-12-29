@@ -212,6 +212,14 @@ BAILINGMOE2_PATTERN = (
 )
 
 O200K = ("gpt-4o", "inkling", "inkling2")
+# "llama4" reads as O200K's - the same split, checked before it was accepted (issue #65): Muse Glimmer's
+# ggml-org conversions carry it (and the pack's own drafter's GGUF does - PLAN-glimmer's model facts: "the main
+# file's pre-tokenizer is `inkling2`, the drafter's `llama4`, with the same vocabulary"), and upstream
+# llama.cpp's name table maps "gpt-4o", "llama4", "kanana2" and "talkie" to the one LLAMA_VOCAB_PRE_TYPE_GPT4O
+# (the vendored ref/upstream-llama.cpp/llama-vocab.cpp's table, dropped 12-05 in 0d31ba5166) - the pre-type this
+# tree reads as O200K's o200k Split.  The reporter measured the same token ids from the file relabelled
+# `inkling2` (issue #65's table).
+O200K_LLAMA4 = O200K + ("llama4",)
 # Qwen4 (llama.cpp PR 33626): Qwen3.5's split, tiktoken-encoded - its tokenizer.json sets ignore_merges, so an exact
 # vocabulary hit is one token, as GLM's
 QWEN4_PRE = ("qwen4",)
@@ -256,13 +264,14 @@ class Tokenizer:
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
         if pre not in ("qwen35", "qwen4", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2",
-                       "ernie5", "tekken") + O200K + TEKKEN_PRE:
+                       "ernie5", "tekken") + O200K_LLAMA4 + TEKKEN_PRE:
             raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, qwen4, glm4, glm5, deepseek3, "
-                             "minimax, hy_v4, bailingmoe2, ernie5, tekken, gpt-4o, inkling, inkling2, tekken-num3" % pre)
+                             "minimax, hy_v4, bailingmoe2, ernie5, tekken, gpt-4o, inkling, inkling2, llama4, "
+                             "tekken-num3" % pre)
         # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
         # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
         # ignore_merges; also named "inkling": O200K) the same
-        self.ignore_merges = pre in ("glm4", "glm5") + O200K + QWEN4_PRE + TEKKEN_PRE
+        self.ignore_merges = pre in ("glm4", "glm5") + O200K_LLAMA4 + QWEN4_PRE + TEKKEN_PRE
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -286,7 +295,7 @@ class Tokenizer:
         self._re = (regex.compile(pattern) if pattern else
                     _IsolatedSplits(PRE_ISOLATED[pre]) if pre in PRE_ISOLATED else
                     regex.compile(BAILINGMOE2_PATTERN) if pre == "bailingmoe2" else
-                    regex.compile(MINIMAX_PATTERN) if pre in ("minimax",) + O200K else
+                    regex.compile(MINIMAX_PATTERN) if pre in ("minimax",) + O200K_LLAMA4 else
                     regex.compile(pre_pattern(pre)))
         self.pattern = pattern
         self._nfc = pre == "minimax"
@@ -606,8 +615,10 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "ignore_merges": tk.ignore_merges,
-        "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else pre_pattern(tk.pre),
+        "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K_LLAMA4 else pre_pattern(tk.pre),
         "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
+                               "llama.cpp src/llama-vocab.cpp's name table: \"llama4\" is one of the GPT4O "
+                               "pre-type's names, as \"gpt-4o\" is" if tk.pre == "llama4" else
                                "llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 (tokenizer.json form, "
                                "ignore_merges)" if tk.pre in TEKKEN_PRE else
                                "the fixture's transcription of the GPT-4 family's Split, until the release's "

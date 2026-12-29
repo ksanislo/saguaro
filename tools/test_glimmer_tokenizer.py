@@ -4,10 +4,11 @@
 
 The model's GGUF carries a byte-level BPE vocabulary with the `inkling2` pre-tokenizer (its
 tokenizer.ggml.pre - the name strata_tokenizer knows as GPT-4o's o200k Split: MINIMAX_PATTERN, no normalizer, BPE
-with ignore_merges; the same name Inkling 2's GGUFs carry).  No model ships here: a small synthetic GGUF with the
-same pre-tokenizer name, the ATEM marks as CONTROL tokens and a merge chain goes through the whole path serve
-uses - from_gguf, extract()'s tokenizer/ pack, from_dir - and the plan's 30K one-class run (#27783: the
-pre-tokenizer regex's stack overflow on long runs) through it.
+with ignore_merges; the same name Inkling 2's GGUFs carry).  ggml-org's conversions and the pack's own drafter
+carry the label `llama4` for the one split (issue #65): Llama4Label below checks it reads as `inkling2`'s.  No
+model ships here: a small synthetic GGUF with the same pre-tokenizer name, the ATEM marks as CONTROL tokens and a
+merge chain goes through the whole path serve uses - from_gguf, extract()'s tokenizer/ pack, from_dir - and the
+plan's 30K one-class run (#27783: the pre-tokenizer regex's stack overflow on long runs) through it.
 """
 from __future__ import annotations
 
@@ -37,12 +38,12 @@ def vocab() -> tuple[list[str], list[int]]:
     return tokens, types
 
 
-def gguf(path) -> pathlib.Path:
+def gguf(path, pre="inkling2") -> pathlib.Path:
     tokens, types = vocab()
     w = GGUFWriter()
     w.add("general.architecture", "muse-glimmer")
     w.add("tokenizer.ggml.model", "gpt2")
-    w.add("tokenizer.ggml.pre", "inkling2")
+    w.add("tokenizer.ggml.pre", pre)
     w.add("tokenizer.ggml.tokens", tokens)
     w.add("tokenizer.ggml.merges", MERGES)
     w.add("tokenizer.ggml.token_type", types, "array:u32")
@@ -64,6 +65,39 @@ class FromGGUF(unittest.TestCase):
             self.assertEqual(tk.special_ids["tokenizer.ggml.eot_token_id"], tk.ids["<|eot|>"])
             self.assertEqual(tk.encode(" hello", parse_special=True), [tk.ids["Ġhello"]])
             self.assertEqual([tk.tokens[i] for i in tk.encode(" hellp", parse_special=True)], ["Ġhell", "p"])
+
+
+class Llama4Label(unittest.TestCase):
+    """issue #65: ggml-org's Muse Glimmer conversions carry the pre-tokenizer label `llama4` (the pack's own
+    drafter's GGUF does too - PLAN-glimmer's model facts).  Compared before it was accepted: it is the same
+    split as `inkling2` - upstream llama.cpp's name table maps "gpt-4o" and "llama4" to the one GPT4O
+    pre-type, and this tree reads that pre-type as O200K's - so it reads as O200K's: the same pattern, the
+    same ids, ignore_merges on."""
+
+    CORPUS = ["hello world", "hello world 123456 and 9876", "I'M you're THEY'LL", "UTF-8: héllo, combining é",
+              "emoji 👍🏽 and CJK 你好世界", "<|start|>assistant<|message|>hi<|eot|>"]
+
+    def test_llama4_reads_as_inkling2(self):
+        with tempfile.TemporaryDirectory() as d:
+            tk = Tokenizer.from_gguf(gguf(pathlib.Path(d) / "l.gguf", pre="llama4"))
+            ref = Tokenizer.from_gguf(gguf(pathlib.Path(d) / "i.gguf", pre="inkling2"))
+            self.assertEqual(tk.pre, "llama4")
+            self.assertEqual(tk._re.pattern, MINIMAX_PATTERN)
+            self.assertTrue(tk.ignore_merges)
+            self.assertFalse(tk._nfc)
+            for s in self.CORPUS:
+                self.assertEqual(tk.encode(s), ref.encode(s), s)
+                self.assertEqual(tk.decode(tk.encode(s)), s, s)
+
+    def test_the_pack_carries_the_name_and_the_pattern(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = extract(gguf(pathlib.Path(d) / "l.gguf", pre="llama4"), d, chat_template=PUBLIC)
+            self.assertEqual(cfg["pre"], "llama4")
+            self.assertEqual(cfg["pre_pattern"], MINIMAX_PATTERN)
+            self.assertIn("llama4", cfg["pre_pattern_source"])
+            tk = Tokenizer.from_dir(pathlib.Path(d) / "tokenizer")
+            self.assertEqual(tk.pre, "llama4")
+            self.assertEqual(tk._re.pattern, MINIMAX_PATTERN)
 
 
 class PackPath(unittest.TestCase):
