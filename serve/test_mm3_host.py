@@ -137,6 +137,7 @@ class Mm3HostTranslation(WithFolder):
         self.assertEqual(out["env"]["SAGUARO_MM3_RAM_GB"], "24")   # (the engine reads it wherever it runs)
 
 
+@mock.patch.object(sys, "platform", "linux")   # (the rule of a card's host: a Mac has its own)
 class Mm3HostSwitch(WithFolder):
     def setUp(self):
         self.shell = os.environ.pop(mm3.SWITCH, None)

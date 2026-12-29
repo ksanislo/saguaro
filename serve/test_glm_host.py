@@ -168,6 +168,7 @@ class GlmHostTranslation(WithFolder):
                 self.assertIn(k, str(cm.exception))
 
 
+@mock.patch.object(sys, "platform", "linux")   # (the rule of a card's host: a Mac has its own)
 class GlmHostSwitch(WithFolder):
     def setUp(self):
         self.shell = os.environ.pop(glm.SWITCH, None)
