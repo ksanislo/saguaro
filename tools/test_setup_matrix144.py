@@ -74,6 +74,7 @@ class _Disk:
         self.free = int(free_gb * 1e9)
 
 
+@unittest.skipIf(sys.platform == "darwin", "a PC with NVIDIA or AMD cards: setup stops at step 1 on a Mac")
 class Matrix(unittest.TestCase):
     """The whole non-interactive setup on a faked machine: every row of the plan's matrix is a test here."""
 

@@ -305,6 +305,7 @@ class LingHostDrafting(unittest.TestCase):
         self.assertNotIn("draft", out)
 
 
+@mock.patch.object(sys, "platform", "linux")   # (the rule of a card's host: a Mac has its own)
 class LingHostSwitch(unittest.TestCase):
     def test_the_default_is_the_host_on_one_or_two_nvidia_cards(self):
         d = Path(tempfile.mkdtemp())

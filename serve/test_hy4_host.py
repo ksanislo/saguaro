@@ -75,6 +75,7 @@ def free_port() -> int:
     return p
 
 
+@mock.patch.object(sys, "platform", "linux")   # (the rule of a card's host: a Mac has its own)
 class Hy4HostTranslation(WithFolder):
     def convert(self, cfg, args=None):
         return hy4.to_host(cfg, ONE_ARGS if args is None else args)
@@ -165,6 +166,7 @@ class Hy4HostTranslation(WithFolder):
         self.assertIn("one card", str(cm.exception))
 
 
+@mock.patch.object(sys, "platform", "linux")   # (the rule of a card's host: a Mac has its own)
 class Hy4HostSwitch(WithFolder):
     def setUp(self):
         self.shell = os.environ.pop(hy4.SWITCH, None)

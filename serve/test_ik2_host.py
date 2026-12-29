@@ -33,6 +33,7 @@ def toy_host(d, carries=True):
     return {k: v for k, v in config(exe=str(Path(d) / "saguaro-ik2")).items() if k != "host_exe"}
 
 
+@mock.patch.object(sys, "platform", "linux")   # (the rule of a card's host: a Mac has its own)
 class Ik2Host(unittest.TestCase):
     def setUp(self):
         self.shell = os.environ.pop(ik2.SWITCH, None)

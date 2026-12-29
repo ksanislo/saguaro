@@ -243,6 +243,7 @@ class Fit(unittest.TestCase):
         self.assertAlmostEqual(lay["need_gib"], 9.97)
         self.assertTrue(lay["fits"])
 
+    @unittest.skipIf(sys.platform == "darwin", "the engine's headers are Linux's and Windows'")
     def test_the_flags_are_the_engines_own(self):
         """(was a pin over hy4_main.cpp's parser flag names and hy4_model.cu's SAGUARO_HY4_HOT read; P1 item 7:
         it runs them.)

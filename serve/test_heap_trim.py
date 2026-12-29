@@ -61,6 +61,7 @@ class HeapTrimmerTest(unittest.TestCase):
                 self.assertIsNone(SV.start_heap_trim())
         self.assertEqual(out.getvalue(), "")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "glibc's malloc_trim")
     def test_switch_on_starts_one_thread_and_logs_one_line(self):
         with mock.patch.dict(os.environ, {"SAGUARO_SERVER_HEAP_TRIM": "1"}):
             out = io.StringIO()
@@ -76,6 +77,7 @@ class HeapTrimmerTest(unittest.TestCase):
                 self.assertIsNone(SV.start_heap_trim())
         self.assertEqual(out2.getvalue(), "")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "glibc's malloc_trim")
     def test_trim_returns_the_freed_heap(self):
         # 600 x 64 KiB blocks sit under glibc's mmap threshold, so they live on the brk heap; freed, glibc keeps
         # the pages until a trim hands them back.  The child says how much RSS the one trim gave back.
@@ -104,6 +106,7 @@ class HeapTrimmerTest(unittest.TestCase):
         self.assertGreaterEqual(dropped_kb, 16 * 1024,
                                 f"the trim gave back only {dropped_kb} KB of the ~37 MB freed")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "glibc's malloc_trim")
     def test_production_start_starts_the_trim(self):
         # (The review's HIGH finding: production never calls serve() - main() serves through serve_loading()/take_over()
         #  - so the trim has to start from main() too, or the fix is inert on the path the soak measured.  This runs the
