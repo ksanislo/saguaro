@@ -689,25 +689,32 @@ bool HostLoop::open(Row& r) {
             mt = conv::Match{};
         }
     }
+    // return-save2-144: a chat writes on a record's file only when it took the record's conversation at least
+    // up to the start of the record's LAST reply (the reply-start checkpoint) - so what the record's save
+    // replaces is the last reply alone (the chat came back with its tail gone; QFN's rule, conv's
+    // record_followable).  Less than that - a chat that only starts like the record's (agents share a 10-20K
+    // token opening), an edit or a step back further - takes a copy and its own file, as QFN's slots do with
+    // a partly taken file they do not follow; no room for a copy: it reads anew, the record's file untouched.
+    if (mt.rec && mt.from_ckpt && (int64_t) rec->fed.size() > mt.reuse && !conv::record_followable(*rec, mt.reuse)) {
+        if (conv::Record* copy = store_.fork(*rec, mt.reuse, r.req.hint, err)) {
+            rec->busy = false;
+            rec = copy;
+            rec->busy = true;
+            mt.rec = copy;
+            mt.from_ckpt = false;
+        } else {
+            rec->busy = false;
+            rec = nullptr;
+            mt = conv::Match{};
+        }
+        err.clear();
+    }
     if (!rec) {
         rec = store_.take_over(r.req.hint);
         if (!rec) store_.settle(), rec = store_.create(r.req.hint, err);
         if (!rec) return hold(r, err), false;
         rec->busy = true;
         mt.rec = rec;
-    }
-    // a point of another chat's history that goes on past it (an agent's helper, a second chat over one opening): this
-    // chat takes a copy, as QFN's slots do; no room for one: the history gives way
-    if (mt.from_ckpt && r.req.hint && rec->hint && rec->hint != r.req.hint && store_.config().point_every > 0 &&
-        (int64_t) rec->fed.size() > mt.reuse) {
-        if (conv::Record* copy = store_.fork(*rec, mt.reuse, r.req.hint, err)) {
-            rec->busy = false;
-            rec = copy;
-            rec->busy = true;
-            mt.rec = rec;
-            mt.from_ckpt = false;
-        }
-        err.clear();
     }
     if (mt.from_ckpt && !store_.restore_checkpoint(*rec, err, mt.reuse)) {
         std::fprintf(stderr, "[host] slot %d: %s - read anew\n", slot, err.c_str());

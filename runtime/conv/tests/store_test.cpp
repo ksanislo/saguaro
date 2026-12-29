@@ -715,6 +715,149 @@ void growing_files(const fs::path& root) {
     }
 }
 
+// ---- return-save2-144: only the same chat may write on in a saved chat's file.  A chat opened from another
+// chat's record or file (an agent's helper over one opening, a step back further than the last reply) goes on
+// from a copy and its own file; the record's file is written on only when the chat took it at least up to the
+// start of the record's LAST reply (the reply-start checkpoint), so what it replaces is the last reply alone.
+void follow_rule(const fs::path& root) {
+    FakeMemory mem;
+    const auto s = kv_spec();
+    std::string err;
+    auto count = [&](const fs::path& dir) {
+        int n = 0;
+        for (const auto& e : fs::directory_iterator(dir)) ++n;
+        return n;
+    };
+    // a chat of two turns, saved to its file: 600 of history, reply 1 (1200 - past the 1024 a standing point
+    // may sit below the checkpoint, file_ckpt), reply 2 (20).  The reply-start checkpoint stands at the last
+    // reply's start (1800); the earlier one is kept as the point at 600.
+    auto build_a = [&](const fs::path& dir, const conv::StoreConfig& c, std::string& file) {
+        conv::Store x(s, mem, c);
+        conv::Record* r = x.create(1, err);
+        CHECK(r != nullptr, "create");
+        feed(s, x, *r, 600, 1);
+        CHECK(x.checkpoint(*r, r->fed, err), "%s", err.c_str());   // reply 1's start
+        feed(s, x, *r, 1200, 2);
+        CHECK(x.checkpoint(*r, r->fed, err), "%s", err.c_str());   // reply 2's start: the point at 600, the checkpoint at 1800
+        feed(s, x, *r, 20, 3);
+        CHECK(x.save(*r, err), "%s", err.c_str());
+        CHECK(r->fed.size() == 1820 && r->ckpt_tokens.size() == 1800 && r->points.size() == 1 && r->points[0].pos == 600,
+              "the chat of two turns: %zu %zu %zu", r->fed.size(), r->ckpt_tokens.size(), r->points.size());
+        file = r->file;
+        return x.stats().save_bytes;
+    };
+    // a record read back from its file and made resident, its state as it was saved
+    auto back_resident = [&](conv::Store& y, conv::Record*& w) {
+        while (w->tier == conv::Tier::file) y.fetch(*w), y.wait_io();
+        CHECK(y.make_resident(*w, err) && state_of(s, *w, 0, false), "%s", err.c_str());
+    };
+
+    // (1) the hole, as the host loop left it: a chat opened from A's file that the fork does not cover (a chat
+    // with no hint of its own, point_every 0, or no room for a copy) goes on in A's record - and its save
+    // lands on A's file, throwing A's saved turns away.  Shown, so the rule has something to refuse.
+    {
+        const fs::path d = root / "follow_rule_hole";
+        const conv::StoreConfig c = kv_cfg(d);
+        std::string a_file;
+        build_a(d, c, a_file);
+        const std::string a_first = read_file(a_file);
+        conv::Store y(s, mem, c);
+        CHECK(y.load_dir() == 1, "%d", y.load_dir());
+        conv::Record* w = y.records()[0];
+        CHECK(w && w->fed.size() == 1820, "%zu", w ? w->fed.size() : 0);
+        back_resident(y, w);
+        std::vector<int32_t> prompt(w->fed.begin(), w->fed.begin() + 600);
+        prompt.push_back(777);   // the other chat: A's history up to the point, then its own way on
+        const conv::Match m = y.match(prompt, 2, {});
+        CHECK(m.rec == w && m.reuse == 600 && m.from_ckpt, "the match goes back to the point: %lld", (long long) m.reuse);
+        CHECK(!conv::record_followable(*w, m.reuse), "the rule: a step back to the point does not write on the file");
+        // the host loop without the fork (the hole): the chat goes on in A's record ...
+        CHECK(y.restore_checkpoint(*w, err, 600) && y.unslide(*w, 600, err), "%s", err.c_str());
+        feed(s, y, *w, 25, 9);
+        CHECK(y.save(*w, err), "%s", err.c_str());
+        // ... and its save lands on A's file: A's saved turns are gone from it
+        CHECK(count(d) == 1 && read_file(a_file) != a_first, "A's file was written on");
+        const int64_t got = back(s, mem, c);
+        CHECK(got == 625, "the file now holds the other chat: %lld", (long long) got);
+    }
+    // (2) the rule: two chats opened from the same file at once each take a copy (the host loop's fork) and
+    // its own file; A's file stays byte for byte as before and A comes back whole after.
+    {
+        const fs::path d = root / "follow_rule";
+        const conv::StoreConfig c = kv_cfg(d);
+        std::string a_file;
+        build_a(d, c, a_file);
+        const std::string a_first = read_file(a_file);
+        conv::Store y(s, mem, c);
+        CHECK(y.load_dir() == 1, "%d", y.load_dir());
+        conv::Record* w = y.records()[0];
+        back_resident(y, w);
+        // the rule, pinned: the whole and the last reply's start write on; less does not
+        CHECK(conv::record_followable(*w, 1820) && conv::record_followable(*w, 1800), "the whole, the reply's start: yes");
+        CHECK(!conv::record_followable(*w, 600) && !conv::record_followable(*w, 100), "a step back, an opening only: no");
+        CHECK(!conv::record_followable(*w, 0) && !conv::record_followable(*w, 2000), "nothing, more than there: no");
+        // two chats opened from the same file at once: both match at the point, each takes a copy
+        std::vector<int32_t> p1(w->fed.begin(), w->fed.begin() + 600);
+        p1.push_back(777);
+        const conv::Match m1 = y.match(p1, 2, {});
+        CHECK(m1.rec == w && m1.reuse == 600 && m1.from_ckpt, "the first chat matches at the point: %lld", (long long) m1.reuse);
+        std::vector<int32_t> p2(w->fed.begin(), w->fed.begin() + 600);
+        p2.push_back(778);
+        const conv::Match m2 = y.match(p2, 3, {});
+        CHECK(m2.rec == w && m2.reuse == 600 && m2.from_ckpt, "the second chat matches at the point too: %lld", (long long) m2.reuse);
+        conv::Record* b1 = y.fork(*w, m1.reuse, 2, err);
+        CHECK(b1 != nullptr, "%s", err.c_str());
+        conv::Record* b2 = y.fork(*w, m2.reuse, 3, err);
+        CHECK(b2 != nullptr, "%s", err.c_str());
+        CHECK(w->fed.size() == 1820 && state_of(s, *w, 0, false), "A's record stands whole");
+        feed(s, y, *b1, 25, 9);
+        CHECK(y.save(*b1, err), "%s", err.c_str());
+        feed(s, y, *b2, 30, 8);
+        CHECK(y.save(*b2, err), "%s", err.c_str());
+        CHECK(count(d) == 3, "%d files", count(d));
+        CHECK(read_file(a_file) == a_first, "A's file is byte for byte as before");
+        // A comes back whole after, and the two others read back as theirs
+        conv::Store z(s, mem, c);
+        CHECK(z.load_dir() == 3, "%d", z.load_dir());
+        conv::Record* a = nullptr;
+        for (conv::Record* q : z.records()) if (q->fed.size() == 1820) a = q;
+        CHECK(a != nullptr, "A is there");
+        if (a) back_resident(z, a);
+        for (conv::Record* q : z.records()) {
+            if (q == a) continue;
+            const int64_t n = (int64_t) q->fed.size();
+            back_resident(z, q);
+            CHECK((int64_t) q->fed.size() == n && state_of(s, *q, 0, false), "the other chat reads whole: %s", err.c_str());
+        }
+    }
+    // (3) the same chat with its last answer's thinking gone: it diverges at the reply's start - the rule lets
+    // it write on - and one delta lands in the same file, its old tail replaced
+    {
+        const fs::path d = root / "follow_rule_tail";
+        conv::StoreConfig tc = kv_cfg(d);
+        tc.append_verify = true;
+        std::string a_file;
+        const uint64_t whole = build_a(d, tc, a_file);
+        conv::Store y(s, mem, tc);
+        CHECK(y.load_dir() == 1, "%d", y.load_dir());
+        conv::Record* w = y.records()[0];
+        back_resident(y, w);
+        std::vector<int32_t> prompt(w->fed.begin(), w->fed.begin() + 1800);
+        prompt.push_back(777);   // the thinking of the last answer left out: it diverges at the reply's start
+        const conv::Match m = y.match(prompt, 1, {});
+        CHECK(m.rec == w && m.reuse == 1800 && m.from_ckpt, "the match goes back to the checkpoint: %lld", (long long) m.reuse);
+        CHECK(conv::record_followable(*w, m.reuse), "the rule: the reply's start writes on the file");
+        CHECK(y.restore_checkpoint(*w, err, 1800) && y.unslide(*w, 1800, err), "%s", err.c_str());
+        feed(s, y, *w, 25, 9);
+        const std::string said = capture_stderr(root, [&] { CHECK(y.save(*w, err), "%s", err.c_str()); });
+        CHECK(y.stats().save_bytes < whole / 3, "one delta in the same file: %llu of %llu",
+              (unsigned long long) y.stats().save_bytes, (unsigned long long) whole);
+        CHECK(has(said, "compared, 0 differ") && y.stats().save_bad == 0, "verify: what the save left out is as in the file: %s",
+              said.c_str());
+        CHECK(back(s, mem, tc) == 1825, "the file holds the chat's way on, its old tail replaced");
+    }
+}
+
 // The exit save (save_all): it goes on while bytes are written, ends once nothing has been written for
 // exit_idle_s, says the time still left (exit_say) while it runs, writes the newest used first, and ends with one
 // line: chats saved / current already / left.
@@ -1698,6 +1841,7 @@ int main() {
 
 #ifndef _WIN32
     growing_files(root);
+    follow_rule(root);
 #endif
     points_by_card(root);
     kept_point(root);

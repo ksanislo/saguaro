@@ -213,6 +213,22 @@ struct Match {
     const char* mode = "new"; // conv_identity's Mode names: new / continue
 };
 
+// return-save2-144 (QFN's rule, session_dir.hpp's session_file_followable): whether a request that took
+// `tokens` of a record's conversation may write on the record's file - its saves go on onto it: all of the
+// record (its next turn goes on at the record's end), or at least up to the start of the record's LAST
+// reply (the reply-start checkpoint, ckpt_tokens), so that what the record's save replaces is the last
+// reply alone (a chat that came back with its tail gone).  Less than that - a chat that only starts like
+// the record's (agents share a 10-20K token opening), an edit or a step back further - gets a file of its
+// own (Store::fork) and leaves the record's file untouched.  A record that does not tell where its last
+// reply starts (no checkpoint) is not written on a part taken.
+inline bool record_followable(const Record& r, int64_t tokens) {
+    const int64_t live = (int64_t) r.fed.size();
+    if (tokens <= 0 || live <= 0 || tokens > live) return false;
+    if (tokens >= live) return true;   // took all of it
+    const int64_t at = (int64_t) r.ckpt_tokens.size();
+    return at > 0 && tokens >= at;
+}
+
 // send_out's answer: the file the conversation is in, no longer this store's.
 struct Sent {
     int64_t id = 0;
