@@ -128,6 +128,9 @@ The model host's ported models, measured against their old engines on Tesla T4s:
 
 Fixed:
 
+- **An idle Qwen engine is no longer stopped a minute after its last answer.** On `saguaro-qfn` the engine could still
+  count itself busy when an answer ended before its last window did, and the watchdog then stopped it for making no
+  progress. (#74, thanks to Maro-Valenday)
 - **A chat that comes back without its last answer's thinking saves only what is new.** The first save after a restart or
   a parked chat's return wrote the whole conversation again (hundreds of MB on a long chat). A chat that only shares
   the opening with a saved one still gets a file of its own; on the model host only while the memory has room for a copy.
