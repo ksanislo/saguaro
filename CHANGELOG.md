@@ -17,12 +17,15 @@ Fixes since 1.4.3-rc1, mostly on the model host (Muse Glimmer, NemoChonk and Qwe
 plus Ling-3.2-air on the model host by default on NVIDIA cards, five more models ported to it, and new settings for
 Pascal cards - these off by default, the fixes on:
 
-New:
+What changes for whom:
 
 - **Ling-3.2-air runs on the model host** on one or two NVIDIA cards under Linux; your config starts without a change.
-  On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to 27, and two chats are answered at once.
-  AMD cards, three and more cards and Windows stay on `saguaro-ling`;
+  It drafts with its MTP layer on the host. On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to
+  27, and two chats are answered at once. AMD cards, three and more cards and Windows stay on `saguaro-ling`;
   `SAGUARO_LING_HOST=0` goes back to it, `=1` asks for the host.
+- **Ling reads pictures.** The setup downloaded the vision file and the engine loaded it, but the server refused every
+  picture in all versions so far; on the model host they work - a picture split over two read calls, or a read stopped
+  inside one, keeps the chat's positions.
 - **Two chats at once by default on the model host**, for every model whose config names no number: where the memory
   holds two at the full context, else one; the start says which and why. A lone chat loses no speed, and a
   `--parallel` in the config always wins.
@@ -36,7 +39,6 @@ New:
   carries the host's saved chats and serves several chats at once, and:
   - Inkling 2: drafting, pictures, and K/V that slides past the card; several chats share one step with the experts
     in RAM, on by default. The CPU lane, expert pairs, four cards and Strata packs are refused by name.
-  - Ling-3.2-air: drafting with its MTP layer, and pictures.
   - DeepSeek-V4.1-Flash: one card; drafting with its DSpark layer (off); pictures through the vision tower its pack
     carries. Tensor parallel, several cards and the RAM/SSD expert store are refused by name.
   - GLM-5.3-Flash: drafting and pictures through its own vision tower.
@@ -44,9 +46,6 @@ New:
     refused by name.
   - MiniMax-M3.1-Flash: the CPU lane, pictures through the pack's own vision tower, and on several cards its stages
     run at once, on by default. The drafters, tensor parallel and the measuring modes are refused by name.
-- **Ling reads pictures.** The setup downloaded the vision file and the engine loaded it, but the server refused every
-  picture in all versions so far; on the model host they work - a picture split over two read calls, or a read stopped
-  inside one, keeps the chat's positions.
 
 Four new settings for Pascal cards (compute capability 6.x; only the Tesla P40 is measured), all off by default
 and bit for bit the same results, thanks to Bg983HjPD992:
@@ -68,18 +67,28 @@ and bit for bit the same results, thanks to Bg983HjPD992:
 Each of these, with `prefill_mmq_skip`, `sm61_dense_mmq` and `sm61_dense_mmq_skip` and `--vram-elastic`, now says at
 the load what it took or why it did not - `ACTIVE` or the reason - when it is on, and is silent when off.
 
-Switches, all off until measured:
+For AMD:
 
-- `SAGUARO_HOST_READ_WAIT_CHUNK`: a long read takes short chunks while another chat waits, not only while one writes.
-- `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
-  as `saguaro-qfn` feeds waiting reads with the running ones.
-- `SAGUARO_HOST_POINTS`: Glimmer and NemoChonk declare a restore point every 16,384 tokens of a read, as Qwen's
-  does, so a long chat's edited turn can go back to its point instead of reading from the start.
-- `SAGUARO_READ_STOP_LAYER`: a cancelled long prompt read stops between two layers of its chunk instead of at the
-  chunk's end - before, the chunk ran to its end first (4.6 s on two and four Tesla T4s, 3.1 s on an RX 9070 XT;
-  `saguaro-qfn` stops in 2.5 s).
-- `SAGUARO_HY4_HOST_JOIN`: Hy4's several chats' rows share one pass over the conversations' memory each, as the other
-  host families run; with its drafter on, the rows run one after the other whichever switch is on.
+- **Ling writes at 75 tokens/s instead of 40 on a Radeon RX 9070 XT** (Ling-3.2-air Maya-S, one chat): the server starts
+  its engine with `GPU_MAX_HW_QUEUES=8` on the RX 9000 cards. Your own value in the config's `"env"` or the shell wins.
+- **Ling on the model host takes the setup's `--ram-cap-gib`.** The setup's Ling RAM question - how much RAM Saguaro
+  may use - writes `--ram-cap-gib` into the config; the model host had no key for it and refused the config, so a
+  config that answered the question on an AMD card could not start there. The host takes the cap now: the plan gives
+  the experts what the room leaves, never more than the cap, and reads the rest from the drive - as `saguaro-ling`
+  does.
+- A HIP build takes `--gpus 0` as `--gpu 0` does.
+
+For Macs:
+
+- Mac: a command buffer macOS ended no longer ends the session: the runtime takes work again, Glimmer drops the
+  read's threads and the steps in its lanes, and its drafter drafts again when the device was what failed it. A
+  drafter that failed stays off until the next load, said once, and a device error fails the step instead of ending
+  the program. A fault in Saguaro itself still ends the session.
+- On a Mac the model host refuses a picture file in plain words.
+
+For contributors:
+
+- The AMD syntax check (`tools/hip_syntax_check.py`) covers the six families the model host can carry.
 
 Faster:
 
@@ -129,6 +138,8 @@ Fixed:
 - **Three or more chats that the card had no memory for no longer wait for each other for ever, without an error.**
   A read refused for card memory now parks one idle chat to make room and tries the rest again; before, three or more
   chats could wait for ever.
+- **The model host ends a cancelled chat before the next read's chunk, not a whole chunk after it**; before, the done
+  came a whole chunk late - 21 s in a Tesla P40 log.
 - **Glimmer: after a card fails, the chats go on from their last kept state** - the answer so far included - instead
   of the session ending; a fault before a chat's first token re-reads the chat from the start. The other families
   still end the session, as before.
@@ -178,28 +189,22 @@ The model host's saved chats:
   and ends once nothing was written for 20 s, says the time still left every 10 s, and its last line names the
   chats saved, already current and left, with why.
 
-For AMD:
+Switches, all off until measured:
 
-- **Ling writes at 75 tokens/s instead of 40 on a Radeon RX 9070 XT** (Ling-3.2-air Maya-S, one chat): the server starts
-  its engine with `GPU_MAX_HW_QUEUES=8` on the RX 9000 cards. Your own value in the config's `"env"` or the shell wins.
-- **Ling on the model host takes the setup's `--ram-cap-gib`.** The setup's Ling RAM question - how much RAM Saguaro
-  may use - writes `--ram-cap-gib` into the config; the model host had no key for it and refused the config, so a
-  config that answered the question on an AMD card could not start there. The host takes the cap now: the plan gives
-  the experts what the room leaves, never more than the cap, and reads the rest from the drive - as `saguaro-ling`
-  does.
-- A HIP build takes `--gpus 0` as `--gpu 0` does.
-
-For Macs:
-
-- Mac: a command buffer macOS ended no longer ends the session: the runtime takes work again, Glimmer drops the
-  read's threads and the steps in its lanes, and its drafter drafts again when the device was what failed it. A
-  drafter that failed stays off until the next load, said once, and a device error fails the step instead of ending
-  the program. A fault in Saguaro itself still ends the session.
-- On a Mac the model host refuses a picture file in plain words.
-
-For contributors:
-
-- The AMD syntax check (`tools/hip_syntax_check.py`) covers the six families the model host can carry.
+- `SAGUARO_HOST_READ_WAIT_CHUNK`: a long read takes short chunks while another chat waits, not only while one writes.
+- `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
+  as `saguaro-qfn` feeds waiting reads with the running ones.
+- `SAGUARO_HOST_POINTS`: Glimmer and NemoChonk declare a restore point every 16,384 tokens of a read, as Qwen's
+  does, so a long chat's edited turn can go back to its point instead of reading from the start.
+- `SAGUARO_READ_STOP_LAYER`: a cancelled long prompt read stops between two layers of its chunk instead of at the
+  chunk's end - before, the chunk ran to its end first (4.6 s on two and four Tesla T4s, 3.1 s on an RX 9070 XT;
+  `saguaro-qfn` stops in 2.5 s).
+- `SAGUARO_HOST_READ_COMPANY`: a read that had company keeps chunks of about 4 s for 20 s after the company left, so a
+  cancelled chat's rest, sent again, does not wait a whole chunk; a read that never had company keeps its whole chunk.
+- `SAGUARO_HY4_HOST_JOIN`: Hy4's several chats' rows share one pass over the conversations' memory each, as the other
+  host families run; with its drafter on, the rows run one after the other whichever switch is on.
+- `SAGUARO_GLM_HOST_DRAFT_BATCH`: one draft call drafts every conversation of a GLM step in groups, instead of one
+  conversation a step; off, the drafts run one row a step as before.
 
 ### Saguaro 1.4.3-rc1 (prerelease)
 
