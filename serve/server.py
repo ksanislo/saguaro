@@ -3418,12 +3418,17 @@ class Vision:
                 args = [x for x in args if x != "--gpu"] + \
                     (["--threads", str(self.cpu_threads)] if self.cpu_threads and "--threads" not in args else [])
                 env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
+        # a capped log moves its file at the cap (PLAN-log-size-145): the encoder's stderr goes through a pump
+        # thread into the shared handle, never an inherited descriptor of the moved file
+        piped = logctx.needs_pipe(self.log)
         try:
             self.proc = subprocess.Popen(args + (["--no-warmup"] if self.lend is not None or self.room is not None
                                                  else []),
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
-                                         bufsize=1, env=env)
+                                         stderr=subprocess.PIPE if piped else (self.log or subprocess.DEVNULL),
+                                         text=True, encoding="utf-8", bufsize=1, env=env)
+            if piped:
+                threading.Thread(target=logctx.copy_lines, args=(self.proc.stderr, self.log), daemon=True).start()
             track_spawned(self.proc)
             line = self.proc.stdout.readline()
             if not line.startswith("READY"):

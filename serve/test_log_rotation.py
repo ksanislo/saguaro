@@ -9,7 +9,10 @@ CPU only, no engine, no card.  Run: python3 -m unittest serve.test_log_rotation
 """
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -174,6 +177,101 @@ class ReadersGoOnAcrossTheMoveTest(unittest.TestCase):
         log.write("the engine's last line\n")
         log.close()
         self.assertIn("the engine's last line", engine_log_tail(self.log, offset))
+
+
+class VisionEncoderGoesOnAcrossTheMoveTest(unittest.TestCase):
+    """Finding 1 of REVIEW-RESULT-log-size-145: the server's own Vision encoder (every non-elastic `"vision"`
+    config, server.py's Vision._start) must not inherit the capped log's descriptor: its stderr goes through the
+    pump thread into the shared handle, so its lines go on into the new file across a move - none land in
+    .log.1 past the cap, and none are lost when .log.1 is replaced (an inherited descriptor would keep writing
+    the moved file, then the unlinked one).  A fake encoder stands in for the real one (the pattern of
+    test_batch_admit_fallback's fake engine: sys.executable + a script, the real Popen below it)."""
+
+    FAKE = """\
+import sys
+n = 0
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    if line.strip() == "QUIT":
+        break
+    sys.stderr.write("ENC line %03d\\n" % n)
+    sys.stderr.flush()
+    sys.stdout.write("WROTE %03d\\n" % n)
+    sys.stdout.flush()
+    n += 1
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="saguaro-logrot-vision-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)   # (RULES: every file the test makes goes)
+        self.log = os.path.join(self.tmp, "run.log")
+        self.script = os.path.join(self.tmp, "fake_vision.py")
+        Path(self.script).write_text(self.FAKE, encoding="utf-8")
+
+    def lines_in(self, p):
+        return Path(p).read_text(encoding="utf-8").splitlines() if os.path.exists(p) else []
+
+    def wait_for_line(self, text, timeout=10.0):
+        """The pump thread's write of the encoder's line has landed (the file says so) before the test moves on."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(text in ln for p in (self.log, self.log + ".1") for ln in self.lines_in(p)):
+                return
+            time.sleep(0.05)
+        self.fail("the encoder's line never reached the log: " + text)
+
+    def force_move(self, vlog):
+        """One filler line at a time until the log moves: its size falls back (the new file starts empty).  The
+        pump is drained (wait_for_line) whenever this runs, so the filler is the only writer between moves."""
+        prev = os.path.getsize(self.log)
+        vlog.write("P" * 40 + "\n")
+        return os.path.getsize(self.log) < prev
+
+    def test_the_encoder_lines_go_on_into_the_new_file(self):
+        from unittest import mock
+        from serve import server
+        real = subprocess.Popen
+
+        def popen(cmd, **kw):
+            return real([sys.executable, self.script, *cmd[1:]], **kw)
+
+        cap = 400        # (big enough that no move happens by itself between the encoder's lines: the test's
+                         #  filler writes are the only ones that move the log, at known points)
+        vlog = logctx.RotatingLog(self.log, max_bytes=cap)
+        self.addCleanup(vlog.close)
+        cfg = {"exe": "saguaro-vision-fake", "mmproj": os.path.join(self.tmp, "fake.mmproj")}
+        with mock.patch.object(server.subprocess, "Popen", popen):
+            vision = server.Vision(cfg, log=vlog)
+        self.addCleanup(shutil.rmtree, str(vision.dir), True)   # (picture_dir's folder: the test's own, not atexit's)
+        self.addCleanup(vision._stop)
+
+        def go():
+            """One line from the encoder: the fake writes it to its stderr (the pump takes it) and confirms on
+            stdout, so the test knows the line is in the pipe before it forces the next move."""
+            vision.proc.stdin.write("GO\n")
+            vision.proc.stdin.flush()
+            return vision.proc.stdout.readline().strip()
+
+        self.assertEqual(go(), "WROTE 000")
+        self.wait_for_line("ENC line 000")
+        while not self.force_move(vlog):
+            pass                                 # move #1: ENC 000 and the filler go to .log.1
+        for i in range(1, 12):
+            self.assertEqual(go(), "WROTE %03d" % i)
+            self.wait_for_line("ENC line %03d" % i)
+        # the encoder's lines went through the shared handle, counted against the cap: .log.1 stays near the cap
+        self.assertLessEqual(os.path.getsize(self.log + ".1"), cap + 64)
+        while not self.force_move(vlog):
+            pass                                 # move #2: .log.1 is replaced - an inherited descriptor would
+                                                 #  point at the unlinked inode from here, losing every line
+        moved = self.lines_in(self.log + ".1")
+        for i in range(1, 12):
+            self.assertEqual(moved.count("ENC line %03d" % i), 1)   # every line after the first move is whole
+                                                 #  and said once, in the file the move kept
+        for p in (self.log, self.log + ".1"):
+            for ln in self.lines_in(p):
+                self.assertRegex(ln, r"^(ENC line \d{3}|P{40})$")   # (no torn line in either file)
 
 
 if __name__ == "__main__":
