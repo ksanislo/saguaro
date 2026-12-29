@@ -3,8 +3,12 @@
 // type, file, offset, bytes and shape: tools/ds4/pack.py, pack_gguf.py) and the model's files where model_dir says -
 // so a pack whose model_dir was cleaned up still reads perfectly and only fails at the load.  Here every file is
 // looked at (there, and as long as its last tensor's end): such a pack is called a dead pack.  The checks follow the
-// loader's (ds4_model.cu: Pack::load, Geometry::from, expert_layout, mat, the embedding and Engram tables).
+// loader's (ds4_model.cu: Pack::load, Geometry::from, expert_layout, mat, the embedding and Engram tables) - and so does
+// where each file is taken from (include/saguaro/core/pack_model_dir.hpp: the named folder, else the pack's folder's
+// parent, so a moved model folder's shards beside the pack are the load's, not missing).
 #include "ds4_packinfo.hpp"
+
+#include "saguaro/core/pack_model_dir.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -404,7 +408,11 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
         if (!pf) prof.clear();
     }
 
-    // ---- the files the pack points at: every one listed is opened at the load, each as long as its last tensor's end
+    // ---- the files the pack points at: every one listed is opened at the load, each as long as its last tensor's end.
+    //  Where each one is taken from is the load's own lookup (include/saguaro/core/pack_model_dir.hpp, as
+    //  ds4_model.cu's Pack::load takes it): the named folder where it has the file, else the pack's folder's parent's
+    //  copy by name and size - a model folder moved leaves its shards beside the pack and the load reads them there,
+    //  so this must not call them missing.
     const std::string md = d.str("model_dir");
     std::vector<uint64_t> need(d.files.size(), 0);
     int bad_file_refs = 0;
@@ -419,24 +427,26 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
     double files_b = 0;
     const bool md_there = !md.empty() && fs::is_directory(md, ec);
     if (md.empty()) dead.push_back("ds4.txt names no model_dir: the pack points at no weights");
-    else if (!md_there) dead.push_back("model_dir " + md + " is not there (moved, or cleaned up)");
+    else if (!md_there) warn.push_back("model_dir " + md + " is not there (moved, or cleaned up): the load takes the "
+                                       "files from the pack's folder's parent where it has them");
     if (bad_file_refs > 0)
         dead.push_back(std::to_string(bad_file_refs) + " tensors name a file tensors.txt does not list");
-    int missing_files = 0;
+    int missing_files = 0, taken_beside = 0;
+    std::string from;
     for (size_t i = 0; i < d.files.size() && !md.empty(); ++i) {
         if (d.files[i].empty()) {
             dead.push_back("file " + std::to_string(i) + ": no name in tensors.txt");
             continue;
         }
-        const std::string p = md + "/" + d.files[i];
-        std::error_code e2;
-        const bool there = fs::is_regular_file(p, e2);
-        const uint64_t sz = there ? fs::file_size(p, e2) : 0;
-        if (!there || e2) {
+        const std::string p = maya::core::pack_weights_file(dir, md, d.files[i], need[i], &from);
+        if (p.empty()) {
             ++missing_files;
-            if (missing_files <= 8 && md_there) dead.push_back("MISSING " + p);
+            if (missing_files <= 8) dead.push_back("MISSING " + md + "/" + d.files[i]);
             continue;
         }
+        if (p != md + "/" + d.files[i]) ++taken_beside;
+        std::error_code e2;
+        const uint64_t sz = fs::file_size(p, e2);
         files_b += (double) sz;
         if (sz < need[i]) {
             char b[96];
@@ -445,11 +455,15 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
             dead.push_back("SHORT " + p + b);
         }
     }
-    if (missing_files > 8 && md_there) dead.push_back("... " + std::to_string(missing_files - 8) + " more");
+    if (missing_files > 8) dead.push_back("... " + std::to_string(missing_files - 8) + " more");
     if (missing_files > 0)
-        dead.insert(dead.begin() + (md_there ? 0 : 1), std::to_string(missing_files) + " of the " +
+        dead.insert(dead.begin() + (md.empty() ? 1 : 0), std::to_string(missing_files) + " of the " +
                                                           std::to_string(d.files.size()) + " files it lists are missing" +
-                                                          (md_there ? ":" : ""));
+                                                          (md.empty() ? "" : ":"));
+    if (taken_beside > 0)
+        warn.push_back(std::to_string(taken_beside) + " of the " + std::to_string(d.files.size()) + " files taken from "
+                       + (from.empty() ? "the pack's folder's parent" : from) + " beside the pack"
+                       + (md_there ? "" : " (" + md + " is moved, or cleaned up)") + " - the load reads them there");
 
     // ---- the pack's own files beside the description
     {
@@ -599,8 +613,14 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
             std::fprintf(out, "  %s: %s\n", why.c_str(), s.c_str());
         }
     }
-    if (dead.empty())
-        std::fprintf(out, "files: %zu in model_dir, all there and long enough (%.1f GB)\n", d.files.size(), gb(files_b));
+    if (dead.empty()) {
+        if (taken_beside > 0)
+            std::fprintf(out, "files: %zu, %zu of them beside the pack, all there and long enough (%.1f GB)\n",
+                         d.files.size(), (size_t) taken_beside, gb(files_b));
+        else
+            std::fprintf(out, "files: %zu in model_dir, all there and long enough (%.1f GB)\n", d.files.size(),
+                         gb(files_b));
+    }
     for (const std::string& s : warn) std::fprintf(out, "WARNING: %s\n", s.c_str());
     for (const std::string& s : cannot) std::fprintf(out, "CANNOT LOAD: %s\n", s.c_str());
     if (!dead.empty()) {

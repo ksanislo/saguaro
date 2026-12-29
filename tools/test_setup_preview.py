@@ -7,10 +7,15 @@ inside the preview's own --preview-pc, Windows with patch.object(maya, "WIN", Tr
 A run that reaches its config ends with the summary ("Preview summary - nothing was changed ..."); a run the setup's
 own verdicts refuse (no Metal engine for a family, a card below a model's floor) ends with the setup's plain
 "[X]" line and SystemExit(1) - both are the preview working; anything else (a traceback, a changed file, a new
-listener) fails the test.  The tree compared: the fake install's whole folder (its files, the symlinks to the
-read-only trees beside them), the real install's surface (the configs, the run scripts, the logs, the data folder,
-the build folders), the user's config folder, the card-hold folder, the listening ports, and `git status` over the
-repo - before and after every run.
+listener) fails the test.
+
+PLAN-small-leftovers-144 item 1: the test runs in a folder of its own.  Every run's install is a *copy* of the tree's
+top level made into a temporary folder (tempfile, removed at the end) - not links into the tree - and the preview keeps
+its own folder inside that copy, so nothing of the tree the tests run in is written (no scratch/preview-*, no
+bytecode) and nothing of it is compared: the state compared around every run is the fake install's own folder, the
+user's config folder, the card-hold folder and the listening ports.  Two runs of the suite therefore no longer meet
+in one tree (tools/run_tests.py's ALONE_MODULES no longer lists this module), and a Mac runs the walks too: the
+pretend PC's platform is what the setup is told (the PCS table's own), not this machine's.
 
 PLAN-t40-support-141 item 5 adds to the module: the three Tesla T40 PCs in the table, the clock note's T4 / T40 /
 T400 / T4G names, the four Hy4-Flash layouts, and the 4x Tesla T4's Hy4-Flash config pinned byte for byte.  Item 6
@@ -41,6 +46,11 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+
+_bytecode_old = sys.dont_write_bytecode          # (nothing of the tree is written: the modules imported below leave no
+sys.dont_write_bytecode = True                   #  bytecode behind - importlib writes this module's own cache before
+                                                 #  its body runs, and tools/run_tests.py's children set
+                                                 #  PYTHONDONTWRITEBYTECODE for the lot)
 
 import saguaro as maya  # noqa: E402
 import setup as S  # noqa: E402
@@ -74,7 +84,7 @@ T4_HY4_CONFIG = {
                   "model_dir": "<tmp>/models/Hy4-Flash-Maya-S", "measured": True, "written": "<time>"},
 }
 
-SKIP = {".git", "scratch", ".venv", ".python", "node_modules"}   # (the fake install's symlinks: the read-only trees)
+SKIP = {".git", "scratch", ".venv", ".python", "node_modules"}   # (not the install's: the repo's own working folders)
 
 
 def preview_args(**kw) -> argparse.Namespace:
@@ -95,8 +105,10 @@ def preview_args(**kw) -> argparse.Namespace:
 
 
 def fake_install(d: Path) -> Path:
-    """A fake install beside the real tree: its own folder with symlinks to the read-only trees the setup reads
-    (the manifests, the templates, the profiles) and one config of its own - the install the preview is run against.
+    """A fake install of the test's own: a *copy* of the tree's top level (PLAN-small-leftovers-144 item 1 - the
+    read-only trees the setup reads, the manifests, the templates, the profiles, and the configs) made into `d`, with
+    one config of its own.  A copy and not links into the tree, so the preview runs against a folder that is its own:
+    nothing of the tree the tests run in is read through it or written (its own scratch/ holds the preview's folder).
     -> the fake install's folder."""
     fake = d / "install"
     fake.mkdir(parents=True)
@@ -104,16 +116,30 @@ def fake_install(d: Path) -> Path:
         if name in SKIP or name.startswith("."):
             continue
         p = ROOT / name
-        if p.is_dir() or p.is_file():
-            try:
-                os.symlink(p, fake / name)
-            except OSError:
-                pass
+        try:
+            if p.is_dir():
+                shutil.copytree(p, fake / name, symlinks=False, ignore=shutil.ignore_patterns("__pycache__"))
+            elif p.is_file():
+                shutil.copy2(p, fake / name)
+        except (OSError, shutil.Error):
+            pass
+    (fake / "scratch").mkdir(exist_ok=True)      # (where the preview keeps its own folder: setup_preview.ROOT is this)
     (fake / "saguaro-glm.json").write_text(
         '{"exe": "build/saguaro-glm", "args": ["--glm-pack", "pack", "--max-context", "32768"],'
         ' "backend": "cuda", "port": 8080,'
         ' "installer": {"family": "glm", "quant": "Maya-S24", "models_dir": "models"}}\n', encoding="utf-8")
     return fake
+
+
+@contextlib.contextmanager
+def in_install(fake: Path):
+    """A preview run against `fake`: the install the setup sees and the folder the preview keeps its own in are both
+    `fake` (setup_preview.ROOT is what it puts its scratch/preview- folder in), and the PC is the one the table names -
+    its platform, not this machine's (a Mac walking a pretend Linux PC: check_pc's own stop, as the metal branch's
+    platform patch is).  Nothing of the tree the tests run in is read or written under any of them."""
+    with patch.object(maya, "ROOT", fake), patch.object(sp, "ROOT", fake), \
+            patch.object(sys, "platform", "linux"):
+        yield
 
 
 def own_sockets() -> set:
@@ -156,15 +182,11 @@ def listen_ports() -> set:
     return ports
 
 
-def git_status() -> str:
-    r = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, timeout=120)
-    return r.stdout
-
-
 def tree_state(fake: Path) -> dict:
-    """Everything a preview run could change, as it stands: the fake install's folder (its files' sizes and times,
-    the symlinks' targets), the real install's surface, the user's config folder, the card-hold folder, and the
-    listening ports."""
+    """Everything a preview run could change, as it stands: the fake install's folder (its files' sizes and times -
+    the preview's own folder inside it included), the user's config folder, the card-hold folder, and the listening
+    ports.  Not the tree the tests run in (PLAN-small-leftovers-144 item 1): the run reads and writes nothing of it,
+    so another run's files cannot show up here."""
     state: dict = {}
 
     def walk(base: Path, tag: str, follow: bool = False):
@@ -183,47 +205,30 @@ def tree_state(fake: Path) -> dict:
                     state[f"{tag}:{p}"] = ("gone", str(e))
 
     walk(fake, "fake")
-    for p in sorted(ROOT.iterdir()):                   # (the real install's surface: the configs, the run scripts,
-        if p.name in ("saguaro-data", "Saguaro-data", "Maya-data") or p.name.startswith(("saguaro-", "maya-",
-                                                                                           "run-", "build")) \
-                or p.suffix in (".log", ".json", ".sh", ".bat"):
-            if p.is_dir():                             #  the data and build folders: their top level stands - the
-                try:                                   #  preview's own build folder is the temporary one
-                    entries = tuple(sorted(q.name for q in p.iterdir()))
-                except OSError:
-                    entries = ()
-                state[f"real:{p}"] = ("dir", entries)
-            else:
-                st = p.stat()
-                state[f"real:{p}"] = ("file", st.st_size, st.st_mtime_ns)
     walk(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "saguaro", "user")
     walk(Path("/tmp/saguaro"), "hold")
     state["ports"] = ("set", tuple(sorted(listen_ports())))
-    state["git"] = ("str", git_status())
     return state
 
 
-NOT_MAC = unittest.skipIf(sys.platform == "darwin", "the setup's check of an NVIDIA PC stops on macOS")
-
-
 class PreviewRun(unittest.TestCase):
-    """One preview run against a fake install: the tree and the ports stand before and after, and the run ends
+    """One preview run against a fake install: its folder and the ports stand before and after, and the run ends
     with the summary or with the setup's own refusal - never with a traceback, never with a change."""
 
     def run_preview(self, fake: Path, a: argparse.Namespace, prev: dict | None = None):
         before = tree_state(fake)
         out = io.StringIO()
         rc = exc = None
-        with patch.object(maya, "ROOT", fake), contextlib.redirect_stdout(out):
+        with in_install(fake), contextlib.redirect_stdout(out):
             try:
                 rc = sp.run_preview(a, prev if prev is not None else self.fake_config(fake), "test")
             except SystemExit as e:
                 exc = e.code
         after = tree_state(fake)
         text = out.getvalue()
-        self.assertEqual(before, after, "a preview run changed the install's tree, the ports or the services")
+        self.assertEqual(before, after, "a preview run changed the install's folder, the ports or the services")
         self.assertNotIn("Traceback", text, "the preview run raised:\n" + text[-3000:])
-        self.assertFalse([p for p in (ROOT / "scratch").glob("preview-*")],
+        self.assertFalse([p for p in (fake / "scratch").glob("preview-*")],
                          "the preview left its temporary folder behind")
         return rc, exc, text
 
@@ -407,7 +412,6 @@ class TestT40Support(PreviewRun):
         self.assertEqual(two["context"], one["context"])
         self.assertEqual(auto["context"], one["context"])
 
-    @NOT_MAC
     def test_the_2x_t40_inkling_walk_finishes_on_one_card(self):
         """PLAN-t40-support-141 item 4 (N4), end to end: the 2x T40 Inkling walk with an explicit --gpus 0,1
         finishes - the setup says the first card holds every expert alone and the second is not used, and the
@@ -416,7 +420,7 @@ class TestT40Support(PreviewRun):
         a = preview_args(preview_pc="2x-t40", backend="cuda", model="inkling-2-mini", gpus="0,1")
         maya.model_option(a)
         out = io.StringIO()
-        with patch.object(maya, "ROOT", self.fake), contextlib.redirect_stdout(out):
+        with in_install(self.fake), contextlib.redirect_stdout(out):
             rc = sp.run_preview(a, self.fake_config(self.fake), "test")
         text = out.getvalue()
         self.assertEqual(rc, 0, text[-2000:])
@@ -483,7 +487,6 @@ class TestT40Support(PreviewRun):
             self.assertEqual((edge["context"], edge["measured"], edge["args"]),
                              (131072, False, ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]), gib)
 
-    @NOT_MAC
     def test_the_4x_t4_hy4_config_is_unchanged(self):
         """The T4 machine's Hy4-Flash config, byte for byte as the plan's base wrote it (T4_HY4_CONFIG above)."""
         saved: dict = {}
@@ -498,11 +501,11 @@ class TestT40Support(PreviewRun):
         a = preview_args(preview_pc="4x-t4", backend="cuda", model="hy4-flash-maya-s")
         maya.model_option(a)
         out = io.StringIO()
-        with patch.object(sp.Preview, "stop", stop), patch.object(maya, "ROOT", self.fake), \
+        with patch.object(sp.Preview, "stop", stop), in_install(self.fake), \
                 contextlib.redirect_stdout(out):
             rc = sp.run_preview(a, self.fake_config(self.fake), "test")
         self.assertEqual(rc, 0)
-        self.assertFalse([p for p in (ROOT / "scratch").glob("preview-*")])
+        self.assertFalse([p for p in (self.fake / "scratch").glob("preview-*")])
         text = saved["cfg"].replace(saved["root"], "<tmp>").replace(str(self.fake), "<tmp>")
         text = re.sub(r'"written": "[^"]*"', '"written": "<time>"', text)
         cfg = json.loads(text)
@@ -603,7 +606,6 @@ class TestRealModelFolders(PreviewRun):
                     return quant, m, e
         self.fail("no DeepSeek quant with an upgrade")
 
-    @NOT_MAC
     def test_deepseek_upgrade_keeps_the_old_files(self):
         quant, m, old = self.deepseek()
         d = self.models / "DeepSeek" / quant
@@ -626,7 +628,6 @@ class TestRealModelFolders(PreviewRun):
         _rc, exc, text = self.walk(a, prev)
         self.assertIn(f"would delete {d}", text, text[-6000:])
 
-    @NOT_MAC
     def test_deepseek_partial_download(self):
         quant, m, _old = self.deepseek()
         d = self.models / "DeepSeek" / quant
@@ -639,7 +640,6 @@ class TestRealModelFolders(PreviewRun):
         self.assertIsNone(exc, text[-3000:])
         self.assertIn("would download", text)
 
-    @NOT_MAC
     def test_minimax_pack(self):
         d = self.models / "mm3"
         quant = maya.recommended_mm3_quant() if hasattr(maya, "recommended_mm3_quant") else \
@@ -655,7 +655,6 @@ class TestRealModelFolders(PreviewRun):
         shutil.rmtree(d / "maya-mm3")
         self.walk(a)
 
-    @NOT_MAC
     def test_the_shipped_profile_goes_to_the_previews_folder(self):
         """A fresh install has no var/: the shipped expert ranking is copied into the preview's own, not refused."""
         got = []
@@ -789,7 +788,7 @@ class TestWindowsPath(PreviewRun):
         before = tree_state(self.fake)
         out = io.StringIO()
         with patch.object(maya, "WIN", True), patch.object(S, "WIN", True), \
-                patch.object(maya, "ROOT", self.fake), contextlib.redirect_stdout(out):
+                in_install(self.fake), contextlib.redirect_stdout(out):
             try:
                 rc = sp.run_preview(a, self.fake_config(self.fake), "test")
             except SystemExit as e:
@@ -800,7 +799,7 @@ class TestWindowsPath(PreviewRun):
         text = out.getvalue()
         self.assertNotIn("Traceback", text)
         self.assertIn("Preview summary", text)
-        self.assertFalse([p for p in (ROOT / "scratch").glob("preview-*")])
+        self.assertFalse([p for p in (self.fake / "scratch").glob("preview-*")])
 
 
 class TestAllText(PreviewRun):
@@ -818,7 +817,7 @@ class TestAllText(PreviewRun):
                 a = preview_args(preview_pc=pc_name, backend=spec["backend"], all_text=True)
                 before = tree_state(self.fake)
                 out = io.StringIO()
-                with patch.object(maya, "ROOT", self.fake), contextlib.redirect_stdout(out):
+                with in_install(self.fake), contextlib.redirect_stdout(out):
                     rc = sp.run_preview(a, {}, "test")
                 after = tree_state(self.fake)
                 self.assertEqual(before, after, "--all-text changed the install's tree or the ports")
@@ -859,6 +858,11 @@ class TestQwen4LadderOrder(unittest.TestCase):
             r = rank.get(Q.best_quant("35b-a3b", [v], 32.0), -1)
             self.assertGreaterEqual(r, prev, f"the quant downgraded at {v} GB (was {prev}, now {r})")
             prev, prev_v = r, v
+
+
+def tearDownModule():
+    """The bytecode switch this module set at import (nothing of the tree is written) goes back as it was."""
+    sys.dont_write_bytecode = _bytecode_old
 
 
 if __name__ == "__main__":
