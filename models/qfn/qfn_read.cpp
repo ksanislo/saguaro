@@ -281,7 +281,12 @@ bool ReadPath::run(std::string& err) {
 bool ReadPath::sync(std::string& err) {
     for (size_t k = 0; k < seat_.stages.size(); ++k) {
         const OnDevice on(k == 0 ? st_.primary_device : st_.stages[k - 1]->dev);
-        if (strata::core::device_sync() != cudaSuccess) return err = "a device sync after the read failed", false;
+        // Only the read's own streams (generate.cpp's stage_writers): the whole card has no quiet moment while the
+        // serving thread moves another chat with a window up, and the wait for one was refused after 5 s.
+        strata::conv::ConvStreams w;
+        stage_prefill(k).session_streams(w.streams);
+        const strata::conv::ConvSyncScope own(true, &w);
+        if (strata::core::device_sync() != cudaSuccess) return err = "the cards failed during the read", false;
     }
     return true;
 }

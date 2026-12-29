@@ -128,6 +128,9 @@ The model host's ported models, measured against their old engines on Tesla T4s:
 
 Fixed:
 
+- Qwen on the model host: a prompt read no longer fails with "a device sync after the read failed" when a very long
+  chat is moved back onto the cards at the same moment. The read waited for the whole card to be idle; it now waits for
+  its own work only, as `saguaro-qfn` does.
 - **An idle Qwen engine is no longer stopped a minute after its last answer.** On `saguaro-qfn` the engine could still
   count itself busy when an answer ended before its last window did, and the watchdog then stopped it for making no
   progress. (#74, thanks to Maro-Valenday)
