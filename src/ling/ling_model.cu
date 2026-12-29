@@ -5287,7 +5287,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
                 up(b, src);
             }
-            if (!cold.empty()) {   // (the ones the store does not hold: one bulk read into the staging buffer, once that is free)
+            if (!cold.empty()) {   // (the ones the store does not hold PINNED: one bulk read into the staging buffer, once that is free)
                 CK(cudaEventSynchronize(g.ev_copy[buf]));
                 std::vector<int32_t> ids;
                 std::vector<uint8_t*> dst;
@@ -5296,6 +5296,13 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                     dst.push_back(g.h_pf_stage[buf] + (size_t) b * l.blob);
                 }
                 const int64_t li = il - c.n_dense_lead;
+                // (the review's N1: "cold" here is "not pinned" - a store copy that is not pinned is served from
+                //  RAM (copy_many copies it, source.cpp counts it ram_hits_), so each is classified by the store's
+                //  own test - TieredSource::tier, the ram_.find copy_many itself makes - as the kept path counts
+                //  batch.blobs[].from.  Before the read: copy_many's own find runs within it)
+                unsigned long long ssd = 0;
+                for (size_t k = 0; k < ids.size(); ++k)
+                    if (tier_->source().tier(li, ids[k]) != experts::Tier::Ram) ++ssd;
                 if (tier_->source().files().direct() || !lane_) {
                     std::string err;
                     if (!tier_->read_many(li, ids.data(), dst.data(), ids.size(), err))
@@ -5308,7 +5315,8 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                     });
                     if (!ok.load()) throw std::runtime_error("prefill SSD expert read failed");
                 }
-                ssd_fetch_picks_.fetch_add(ids.size(), std::memory_order_relaxed);
+                ram_fetch_picks_.fetch_add((unsigned long long) ids.size() - ssd, std::memory_order_relaxed);
+                ssd_fetch_picks_.fetch_add(ssd, std::memory_order_relaxed);
                 for (size_t k = 0; k < cold.size(); ++k) up(cold[k], dst[k]);
             }
         } else {
