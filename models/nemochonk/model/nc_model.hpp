@@ -204,6 +204,11 @@ public:
     void quiet() override;
     // several passes a call: the pairs of cards work on neighbouring passes at once
     int read_chunk() const override { return opt_.max_chunk * 4; }
+    // (host-late-prompt-144) a read ends at its next pass when another request came (ReadCtx::yield): the pass is the
+    // engine's smallest block - a whole pass over the experts the pass streams (read_pass, nc_model.cpp) - so a read
+    // gives way at a pass's end, never inside it (the plan's "do not cut it smaller").  prefill() checks ctx.yield
+    // between passes as it checks the stop flag.
+    bool reads_yield() const override { return true; }
     int64_t progress() const override { return passes_.load(); }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag_ = flag; }
     uint64_t give_way(int dev, uint64_t bytes) override;

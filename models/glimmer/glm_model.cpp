@@ -2878,7 +2878,10 @@ struct GlimmerModel::Impl {
             if (t0 + m == n && rc.logits) head_into(m - 1, 1, const_cast<float*>(rc.logits->rows));
             // (the walks done stand, their taps are with the drafter.  The wide read ends at its call's end: its passes
             //  overlap across stages, and it has fed the drafter for the length it was asked for)
-            if (stop_flag && stop_flag->load() && t0 + m < n) {
+            // (host-late-prompt-144) the stop flag quits, ReadCtx::yield (another request came) gives way - at a
+            // walk's end, the walks done standing (t0 + m >= kReadSub: at least one has run, so done is never 0).
+            if (t0 + m < n && ((stop_flag && stop_flag->load()) ||
+                               (rc.yield && rc.yield->load(std::memory_order_relaxed)))) {
                 sync_all();
                 return sm::Status{true, "", true, t0 + m};
             }

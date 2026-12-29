@@ -21,6 +21,13 @@ public:
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override;
     Status decode(const Step& step, StepOut& out) override;
     int read_chunk() const override;
+    // (host-late-prompt-144) a read gives way to a request that came while it was under way: the host goes on with
+    // the read that has the least left, so a short late prompt is answered after this chunk instead of waiting for the
+    // whole read.  One prefill call is the engine's one Tc block (read_chunk kChunk == the engine's prefill_chunk),
+    // and run_row looks at the stop flag before the call (hy4_run.hpp:25) - a ReadCtx::yield wired there could end a
+    // call with done 0, which the host reads as a cancel.  The block is already one short chunk, so the host's
+    // ordering is this family's fix; cutting the block smaller is the engine's (the plan's "do not cut it smaller").
+    bool reads_yield() const override { return true; }
     // The host's stop flag (a quit, or the cancel of the chat being read): a read's prefill looks at it before its
     // chunk (between the chunks) and ends the read there (unit 2; the engine's chunk is this call's whole chunk).
     void set_stop_flag(const std::atomic<bool>* flag) override;
