@@ -255,7 +255,7 @@ Status Ds4Model::bind(const BindInput& in) {
     else
         std::fprintf(stderr, "[ds4] the CPU lane: %d routed experts off the card (%.1f GB), computed on the host's "
                              "cores\n",
-                     tiers.cpu, tiers.cpu_blob * (double) tiers.cpu);
+                     tiers.cpu, tiers.cpu_blob * (double) tiers.cpu / 1e9);
     return {};
 }
 
