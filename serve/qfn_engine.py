@@ -636,14 +636,21 @@ def echo_requests(log_path: str, offset: int) -> None:
     """
     with open(log_path, "rb") as f:
         f.seek(offset)
+        inode = os.fstat(f.fileno()).st_ino      # (the file the follower reads: a move gives the path a new inode)
         while True:
-            raw = f.readline()
+            try:
+                raw = f.readline()
+            except (OSError, ValueError):        # (finding 4: a handle closed across a reopen, or the log went away,
+                raw = b""                        #  reads as EOF - the reopen below gets a fresh handle, never a traceback)
             if not raw:
                 time.sleep(0.2)
                 try:                             # (PLAN-log-size-145: the log moved at its cap - the follower goes on
-                    if os.path.getsize(log_path) < f.tell():   #  with the new file, from its start)
-                        f.close()
-                        f = open(log_path, "rb")
+                    st = os.stat(log_path)       #  with the new file, from its start: a new inode says it moved (the
+                    if st.st_ino != inode or st.st_size < f.tell():   #  size check alone can miss it if the new file
+                        fresh = open(log_path, "rb")   #  grows past the old place), or the file shrank under the reader
+                        f.close()                # (the fresh handle first: a failed reopen leaves the old one open,
+                        f = fresh                #  so the readline above never meets a closed handle)
+                        inode = st.st_ino
                 except OSError:
                     pass
                 continue
