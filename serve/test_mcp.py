@@ -436,6 +436,8 @@ class ToolLoop(unittest.TestCase):
         self.assertEqual(sum(m["event"] == "call" for m in mcp), 2)
         self.assertIn({"event": "limit", "max_rounds": 2}, mcp)
         self.assertTrue(mcp[-1].get("skipped"))
+        # (#71: the skipped call says why - the cap, not a bare "not run")
+        self.assertEqual(mcp[-1]["text"], "Tool-round limit reached (2). This call did not run.")
         self.assertEqual(self.chunks(text)[-1]["choices"][0]["finish_reason"], "stop")
 
     # --- the output limit falls right after a call (finish "length"): a call the parser closed still runs (#39's
@@ -477,6 +479,7 @@ class ToolLoop(unittest.TestCase):
         mcp = [c["strata_mcp"] for c in cs2 if "strata_mcp" in c]
         self.assertEqual([m["event"] for m in mcp], ["start", "result"])
         self.assertTrue(mcp[1].get("skipped"))
+        self.assertEqual(mcp[1]["text"], "not run")                  # (#71: not the cap's - the limit cut it off)
         self.assertEqual(cs2[-1]["choices"][0]["finish_reason"], "length")
         self.assertNotIn('"call"', Path(self.log.name).read_text())
 
@@ -490,6 +493,7 @@ class ToolLoop(unittest.TestCase):
         mcp = [c["strata_mcp"] for c in cs2 if "strata_mcp" in c]
         self.assertEqual([m["event"] for m in mcp], ["start", "start", "result", "result"])
         self.assertTrue(all(m.get("skipped") for m in mcp if m["event"] == "result"))
+        self.assertTrue(all(m["text"] == "not run" for m in mcp if m["event"] == "result"))   # (#71: not the cap's)
         self.assertEqual(cs2[-1]["choices"][0]["finish_reason"], "length")
         self.assertNotIn('"call"', Path(self.log.name).read_text())
 
@@ -503,6 +507,7 @@ class ToolLoop(unittest.TestCase):
         self.assertEqual(sum(m["event"] == "call" for m in mcp), 2)
         self.assertIn({"event": "limit", "max_rounds": 2}, mcp)
         self.assertTrue(mcp[-1].get("skipped"))
+        self.assertEqual(mcp[-1]["text"], "Tool-round limit reached (2). This call did not run.")   # (#71)
 
     def test_own_tool_at_length_is_unchanged(self):
         own = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {
@@ -523,10 +528,13 @@ class ToolLoop(unittest.TestCase):
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         r = urllib.request.urlopen(req, timeout=30)
+        seen = []
         for raw in r:
+            seen.append(raw)
             if b'"event": "call"' in raw:
                 break
         r.close()                                                    # the web app's Stop aborts the fetch
+        self.assertFalse([x for x in seen if b"Tool-round limit" in x])   # (#71: a cancelled turn is not the cap's)
         t0 = time.monotonic()
         while time.monotonic() - t0 < 6 and "cancelled" not in Path(self.log.name).read_text():
             time.sleep(0.1)
