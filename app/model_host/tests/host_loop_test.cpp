@@ -4167,6 +4167,94 @@ void thinking_stop_cases(bool device) {
     }
 }
 
+// (PLAN-read-beside-chunk-145) A read's next chunk is sized by TIME while somebody waits or answers (HostConfig::
+// read_wait_chunk): about a second at the read's own measured rate (the toy's unmeasured default: 512 tokens), never
+// below the family's smallest good chunk, and the whole chunk again when nobody is there - the P40's 3.94 s first
+// word (ref/p40-ling-parallel2.txt) becomes about a second.  The four shapes the plan names: a waiting prompt, a
+// running answer, both gone, two long reads at once.  (The read ends are the chunk ends: ev.s[slot].read; the
+// reply-start checkpoint splits the last token off every prompt, so a 1024-prompt read ends .., 1023, 1024.)
+void read_wait_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a read sized by time" : "host seat, a read sized by time";
+    using V = std::vector<int64_t>;
+    constexpr int64_t kChunk = 1024;
+    auto rig = [&](bool on, int rows) {
+        return std::make_unique<Rig>(device, rows, 0, 8, 64, "", (int) kChunk, -1, 2048, nullptr, 2048,
+              [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_wait_chunk = on; }, 1, 1);
+    };
+    const auto fmt = [](const V& v) {
+        std::string s;
+        for (int64_t x : v) s += std::to_string(x) + " ";
+        return s;
+    };
+    {   // a waiting prompt: the long read's first chunk is about a second, not the whole chunk
+        V reads_off, reads_on;
+        for (const bool on : {false, true}) {
+            auto r = rig(on, 1);
+            const auto long_p = prompt_of(41, 1024), short_p = prompt_of(42, 8);
+            r->submit(0, long_p, 3);
+            r->submit(1, short_p, 3);   // (rows=1: it waits in the queue while the long read goes on)
+            r->run();
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(short_p, 3));
+            (on ? reads_on : reads_off) = r->ev.s[0].read;
+        }
+        std::fprintf(stderr, "[read-wait] a waiting prompt beside a long read: the read's chunks %s-> %s\n",
+                     fmt(reads_off).c_str(), fmt(reads_on).c_str());
+        CHECK((reads_off == V{1023, 1024}));   // (the switch off: the whole chunk - the P40's wait)
+        CHECK((reads_on == V{512, 1023, 1024}));   // (on: about a second - 512 at the unmeasured rate's default)
+    }
+    {   // a running answer: the read beside it stays at the floor (as before the switch) and the answer goes on
+        V reads[2];
+        for (const bool on : {false, true}) {
+            auto r = rig(on, 2);
+            const auto answer_p = prompt_of(43, 20), long_p = prompt_of(47, 1024);   // (20 < 512: no rate measured)
+            r->submit(0, answer_p, 300);
+            while (r->ev.s[0].toks.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[0].toks.empty());
+            r->submit(1, long_p, 3);
+            r->run();
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(long_p, 3));
+            CHECK(r->ev.s[0].toks.size() == 300 && r->ev.s[0].error.empty());
+            reads[on] = r->ev.s[1].read;
+        }
+        std::fprintf(stderr, "[read-wait] a running answer beside a long read: the read's chunks %s-> %s\n",
+                     fmt(reads[0]).c_str(), fmt(reads[1]).c_str());
+        CHECK((reads[0] == V{512, 1023, 1024}));   // (the switch off: the floor, as beside_cases pins)
+        CHECK((reads[1] == reads[0]));   // (on: the same - the switch keeps the guarantee, the answer goes on)
+    }
+    {   // both gone: the whole chunk again - a lone read does not lose a token of speed
+        auto r = rig(true, 1);
+        const auto long_p = prompt_of(44, 1024);
+        r->submit(0, long_p, 3);
+        r->run();
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3));
+        std::fprintf(stderr, "[read-wait] both gone: the lone read's chunks %s\n", fmt(r->ev.s[0].read).c_str());
+        CHECK((r->ev.s[0].read == V{1023, 1024}));   // (the whole chunk: nobody waits, nobody answers)
+    }
+    {   // two long reads at once: each is sized by time - the second's chunk from the first's measured rate
+        // (read_hold_ms 600: a 512-token read takes 600 ms, so the measured rate is 0.853 tok/ms and the by-time
+        //  chunk is 768, not the unmeasured default's 512 - the rate the read itself measured)
+        V off0, off1, on0, on1;
+        for (const bool on : {false, true}) {
+            toy::faults().read_hold_ms = 600;
+            auto r = rig(on, 2);
+            const auto p0 = prompt_of(45, 1024), p1 = prompt_of(46, 1024);
+            r->submit(0, p0, 3);
+            r->submit(1, p1, 3);
+            r->run();
+            toy::faults().read_hold_ms = 0;
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(p0, 3) && r->ev.s[1].toks == toy::toy_greedy(p1, 3));
+            if (on) on0 = r->ev.s[0].read, on1 = r->ev.s[1].read;
+            else off0 = r->ev.s[0].read, off1 = r->ev.s[1].read;
+        }
+        std::fprintf(stderr, "[read-wait] two long reads at once: s0 %s-> %s, s1 %s-> %s\n", fmt(off0).c_str(),
+                     fmt(on0).c_str(), fmt(off1).c_str(), fmt(on1).c_str());
+        CHECK((off0 == V{1023, 1024} && off1 == V{1023, 1024}));   // (off: both whole chunks)
+        CHECK((on0 == V{512, 1023, 1024}));   // (on: the first read's chunk is the unmeasured default's)
+        CHECK((on1 == V{768, 1023, 1024}));   // ... the second's, the first read's measured rate's
+    }
+}
+
 int main() {
     sweep_stale_temp_dirs();
 #ifndef _WIN32
@@ -4209,6 +4297,8 @@ int main() {
     read_join_cases(true);
     read_join_fault_cases(false);
     read_join_fault_cases(true);
+    read_wait_cases(false);
+    read_wait_cases(true);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;
