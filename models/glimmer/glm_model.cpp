@@ -7,7 +7,8 @@
 //   cur = rms_norm(x, attn_norm[0])
 //   per layer il:
 //         [x is the tap of target layer il]        copied into the step's taps for the drafter
-//         q, gate, k, v = projections(cur)         qkv_gate (q8_1 path) or four gemv (f32 path)
+//         q, gate, k, v = projections(cur)         qkv_gate (q8_1 path, the four sharing one type) or four gemv;
+//                                                   a mixed-type pack's four walk separately, each by its own
 //         gated = glm_attn_decode_step(...)        QK-norm -> RoPE (local) -> append -> split-K -> gate
 //         y   = o_proj(gated)
 //         res, pre = sandwich(y, x, post_attn_norm, ffn_norm)
@@ -99,7 +100,17 @@ struct LayerW {
                 *ffn_norm = nullptr, *post_ffw_norm = nullptr;
     const void *w_q = nullptr, *w_k = nullptr, *w_v = nullptr, *w_gate = nullptr, *w_o = nullptr,
                *w_up = nullptr, *w_gg = nullptr, *w_down = nullptr;
-    int type_qkvg = 0, type_o = 0, type_up = 0, type_gg = 0, type_down = 0;
+    // Each attention projection's own weight type (the unsloth UD files mix Q4_K / Q5_K / Q6_K across q, k, v,
+    // gate and the output - issue #65): as the other engines do (nemochonk's mat() carries each matrix's own
+    // type, models/nemochonk/model/nc_model.cpp:483; QFN multiplies each projection by its own,
+    // engines/qfn/src/core/layer.cpp:211-213).  The four sharing one type is the common case (the published
+    // packs do): the fused qkv_gate runs there, byte for byte as before.
+    int type_q = 0, type_k = 0, type_v = 0, type_gate = 0;
+    int type_o = 0, type_up = 0, type_gg = 0, type_down = 0;
+    // The type the four attention projections share (-1: they do not - the mixed pack walks them separately).
+    int shared_qkvg() const {
+        return type_q == type_gate && type_q == type_k && type_q == type_v ? type_q : -1;
+    }
     int host[3] = {-1, -1, -1};   // up, gate, down: the matrix's place in HostRing's order (-1: on the card)
     // the CPU slice's view of the layer: the whole host tensors (the slice reads its rows [j0, j1))
     const void *h_up = nullptr, *h_gg = nullptr, *h_down = nullptr;
@@ -1028,12 +1039,16 @@ struct GlimmerModel::Impl {
             W.w_up = ffn(0, "ffn_up.weight", &W.type_up);
             W.w_gg = ffn(1, "ffn_gate.weight", &W.type_gg);
             W.w_down = ffn(2, "ffn_down.weight", &W.type_down);
-            // qkv_gate's contract: the four projections share one type (the published packs do)
-            if (tk != tq || tv != tq || tg != tq)
-                throw std::runtime_error("layer " + std::to_string(il) +
-                                         ": the attention projections do not share one weight type");
-            W.type_qkvg = tq;
-            for (int t : {tq, W.type_o, W.type_up, W.type_gg, W.type_down})
+            // Each projection runs by its own type (the unsloth UD files mix them - issue #65; Ken's rule:
+            // all unsloth files must work).  The four sharing one type keeps the fused qkv_gate (attention()
+            // below); where they do not, the four walk separately, each by its own - the other engines' shape
+            // (nemochonk's mat(), nc_model.cpp:483).
+            W.type_q = tq;
+            W.type_k = tk;
+            W.type_v = tv;
+            W.type_gate = tg;
+            // the four may now differ (above), so the F32 / quantised guard walks all of them, not just q
+            for (int t : {tq, tk, tv, tg, W.type_o, W.type_up, W.type_gg, W.type_down})
                 if ((t == kTypeF32) != !quant_path)
                     throw std::runtime_error("layer " + std::to_string(il) +
                                              ": an F32 pack must be F32 throughout (the f32 path), a quantised "
@@ -1500,7 +1515,10 @@ struct GlimmerModel::Impl {
             const Dims& d = mp->w.d;
             bool ok = gk::glm_read_supported(d.heads / std::max<int64_t>(1, d.kv_n), hd, fmt.ring, fmt.global);
             for (const LayerW& W : mp->layers) {
-                for (const void* p : {W.w_q, W.w_gate, W.w_k, W.w_v}) ok = ok && gk::glm_read_mm_supported(W.type_qkvg, p, E);
+                ok = ok && gk::glm_read_mm_supported(W.type_q, W.w_q, E);
+                ok = ok && gk::glm_read_mm_supported(W.type_gate, W.w_gate, E);
+                ok = ok && gk::glm_read_mm_supported(W.type_k, W.w_k, E);
+                ok = ok && gk::glm_read_mm_supported(W.type_v, W.w_v, E);
                 ok = ok && gk::glm_read_mm_supported(W.type_o, W.w_o, d.qdim) &&
                      gk::glm_read_mm_supported(W.type_up, W.w_up, E) && gk::glm_read_mm_supported(W.type_gg, W.w_gg, E) &&
                      gk::glm_read_mm_supported(W.type_down, W.w_down, d.f_n);
@@ -1700,14 +1718,25 @@ struct GlimmerModel::Impl {
         const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
         const bool local = is_local[(size_t) il] != 0;
         const int64_t qd = w.d.qdim, kd = w.d.kdim;
-        if (quant_path) {
-            mk::qkv_gate(W.type_qkvg, W.w_q, W.w_gate, W.w_k, W.w_v, w.f(B_CUR), w.p[B_XQ], w.f(B_Q), w.f(B_GATE),
+        const int shared = W.shared_qkvg();
+        if (quant_path && shared >= 0) {
+            // the four share one type: the fused projection, as before (the published packs' case)
+            mk::qkv_gate(shared, W.w_q, W.w_gate, W.w_k, W.w_v, w.f(B_CUR), w.p[B_XQ], w.f(B_Q), w.f(B_GATE),
                          w.f(B_KK), w.f(B_VV), E, qd, qd, kd, kd, m, stream);
+        } else if (quant_path) {
+            // the mixed pack (issue #65): the activation quantised once - the fusion's whole point stays -
+            // and the four projections each by their own type: the same calls qkv_gate makes, unfused
+            // (QFN's shape: quantize once, then each projection by its own, engines/qfn/src/core/layer.cpp:211-213).
+            mk::quantize_q8_1(w.f(B_CUR), w.p[B_XQ], E, m, stream);
+            mk::gemv_q(W.type_q, W.w_q, w.p[B_XQ], w.f(B_Q), E, qd, m, stream);
+            mk::gemv_q(W.type_gate, W.w_gate, w.p[B_XQ], w.f(B_GATE), E, qd, m, stream);
+            mk::gemv_q(W.type_k, W.w_k, w.p[B_XQ], w.f(B_KK), E, kd, m, stream);
+            mk::gemv_q(W.type_v, W.w_v, w.p[B_XQ], w.f(B_VV), E, kd, m, stream);
         } else {
-            mk::gemv(W.type_qkvg, W.w_q, w.f(B_CUR), w.f(B_Q), E, qd, m, stream);
-            mk::gemv(W.type_qkvg, W.w_gate, w.f(B_CUR), w.f(B_GATE), E, qd, m, stream);
-            mk::gemv(W.type_qkvg, W.w_k, w.f(B_CUR), w.f(B_KK), E, kd, m, stream);
-            mk::gemv(W.type_qkvg, W.w_v, w.f(B_CUR), w.f(B_VV), E, kd, m, stream);
+            mk::gemv(W.type_q, W.w_q, w.f(B_CUR), w.f(B_Q), E, qd, m, stream);
+            mk::gemv(W.type_gate, W.w_gate, w.f(B_CUR), w.f(B_GATE), E, qd, m, stream);
+            mk::gemv(W.type_k, W.w_k, w.f(B_CUR), w.f(B_KK), E, kd, m, stream);
+            mk::gemv(W.type_v, W.w_v, w.f(B_CUR), w.f(B_VV), E, kd, m, stream);
         }
         if (!staged) stage_stores(mb, il, m);
         const int64_t k = il - mb.g.layer_begin;
@@ -2460,10 +2489,10 @@ struct GlimmerModel::Impl {
         void *const xq = r.b[R::XQ].p, *const xt = r.b[R::XT].p;
         mk::quantize_q8_1(r.f(R::CUR), xq, E, m, s);
         gk::glm_read_mm_prepare(xq, xt, E, m, s);
-        gk::glm_read_mm(W.type_qkvg, W.w_q, xt, r.f(R::Q), E, qd, m, s);
-        gk::glm_read_mm(W.type_qkvg, W.w_gate, xt, r.f(R::GATE), E, qd, m, s);
-        gk::glm_read_mm(W.type_qkvg, W.w_k, xt, r.f(R::KK), E, kd, m, s);
-        gk::glm_read_mm(W.type_qkvg, W.w_v, xt, r.f(R::VV), E, kd, m, s);
+        gk::glm_read_mm(W.type_q, W.w_q, xt, r.f(R::Q), E, qd, m, s);
+        gk::glm_read_mm(W.type_gate, W.w_gate, xt, r.f(R::GATE), E, qd, m, s);
+        gk::glm_read_mm(W.type_k, W.w_k, xt, r.f(R::KK), E, kd, m, s);
+        gk::glm_read_mm(W.type_v, W.w_v, xt, r.f(R::VV), E, kd, m, s);
         mk::glimmer_qk_rms_norm(r.f(R::Q), W.q_norm, r.f(R::QN), m * heads, hd, eps, s);
         mk::glimmer_qk_rms_norm(r.f(R::KK), W.k_norm, r.f(R::KN), m * kvn, hd, eps, s);
         const bool local = is_local[(size_t) il] != 0;
