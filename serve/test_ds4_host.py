@@ -79,9 +79,14 @@ class Ds4HostTranslation(WithFolder):
         out = self.convert(config(self))
         line = model_host.host_args(out)
         for flag, value in (("--family", "ds4"), ("--pack", "/m/maya-ds4"), ("--devices", "0"),
-                            ("--parallel", "1"), ("--max-context", "262144"),
+                            ("--max-context", "262144"),
                             ("--session-dir", "/m/saguaro-ds4/host")):
             self.assertEqual(line[line.index(flag) + 1], value, flag)
+        # (two-chats-default-144: the production shape names no --parallel and the config carries no "parallel"
+        #  key, so the port leaves the key out and the host's own default decides - two chats where the plan has
+        #  room for two at the full context, else one)
+        self.assertNotIn("parallel", out)
+        self.assertNotIn("--parallel", line)
         self.assertTrue(model_host.is_model_host(out))
         self.assertNotIn("args", out)
         self.assertEqual(out["env"][ds4.SWITCH], "1")

@@ -237,7 +237,8 @@ def to_host(cfg: dict, args: list) -> dict:
     elif n is None:
         n = len(cards(cfg)) or 1
     par = take("--parallel")
-    par = _whole("--parallel", par) if isinstance(par, str) else 1
+    par = _whole("--parallel", par) if isinstance(par, str) else None   # (None: two-chats-default-144 - the
+    # host's own default decides: two chats where the plan has room for two at the full context, else one)
 
     # the flags the host does in its own way, whatever their value
     for k in HOST_WAY:
@@ -390,7 +391,9 @@ def to_host(cfg: dict, args: list) -> dict:
 
     out = {k: v for k, v in cfg.items() if k not in ("args", "user_args")}
     out.update(engine="model-host", exe=host_exe(cfg), family="ling", pack=pack,
-               devices=list(range(int(n))), parallel=int(par))
+               devices=list(range(int(n))))
+    if par is not None:
+        out["parallel"] = int(par)
     if ctx is not None:
         out["max_context"] = ctx
     if isinstance(kv, str):

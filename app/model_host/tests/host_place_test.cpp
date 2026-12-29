@@ -1341,6 +1341,82 @@ void kv_format_cases() {
     CHECK(app::kv_refusal(s, "q8").empty() && !app::kv_refusal(s, "q4").empty(), "kv: the declared ones only");
 }
 
+// two-chats-default-144 step 2: the host's default becomes two chats where the plan has room for two at the full
+// context, else one.  The plan's choice per family from the plan's two fixed figures - a 24 GB card with 32 GB RAM,
+// and a 16 GB card with 96 GB RAM.  `room_at` is the host's own verdict at `rows` conversations (host_plan's at():
+// card_demand -> mem::plan -> cache_fit -> the experts' RAM grant), valid and the expert cache at its floor; the
+// choice is two where that holds at two rows, else one.  Glimmer and NemoChonk are the families with a CPU fixture
+// pack; the rest of the table is the manager's card runs (REPORT-two-chats-default-144.md).
+void two_chats_default_cases() {
+    auto room_at = [](const sm::ModelSpec& s, const std::vector<int>& devs, mem::PartMemory& m, int rows,
+                      uint64_t ram_gib, int64_t ctx) {
+        mem::ModelDemand d;
+        if (!app::card_demand(s, devs, rows, 1, &d, ctx, 0).empty()) return false;
+        mem::MachineFacts facts = app::card_facts(devs, m, ram_gib << 30);
+        mem::PlanConfig pc;
+        pc.max_context = (uint64_t) ctx;
+        pc.parallel = (uint64_t) rows;
+        mem::PlanResult r = mem::plan(facts, d, pc);
+        const int64_t cells0 = std::min<int64_t>(ctx, 4096);
+        const app::CacheFit f = app::cache_fit(s, devs, r, app::load_state_bytes(s, devs, rows, cells0));
+        if (f.any) mem::grant_expert_ram(r, d, app::cards_experts(f));
+        mem::settle_expert_ram(r);
+        return r.valid && f.why.empty();
+    };
+    auto choice = [&](const sm::ModelSpec& s, const std::vector<int>& devs, mem::PartMemory& m, uint64_t ram_gib,
+                      int64_t ctx) {
+        return room_at(s, devs, m, 2, ram_gib, ctx) ? 2 : 1;
+    };
+    // the one-card config the helper above builds (built here by hand: the bare name is ambiguous against
+    // saguaro::config's namespace in this function's context)
+    auto one_card = [](const std::string& p, mem::PartMemory& m) {
+        sm::ModelConfig c;
+        c.pack = p;
+        c.devices = {0};
+        c.parallel = 2;
+        const std::vector<int> numa{0};
+        c.topology = app::topology_of({0}, numa, {{0, 1}, {2, 3}}, true, m);
+        return c;
+    };
+    {
+        const std::string pack = glimmer::ref::fixture("tiny-glimmer.gguf");
+        for (auto [vram, ram] : {std::pair<uint64_t, uint64_t>{24, 32}, {16, 96}}) {
+            shape(1, vram << 30);
+            auto m = mem::make_device_part_memory();
+            const sm::ModelSpec s = sm::glimmer::describe_config(one_card(pack, *m));
+            CHECK(s.placement, "glimmer %llu GB: the family places", (unsigned long long) vram);
+            CHECK(room_at(s, {0}, *m, 1, ram, 262144), "glimmer %llu GB: one chat fits at 262144",
+                  (unsigned long long) vram);
+            CHECK(choice(s, {0}, *m, ram, 262144) == 2,
+                  "glimmer %llu GB card with %llu GB RAM: the plan has room for two at the full context",
+                  (unsigned long long) vram, (unsigned long long) ram);
+        }
+        // the fallback: at 4194304 the 4 GB card holds one chat at the full context but not two - the choice is one
+        {
+            shape(1, 4ull << 30);
+            auto m = mem::make_device_part_memory();
+            const sm::ModelSpec s = sm::glimmer::describe_config(one_card(pack, *m));
+            CHECK(room_at(s, {0}, *m, 1, 96, 4194304), "glimmer 4 GB: one chat fits at 4194304");
+            CHECK(!room_at(s, {0}, *m, 2, 96, 4194304), "glimmer 4 GB: two do not fit at 4194304");
+            CHECK(choice(s, {0}, *m, 96, 4194304) == 1, "glimmer 4 GB card: no room for two at the full context, so one");
+        }
+    }
+    {
+        const std::string pack = nemochonk::ref::fixture("tiny-mx.blk.gguf");
+        for (auto [vram, ram] : {std::pair<uint64_t, uint64_t>{24, 32}, {16, 96}}) {
+            shape(1, vram << 30);
+            auto m = mem::make_device_part_memory();
+            const sm::ModelSpec s = nemochonk::model::describe(one_card(pack, *m));
+            CHECK(s.placement, "nemochonk %llu GB: the family places", (unsigned long long) vram);
+            CHECK(room_at(s, {0}, *m, 1, ram, 262144), "nemochonk %llu GB: one chat fits at 262144",
+                  (unsigned long long) vram);
+            CHECK(choice(s, {0}, *m, ram, 262144) == 2,
+                  "nemochonk %llu GB card with %llu GB RAM: the plan has room for two at the full context",
+                  (unsigned long long) vram, (unsigned long long) ram);
+        }
+    }
+}
+
 int main() {
     try {
         kv_format_cases();
@@ -1351,6 +1427,7 @@ int main() {
         nemochonk_cases();
         capability_cases();
         glimmer_cases();
+        two_chats_default_cases();
         toy_cases();
         expert_store_cases();
         host_ram_cases();

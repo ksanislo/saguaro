@@ -20,9 +20,12 @@ Pascal cards - these off by default, the fixes on:
 New:
 
 - **Ling-3.2-air runs on the model host** on one or two NVIDIA cards under Linux; your config starts without a change.
-  On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to 27, and two chats are answered at once
-  where the config allows them (`--parallel 2`). AMD cards, three and more cards and Windows stay on `saguaro-ling`;
+  On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to 27, and two chats are answered at once.
+  AMD cards, three and more cards and Windows stay on `saguaro-ling`;
   `SAGUARO_LING_HOST=0` goes back to it, `=1` asks for the host.
+- **Two chats at once by default on the model host**, for every model whose config names no number: where the memory
+  holds two at the full context, else one; the start says which and why. A lone chat loses no speed, and a
+  `--parallel` in the config always wins.
 - **Five more models are ported to the model host, off by default** - the old engine serves them until their card
   tests pass. `SAGUARO_IK2_HOST=1` serves Inkling 2 on `saguaro-model`, and the setup builds that host for it and for
   Ling, so an ordinary install has both. `SAGUARO_DS4_HOST`, `SAGUARO_GLM_HOST`,
