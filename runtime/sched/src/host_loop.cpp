@@ -328,6 +328,14 @@ void HostLoop::run() {
 #if defined(__linux__)
     thread_ = pthread_self();
 #endif
+    // PLAN-session-cap-start-144: the session folder's size limit holds from the start, not from the next save -
+    // the check a write runs, once with nothing to write, on the loop's first turn: after the host said ready,
+    // before any request, and never a chat in use (dir_room leaves a busy, a reading or a saving record alone).
+    if (cfg_.start_room && !room_done_) {
+        room_done_ = true;
+        std::string why;
+        if (!store_.start_room(why)) std::fprintf(stderr, "[host] the session folder at the start: %s\n", why.c_str());
+    }
     if (cfg_.watchdog_ms > 0)
         dog = std::make_unique<Watchdog>(Watchdog::Config{
             cfg_.watchdog_ms, cfg_.watchdog_io_ms,
