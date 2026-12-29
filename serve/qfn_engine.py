@@ -1059,22 +1059,43 @@ def parse_bra_line(line):
 
 
 _TAG_RE = re.compile(r"<\s*\|?\s*/?\s*[A-Za-z][\w:.-]*\s*\|?\s*>")
-_THINK_TAG = r"<\s*(?:\|\s*)?(?:/\s*)?\s*\|?\s*think(?:ing)?\s*\|?\s*>"
+# (PLAN-turn-reuse-families-144: the namespaced reasoning tags other families write - MiniMax-M3.1's <mm:think>,
+# Hy4-flash's <think:..> suffix - beside Qwen's own <think>; the plain spellings match as before)
+_THINK_TAG = r"<\s*(?:\|\s*)?(?:/\s*)?\s*(?:[A-Za-z][\w.-]*:)?\s*\|?\s*think(?:ing)?(?::[\w.-]+)?\s*\|?\s*>"
 _THINK_PAIR_RE = re.compile(_THINK_TAG + r".*?" + _THINK_TAG, re.S | re.I)
+# (PLAN-turn-reuse-families-144: reasoning that is not a think tag pair - Inkling 2's <|content_thinking|> segment,
+# Muse Glimmer's to=self message, NemoChonk's [THINK] brackets: the pair goes out with its reasoning)
+_SEGMENT_PAIRS_RE = re.compile(
+    r"<\|content_thinking\|>.*?<\|end_message\|>"
+    r"|<\|start\|>assistant\s+to=self<\|message\|>.*?<\|eom\|>"
+    r"|\[THINK\].*?\[/THINK\]", re.S | re.I)
+# (PLAN-turn-reuse-families-144: the other families' marks that are neither tags nor words of the answer - Muse
+# Glimmer's message headers, Inkling 2's called tool's name after its model mark, MiniMax-M3.1's namespace and
+# turn tokens.  The guard compares words, and these are none of the answer's.)
+_FAMILY_MARKS_RE = re.compile(
+    r"<\|start\|>[^<]*?<\|message\|>"          # Muse Glimmer: <|start|>role to=.. <|message|>
+    r"|<\|message_model\|>[A-Za-z_][\w.-]*"    # Inkling 2: the called tool's name after <|message_model|>
+    r"|\]<\][\w.-]*\[>\[?"                     # MiniMax-M3.1: the namespace token ]<]minimax[>[
+    r"|\]~!?b(?:\]|\[)?"                       # MiniMax-M3.1: ]~b] and ]~!b[
+    r"|\[e~\[")                                # MiniMax-M3.1: its eos
 
 
 def _after_last_think_close(text: str) -> str:
-    """The text after the last reasoning close (`</think>`, `< |/think|>`, ...): the reasoning is before it."""
+    """The text after the last reasoning close (`</think>`, `< |/think|>`, `</mm:think>`, `</think:..>`, ...): the
+    reasoning is before it."""
     cut = 0
     for m in re.finditer(r"<[^<>]*>", text):
-        if re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower().startswith("/think"):
+        if re.match(r"/(?:[A-Za-z][\w.-]*:)?think", re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower()):
             cut = m.end()
     return text[cut:]
 
 
 def _fold_words(text) -> str:
     """Words with tags and reasoning blocks out, whitespace folded to single spaces (word boundaries kept)."""
-    return " ".join(_TAG_RE.sub(" ", _THINK_PAIR_RE.sub(" ", str(text or ""))).split())
+    out = _SEGMENT_PAIRS_RE.sub(" ", str(text or ""))
+    out = _FAMILY_MARKS_RE.sub(" ", out)
+    out = _THINK_PAIR_RE.sub(" ", out)
+    return " ".join(_TAG_RE.sub(" ", out).split())
 
 
 def _canon_value(value):
@@ -1094,13 +1115,42 @@ def _canon_call(name, args) -> tuple:
 
 
 def _split_calls(text: str) -> tuple[str, list[str]]:
-    """(the text outside the tool-call blocks, the blocks' inner texts) - `<tool_calls>` wrappers are not calls."""
+    """(the text outside the tool-call blocks, the blocks' inner texts) - `<tool_calls>` wrappers are not calls.
+    (PLAN-turn-reuse-families-144: the families' own call spellings beside Qwen's `<tool_call>` - NemoChonk's
+    `[TOOL_CALLS]name[ARGS]{json}`, Muse Glimmer's `<atem:invoke>` inside its function_calls block, Inkling 2's
+    `<|content_invoke_tool_json|>{json}<|end_message|>`.)"""
+    marks = re.compile(r"\[TOOL_CALLS\]")          # NemoChonk: one per call, the JSON object after [ARGS]
+    pos = marks.search(text)
+    if pos:
+        said, spans, i = text[:pos.start()], [], pos.start()
+        while i != -1:
+            j = text.find("[TOOL_CALLS]", i + 1)
+            end = len(text) if j == -1 else j
+            args = re.compile(r"\[ARGS\]\s*").search(text, i)
+            if args and args.end() <= end:
+                try:
+                    _, end = json.JSONDecoder().raw_decode(text, args.end())
+                except ValueError:
+                    pass
+            spans.append(text[i:end])
+            i = j
+        return said, spans
     blocks, first, last_close = [], None, 0
     for m in re.finditer(r"<[^<>]*>", text):
         inner = re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower()
         if inner.startswith("/tool_call") and not inner.startswith("/tool_calls"):
             last_close = m.end()
         elif inner == "tool_call" or inner.startswith(("tool_call:", "tool_call=")):
+            if first is None:
+                first = m.start()
+            blocks.append(m.end())
+        elif inner.startswith("atem:invoke"):
+            # (Muse Glimmer: the called tool's name is in the invoke tag itself, so the block starts at the tag)
+            if first is None:
+                first = m.start()
+            blocks.append(m.start())
+        elif inner == "content_invoke_tool_json":
+            # (Inkling 2: the JSON object - the name and its arguments - follows the marker, to <|end_message|>)
             if first is None:
                 first = m.start()
             blocks.append(m.end())
@@ -1111,7 +1161,8 @@ def _split_calls(text: str) -> tuple[str, list[str]]:
         end = len(text)
         for m in re.finditer(r"<[^<>]*>", text[start:]):
             inner = re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower()
-            if inner.startswith("/tool_call") or inner == "tool_call" or inner.startswith(("tool_call:", "tool_call=")):
+            if inner.startswith("/tool_call") or inner == "tool_call" or inner.startswith(("tool_call:", "tool_call=")) \
+                    or inner.startswith("/atem:invoke") or inner == "end_message":
                 end = start + m.start()
                 break
         spans.append(text[start:end])
@@ -1120,17 +1171,30 @@ def _split_calls(text: str) -> tuple[str, list[str]]:
 
 
 def _parse_call_block(block: str):
-    """One call block as (name, arguments): `<function=..><parameter=..>`, `<invoke name=..>`, `<arg_key>` /
-    `<arg_value>`, or JSON.  None for a spelling this does not read (the caller then counts, not compares)."""
+    """One call block as (name, arguments): `<function=..><parameter=..>`, `<invoke name=..>` (Muse Glimmer's
+    `<atem:invoke>` with its `<atem:parameter name=..>` pairs included), NemoChonk's `[TOOL_CALLS]name[ARGS]{json}`,
+    `<arg_key>` / `<arg_value>`, or JSON (Inkling 2's `{"name":..,"args":..}` included).  None for a spelling this
+    does not read (the caller then counts, not compares)."""
+    m = re.match(r"\[TOOL_CALLS\]\s*([^\[\s]+)\[ARGS\]\s*(.*)", block, re.S)
+    if m:
+        try:
+            args, _ = json.JSONDecoder().raw_decode(m.group(2).lstrip())
+        except ValueError:
+            return None
+        return _canon_call(m.group(1), args) if isinstance(args, dict) else None
     m = re.search(r"<function\s*=\s*([^\s>]+)\s*>", block, re.I)
     if m:
         args = {k: v.strip() for k, v in re.findall(
             r"<parameter\s*=\s*([^\s>]+)\s*>(.*?)</parameter\s*>", block, re.S | re.I)}
         return _canon_call(m.group(1), args)
-    m = re.search(r'<invoke\s+name\s*=\s*["\']([^"\']+)["\']\s*>', block, re.I)
+    m = re.search(r'<[\w:.-]*invoke\s+name\s*=\s*["\']([^"\']+)["\']\s*>', block, re.I)
     if m:
-        args = {k: v.strip() for k, v in re.findall(
-            r"<([A-Za-z][\w:.-]*)\s*>(.*?)</\1\s*>", block[m.end():], re.S)}
+        rest = block[m.end():]
+        args = {k: v.strip() for k, v in re.findall(        # (Muse Glimmer: <atem:parameter name="k">v</atem:parameter>)
+            r'<[\w:.-]*parameter\s+name\s*=\s*["\']([^"\']+)["\']\s*>(.*?)</[\w:.-]*parameter\s*>', rest, re.S)}
+        if not args:
+            args = {k: v.strip() for k, v in re.findall(
+                r"<([A-Za-z][\w:.-]*)\s*>(.*?)</\1\s*>", rest, re.S)}
         return _canon_call(m.group(1), args)
     pairs = re.findall(r"<arg_key[^>]*>(.*?)</arg_key[^>]*>\s*<arg_value[^>]*>(.*?)</arg_value[^>]*>", block, re.S | re.I)
     if pairs:
@@ -1144,7 +1208,7 @@ def _parse_call_block(block: str):
         return None
     if isinstance(data, dict):
         fn = data.get("function") if isinstance(data.get("function"), dict) else data
-        args = fn.get("arguments", fn.get("input", {}))
+        args = fn.get("arguments", fn.get("input", fn.get("args", {})))   # (Inkling 2 names its object "args")
         if isinstance(args, str):
             try:
                 args = json.loads(args)
