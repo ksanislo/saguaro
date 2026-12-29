@@ -813,6 +813,157 @@ static void test_dev_logits(const std::string& pack) {
     CHECK(dev_of(3) == -1);   // (and off again where it was unset)
 }
 
+// (mm3-index-elastic-145) The sparse attention's index keys grow with the conversation behind
+// SAGUARO_MM3_INDEX_GROWS - the old engine's elastic index (el_pos) ported to the model host.  Off (the default,
+// ref/RULES.md:7, off until measured on a card): the index part is Tier::vram kept for the whole context and the plan
+// books its whole-context footprint in the card's guarantee, byte for byte as every unit before.  On: the index part
+// is StatePart::grows - the plan leaves its whole-context footprint out of the guarantee (only the growth's transient
+// stands), the placement says so by name, and the layer split prices it at the load's cells; the experts give way as
+// the region grows (the give-way this family already wires) and the full context stays reachable.
+static void test_index_grows(const std::string& pack) {
+    const auto part = [](const sm::ModelSpec& s, const char* name) -> const sm::StatePart* {
+        for (const sm::StatePart& p : s.state)
+            if (p.name == name) return &p;
+        return nullptr;
+    };
+    const auto noted = [](const sm::ModelSpec& s) {
+        if (!s.placement) return false;
+        for (const std::string& n : s.placement->notes)
+            if (n.find("SAGUARO_MM3_INDEX_GROWS") != std::string::npos) return true;
+        return false;
+    };
+
+    // ---- the declaration: off keeps the index at the whole context and marks nothing growing, on marks it growing
+    unsetenv("SAGUARO_MM3_INDEX_GROWS");
+    sm::ModelConfig c = config(pack, {0});
+    c.max_context = 131072;
+    const sm::ModelSpec off = fam::describe_family(c);
+    CHECK(off.placement && !off.placement->devices.empty());
+    CHECK(part(off, "index.0") && part(off, "index.0")->tiers == sm::Tier::vram && !part(off, "index.0")->grows);
+    for (const sm::StatePart& p : off.state)
+        if (p.name != "index.0") CHECK(!p.grows);
+    CHECK(!noted(off));
+
+    setenv("SAGUARO_MM3_INDEX_GROWS", "1", 1);
+    const sm::ModelSpec on = fam::describe_family(c);
+    CHECK(part(on, "index.0") && part(on, "index.0")->tiers == sm::Tier::vram && part(on, "index.0")->grows);
+    CHECK(part(on, "index.0")->bytes_per_cell == part(off, "index.0")->bytes_per_cell);
+    CHECK(part(on, "index.0")->blocks == part(off, "index.0")->blocks);
+    for (const sm::StatePart& p : on.state)
+        if (p.name != "index.0") CHECK(!p.grows);
+    CHECK(noted(on));
+    // (only the flag and the note differ: the same part, the same one-card placement, the same state count)
+    CHECK(on.placement && on.placement->devices.size() == off.placement->devices.size());
+    CHECK(on.placement->devices[0].weight_bytes == off.placement->devices[0].weight_bytes);
+    CHECK(on.state.size() == off.state.size());
+
+    // ---- the plan's figures: the index's whole-context footprint leaves the card's guarantee - 16 and 24 GB, 1 and
+    // 2 chats, at 131072 and at the model's full context.  The must (weights, buffers, the growth's transient) is
+    // untouched; the need drops by exactly the rows x context x index bytes the whole-context booking held.
+    const uint64_t ix = part(on, "index.0")->bytes_per_cell;
+    CHECK(ix > 0);
+    for (uint64_t card_gib : {16u, 24u}) {
+        for (int rows : {1, 2}) {
+            for (int64_t cx : {(int64_t) 131072, kTrained}) {
+                mem::ModelDemand d_off{}, d_on{};
+                CHECK(saguaro::app::card_demand(off, {0}, rows, 1, &d_off, cx, 0).empty());
+                CHECK(saguaro::app::card_demand(on, {0}, rows, 1, &d_on, cx, 0).empty());
+                CHECK(d_off.device_kv_bytes_per_token.size() == 1 && d_on.device_kv_bytes_per_token.size() == 1);
+                CHECK(d_off.device_kv_bytes_per_token[0] - d_on.device_kv_bytes_per_token[0] == ix);
+                CHECK(d_off.device_must_bytes == d_on.device_must_bytes);
+                mem::MachineFacts facts;
+                mem::DeviceFact df;
+                df.vram_bytes = card_gib << 30;
+                facts.devices.push_back(df);
+                facts.ram_bytes = 64ull << 30;
+                mem::PlanConfig pc;
+                pc.parallel = rows;
+                pc.max_context = (uint64_t) cx;
+                const mem::PlanResult r_off = mem::plan(facts, d_off, pc);
+                const mem::PlanResult r_on = mem::plan(facts, d_on, pc);
+                CHECK(r_off.devices.size() == 1 && r_on.devices.size() == 1);
+                if (r_off.devices.size() != 1 || r_on.devices.size() != 1) continue;
+                const uint64_t drop = (uint64_t) rows * (uint64_t) cx * ix;
+                CHECK(r_off.devices[0].guarantee - r_on.devices[0].guarantee == drop);
+                CHECK(r_off.devices[0].need - r_on.devices[0].need == drop);
+            }
+        }
+    }
+    unsetenv("SAGUARO_MM3_INDEX_GROWS");
+
+    // ---- growth over the line and a restored long chat: the Store grows the index region past the load's cells,
+    // and a park and a bring-back keep it resident at the grown size
+    {
+        sm::ModelConfig gc = config(pack, {0, 1});
+        gc.max_context = 2048;
+        const sm::ModelSpec s = fam::describe_family(gc);
+        const auto pmem = saguaro::mem::make_host_part_memory();
+        saguaro::conv::StoreConfig sc;
+        sc.initial_cells = 64;
+        sc.max_cells = 2048;
+        for (const sm::StatePart& p : s.state) sc.part_dev.push_back(p.dev);
+        saguaro::conv::Store store(s, *pmem, sc);
+        std::string err;
+        saguaro::conv::Record* rec = store.create(0, err);
+        CHECK(rec != nullptr);
+        if (rec) {
+            const int ix_part = 4;   // (k, k_scale, v, v_scale, index: the index is the fifth part of a stage)
+            CHECK(ix_part < (int) s.state.size() && s.state[(size_t) ix_part].name == "index.0");
+            CHECK(store.ensure_cells(*rec, 1500, err));
+            CHECK(store.kv(*rec).parts[(size_t) ix_part].vram.cells >= 1500);
+            CHECK(store.stats().grows > 0);
+            // (the long chat's tokens: park copies the index by fed, and the bring-back sizes the region by it -
+            // store.cpp's part_to_host and make_resident - so a fed record comes back at the grown size)
+            rec->fed.assign((size_t) 1500, 7);
+            CHECK(store.park(*rec, err) && store.make_resident(*rec, err));
+            CHECK(store.kv(*rec).parts[(size_t) ix_part].vram.cells >= 1500);
+        }
+    }
+
+    // ---- give and take back: a conversation growing past the plan's budget makes the card's expert cache give way
+    // (at most down to its floor), and a quiet point takes it back - the CardBudget over this family's cache, the
+    // give-way the host wires at load (host_main.cpp's book_as_used)
+    {
+        setenv("SAGUARO_MM3_INDEX_GROWS", "1", 1);
+        sm::ModelConfig gc = config(pack, {0});
+        gc.max_context = 8192;
+        const sm::ModelSpec s = fam::describe_family(gc);
+        unsetenv("SAGUARO_MM3_INDEX_GROWS");
+        mem::ModelDemand d;
+        CHECK(saguaro::app::card_demand(s, {0}, 1, 1, &d, 8192, 0).empty());
+        mem::MachineFacts facts;
+        mem::DeviceFact df;
+        df.vram_bytes = 16ull << 30;
+        facts.devices.push_back(df);
+        facts.ram_bytes = 64ull << 30;
+        mem::PlanConfig pc;
+        pc.parallel = 1;
+        pc.max_context = 8192;
+        const mem::PlanResult r = mem::plan(facts, d, pc);
+        CHECK(r.devices.size() == 1);
+        if (r.devices.size() != 1) return;
+        const std::vector<uint64_t> load_state = saguaro::app::load_state_bytes(s, {0}, 1, 64);
+        const saguaro::app::CacheFit f = saguaro::app::cache_fit(s, {0}, r, load_state);
+        CHECK(f.any && f.slot_bytes[0] > 0 && f.slots[0] > f.floor[0]);
+        if (!f.any || f.slot_bytes[0] == 0 || f.slots[0] <= f.floor[0]) return;
+        const std::vector<uint64_t> cb = saguaro::app::cache_bytes(f);
+        const uint64_t taken = r.devices[0].must + cb[0];
+        const uint64_t state = r.devices[0].capacity > taken ? r.devices[0].capacity - taken : 0;
+        saguaro::app::CardBudget budget;
+        budget.init({0}, {state}, f);
+        uint64_t gave = 0, took = 0;
+        budget.give_way = [&](int, uint64_t b) { gave += b; return b; };
+        budget.take_back = [&](int, uint64_t b) { took += b; return b; };
+        const uint64_t want = f.slot_bytes[0] * 2;   // (a growth past the budget: two slots' worth)
+        budget.make_room(0, state, want, false);
+        CHECK(gave > 0 && gave <= (f.slots[0] - f.floor[0]) * f.slot_bytes[0]);
+        CHECK(budget.given[0] == gave);
+        CHECK(budget.quiet(0, state) == 0);   // (a quiet point right after a give-way: a growth is under way)
+        CHECK(budget.quiet(0, state, true) > 0);
+        CHECK(took > 0 && took <= gave);
+    }
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -888,6 +1039,7 @@ int main() {
     test_ring_moves(pack);
     test_booked_once(pack);
     test_dev_logits(pack);
+    test_index_grows(pack);
     test_registry(pack);
     test_pack_path(dir);
     std::filesystem::remove_all(dir);
