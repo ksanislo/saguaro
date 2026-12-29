@@ -176,6 +176,19 @@ struct RoutePackWin {
 };
 void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_ent, RoutePackWin* dst, cudaStream_t s);
 
+/// (ling-doorbell-144) THE DOORBELL PUBLISH - QFN's doorbell_publish ported (engines/qfn/src/kernels/cuda/
+/// elementwise.cu:317-333).  ONE kernel on the compute stream's own queue writes the layer's hand-off - the
+/// route pack's words, then the CPU lane's `cur` rows - into MAPPED PINNED host memory, fences
+/// (`__threadfence_system`) so the ring is ordered after the payload, and rings `*d_seq` with an IN-MEMORY
+/// increment: a value passed in is evaluated on the host at capture time, so a captured graph would ring the
+/// same number on every replay (QFN elementwise.cu:188-191).  The host polls the ring (ling_model.cu's
+/// Model::doorbell_wait).  On HIP the ring is fenced twice (#697: on RDNA4 gfx1201 the volatile store alone
+/// can sit in L2 until the stream syncs - QFN elementwise.cu:206-214, 329-331).
+void route_db_publish(const float* cur, int64_t ncur, const RoutePack* d_pack, RoutePack* h_pack, float* h_cur,
+                      uint32_t* d_seq, cudaStream_t s);
+void route_db_publish_win(const float* cur, int64_t ncur, const RoutePackWin* d_packs, int npacks,
+                          RoutePackWin* h_packs, float* h_cur, uint32_t* d_seq, cudaStream_t s);
+
 /// Fast 2-stage on-device top-1 + softmax confidence probability for a single logit row (writes 2 floats: {bits(id), prob}).
 void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, cudaStream_t s);
 

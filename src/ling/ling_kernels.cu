@@ -2709,6 +2709,39 @@ void pack_route_win_cpu(const int* ids, const float* w, const int* who, int n_en
     pack_route_win_cpu_kernel<<<1, 32, 0, s>>>(ids, w, who, n_ent, dst);
 }
 
+// (ling-doorbell-144) THE DOORBELL PUBLISH - QFN's doorbell_publish_kernel ported
+// (engines/qfn/src/kernels/cuda/elementwise.cu:317-333): the payload's stores, then the system-scope fence, then
+// the ring by thread 0 - the ring ordered AFTER the payload, or the host reads a payload that has not landed.
+// The ring is an in-memory increment, not a stored literal (a captured graph would ring the same number every
+// replay - QFN elementwise.cu:188-191).  The second fence after the ring is HIP-only: on RDNA4 (gfx1201) the
+// volatile store alone can sit in the card's L2 until the stream syncs (QFN elementwise.cu:206-214, #697).
+__global__ void route_db_publish_kernel(const float* __restrict__ cur, int64_t ncur, const int* __restrict__ pack,
+                                        int nwords, int* __restrict__ h_pack, float* __restrict__ h_cur,
+                                        uint32_t* __restrict__ seq) {
+    for (int64_t i = (int64_t) threadIdx.x; i < (int64_t) nwords; i += (int64_t) blockDim.x) h_pack[i] = pack[i];
+    for (int64_t i = (int64_t) threadIdx.x; i < ncur; i += (int64_t) blockDim.x) h_cur[i] = cur[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+#if defined(__HIPCC__)
+        __threadfence_system();
+#endif
+    }
+}
+
+void route_db_publish(const float* cur, int64_t ncur, const RoutePack* d_pack, RoutePack* h_pack, float* h_cur,
+                      uint32_t* d_seq, cudaStream_t s) {
+    route_db_publish_kernel<<<1, 256, 0, s>>>(cur, ncur, (const int*) d_pack, (int) (sizeof(RoutePack) / 4),
+                                              (int*) h_pack, h_cur, d_seq);
+}
+
+void route_db_publish_win(const float* cur, int64_t ncur, const RoutePackWin* d_packs, int npacks,
+                          RoutePackWin* h_packs, float* h_cur, uint32_t* d_seq, cudaStream_t s) {
+    route_db_publish_kernel<<<1, 256, 0, s>>>(cur, ncur, (const int*) d_packs,
+                                              npacks * (int) (sizeof(RoutePackWin) / 4), (int*) h_packs, h_cur, d_seq);
+}
+
 void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, cudaStream_t s) {
     constexpr int kBlocks = 128;
     top1_prob_s1_kernel<<<kBlocks, 256, 0, s>>>(logits, n, scratch_val, scratch_idx);
