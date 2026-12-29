@@ -2860,13 +2860,12 @@ size_t read_work_need(const Model& M, int n_read) {   // (the AMD grouped expert
 #else
 size_t read_work_need(const Model&, int) { return 0; }
 #endif
+bool g_read_passed = false;   // a prompt pass has run: its first-use buffers exist
 bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
     err.clear();
     if (!g_kv_vmm) return true;
     if (!dev_cache(0).pools_vmm) return true;
-    static bool let_through = false;   // (a second ask: the read let through before it has its first-use buffers)
-    const bool read_before = let_through;
-    let_through = true;
+    const bool read_before = g_read_passed;
 #ifdef MAYA_USE_HIP
     if (maya::ds4::lt::available()) (void) maya::ds4::lt::prepare();   // (idempotent; its own line if refused - as in kv_grow, the workspace is reserved before the free figure is read)
 #endif
@@ -2882,7 +2881,6 @@ bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
     size_t fr2 = 0;
     mem_info(&fr2, &tot);
     if ((!ok || fr2 < floor_b) && fr2 < ik2plan::read_least(work_need, work_have, read_before)) {
-        let_through = read_before;
         char b[320];
         std::snprintf(b, sizeof b,
             "the prompt read's work buffers need %.2f GiB free (the BLAS workspaces' slack and the AMD grouped"
@@ -17002,6 +17000,7 @@ int main(int argc, char** argv) {
                                 last_c ? OutMode::kLogits : OutMode::kNone, std::string(), lo, nullptr, t_exp);
                     }                                             //  QFN's meaning: the read's own running time, the
                     r.read_ms += (now() - f0) * 1e3;              //  waits between passes and the others' steps out)
+                    g_read_passed = true;
                     std::swap(g_img, r.img);
                     if (last_c) sh[r.slot].last = std::move(lo);
                     r.p0 += n;
@@ -17497,6 +17496,7 @@ int main(int argc, char** argv) {
                                                 last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp, drafter,
                                                 last_c);   // (the drafter's context for these positions: their taps)
                             read_ms += (now() - f0) * 1e3;
+                            g_read_passed = true;
                             if (last_c) last = std::move(lo);
                             if (serve_maya) {   // (read, total, ms, tok/s, reused; new_read= this read's own tokens
                                 const double ms = (now() - t0) * 1e3;   //  from its reused base, read_ms= its own
@@ -17527,6 +17527,7 @@ int main(int argc, char** argv) {
                             forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                     std::string(), lo, nullptr, t_exp);
                             read_ms += (now() - f0) * 1e3;
+                            g_read_passed = true;
                             if (last_c) last = std::move(lo);
                             if (serve_maya) {
                                 const double ms = (now() - t0) * 1e3;
