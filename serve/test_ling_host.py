@@ -301,6 +301,7 @@ class LingHostDrafting(unittest.TestCase):
         self.assertNotIn("draft", out)
 
 
+@mock.patch.object(sys, "platform", "linux")   # (the rule of a card's host: a Mac has its own)
 class LingHostSwitch(unittest.TestCase):
     def test_the_default_stays_saguaro_ling(self):
         """(PLAN-ling-server-144 step 1: the default stays saguaro-ling until the card tests pass.)"""
