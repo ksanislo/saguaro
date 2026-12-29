@@ -285,7 +285,8 @@ class ModelHostEngine:
     """One `saguaro-model` process, driven over wire 3."""
 
     QUIET_S = 0.5          # a heartbeat (None) when the slot has been quiet this long
-    PLACE_S = 120.0        # the bplace answer's wait
+    PLACE_S = 120.0        # the bplace answer's wait, and how long the host may show no sign of life and stay ended
+    ACT_EVERY_S = 0.5      # (host-slow-read-144) how often the place wait samples the host's CPU/disk while it waits
     DRAIN_S = 60.0         # an early leave's drain to its bdone
     keeps_stopped_read = True   # a stopped request's conversation stays at the token it reached: the next goes on there
     closes_thinking = False     # (the host reads no _think_budget: the server closes the thinking, Service.host_close)
@@ -428,6 +429,25 @@ class ModelHostEngine:
 
     def _gone(self, what=None):
         return self.Died(f"the model host {what or 'is gone'} ({self.client.last_err or 'its pipe closed'})")
+
+    def _activity(self):
+        """(CPU seconds, disk bytes read + written) the host process has used so far; None without psutil.
+        (host-slow-read-144: StrataEngine's _activity, serve/server.py - the process's own work, the sign behind
+        "a silent engine that is working is never ended".)"""
+        try:
+            import psutil
+            p = psutil.Process(self.proc.pid)
+            t, io = p.cpu_times(), p.io_counters()
+            return t.user + t.system, io.read_bytes + io.write_bytes
+        except Exception:                             # noqa: BLE001 - no psutil or no access: nothing to decide on
+            return None
+
+    @staticmethod
+    def _worked(base, now, window_s):
+        """The host did work between two _activity samples: its disk moved (a read under way, however slow the
+        drive) or it used CPU past an idle thread's poll.  (host-slow-read-144: StrataEngine's engine_frozen,
+        serve/server.py:1708, turned around - the drive's read is the sign the frame stream cannot carry.)"""
+        return (now[1] - base[1]) > 0 or (now[0] - base[0]) > max(0.5, 0.02 * window_s)
 
     # ---- the stream
 
@@ -585,18 +605,43 @@ class ModelHostEngine:
                 self.client.send_message(name, fields)
             except EngineGone:                         # (its pipe closed since the look above)
                 raise self._gone() from None
-            client, answers, end = self.client, self._placed, time.monotonic() + self.PLACE_S
-            try:
-                while True:
-                    try:
-                        placed, q = answers.get(timeout=min(1.0, self.PLACE_S))
+            client, answers = self.client, self._placed
+            # (host-slow-read-144: a long read call is not a dead engine.  The host places a request at its
+            #  intake, on the thread that drives the reads, so a request that arrives while another's prompt
+            #  read runs - a slow drive's read of a wide prompt, minutes inside one prefill() call - waits for
+            #  its place while the host is very much alive.  Wait for that place while the host shows a sign
+            #  of life: a frame of the read under way arriving (brp's progress events), or the process working
+            #  (its disk or CPU up since the last look - a silent drive read, StrataEngine's rule, the
+            #  _stall_check / engine_frozen of serve/server.py).  Say so to the client's stream with a
+            #  heartbeat each QUIET_S of the wait; only a host with no sign of life at all for PLACE_S is
+            #  ended, and ended cleanly as F14 below asks.)
+            last_life = time.monotonic()
+            last_heard, act, act_t = client.last_heard, self._activity(), time.monotonic()
+            beat, placed, q, dead = last_life, None, None, False
+            while True:
+                try:
+                    placed, q = answers.get(timeout=min(1.0, self.PLACE_S))
+                    break
+                except queue.Empty:
+                    if client.ended:                   # (it died before it answered: nothing to wait for)
+                        raise self._gone() from None
+                    now, lived = time.monotonic(), False
+                    if client.last_heard != last_heard:
+                        last_heard, lived = client.last_heard, True
+                    elif now - act_t >= self.ACT_EVERY_S:
+                        act_t, cur = now, self._activity()
+                        if cur is not None:
+                            lived = act is not None and self._worked(act, cur, now - last_life)
+                            act = cur
+                    if lived:
+                        last_life = now
+                    elif now - last_life >= self.PLACE_S:
+                        dead = True                    # (no sign of life for PLACE_S: frozen or gone)
                         break
-                    except queue.Empty:
-                        if client.ended:               # (it died before it answered: nothing to wait for)
-                            raise self._gone() from None
-                        if time.monotonic() >= end:
-                            raise
-            except queue.Empty:
+                    if now - beat >= self.QUIET_S:
+                        beat = now
+                        yield None                     # (a heartbeat: the host lives, its place is coming)
+            if dead:
                 # (F14: a late bplace would answer the NEXT request and every placement after it: the stream is out
                 #  of step for good - the host is stopped, its exit save kept, and the next request starts a fresh one)
                 self._stop_host()
