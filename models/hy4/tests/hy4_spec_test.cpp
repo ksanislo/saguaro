@@ -5,6 +5,7 @@
 #include "hy4/hy4_draft.hpp"
 #include "hy4/hy4_run.hpp"
 #include "hy4/hy4_spec.hpp"
+#include "hy4/hy4_tower.hpp"   // (unit 7: the seat adapter over the engine's tower, tested here with a fake engine)
 #include "hy4_model.hpp"   // (Options and external_refusal: no GPU header in it)
 
 #include "saguaro/conv/store.hpp"
@@ -78,6 +79,68 @@ static void write_folder(const fs::path& d, const std::string& arch, int kpool, 
         t << "\n";
         off += x.bytes;
     }
+}
+
+// (unit 7, hy4-pictures-144) a pack that carries the vision tower: write_folder's base plus the vision.* keys
+// hy4.txt reads and the patch-embedding tensor vision_in_pack looks for.  good writes a geometry that runs (out_dim
+// matching the tiny model's n_embd 256, the image tokens present); bad leaves the image tokens out (they default to
+// -1, so vision_geometry fails and the family serves text only, saying why, by name).  The rest are the released
+// geometry's defaults - patch 16, merge 2 (factor 32), max_pixels 4194304 - so 8192 tokens a picture at the most.
+static void add_vision(const fs::path& d, bool good = true) {
+    {
+        std::ofstream h(d / "hy4.txt", std::ios::app);
+        h << "vision.dim 1152\nvision.out_dim 256\n";
+        if (good) h << "vision.image_token 120120\nvision.image_start 120118\nvision.image_end 120119\n";
+    }
+    {
+        std::ofstream t(d / "tensors.txt", std::ios::app);
+        t << "t v.patch_embd.weight 0 0 0 3538944 1152 3 16 16\n";
+    }
+}
+
+// (unit 7) the seat's file formats, the tower's own copies (models/hy4/hy4_tower.cpp's img1_read and the SVE1 head
+// it writes, runtime/sched's img1.hpp's transcription): an IMG1 blob's pictures and an SVE1 answer's records, so the
+// fake-card test writes a blob and reads the answer back the way the host does.
+struct PicSpec {
+    int64_t start;
+    int32_t w, h;
+};
+static void write_img1(const fs::path& p, const std::vector<PicSpec>& pics, uint8_t fill = 7) {
+    std::ofstream f(p, std::ios::binary);
+    const int32_t magic = 0x31474d49;   // "IMG1"
+    const int32_t count = (int32_t) pics.size();
+    f.write((const char*) &magic, 4);
+    f.write((const char*) &count, 4);
+    for (const PicSpec& q : pics) {
+        f.write((const char*) &q.start, 8);
+        f.write((const char*) &q.w, 4);
+        f.write((const char*) &q.h, 4);
+        const std::vector<uint8_t> rgb((size_t) q.w * q.h * 3, fill);
+        f.write((const char*) rgb.data(), (std::streamsize) rgb.size());
+    }
+}
+struct SveRec {
+    int32_t n_tokens = 0, nx = 0, ny = 0, out_dim = 0;
+    std::vector<float> rows;
+};
+static bool read_sve1(const fs::path& p, std::vector<SveRec>& out) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    while (f.peek() != EOF) {
+        int32_t head[5];
+        f.read((char*) head, 20);
+        if (!f || head[0] != 0x31455653) return false;   // "SVE1"
+        SveRec r;
+        r.n_tokens = head[1];
+        r.nx = head[2];
+        r.ny = head[3];
+        r.out_dim = head[4];
+        r.rows.assign((size_t) r.n_tokens * (size_t) r.out_dim, 0.0f);
+        f.read((char*) r.rows.data(), (std::streamsize) r.rows.size() * 4);
+        if (!f) return false;
+        out.push_back(std::move(r));
+    }
+    return true;
 }
 
 // a GGUF of the same model: the header, and a data section of zeros (sparse)
@@ -366,6 +429,58 @@ int main() {
         // (the room's arithmetic: the engine's plan's figures - mtp_rows_bytes for the pass's rows)
         CHECK(hf::mtp_room(gg.pack, 1024) == 1024ull * 256 * 5 * 4);
         CHECK(hf::mtp_room(gp0.pack, 1024) == 0);
+    }
+
+    // ---- unit 7 (hy4-pictures-144): the picture fact - a pack that carries the tower declares it (the host's
+    //  picture step reads caps.images and the VisionSpec), and the loan and the tokens-per-picture are the tower's
+    //  own figures: hy4_vision.hpp's vision_room_max / vision_tokens_per_picture, the same the engine's room_for
+    //  books (the carve is Vision::Impl::layout's, term for term)
+    {
+        // (the released geometry's figures, straight from the header: a picture one factor wide at the pixel bound
+        //  carries 2 * max_pixels / factor^2 = 8192 rows at the most - the worst case the room is sized against, a
+        //  square picture of it carrying only 64 * 65 = 4160 - and the room of the largest picture is the carve at
+        //  N = max_pixels / patch^2 = 16384 patches and oh = N / merge^2 = 4096 block rows)
+        ::hy4::VisionGeo rg;
+        CHECK(::hy4::vision_tokens_per_picture(rg) == 8192);
+        CHECK(::hy4::vision_room(rg, 16384, 4096) == 869188096ull);
+        CHECK(::hy4::vision_room_max(rg) == 869188096ull);   // (room_max is the room at the largest picture)
+        CHECK(64 * 65 < ::hy4::vision_tokens_per_picture(rg));
+
+        // (the pack: write_folder's base plus the tower's keys and the patch-embedding tensor.  out_dim 256 matches
+        //  the tiny model's n_embd so the geometry runs; the rest are the released defaults, so 8192 tokens here too)
+        write_folder(dir / "vis", "hy_v4_flash", 16);
+        add_vision(dir / "vis");
+        sm::ModelConfig vc = cfg;
+        vc.pack = (dir / "vis").string();
+        const sm::ModelSpec sv = hf::describe_config(vc);
+        CHECK(sv.caps.images && sv.vision.has_value());
+        hf::Geometry vgeo;
+        std::string ge;
+        ::hy4::VisionGeo vg;
+        CHECK(hf::read_geometry(vc.pack, vgeo, ge));
+        CHECK(::hy4::vision_in_pack(vgeo.pack) && ::hy4::vision_geometry(vgeo.pack, vg, ge));
+        if (sv.vision) {
+            CHECK(sv.vision->served && sv.vision->on_card && sv.vision->in_pack);
+            CHECK(sv.vision->tokens_per_picture == 8192);
+            CHECK(sv.vision->peak_bytes == ::hy4::vision_room_max(vg));   // (the loan the plan books is the tower's room)
+        }
+        bool noted = false;
+        for (const std::string& n : sv.placement->notes)
+            noted |= n.find("vision tower serves pictures") != std::string::npos;
+        CHECK(noted);
+
+        // (the tower carried but its geometry one saguaro-hy4 does not run - the image tokens left out, so they
+        //  default to -1: text only, and the placement says why, by name)
+        write_folder(dir / "visbad", "hy_v4_flash", 16);
+        add_vision(dir / "visbad", false);
+        sm::ModelConfig bc = cfg;
+        bc.pack = (dir / "visbad").string();
+        const sm::ModelSpec sb = hf::describe_config(bc);
+        CHECK(!sb.caps.images && !sb.vision);
+        bool why = false;
+        for (const std::string& n : sb.placement->notes)
+            why |= n.find("vision tower is not served") != std::string::npos;
+        CHECK(why);
     }
 
     // ---- unit 6's drafter's seat: the proposal over the conversation's bound state (its mark and tokens riding
@@ -732,7 +847,9 @@ int main() {
     CHECK(hf::describe_config(eg).placement->devices[0].host_bytes == s.placement->devices[0].host_bytes + 1024 * 511);
     sm::ModelConfig vi = cfg;
     vi.mmproj = "x.gguf";
-    CHECK(refuses(vi, "pictures"));
+    // (unit 7: --mmproj is refused by name - the vision tower is the pack's own, and --mmproj names a file beside
+    //  the pack this path does not read)
+    CHECK(refuses(vi, "--mmproj"));
     CHECK(refuses(cfg, "no GPU engine"));   // (this program is built without the engine)
     {
         hf::Hy4Family m(cfg);
@@ -757,8 +874,9 @@ int main() {
         CHECK(no([](O& o) { o.tp = 2; }) && no([](O& o) { o.layer_split = {4}; }) && no([](O& o) { o.kv = -1; }));
         CHECK(no([](O& o) { o.kv_streaming = -1; }) && no([](O& o) { o.kv_resident = 4096; }) && no([](O& o) { o.kv_spill = -1; }));
         // (unit 6: the MTP block's rows are a conversation's state - o.mtp rides with them; DFly2 keeps its own
-        //  rows and is still refused)
-        CHECK(!no([](O& o) { o.mtp = true; }) && no([](O& o) { o.dfly2 = true; }) && no([](O& o) { o.vision = true; }));
+        //  rows and is still refused.  unit 7: o.vision passes too - the pack's tower runs under external_state,
+        //  describe() declares it and bind() loads it; a picture the room will not hold ends that request alone)
+        CHECK(!no([](O& o) { o.mtp = true; }) && no([](O& o) { o.dfly2 = true; }) && !no([](O& o) { o.vision = true; }));
         CHECK(no([](O& o) { o.snap_every = 4096; }));
     }
 
@@ -990,6 +1108,86 @@ int main() {
         CHECK(st2.load_dir() == 1);
         for (saguaro::conv::Record* q : st2.records()) CHECK(st2.make_resident(*q, err) && good(*q, 300) && fixed(*q));
         CHECK(::hy4::state_ring(1000, 512, 1024, 1024) == 1000 && ::hy4::state_ring(4096, 512, 0, 1024) == 1536);
+    }
+
+    // ---- unit 7 (hy4-pictures-144): the seat's file logic on the fake card - Hy4Tower over a fake TowerEngine,
+    //  the answers the engine's Model::encode_image would give.  This build has no GPU engine, so the seat is
+    //  tested here with a fake: the IMG1 read, the per-picture encode, the SVE1 answer and the refusal / abandon
+    //  checks are the family's, and they are the same whichever way the answers come (the plan's "tests on the
+    //  fake card").  Hy4's tower lives behind the engine's Model (models/hy4/hy4_tower.hpp's TowerEngine seam,
+    //  whose methods are not virtual), which is why this seat is testable on CPU at all.
+    {
+        ::hy4::VisionGeo tg;
+        tg.out_dim = 256;   // (small for the test; the released tower's rows are 3072 wide)
+        hf::TowerEngine te;
+        te.geo = &tg;
+        te.room_bytes = 1234567;
+        te.device = 2;
+        int enc_calls = 0;
+        bool refuse_next = false;
+        te.encode = [&](const uint8_t*, int w, int h, std::vector<float>& rows, std::string&) {
+            ++enc_calls;
+            if (refuse_next) return false;
+            const int64_t f = tg.factor();
+            const int64_t nt = (int64_t)(h / f) * ((int64_t)(w / f) + 1);   // (Hy4's rule: a newline row each)
+            rows.assign((size_t)(nt * tg.out_dim), 0.0f);
+            for (size_t i = 0; i < rows.size(); ++i) rows[i] = (float)(i % 100000);
+            return true;
+        };
+        hf::Hy4Tower tw(std::move(te));
+        CHECK(tw.peak_bytes() == 1234567);
+        CHECK(tw.device() == 2);
+        CHECK(tw.on_gpu());
+        CHECK(tw.tokens_per_picture() == 8192);   // (the released max_pixels / factor^2 * 2, as describe() declares)
+        const sm::vision::PlacePlan pp = tw.place(sm::vision::PlaceFacts{});
+        CHECK(pp.gpu && pp.park_bytes == 0);   // (the card, no park: a picture the room will not hold ends alone)
+
+        // (two pictures, in prompt order: 64x64 -> (64/32)*(64/32+1) = 6 rows, 96x32 -> (32/32)*(96/32+1) = 4)
+        const fs::path blob = dir / "tower.img1";
+        write_img1(blob, {PicSpec{10, 64, 64}, PicSpec{50, 96, 32}});
+        const fs::path sve = dir / "tower.sve1";
+        std::string err;
+        CHECK(tw.encode(blob.string(), sve.string(), err));
+        CHECK(enc_calls == 2);
+        std::vector<SveRec> recs;
+        CHECK(read_sve1(sve, recs));
+        CHECK(recs.size() == 2);
+        if (recs.size() == 2) {
+            CHECK(recs[0].n_tokens == 6 && recs[0].nx == 2 && recs[0].ny == 2 && recs[0].out_dim == 256);
+            CHECK(recs[0].rows.size() == 6 * 256 && recs[0].rows[0] == 0.0f && recs[0].rows[1] == 1.0f &&
+                  recs[0].rows[255] == 255.0f && recs[0].rows[256] == 256.0f);
+            CHECK(recs[1].n_tokens == 4 && recs[1].nx == 3 && recs[1].ny == 1 && recs[1].out_dim == 256);
+            CHECK(recs[1].rows.size() == 4 * 256);
+        }
+
+        // (the engine's tower refuses a picture: the encode fails and the partial answer is removed)
+        refuse_next = true;
+        const fs::path sve2 = dir / "tower2.sve1";
+        CHECK(!tw.encode(blob.string(), sve2.string(), err));
+        CHECK(!fs::exists(sve2));
+
+        // (no tower loaded: the encode refuses by name, and the seat says text only)
+        hf::TowerEngine none;
+        none.geo = nullptr;
+        hf::Hy4Tower tw0(std::move(none));
+        std::string err0;
+        CHECK(!tw0.encode(blob.string(), (dir / "tower0.sve1").string(), err0));
+        CHECK(err0.find("no vision tower") != std::string::npos);
+        CHECK(!tw0.on_gpu() && tw0.device() == -1 && tw0.tokens_per_picture() == 1);
+
+        // (not an IMG1 blob, and abandoned before the file is opened: both fail, neither leaves an answer)
+        const fs::path bad = dir / "bad.img1";
+        {
+            std::ofstream bf(bad, std::ios::binary);
+            const int32_t m = 0x12345678;
+            bf.write((const char*) &m, 4);
+        }
+        std::string errb;
+        CHECK(!tw.encode(bad.string(), (dir / "bad.sve1").string(), errb));
+        const std::atomic<bool> ab{true};
+        std::string erra;
+        CHECK(!tw.encode(blob.string(), (dir / "ab.sve1").string(), erra, &ab));
+        CHECK(!fs::exists(dir / "ab.sve1"));
     }
 
     fs::remove_all(dir);
