@@ -1630,7 +1630,7 @@ struct Model::Impl {
         if (!direct_wanted()) return false;
         std::call_once(dfiles_once, [&] {
             for (size_t i = 0; i < pk.files.size(); ++i) {
-                const int fd = ::open((pk.model_dir + "/" + pk.files[i]).c_str(), O_RDONLY | O_DIRECT);
+                const int fd = ::open(pk.paths[i].c_str(), O_RDONLY | O_DIRECT);
                 if (fd < 0) continue;   // (a file the OS will not open unbuffered keeps its mapping: dread has no
                                         //  handle for it, its experts are read through the mapping and evicted after)
                 DFile f;

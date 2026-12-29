@@ -13,6 +13,7 @@
 #include "ds4_model.hpp"
 #include "ds4_mem_route.hpp"   // (PLAN-p7-ds4-port-1 unit 1: the engine's allocations through the Ledger - MEM-1)
 #include "saguaro/mem/load_overheads.hpp"   // (fix pass 3, the review's item 8: the named overheads at load - MEM-3)
+#include "saguaro/core/pack_model_dir.hpp"   // (PLAN-ds4-pack-path-144 step 1: the shards beside the pack when ds4.txt's model_dir is stale)
 #include "ds4_borrow.hpp"
 #include "ds4_elastic_group.hpp"
 #include "ds4_ep.hpp"
@@ -402,6 +403,10 @@ struct Pack {
     std::string dir, model_dir;
     std::unordered_map<std::string, std::string> kv;
     std::vector<std::string> files;
+    // (PLAN-ds4-pack-path-144 step 1: where each file was taken from - model_dir's folder, or the pack's parent
+    // folder's when the named one lacked it: the model's folder moved, or was copied, and ds4.txt's model_dir is
+    // stale.  Same size and order as files; every path the load opens is one of these.)
+    std::vector<std::string> paths;
     std::vector<os::fd_t> fds;
     std::unordered_map<std::string, Tensor> t;
     int eg_vocab = 0, eg_layers = 0, eg_ngram = 0, eg_heads = 0, eg_hd = 0, eg_pad = 0;
@@ -485,11 +490,33 @@ struct Pack {
             t.emplace(name, std::move(x));
         }
         std::fclose(f);
-        for (const std::string& fn : files) {
-            const std::string p = model_dir + "/" + fn;
-            const os::fd_t fd = os::open_ro(p);
+        // (PLAN-ds4-pack-path-144 step 1: the shards beside the pack when ds4.txt's model_dir is stale - the model's
+        // folder moved, or was copied, and the absolute path it names is no more.  A file's need is its last tensor's
+        // end in tensors.txt: a short file beside the pack is no shard either.)
+        std::vector<uint64_t> need(files.size(), 0);
+        for (const auto& [tn, x] : t)
+            if (x.file >= 0 && (size_t) x.file < files.size())
+                need[(size_t) x.file] = std::max<uint64_t>(need[(size_t) x.file], x.off + x.bytes);
+        std::string from;
+        int taken = 0;
+        paths.resize(files.size());
+        for (size_t i = 0; i < files.size(); ++i) {
+            const std::string p = maya::core::pack_weights_file(d, model_dir, files[i], need[i], &from);
+            if (p.empty()) {
+                err = model_dir + "/" + files[i] + ": cannot open";
+                return false;
+            }
+            paths[i] = p;
+            if (p != model_dir + "/" + files[i]) ++taken;   // (the named folder lacked it: taken beside the pack)
+        }
+        if (!from.empty())
+            std::fprintf(stderr, "saguaro ds4: ds4.txt's model_dir %s: %d of %d shards taken from %s (the pack's "
+                                 "folder's parent - the named folder is moved, or cleaned up)\n",
+                         model_dir.empty() ? "(none)" : model_dir.c_str(), taken, (int) files.size(), from.c_str());
+        for (size_t i = 0; i < files.size(); ++i) {
+            const os::fd_t fd = os::open_ro(paths[i]);
             if (fd == os::kBadFd) {
-                err = p + ": cannot open";
+                err = paths[i] + ": cannot open";
                 return false;
             }
             fds.push_back(fd);
@@ -498,11 +525,11 @@ struct Pack {
         if (gguf)
             for (size_t i = 0; i < fds.size(); ++i) {
                 if (map((int) i) == nullptr) {
-                    err = model_dir + "/" + files[i] + ": cannot map";
+                    err = paths[i] + ": cannot map";
                     return false;
                 }
-                dfds.push_back(os::open_direct(model_dir + "/" + files[i]));
-                pfds.push_back(os::open_par(model_dir + "/" + files[i]));
+                dfds.push_back(os::open_direct(paths[i]));
+                pfds.push_back(os::open_par(paths[i]));
             }
         // the Engram tables
         std::FILE* e = std::fopen((d + "/engram.bin").c_str(), "rb");
@@ -5786,8 +5813,7 @@ struct Model::Impl {
             uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
             if (const char* e = std::getenv("SAGUARO_DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
             eg_cache.init((size_t) ((mb << 20) / row), row);
-            std::vector<std::string> paths;
-            for (const std::string& fn : pk.files) paths.push_back(pk.model_dir + "/" + fn);
+            std::vector<std::string> paths = pk.paths;   // (the load's own: model_dir's folder, or the pack's parent's)
             // Windows: the Engram tables' files that hold nothing else are unmapped and read unbuffered - an SSD's
             // queue kept by the reader threads instead of the page cache's (whose reads of one file from many threads
             // went ~255K rows a second here); unbuffered reads of a mapped file take a slow path, so only unmapped
@@ -8943,9 +8969,11 @@ struct Model::Impl {
     // SAGUARO_DS4_DRAFT_VRAM=n, or n0,n1,.. a block (read as SAGUARO_DS4_DRAFT_VRAM, or DS4_DRAFT_VRAM): the most VRAM
     // experts each DSpark block keeps - its profile's hottest (place_experts' order), the rest on the CPU lane - so the
     // trunk takes the room; one value: every block.  Unset: placed as before.  Not whole numbers 0 .. the block's
-    // experts, a count of values neither 1 nor the blocks', or no blocks (--dspark none): the load fails - and so does
-    // a cap under a block's experts on a mixed-precision block (n_cls > 1), which place_experts keeps whole in VRAM,
-    // its experts in no other tier
+    // experts, or a count of values neither 1 nor the blocks': the load fails - and so does a cap under a block's
+    // experts on a mixed-precision block (n_cls > 1), which place_experts keeps whole in VRAM, its experts in no other
+    // tier.  No blocks to cap (the pack's carry no mtp.* tensors, or the setting asks for none - --dspark none): a
+    // note, not a failed start (PLAN-ds4-pack-path-144 step 3) - the value's own syntax is still refused, a typo
+    // would act on another machine's pack
     bool draft_caps(std::string& err) {
         draft_vram.clear();
         const char* v = saguaro_env("DS4_DRAFT_VRAM");
@@ -8965,7 +8993,16 @@ struct Model::Impl {
                 ok = false;
             }
         }
-        ok = ok && g.n_mtp > 0 && (n.size() == 1 || n.size() == (size_t) g.n_mtp);
+        if (g.n_mtp == 0) {
+            if (!ok) {
+                err = std::string("DS4_DRAFT_VRAM=") + v + ": not one whole number";
+                return false;
+            }
+            std::fprintf(stderr, "saguaro ds4: DS4_DRAFT_VRAM=%s: no DSpark blocks loaded (the pack carries no "
+                                 "mtp.* tensors, or --dspark none): nothing to cap\n", v);
+            return true;
+        }
+        ok = ok && (n.size() == 1 || n.size() == (size_t) g.n_mtp);
         for (int i = 0; ok && i < g.n_mtp; ++i) {
             const long c = n[n.size() == 1 ? 0 : (size_t) i];
             ok = c <= L[(size_t) (g.nl + i)].n_exp;
@@ -8973,10 +9010,8 @@ struct Model::Impl {
         }
         if (!ok) {
             draft_vram.clear();
-            err = std::string("DS4_DRAFT_VRAM=") + v + ": " +
-                  (g.n_mtp == 0 ? std::string("no DSpark blocks loaded (--dspark none)")
-                                : "not one whole number, or one a block (" + std::to_string(g.n_mtp) + "), each 0 .. " +
-                                      std::to_string(g.d_n_exp));
+            err = std::string("DS4_DRAFT_VRAM=") + v + ": not one whole number, or one a block (" +
+                  std::to_string(g.n_mtp) + "), each 0 .. " + std::to_string(g.d_n_exp);
             return false;
         }
         for (int i = 0; i < g.n_mtp; ++i) {
@@ -10092,7 +10127,7 @@ struct Model::Impl {
         for (size_t i = 0; i < pk.files.size(); ++i) {
             f.buf.push_back(i < pk.pfds.size() && pk.pfds[i] != os::kBadFd ? pk.pfds[i] : pk.fds[i]);
             f.direct.push_back(i < pk.dfds.size() ? pk.dfds[i] : os::kBadFd);
-            f.paths.push_back(pk.model_dir + "/" + pk.files[i]);
+            f.paths.push_back(pk.paths[i]);
             direct = direct || f.direct.back() != os::kBadFd;
         }
         auto made = std::make_unique<ExpertStore>();

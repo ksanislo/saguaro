@@ -826,6 +826,49 @@ static void test_registry(const std::string& pack) {
     CHECK(!st.ok && st.message.rfind("mm3: ", 0) == 0);   // (unbound, or a build without the engine: by name)
 }
 
+// (PLAN-ds4-pack-path-144 step 2: mm3.txt's model_dir stale - the model's folder moved, or was copied: the shards
+// are taken from beside the pack by name and size, a truncated copy is no shard, and the named folder's own file
+// stays the load's to refuse - the "outside its file" check above)
+static void test_pack_path(const std::filesystem::path& dir) {
+    const std::filesystem::path root = dir / "pack_path";
+    std::filesystem::remove_all(root);
+    const std::filesystem::path pack = root / "moved" / "maya-mm3";
+    std::filesystem::create_directories(pack);
+    {
+        std::ofstream m(pack / "mm3.txt");
+        m << "model_dir " << (root / "gone").string() << "\n";
+    }
+    {
+        std::ofstream t(pack / "tensors.txt");
+        t << "file 0 shard.gguf\n"
+          << "t w F32 0 0 4096 1024\n";
+    }
+    {
+        std::ofstream f(root / "moved" / "shard.gguf", std::ios::binary);
+        f.seekp(4095);
+        f.put(0);
+    }
+    ::mm3::Pack pk;
+    std::string err;
+    CHECK(pk.load(pack.string(), err));
+    CHECK(err.empty());
+    CHECK(pk.paths.size() == 1 && std::filesystem::path(pk.paths[0]) == root / "moved" / "shard.gguf");
+    CHECK(pk.map[0] != nullptr && pk.map_bytes[0] == 4096);
+    const ::mm3::Tensor* w = pk.get("w");
+    CHECK(w != nullptr && w->bytes == 4096 && pk.data(*w)[0] == 0);   // (the mapping reads through)
+    // a truncated copy beside the pack is no shard: the load fails, naming the path it tried first
+    {
+        std::ofstream f(root / "moved" / "shard.gguf", std::ios::binary);
+        f.seekp(4094);
+        f.put(0);
+    }
+    ::mm3::Pack pk2;
+    CHECK(!pk2.load(pack.string(), err));
+    CHECK(err.find("cannot open or map") != std::string::npos);
+    CHECK(err.find((root / "gone" / "shard.gguf").string()) != std::string::npos);
+    std::filesystem::remove_all(root);
+}
+
 int main() {
     const auto dir = std::filesystem::temp_directory_path() / ("mm3_spec_test." + std::to_string(std::filesystem::hash_value(std::filesystem::current_path())));
     std::filesystem::remove_all(dir);
@@ -846,6 +889,7 @@ int main() {
     test_booked_once(pack);
     test_dev_logits(pack);
     test_registry(pack);
+    test_pack_path(dir);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
