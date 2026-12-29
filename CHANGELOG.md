@@ -194,6 +194,9 @@ Fixed:
 - **NemoChonk reads model files that come in several parts.** The engine took one file only, so unsloth's UD-Q8_K_XL
   (two parts, 58 GB) downloaded whole and then failed to start; it now takes every part of a set, from any part's
   name, and says which one is missing. (#67, thanks to Bg983HjPD992)
+- NemoChonk's experts in RAM run on the processor's vector instructions for the K-quant and IQ files (Q2_K to Q6_K, the
+  UD packs) too, as MXFP4's did: on two Xeon E5-2660 v2 with every expert in RAM, Q2_K writes 9.9 instead of 4.0
+  tokens/s and reads 26 instead of 7. `NEMOCHONK_LANE_VECTOR=0` goes back.
 - NemoChonk loads faster when its experts live in RAM: the copies are read in file order on eight threads, and a file
   too big to stay cached beside them no longer pushes them into swap. A model larger than the cards is split by the part
   of its experts each card can hold, so the draft layer and the head no longer leave the last card short.

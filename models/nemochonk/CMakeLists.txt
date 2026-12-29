@@ -432,8 +432,7 @@ if(MAYA_BUILD_TESTS)
     add_executable(nemochonk_moe_cpu_lane_test tests/moe_cpu_lane_test.cpp)
     target_link_libraries(nemochonk_moe_cpu_lane_test PRIVATE nemochonk_moe nemochonk_ref maya_warnings)
     add_test(NAME nemochonk_moe_cpu_lane_test COMMAND nemochonk_moe_cpu_lane_test)
-    # NEMOCHONK_LANE_VECTOR defaults off (nc-lane-fix-142 step 2); the test's vs_double runs the
-    # production widths against the double sum, so ctest turns the vector rows on for it
+    # the vector rows, whatever the environment says (the test's vs_double runs the production widths)
     set_tests_properties(nemochonk_moe_cpu_lane_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk
                             ENVIRONMENT "NEMOCHONK_LANE_VECTOR=1")
     # job 141 (PLAN-speed-single-card-141 step 3): the lane's persistent workers - moe_lane_pool.hpp's dispatch
