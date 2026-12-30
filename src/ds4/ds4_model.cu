@@ -5351,6 +5351,11 @@ struct Model::Impl {
             // (peer_experts.cpp's shape); fall back to HostBounceComm where enabling refuses or the test fails.
             {
                 handoff_comms.clear();
+                // (ds4-layer-split-145 F2-nit-3) restore the entry device on the way out (the file's own idiom,
+                // broken()'s above; peer_experts.cpp:45-48's On guard): the block's per-pair switches leave the
+                // current device on the last pair's dev_b, and the entry device is the caller's
+                int entry_dev = 0;
+                cudaGetDevice(&entry_dev);
                 const size_t n = devs.size();
                 handoff_at.assign(n * n, nullptr);
                 for (int il = 0; il + 1 < g.nl; ++il) {
@@ -5448,6 +5453,7 @@ struct Model::Impl {
                     handoff_at[(size_t) b * n + (size_t) a] = cm.get();
                     handoff_comms.push_back(std::move(cm));
                 }
+                cudaSetDevice(entry_dev);   // (the refusal above returns from the load itself; the entry device is the caller's on the way out)
             }
             if (helper_shared) {
                 bool has_draft = false;
