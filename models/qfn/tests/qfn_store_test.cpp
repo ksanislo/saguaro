@@ -11,7 +11,7 @@
 // geometry (the qfn_spec_test pattern for a pure declaration).
 //
 // Build (standalone, the house pattern for a pure-declaration unit + the store's two self-contained seats):
-//   g++ -std=c++20 -O2 -I models -I include -I engines/qfn/include -I runtime/mem/include
+//   g++ -std=c++20 -O2 -I models -I include -I engines/qfn/include -I runtime/mem -I runtime/mem/include
 //       -I runtime/exec/include -I runtime/sample/include -I runtime/conv/include
 //       models/qfn/tests/qfn_store_test.cpp runtime/conv/src/store.cpp
 //       runtime/mem/src/part_memory_host.cpp -o qfn_store_test
@@ -22,10 +22,13 @@
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/model/model.hpp"
 
+#include "saguaro_qfn/core/conversation_file.hpp"    // qfn-saves-145: the identity hash's inline bodies (the session digest's wire cut)
+#include "saguaro_qfn/core/conversation_memory.hpp"  // qfn-saves-145: the header-only RAM sampler (the test seats' wire cut)
 #include "saguaro_qfn/core/geometry.hpp"
 
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -114,6 +117,15 @@ static void write_pattern(const sm::StatePart& p, sm::PartView& v, int64_t used,
     const size_t rb = run_bytes_of(p);
     for (int64_t b = 0; b < runs_of(p); ++b)
         fill_pattern((uint8_t*) reg.base + (size_t) (b * reg.stride()) * rb, (size_t) used * rb, part);
+}
+
+// A file's first `n` bytes (the save formats' magic: qfn-saves-145's old-format cases).
+static std::string head_bytes(const std::string& path, size_t n) {
+    std::ifstream f(path, std::ios::binary);
+    std::string out(n, '\0');
+    f.read(out.data(), (std::streamsize) n);
+    out.resize((size_t) f.gcount());
+    return out;
 }
 
 // The host seat with regions that grow in place; what lies past a run's fitted bytes is poisoned.
@@ -730,6 +742,430 @@ int main() {
             Rig r2(true, false, 4096, 16, false, other);   // not streamed: another identity
             check_eq(r2.loaded_, 0, "identity: a file of another layout is not indexed");
             fs::remove_all(other, ec);
+        }
+    }
+
+    // ---- qfn-saves-145: one case for each wire the host's wires to the engine's session files were cut onto
+    //      the Store's calls (plan item 1's "naming the Store call that does it", review finding 5), and one
+    //      for each old save format (plan item 3, review finding 3) -------------------------------------------
+    //      The wires, each with the case that proves its Store call:
+    //        conversation_memory (the RAM sampler, header-only since step 1) -> the give-way it fed is
+    //        Store::give_saved_copies() / StoreConfig::host_free (host_free's proof is the chat-restore-direct
+    //        section above); the sampler itself reads through the header in the test-seats case below.
+    //        step_cuda's window_checkpoint seat (refused as the file's other seats) -> the host's checkpoints
+    //        are Store::checkpoint() / restore_checkpoint() / keep_point(): the points case below.
+    //        SessionHasher / SessionIdentityBuilder (inline in conversation_file.hpp since step 1) -> the
+    //        session digest's value is pinned from the base revision's own code: the digest case below.
+    //        qfn_engine.cpp's seven session includes (dropped, never called) -> the host's saves are the
+    //        Store's only: the folder case below (the folder holds the Store's files and nothing else).
+    //        the test seats (the sampler read through the header) -> the sampler case below (this TU compiles
+    //        no conversation_memory.cpp and reads the sampler through the header).
+    //        read_run.cpp's checkpoint path (step 2: the five read-beat accessors moved to read_beats.cpp, so
+    //        the host's link no longer carries the checkpoint machinery) -> the host's read-path checkpoints
+    //        are the Store's: the shared-opening case below (save_root / find_root / mount_root - the root
+    //        checkpoint the read pipeline used to save, as the host loop takes it).
+    //      The old save formats (plan item 3): the host's earlier whole-file saves are read once and carried
+    //      over (the whole-format case below, as store_test's old_format case pins the mechanism), and the
+    //      older program's .sessionlog / .session files are not this store's to read - the older program
+    //      reads them once and carries them over, as today (it keeps the engine's session files to S10;
+    //      session_log_test / conversation_file_test pin the reading, unchanged) - the old-files case below
+    //      pins the host's side: they are not indexed, they leave a save alone, and the folder's disk
+    //      management counts them, leaves them first for room and drops them by age.
+
+    // the give-way the RAM sampler fed is the Store's: a saved-and-parked chat's RAM copy leaves for its
+    // file (coldest first), and the copy that left reads back whole - its file was complete
+    {
+        Rig r;
+        std::string err;
+        saguaro::conv::Record* a = r.store->create(1, err);
+        saguaro::conv::Record* b = r.store->create(2, err);
+        check(a != nullptr && b != nullptr, "give-way: two conversations");
+        if (a == nullptr || b == nullptr) return 1;
+        const int64_t used = 64;
+        a->fed.assign((size_t) used, 7);
+        b->fed.assign((size_t) used, 8);
+        check(r.store->ensure_cells(*a, used, err) && r.store->ensure_cells(*b, used, err), "give-way: the parts grow");
+        std::vector<std::vector<uint8_t>> want;
+        for (size_t i = 0; i < r.spec.state.size(); ++i) {
+            write_pattern(r.spec.state[i], a->views[i], used, (int) i);
+            want.push_back(live_bytes(r.spec.state[i], a->views[i], used));
+        }
+        for (size_t i = 0; i < r.spec.state.size(); ++i) write_pattern(r.spec.state[i], b->views[i], used, (int) i);
+        g_err.clear();
+        check(r.store->save(*a, err) && r.store->save(*b, err), "give-way: both save (their files current)");
+        g_err.clear();
+        check(r.store->park(*a, err) && r.store->park(*b, err), "give-way: both park (clean RAM copies)");
+        g_err.clear();
+        check(a->tier == saguaro::conv::Tier::host && b->tier == saguaro::conv::Tier::host, "give-way: both on the host tier");
+        const uint64_t held = r.store->host_bytes();
+        check(held > 0, "give-way: the RAM holds the two copies");
+        const size_t got = r.store->give_saved_copies(1);   // (any positive want: the loop frees at least the coldest one's copy)
+        check(got > 0, "give-way: the saved copies give RAM");
+        check(a->tier == saguaro::conv::Tier::file, "give-way: the coldest one's copy left for its file");
+        check(b->tier == saguaro::conv::Tier::host, "give-way: the newer one stays in RAM");
+        check(r.store->host_bytes() < held, "give-way: the RAM came back");
+        a->busy = true;
+        err.clear();
+        check(r.store->make_resident(*a, err), "give-way: the chat reads back from its file");
+        g_err = err;
+        g_err.clear();
+        a->busy = false;
+        check(a->tier == saguaro::conv::Tier::device, "give-way: it is on the cards again");
+        check_eq(a->fed.size(), (uint64_t) used, "give-way: it holds its tokens");
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            check(live_bytes(r.spec.state[i], a->views[i], used) == want[i], "give-way: every part whole after the give-way");
+    }
+
+    // the host's checkpoints are the Store's (step_cuda's window-checkpoint seat refused as the file's other
+    // seats): the state at a length is kept as a point, and a rollback to it stands the chat there
+    {
+        Rig r(true, false, 4096, 16, true, "", [](saguaro::conv::StoreConfig& sc) { sc.point_every = 64; });
+        std::string err;
+        saguaro::conv::Record* rec = r.store->create(0, err);
+        check(rec != nullptr, "points: the conversation is created");
+        if (rec == nullptr) return 1;
+        check(r.store->ensure_cells(*rec, 64, err), "points: the parts grow");
+        rec->fed.assign(64, 7);
+        const std::vector<int32_t> prompt(64, 7);
+        g_err.clear();
+        check(r.store->checkpoint(*rec, prompt, err), "points: the reply-start checkpoint is taken");
+        g_err.clear();
+        // the chat goes on: the fixed parts take new bytes, the parts grow, and the state at the new length
+        // is kept as a point (the engine's CheckpointPool's storage of dropped checkpoints is the Store's points)
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            if (!per_cell(r.spec.state[i])) write_pattern(r.spec.state[i], rec->views[i], 64, (int) i + 100);
+        check(r.store->ensure_cells(*rec, 128, err), "points: the chat grows");
+        rec->fed.assign(128, 7);
+        std::vector<std::vector<uint8_t>> want(r.spec.state.size());
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            if (!per_cell(r.spec.state[i])) want[i] = live_bytes(r.spec.state[i], rec->views[i], 128);
+        g_err.clear();
+        check(r.store->keep_point(*rec, err), "points: the state at the new length is kept");
+        g_err.clear();
+        // ... and overwritten again: the rollback to the point brings the kept bytes back
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            if (!per_cell(r.spec.state[i])) write_pattern(r.spec.state[i], rec->views[i], 64, (int) i + 200);
+        err.clear();
+        check(r.store->restore_checkpoint(*rec, err, 128), "points: the chat rolls back to the point");
+        g_err = err;
+        g_err.clear();
+        check_eq(rec->fed.size(), 128, "points: it stands at the point's tokens");
+        int n_fixed = 0;
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            if (!per_cell(r.spec.state[i])) {
+                ++n_fixed;
+                check(live_bytes(r.spec.state[i], rec->views[i], 128) == want[i], "points: the fixed parts are the point's");
+            }
+        check_eq((uint64_t) n_fixed, 4, "points: the four fixed parts rolled back");
+        // the point became the checkpoint: a rollback with no position stands there too
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            if (!per_cell(r.spec.state[i])) write_pattern(r.spec.state[i], rec->views[i], 64, (int) i + 300);
+        err.clear();
+        check(r.store->restore_checkpoint(*rec, err), "points: the checkpoint stands at the point");
+        g_err = err;
+        g_err.clear();
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            if (!per_cell(r.spec.state[i]))
+                check(live_bytes(r.spec.state[i], rec->views[i], 128) == want[i], "points: the rollback is the point's again");
+    }
+
+    // the session digest's value: the identity hash's constants and rounds and the SessionHasher /
+    // SessionIdentityBuilder bodies moved to conversation_file.hpp as inline in step 1 (the control-vector
+    // loader's TU is on the host's build, which no longer compiles conversation_file.cpp) - the digest is
+    // pinned from the base revision's own code (scratch/identity_pin.cpp computed both halves: equal)
+    {
+        const std::vector<float> dir = {0.25f, -0.5f, 1.0f, 0.125f};
+        const std::vector<float> scale = {1.0f, 0.5f, 2.0f};
+        strata::core::SessionIdentityBuilder b(0x43564543ull);   // "CVEC", as control_vectors.cpp's session digest
+        b.str("tag", "qfn-saves-145");
+        b.i64("mode", 1);
+        b.i64("first", 2);
+        b.i64("last", 5);
+        b.i64("single", -1);
+        b.u64("ctx", 262144);
+        b.f64("freq", 10000.0);
+        b.bytes("dir", dir.data(), dir.size() * sizeof(float));
+        b.bytes("scale", scale.data(), scale.size() * sizeof(float));
+        check_eq(b.digest(), 0xef3ca4ca841f69c9ull, "the session digest's value is the base's (the header move kept it)");
+    }
+
+    // the host's saves are the Store's only (qfn_engine.cpp dropped the seven session includes it never
+    // called): the folder holds the Store's files and nothing else - no engine session artifact appears
+    {
+        Rig r;
+        std::string err;
+        saguaro::conv::Record* rec = r.store->create(0, err);
+        check(rec != nullptr, "folder: the conversation is created");
+        if (rec == nullptr) return 1;
+        check(r.store->ensure_cells(*rec, 64, err), "folder: the parts grow");
+        rec->fed.assign(64, 7);
+        for (size_t i = 0; i < r.spec.state.size(); ++i) write_pattern(r.spec.state[i], rec->views[i], 64, (int) i);
+        g_err.clear();
+        check(r.store->save(*rec, err), "folder: the chat saves");
+        g_err.clear();
+        r.store->wait_io();
+        Rig r2(false, false, 4096, 16, false, r.dir);
+        check_eq(r2.loaded_, 1, "folder: the restart loads the one saved conversation");
+        if (r2.loaded_ == 1) {
+            saguaro::conv::Record& loaded = *r2.store->records()[0];
+            loaded.busy = true;
+            err.clear();
+            check(r2.store->make_resident(loaded, err), "folder: it comes back");
+            g_err = err;
+            g_err.clear();
+            loaded.busy = false;
+            loaded.fed.assign(80, 7);
+            check(r2.store->ensure_cells(loaded, 80, err), "folder: it grows");
+            for (size_t i = 0; i < r2.spec.state.size(); ++i) write_pattern(r2.spec.state[i], loaded.views[i], 80, (int) i + 9);
+            loaded.dirty = true;
+            err.clear();
+            check(r2.store->save(loaded, err), "folder: it saves again");
+            g_err = err;
+            g_err.clear();
+            r2.store->wait_io();
+        }
+        int sgcv = 0, other = 0;
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(r.dir, ec)) {
+            if (ec) break;
+            if (e.path().extension() == ".sgcv") ++sgcv;
+            else {
+                ++other;
+                std::fprintf(stderr, "folder: a file that is not the Store's: %s\n", e.path().c_str());
+            }
+        }
+        check(sgcv >= 1, "folder: the Store's file is there");
+        check(other == 0, "folder: nothing but the Store's files - no engine session artifact (.session, .sessionlog, a tmp)");
+    }
+
+    // the test seats read the sampler through the header (conversation_memory.cpp left every build's
+    // inputs): this TU - which compiles no conversation_memory.cpp - reads the sampler here, and the cap is
+    // one inline variable for the program (the old file-scope atomic's one instance)
+    {
+        static int seq5 = 0;
+        const std::string d =
+            (fs::temp_directory_path() / ("qfn_store_test_mem_" + std::to_string((long) ::getpid()) + "_" + std::to_string(seq5++))).string();
+        std::error_code ec;
+        fs::remove_all(d, ec);
+        fs::create_directories(d + "/cgroup", ec);
+        struct Guard {
+            std::string d;
+            ~Guard() { std::error_code e; fs::remove_all(d, e); }
+        } g{d};
+        {   // a fixture /proc/meminfo and a cgroup that holds no memory controller files
+            std::ofstream f(d + "/meminfo");
+            f << "MemTotal:       16384000 kB\nMemAvailable:  8192000 kB\n";
+            std::ofstream g2(d + "/self_cgroup");
+            g2 << "0::/\n";
+        }
+        strata::core::MemoryProbePaths paths;
+        paths.meminfo = d + "/meminfo";
+        paths.self_cgroup = d + "/self_cgroup";
+        paths.cgroup_root = d + "/cgroup";
+        auto reading = strata::core::sample_host_memory(paths, 0);
+        check(reading.has_value(), "sampler: the fixture's meminfo reads");
+        if (reading) {
+            check_eq(reading->available, 8192000ull * 1024, "sampler: MemAvailable is the sample");
+            check_eq(reading->limit, 16384000ull * 1024, "sampler: the limit is MemTotal");
+            check_eq(reading->current, 8192000ull * 1024, "sampler: current is total less available");
+            check(reading->source == strata::core::MemorySource::meminfo, "sampler: the term that was the smallest");
+        }
+        // the operator's cap: the flag's term is the smallest - the cap less what is used
+        auto capped = strata::core::sample_host_memory(paths, 10ull << 30);
+        check(capped.has_value() && capped->source == strata::core::MemorySource::flag, "sampler: the cap is the sample");
+        if (capped) {
+            check_eq(capped->available, (10ull << 30) - 8192000ull * 1024, "sampler: the cap less the usage");
+            check_eq(capped->limit, 10ull << 30, "sampler: the cap is the limit");
+        }
+        // the cap is set once at load and read from every thread: one inline variable, set here, read back
+        const uint64_t saved_limit = strata::core::memory_limit_bytes();
+        strata::core::set_memory_limit_bytes(256ull << 20);
+        check_eq(strata::core::memory_limit_bytes(), 256ull << 20, "sampler: the cap is one for the program");
+        strata::core::set_memory_limit_bytes(saved_limit);
+        // the machine's own files: the host's telemetry and give-way read them through the header
+        auto real = strata::core::sample_host_memory();
+        check(real.has_value() && real->available > 0, "sampler: the machine's own RAM samples");
+        auto avail = strata::core::available_host_bytes();
+        check(avail.has_value() && *avail > 0, "sampler: available_host_bytes reads");
+    }
+
+    // the host's read-path checkpoints are the Store's (step 2 cut read_run.cpp's checkpoint path - the five
+    // read-beat accessors moved to read_beats.cpp, so the host's link no longer carries the checkpoint
+    // machinery): the root checkpoint the read pipeline used to save (#26's) is the Store's shared opening -
+    // saved at the prompt's root, found by a continuation, mounted into a new record whole
+    {
+        Rig r;
+        std::string err;
+        saguaro::conv::Record* a = r.store->create(1, err);
+        check(a != nullptr, "roots: the conversation is created");
+        if (a == nullptr) return 1;
+        const int64_t used = 64;
+        check(r.store->ensure_cells(*a, used, err), "roots: the parts grow");
+        a->fed.assign((size_t) used, 7);
+        std::vector<std::vector<uint8_t>> want;
+        for (size_t i = 0; i < r.spec.state.size(); ++i) {
+            write_pattern(r.spec.state[i], a->views[i], used, (int) i);
+            want.push_back(live_bytes(r.spec.state[i], a->views[i], used));
+        }
+        g_err.clear();
+        check(r.store->save_root(*a, err), "roots: the state at the prompt's root is kept");
+        g_err.clear();
+        std::vector<int32_t> prompt((size_t) used + 8, 7);   // the root's tokens, then eight more
+        saguaro::conv::Record* root = r.store->find_root(prompt);
+        check(root != nullptr && root->root, "roots: the continuation finds the root");
+        if (root == nullptr) return 1;
+        saguaro::conv::Record* b = r.store->create(2, err);
+        check(b != nullptr, "roots: the new conversation is created");
+        if (b == nullptr) return 1;
+        err.clear();
+        check(r.store->mount_root(*b, *root, err), "roots: the opening mounts");
+        g_err = err;
+        g_err.clear();
+        check_eq(b->fed.size(), (uint64_t) used, "roots: it stands at the root's tokens");
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            check(live_bytes(r.spec.state[i], b->views[i], used) == want[i], "roots: every part is the root's, whole");
+    }
+
+    // plan item 3, the host's own earlier format: a whole file (SGCV00, append off) is read once by a
+    // store whose setting is the appending format - the chat comes back whole - and written new at the
+    // next save: carried over into the current format (as store_test's old_format case pins the mechanism,
+    // on the family's parts here)
+    {
+        Rig r(true, true, 4096, 16, true, "", [](saguaro::conv::StoreConfig& sc) { sc.append = false; });
+        std::string err;
+        saguaro::conv::Record* rec = r.store->create(1, err);
+        check(rec != nullptr, "whole: the conversation is created");
+        if (rec == nullptr) return 1;
+        const int64_t used = 64;
+        check(r.store->ensure_cells(*rec, used, err), "whole: the parts grow");
+        rec->fed.assign((size_t) used, 7);
+        std::vector<std::vector<uint8_t>> want;
+        for (size_t i = 0; i < r.spec.state.size(); ++i) {
+            write_pattern(r.spec.state[i], rec->views[i], used, 3);
+            want.push_back(live_bytes(r.spec.state[i], rec->views[i], used));
+        }
+        g_err.clear();
+        check(r.store->save(*rec, err), "whole: the chat saves");
+        g_err.clear();
+        r.store->wait_io();
+        check(head_bytes(rec->file, 6) == "SGCV00", "whole: the save is a whole file of the earlier format");
+        // a new store - the appending format's setting - reads it once: the chat comes back whole
+        Rig r2(true, true, 4096, 16, false, r.dir);
+        check_eq(r2.loaded_, 1, "whole: the restart loads the one saved conversation");
+        std::vector<std::vector<uint8_t>> want2;
+        if (r2.loaded_ == 1) {
+            saguaro::conv::Record& loaded = *r2.store->records()[0];
+            loaded.busy = true;
+            err.clear();
+            check(r2.store->make_resident(loaded, err), "whole: the chat is read once and comes back");
+            g_err = err;
+            g_err.clear();
+            loaded.busy = false;
+            check_eq(loaded.fed.size(), (uint64_t) used, "whole: it holds its tokens");
+            for (size_t i = 0; i < r2.spec.state.size(); ++i)
+                check(live_bytes(r2.spec.state[i], loaded.views[i], used) == want[i], "whole: every part is whole (G4)");
+            // ... and the next save writes the current format: the chat is carried over
+            loaded.fed.assign((size_t) used + 8, 7);
+            check(r2.store->ensure_cells(loaded, used + 8, err), "whole: the chat grows");
+            for (size_t i = 0; i < r2.spec.state.size(); ++i) {
+                write_pattern(r2.spec.state[i], loaded.views[i], used + 8, 4);
+                want2.push_back(live_bytes(r2.spec.state[i], loaded.views[i], used + 8));
+            }
+            loaded.dirty = true;
+            err.clear();
+            check(r2.store->save(loaded, err), "whole: it saves again");
+            g_err = err;
+            g_err.clear();
+            r2.store->wait_io();
+            check(head_bytes(loaded.file, 8) == "SGCVLOG1", "whole: the new save is the appending format - carried over");
+        }
+        // and the carried-over chat reads back whole from the new format
+        Rig r3(true, true, 4096, 16, false, r.dir);
+        check_eq(r3.loaded_, 1, "whole: the restart loads it again");
+        if (r3.loaded_ == 1) {
+            saguaro::conv::Record& loaded = *r3.store->records()[0];
+            loaded.busy = true;
+            err.clear();
+            check(r3.store->make_resident(loaded, err), "whole: the carried-over chat comes back");
+            g_err = err;
+            g_err.clear();
+            loaded.busy = false;
+            check_eq(loaded.fed.size(), (uint64_t) used + 8, "whole: it holds the grown tokens");
+            for (size_t i = 0; i < r3.spec.state.size(); ++i)
+                check(live_bytes(r3.spec.state[i], loaded.views[i], used + 8) == want2[i], "whole: every part is whole after the carry-over");
+        }
+    }
+
+    // plan item 3, the older program's files (saguaro-qfn's .sessionlog / .session): not this store's to
+    // read - the older program reads them once and carries them over, as today (it keeps the engine's
+    // session files to S10; session_log_test and conversation_file_test pin that reading, unchanged) - the
+    // host's side: they are not indexed, a save leaves them alone, and the folder's disk management counts
+    // them, drops them by age and leaves them first for room
+    {
+        static int seq6 = 0;
+        const std::string dir =
+            (fs::temp_directory_path() / ("qfn_store_test_old_" + std::to_string((long) ::getpid()) + "_" + std::to_string(seq6++))).string();
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        struct Guard {
+            std::string d;
+            ~Guard() { std::error_code e; fs::remove_all(d, e); }
+        } g{dir};
+        // the older program's chat, saved in its own format (the bytes are nobody's to read here)
+        Rig a(true, true, 4096, 16, false, dir);
+        std::string err;
+        saguaro::conv::Record* rec = a.store->create(1, err);
+        check(rec != nullptr, "old files: the conversation is created");
+        if (rec == nullptr) return 1;
+        const int64_t used = 64;
+        check(a.store->ensure_cells(*rec, used, err), "old files: the parts grow");
+        rec->fed.assign((size_t) used, 7);
+        std::vector<std::vector<uint8_t>> want;
+        for (size_t i = 0; i < a.spec.state.size(); ++i) {
+            write_pattern(a.spec.state[i], rec->views[i], used, (int) i);
+            want.push_back(live_bytes(a.spec.state[i], rec->views[i], used));
+        }
+        g_err.clear();
+        check(a.store->save(*rec, err), "old files: the chat saves");
+        g_err.clear();
+        a.store->wait_io();
+        const std::string sgv = rec->file;
+        const uint64_t sgv_size = fs::file_size(sgv, ec);
+        check(sgv_size > 0, "old files: the Store's file is there");
+        // the older program's two files beside it: one recent, one aged past old_days
+        const std::string log_file = dir + "/chat.sessionlog", whole_file = dir + "/old.session";
+        { std::ofstream f(log_file, std::ios::binary); f << "not a store file"; }
+        { std::ofstream f(whole_file, std::ios::binary); f << "nor this"; }
+        fs::last_write_time(whole_file, fs::file_time_type::clock::now() - std::chrono::hours(24 * 30), ec);
+        // a second store: the older folder named, a cap the Store's file plus the recent old file exceeds
+        Rig b(true, true, 4096, 16, false, dir, [&](saguaro::conv::StoreConfig& sc) {
+            sc.old_dir = dir;
+            sc.old_days = 7;
+            sc.dir_cap = sgv_size + 1;
+            sc.dir_keep_free = 0;
+            sc.disk_free = [] { return 1ull << 40; };
+        });
+        check_eq(b.loaded_, 1, "old files: the Store indexes its own file and none of theirs");
+        check(!fs::exists(whole_file, ec), "old files: the aged one left at the folder's open (old_days)");
+        // the folder makes room: the recent old file leaves first (the Store's own file stays)
+        err.clear();
+        check(b.store->start_room(err), "old files: the folder makes room");
+        g_err = err;
+        g_err.clear();
+        check(!fs::exists(log_file, ec), "old files: the recent one left first for room");
+        check(fs::exists(sgv, ec), "old files: the Store's own file stays");
+        check_eq(b.store->records().size(), 1, "old files: the chat is still the store's");
+        if (b.store->records().size() == 1) {
+            saguaro::conv::Record& loaded = *b.store->records()[0];
+            loaded.busy = true;
+            err.clear();
+            check(b.store->make_resident(loaded, err), "old files: the chat still comes back");
+            g_err = err;
+            g_err.clear();
+            loaded.busy = false;
+            for (size_t i = 0; i < b.spec.state.size(); ++i)
+                check(live_bytes(b.spec.state[i], loaded.views[i], used) == want[i], "old files: every part whole - the disk management touched nothing of the chat's");
         }
     }
 
