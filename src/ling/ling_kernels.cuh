@@ -7,6 +7,7 @@
 #include <string>
 #include <cuda_runtime.h>
 #include "hy4_kernels.cuh"
+#include "saguaro/kernels/router_sigmoid.hpp"
 
 namespace ling::k {
 
@@ -37,11 +38,11 @@ void kda_rec_q8(const float* q, const float* k, const float* v, const float* g1,
                 const float* g2, const float* norm_w, float eps, int n_head, int head_dim, int8_t* xq_out,
                 float* xd_out, float* raw_o_opt, cudaStream_t s);
 
-/// Grouped sigmoid MoE router for T tokens (n_exp <= 512, n_group <= 16, n_used <= 16):
-/// p = sigmoid(logits), sel = p + bias, top-2 sum per group, keep top n_group_used groups, top-n_used by sel,
-/// weights = p / max(sum(p), 2^-14) * w_scale.  Deterministic lower-index tie-breaking matching ref/ling.py.
-void router_grouped(const float* logits, const float* bias, int T, int n_exp, int n_used, int n_group, int n_group_used,
-                    bool w_norm, float w_scale, int* ids_out, float* w_out, cudaStream_t s, int* err_flag = nullptr);
+// (ling-kernels-145 step 1) The grouped router's implementation now lives in the shared
+// src/kernels/cuda/router_sigmoid.cu (declared in saguaro/kernels/router_sigmoid.hpp); the name stays
+// bound here so the engine's call sites are unchanged and call the shared kernel - the same launches,
+// the same bits.  Ling's own copy is deleted.
+using maya::kernels::router_grouped;
 
 /// Write T tokens of kv_a_mqa output ([T][kv_lora + n_rot]) into split (lat, k_pe) buffers matching glmd::mla_dec
 /// and glmd::mla_prompt_wmma: RMSNorm(kv_lora) -> lat (FP16 or 544-byte INT8 records), double-precision NORM RoPE

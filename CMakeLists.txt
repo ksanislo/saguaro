@@ -2570,9 +2570,13 @@ int main() {
       target_link_libraries(ling_engine PUBLIC roc::hipblaslt)
     endif()
     if(MAYA_BUILD_TESTS)
+      # (ling-kernels-145) the kernels this test drives moved to the shared src/kernels - router_grouped in
+      # router_sigmoid.cu (step 1), and in the steps that follow the KDA / embedding / rmsnorm+Q8 / argmax
+      # kernels - so the test links maya_kernels for them; src/ling/ling_kernels.cu still carries the ones
+      # that stayed (the WMMA MLA decode, the M-RoPE split, the online softmax).
       add_executable(ling_kernels_test tests/ling_kernels_test.cu src/ling/ling_kernels.cu)
       target_include_directories(ling_kernels_test PRIVATE ${_maya_gpu_include_directories} include src/ling src/hy4)
-      target_link_libraries(ling_kernels_test PRIVATE ${_maya_gpu_runtime_target})
+      target_link_libraries(ling_kernels_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
       if(_ling_filter)
         set_target_properties(ling_kernels_test PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
       endif()
