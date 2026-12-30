@@ -9,6 +9,7 @@
 #include "hy4_kernels.cuh"
 #include "saguaro/kernels/router_sigmoid.hpp"
 #include "saguaro/kernels/glm_kda.hpp"
+#include "saguaro/kernels/iq_kernels.hpp"
 
 namespace ling::k {
 
@@ -63,8 +64,12 @@ void head_gate_out(float* o, const float* gate, int T, int n_head, int head_dim,
 void swiglu_clamp_out(const float* g, const float* u, int rows, int n, float limit, float* h_opt, int8_t* xq_out,
                       float* xd_out, uint16_t* out16, cudaStream_t s);
 
-/// Batch embedding lookup for T device token IDs (F32=0, F16=1, Q8_0=8, BF16=30).
-bool emb_rows(const uint8_t* w, int type, int64_t k, const int* ids_dev, int T, float* out, cudaStream_t s);
+// (ling-kernels-145 step 3) The batch embedding lookup (emb_rows) now lives in the shared
+// src/kernels/cuda/iq_kernels.cu next to iq_embed_rows (declared in saguaro/kernels/iq_kernels.hpp);
+// the name stays bound here so the engine's call sites are unchanged and call the shared kernel - the
+// same launches, the same bits.  Ling's own copy is deleted.  (iq_embed_rows is a different function -
+// the IQ3+/IQ4 xs tables dequantized through dq_dispatch - and is untouched.)
+using maya::kernels::emb_rows;
 
 /// MTP prologue: concat [rms(emb) * enorm ; rms(h) * hnorm] (2 * E values) -> optional F32 + Q8.
 void concat_norm_eh(const float* emb, const float* enorm, const float* h, const float* hnorm, float eps, int E,

@@ -957,6 +957,160 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     check("iq_embed_rows");
 }
 
+// (ling-kernels-145 step 3) Ling's batch embedding lookup (emb_rows), moved verbatim from
+// src/ling/ling_kernels.cu - the same launches (grid ((k+255)/256, T), block 256) and the same bits.
+// This is the per-type row gather Ling's engine runs for its token embedding: eight GGUF types in one
+// dispatch (F32=0, Q4_0=2, F16=1, Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, BF16=30).  It sits next to
+// iq_embed_rows above, which is a DIFFERENT function (the IQ3+/IQ4 xs quant tables, dequantized through
+// dq_dispatch) - the two are not merged: different type sets, different row layouts, different callers.
+// No family that did not call emb_rows gets it by default.
+
+namespace {
+__global__ void emb_rows_q8_0_kernel(const uint8_t* __restrict__ w, int64_t k, const int* __restrict__ ids,
+                                     float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return;
+    const int64_t row = (int64_t) ids[t];
+    const uint8_t* b = w + row * (k / 32) * 34 + (i >> 5) * 34;
+    uint16_t dh;
+    memcpy(&dh, b, 2);
+    out[(size_t) t * k + i] = (float) ((const int8_t*) (b + 2))[i & 31] * __half2float(*(const __half*) &dh);
+}
+
+__global__ void emb_rows_f16_kernel(const uint16_t* __restrict__ w, int64_t k, const int* __restrict__ ids,
+                                    float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < k) out[(size_t) t * k + i] = __half2float(*(const __half*) &w[(int64_t) ids[t] * k + i]);
+}
+
+__global__ void emb_rows_bf16_kernel(const uint16_t* __restrict__ w, int64_t k, const int* __restrict__ ids,
+                                     float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < k) {
+        const uint32_t bits = (uint32_t) w[(int64_t) ids[t] * k + i] << 16;
+        float v;
+        memcpy(&v, &bits, 4);
+        out[(size_t) t * k + i] = v;
+    }
+}
+
+__global__ void emb_rows_f32_kernel(const float* __restrict__ w, int64_t k, const int* __restrict__ ids,
+                                    float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < k) out[(size_t) t * k + i] = w[(int64_t) ids[t] * k + i];
+}
+
+__device__ __forceinline__ float emb_h2f(const uint8_t* p) {
+    uint16_t h;
+    memcpy(&h, p, 2);
+    return __half2float(__ushort_as_half(h));
+}
+
+__device__ __forceinline__ void emb_q4k_scale(const uint8_t* sc, int j, int& d, int& m) {
+    if (j < 4) {
+        d = sc[j] & 63;
+        m = sc[j + 4] & 63;
+    } else {
+        d = (sc[j + 4] & 0x0f) | ((sc[j - 4] >> 6) << 4);
+        m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+    }
+}
+
+__global__ void emb_rows_q4_0_kernel(const uint8_t* __restrict__ w, int64_t k, const int* __restrict__ ids,
+                                     float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return;
+    const int64_t row_bytes = (k / 32) * 18;
+    const uint8_t* blk = w + (int64_t) ids[t] * row_bytes + (i / 32) * 18;
+    const float d = emb_h2f(blk);
+    const int j = (int) (i & 31);
+    const uint8_t byte = blk[2 + (j & 15)];
+    const int q = (j < 16) ? (byte & 0x0f) : (byte >> 4);
+    out[(size_t) t * k + i] = d * (float) (q - 8);
+}
+
+__global__ void emb_rows_q4_k_kernel(const uint8_t* __restrict__ w, int64_t k, const int* __restrict__ ids,
+                                     float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return;
+    const int64_t row_bytes = (k / 256) * 144;
+    const uint8_t* blk = w + (int64_t) ids[t] * row_bytes + (i / 256) * 144;
+    const int off = (int) (i & 255);
+    const int ib = off >> 5;
+    const int r = off & 31;
+    int sc, m;
+    emb_q4k_scale(blk + 4, ib, sc, m);
+    const float d1 = emb_h2f(blk) * (float) sc;
+    const float m1 = emb_h2f(blk + 2) * (float) m;
+    const uint8_t byte = blk[16 + 32 * (ib >> 1) + r];
+    const int q = (ib & 1) ? (byte >> 4) : (byte & 0x0f);
+    out[(size_t) t * k + i] = d1 * (float) q - m1;
+}
+
+__global__ void emb_rows_q5_k_kernel(const uint8_t* __restrict__ w, int64_t k, const int* __restrict__ ids,
+                                     float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return;
+    const int64_t row_bytes = (k / 256) * 176;
+    const uint8_t* blk = w + (int64_t) ids[t] * row_bytes + (i / 256) * 176;
+    const int off = (int) (i & 255);
+    const int ib = off >> 5;
+    const int r = off & 31;
+    int sc, m;
+    emb_q4k_scale(blk + 4, ib, sc, m);
+    const float d1 = emb_h2f(blk) * (float) sc;
+    const float m1 = emb_h2f(blk + 2) * (float) m;
+    const uint8_t byte = blk[48 + 32 * (ib >> 1) + r];
+    const int lo = (ib & 1) ? (byte >> 4) : (byte & 0x0f);
+    const int hi = ((blk[16 + r] >> ib) & 1) << 4;
+    out[(size_t) t * k + i] = d1 * (float) (lo | hi) - m1;
+}
+
+__global__ void emb_rows_q6_k_kernel(const uint8_t* __restrict__ w, int64_t k, const int* __restrict__ ids,
+                                     float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return;
+    const int64_t row_bytes = (k / 256) * 210;
+    const uint8_t* blk = w + (int64_t) ids[t] * row_bytes + (i / 256) * 210;
+    const int off = (int) (i & 255);
+    const int ib = off >> 5;
+    const int r = off & 31;
+    const int hf = ib >> 2, qt = ib & 3;
+    const uint8_t ql = blk[64 * hf + 32 * (qt & 1) + r];
+    const uint8_t qh = blk[128 + 32 * hf + r];
+    const int8_t sc = ((const int8_t*) (blk + 192 + 8 * hf + 2 * qt))[r >> 4];
+    const int q = (((ql >> (4 * (qt >> 1))) & 15) | (((qh >> (2 * qt)) & 3) << 4)) - 32;
+    out[(size_t) t * k + i] = __fmul_rn(__fmul_rn(emb_h2f(blk + 208), (float) sc), (float) q);
+}
+}  // namespace
+
+// (ling-kernels-145 step 3) The host entry, moved verbatim - the same dispatch and the same launches.
+// The stream parameter follows this file's convention (void* stream, cast to cudaStream_t at the launch);
+// an unknown type returns false, as before.
+bool emb_rows(const uint8_t* w, int type, int64_t k, const int* ids_dev, int T, float* out, void* stream) {
+    if (T <= 0) return true;
+    cudaStream_t s = (cudaStream_t) stream;
+    const dim3 grid((unsigned) ((k + 255) / 256), (unsigned) T);
+    if (type == 8) emb_rows_q8_0_kernel<<<grid, 256, 0, s>>>(w, k, ids_dev, out);
+    else if (type == 1) emb_rows_f16_kernel<<<grid, 256, 0, s>>>((const uint16_t*) w, k, ids_dev, out);
+    else if (type == 30) emb_rows_bf16_kernel<<<grid, 256, 0, s>>>((const uint16_t*) w, k, ids_dev, out);
+    else if (type == 0) emb_rows_f32_kernel<<<grid, 256, 0, s>>>((const float*) w, k, ids_dev, out);
+    else if (type == 2) emb_rows_q4_0_kernel<<<grid, 256, 0, s>>>(w, k, ids_dev, out);
+    else if (type == 12) emb_rows_q4_k_kernel<<<grid, 256, 0, s>>>(w, k, ids_dev, out);
+    else if (type == 13) emb_rows_q5_k_kernel<<<grid, 256, 0, s>>>(w, k, ids_dev, out);
+    else if (type == 14) emb_rows_q6_k_kernel<<<grid, 256, 0, s>>>(w, k, ids_dev, out);
+    else return false;
+    return true;
+}
+
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
