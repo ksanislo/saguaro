@@ -185,6 +185,14 @@ public:
         if (bytes == 0) return true;
         return dev_->copy(buf, local_, buf, remote_, bytes, CopyKind::DeviceToDevice, s) == 0;
     }
+    /// The stage hand-off's move: src (on src_dev) -> dst (on dst_dev) over the pair's peer copy.  Only the
+    /// pair (local_, remote_) in either direction; 0 bytes is the no-op that succeeds.
+    bool move(Stream s, Buffer src, int src_dev, Buffer dst, int dst_dev, size_t bytes) override {
+        const bool pair = (src_dev == local_ && dst_dev == remote_) || (src_dev == remote_ && dst_dev == local_);
+        if (!pair || !p2p_) return false;
+        if (bytes == 0) return true;
+        return dev_->copy(dst, dst_dev, src, src_dev, bytes, CopyKind::DeviceToDevice, s) == 0;
+    }
 
 private:
     DeviceApi* dev_;
@@ -244,18 +252,27 @@ public:
 
     bool send(Stream s, int peer, Buffer buf, size_t bytes) override {
         if (peer != remote_ || !valid_) return false;
-        return move(s, buf, local_, buf, remote_, bytes);
+        return ring_move(s, buf, local_, buf, remote_, bytes);
     }
     bool recv(Stream s, int peer, Buffer buf, size_t bytes) override {
         if (peer != remote_ || !valid_) return false;
-        return move(s, buf, remote_, buf, local_, bytes);
+        return ring_move(s, buf, remote_, buf, local_, bytes);
+    }
+    /// The stage hand-off's move: src (on src_dev) -> dst (on dst_dev), chunked through the pinned ring.
+    /// Only the pair (local_, remote_) in either direction; 0 bytes is the no-op that succeeds.  Unlike
+    /// send / recv this takes two different buffers - the layer split's per-card staging.
+    bool move(Stream s, Buffer src, int src_dev, Buffer dst, int dst_dev, size_t bytes) override {
+        const bool pair = (src_dev == local_ && dst_dev == remote_) || (src_dev == remote_ && dst_dev == local_);
+        if (!pair || !valid_) return false;
+        if (bytes == 0) return true;
+        return ring_move(s, src, src_dev, dst, dst_dev, bytes);
     }
 
 private:
     /// One direction of the bounce: `from_dev`'s buffer at `from` chunked through the ring to `to_dev`'s
-    /// buffer at the same offset.  Both directions are device -> slot -> device: send reads the local
-    /// card and writes the peer's, recv the other way - the ring's shape does not care which card starts.
-    bool move(Stream s, Buffer from, int from_dev, Buffer to, int to_dev, size_t bytes) {
+    /// buffer at `to` - the same offset when send / recv call it, two different buffers for the move verb.
+    /// Both directions are device -> slot -> device: the ring's shape does not care which card starts.
+    bool ring_move(Stream s, Buffer from, int from_dev, Buffer to, int to_dev, size_t bytes) {
         if (bytes == 0) return true;
         const BouncePlan bp = bounce_plan(bytes, slot_bytes_);
         if (bp.chunks == 0) return false;

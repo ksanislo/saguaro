@@ -1678,6 +1678,12 @@ int main() {
                           # (ds4-tiers-145 step 2: the experts' store / worker pool / CPU lane flow are the shared
                           # tier's now - runtime/experts, saguaro_experts_tier, as ling's engine links it)
                           saguaro_experts_tier)
+    # (ds4-layer-split-145 step 3: the layer split's hand-off is runtime/exec's Comm now - the engine's device
+    # layer: exec's device_api() under SAGUARO_EXEC_CUDA here, the HIP one under the MAYA_USE_HIP definition
+    # maya_hip_runtime carries on a HIP build.  A CPU build has neither and never compiles the engine.)
+    if(NOT MAYA_ENABLE_HIP)
+      target_compile_definitions(maya-ds4 PRIVATE SAGUARO_EXEC_CUDA=1)
+    endif()
     # the DS4 family's Model on the model host (models/ds4/ds4_runtime.cpp), built with the engine it wraps; this
     # program's own path never calls it (SAGUARO_HOST_DS4=ON links these objects into saguaro-model).  The seat
     # adapter over the engine's vision tower (models/ds4/ds4_tower.cpp, ds4-pictures-144 unit 6) is pure CPU - the

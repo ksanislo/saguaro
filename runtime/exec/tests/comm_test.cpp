@@ -290,6 +290,23 @@ int main() {
         CHECK(!c->all_gather(kStream, buf, buf, 8, DType::BFloat16));
         CHECK(c->send(kStream, 1, buf, 0));                                 // 0 bytes: nothing to move, true
         CHECK(dev.copies.size() == 2);
+        // the stage hand-off's move: two different buffers, the pair's peer copy, either direction
+        char src[32], dst[32];
+        CHECK(c->move(kStream, src, 0, dst, 1, 24));                        // local -> remote
+        CHECK(dev.copies.size() == 3);
+        CHECK(dev.copies[2].kind == CopyKind::DeviceToDevice);
+        CHECK(dev.copies[2].src == src && dev.copies[2].src_dev == 0);
+        CHECK(dev.copies[2].dst == dst && dev.copies[2].dst_dev == 1);
+        CHECK(dev.copies[2].bytes == 24 && dev.copies[2].s == kStream);
+        CHECK(c->move(kStream, dst, 1, src, 0, 16));                        // remote -> local
+        CHECK(dev.copies.size() == 4);
+        CHECK(dev.copies[3].src == dst && dev.copies[3].src_dev == 1);
+        CHECK(dev.copies[3].dst == src && dev.copies[3].dst_dev == 0);
+        CHECK(dev.copies[3].bytes == 16);
+        CHECK(!c->move(kStream, src, 0, dst, 2, 8));                        // not this pair's
+        CHECK(dev.copies.size() == 4);
+        CHECK(c->move(kStream, src, 0, dst, 1, 0));                         // 0 bytes: nothing to move, true
+        CHECK(dev.copies.size() == 4);
     }
 
     // ---- the Peer kind falls back to the host bounce where the device layer says no P2P (Paul) ----
@@ -342,6 +359,27 @@ int main() {
         CHECK(dev.copies.size() == 2);
         CHECK(c->send(kStream, 1, buf, 0));                  // 0 bytes: nothing to move, true
         CHECK(dev.copies.size() == 2);
+        // the stage hand-off's move: two different buffers, chunked through the ring (8 + 8 + 4)
+        dev.copies.clear();
+        char src[20], dst[20];
+        CHECK(c->move(kStream, src, 0, dst, 1, 20));
+        CHECK(dev.copies.size() == 6);                       // two copies per chunk
+        for (size_t i = 0; i < 6; i += 2) {
+            CHECK(dev.copies[i].kind == CopyKind::DeviceToHost);
+            CHECK(dev.copies[i].src == src + i / 2 * 8);     // the chunk's slice of the source
+            CHECK(dev.copies[i].src_dev == 0);
+            CHECK(dev.copies[i].dst == dev.pinned[(i / 2) % 2]);   // the ring rotates: slot 0, 1, 0
+            CHECK(dev.copies[i].dst_dev == -1);
+            CHECK(dev.copies[i + 1].kind == CopyKind::HostToDevice);
+            CHECK(dev.copies[i + 1].src == dev.pinned[(i / 2) % 2]);
+            CHECK(dev.copies[i + 1].src_dev == -1);
+            CHECK(dev.copies[i + 1].dst == dst + i / 2 * 8); // the chunk's slice of the OTHER buffer
+            CHECK(dev.copies[i + 1].dst_dev == 1);
+            CHECK(dev.copies[i].bytes == dev.copies[i + 1].bytes);
+        }
+        CHECK(dev.copies[4].bytes == 4);                     // the tail chunk is the remainder
+        CHECK(!c->move(kStream, src, 0, dst, 2, 8));         // not this pair's
+        CHECK(c->move(kStream, src, 0, dst, 1, 0));          // 0 bytes: nothing to move, true
     }
 
     // ---- the bounce's failure paths: a copy that refuses, a ring that will not pin ----
@@ -409,6 +447,8 @@ int main() {
         CHECK(c->send(kStream, 2, buf, 0));
         CHECK(c->recv(kStream, 2, buf, 0));
         CHECK(nb.calls.size() == 4);                            // the four above: 0-byte verbs never reach it
+        CHECK(!c->move(kStream, buf, 0, buf, 1, 8));            // the between-two-buffers move is not NCCL's verb
+        CHECK(nb.calls.size() == 4);                            // and it never reaches the backend
     }
 
     // ---- the factory's refusals (PLAT-5: refusing lives in the caller) ----
@@ -422,6 +462,7 @@ int main() {
         CHECK(n->all_gather(kStream, nullptr, nullptr, 8, DType::BFloat16));
         CHECK(n->send(kStream, 0, nullptr, 8));
         CHECK(n->recv(kStream, 0, nullptr, 8));
+        CHECK(n->move(kStream, nullptr, 0, nullptr, 0, 8));     // the one-card move is the no-op that succeeds
         FakeDevice dev;
         CommConfig cfg;
         cfg.devices = &dev;

@@ -16,6 +16,7 @@
 #include "saguaro/core/pack_model_dir.hpp"   // (PLAN-ds4-pack-path-144 step 1: the shards beside the pack when ds4.txt's model_dir is stale)
 #include "ds4_borrow.hpp"
 #include "ds4_tp_group.hpp"   // (PLAN-ds4-elastic-arena-145 step 2: the take's TP group arithmetic, out of the deleted ds4_elastic_group.hpp)
+#include "saguaro/exec/comm_impl.hpp"   // (ds4-layer-split-145 step 3: the layer split's hand-off is runtime/exec's Comm now - the move verb between the two cards' own staging, which send / recv's same-offset form lacked)
 #include "ds4_ep.hpp"
 #include "saguaro/experts/exl3_lane.hpp"   // (ds4-tiers-145 step 2: the CPU lane's EXL3 flow - the shared tier's four steps and their flow)
 #include "ds4_ablate.hpp"
@@ -758,8 +759,9 @@ struct Dev {
     // last block's x: dhand_x) and their flag
     uint8_t* dhand = nullptr;
     unsigned* dhand_flag = nullptr;
-    // the hand-off to the next device through pinned host memory (these cards copy peer to peer only through the
-    // driver's staging, ~1.7 ms a copy): h | pre | topk | cand
+    // (ds4-layer-split-145 step 3: the layer split's trunk hand-off rides exec::Comm's ring now - the move
+    // verb between the two cards' own staging.  This pinned bounce and ev_out carry the drafter's blocks'
+    // rows and the pipelined decode's per-slot staging): h | pre | topk | cand
     uint8_t* bounce = nullptr;
     cudaEvent_t ev_out = nullptr;
     float* tap = nullptr;   // a window's stream means before a DSpark target layer
@@ -1315,6 +1317,13 @@ struct Model::Impl {
     std::vector<Layer> L;
     std::vector<Src> srcs;
     std::vector<Group> groups;
+    // (ds4-layer-split-145 step 3) the hand-off Comms: one per pair of devices the split's trunk layers cross,
+    // built at the load (exec::make_comm's Peer kind - the peer copy where the pair has P2P, the pinned host
+    // ring otherwise), and the lookup by device-index pairs.  forward_serial's hand-off moves the four rows
+    // (h, pre, topk, cand) between the two cards' own staging through them; the engine's own pinned bounce
+    // and event carried those rows before - the drafter's blocks and the pipelined decode still reach them.
+    std::vector<std::unique_ptr<saguaro::exec::Comm>> handoff_comms;
+    std::vector<saguaro::exec::Comm*> handoff_at;   // [a * devs.size() + b], a and b device indices; null: no hand-off
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
     bool par = false;                 // threads mode (the windows: decode)
     bool prompt_par = false;          // the prompt path's chunks (a thread a GPU), as --tp / --threads asked
@@ -5330,6 +5339,35 @@ struct Model::Impl {
                 l.dev = draft_gpu[i];
                 // Expert placement charges the physical member's own TP group. The block remains whole (nm=1).
                 l.grp = devs[(size_t) l.dev].grp;
+            }
+            // (ds4-layer-split-145 step 3) the hand-off Comm per pair the split's trunk layers cross: exec's
+            // move between the two cards' own staging (the Peer kind: the peer copy where the pair has P2P,
+            // the pinned host ring otherwise - make_comm's one sentence).  The 0-byte probe asks the Comm it
+            // stands (a ring that would not pin answers false even for nothing); a pair the layers cross
+            // without one refuses at the load, as the bounce's own allocation does.
+            {
+                handoff_comms.clear();
+                const size_t n = devs.size();
+                handoff_at.assign(n * n, nullptr);
+                for (int il = 0; il + 1 < g.nl; ++il) {
+                    const int a = L[(size_t) il].dev, b = L[(size_t) il + 1].dev;
+                    if (a == b || handoff_at[(size_t) a * n + (size_t) b] != nullptr) continue;
+                    saguaro::exec::CommConfig cfg;
+                    cfg.devices = saguaro::exec::device_api();
+                    cfg.bounce_chunk_bytes = bounce_bytes();
+                    cfg.bounce_ring_slots = 2;
+                    std::unique_ptr<saguaro::exec::Comm> cm = saguaro::exec::make_comm(
+                        saguaro::exec::CommKind::Peer, devs[(size_t) a].id, devs[(size_t) b].id, cfg);
+                    if (cm == nullptr ||
+                        !cm->move(nullptr, nullptr, devs[(size_t) a].id, nullptr, devs[(size_t) b].id, 0)) {
+                        err = "the hand-off between CUDA" + std::to_string(devs[(size_t) a].id) + " and CUDA" +
+                              std::to_string(devs[(size_t) b].id) + " has no link";
+                        return false;
+                    }
+                    handoff_at[(size_t) a * n + (size_t) b] = cm.get();
+                    handoff_at[(size_t) b * n + (size_t) a] = cm.get();
+                    handoff_comms.push_back(std::move(cm));
+                }
             }
             if (helper_shared) {
                 bool has_draft = false;
@@ -26371,18 +26409,23 @@ struct Model::Impl {
                 cudaSetDevice(a.id);
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                              nc = (size_t) T * cand_stride() * 4;
-                uint8_t* bb = a.bounce;
-                CK(cudaMemcpyAsync(bb, a.h, nh, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh + np, a.topk, nk, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh + np + nk, a.cand, nc, cudaMemcpyDeviceToHost, a.st));
+                // (ds4-layer-split-145 step 3) the hand-off through the pair's exec::Comm (built at the load
+                // for every pair the split's layers cross): the four rows between the two cards' own staging,
+                // on the sender's stream - the device-to-host leg ordered after this card's producer work by
+                // the stream, the host-to-device leg into the receiver's card ordered for its stream by the
+                // event the receiver waits.  The pair's pinned bounce and event carried these rows through
+                // the engine's own copies before; the Comm's ring is the staging now.
+                saguaro::exec::Comm* cm = handoff_at[(size_t) cur * devs.size() + (size_t) l.dev];
+                if (cm == nullptr ||
+                    !cm->move(a.st, a.h, a.id, b.h, b.id, nh) || !cm->move(a.st, a.pre, a.id, b.pre, b.id, np) ||
+                    !cm->move(a.st, a.topk, a.id, b.topk, b.id, nk) ||
+                    !cm->move(a.st, a.cand, a.id, b.cand, b.id, nc)) {
+                    err = "the hand-off to the next card refused";
+                    return false;
+                }
                 CK(cudaEventRecord(a.ev_out, a.st));
                 cudaSetDevice(b.id);
                 CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, bb, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
                 cur = l.dev;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
