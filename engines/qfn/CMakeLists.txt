@@ -1489,16 +1489,18 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     set_tests_properties(expert_cache_slot_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
   if(SAGUARO_BUILD_CONVERSATION_TESTS)
-    add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
+    # qfn-saves-145 step 2: strata_engine no longer carries the engine's session files (SAGUARO_QFN_SRC_SESSION),
+    # so the three conversation tests compile them directly (they link strata_engine for everything else)
+    add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp ${SAGUARO_QFN_SRC_SESSION})
     target_link_libraries(conversation_snapshot_test PRIVATE strata_engine)
     add_test(NAME conversation_snapshot_test COMMAND conversation_snapshot_test)
     set_tests_properties(conversation_snapshot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-    add_executable(conversation_validation_test src/core/conversation_validation_test.cpp)
+    add_executable(conversation_validation_test src/core/conversation_validation_test.cpp ${SAGUARO_QFN_SRC_SESSION})
     target_link_libraries(conversation_validation_test PRIVATE strata_engine)
     add_test(NAME conversation_validation_test COMMAND conversation_validation_test)
     set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
     if(NOT SAGUARO_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp)
+      add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp ${SAGUARO_QFN_SRC_SESSION})
       target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
       target_link_options(conversation_transfer_test PRIVATE
         -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
@@ -1636,7 +1638,9 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
 
   # MU-8: the program's sources come from the one list (cmake/qfn_host_sources.cmake, SAGUARO_QFN_SRC_PROGRAM);
   # the Metal backend's strata target adds its own seat there (SAGUARO_QFN_SRC_PROGRAM_METAL).
-  add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM})
+  # qfn-saves-145 step 2: the engine's session files ride the program's SOURCES, not its LINK_LIBRARIES -
+  # saguaro_qfn_host takes strata's LINK_LIBRARIES (_qfn_program_libs), so the host does not get them.
+  add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM} ${SAGUARO_QFN_SRC_SESSION})
   set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
@@ -2555,7 +2559,10 @@ endif()
 # GPU include seat and the PUBLIC strata_prefill link its Prefill symbols resolve through), and the Metal strata
 # target seats it in cmake/qfn_host_sources.cmake's list.
 if(DEFINED _strata_gpu_runtime_target)
-  target_sources(strata_sched PRIVATE src/sched/read_run.cpp)
+  # qfn-saves-145 step 2: read_beats.cpp (the region's five read-beat accessors) rides beside read_run.cpp -
+  # the host's br_dec_windows call pulls it out of strata_sched without read_run.o's checkpoint machinery, the
+  # last wire from the host's link to the engine's session files (SAGUARO_QFN_SRC_SESSION)
+  target_sources(strata_sched PRIVATE src/sched/read_run.cpp src/sched/read_beats.cpp)
   target_include_directories(strata_sched PUBLIC ${_strata_gpu_include_directories})
   target_link_libraries(strata_sched PUBLIC strata_prefill)
 endif()

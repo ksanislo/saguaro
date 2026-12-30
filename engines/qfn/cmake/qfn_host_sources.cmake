@@ -62,19 +62,42 @@ set(SAGUARO_QFN_SRC_ENGINE
   src/core/verify.cpp
   src/core/mtp.cpp
   src/core/mtp_pass.cpp
-  src/core/conversation_snapshot.cpp
-  src/core/conversation_state.cpp
   src/core/peer_experts.cpp
   src/core/arch_defaults.cpp
   src/core/vmm.cpp
   src/core/devnotes.cpp
-  src/core/conversation_file.cpp
-  src/core/session_dir.cpp
-  src/core/session_log.cpp
   src/core/step.cpp
   src/program/overrides.cpp      # PLAN-p3-conv-owned-kv item 2: SAGUARO_OVERRIDE's gates (CFG-2/CFG-3), CUDA-free
   src/program/slot_binding.cpp   # PLAN-p3-conv-owned-kv item 2: the K/V binding's verdict (PERF-7) + the override
   ../../runtime/mem/src/binding_selftest.cpp)
+
+# qfn-saves-145 step 2: the engine's session-persistence files - the map's six less conversation_memory (header-only
+# since step 1, its .cpp gone from every build's inputs).  They leave the host's build here: saguaro-model reaches its
+# saves, checkpoints, park and shared openings through runtime/conv's Store (the map's D2, proven by qfn_store_test),
+# and step 1 cut the last wires that reached these (qfn_engine.cpp's seven session includes, step_cuda's window
+# checkpoint); step 2 cut the last one - read_run.cpp's checkpoint path, by moving the region's five read-beat
+# accessors to src/sched/read_beats.cpp, so the host's one call into the region (qfn_read.cpp's br_dec_windows)
+# pulls that object out of strata_sched and not read_run.o, whose inline checkpoint wrappers reach
+# conversation_state.cpp (the wire was link-time only: the checkpoint path's only live caller is generate.cpp,
+# which the host does not compile).  So the five compile into the engine only - strata on every backend, and the
+# engine's three conversation tests - and NOT into saguaro_qfn_host: that archive assembles
+# SAGUARO_QFN_SRC_PROGRAM minus generate.cpp and links strata's LINK_LIBRARIES (its _qfn_program_libs), and this
+# list rides strata's SOURCES, which the host does not take.  The host TUs call none of these five (step 1
+# verified; control_vectors.cpp's session digest is SessionIdentityBuilder, header-only since step 1, whose inline
+# bodies reach rotl/round1/load64 and SessionHasher - no function defined here), so the host links without them.
+# The only callers left are generate.cpp and session_identity.cpp (strata_conv), both engine-side - strata
+# resolves them from this list, and the host never pulls session_identity.o in (only generate.cpp references it,
+# and generate.cpp is not compiled into the host).  The engine's other session tests (conversation_file_test,
+# session_dir_test, session_log_test, session_log_hash_test, turn_save_test, idle_host_ram_test, write_pacer_test,
+# stop_save_backlog_test, loop_adapter_test) compile the files they exercise directly as their own sources and
+# never linked strata_engine, so this list's change does not reach them.  strata keeps the five until S10 folds
+# the engine's session away entirely.
+set(SAGUARO_QFN_SRC_SESSION
+  src/core/conversation_snapshot.cpp
+  src/core/conversation_state.cpp
+  src/core/conversation_file.cpp
+  src/core/session_dir.cpp
+  src/core/session_log.cpp)
 
 # The CUDA / HIP seat of the engine: the .cu companions and the CUDA-only units.  (remote_expert_opt.cu,
 # mtp_gguf.cpp, dflash2.cpp, dmtp.cpp and nv_defaults.cpp are the CUDA / HIP tree's; conv_chunks.cpp is
@@ -115,8 +138,12 @@ set(SAGUARO_QFN_SRC_SPEC
 set(SAGUARO_QFN_SRC_TURBO src/turbo/registry.cpp)
 set(SAGUARO_QFN_SRC_SCHED src/sched/group_policy.cpp)
 # P4 item 1's nineteenth unit: the ReadPipeline's read/run - not CPU-only (it compiles under the GPU gate on
-# CUDA / HIP and under metal_compat on Metal); both backends compile it.
-set(SAGUARO_QFN_SRC_SCHED_GPU src/sched/read_run.cpp)
+# CUDA / HIP and under metal_compat on Metal); both backends compile it.  qfn-saves-145 step 2: read_beats.cpp
+# (the region's five read-beat accessors, moved out of read_run.cpp so the host's br_dec_windows call does not
+# pull read_run.o - and with it the checkpoint wire to conversation_state.cpp - into the host's link).
+set(SAGUARO_QFN_SRC_SCHED_GPU
+  src/sched/read_run.cpp
+  src/sched/read_beats.cpp)
 set(SAGUARO_QFN_SRC_PLATFORM src/platform/host_telemetry.cpp)
 set(SAGUARO_QFN_SRC_OBS src/obs/batch_stall.cpp)
 set(SAGUARO_QFN_SRC_MODEL src/model/control_vectors.cpp)
