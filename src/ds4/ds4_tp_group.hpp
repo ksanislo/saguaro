@@ -1,7 +1,10 @@
-// src/ds4/ds4_elastic_group.hpp - the elastic take's tensor-parallel group arithmetic (bl20): a group's members give
+// src/ds4/ds4_tp_group.hpp - the elastic take's tensor-parallel group arithmetic (bl20): a group's members give
 // the pool the same granule count of their tails at once, so the members' tails must lay out identically - every group
 // layer's part of a slot the same bytes on each member - and the count the group acts on is the least any member can
 // give.  Pure host arithmetic shared by ds4_model.cu and tests/ds4_elastic_group_test.cpp.
+// (PLAN-ds4-elastic-arena-145 step 2: this was src/ds4/ds4_elastic_group.hpp, the elastic pool's own header; the
+// pool's mechanics are runtime/mem's ConvArena now - conv_arena.hpp - and this arithmetic is the engine's policy
+// over its per-device tails: which groups may give, and how many granules a group gives at once.)
 #pragma once
 
 #include <algorithm>

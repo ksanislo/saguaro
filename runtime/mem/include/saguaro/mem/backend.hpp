@@ -53,8 +53,9 @@ public:
     // through the runtime's entry-point query, no link to libcuda) and hipMem* on HIP - the one source
     // through hip_compat (ARCH 14).  The fakes that answer the driver's VMM calls (gpu::fake's compat
     // shim, which binding_selftest and gpu_fake_unified_test compile against) run the same family on
-    // CPU.  The DS4 elastic pool (src/ds4/ds4_elastic.hpp) is who calls them - the shapes that lived
-    // there move here, not a second implementation (DESIGN-p7-ds4 piece 1).
+    // CPU.  The DS4 elastic pool - runtime/mem's ConvArena now (PLAN-ds4-elastic-arena-145 step 2; its
+    // engine-side home was src/ds4/ds4_elastic.hpp) - is who calls them; the shapes that lived there
+    // moved here, not a second implementation (DESIGN-p7-ds4 piece 1).
     //
     // Handles are opaque uint64_t (a CUmemGenericAllocationHandle / hipMemGenericAllocationHandle_t
     // value; 0 = none); a reservation or mapping is a void* (a CUdeviceptr / hipDeviceptr_t value).

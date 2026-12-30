@@ -19,7 +19,8 @@
 //   * HIP - make_pool_ops(): a DYNAMIC POOL, as today's engines do where the card has no virtual
 //     memory.  Today's engines on such a card fall back to a plain allocation and say so
 //     (engines/qfn/src/core/expert_cache.cpp:542's routed_cudaMalloc, vmm.cpp:460-476's "this build has
-//     no virtual memory (Metal, gfx906 or ROCm older than 6)", ds4_elastic.hpp:6-9's refusal); this
+//     no virtual memory (Metal, gfx906 or ROCm older than 6)", the elastic pool's init's refusal - formerly
+//     ds4_elastic.hpp:6-9, now runtime/mem's ConvArena); this
 //     makes that fallback a pool the arena grows and shrinks block by block instead of one whole
 //     allocation, which is what the pointer-table binding needs (D-025: the caller asks for the
 //     current address per step).  Where the card DOES report virtual memory the same file's HIP branch

@@ -1,20 +1,18 @@
-// tests/ds4_elastic_pool_test.cpp - the rewired elastic pool over gpu::fake's driver surface (fix pass 3, the
-// review's item 5; MANAGER RULING 12-21 Q3; DESIGN-p7-ds4 piece 1 "the mem backend owns the VMM calls ... not a
-// second implementation").  The pool (src/ds4/ds4_elastic.hpp) calls the runtime's VMM family through a
-// saguaro::mem::Backend* - CudaBackend (runtime/mem/src/backend_cuda.cpp, the one source of the CUDA driver-
-// entry and the HIP hipMem* forms) over the fake's compat shim, the gpu_fake_unified_test pattern - so the
-// pool's whole path runs on CPU: init's granularity and refusals, add's reservations, fill's granules, grow's
-// map + grant + zero (and its all-or-nothing rollback against a failing map / grant, the review's "~35 call
-// sites whose error semantics must be translated"), release, the tail's give / take-back (the bytes as they
-// were left), audit, and the destructor.  No GPU, no CUDA toolkit, no SAGUARO_* env knobs.
+// runtime/mem/tests/conv_arena_test.cpp - ConvArena over gpu::fake's driver surface (PLAN-ds4-elastic-arena-145
+// step 1's tests with the arena: the scenarios tests/ds4_elastic_pool_test.cpp ran for the engine's pool - init's
+// granularity and refusals, add's reservations, fill's granules, grow's map + grant + zero and its all-or-nothing
+// rollback, release, the tail's give / take-back with the bytes kept, give_out / refill, audit, the destructor -
+// plus the plan's step 4 fake-card list in full: grow, give, take back, a full card, two chats).  The pool calls
+// the runtime's VMM family through a saguaro::mem::Backend* - CudaBackend (runtime/mem/src/backend_cuda.cpp, the
+// one source of the CUDA driver-entry and the HIP hipMem* forms) over the fake's compat shim, the
+// gpu_fake_unified_test pattern - so the pool's whole path runs on CPU.  No GPU, no CUDA toolkit, no SAGUARO_*
+// env knobs.
 //
-//   cmake: ds4_elastic_pool_test   (registered under MAYA_BUILD_TESTS; no GPU, no CUDA toolkit)
+//   cmake: conv_arena_test   (registered under MAYA_BUILD_TESTS; no GPU, no CUDA toolkit)
 
 #include "gpu_fake.hpp"
 
-#include "../src/ds4/ds4_elastic.hpp"
-
-#include "saguaro/mem/backend.hpp"
+#include "saguaro/mem/conv_arena.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +21,6 @@
 
 namespace gf = maya::gpu::fake;
 namespace sm = saguaro::mem;
-namespace el = maya::ds4::elastic;
 
 static int checks = 0;
 static void check(bool ok, const char* label) {
@@ -36,8 +33,8 @@ static void check(bool ok, const char* label) {
 static constexpr size_t M = 1ull << 20;
 
 // The backend without the family: the interface's additive default refuses every call (backend.hpp), so the
-// pool's init refuses on it - the Metal build, gfx906, the DS4 route's rejecting observer and a HIP build
-// whose ROCm ships no hipMem* all behave exactly as before the family existed.
+// pool's init refuses on it - the Metal build, gfx906, the DS4 route's rejecting observer and a HIP build whose
+// ROCm ships no hipMem* all behave exactly as before the family existed.
 struct BareBackend final : sm::Backend {
     sm::BackendError alloc_device(int, size_t, void** ptr) override {
         *ptr = nullptr;
@@ -59,11 +56,11 @@ struct BareBackend final : sm::Backend {
     const char* name() const override { return "bare"; }
 };
 
-// The flaky wrapper: CudaBackend over the fake with the Nth family call made to fail (1-based; 0: never) -
-// the pool's error paths run for real: grow's rollback (a run all or nothing, its fresh granules back in the
-// free list), tail_alloc's cleanup (the handles released, the reservation left to the destructor), add's and
-// fill's refusals.  The unwrappable calls (unmap / release / addr_free) always pass: the pool's own cleanup
-// paths ride them.
+// The flaky wrapper: CudaBackend over the fake with the Nth family call made to fail (1-based; 0: never) - the
+// pool's error paths run for real: grow's rollback (a run all or nothing, its fresh granules back in the free
+// list), tail_alloc's cleanup (the handles released, the reservation left to the destructor), add's and fill's
+// refusals.  The unwrappable calls (unmap / release / addr_free) always pass: the pool's own cleanup paths ride
+// them.
 struct FlakyBackend final : sm::Backend {
     sm::Backend* inner;
     int fail_reserve = 0, fail_create = 0, fail_map = 0, fail_access = 0;
@@ -113,8 +110,8 @@ struct FlakyBackend final : sm::Backend {
     const char* name() const override { return inner->name(); }
 };
 
-// the granule's host bytes behind a mapped VA (the fake's resolve: what cudaMemset wrote through).  Each
-// granule is its own chunk on the fake, so a run's bytes are resolved a granule at a time, never from its base.
+// the granule's host bytes behind a mapped VA (the fake's resolve: what cudaMemset wrote through).  Each granule
+// is its own chunk on the fake, so a run's bytes are resolved a granule at a time, never from its base.
 static const unsigned char* host_of(const void* va) {
     return static_cast<const unsigned char*>(gf::vmm_resolve(va));
 }
@@ -159,16 +156,16 @@ int main() {
 
     // ---- init: the refusals first (a null backend, a backend without the family)
     {
-        el::Pool p;
+        sm::ConvArena p;
         check(!p.init({0}, 1, nullptr), "init refuses without a backend");
     }
     {
-        el::Pool p;
+        sm::ConvArena p;
         BareBackend bare;
         check(!p.init({0}, 1, &bare), "init refuses a backend without the family (the additive default)");
     }
     {
-        el::Pool p;
+        sm::ConvArena p;
         check(p.init({0}, 2, real.get()), "init: the fake offers virtual memory");
         check(p.gran == 2 * M, "the granule is the fake's 2 MiB");
         check(p.idle.size() == 1 && p.made[0] == 0 && p.taken_in[0] == 0, "init lays the books out");
@@ -176,7 +173,7 @@ int main() {
 
     // ---- the happy path: fill, add, can, grow (mapped, granted, zeroed), grow past the pool, release
     {
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 2, real.get()), "init");
         const size_t G = pool.gran;
         check(pool.fill(0, 8 * M), "fill makes 4 granules");
@@ -215,13 +212,84 @@ int main() {
         check(pool.audit().empty(), "the books agree with two conversations");
     }
 
+    // ---- two chats on one pool (the plan's step 4's two chats): A and B reserve, grow and release interleaved;
+    // the tail bridges a grow neither the pool alone covers; the granules move between them and the Ledger keeps
+    // their rows apart; a regrow zeros what the other chat left behind.
+    {
+        gf::configure(c);
+        sm::Ledger ledger(*real);
+        sm::ConvArena pool;
+        check(pool.init({0}, 4, real.get(), &ledger), "init: four conversation slots, the ledger seated");
+        check(pool.fill(0, 8 * M), "fill makes 4 granules");
+        uint8_t* a = pool.add(0, 0, 4096, 1, 2048);   // chat A: 8 MiB, 4 granules
+        uint8_t* b = pool.add(1, 0, 4096, 1, 1024);   // chat B: 4 MiB, 2 granules
+        check(a != nullptr && b != nullptr, "both chats reserve their whole context");
+        size_t added = 0;
+        check(pool.grow(0, 2048, added) && added == 8 * M, "chat A grows whole");
+        check(!pool.can(1, 1024), "chat B cannot yet grow: the pool is A's");
+        // the tail bridges B: two of its granules given to the pool let B grow
+        uint8_t* tail = pool.tail_alloc(0, 4 * M);
+        check(tail != nullptr, "the tail stands (2 granules)");
+        check(pool.tail_give(0, 0) && pool.tail_give(0, 1), "the tail gives both granules to the pool");
+        check(pool.taken_in[0] == 2 && pool.can(1, 1024), "B can now");
+        check(pool.grow(1, 1024, added) && added == 4 * M, "chat B grows out of the tail's granules");
+        check(pool.audit().empty(), "the books agree with the tail given");
+        check(conv_bytes(ledger.table(), sm::Owner::kv, 1, 0) == 8 * M, "A's row holds its 8 MiB");
+        check(conv_bytes(ledger.table(), sm::Owner::kv, 2, 0) == 4 * M, "B's row holds its 4 MiB beside it");
+        // B dirties its granules and releases: they stand in the free list with its bytes on them
+        check(run_dirty(b, 4 * M, pool.gran, 0x5A), "B dirties its granules");
+        check(pool.release(1) == 4 * M, "B releases");
+        check(conv_bytes(ledger.table(), sm::Owner::kv, 2, 0) == 0, "B's row is empty, its reservation stands");
+        check(ledger.reserved(sm::Where::device, 0) == 12 * M, "both reservations stand (8 + 4 MiB)");
+        // one granule goes back to the tail (its bytes kept as they were left - B's); A still holds its zeroed four
+        check(pool.tail_take_back(0, 0), "the tail takes one granule back");
+        check(pool.taken_in[0] == 1 && pool.idle[0].size() == 1, "the books follow: 1 free, 1 with the tail");
+        check(run_zeroed(a, 8 * M, pool.gran), "A still holds zeroed granules");
+        check(pool.audit().empty(), "the books agree after the take-back");
+        // A dirties its granules, releases, and regrows: the regrown granules are zeroed again, whatever A left
+        check(run_dirty(a, 8 * M, pool.gran, 0xAB), "A dirties its granules");
+        check(pool.release(0) == 8 * M, "A releases");
+        check(pool.idle[0].size() == 5 && pool.taken_in[0] == 1, "5 in the free list, 1 with the tail");
+        added = 0;
+        check(pool.grow(0, 2048, added) && added == 8 * M, "A regrows out of the free list");
+        check(run_zeroed(a, 8 * M, pool.gran), "A's regrown granules are zeroed");
+        check(pool.idle[0].size() == 1 && pool.audit().empty(), "the books agree at the end of the two chats");
+        check(conv_bytes(ledger.table(), sm::Owner::kv, 1, 0) == 8 * M, "A's row holds its 4 granules again");
+        check(conv_bytes(ledger.table(), sm::Owner::kv, 2, 0) == 0, "B's row stays empty");
+    }
+
+    // ---- a full card (the plan's step 4's full card): the pool takes the card's every granule, the next is
+    // refused, and the refusal leaves the books whole - the conversation then grows into the whole card.
+    {
+        gf::Config small;
+        small.vram_bytes = 8 * M;   // the whole card: 4 granules of the fake's 2 MiB
+        small.device_count = 1;
+        gf::configure(small);
+        sm::ConvArena pool;
+        check(pool.init({0}, 1, real.get()), "init on the small card");
+        check(pool.fill(0, 8 * M), "fill takes the whole card");
+        check(pool.made[0] == 4 && gf::allocated_bytes() == 8 * M, "the card is full: 4 granules, 8 MiB live");
+        check(!pool.fill(0, 2 * M), "the next granule is refused: the card has no more");
+        check(pool.made[0] == 4 && pool.idle[0].size() == 4 && pool.audit().empty(),
+              "the refusal left the books whole");
+        uint8_t* kv = pool.add(0, 0, 4096, 1, 2048);
+        check(kv != nullptr, "add reserves address space on a full card (VA is not VRAM)");
+        size_t added = 0;
+        check(pool.grow(0, 2048, added), "the conversation grows into the whole card");
+        check(pool.held(0) == 8 * M && pool.idle[0].empty(), "the card's every granule is the conversation's");
+        check(gf::allocated_bytes() == 8 * M, "the live bytes are the card");
+        check(pool.release(0) == 8 * M, "release returns them");
+        check(gf::allocated_bytes() == 8 * M, "the granules stand (idle, not released) for the next take");
+        check(pool.audit().empty(), "the books agree on the full card");
+    }
+
     // ---- item 9: conversation-owned K/V - the Ledger charges each conversation's backed granules under its
     // kv tag, reserves its whole-context VA, and un-charges what release gives back.  A fresh Ledger (the pool
     // makes the VMM calls through the backend and records them here; observe-only, as the route is).
     {
         gf::configure(c);
         sm::Ledger ledger(*real);   // reserve / note_alloc / note_free / release are pure accounting here
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 2, real.get(), &ledger), "init seats the ledger");
         check(pool.fill(0, 8 * M), "fill");
         // conversation 0: an 8 MiB reservation (2048 rows of 4096 B), slot 0 -> conv 1 (kNoConv is 0)
@@ -252,7 +320,7 @@ int main() {
         gf::configure(c);
         sm::Ledger ledger(*real);
         std::unique_ptr<FlakyBackend> flaky(new FlakyBackend(real.get()));
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, flaky.get(), &ledger), "init over the flaky backend with the ledger");
         check(pool.fill(0, 8 * M), "fill");
         check(pool.add(0, 0, 4096, 1, 2048) != nullptr, "add");
@@ -270,7 +338,7 @@ int main() {
     // ---- a pool with no ledger (null) tags nothing and runs exactly as before item 9
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init without a ledger");
         check(pool.fill(0, 8 * M) && pool.add(0, 0, 4096, 1, 2048) != nullptr, "fill + add");
         size_t added = 0;
@@ -283,7 +351,7 @@ int main() {
     {
         gf::configure(c);   // a fresh fake (the flaky backend below draws its own granules)
         std::unique_ptr<FlakyBackend> flaky(new FlakyBackend(real.get()));
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, flaky.get()), "init over the flaky backend");
         check(pool.fill(0, 8 * M), "fill");
         check(pool.add(0, 0, 4096, 1, 2048) != nullptr, "add");
@@ -308,7 +376,7 @@ int main() {
     {
         gf::configure(c);
         std::unique_ptr<FlakyBackend> flaky(new FlakyBackend(real.get()));
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, flaky.get()), "init");
         flaky->fail_reserve = 1;   // the reservation refuses
         check(pool.add(0, 0, 4096, 1, 64) == nullptr, "add refuses when the reservation fails");
@@ -326,7 +394,7 @@ int main() {
     {
         gf::configure(c);
         std::unique_ptr<FlakyBackend> flaky(new FlakyBackend(real.get()));
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, flaky.get()), "init");
         check(pool.fill(0, 2 * M), "fill one granule for the take-back");
         uint8_t* tail = pool.tail_alloc(0, 4 * M);
@@ -345,13 +413,13 @@ int main() {
         check(kept, "the given granule's bytes were kept as they were left");
         // the refusals: a failing create mid-tail and a failing grant leave nothing mapped
         std::unique_ptr<FlakyBackend> flaky2(new FlakyBackend(real.get()));
-        el::Pool pool2;
+        sm::ConvArena pool2;
         check(pool2.init({0}, 1, flaky2.get()), "init");
         flaky2->fail_create = 2;
         check(pool2.tail_alloc(0, 4 * M) == nullptr, "tail_alloc refuses when a create fails");
         check(pool2.audit().empty(), "the books agree after the refusal");
         std::unique_ptr<FlakyBackend> flaky3(new FlakyBackend(real.get()));
-        el::Pool pool3;
+        sm::ConvArena pool3;
         check(pool3.init({0}, 1, flaky3.get()), "init");
         flaky3->fail_access = 1;
         check(pool3.tail_alloc(0, 4 * M) == nullptr, "tail_alloc refuses when the grant fails");
@@ -365,7 +433,7 @@ int main() {
     // stands for the host's own allocations); refill makes the given ones again, at most what the driver holds.
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init");
         check(pool.fill(0, 8 * M), "fill makes 4 granules");
         check(pool.give_out(0, 2) == 2, "give_out releases 2 to the driver");
@@ -396,7 +464,7 @@ int main() {
     {
         gf::configure(c);
         std::unique_ptr<FlakyBackend> flaky(new FlakyBackend(real.get()));
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, flaky.get()), "init");
         check(pool.fill(0, 8 * M), "fill makes 4 granules (creates 1-4)");
         check(pool.give_out(0, 4) == 4, "give_out 4");
@@ -414,7 +482,7 @@ int main() {
     // DS4_CHECK_ELASTIC's card test; the fake's remap stands in for it here)
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init");
         check(pool.fill(0, 2 * M), "fill one granule for the take-back");
         uint8_t* tail = pool.tail_alloc(0, 6 * M);
@@ -437,7 +505,7 @@ int main() {
     // first's granules and reservation (the landmine the retry must defuse).
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init");
         check(pool.tail_alloc(0, 4 * M) != nullptr, "the first tail_alloc backs a 2-granule tail");
         check(gf::allocated_bytes() == 4 * M, "the tail's 2 granules are the device's live bytes");
@@ -455,7 +523,7 @@ int main() {
     {
         gf::configure(c);
         std::unique_ptr<FlakyBackend> flaky(new FlakyBackend(real.get()));
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, flaky.get()), "init over the flaky backend");
         flaky->fail_create = 2;
         check(pool.tail_alloc(0, 6 * M) == nullptr, "the first tail_alloc refuses at the second create");
@@ -471,7 +539,7 @@ int main() {
     // list stands (the pool's now; the books follow it)
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init");
         check(pool.tail_alloc(0, 4 * M) != nullptr, "tail_alloc backs a 2-granule tail");
         check(pool.tail_give(0, 1), "one granule given to the free list");
@@ -486,7 +554,7 @@ int main() {
     // ---- audit names a disagreement (a granule counted in two places)
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init");
         check(pool.fill(0, 2 * M) && pool.add(0, 0, 4096, 1, 512) != nullptr, "fill + add");
         size_t added = 0;
@@ -501,7 +569,7 @@ int main() {
     // ---- audit names a disagreement through out[] too (the driver's count out of agreement with the free list)
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init");
         check(pool.fill(0, 4 * M), "fill 2 granules");
         check(pool.give_out(0, 1) == 1, "give_out 1");
@@ -513,7 +581,7 @@ int main() {
 
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init");
         check(pool.fill(0, 8 * M), "fill");
         uint8_t* kv = pool.add(0, 0, 4096, 1, 2048);
@@ -530,7 +598,7 @@ int main() {
     }
     {
         gf::configure(c);
-        el::Pool pool;
+        sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init");
         check(pool.fill(0, 2 * M), "fill");
         uint8_t* tail = pool.tail_alloc(0, 4 * M);
@@ -542,6 +610,6 @@ int main() {
         check(pool.tails[0].va == (uintptr_t) tail, "tail_take_back keeps the VA");
     }
 
-    std::printf("ds4_elastic_pool_test: %d checks OK\n", checks);
+    std::printf("conv_arena_test: %d checks OK\n", checks);
     return 0;
 }

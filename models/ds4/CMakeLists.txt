@@ -76,4 +76,20 @@ if(MAYA_BUILD_TESTS)
                            ${PROJECT_SOURCE_DIR}/runtime/sample/include ${PROJECT_SOURCE_DIR}/src/ds4)
   target_link_libraries(ds4_settings_test PRIVATE maya_warnings)
   add_test(NAME ds4_settings_test COMMAND ds4_settings_test)
+
+  # (ds4-elastic-arena-145 step 3) the seat's give-way (DS4_HOST_GIVE_WAY unit 2) over a fake engine: the
+  # give_way()/take_back() contract - the engine's card answered only, CacheRoom first then the engine's experts on
+  # the give and the other way round on the take, the bytes accounted - and that both run under the engine's mutex,
+  # the gap DS4-ON-HOST.md "The mutex, and the gap beside it" names closed.  The engine's objects are the model
+  # host's, so the test compiles the seat (ds4_runtime.cpp, its tower ds4_tower.cpp) over a fake maya::ds4::Model
+  # defined in the test - no GPU, no engine.  The pair's card test is owed when the switch is measured.
+  add_executable(ds4_giveway_test tests/ds4_giveway_test.cpp ${PROJECT_SOURCE_DIR}/models/ds4/ds4_runtime.cpp
+                 ${PROJECT_SOURCE_DIR}/models/ds4/ds4_tower.cpp)
+  target_include_directories(ds4_giveway_test PRIVATE ${PROJECT_SOURCE_DIR}/models
+                           ${PROJECT_SOURCE_DIR}/src/ds4
+                           ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/runtime/mem/include
+                           ${PROJECT_SOURCE_DIR}/runtime/exec/include ${PROJECT_SOURCE_DIR}/runtime/sample/include
+                           ${PROJECT_SOURCE_DIR}/runtime/sched/include)
+  target_link_libraries(ds4_giveway_test PRIVATE Threads::Threads maya_warnings)
+  add_test(NAME ds4_giveway_test COMMAND ds4_giveway_test)
 endif()

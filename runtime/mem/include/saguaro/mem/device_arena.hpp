@@ -5,7 +5,8 @@
 //
 // The problem this solves (ref/REPORT-p7-mm3-port-2.md's blocked row, ref/BLOCKED.md): every engine
 // today hand-rolls its own card pool - QFN's VmmRange (engines/qfn/include/saguaro_qfn/core/vmm.hpp),
-// MM3's mm3_vmm.hpp, DS4's elastic::Pool (src/ds4/ds4_elastic.hpp), maya's own bump DeviceArena
+// MM3's mm3_vmm.hpp, DS4's elastic::Pool (src/ds4/ds4_elastic.hpp - deleted by PLAN-ds4-elastic-arena-145
+// step 2, its mechanics ConvArena's now beside this header's family), maya's own bump DeviceArena
 // (include/saguaro/core/device.hpp:60) - and none of them is the Ledger's.  This is the one the runtime
 // owns: reserve a large address range, back it with memory as it is used, give it back in granules,
 // and the address of live data never changes.

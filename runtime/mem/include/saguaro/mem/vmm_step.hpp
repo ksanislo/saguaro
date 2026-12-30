@@ -7,8 +7,9 @@
 // src/core/glm_multi.cu each carry their own copy of) and the range a HIP access grant covers (hy4's
 // G16: the reservation's whole backed prefix from its base).  They live here - in mem/, beside the
 // Backend VMM family that uses them (backend_cuda.cpp's HIP branch) - so the shapes have one home.
-// src/ds4/ds4_elastic_hip.hpp forwards them into maya::ds4::elastic (the DS4 elastic pool's namespace),
-// and tests/ds4_elastic_test.cpp pins them on CPU, as hy4's el::hip_alloc_step and el::vram_grant_bytes
+// The DS4 elastic pool's forwarding header (src/ds4/ds4_elastic_hip.hpp, into maya::ds4::elastic) was
+// deleted with the pool's move to ConvArena (PLAN-ds4-elastic-arena-145 step 2), and
+// tests/ds4_elastic_test.cpp pins them on CPU directly, as hy4's el::hip_alloc_step and el::vram_grant_bytes
 // are pinned by tests/hy4_elastic_test.cpp.
 #pragma once
 
