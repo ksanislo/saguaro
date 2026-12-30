@@ -1146,6 +1146,178 @@ void parked_fork(const fs::path& root) {
     }
 }
 
+// chat-restore-fix-145 (Finding 2.1): save_root's eviction against a direct read under way.  The direct
+// read's reader fills the record's own places, so a root whose read is under way is not dropped (the
+// exemption every other drop caller carries), and forget() itself never frees the places a reader fills -
+// a later caller cannot bring the use-after-free back.  A slow reader (io_tap) keeps the read under way
+// while the ninth root's eviction (and a bare drop) run; an ASan build turns the pre-fix use-after-free
+// into an abort.
+void direct_root_eviction(const fs::path& root) {
+    const auto s = spec();
+    {   // (the eviction: eight saved openings, a slow direct read under way on the oldest, a ninth root arrives)
+        const fs::path d = root / "direct_root_eviction";
+        fs::remove_all(d);
+        fs::create_directories(d);
+        FakeMemory mem;
+        {
+            conv::StoreConfig c = cfg(d, 4, 8);
+            conv::Store st(s, mem, c);
+            std::string err;
+            for (int i = 1; i <= 8; ++i) {
+                conv::Record* r = st.create(0, err);
+                CHECK(r != nullptr, "create: %s", err.c_str());
+                if (!r) break;
+                r->fed = {i, 100 + i};
+                r->hint = -1;   // (kRootHint: a root on load)
+                CHECK(st.save(*r, err), "save: %s", err.c_str());
+                st.wait_io();
+            }
+            st.save_all();
+        }
+        {
+            conv::StoreConfig c = cfg(d, 4, 8);
+            c.restore_direct = true;
+            c.io_tap = [](bool write) {   // (the read is slow: it is under way when the eviction runs)
+                if (!write) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            };
+            conv::Store st(s, mem, c);
+            st.load_dir();
+            CHECK(st.records().size() == 8, "eight roots loaded: %zu", st.records().size());
+            conv::Record* oldest = nullptr;
+            for (conv::Record* r : st.records())
+                if (r->root && (!oldest || r->stamp < oldest->stamp)) oldest = r;
+            CHECK(oldest != nullptr, "a root stands");
+            if (!oldest) {
+                fs::remove_all(d);
+                return;
+            }
+            oldest->stamp = 0;   // (the eviction takes it first, whatever order the folder loaded in)
+            std::string err;
+            CHECK(st.fetch(*oldest) == conv::IoState::running, "the root's direct read starts");
+            conv::Record* ninth = st.create(0, err);
+            CHECK(ninth != nullptr, "create: %s", err.c_str());
+            if (ninth) {
+                ninth->fed = {9, 909};   // (a distinct opening: a new root, not a touch of an old one)
+                CHECK(st.save_root(*ninth, err), "save_root: %s", err.c_str());
+            }
+            int roots = 0;
+            for (conv::Record* r : st.records()) roots += r->root;
+            CHECK(roots == 8, "the count is kept: %d", roots);
+            st.wait_io();   // (the read under way ends: into the places it took)
+            CHECK(oldest->fetch == nullptr, "the read was taken over");
+            CHECK(oldest->tier == conv::Tier::device, "the opening stands in its places: %d", (int) oldest->tier);
+            CHECK(oldest->fetch_err.empty(), "the read answered: %s", oldest->fetch_err.c_str());
+        }
+        fs::remove_all(d);
+    }
+    {   // (the backstop: a bare drop of a record whose direct read is under way - forget() refuses to free
+        //  the places under the reader; the record stands until service() takes the read over)
+        const fs::path d = root / "direct_root_forget";
+        fs::remove_all(d);
+        fs::create_directories(d);
+        FakeMemory mem;
+        {
+            conv::StoreConfig c = cfg(d, 4, 8);
+            conv::Store st(s, mem, c);
+            std::string err;
+            conv::Record* r = st.create(0, err);
+            CHECK(r != nullptr, "create: %s", err.c_str());
+            if (r) {
+                r->fed = {1, 101};
+                r->hint = -1;
+                CHECK(st.save(*r, err), "save: %s", err.c_str());
+                st.wait_io();
+            }
+        }
+        {
+            conv::StoreConfig c = cfg(d, 4, 8);
+            c.restore_direct = true;
+            c.io_tap = [](bool write) {
+                if (!write) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            };
+            conv::Store st(s, mem, c);
+            st.load_dir();
+            conv::Record* one = st.records().empty() ? nullptr : st.records()[0];
+            CHECK(one != nullptr && one->root, "the root loaded");
+            if (one) {
+                std::string err;
+                CHECK(st.fetch(*one) == conv::IoState::running, "the root's direct read starts");
+                st.drop(*one);   // (no caller does this once the exemptions hold: forget() must be safe alone)
+                CHECK(st.records().size() == 1, "the record stands under the reader: %zu", st.records().size());
+                st.wait_io();
+                CHECK(one->fetch == nullptr, "the read was taken over");
+                CHECK(st.records().size() == 1, "the record is still there: %zu", st.records().size());
+            }
+        }
+        fs::remove_all(d);
+    }
+}
+
+// chat-restore-fix-145 (Nit 2.2): the places a direct read has taken count in host_bytes() and settle's
+// bounds while the read runs - a windowed restore's host tier is RAM held, not the file's bytes (which the
+// read fills the places from, holding no copy).  A slow reader keeps the read under way for the check.
+void direct_fetch_counts(const fs::path& root) {
+    const fs::path d = root / "direct_fetch_counts";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    FakeMemory mem;
+    model::ModelSpec s;
+    s.info.family = "test";
+    s.info.name = "direct_fetch_counts";
+    model::StatePart cells;
+    cells.name = "cells";
+    cells.bytes_per_cell = 4;
+    cells.tiers = model::Tier::both;
+    s.state = {cells};
+    {   // (the windowed chat's file: 62 tokens, saved without a window)
+        conv::StoreConfig c = cfg(d, 4, 8);
+        c.max_cells = 1024;
+        c.initial_cells = 64;
+        conv::Store st(s, mem, c);
+        std::string err;
+        conv::Record* r = st.create(0, err);
+        CHECK(r != nullptr, "create: %s", err.c_str());
+        if (r) {
+            r->fed.resize(62, 7);
+            r->hint = -1;
+            CHECK(st.save(*r, err), "save: %s", err.c_str());
+            st.wait_io();
+        }
+        st.save_all();
+    }
+    {   // (the fetching store: windowed, the RAM bound set, restore_direct on; a slow reader holds the read)
+        conv::StoreConfig c = cfg(d, 4, 8);
+        c.max_cells = 1024;   // (the context: the host tier's size - past the file's own bytes, the undercount)
+        c.window_cells = 32;
+        c.restore_direct = true;
+        c.keep_bytes = 1ull << 20;
+        c.host_free = [] { return 1ull << 20; };
+        c.io_tap = [](bool write) {
+            if (!write) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        };
+        conv::Store st(s, mem, c);
+        st.load_dir();
+        conv::Record* one = st.records().empty() ? nullptr : st.records()[0];
+        CHECK(one != nullptr && one->root, "the root loaded");
+        if (!one) {
+            fs::remove_all(d);
+            return;
+        }
+        std::string err;
+        CHECK(st.fetch(*one) == conv::IoState::running, "the root's direct read starts");
+        const uint64_t tier = one->views[0].host.bytes;   // (the window's host tier, taken with the places)
+        CHECK(tier > 0, "the host tier is taken");
+        st.settle();   // (the bounds see the taken places: the record under read is not evicted, the count holds)
+        CHECK(st.records().size() == 1, "the record under read stays: %zu", st.records().size());
+        CHECK(st.host_bytes() >= tier, "the taken host tier counts in host_bytes: %llu of %llu",
+              (unsigned long long) st.host_bytes(), (unsigned long long) tier);
+        st.wait_io();
+        CHECK(one->fetch == nullptr, "the read was taken over");
+        CHECK(one->tier == conv::Tier::device, "the opening stands in its places: %d", (int) one->tier);
+    }
+    fs::remove_all(d);
+}
+
 }  // namespace
 
 int main() {
@@ -2106,6 +2278,8 @@ int main() {
     kept_point(root);
     kept_point_ram_short(root);
     restart_file_current(root, s, mem);
+    direct_root_eviction(root);
+    direct_fetch_counts(root);
 
     fs::remove_all(root);
     std::printf("store_test: %s\n", fails ? "FAIL" : "ok");

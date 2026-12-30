@@ -314,6 +314,9 @@ private:
         int64_t reused = 0;
         bool root_tried = false;    // a shared opening's copy was tried and failed: read as if there were none
         int64_t root_at = -1;       // the prompt's shared opening ends here (-1: none, or the state is past it)
+        // chat-restore-fix-145: the row's read waits for the shared opening's places (its fetch answered
+        // queued): the row holds on it, and the stuck clock's end reads the prompt without the opening
+        bool root_held = false;
         int64_t msg_at = -1, point_at = -1;   // ... and its next restore points (StoreConfig::point_every)
         int64_t ckpt_at = -1;       // the read's checkpoint position (-1: none this read)
         int32_t pending = 0;        // the last sampled token, not yet in the state

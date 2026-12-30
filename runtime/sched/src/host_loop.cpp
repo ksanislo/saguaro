@@ -1001,6 +1001,18 @@ void HostLoop::hold(Row& r, const std::string& what) {
         v.hold.next = 0;   // (asked again now: open() takes it as a new chat)
         return;
     }
+    // chat-restore-fix-145 (Finding 1.1): the row that waits for the shared opening's places - the opening is a
+    // cache, as D-060's save is - reads its prompt without it instead of ending with an error.
+    if (v.root_held) {
+        std::fprintf(stderr, "[host] slot %d: no memory for the shared opening for %lld s and no other answer "
+                             "running: the chat is read again from its prompt\n",
+                     v.req.slot, (long long) (cfg_.stuck_ms / 1000));
+        v.root_held = false;
+        v.root_tried = true;
+        v.root_at = -1;
+        v.hold.next = 0;   // (asked again now: the read goes on without the opening)
+        return;
+    }
     ++stats_.memory_ends;
     std::fprintf(stderr, "[host] slot %d ends at %lld tokens: no memory for %lld s, nothing left to give and no other "
                  "answer running; its conversation is kept\n", v.req.slot, (long long) (v.rec ? v.rec->fed.size() : 0),
@@ -1056,9 +1068,16 @@ bool HostLoop::open_with_root(Row& r) {
     std::string err;
     conv::Record* root = r.root_tried ? nullptr : store_.find_root(pr);
     if (root) {
-        if (const conv::IoState st = store_.fetch(*root); st == conv::IoState::running || st == conv::IoState::queued)
+        if (const conv::IoState st = store_.fetch(*root); st == conv::IoState::running)
             return true;
-        else if (st == conv::IoState::failed) {
+        else if (st == conv::IoState::queued) {
+            // chat-restore-fix-145 (Finding 1.1): as open()'s queued answer - the row holds, counted as
+            // waiting and not running, so its spin stops no other held chat's clock; when nothing can make
+            // room the stuck clock ends the wait (hold()'s root fallback reads the prompt without the opening)
+            r.root_held = true;
+            hold(r, "no memory for the shared opening");
+            return true;
+        } else if (st == conv::IoState::failed) {
             std::fprintf(stderr, "[host] a shared opening's file does not read (%s) - dropped\n", root->fetch_err.c_str());
             store_.drop(*root);
             return open_with_root(r);

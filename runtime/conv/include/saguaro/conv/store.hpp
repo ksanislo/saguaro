@@ -502,6 +502,9 @@ private:
     void lose(Record& r);       // its memory goes and could not be saved: it stays as its file has it, without one it is dropped
     void saved(Record& r, bool again = true);      // r.save has ended: its result taken over - again: a file that is not at its base is written whole at once
     uint64_t host_held(const Record& r) const;   // its bytes in host RAM (parked, kept, its views' host tiers)
+    // chat-restore-fix-145 (Nit 2.2): what a file-tier record's fetch holds in host RAM - a staged read's
+    // file bytes; a direct read's taken places (its host tier, taken before the read runs)
+    uint64_t fetch_held(const Record& r) const;
     void release_kept(Record& r);
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
     size_t part_bytes(size_t i, int64_t used) const;

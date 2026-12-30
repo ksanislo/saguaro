@@ -1888,6 +1888,37 @@ void cases(bool device) {
             CHECK(r->ev.s[0].reused == k && r->ev.s[0].toks == toy::toy_greedy(c, 12));
             std::filesystem::remove_all(dir);
         }
+        {   // chat-restore-fix-145 (Finding 1.1): a chat over the shared opening when the opening's places do
+            // not fit - the room runs out between the two - beside a chat held for its own cells.  The row
+            // waiting on the opening's queued read holds (as open()'s does), and when nothing can make room it
+            // reads its prompt without the opening instead of waiting for ever: both chats end, in bounded
+            // time.  Before the fix the waiting row spun without holding and stopped the stuck clock of every
+            // other held chat (hold()'s runs check counted it running).
+            const std::string dir = (std::filesystem::temp_directory_path() /
+                                     ("host_loop_test-rootfix-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
+            std::filesystem::remove_all(dir);
+            {
+                auto r = rig(1, dir, 4);
+                r->submit(0, a, 6);
+                r->run();
+                CHECK(r->store->stats().roots == 1);
+                r->store->save_all();
+            }
+            {
+                Rig r(device, 2, 0, 4, 4, dir, 7, T, toy::kContext, nullptr, 32,
+                      [](conv::StoreConfig& sc, sched::HostConfig&) { sc.restore_direct = true; });
+                // (the room for exactly one new conversation's places - the toy state's four allocations:
+                //  the opening's take_places, which needs four more, and every later allocation are refused)
+                r.mem->alloc_budget = 4;
+                r.submit(0, b, 6);       // (over the opening: its places cannot be taken - the read is queued)
+                r.submit(1, other, 6);   // (and one held for its own cells: its create is refused)
+                r.run(20000);            // (bounded: both chats end)
+                CHECK(!r.ev.s[0].finish.empty() || !r.ev.s[0].error.empty());
+                CHECK(!r.ev.s[1].finish.empty() || !r.ev.s[1].error.empty());
+                CHECK(r.loop->stats().memory_ends == 2);   // (the stuck clock ended both: nothing spun for ever)
+            }
+            std::filesystem::remove_all(dir);
+        }
         for (int how = 0; how < 3; ++how) {   // the folder's disk: room; short, two old files leave; short beyond them all
             const std::string dir = (std::filesystem::temp_directory_path() /
                                      ("host_loop_test-cap-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();

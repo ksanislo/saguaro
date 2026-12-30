@@ -1682,9 +1682,13 @@ bool Store::save_root(const Record& r, std::string& err) {
         for (Record* q : recs_)
             if (q->root) {
                 ++n;
+                // chat-restore-fix-145 (Finding 2.1): a root whose direct read is under way is not dropped -
+                //  its reader fills its places; as every other drop caller, a busy one stays too.  When all
+                //  are busy or fetching the count stands over until a read ends (the next save_root evicts).
+                if (q->fetch || q->busy) continue;
                 if (!v || q->stamp < v->stamp) v = q;
             }
-        if (n <= kMaxRoots) break;
+        if (n <= kMaxRoots || !v) break;
         drop(*v);
     }
     return true;
@@ -1971,8 +1975,16 @@ uint64_t Store::rest_in_file(Record& r, std::string& err) {
 
 uint64_t Store::host_bytes() const {
     uint64_t n = 0;
-    for (const Record* x : recs_) n += x->tier == Tier::file ? (x->fetch ? x->fetch->bytes : 0) : host_held(*x);
+    for (const Record* x : recs_) n += x->tier == Tier::file ? fetch_held(*x) : host_held(*x);
     return n;
+}
+
+// chat-restore-fix-145 (Nit 2.2): a direct read's places are taken before the read runs - while it runs its
+// host-side places count against the RAM bound, as the staged read's file bytes do; the file's own bytes are
+// not held in RAM meanwhile (the read fills the places, not a copy).
+uint64_t Store::fetch_held(const Record& r) const {
+    if (!r.fetch) return 0;
+    return r.fetch->direct ? host_held(r) : r.fetch->bytes;
 }
 
 // ---- the session folder (session_io.hpp's threads)
@@ -2790,6 +2802,11 @@ Record* Store::adopt(const std::string& file, std::string& err) {
 }
 
 void Store::forget(Record& r) {
+    // chat-restore-fix-145 (Finding 2.1): a direct read's reader fills the record's own places - forgetting
+    // a record whose read is under way must not free them under it.  The record stays until service() takes
+    // the read over; every drop caller exempts a fetching record, this is the last line.
+    if (r.fetch && r.fetch->direct && (r.fetch->state == IoState::queued || r.fetch->state == IoState::running))
+        return;
     if (r.out) sent_.push_back(Sent{r.out, false, {}, 0});
     if (r.save) io_->stop(*r.save);   // (the writer lets go of its memory; a fetch under way owns what it reads into)
     recs_.erase(std::remove(recs_.begin(), recs_.end(), &r), recs_.end());
@@ -2854,7 +2871,7 @@ void Store::settle() {
         Record* v = nullptr;
         for (Record* r : recs_) {
             if (r->tier == Tier::file) {
-                bytes += r->fetch ? r->fetch->bytes : 0;
+                bytes += fetch_held(*r);
                 continue;
             }
             if (r->leaving) continue;
@@ -2879,7 +2896,7 @@ void Store::settle() {
         uint64_t bytes = 0;
         bool any = false;
         for (Record* r : recs_) {
-            bytes += r->tier == Tier::file ? (r->fetch ? r->fetch->bytes : 0) : host_held(*r);
+            bytes += r->tier == Tier::file ? fetch_held(*r) : host_held(*r);
             any |= r->leaving;
         }
         if (!any || bytes <= limit) break;
