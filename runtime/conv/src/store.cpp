@@ -2467,7 +2467,9 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
                     const uint64_t n = std::min(m - at, kStage);
                     if (!in.read(stage.data(), n)) return false;
                     if (!fill_piece(*direct, i, (int64_t) r.fed.size(), m, at, at + n, stage.data())) {
-                        err = "conv: " + path + " does not match the model's state parts";
+                        // (the file read whole to here: it is the places that refused the image, not a damaged file)
+                        err = "conv: the places of this store refused " + path + " - part " + spec_.state[i].name +
+                              " does not fit the regions taken for it";
                         return false;
                     }
                     at += n;
@@ -2484,7 +2486,7 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
     read = read && read_spans(path, in.spans);
     in.hash_spans();
     if (!read) {
-        err = "conv: " + path + " is truncated or does not match the model's state parts";
+        if (err.empty()) err = "conv: " + path + " is truncated or does not match the model's state parts";   // (a direct read's places refused: its own words stand)
         r.ckpt_fixed.clear();
         return false;
     }
@@ -2660,6 +2662,7 @@ bool Store::read_commit(const LogFile& f, const LogCommit& c, const std::string&
     }
     // chat-restore-direct-145: the direct parts' chunks into their places - each reads its chunk into a
     // staging buffer of its own, checks its hash, and copies it in; the places are this read's alone.
+    std::atomic<bool> refused{false};   // (a chunk read whole and hashed, but its place refused the image)
     if (ok && !jobs.empty()) {
         ok = on_threads(jobs.size(), [&](size_t t) {
             const Job& job = jobs[t];
@@ -2668,12 +2671,19 @@ bool Store::read_commit(const LogFile& f, const LogCommit& c, const std::string&
             thread_local std::vector<uint8_t> stage;
             stage.resize(len);
             if (!f.read(stage.data(), len, a.chunks[job.j].off) || log_hash(stage.data(), len) != a.chunks[job.j].hash) return false;
-            return fill_piece(*direct, job.i, (int64_t) r.fed.size(), part_bytes(job.i, (int64_t) r.fed.size()), job.off,
-                              job.off + len, stage.data());
+            if (!fill_piece(*direct, job.i, (int64_t) r.fed.size(), part_bytes(job.i, (int64_t) r.fed.size()), job.off,
+                            job.off + len, stage.data())) {
+                refused = true;
+                return false;
+            }
+            return true;
         });
     }
     if (!ok) {
-        err = "conv: " + path + " is damaged or does not match the model's state parts";
+        err = refused
+                  ? "conv: the places of this store refused " + path +
+                        " - the file's chunks read whole and hashed, but its state does not fit the regions taken for it"
+                  : "conv: " + path + " is damaged or does not match the model's state parts";
         r.ckpt_fixed.clear();
     }
     return ok;
