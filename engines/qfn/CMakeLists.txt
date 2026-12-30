@@ -2663,6 +2663,13 @@ if(SAGUARO_BUILD_TESTS)
   target_sources(qfn_lookup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spec/suffix_drafter.cpp
                                           ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spec/draft_policy.cpp)
   add_test(NAME qfn_lookup_test COMMAND qfn_lookup_test)
+  add_executable(qfn_draft_parity_test ../../models/qfn/tests/qfn_draft_parity_test.cpp)   # ... and the move offers the same drafts
+  # qfn-drafts-145 (S6 step 5): same-drafts parity - the engine's drafter (strata::spec, the host's seat before this
+  # job) against the shared one that took it (maya::spec); both suffix-drafter TUs compiled directly (the
+  # qfn_lookup_test pattern), measuring the shared one's second LONG_ORDER table on the plan's four streams.
+  target_sources(qfn_draft_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/spec/suffix_drafter.cpp
+                                               ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spec/suffix_drafter.cpp)
+  add_test(NAME qfn_draft_parity_test COMMAND qfn_draft_parity_test)
   add_executable(qfn_faults_test ../../models/qfn/tests/qfn_faults_test.cpp)   # ... and who pays for a failure
   target_link_libraries(qfn_faults_test PRIVATE strata_spec)
   add_test(NAME qfn_faults_test COMMAND qfn_faults_test)
