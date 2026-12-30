@@ -444,7 +444,6 @@ int main(int argc, char** argv) {
 
     // ---- what is not served says so
     const std::string bad = root + "/bad";
-    refuses(bad, {}, "one card", {0, 1});
     refuses(bad, {"ernie55"}, "ERNIE");
     refuses(bad, {"", "0,2,2,1,1,0", 3}, "layer 2 expert 3");
     refuses(bad, {"", "2,2,2,1,1,0"}, "without a KV source");
@@ -454,6 +453,154 @@ int main(int argc, char** argv) {
     const sm::ModelSpec none = ds4::describe_host(cfg);
     CHECK(none.state.empty() && none.placement && none.placement->devices.empty() && !none.placement->notes.empty());
     cfg.pack = dir;
+
+    // ---- (ds4-layer-split-145 step 2) a layout the host does not run yet is refused by name; the layer split is
+    {
+        const std::string ldir = root + "/layout";
+        fs::remove_all(ldir);
+        write_pack(ldir + "/Made-Up/maya-ds4");
+        sm::ModelConfig lc;
+        lc.pack = ldir + "/Made-Up/maya-ds4";
+        lc.devices = {0};
+        lc.layout = "tp-stages";
+        const sm::ModelSpec ls = ds4::describe_host(lc);
+        CHECK(ls.placement && ls.placement->devices.empty() && ls.placement->notes.size() == 1 &&
+              ls.placement->notes[0].find("tp-stages") != std::string::npos);
+        // "single" with several cards named still runs one card
+        lc.devices = {0, 1};
+        lc.layout = "single";
+        const sm::ModelSpec ss = ds4::describe_host(lc);
+        CHECK(ss.placement && ss.placement->devices.size() == 1 && ss.placement->layout == "single");
+        CHECK(ss.placement && ss.placement->devices.size() == 1 && ss.placement->devices[0].dev == 0);
+    }
+
+    // ---- (ds4-layer-split-145 step 2) two cards named are a layer split, not a refusal: the family's per-layer
+    // costs against each card's room through exec's rule cut the six layers contiguously, every state part on the
+    // card that runs its layer, the head on the last card's.  No card of any kind: the rooms are the facts here.
+    {
+        const std::string sdir = root + "/split";
+        fs::remove_all(sdir);
+        write_pack(sdir + "/Made-Up/maya-ds4");
+        sm::ModelConfig sc;
+        sc.pack = sdir + "/Made-Up/maya-ds4";
+        sc.devices = {0, 1};
+        saguaro::exec::DeviceFact f0, f1;
+        f0.id = 0, f0.vram_bytes = 16ull << 30;
+        f1.id = 1, f1.vram_bytes = 16ull << 30;
+        sc.topology.devices = {f0, f1};
+        const sm::ModelSpec s = ds4::describe_host(sc);
+        CHECK(s.placement && s.placement->devices.size() == 2);
+        CHECK(s.placement && s.placement->layout == "layer-split");
+        if (s.placement && s.placement->devices.size() == 2) {
+            const sm::DevicePlace& d0 = s.placement->devices[0];
+            const sm::DevicePlace& d1 = s.placement->devices[1];
+            CHECK(d0.dev == 0 && d1.dev == 1);
+            CHECK(d0.layers.begin == 0 && d1.layers.end == 6);          // the whole model, in order
+            CHECK(d0.layers.end == d1.layers.begin);                     // contiguous
+            CHECK(d0.layers.end > d0.layers.begin && d1.layers.end > d1.layers.begin);   // a layer each
+            CHECK(d0.weight_bytes + d1.weight_bytes == p.dense_bytes);   // the dense weights, split (drafter off)
+            CHECK(s.placement->logits_dev == 1);                         // the head on the last card's
+        }
+        // the state: the rings split per card, a KV source's rows on its source layer's card
+        int rings = 0;
+        for (const sm::StatePart& q : s.state)
+            if (q.name == "rings") ++rings;
+        CHECK(rings == 2);                                               // one a card
+        // each card's rings part carries that card's layer range
+        for (const sm::DevicePlace& d : s.placement->devices) {
+            bool found = false;
+            for (const sm::StatePart& q : s.state)
+                if (q.name == "rings" && q.dev == d.dev && q.layers.begin == d.layers.begin) found = true;
+            CHECK(found);
+        }
+        // the KV sources are layers 1 and 3: each part on the card whose range holds its layer
+        for (const sm::StatePart& q : s.state) {
+            if (q.name.rfind("kv.", 0) != 0) continue;
+            const int layer = std::atoi(q.name.c_str() + 3);
+            bool on_right = false;
+            for (const sm::DevicePlace& d : s.placement->devices)
+                if (q.dev == d.dev && layer >= d.layers.begin && layer < d.layers.end) on_right = true;
+            CHECK(on_right);
+        }
+    }
+
+    // ---- (ds4-layer-split-145 step 4) the fake-card layer split over 1, 2, 3 and 4 cards: the split at the
+    // borders - contiguous layer ranges covering the whole model, a layer each card at least, the head on the
+    // last card's - and unequal cards: the bigger free room takes more layers (exec's cost rule), not an even
+    // cut.  Six layers in the pack; the rooms are the facts here (vram_bytes), as in the two-card test above.
+    {
+        const std::string cdir = root + "/cards";
+        fs::remove_all(cdir);
+        write_pack(cdir + "/Made-Up/maya-ds4");
+        const std::string cpack = cdir + "/Made-Up/maya-ds4";
+        auto cfg_for = [&](const std::vector<int>& devs, const std::vector<uint64_t>& rooms) {
+            sm::ModelConfig c;
+            c.pack = cpack;
+            c.devices = devs;
+            for (size_t i = 0; i < devs.size(); ++i) {
+                saguaro::exec::DeviceFact f;
+                f.id = devs[i];
+                f.vram_bytes = rooms[i];
+                c.topology.devices.push_back(f);
+            }
+            return c;
+        };
+        // 1, 2, 3 and 4 cards: the split's borders - contiguous, covering, a layer each card at least
+        for (int nc : {1, 2, 3, 4}) {
+            std::vector<int> devs;
+            std::vector<uint64_t> rooms;
+            for (int i = 0; i < nc; ++i) {
+                devs.push_back(i);
+                rooms.push_back(16ull << 30);
+            }
+            const sm::ModelSpec s = ds4::describe_host(cfg_for(devs, rooms));
+            CHECK(s.placement && s.placement->devices.size() == static_cast<size_t>(nc));
+            if (!s.placement || s.placement->devices.size() != static_cast<size_t>(nc)) continue;
+            CHECK(s.placement->layout == (nc > 1 ? "layer-split" : "single"));
+            CHECK(s.placement->logits_dev == devs.back());   // the head on the last card's
+            uint64_t wsum = 0;
+            for (int i = 0; i < nc; ++i) {
+                const sm::DevicePlace& d = s.placement->devices[static_cast<size_t>(i)];
+                CHECK(d.dev == devs[static_cast<size_t>(i)]);
+                CHECK(d.layers.end > d.layers.begin);   // a layer each (nc <= 6 layers)
+                wsum += d.weight_bytes;
+                if (i > 0)
+                    CHECK(d.layers.begin == s.placement->devices[static_cast<size_t>(i) - 1].layers.end);   // contiguous
+            }
+            CHECK(s.placement->devices.front().layers.begin == 0);
+            CHECK(s.placement->devices.back().layers.end == 6);   // the whole model, covered
+            CHECK(wsum == p.dense_bytes);                         // the dense weights, split (drafter off)
+        }
+        // unequal cards: 8 GiB against 24 GiB - the bigger room takes strictly more layers than an even 3 / 3 cut
+        {
+            const sm::ModelSpec s = ds4::describe_host(cfg_for({0, 1}, {8ull << 30, 24ull << 30}));
+            CHECK(s.placement && s.placement->devices.size() == 2);
+            if (s.placement && s.placement->devices.size() == 2) {
+                const int l0 = s.placement->devices[0].layers.end - s.placement->devices[0].layers.begin;
+                const int l1 = s.placement->devices[1].layers.end - s.placement->devices[1].layers.begin;
+                CHECK(l0 >= 1 && l1 >= 1);
+                CHECK(l1 > l0);   // the bigger room's card runs more
+                CHECK(l0 + l1 == 6);
+            }
+        }
+        // the border: more cards than layers - one layer a card for the first six, the rest empty
+        {
+            std::vector<int> devs;
+            std::vector<uint64_t> rooms;
+            for (int i = 0; i < 7; ++i) {
+                devs.push_back(i);
+                rooms.push_back(16ull << 30);
+            }
+            const sm::ModelSpec s = ds4::describe_host(cfg_for(devs, rooms));
+            CHECK(s.placement && s.placement->devices.size() == 7);
+            if (s.placement && s.placement->devices.size() == 7) {
+                for (int i = 0; i < 6; ++i)
+                    CHECK(s.placement->devices[static_cast<size_t>(i)].layers.end -
+                          s.placement->devices[static_cast<size_t>(i)].layers.begin == 1);   // one layer a card
+                CHECK(s.placement->devices[6].layers.begin == 6 && s.placement->devices[6].layers.end == 6);
+            }
+        }
+    }
 
     // ---- the registration; without the engine's objects bind refuses by name
     ds4::register_ds4();

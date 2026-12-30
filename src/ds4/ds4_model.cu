@@ -16,6 +16,7 @@
 #include "saguaro/core/pack_model_dir.hpp"   // (PLAN-ds4-pack-path-144 step 1: the shards beside the pack when ds4.txt's model_dir is stale)
 #include "ds4_borrow.hpp"
 #include "ds4_tp_group.hpp"   // (PLAN-ds4-elastic-arena-145 step 2: the take's TP group arithmetic, out of the deleted ds4_elastic_group.hpp)
+#include "saguaro/exec/comm_impl.hpp"   // (ds4-layer-split-145 step 3: the layer split's hand-off is runtime/exec's Comm now - the move verb between the two cards' own staging, which send / recv's same-offset form lacked)
 #include "ds4_ep.hpp"
 #include "saguaro/experts/exl3_lane.hpp"   // (ds4-tiers-145 step 2: the CPU lane's EXL3 flow - the shared tier's four steps and their flow)
 #include "ds4_ablate.hpp"
@@ -758,8 +759,9 @@ struct Dev {
     // last block's x: dhand_x) and their flag
     uint8_t* dhand = nullptr;
     unsigned* dhand_flag = nullptr;
-    // the hand-off to the next device through pinned host memory (these cards copy peer to peer only through the
-    // driver's staging, ~1.7 ms a copy): h | pre | topk | cand
+    // (ds4-layer-split-145 step 3: the layer split's trunk hand-off rides exec::Comm's ring now - the move
+    // verb between the two cards' own staging.  This pinned bounce and ev_out carry the drafter's blocks'
+    // rows and the pipelined decode's per-slot staging): h | pre | topk | cand
     uint8_t* bounce = nullptr;
     cudaEvent_t ev_out = nullptr;
     float* tap = nullptr;   // a window's stream means before a DSpark target layer
@@ -1315,6 +1317,13 @@ struct Model::Impl {
     std::vector<Layer> L;
     std::vector<Src> srcs;
     std::vector<Group> groups;
+    // (ds4-layer-split-145 step 3) the hand-off Comms: one per pair of devices the split's trunk layers cross,
+    // built at the load (exec::make_comm's Peer kind - the peer copy where the pair has P2P, the pinned host
+    // ring otherwise), and the lookup by device-index pairs.  forward_serial's hand-off moves the four rows
+    // (h, pre, topk, cand) between the two cards' own staging through them; the engine's own pinned bounce
+    // and event carried those rows before - the drafter's blocks and the pipelined decode still reach them.
+    std::vector<std::unique_ptr<saguaro::exec::Comm>> handoff_comms;
+    std::vector<saguaro::exec::Comm*> handoff_at;   // [a * devs.size() + b], a and b device indices; null: no hand-off
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
     bool par = false;                 // threads mode (the windows: decode)
     bool prompt_par = false;          // the prompt path's chunks (a thread a GPU), as --tp / --threads asked
@@ -4628,11 +4637,18 @@ struct Model::Impl {
         g.from(pk);
         // (DS4_HOST_DRAFT, unit 4) the caller's state now covers the DSpark drafter too: its blocks' window rings
         // ride in HostState::dwin (the host's `drafter_rings` part), seq_attach points them, and the blocks'
-        // experts stay whole (el_layers_ok skips them).  ERNIE-5.5's MLA caches and more than one GPU are still
-        // refused by name.  Without the caller's state (the old program) this branch never runs.
-        if (o.host_state && (g.ernie || o.gpus.size() != 1)) {
-            err = g.ernie ? "the caller's state: ERNIE-5.5's MLA caches are not covered"
-                          : "the caller's state: one GPU so far";
+        // experts stay whole (el_layers_ok skips them).  ERNIE-5.5's MLA caches are still refused by name.
+        // Without the caller's state (the old program) this branch never runs.
+        if (o.host_state && g.ernie) {
+            err = "the caller's state: ERNIE-5.5's MLA caches are not covered";
+            return false;
+        }
+        // (ds4-layer-split-145 step 2) the layer split: several GPUs under the caller's state run when the split is
+        // given - Options::split (the host's plan: exec's rule over the family's per-layer costs) or SAGUARO_DS4_SPLIT
+        // (the manual override, which stands).  Without one, one GPU, as before.
+        const bool split_given = !o.split.empty() || std::getenv("SAGUARO_DS4_SPLIT") != nullptr;
+        if (o.host_state && o.gpus.size() != 1 && !split_given) {
+            err = "the caller's state: one GPU so far";
             return false;
         }
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
@@ -5269,6 +5285,15 @@ struct Model::Impl {
                     b = a;
                 }
             }
+            // (ds4-layer-split-145 step 2) Options::split: the host's plan's per-GPU layer counts (exec's rule over
+            // the family's per-layer costs).  SAGUARO_DS4_SPLIT below stands over it.  The drafter stays with the
+            // first, as the env var's split does.
+            if (!o.split.empty()) {
+                int il = 0;
+                for (size_t gi = 0; gi < o.split.size() && gi < groups.size(); ++gi)
+                    for (int j = 0; j < o.split[gi] && il < g.nl; ++j) L[(size_t) il++].grp = (int) gi;
+                for (; il < g.nl; ++il) L[(size_t) il].grp = (int) groups.size() - 1;
+            }
             // DS4_SPLIT=a,b,..: the trunk layers each group takes (the drafter stays with the first)
             if (const char* sp = std::getenv("SAGUARO_DS4_SPLIT")) {
                 std::vector<int> n;
@@ -5314,6 +5339,121 @@ struct Model::Impl {
                 l.dev = draft_gpu[i];
                 // Expert placement charges the physical member's own TP group. The block remains whole (nm=1).
                 l.grp = devs[(size_t) l.dev].grp;
+            }
+            // (ds4-layer-split-145 step 3) the hand-off Comm per pair the split's trunk layers cross: exec's
+            // move between the two cards' own staging (the Peer kind: the peer copy where the pair has P2P,
+            // the pinned host ring otherwise - make_comm's one sentence).  The 0-byte probe asks the Comm it
+            // stands (a ring that would not pin answers false even for nothing); a pair the layers cross
+            // without one refuses at the load, as the bounce's own allocation does.
+            // (ds4-layer-split-145 F2) Enable peer access before creating the PeerComm: the Comm's contract
+            // says peer access is the load's job (comm_impl.hpp:7-9), and cudaMemcpyPeerAsync without it
+            // either fails or rides untested driver staging (#2666).  Test both directions with a small copy
+            // (peer_experts.cpp's shape); fall back to HostBounceComm where enabling refuses or the test fails.
+            {
+                handoff_comms.clear();
+                // (ds4-layer-split-145 F2-nit-3) restore the entry device on the way out (the file's own idiom,
+                // broken()'s above; peer_experts.cpp:45-48's On guard): the block's per-pair switches leave the
+                // current device on the last pair's dev_b, and the entry device is the caller's
+                int entry_dev = 0;
+                cudaGetDevice(&entry_dev);
+                const size_t n = devs.size();
+                handoff_at.assign(n * n, nullptr);
+                for (int il = 0; il + 1 < g.nl; ++il) {
+                    const int a = L[(size_t) il].dev, b = L[(size_t) il + 1].dev;
+                    if (a == b || handoff_at[(size_t) a * n + (size_t) b] != nullptr) continue;
+                    const int dev_a = devs[(size_t) a].id, dev_b = devs[(size_t) b].id;
+                    // Enable peer access both ways and test that data can be copied (peer_experts.cpp:154-169)
+                    bool peer_ok = false;
+                    {
+                        int can_a = 0, can_b = 0;
+                        cudaDeviceCanAccessPeer(&can_a, dev_a, dev_b);
+                        cudaDeviceCanAccessPeer(&can_b, dev_b, dev_a);
+                        if (can_a && can_b) {
+                            cudaError_t e0 = cudaSuccess, e1 = cudaSuccess;
+                            {
+                                cudaSetDevice(dev_a);
+                                e0 = cudaDeviceEnablePeerAccess(dev_b, 0);
+                                if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
+                            }
+                            {
+                                cudaSetDevice(dev_b);
+                                e1 = cudaDeviceEnablePeerAccess(dev_a, 0);
+                                if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
+                            }
+                            if (e0 == cudaSuccess && e1 == cudaSuccess) {
+                                // Test both directions with a small copy (#2666: cudaMemcpyPeerAsync can
+                                // return success having moved nothing on a host-bridge pair)
+                                constexpr size_t kTestBytes = 16384;
+                                std::vector<uint8_t> h(kTestBytes, 42);
+                                uint8_t *d_a = nullptr, *d_b = nullptr;
+                                bool test_ok = true;
+                                // (ds4-layer-split-145 F2-nit-1) the routed allocator (MEM-1's ledger), the
+                                // pattern the fix cites: peer_experts.cpp:65 allocates its test buffers with
+                                // routed_cudaMalloc, and this file tracks its own allocations the same way
+                                cudaSetDevice(dev_a);
+                                if (mem_route::routed_cudaMalloc(&d_a, kTestBytes) != cudaSuccess) { cudaGetLastError(); test_ok = false; }
+                                cudaSetDevice(dev_b);
+                                if (mem_route::routed_cudaMalloc(&d_b, kTestBytes) != cudaSuccess) { cudaGetLastError(); test_ok = false; }
+                                if (test_ok) {
+                                    // dev_a -> dev_b
+                                    cudaSetDevice(dev_a);
+                                    cudaMemcpy(d_a, h.data(), kTestBytes, cudaMemcpyHostToDevice);
+                                    cudaSetDevice(dev_b);
+                                    cudaMemset(d_b, 0, kTestBytes);
+                                    if (cudaMemcpyPeer(d_b, dev_b, d_a, dev_a, kTestBytes) != cudaSuccess) {
+                                        cudaGetLastError();
+                                        test_ok = false;
+                                    } else {
+                                        std::vector<uint8_t> back(kTestBytes);
+                                        cudaMemcpy(back.data(), d_b, kTestBytes, cudaMemcpyDeviceToHost);
+                                        test_ok = std::memcmp(back.data(), h.data(), kTestBytes) == 0;
+                                    }
+                                }
+                                if (test_ok) {
+                                    // dev_b -> dev_a
+                                    cudaSetDevice(dev_b);
+                                    cudaMemcpy(d_b, h.data(), kTestBytes, cudaMemcpyHostToDevice);
+                                    cudaSetDevice(dev_a);
+                                    cudaMemset(d_a, 0, kTestBytes);
+                                    if (cudaMemcpyPeer(d_a, dev_a, d_b, dev_b, kTestBytes) != cudaSuccess) {
+                                        cudaGetLastError();
+                                        test_ok = false;
+                                    } else {
+                                        std::vector<uint8_t> back(kTestBytes);
+                                        cudaMemcpy(back.data(), d_a, kTestBytes, cudaMemcpyDeviceToHost);
+                                        test_ok = std::memcmp(back.data(), h.data(), kTestBytes) == 0;
+                                    }
+                                }
+                                cudaSetDevice(dev_a); if (d_a) mem_route::routed_cudaFree(d_a);   // (un-record before the raw free, F2)
+                                cudaSetDevice(dev_b); if (d_b) mem_route::routed_cudaFree(d_b);
+                                peer_ok = test_ok;
+                                if (!peer_ok) {
+                                    // Disable peer access if the test failed (peer_experts.cpp:167-168)
+                                    cudaSetDevice(dev_a); cudaDeviceDisablePeerAccess(dev_b); cudaGetLastError();
+                                    cudaSetDevice(dev_b); cudaDeviceDisablePeerAccess(dev_a); cudaGetLastError();
+                                }
+                            }
+                        }
+                    }
+                    // Use PeerComm if peer access works, otherwise HostBounceComm
+                    saguaro::exec::CommKind kind = peer_ok ? saguaro::exec::CommKind::Peer : saguaro::exec::CommKind::HostBounce;
+                    saguaro::exec::CommConfig cfg;
+                    cfg.devices = saguaro::exec::device_api();
+                    cfg.bounce_chunk_bytes = bounce_bytes();
+                    cfg.bounce_ring_slots = 2;
+                    std::unique_ptr<saguaro::exec::Comm> cm = saguaro::exec::make_comm(
+                        kind, dev_a, dev_b, cfg);
+                    if (cm == nullptr ||
+                        !cm->move(nullptr, nullptr, dev_a, nullptr, dev_b, 0)) {
+                        err = "the hand-off between CUDA" + std::to_string(dev_a) + " and CUDA" +
+                              std::to_string(dev_b) + " has no link";
+                        return false;
+                    }
+                    handoff_at[(size_t) a * n + (size_t) b] = cm.get();
+                    handoff_at[(size_t) b * n + (size_t) a] = cm.get();
+                    handoff_comms.push_back(std::move(cm));
+                }
+                cudaSetDevice(entry_dev);   // (the refusal above returns from the load itself; the entry device is the caller's on the way out)
             }
             if (helper_shared) {
                 bool has_draft = false;
@@ -26355,18 +26495,23 @@ struct Model::Impl {
                 cudaSetDevice(a.id);
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                              nc = (size_t) T * cand_stride() * 4;
-                uint8_t* bb = a.bounce;
-                CK(cudaMemcpyAsync(bb, a.h, nh, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh, a.pre, np, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh + np, a.topk, nk, cudaMemcpyDeviceToHost, a.st));
-                CK(cudaMemcpyAsync(bb + nh + np + nk, a.cand, nc, cudaMemcpyDeviceToHost, a.st));
+                // (ds4-layer-split-145 step 3) the hand-off through the pair's exec::Comm (built at the load
+                // for every pair the split's layers cross): the four rows between the two cards' own staging,
+                // on the sender's stream - the device-to-host leg ordered after this card's producer work by
+                // the stream, the host-to-device leg into the receiver's card ordered for its stream by the
+                // event the receiver waits.  The pair's pinned bounce and event carried these rows through
+                // the engine's own copies before; the Comm's ring is the staging now.
+                saguaro::exec::Comm* cm = handoff_at[(size_t) cur * devs.size() + (size_t) l.dev];
+                if (cm == nullptr ||
+                    !cm->move(a.st, a.h, a.id, b.h, b.id, nh) || !cm->move(a.st, a.pre, a.id, b.pre, b.id, np) ||
+                    !cm->move(a.st, a.topk, a.id, b.topk, b.id, nk) ||
+                    !cm->move(a.st, a.cand, a.id, b.cand, b.id, nc)) {
+                    err = "the hand-off to the next card refused";
+                    return false;
+                }
                 CK(cudaEventRecord(a.ev_out, a.st));
                 cudaSetDevice(b.id);
                 CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
-                CK(cudaMemcpyAsync(b.h, bb, nh, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
-                CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
                 cur = l.dev;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;

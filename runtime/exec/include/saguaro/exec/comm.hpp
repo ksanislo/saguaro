@@ -115,6 +115,22 @@ public:
         (void) bytes;
         return false;
     }
+
+    /// Move `bytes` from `src` (on `src_dev`) to `dst` (on `dst_dev`) - between TWO DIFFERENT buffers, the
+    /// stage hand-off of a layer split where each card's staging is its own allocation.  send / recv above
+    /// move to "the same offset" on the peer (a symmetric allocation), which is why nemochonk's and glimmer's
+    /// hand-offs are family-local (nc_comm.hpp:6-7, glm_tp_comm.hpp:37-41); this verb is the shared one they
+    /// were missing.  NcclComm does not carry it (the default false answers); NullComm is the no-op that
+    /// succeeds; PeerComm and HostBounceComm carry it.  Returns true when THIS link carried the move.
+    virtual bool move(Stream s, Buffer src, int src_dev, Buffer dst, int dst_dev, size_t bytes) {
+        (void) s;
+        (void) src;
+        (void) src_dev;
+        (void) dst;
+        (void) dst_dev;
+        (void) bytes;
+        return false;
+    }
 };
 
 /// The one-card Comm (ARCH 6: "Metal: single device, no Comm"; mortar's 9070 XT): every verb is a no-op
@@ -126,6 +142,7 @@ public:
     bool all_gather(Stream, Buffer, Buffer, size_t, DType) override { return true; }
     bool send(Stream, int, Buffer, size_t) override { return true; }
     bool recv(Stream, int, Buffer, size_t) override { return true; }
+    bool move(Stream, Buffer, int, Buffer, int, size_t) override { return true; }
 };
 
 /// The per-pair pick (the plan's "exec::choose picks one per card pair"): NVLink where the facts' NVLink

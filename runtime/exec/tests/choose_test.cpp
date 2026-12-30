@@ -383,6 +383,59 @@ int main() {
         CHECK(over.size() == 2 && over[0] == 1 && over[1] == 2);
         const std::vector<int> even = detail::split_layers(40, {1, 1, 1});
         CHECK(even.size() == 2 && even[0] == 13 && even[1] == 26);
+
+        // split_by_costs (ds4-layer-split-145 step 2): the family's per-layer costs in, the cuts out - the
+        // proportional cut split_layers keeps, priced by what a layer really costs.  The cuts are the END layers
+        // of every card but the last (rooms.size() - 1 of them), rising, each card at least one layer.
+        {
+            // equal costs, equal rooms: even, as split_layers' identical-card case
+            LayerCosts eq;
+            eq.weights.assign(40, 100);
+            eq.ctx = 0;
+            const std::vector<int> e2 = split_by_costs(eq, {1000, 1000});
+            CHECK(e2.size() == 1 && e2[0] == 20);
+            const std::vector<int> e3 = split_by_costs(eq, {1000, 1000, 1000});
+            CHECK(e3.size() == 2 && e3[0] == 14 && e3[1] == 27);   // the running cost reaches each third: 14/13/13
+            // room-weighted: the bigger room takes the bigger share
+            const std::vector<int> w2 = split_by_costs(eq, {3000, 1000});
+            CHECK(w2.size() == 1 && w2[0] == 30);
+            // cost-aware: a layer ten times the others' costs - the running cost jumps over it, so the cut lands
+            // at it (the expensive layer is the first card's last)
+            LayerCosts skew;
+            skew.weights.assign(10, 100);
+            skew.weights[5] = 1000;   // the middle layer is ten times the rest
+            const std::vector<int> s2 = split_by_costs(skew, {1000, 1000});
+            CHECK(s2.size() == 1 && s2[0] >= 1 && s2[0] <= 9);   // some cut, at least one layer each side
+            // head and tail: the tail rides the first card (booked before layer 0, so it takes fewer layers);
+            // the head is priced into the total
+            LayerCosts ht;
+            ht.weights.assign(20, 100);
+            ht.tail = 500;
+            ht.head = 500;
+            const std::vector<int> h2 = split_by_costs(ht, {1000, 1000});
+            CHECK(h2.size() == 1 && h2[0] >= 1 && h2[0] <= 19);
+            // more cards than layers: one layer each, the rest empty (as split_layers')
+            LayerCosts few;
+            few.weights.assign(2, 100);
+            const std::vector<int> over2 = split_by_costs(few, {1000, 1000, 1000});
+            CHECK(over2.size() == 2 && over2[0] == 1 && over2[1] == 2);
+            // the edges: no layers, no cards, no rooms, no figures
+            CHECK(split_by_costs(LayerCosts{}, {1000}).empty());
+            CHECK(split_by_costs(eq, {}).empty());
+            LayerCosts zero;
+            zero.weights.assign(4, 0);
+            const std::vector<int> ev0 = split_by_costs(zero, {0, 0});   // no figures: even
+            CHECK(ev0.size() == 1 && ev0[0] == 2);
+            // K/V per token priced at ctx: a layer whose K/V alone fills a card's share puts the cut right after
+            // it (the first card runs just that layer)
+            LayerCosts kv;
+            kv.weights.assign(10, 100);
+            kv.kv_per_token.assign(10, 0);
+            kv.kv_per_token[0] = 10000;   // the first layer's K/V is fat
+            kv.ctx = 100;
+            const std::vector<int> k2 = split_by_costs(kv, {1000, 1000});
+            CHECK(k2.size() == 1 && k2[0] == 1);   // layer 0's cost (10000*100) alone crosses card 0's half
+        }
     }
 
     // ---- the words: comm names, the plan's one-line form ----

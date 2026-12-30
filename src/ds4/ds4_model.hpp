@@ -96,6 +96,12 @@ struct Options {
     // conversation buffers.  0: the take does not stand.  Needs Options::host_state and the DS4_HOST_GIVE_WAY
     // switch (off until measured); the legacy program never sets it.
     int64_t host_take_bytes = 0;
+    // (ds4-layer-split-145 step 2) the layer split under Options::host_state: the trunk layers each GPU takes, in
+    // order (the DSpark drafter's blocks stay with the first).  Empty: the load's own rule over each GPU's free
+    // memory, as before.  Set by the model host's seat from the plan's split (exec's rule over the family's
+    // per-layer costs); SAGUARO_DS4_SPLIT stands over it.  Needs Options::host_state; the legacy program never
+    // sets it.
+    std::vector<int> split;
 };
 
 /// What a conversation's state is made of, as the caller of Options::host_state allocates it (one GPU): each trunk
