@@ -1,154 +1,212 @@
-# REVIEW-RESULT: hip-chat-ram-145 (on AMD a chat that leaves RAM gives its memory back)
+Verdict: FIX-FIRST
 
-FIX-FIRST
+# REVIEW-RESULT: hip-chat-ram-145 (re-review of the fix round against the plan's MEASURED ON MORTAR section)
 
-`git diff a92f4194e794d8e3d26ba35692babc6e78ed9b9d..HEAD` (10 files, +780/-10: the analysis, the refusal
-check + ledger naming, the seat's retry + the fake's AMD shape, the 200-chat test, the card probe, the report)
-read against `PLAN-hip-chat-ram-145.md` and `REPORT-hip-chat-ram-145.md`, and re-run here CPU-only with no GPU
-of any kind. Every plan item is delivered and every gate re-executed green in this worktree - but the fix itself
-has two correctness holes on the very refusal path the branch exists to handle, so the verdict is FIX-FIRST, not
-a formality about a missing item.
+`git diff a92f4194e794d8e3d26ba35692babc6e78ed9b9d..HEAD` (12 files, +1189/-268; HEAD `aa408a4162`) read
+against `PLAN-hip-chat-ram-145.md` - including its "MEASURED ON MORTAR 12-30 ~04:12 PST (manager)" section
+(`PLAN-hip-chat-ram-145.md:15-25`), which names itself binding on this review ("the review checks the fix
+against THIS") - plus `REPORT-hip-chat-ram-145.md` and `FIX-REPORT.md`. Every gate re-executed here, CPU-only,
+no card of any kind; logs under `scratch/review-145b/`.
 
-## FIX-FIRST findings (correctness, in the delivered fix)
+The previous review's two FIX-FIRST findings and its four nits are all fixed and verified below (F1 `039afe52be`,
+F2 `2c862e67b4`, N1 `f2d8479198`, N2 `e2f2b71556`, N3 `365a6b35d4`, N4 `655dde821a`). The verdict is FIX-FIRST
+again on one ground: the plan's MEASURED ON MORTAR section - the manager's correction of step 1's analysis,
+landing ~04:12 during the fix run - is addressed by no commit in the diff. Its "Wanted" items are required items
+of the plan; four are missing or partial and one required check ((c)) was skipped by the coder. Per the brief a
+missing required item is FIX-FIRST whatever the reason given. All grounds are coder-fixable inside the worktree,
+so no `./BLOCKED.md`.
 
-**F1 - a refused unregister, once it lands on retry, never completes its discard**
-(`runtime/mem/src/part_memory_device.cpp:326-330` vs `:383-402`). `unback()`'s refused-unregister entry is kept
-with `discard=false` (`:328` - the comment at `:323-325` says "the discard waits for the unregister"), but
-`retry_refused()` only madvises when `q.discard` is set (`:388`), and nothing ever sets it for these entries.
-So when the retry's `unregister_host` lands, the entry is dropped and the figure decremented (`:399-400`) while
-the piece's `MADV_DONTNEED` never runs: on the keep-open range paths - `range_fit(p, 0)` from
-`Store::release_region` (`runtime/conv/src/store.cpp:550`) and `Store::release_kept`
-(`runtime/conv/src/store.cpp:1291`), where the addresses stay for the record's next owner - the pages stay
-resident while the ledger reports the give-back landed. That is this branch's own silent-retention signature
-re-introduced in a corner: bytes held, figure says 0, `other` climbs again unnamed. The discard-refused entry
-(`unreg=false, discard=true`, `:334`) retries correctly; the gap is exactly the unreg-refused one. Fix shape:
-keep `discard=true` for unback's entries and madvise after the unregister lands - the probe's entry (`:356`)
-must then be resolved when its range's munmap happens (F2), or it would madvise a dead address forever.
+## FIX-FIRST findings (the MEASURED ON MORTAR section, PLAN-hip-chat-ram-145.md:15-25)
 
-**F2 - refused entries hold raw pointers across the range's munmap; on a real card they can never land, and a
-landed retry could unregister a later occupant** (`runtime/mem/src/part_memory_device.cpp:354-357`,
-`:131-134`, `:174-184`, `:383-402`). Two shapes dangle: the probe's piece - `range_open` munmaps the whole
-range right after the refusal (`:131-134`), yet the entry is kept (`:356`); and any unback-refused piece whose
-range is later closed - `range_close` munmaps after `range_fit(p, 0)` (`:174-184`). On a real driver the
-kernel already dropped the registration at munmap, so the retry's `unregister_host` on the dead pointer fails
-every time: the entry never lands, `refused_giveback_bytes()` stays inflated for the process's life (the
-ledger's new "the give-backs refused" column counts bytes that are not held, `other` under-counts by the same
-amount forever), and every seat call retries a doomed unregister. Worse, if a later `mmap` reuses the address
-and the piece is re-registered, the retry unregisters the NEW occupant's registration while the engine believes
-it is registered. The fake cannot show any of it: `gpu_fake`'s `host_allocs` map survives munmap
-(`src/gpu/fake/gpu_fake.cpp:501-516`), so the retry "lands" there - which is why the test is green. Fix shape:
-reconcile `refused_` against the range's `[va, va + va_bytes)` span at `range_close` (and the probe's munmap
-path) - the pages go with the unmap, so drop the entry and the figure there instead of retrying a dead pointer.
+**MA - explanation (b) is not covered: after `unback()` nothing checks that the pages are really gone**
+(`runtime/mem/src/part_memory_device.cpp:318-344`, `:390-409`). The plan: "after unback() check that the pages
+are really gone (mincore on the range, a few pages, cheap) and treat 'still resident' as refused too"
+(`PLAN-hip-chat-ram-145.md:22-23`). `unback()` trusts the unregister's rc and the madvise's rc and nothing
+else; there is no `mincore` call anywhere in the seat (grep: only the test has one,
+`runtime/conv/tests/store_hip_ram_test.cpp:31,207,215`). So if `hipHostUnregister` answers success while the
+registration lives on - the plan's explanation (b), "deferred, or a neighbour piece's" - the retry list never
+sees it, the figure drops, and the pages stay resident: this branch's own silent-retention signature through
+the other explanation. The measurement says ~40 GiB resident against 26.6 GiB of live chats
+(`ref/mortar-mappings.txt`); under (b) the current fix reports those give-backs as landed while the bytes are
+still held. Fix shape: after the unregister + madvise, sample a few pages of the range with `mincore` while the
+pointer is still mapped; still-resident pages go back onto `refused_` as refused (the retry should then
+re-attempt both the unregister and the discard; the exact entry shape is the coder's call).
 
-Both holes need a driver refusal to appear (rare by design), and both live in the fix's core promise - "a
-refused give-back lands" - so they are FIX-FIRST rather than nits: the ledger can report a landed give-back
-while the bytes are still held (F1) or count bytes that are not (F2), which is the exact failure mode this
-branch was opened for.
+**MB - the probe cannot name (a) vs (b) in one card run** (`tools/card_tests/hip_chat_ram_probe.cpp`,
+unchanged since `bd65080152`). The plan's Wanted: "the probe ... prints for register / GPU use / unregister /
+madvise, after 0 and after 2 s: the unregister's answer, the madvise's answer, resident pages by mincore - so
+one run on the card names the cause" (`PLAN-hip-chat-ram-145.md:24-25`). The probe prints this process's
+`RssAnon` after each step (`hip_chat_ram_probe.cpp:84`) and each call's rc, but: no `mincore` anywhere; no
+delayed (0 s / 2 s) sampling - every step reads `RssAnon` immediately. The branch's own ANALYSIS.md quotes the
+QFN comment that the driver can fault discarded pages back in later (the KFD userptr restore, explanation (a));
+a probe that samples only at t=0 cannot tell "the pages went and came back" from "the pages never went". Fix
+shape: after each round's unregister + madvise, print the resident-page count by `mincore` at t=0 and again
+after a 2 s sleep, alongside the two calls' answers - the whole round still < 1 minute at 20 x 2 GiB.
 
-## What I re-ran here (no card of any kind; every log under `scratch/review-145/`)
+**MC - ANALYSIS.md's wrong claim is not corrected** (`scratch/hip-chat-ram-145/ANALYSIS.md:29`, and
+`REPORT-hip-chat-ram-145.md:29-31`). The plan: "ANALYSIS.md's 'the in-place range path is dead' is wrong and
+must be corrected" (`PLAN-hip-chat-ram-145.md:17-18`). `ANALYSIS.md:29` still reads "**On mortar the in-place
+range path is dead**: ... on the RX 9070 XT the answer is 0 ...", and `:59` and `:94` repeat the dead-path
+premise; the report restates it ("the seat's in-place host range is dead there"). The measurement
+(`ref/mortar-mappings.txt`, sampled Wed Dec 30 04:13:17 PST 2026) says the opposite: `same_address()` is true
+on mortar - 14 anonymous rw mappings of 11,272 / 11,596 MiB, fused multiples ~40 GiB resident, live chats
+26.6 GiB. Both documents still tell the next reader that the path this branch fixes does not run on the card
+where the problem was measured. Fix shape: correct the claim in ANALYSIS.md (and the report's restatement) to
+the measured fact - the in-place ranges are alive on mortar - and restate the consequence: the seat's
+`range_fit`/`unback` paths DO run on mortar, so (a) and (b) are the live questions, not a dead path.
 
-- **CPU build**: `ninja -C scratch/build-cpu -j 6` after touching the four changed sources/headers - rc 0,
-  125 targets relinked, 15 warning lines, none in any changed file (`cpu_build.log`).
-- **ctest** (`ctest -j 6`, as the plan names): 280/293 passed, 12 Not Run - the same pre-existing
-  `EXCLUDE_FROM_ALL` set the report lists (`ds4_*` x5, `hipblaslt_table_list`, `env_report`, `env_switch`,
-  `idle_gate`, `glm_live_pf`, `granule_arena*` x2), none linking a changed file - and one failure:
-  `host_e2e_py`'s `test_a_host_that_ends_before_its_hello_says_why`
-  (`serve/test_model_host.py:1200-1214`), a stderr-capture race in the Python harness. Re-run alone: passed
-  (`ctest -R "^host_e2e_py$"`, 44 s). The branch touches no Python (diff has no `serve/` file) and the test
-  drives a fake shell-script host, so it is a pre-existing flake, not the branch's - said so because the
-  report's "281/293" did not survive a second run on this box.
-- **`store_hip_ram_test`**: rc 0, "200 chats grown, parked and left; the bytes held returned to the start"
-  (`store_hip_ram_test.log`) - the test passes and is registered in ctest (`CMakeLists.txt:1138-1151`).
-- **HIP syntax of the changed files** (rocm-7.1-syntax, gfx1201, through the one-time configure's
-  `scratch/hip-syntax/configure/compile_commands.json`, `-fsyntax-only` per entry, full sweep NOT run - the
-  integration runs it once): all 3 database entries carrying a changed file - `app/model_host/host_main.cpp`
-  (1) and `runtime/mem/src/part_memory_device.cpp` (2) - rc 0. Two `-Wunused-result` warnings
-  (`part_memory_device.cpp:90`, `:253`), both on lines the branch did not touch (verified against the base:
-  the bare `cudaSetDevice(dev);` is at `a92f4194e7`'s `:56`) - pre-existing, but the report's "clean"
-  overstates by those two lines (nit N3).
-- **The probe's HIP branch** (not in the database - it is a standalone tool, not a build target):
-  `clang++ -fsyntax-only -x hip -nogpulib` through rocm-7.1-syntax - rc 0 (`probe_hip_syntax.log`).
-- **CUDA build of the changed targets**: `scratch/build-cuda` (nvcc 13.1, `-DCMAKE_CUDA_ARCHITECTURES=80`,
-  `MAYA_BUILD_TESTS=OFF` - `saguaro-model` is the one target the change touches in that configure): the two
-  touched TUs (`part_memory_device.cpp`, `host_main.cpp` carrying the changed `host_ram.hpp` /
-  `giveback_refusals.hpp`) recompiled against the real CUDA 13.1 runtime, `saguaro-model` linked, rc 0, zero
-  warnings (`cuda_build.log`). The probe's CUDA branch: `nvcc -O2 -x cu -c` - rc 0, object only, never run
-  (`probe_cuda.o`).
+**MD - the fake has no "unregister did nothing" shape** (`src/gpu/fake/gpu_fake.cpp:501-521`,
+`src/gpu/fake/gpu_fake.hpp:94,191`). The plan's Wanted: "the fake card gets the shape 'after an unregister
+that was refused or did nothing, discarded pages come back'" (`PLAN-hip-chat-ram-145.md:24`). The refusal half
+exists (`fail_unreg_next`, `gpu_fake.cpp:505-509`), and the test's phase B pins that discarded pages come back
+after the retry's unregister + madvise land (`store_hip_ram_test.cpp:207-215`). The "did nothing" half -
+`hipHostUnregister` answers success while the registration lives on and the pages stay resident - is neither
+in the fake nor testable. Without it, MA's fix (the mincore check) would land with no test pinning it: the
+fake's unregister either refuses or erases the entry, so the "answered success but pages still resident" state
+cannot be built. Fix shape: a knob so the call answers success while `host_allocs` keeps the entry (and the
+pages stay dirty); a test shape asserting the seat keeps counting the bytes as refused until the pages actually
+go.
+
+**ME - the required check (c) was skipped by the coder** (`PLAN-hip-chat-ram-145.md:23`: "Also check (c) that
+every leaving path calls range_fit(.., 0) at all for these parts"). Neither `REPORT-hip-chat-ram-145.md` nor
+`FIX-REPORT.md` answers it. The reviewer checked it here (below): it holds in this tree - but a required check
+the coder skipped and the review had to do is a conformance gap; the report owes the answer in one line. Note
+the plan's two higher line references (`store.cpp:2797, 2920`) are not release paths in this worktree
+(store.cpp is 2830 lines; `:2797` is the exit-save wait loop, `:2920` is past the end) - the plan was written
+against the manager's tree; the reviewer verified the actual leaving paths instead.
+
+### The (c) check, done by the reviewer (for the report to adopt)
+
+Every leaving path for a run-cell (in-place) part reaches `range_fit(base, 0)`:
+
+- `Store::release_region` (`runtime/conv/src/store.cpp:549-555`): `if (reg.base && reg.run_cells > 0) (void)
+  mem_.range_fit(reg.base, 0);` - the give-back gate.
+- `Store::release_kept` (`runtime/conv/src/store.cpp:1288-1296`): the same gate on each kept part.
+- Both are the funnel of every leaving path: `free_views` (`store.cpp:504`), `to_file` (`:2694`), `forget`
+  (`:2568`), `~Store` (`:237`), `lose` (`:2730`), `drop` (`:2577`), `drop_unsafe` (`:2682`) all release
+  regions/kept parts through these two.
+- `QuietMemory::range_fit`'s busy() deferral (`r.gone = true`,
+  `runtime/mem/include/saguaro/mem/quiet_memory.hpp:42`) does not lose the give-back: `give()` (`:142`),
+  `let_go()` (`:83`) and `~QuietMemory` (`:20`) resolve every `gone` range with the deferred `range_fit(p, 0)`.
+- The seat's own `range_close` runs `range_fit(p, 0)` before the munmap
+  (`runtime/mem/src/part_memory_device.cpp:158-182`), so a closing range gives its parts back before the pages
+  go.
+- The writer thread never releases ranges (it only reaches `copy()`); the file-write copies are malloc'd
+  blocks, not range parts.
+
+## What the fix round got right (verified here, against the previous review)
+
+- F1 (`039afe52be`): the refused unregister's entry carries the discard
+  (`part_memory_device.cpp:335` `refuse(at, bytes, true, true)`), and `retry_refused()` madvises only after
+  the unregister lands (`:394-397`). The plan's explanation (a) - "a retried unregister must be followed by
+  the discard" (`PLAN-hip-chat-ram-145.md:21-22`) - is covered, and the test pins it.
+- F2 (`2c862e67b4`): `drop_refused_in(r.va, r.va_bytes)` reconciles `refused_` against the range's span before
+  both munmaps (`part_memory_device.cpp:134`, `:182`); the destructor's close-all (`:67-72`) drops every live
+  entry, so the figure cannot stay inflated past a range's life. Verified: every refused entry is inside a live
+  range's span (the probe's entry at the range being opened; unback's entry inside an open range), so no entry
+  outlives its range.
+- N1 (`f2d8479198`): `giveback_refusals.hpp` ends with a newline. N2 (`e2f2b71556`): `refusal_said`'s `s.err`
+  resets with the window (`part_memory_device.cpp:60-61`). N3 (`365a6b35d4`): the report's HIP gate now says
+  "rc 0 with the two pre-existing warnings named" - verified against the base (the bare `cudaSetDevice(dev);`
+  is at `a92f4194e7`'s `:56`, the bare `cudaGetLastError();` at `:176`/`:214`) and a fresh three-entry run
+  (warnings at `:92`, `:257`). N4 (`655dde821a`): the test's phase B refuses a chat piece's unregister on the
+  seat's own range paths and pins the discard with `mincore` (`store_hip_ram_test.cpp:207-215`), plus a second
+  round with two refusals pinning F2's closed-range shape.
+- The test's phase B runs the mortar-matching shape (default fake: the range grows in place, `same_address()`
+  true); phase A's disjoint shape (the 200-chat run) is what plan step 3's literal words ask for ("no growth
+  in place") but contradicts the measurement - noted under the table, not a finding, since the plan names both.
+
+## What I re-ran here (no card of any kind; logs under `scratch/review-145b/`)
+
+- HIP syntax of the changed files, through `scratch/hip-syntax/configure/compile_commands.json` (754 entries;
+  the 3 entries carrying a changed file: `part_memory_device.cpp` x2, `host_main.cpp` x1), `-fsyntax-only` per
+  entry, full sweep NOT run: rc 0, only the two pre-existing `-Wunused-result` warnings at
+  `part_memory_device.cpp:92`, `:257` (`hip_syntax.log`). The probe's HIP branch (not in the database):
+  `clang++ -fsyntax-only -x hip -nogpulib -std=c++20 -I$ROCM/include` - rc 0 (`probe_hip.log`).
+- CUDA build of the touched targets: removed the two touched objects, `nice -n 10 ninja -C scratch/build-cuda
+  saguaro-model -j 6` - rc 0, 4 steps, zero warnings; the compile line verified to carry
+  `-isystem /usr/local/cuda-13.1/targets/x86_64-linux/include` and `-DNEMOCHONK_BACKEND_CUDA=1`
+  (`cuda_build.log`). The probe's CUDA branch: `/usr/local/cuda-13.1/bin/nvcc -O2 -x cu -c` - rc 0, object
+  only, never run (`probe_cuda.log`).
+- CPU build (`scratch/build-cpu`, Release, `MAYA_BUILD_TESTS=ON`) after touching the four changed sources/
+  headers: rc 0, 55 targets, zero warnings (`cpu_build.log`).
+- Test modules one at a time, as the plan names: `ctest -R "^store_hip_ram_test$"` Passed (0.10 s);
+  `"^store_stress_test$"` Passed (21.05 s); `"^host_place_test$"` Passed (3 tests). The full ctest at this tip
+  was run by the coder's fix run (281/293, no red - the 12 Not Run are the pre-existing `EXCLUDE_FROM_ALL`
+  set); the named modules above are this branch's test surface, re-run here.
 - No GPU test binary, no engine, no `nvidia-smi`/`rocm-smi` load; the probe was compiled, never run.
 
 ## Plan conformance
 
 | # | Plan item | Status |
 |---|-----------|--------|
-| 1 | Find the holder: park->leave trace at file:line, `unback()`'s unregister + madvise checked, the HIP differences stated as shown vs only-possible | done (`5e009394bb`, `scratch/hip-chat-ram-145/ANALYSIS.md` - D1-D4 real at the lines given; glibc arenas / kept pieces / the write's copy / ROCm's pools / THP set aside with evidence) |
-| 2 | Every refused give-back said once in words with its size, rate-limited; the ledger names the holder instead of `other` | done (`17f0832b91`; `part_memory_device.cpp:41-60`, `host_ram.hpp:84-97` - the rate limiter and the naming match the plan's words) |
-| 3 | Fix what the code shows + a fake-card-HIP test (no growth in place, unregister refused once): park, grow, leave, 200 chats, the bytes return | done but the fix carries F1/F2 above (`5682572844`; the test is exactly the plan's shape, green here, and red-without-retry by its `refused_giveback_bytes()` checks at `store_hip_ram_test.cpp:135,163`) |
-| 4 | A card probe (take, grow, register, free 20 x 2 GiB, `RssAnon` after each step, < 1 min), not run | done (`bd65080152`, `tools/card_tests/hip_chat_ram_probe.cpp` - both branches compile here, not run; the manager runs it on mortar) |
-| - | CPU build + ctest | done, re-run here green (above; the one red is a pre-existing Python flake, passes on re-run) |
-| - | HIP syntax of the changed files | done, re-run here rc 0 (above; 2 pre-existing warnings on untouched lines) |
-| - | CUDA build | done, re-run here rc 0 (above) |
-| - | One commit per step | done (5 commits, `5e009394bb` / `17f0832b91` / `5682572844` / `bd65080152` / `75c8e54aef`, no forbidden trailers) |
-| - | `REPORT-hip-chat-ram-145.md` | done (`75c8e54aef`) |
+| 1 | Find the holder: park->leave trace, unback()'s results checked, HIP differences stated | done (`5e009394bb`) but the plan's MEASURED section says its central claim is wrong and must be corrected - missing (MC) |
+| 2 | Every refused give-back said once in words with its size, rate-limited; the ledger names the holder | done (`17f0832b91`; N2's errno fix `e2f2b71556`) |
+| 3 | Fix what the code shows + fake-card test (200 chats, bytes return) | partial: F1/F2 fixed and verified (`039afe52be`, `2c862e67b4`, test `655dde821a`); the MEASURED section's (b) and the "did nothing" fake shape missing (MA, MD) |
+| 4 | Card probe, not run | partial: delivered (`bd65080152`), both branches compile; the MEASURED print list (mincore, 0 s / 2 s) missing (MB) |
+| M | MEASURED: ANALYSIS.md's "the in-place range path is dead" corrected | missing (MC) |
+| M | MEASURED: the fix covers (a) - retried unregister followed by the discard | done (`039afe52be`) |
+| M | MEASURED: the fix covers (b) - mincore check after unback(), "still resident" treated as refused | missing (MA) |
+| M | MEASURED: check (c) - every leaving path calls range_fit(.., 0) | missing from the coder's report; verified by the reviewer, holds (above) |
+| M | MEASURED: the fake's "refused or did nothing" shape | partial: refusal done and pinned; "did nothing" missing (MD) |
+| M | MEASURED: the probe prints answers + mincore after 0 and 2 s | missing (MB) |
+| - | CPU build + ctest | done, re-run green here (above) |
+| - | HIP syntax of the changed files | done, rc 0 x3 here (above) |
+| - | CUDA build | done, rc 0 here (above) |
+| - | One commit per step | done (11 commits, no forbidden trailers) |
+| - | REPORT-hip-chat-ram-145.md | done (`75c8e54aef`; the fix round's report `aa408a4162`) |
 
-Nothing deferred by the coder; no test changed from answered to refused, no assertion weakened (the diff only
-adds a test). Pushing is the manager's job - the local branch's commits satisfy the plan.
+Phase A of the test models `same_address() == 0` (the disjoint fake), which the measurement says is not
+mortar's shape; phase B is the mortar-matching shape. The plan names both (step 3's "no growth in place" and
+the MEASURED section's correction), so this is noted, not required to change - but the (b) shape (MD) would
+need a third fake knob regardless.
 
-## Nits
+## Nits (fix in the same round; not the verdict's ground)
 
-- N1 `runtime/mem/include/saguaro/mem/giveback_refusals.hpp:21` - no newline at EOF.
-- N2 `runtime/mem/src/part_memory_device.cpp:50` - `refusal_said`'s `s.err` is sticky: once set, every later
-  line of that site shows the first refusal's errno. Only the discard site ever passes one (the unregister
-  sites pass `0`), so the impact is a stale errno in a rate-limited line - misleading, not wrong.
-- N3 the report's "HIP syntax ... clean" (`REPORT-hip-chat-ram-145.md:93-98`) - rc 0, but two pre-existing
-  `-Wunused-result` warnings print for `part_memory_device.cpp` (see above); "clean" should say "rc 0, two
-  pre-existing warnings on untouched lines".
-- N4 the test refuses only the probe's unregister (`fail_next_unregistrations(1)` is consumed by the first
-  unregister call, `store_hip_ram_test.cpp:110`); `unback()`'s refusal path (`part_memory_device.cpp:326-336`)
-  - where F1 lives - is never refused in any test. A second refusal aimed at a chat piece's unregister (the
-  fake's counter is n per call) would pin F1's fix the way the current test pins the retry.
-- The `host_e2e_py` flake (`serve/test_model_host.py:1200-1214`) is worth a separate issue for the manager:
-  a stderr line the harness fails to capture within its window makes the module red at random.
+- NA `runtime/mem/src/part_memory_device.cpp:390-409` - `retry_refused()` does not clear `q.unreg` once the
+  unregister lands: if the follow-up `madvise(MADV_DONTNEED)` fails, the entry stays with `unreg=true`, and
+  every later retry calls `unregister_host` on the now-unregistered pointer - which errors on a real driver
+  and on the fake (`gpu_fake.cpp:509-513`, `kErrorInvalidValue` for a pointer not in `host_allocs`) - so the
+  discard is never retried and the give-back can never land until the range's munmap (`drop_refused_in`). A
+  transient madvise failure becomes permanent retention, the exact failure class this branch fights.
+  Reachable only when `madvise` fails on a valid range (rare), hence a nit. Fix shape: once the unregister
+  succeeds, set `q.unreg = false` so the discard retries on its own.
 
-## D-069, locks, threads, interleaving, generated files, paths, secrets
+## D-069, locks, threads, generated files, paths, secrets
 
-- D-069: no decision by card product name - the fake's AMD shape keys on behaviour (`disjoint_device_pointer`,
-  `src/gpu/fake/gpu_fake.hpp:94`), off by default; the seat keys on the `same_address()` probe's answer, not
-  a card name. Comments naming the RX 9070 XT are documentation. Clean.
-- Behaviour with the change inert: `gpu_fake`'s two new knobs default off (`gpu_fake.hpp:94`,
-  `gpu_fake.cpp:67`), so every existing fake path is byte-identical; the seat's `retry_refused()` on an empty
-  list is a no-op; the ledger line's only unconditional change is the new column the plan itself requires
-  (step 2). No `SAGUARO_*` switch owed: the diff adds no new setting read (the one `SAGUARO_` string in the
-  added lines is ANALYSIS.md's prose).
-- Locks/threads: `refused_`, `ranges_`, `same_` and `refusal_said`'s statics stand on the seat's single-owner
-  rule (`part_memory_device.cpp:364-366`, `part_memory.hpp:13-14`) - verified: the writer thread only ever
-  reaches `copy()` (`runtime/conv/src/store.cpp:234`), which touches none of them; the transient threads
-  (`store.cpp:90-145`) only read files into vectors; the ledger reads the one atomic
-  (`host_ram.hpp:88`). No nested acquire: `retry_refused` runs at the top of each seat method holding no lock,
-  and the fake's `mtx()` is taken alone inside `host_unregister`. Each refusal is one `fprintf(stderr, ...)`
-  call - glibc-locked, no torn line.
-- Generated files: `serve/qfn_engine.py` untouched (diff has no `serve/` file).
-- Paths/secrets: the probe reads its own `/proc/self/status` only; the seat's `/sys` NUMA read is pre-existing;
-  no secret, no path outside the repo but the sanctioned toolchains.
+- D-069: no decision by card product name in the fix round - the fake's shapes key on behaviour, the seat keys
+  on the probe's answer; the RX 9070 XT names are documentation. Clean.
+- Behaviour with the change inert: the fake's knobs default off (`gpu_fake.hpp:94`, `gpu_fake.cpp:67`);
+  `retry_refused()`/`drop_refused_in()` on an empty list are no-ops; the ledger's only unconditional change is
+  the column the plan requires. No new `SAGUARO_*` read in the diff.
+- Locks/threads: unchanged from the previous review's verification - `refused_`/`ranges_`/`same_` on the
+  seat's single-owner rule; the writer thread only reaches `copy()`; `retry_refused` runs holding no seat
+  lock; the fake's `mtx()` taken alone inside `host_unregister`; each refusal line one glibc-locked
+  `fprintf(stderr, ...)`. The fix round adds no lock and no new cross-thread share (the figure stays one
+  process-wide relaxed atomic, `app/model_host/host_ram.hpp:89`).
+- Generated files: `serve/qfn_engine.py` untouched (the diff has no `serve/` file).
+- Paths/secrets: the probe reads its own `/proc/self/status` only; no secret, no path outside the repo but the
+  sanctioned toolchains.
 
 Rules checked: ref/RULES.md (plans/arch-next/SPEC-saguaro.md is not in this worktree; the report's precedent) -
-no new `SAGUARO_*` read (no allowlist row, no switch-table change owed); builds at <= 6 jobs under
+the test removes the file it creates (`HIP_RAM_TEST_LOG` under the build tree); builds at <= 6 jobs under
 `nice -n 10`; no card of any kind; the full HIP sweep not run here (the integration runs it once); nothing
-pushed (the manager's job); no secrets; the test removes the file it creates (`store_hip_ram_test.cpp:94`).
+pushed (the manager's job); no secrets; no `git add -A`; REVIEW-RESULT.md the only file written and committed.
 
-## Card runs the manager still owes (none added by this review)
+## Card runs the manager still owes (unchanged in kind, changed in timing)
 
-1. The probe on mortar (`hipcc -O2 -o hip_chat_ram_probe tools/card_tests/hip_chat_ram_probe.cpp`, then run;
-   20 x 2 GiB, < 1 minute) - F1/F2 are host-side and do not change what the probe grades, but the probe's own
-   verdict on the held pages is still owed.
-2. The engine's ledger on mortar with the branch: `other` no longer climbs by a chat's share after
-   "the least recently used leaves it"; watch the `[mem] a give-back was refused` line and the new
-   "the give-backs refused" column.
+1. The probe on mortar - owed, but AFTER MB lands: the current probe cannot name (a) vs (b) in one run (no
+   mincore, no 0 s / 2 s sampling), so running it now would burn a card slot without settling the question.
+2. The engine's ledger on mortar with the branch: `other` no longer climbs by a chat's share after "the least
+   recently used leaves it"; watch the `[mem] a give-back was refused` line and the new "the give-backs
+   refused" column. Under MA's fix, a "successful but still resident" unregister shows up in that column
+   instead of vanishing.
 3. The device card tests (`device_picker_test`, `glm_read_device_test`, `glm_read_beside_test`) on a real card.
 
-If F1/F2 are fixed, the re-run owed is: `store_hip_ram_test` plus a refusal aimed at a chat piece's unregister
-(N4), the three gates above, and the probe unchanged.
+The re-run owed after the fix round: `store_hip_ram_test` (with the (b) shape's test, MD), the three gates
+above, and the probe re-verified at syntax level; no card work before MB lands.
 
-REVIEW-RESULT.md the only file written (and committed, named-path `-f` past the shared git-dir exclude, the
-standing pattern); no code edited; logs and the entry list under `scratch/review-145/`; relative paths only;
-no `cd` out, no `git stash`, no `pkill -f`/`pgrep -f`; no sub-agents; test modules one at a time; no
-Co-Authored-By/Claude-Session/Assisted-by lines; no `git add -A`; nothing pushed; review_lint OK.
+REVIEW-RESULT.md the only file written (and committed, named-path past the shared git-dir exclude, the standing
+pattern); no code edited; logs under `scratch/review-145b/`; relative paths only; no `cd` out, no `git stash`,
+no `pkill -f`/`pgrep -f`; no sub-agents; test modules one at a time; no Co-Authored-By/Claude-Session/
+Assisted-by lines; nothing pushed; review_lint OK.
