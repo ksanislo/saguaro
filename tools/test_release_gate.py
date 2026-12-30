@@ -254,6 +254,8 @@ class StockStartStep(unittest.TestCase):
         self.assertEqual(s.count("/v1/chat/completions"), 1)
         self.assertLess(s.index("PORT=8091"), s.index('setsid nohup ./saguaro.sh'))
         self.assertNotIn("second-card", s)                              # mortar has one card
+        self.assertIn('- "$PORT" "$CFG" <<', s)
+        self.assertIn('{"Authorization": "Bearer " + str(key)} if key else {}', s)   # (the Mac's config has one: a 401 without)
 
     def test_a_second_card_start_on_a_multi_card_host(self):
         s = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs()))["stock-start"]

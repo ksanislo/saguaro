@@ -380,6 +380,7 @@ class StartedServer:
 # The step's deadline (item 3: the whole within --deadline-s a model): run_model sets it for its run, ask()
 # checks it - a hung stream does not run the step past the plan's 15 minutes.  None outside a run.
 _DEADLINE: float | None = None
+_KEY = ""   # the stock config's api_key: (d) starts it as it is
 
 
 class Answer:
@@ -429,7 +430,8 @@ def ask(port: int, messages: list, max_tokens: int, timeout: float = REQ_TIMEOUT
         body["stream"] = True
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
                                  data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json",
+                                          **({"Authorization": "Bearer " + _KEY} if _KEY else {})})
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -714,7 +716,7 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
     verdict, the cap (b) worked out and its flag, the elapsed seconds, and the whole's ok.  `launcher` names
     the start command builder (root, python, cfg_path, port) -> cmd: server_cmd by default, the toy engine's
     mock_server_cmd in the tests (the plan's item 4)."""
-    global _DEADLINE
+    global _DEADLINE, _KEY
     root = pathlib.Path(root)
     cfg_path = pathlib.Path(cfg_path)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -769,6 +771,7 @@ def run_model(cfg_path, root, port: int, out_dir=None, deadline_s: float = 900.0
     #  below stops them however the run ends: a verdict, an exception, a signal (GW.run_main's SystemExit))
     old_deadline = _DEADLINE
     _DEADLINE = deadline_at
+    _KEY = str(cfg.get("api_key") or "")
     try:
         b = budget("a")
         if b is not None:
