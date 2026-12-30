@@ -658,6 +658,66 @@ int main() {
             check(r->store->records().empty(), "checksum: a file that does not read is gone for good (D-013)");
         }
 
+        // (step 4) older saves against the mechanism: a chat saved twice, the newest commit's first new byte
+        // flipped - its record and the first commit stand, so the index still knows the newest while the read
+        // falls back to the one before: its smaller image fills the places sized for the newer, and the chat
+        // comes back as that one's (the off path's meaning - store_test's older case - with the switch on)
+        {
+            Saved s;
+            save_chat(300, 6, 0, s);
+            std::error_code ec;
+            const uint64_t f1 = fs::file_size(s.file, ec);
+            check(f1 > saguaro::conv::kLogData, "older: the first commit is in the file");
+            {   // (the chat goes on and saves again: a second commit, 330 tokens)
+                Rig r(true, true, 4096, 16, false, s.dir);
+                check_eq(r.loaded_, 1, "older: the restart loads the one saved conversation");
+                saguaro::conv::Record& rec = *r.store->records()[0];
+                rec.busy = true;
+                std::string err;
+                err.clear();
+                check(r.store->make_resident(rec, err), "older: the conversation comes back");
+                g_err = err;
+                g_err.clear();
+                rec.busy = false;
+                err.clear();
+                check(r.store->ensure_cells(rec, 330, err), "older: the parts grow");
+                rec.fed.assign(330, 6);
+                for (size_t i = 0; i < r.spec.state.size(); ++i) write_pattern(r.spec.state[i], rec.views[i], 330, (int) (i + 6));
+                rec.dirty = true;   // (the state changed since the file: a save writes it on - as the loop marks a fed turn)
+                err.clear();
+                check(r.store->save(rec, err), "older: the chat saves again");
+            }
+            std::error_code ec2;
+            check(fs::file_size(s.file, ec2) > f1, "older: the second save went onto the file");
+            {   // (a byte of the second commit's first new chunk flipped - its record, and the first commit, stand)
+                std::fstream f(s.file, std::ios::in | std::ios::out | std::ios::binary);
+                char c = 0;
+                f.seekp((std::streamoff) (f1 + 8));
+                f.read(&c, 1);
+                f.seekp((std::streamoff) (f1 + 8));
+                f.put((char) (c ^ 1));
+            }
+            auto r = direct_rig(s, true, 0);
+            check_eq(r->store->load_dir(), 1, "older: the restart loads the one saved conversation");
+            saguaro::conv::Record& loaded = *r->store->records()[0];
+            check_eq(loaded.fed.size(), 330, "older: the index knows the newest");
+            loaded.busy = true;
+            check(r->store->fetch(loaded) == saguaro::conv::IoState::running, "older: the read is under way");
+            r->store->wait_io();
+            check(loaded.older, "older: the one before came back");
+            check_eq(loaded.fed.size(), 300, "older: its tokens are the one before's");
+            std::string err;
+            err.clear();
+            check(r->store->make_resident(loaded, err), "older: the chat comes back");
+            g_err = err;
+            g_err.clear();
+            loaded.busy = false;
+            g4(s, loaded, "older: every part is the one before's, whole in the places sized for the newer");
+            check(fs::exists(loaded.file), "older: the file stays - it read, it was not refused");
+            std::printf("chat-restore-direct: the older save came back - %zu tokens of the %zu the index knew\n",
+                        loaded.fed.size(), (size_t) 330);
+        }
+
         // (step 4) the file's identity: a file of another layout is not this store's - the index reads the
         // header, and the check stands where it stood
         {
