@@ -2,6 +2,7 @@
 // RAM the machine has free now under the cgroup limits.
 #pragma once
 
+#include "saguaro/mem/giveback_refusals.hpp"
 #include "saguaro/mem/host_book.hpp"
 #include "saguaro/mem/planner.hpp"
 #include "saguaro/platform/host_ram.hpp"
@@ -80,17 +81,20 @@ public:
         family_ = now;
     }
     /// QFN's ledger line (batch_stats.hpp): what the process holds in RAM of its own against the holders the host can
-    /// name; "other" is what none of them explains.  Empty: not Linux.
+    /// name; "other" is what none of them explains.  Empty: not Linux.  (hip_chat_ram-145 step 2: the give-backs
+    /// the driver or the OS refused are a holder the program knows - they are named, not left to "other".)
     std::string line(uint64_t chats, uint64_t drive_cache, uint64_t let_go = 0) const {
         const uint64_t anon = status_kib("RssAnon:") << 10, swap = status_kib("VmSwap:") << 10, all = anon + swap;
         if (anon == 0) return {};
-        const uint64_t heap = heap_free(), named = chats + let_go + experts() + drive_cache + heap;
+        const uint64_t refused = mem::refused_giveback_bytes().load(std::memory_order_relaxed);
+        const uint64_t heap = heap_free(), named = chats + let_go + experts() + drive_cache + heap + refused;
         const uint64_t room = free_now(true);
         const auto g = [](uint64_t b) { return (double) b / 1073741824.0; };
-        char t[480];
+        char t[512];
         std::snprintf(t, sizeof t, "%.2f GiB anonymous: the conversations %.2f, what they let go beside a step %.2f, the expert RAM tier %.2f, the drive's expert "
-                      "cache %.2f, the freed heap %.2f, other %.2f GiB; %.2f GiB free past the reserve; VmSwap %.2f GiB (in the total)",
-                      g(all), g(chats), g(let_go), g(experts()), g(drive_cache), g(heap), g(all > named ? all - named : 0),
+                      "cache %.2f, the freed heap %.2f, the give-backs refused %.2f, other %.2f GiB; %.2f GiB free past the reserve; VmSwap %.2f GiB (in the total)",
+                      g(all), g(chats), g(let_go), g(experts()), g(drive_cache), g(heap), g(refused),
+                      g(all > named ? all - named : 0),
                       room == ~uint64_t{0} ? -1.0 : g(room), g(swap));
         return t;
     }

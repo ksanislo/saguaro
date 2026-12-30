@@ -2,6 +2,7 @@
 // mem::Backend (MEM-1: backend_cuda.cpp holds the raw calls); the copies and the zero fill through the device
 // runtime. One source for CUDA, HIP (include/saguaro/hip_compat) and gpu::fake (src/gpu/fake/compat).
 #include "saguaro/mem/backend.hpp"
+#include "saguaro/mem/giveback_refusals.hpp"
 #include "saguaro/mem/gpu_queues.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
@@ -16,6 +17,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +29,35 @@
 
 namespace saguaro::mem {
 namespace {
+
+// A refused give-back's line (hip_chat_ram-145 step 2): said once per site, then at most once a minute with
+// the bytes since - a run of refusals (a whole chat's pieces) must not drown the log, and a refusal nobody
+// hears is mortar's day of 31 GiB of "other".  QFN's trim says its refusals the same way, in one line with
+// the errno and the bytes really still held (engines/qfn/src/core/layer.cpp:1100-1143,
+// amd-host-trim-keeps-ram; the contract QFN counts a refused discard as still held:
+// engines/qfn/include/saguaro_qfn/platform/address_range.hpp:65-68).
+enum RefusalSite { kSiteUnregister, kSiteDiscard, kSiteProbe, kSiteCount };
+
+void refusal_said(RefusalSite site, const char* what, uint64_t bytes, int err) {
+    struct State {
+        std::chrono::steady_clock::time_point last{};
+        uint64_t since = 0;
+        int err = 0;
+    };
+    static State st[kSiteCount];
+    State& s = st[site];
+    s.since += bytes;
+    if (err != 0) s.err = err;
+    const auto now = std::chrono::steady_clock::now();
+    if (s.last.time_since_epoch().count() != 0 && now - s.last < std::chrono::seconds(60)) return;
+    s.last = now;
+    char wb[96] = {};
+    if (s.err != 0) std::snprintf(wb, sizeof wb, " (error %d: %s)", s.err, std::strerror(s.err));
+    std::fprintf(stderr, "[mem] a give-back was refused: %s of %llu bytes%s - that much RAM is really still "
+                         "held until it lands\n",
+                 what, (unsigned long long) s.since, wb);
+    s.since = 0;
+}
 
 class DevicePartMemory final : public PartMemory {
 public:
@@ -281,9 +313,19 @@ private:
             (void) be_->vmm_release(m.handle);
             return;
         }
-        (void) be_->unregister_host(at);
+        // (hip_chat_ram-145 step 2: the answers are checked - a refusal is said with its size, kept for the
+        // retry and counted for the ledger; the discard waits for the unregister: the pages are pinned until
+        // it lands, and a madvise over them would answer nothing true)
+        if (be_->unregister_host(at) != BackendError::ok) {
+            refusal_said(kSiteUnregister, "the unregister of a chat's RAM piece", bytes, 0);
+            refuse(at, bytes, true, false);
+            return;
+        }
 #if defined(__linux__)
-        (void) madvise(at, bytes, MADV_DONTNEED);
+        if (madvise(at, bytes, MADV_DONTNEED) != 0) {
+            refusal_said(kSiteDiscard, "the discard of a chat's RAM piece", bytes, errno);
+            refuse(at, bytes, false, true);
+        }
 #endif
     }
     static bool pin(void* p, size_t bytes) {
@@ -299,11 +341,33 @@ private:
             if (pin(p, bytes)) {
                 same_ = cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess && d == p ? 1 : 0;
                 (void) cudaGetLastError();
-                (void) be_->unregister_host(p);
+                // (hip_chat_ram-145 step 2: the probe's unregister is a give-back like any other - a refusal
+                // is said, kept for the retry and counted; the piece's address space goes with the range's
+                // munmap below, and the registration is what must land)
+                if (be_->unregister_host(p) != BackendError::ok) {
+                    refusal_said(kSiteProbe, "the unregister of the in-place probe's piece", bytes, 0);
+                    refuse(p, bytes, true, false);
+                }
             }
             if (same_ == 0) std::fprintf(stderr, "[mem] pinned memory cannot grow in place on this card: a chat's part in RAM moves as it grows\n");
         }
         return same_ == 1;
+    }
+
+    // A give-back the driver or the OS refused (hip_chat_ram-145): kept so the retry lands it (step 3) and
+    // the ledger can name it (step 2).  No lock of its own: the seat is used off the decode stream, one
+    // owner (part_memory.hpp's rule - ranges_ and same_ stand on the same one).
+    struct Refused {
+        void* p = nullptr;
+        size_t bytes = 0;
+        bool unreg = false;    // unregister_host was refused
+        bool discard = false;  // madvise(MADV_DONTNEED) was refused
+    };
+    std::vector<Refused> refused_;
+
+    void refuse(void* p, size_t bytes, bool unreg, bool discard) {
+        refused_.push_back({p, bytes, unreg, discard});
+        refused_giveback_bytes().fetch_add(bytes, std::memory_order_relaxed);
     }
 
     Backend* be_;
