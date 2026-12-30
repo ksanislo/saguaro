@@ -7,12 +7,14 @@
 // CMakeLists.txt's residency_test.
 #include "saguaro/experts/residency.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -525,6 +527,307 @@ void rule_malformed_refused() {
     check(r.tier(0, 0) == Tier::Vram, "malformed: a well-formed construction places as before");
 }
 
+// ---- the promotion policy (PLAN-mm3-promote-145 step 1): the same routing trace through the OLD rule
+// (kept here alone - the engine's deleted use_score / use_last / score / consider_promotion /
+// refresh_slots, transcribed) and through the shared Residency's promotion API gives the SAME
+// promotions.  The slot tables, the copies and their events are the engine's and identical on both
+// sides; only the heat and the decision ride the policy.  The engine-side refusals that are not the
+// policy's (Options::promote off, no pooled blob, no slots) are not simulated: every pair here is
+// pooled and the slots exist.  CPU only, no GPU, no engine.
+
+// The engine's slot tables (mm3_model.cu's Dev): the owner's key (layer * 1024 + expert, the
+// engine's encoding), the forward it was last used at, the pending key, the forward its copy began.
+struct PromoSlots {
+    int n_slots = 0;
+    std::vector<long long> owner, used, pend, iss;
+    int n_pending = 0;
+    std::vector<int> queued;   // this forward's promotions, issued at its end
+
+    void resize(int n) {
+        n_slots = n;
+        owner.assign((size_t) n, -1);
+        used.assign((size_t) n, 0);
+        pend.assign((size_t) n, -1);
+        iss.assign((size_t) n, 0);
+    }
+};
+
+// One promotion decision: the forward, the pair, the slot it took.
+struct PromoEvent {
+    long long fwd = 0;
+    int l = 0, e = 0, slot = -1;
+};
+
+// The old rule, transcribed from the engine's deleted code (mm3_model.cu's score /
+// consider_promotion): the decayed per-key heat (float, pow per forward since the last use), the
+// gain, the pending cap.  The key encoding is the engine's (layer * 1024 + expert).
+struct OldPromoRule {
+    static constexpr float kDecay = 0.95f, kPromote = 1.8f;
+    static constexpr int kMaxPending = 4;
+    int promote_lag = 2;
+    long long fwd = 0;
+    int key_layers = 0;
+    std::vector<float> score_v;
+    std::vector<long long> last;
+
+    float score(long long key, bool add) {
+        if (score_v.empty()) {
+            score_v.assign((size_t) key_layers * 1024, 0.0f);
+            last.assign(score_v.size(), 0);
+        }
+        float& sc = score_v[(size_t) key];
+        sc *= std::pow(kDecay, (float) (fwd - last[(size_t) key]));
+        last[(size_t) key] = fwd;
+        if (add) sc += 1.0f;
+        return sc;
+    }
+};
+
+// The simulation: one side's whole run.  The old side runs the transcribed rule; the new side the
+// Residency's promotion API with the engine's options seated (decay 0.95, gain 1.8, cap 4, lag 2 -
+// the engine's seat_promotion).  The frame is the engine's: ++fwd, refresh_slots, the forward's
+// routes, issue_promotions at the end.
+struct PromoSim {
+    bool new_rule;
+    OldPromoRule old;
+    std::unique_ptr<Residency> res;
+    PromoSlots slots;
+    std::vector<PromoEvent> events;
+    std::vector<int> pending_trace;
+    int declined_gain = 0, declined_pending = 0, evictions = 0, slot_hits = 0;
+
+    static constexpr int kLayers = 3, kExperts = 8, kSlots = 6;
+
+    explicit PromoSim(bool n) : new_rule(n) {
+        slots.resize(kSlots);
+        if (n) {
+            Facts f;
+            f.geo.n_layers = kLayers;
+            f.geo.n_expert = kExperts;
+            f.cards.push_back({0, {1, 1, 1, 1, 1, 1}});
+            Usage u;
+            u.n_layers = kLayers;
+            u.n_expert = kExperts;
+            res = std::make_unique<Residency>(f, std::move(u));
+            res->decay = 0.95;
+            res->promote_gain = 1.8;
+            res->max_pending = 4;
+            res->promote_lag = 2;
+        } else {
+            old.key_layers = kLayers;
+            old.promote_lag = 2;
+        }
+    }
+
+    bool mature(long long begun) const {
+        return new_rule ? res->promotion_mature(old.fwd, begun) : old.fwd - begun >= old.promote_lag;
+    }
+
+    float owner_score(long long ok) {
+        if (new_rule) return (float) res->promotion_heat(ok / 1024, ok % 1024);
+        return old.score(ok, false);
+    }
+
+    void note(long long key, int l, int e) {   // locate()'s slot hit: the use keeps it
+        ++slot_hits;
+        if (new_rule) res->note_promotion(l, e);
+        else old.score(key, true);
+    }
+
+    void consider(long long key, int l, int e) {
+        float sc;
+        if (new_rule) {
+            res->note_promotion(l, e);
+            if (!res->want_promotion(l, e, slots.n_pending)) {
+                // the old rule's order: the gain first, then the cap - and the gain compared as floats
+                if ((float) res->promotion_heat(l, e) < (float) res->promote_gain) ++declined_gain;
+                else ++declined_pending;
+                return;
+            }
+            sc = (float) res->promotion_heat(l, e);
+        } else {
+            sc = old.score(key, true);
+            if (sc < OldPromoRule::kPromote) {
+                ++declined_gain;
+                return;
+            }
+            if (slots.n_pending >= OldPromoRule::kMaxPending) {
+                ++declined_pending;
+                return;
+            }
+        }
+        int best = -1;
+        float bs = sc;
+        for (int s = 0; s < slots.n_slots; ++s) {
+            if (slots.pend[(size_t) s] >= 0 || slots.used[(size_t) s] == old.fwd) continue;
+            const long long ok = slots.owner[(size_t) s];
+            const float os = ok < 0 ? -1.0f : owner_score(ok);
+            if (os < bs) {
+                bs = os;
+                best = s;
+            }
+        }
+        if (best < 0) return;
+        if (slots.owner[(size_t) best] >= 0) ++evictions;
+        slots.owner[(size_t) best] = -1;
+        slots.pend[(size_t) best] = key;
+        ++slots.n_pending;
+        slots.queued.push_back(best);
+        events.push_back({old.fwd, l, e, best});
+    }
+
+    void forward(const std::vector<std::pair<int, int>>& routes) {
+        ++old.fwd;
+        if (new_rule) res->note_forward();
+        for (int s = 0; s < slots.n_slots; ++s)   // refresh_slots: the lag's forwards passed (the copy is
+            if (slots.pend[(size_t) s] >= 0 && mature(slots.iss[(size_t) s])) {   // done by the next forward)
+                slots.owner[(size_t) s] = slots.pend[(size_t) s];
+                slots.pend[(size_t) s] = -1;
+                slots.used[(size_t) s] = old.fwd;
+                --slots.n_pending;
+            }
+        pending_trace.push_back(slots.n_pending);
+        slots.queued.clear();
+        for (const auto& le : routes) {
+            const int l = le.first, e = le.second;
+            if (l == 0 && e == 0) continue;   // (0,0) is in VRAM: never scored, never a candidate
+            const long long key = (long long) l * 1024 + e;
+            int at = -1;
+            for (int s = 0; s < slots.n_slots; ++s)
+                if (slots.owner[(size_t) s] == key) {
+                    at = s;
+                    break;
+                }
+            if (at >= 0) {
+                note(key, l, e);
+                slots.used[(size_t) at] = old.fwd;
+                continue;
+            }
+            consider(key, l, e);
+        }
+        for (int s : slots.queued) slots.iss[(size_t) s] = old.fwd;   // issue_promotions
+    }
+};
+
+void rule_promotion_parity() {
+    // The API itself, targeted: the off default, the decay's arithmetic, the gain, the cap, the lag,
+    // and the state riding a rebuild.
+    {
+        Facts f;
+        f.geo.n_layers = 2;
+        f.geo.n_expert = 4;
+        f.cards.push_back({0, {1, 1}});
+        Usage u;
+        u.n_layers = 2;
+        u.n_expert = 4;
+        Residency r(f, std::move(u));
+        // The default: nothing is approved and nothing ages - the other families ride no promotion.
+        check(!r.want_promotion(0, 1, 0), "promo: the default approves nothing (gain 0)");
+        r.note_promotion(0, 1);
+        check(r.promotion_heat(0, 1) == 1.0, "promo: a use is one on the heat");
+        r.note_forward();
+        r.note_forward();
+        check(r.promotion_heat(0, 1) == 1.0, "promo: the default's decay 1.0 ages no heat");
+        check(!r.want_promotion(0, 1, 0), "promo: the default still approves nothing after uses");
+        // Seat the engine's options (seat_promotion's figures) and check each piece.
+        r.decay = 0.95;
+        r.promote_gain = 1.8;
+        r.max_pending = 4;
+        r.promote_lag = 2;
+        r.note_forward();
+        r.note_promotion(0, 1);   // 1.0 * 0.95 + 1 = 1.95
+        check(std::fabs(r.promotion_heat(0, 1) - 1.95f) < 1e-5f, "promo: the heat decays 0.95 a forward, then gains one");
+        check(r.want_promotion(0, 1, 0), "promo: the seated gain approves the 1.95 heat");
+        check(!r.want_promotion(0, 1, 4), "promo: the pending cap refuses at the cap");
+        check(!r.want_promotion(0, 1, 5), "promo: the pending cap refuses past the cap");
+        check(!r.want_promotion(0, 2, 0), "promo: a cold pair is not approved");
+        check(!r.want_promotion(2, 1, 0) && r.promotion_heat(2, 1) == 0.0, "promo: out of range: nothing, no heat");
+        check(!r.want_promotion(-1, 0, 0), "promo: out of range layer: refused");
+        check(!r.promotion_mature(2, 1) && r.promotion_mature(3, 1) && !r.promotion_mature(3, 2) &&
+                  r.promotion_mature(4, 2),
+              "promo: the lag: begun 1, its own at 3 with lag 2");
+        // The state rides a rebuild (the engine's residency_from_experts): the heats, their forwards.
+        const Residency::PromotionState st = r.promotion_state();
+        Usage u2;
+        u2.n_layers = 2;
+        u2.n_expert = 4;
+        Residency r2(f, std::move(u2));
+        r2.restore_promotion(st);
+        r2.decay = r.decay;
+        r2.promote_gain = r.promote_gain;
+        r2.max_pending = r.max_pending;
+        r2.promote_lag = r.promote_lag;
+        const double h1 = r.promotion_heat(0, 1);
+        const double h2 = r2.promotion_heat(0, 1);
+        check(h1 == h2 && r2.promotion_state().fwd == st.fwd, "promo: the state rides a rebuild");
+    }
+
+    // The parity: one trace through both sides.  A forced prefix first - the gain crossed, the
+    // pending cap hit, the lag's forwards passing and an eviction, each guaranteed - then a
+    // fixed-seed LCG's breadth over 3 layers x 8 experts, 6 slots, (0,0) in VRAM: each forward
+    // routes 2-4 distinct pairs, skewed to a hot subset.
+    PromoSim old_side(false), new_side(true);
+    const std::vector<std::pair<int, int>> six = {{0, 1}, {0, 2}, {1, 1}, {1, 2}, {0, 3}, {1, 3}};
+    old_side.forward(six);
+    new_side.forward(six);   // f1: each use is one - no promotion yet
+    old_side.forward(six);
+    new_side.forward(six);   // f2: four cross the gain and promote; the cap refuses the rest
+    const std::vector<std::pair<int, int>> two = {{0, 3}, {1, 3}};
+    old_side.forward(two);
+    new_side.forward(two);   // f3: the four are still lagging; the cap refuses again
+    old_side.forward(two);
+    new_side.forward(two);   // f4: the four matured; these two promote, evicting the coldest owners
+    old_side.forward(two);
+    new_side.forward(two);   // f5: more evictions
+    const int kForwards = 400;
+    uint64_t seed = 88172645463325252ull;
+    auto next = [&](int n) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return (int) ((seed >> 33) % (uint64_t) n);
+    };
+    for (int f = 0; f < kForwards; ++f) {
+        std::vector<std::pair<int, int>> routes;
+        const int n = 2 + next(3);
+        for (int i = 0; i < n; ++i) {
+            int l, e;
+            bool dup = true;
+            while (dup) {   // distinct pairs within a forward (the engine's router picks distinct experts)
+                dup = false;
+                if (next(10) < 7) {
+                    l = next(2);
+                    e = 1 + next(4);   // the hot subset: layers 0-1, experts 1-4
+                } else {
+                    l = next(PromoSim::kLayers);
+                    e = next(PromoSim::kExperts);
+                }
+                if (l == 0 && e == 0) dup = true;
+                for (const auto& p : routes)
+                    if (p.first == l && p.second == e) dup = true;
+            }
+            routes.push_back({l, e});
+        }
+        old_side.forward(routes);
+        new_side.forward(routes);
+    }
+
+    check(!old_side.events.empty(), "promo: the trace promotes (the old side)");
+    check(old_side.events.size() == new_side.events.size(), "promo: the same number of promotions");
+    bool same = old_side.events.size() == new_side.events.size();
+    for (size_t i = 0; same && i < old_side.events.size(); ++i)
+        same = old_side.events[i].fwd == new_side.events[i].fwd && old_side.events[i].l == new_side.events[i].l &&
+               old_side.events[i].e == new_side.events[i].e && old_side.events[i].slot == new_side.events[i].slot;
+    check(same, "promo: the same promotions - forward, pair and slot, in order");
+    check(old_side.pending_trace == new_side.pending_trace, "promo: the same pending count every forward");
+    check(old_side.slots.owner == new_side.slots.owner, "promo: the same slots at the end");
+    check(old_side.declined_gain > 0 && new_side.declined_gain == old_side.declined_gain,
+          "promo: the same gain declines");
+    check(old_side.declined_pending > 0 && new_side.declined_pending == old_side.declined_pending,
+          "promo: the same pending-cap declines");
+    check(old_side.evictions > 0 && new_side.evictions == old_side.evictions, "promo: the same evictions");
+    check(old_side.slot_hits > 0 && new_side.slot_hits == old_side.slot_hits, "promo: the same slot hits");
+    check(old_side.slots.n_pending == new_side.slots.n_pending, "promo: the same pending at the end");
+}
+
 }  // namespace
 
 int main() {
@@ -535,6 +838,7 @@ int main() {
     rule_profile_formats();
     rule_pair_sharing();
     rule_malformed_refused();
+    rule_promotion_parity();
     std::printf("residency_test: %d checks ok\n", checks);
     return 0;
 }

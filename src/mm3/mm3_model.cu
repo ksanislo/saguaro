@@ -59,7 +59,9 @@
 #include "mm3_vmm.hpp"
 #include "mm3_wscan.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
+#include "saguaro/experts/cpu_lane.hpp"
 #include "saguaro/experts/host_mem.hpp"
+#include "saguaro/experts/ram_budget.hpp"
 #include "saguaro/experts/residency.hpp"
 #include "saguaro/mem/backend.hpp"
 #include "saguaro/program/read_layers.hpp"
@@ -67,7 +69,7 @@
 
 namespace mm3 {
 namespace x3 = maya::mm3::exl3;
-namespace ex = saguaro::experts;   // (mm3-experts-145 step 1: the shared residency - the give-way's policy)
+namespace ex = saguaro::experts;   // (mm3-experts-145 step 1: the shared residency - the give-way's policy; mm3-promote-145 step 2: the lane's split, the headroom reading)
 
 #define CK(call)                                                                       \
     do {                                                                               \
@@ -725,11 +727,25 @@ struct Model::Impl {
         res_->place_at_load(seed);
     }
     // The card's own refills reach the policy before it decides (ctx_give's take-backs, read_end's): the table is
-    // rebuilt from what stands and re-seeded - the usage's live counts carry over.
+    // rebuilt from what stands and re-seeded - the usage's live counts carry over, and so does the promotion
+    // policy's state (mm3-promote-145 step 1: the heats and the forwards are the run's, not the placement's).
     void residency_from_experts() {
         if (res_ == nullptr) return;
+        const ex::Residency::PromotionState promo = res_->promotion_state();
         res_ = std::make_unique<ex::Residency>(res_->facts(), res_->usage());
+        res_->restore_promotion(promo);
+        seat_promotion();
         seed_residency();
+    }
+    // (mm3-promote-145 step 1: the promotion policy's options - the old rule's kDecay / kPromote / kMaxPending
+    //  and Options::promote_lag, now the shared residency's.  Seated at the load and after every rebuild from
+    //  what stands; the slot tables, the copies and their events stay the engine's)
+    void seat_promotion() {
+        if (res_ == nullptr) return;
+        res_->decay = 0.95;
+        res_->promote_gain = 1.8;
+        res_->max_pending = 4;
+        res_->promote_lag = o.promote_lag;
     }
     // One expert's bytes into its layer's region's next slot, keeping the room the region's tail needs free: the
     // range grown, the streams idled, the blob copied from the pinned pool or the assembled pieces, the slot taken,
@@ -1168,12 +1184,9 @@ struct Model::Impl {
     //  rides; seated once at the load, as src/ds4's engine seats make_cuda_backend() at el_open)
     std::unique_ptr<saguaro::mem::Backend> be;
     std::vector<uint32_t> cpu_seen;  // (MM3_MISS_STATS: the CPU lane's computations [layer][expert] this run)
-    // the promotions' scores: an expert not in VRAM, each use (on the CPU lane, or from a slot) adds 1, decayed by
-    // kDecay a forward; at kPromote it is copied into the slot whose expert scores least
-    std::vector<float> use_score;
-    std::vector<long long> use_last;
-    static constexpr float kDecay = 0.95f, kPromote = 1.8f;
-    static constexpr int kMaxPending = 4;
+    // (mm3-promote-145 step 1: the promotions' scores are the shared residency's promotion policy now -
+    //  the decayed heat, the gain, the pending cap and the lag are its options (seat_promotion); the
+    //  slot tables and the copies stay the engine's)
     uint8_t* pool = nullptr;         // the pinned pool
     std::vector<uint8_t*> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node - the shared HostMem's blocks)
     std::unique_ptr<ex::OsHostMem> hmem;   // (the pools' host memory - host_mem.hpp, the shape the other families'
@@ -1777,39 +1790,23 @@ struct Model::Impl {
     // ---- the CPU lane or a staging copy, by their measured costs (as maya-ds4's PCIe lane): a token's experts that are
     // neither in VRAM nor in a staging slot are computed on the CPU lane, or - those in the pinned pool - copied into a
     // staging slot and computed by the GPU (the copies run on the GPU's copy engine while the CPU lane computes the
-    // others, and the slot keeps the expert for the next tokens).  calibrate_lane times both on this PC at the load:
-    // an expert's copy from the pool, and the CPU lane's time for one expert and for four.  MM3_LANE_SPLIT=0: every such
-    // expert on the CPU lane (as before)
-    double lane_cpu1 = 0, lane_cpu_add = 0, lane_copy = 0;   // ms (lane_copy 0: not measured - no split)
+    // others, and the slot keeps the expert for the next tokens).  calibrate_lane times both on this PC at the load -
+    // an expert's copy from the pool, and the CPU lane's time for one expert and for four - into the shared rule
+    // (experts::lane_stage, cpu_lane.hpp): the fewest staged that bring max(CPU lane, copies) down by more than a
+    // tenth.  MM3_LANE_SPLIT=0: every such expert on the CPU lane (as before)
+    ex::LaneCosts lane_costs;   // (the split's measured times; copy 0: not measured - no split)
     LaneRetime lane_rt;   // (decode's own timing of the CPU lane: its decoded tokens' calls - mm3_lane_plan.hpp)
 
     // a decoded token's CPU-lane call (n experts, ms): the split's costs timed again in decode where the start-up's do
     // not hold (#552: a busy start staged experts the CPU lane computes faster for the whole run)
     void lane_retime(int n, double ms) {
-        const double c1 = lane_cpu1, add = lane_cpu_add;
-        if (!lane_rt.note(n, ms, lane_cpu1, lane_cpu_add)) return;
+        const double c1 = lane_costs.cpu1, add = lane_costs.cpu_add;
+        if (!lane_rt.note(n, ms, lane_costs.cpu1, lane_costs.cpu_add)) return;
         std::fprintf(stderr, "saguaro mm3: the CPU lane timed again in decode: an expert %.2f ms (+%.2f ms each more), "
                              "planned with %.2f (+%.2f); %.2f ms to copy - 4 such experts: %d staged\n",
-                     lane_cpu1, lane_cpu_add, c1, add, lane_copy, lane_split(4));
+                     lane_costs.cpu1, lane_costs.cpu_add, c1, add, lane_costs.copy, ex::lane_stage(lane_costs, 4));
     }
 
-    // of m such experts (each in the pool), how many to stage: the fewest that bring max(CPU lane, copies) down by more
-    // than a tenth
-    // two links (DECODE_HELP): how many of m to stage when the copies split between d's link and the helper's
-    int lane_split2(int m) const {
-        if (lane_copy <= 0 || m <= 0) return 0;
-        const auto cpu = [&](int c) { return c > 0 ? lane_cpu1 + (c - 1) * lane_cpu_add : 0.0; };
-        int best = 0;
-        double bt = cpu(m);
-        for (int s = 1; s <= m; ++s) {
-            const double t = std::max(cpu(m - s), ((s + 1) / 2) * lane_copy + 0.1);   // (+0.1 ms: the helper's hand-offs)
-            if (t < bt * 0.9) {
-                bt = t;
-                best = s;
-            }
-        }
-        return best;
-    }
     int helper_of_any(const Dev& d) {   // (the card beside d on its NUMA node, whatever MM3_READ_HELP says)
         auto it = dhelper_cache.find(d.id);
         if (it != dhelper_cache.end()) return it->second;
@@ -1825,21 +1822,6 @@ struct Model::Impl {
         return best;
     }
     std::map<int, int> dhelper_cache;
-
-    int lane_split(int m) const {
-        if (lane_copy <= 0 || m <= 0) return 0;
-        const auto cpu = [&](int c) { return c > 0 ? lane_cpu1 + (c - 1) * lane_cpu_add : 0.0; };
-        int best = 0;
-        double bt = cpu(m);
-        for (int s = 1; s <= m; ++s) {
-            const double t = std::max(cpu(m - s), s * lane_copy);
-            if (t < bt * 0.9) {
-                bt = t;
-                best = s;
-            }
-        }
-        return best;
-    }
 
     void calibrate_lane() {
         if (!lane || !pool) return;
@@ -1926,32 +1908,30 @@ struct Model::Impl {
             if (t4 > c1) break;   // (four took longer than one: a consistent reading)
             ++disturbed;
         }
-        lane_copy = best_copy;
-        lane_cpu1 = best1;
-        lane_cpu_add = best_add;
+        lane_costs.copy = best_copy;
+        lane_costs.cpu1 = best1;
+        lane_costs.cpu_add = best_add;
         char b[260];
         std::snprintf(b, sizeof b, "CPU lane vs staging (measured): an expert %.2f ms on the CPU lane (+%.2f ms each more), "
-                      "%.2f ms to copy - 4 such experts: %d staged%s", lane_cpu1, lane_cpu_add, lane_copy, lane_split(4),
+                      "%.2f ms to copy - 4 such experts: %d staged%s", lane_costs.cpu1, lane_costs.cpu_add, lane_costs.copy,
+                      ex::lane_stage(lane_costs, 4),
                       disturbed == 0 ? "" : disturbed == 1 ? " (one disturbed reading measured again)"
                                                            : " (disturbed readings measured again)");
         info.push_back(b);
-        if (disturbed > 0 && lane_split(4) >= 4)
+        if (disturbed > 0 && ex::lane_stage(lane_costs, 4) >= 4)
             std::fprintf(stderr, "mm3: the CPU lane's timing at load stayed disturbed (the PC busy?): every expert outside "
                                  "VRAM is staged this session - restart when the PC is quiet, or MM3_LANE_SPLIT=0\n");
     }
 
-    // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads):
-    // the RAM left to the OS beside the pinned pool and KV streaming's host cache: SAGUARO_MM3_RAM_HEADROOM_GB, else a
-    // tenth of the RAM (4-16 GB); on AMD 16 GB - ROCm's pinned host memory is TTM pages the kernel swaps out under
-    // pressure (a 9 GB headroom on 91 GB with a third of the experts read from the files: swap-ins at ~400 MB/s, a 1K
-    // prompt not read in 4 minutes), and the experts read from the files need the page cache
+    // the RAM left to the OS beside the pinned pool and KV streaming's host cache: the shared reading
+    // (experts::headroom_bytes, ram_budget.hpp) over this engine's override (SAGUARO_MM3_RAM_HEADROOM_GB) and this
+    // PC's RAM - the AMD and the tenth-of-the-RAM reasoning is the shared function's
     static double ram_headroom() {
-        if (const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB")) return std::max(0.0, std::atof(h)) * (1u << 30);
+        const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB");
 #if defined(MAYA_USE_HIP)
-        return 16.0 * (1u << 30);
+        return ex::headroom_bytes(h != nullptr, h ? std::atof(h) : 0.0, os::ram_total(), true);
 #else
-        const double t = (double) os::ram_total();
-        return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (1u << 30))) * (1u << 30) : 8.0 * (1u << 30);
+        return ex::headroom_bytes(h != nullptr, h ? std::atof(h) : 0.0, os::ram_total(), false);
 #endif
     }
 
@@ -3309,6 +3289,7 @@ struct Model::Impl {
             for (size_t i = 0; i < moe_lis.size(); ++i)
                 for (int e = 0; e < g.n_exp; ++e) u.saved[i * g.n_exp + e] = (double) prof[moe_lis[i] * g.n_exp + e];
             res_ = std::make_unique<ex::Residency>(f, std::move(u));
+            seat_promotion();   // (mm3-promote-145 step 1: the promotion policy's options - the old rule's constants)
             seed_residency();
             size_t slots = 0;
             for (const auto& co : f.cards) slots += co.slots();
@@ -3394,7 +3375,12 @@ struct Model::Impl {
         int at = -1;
         for (int s = 0; s < d.n_slots; ++s)
             if (d.slot_owner[(size_t) s] == key) at = s;
-        if (at >= 0) score(key, true);   // (a promoted expert's use keeps it)
+        // (mm3-promote-145 step 1: a promoted expert's use keeps it - the residency's promotion heat, the old
+        //  score(key, true)'s place and frame)
+        if (at >= 0 && res_ != nullptr) {
+            const int pl = moe_of[(size_t) (&l - L.data())];
+            if (pl >= 0) res_->note_promotion(pl, e);
+        }
         if (at < 0) {
             for (int s = 0; s < d.n_slots; ++s)
                 if (!busy[(size_t) s] && d.slot_pend[(size_t) s] < 0 &&
@@ -3624,8 +3610,8 @@ struct Model::Impl {
         std::vector<int> cpu_of((size_t) g.n_exp, -1);
         std::vector<std::vector<int>> by_ptr_ent;
         std::vector<unsigned long long> by_ptr;
-        std::vector<char> stage_it((size_t) g.n_exp, 0);   // (lane_split's: distinct experts staged instead)
-        if (lane && lane_copy > 0) {
+        std::vector<char> stage_it((size_t) g.n_exp, 0);   // (lane_stage's: distinct experts staged instead)
+        if (lane && lane_costs.copy > 0) {
             std::vector<int> cand;
             for (int t = 0; t < T; ++t) {
                 // PLAN-turbo-live (review finding 4): the same filter the token path uses - a pick its request's
@@ -3640,7 +3626,7 @@ struct Model::Impl {
                         cand.push_back(x);
                 }
             }
-            const int s = std::min((int) cand.size(), std::min(lane_split((int) cand.size()), d.n_slots / 2));
+            const int s = std::min((int) cand.size(), std::min(ex::lane_stage(lane_costs, (int) cand.size()), d.n_slots / 2));
             for (int i = 0; i < s; ++i) stage_it[(size_t) cand[(size_t) i]] = 1;
         }
         for (int t = 0; t < T; ++t)
@@ -3732,19 +3718,6 @@ struct Model::Impl {
         return true;
     }
 
-    // a non-resident expert's use: its decayed score, now
-    float score(long long key, bool add) {
-        if (use_score.empty()) {
-            use_score.assign((size_t) g.n_layers * 1024, 0.0f);
-            use_last.assign(use_score.size(), 0);
-        }
-        float& sc = use_score[(size_t) key];
-        sc *= std::pow(kDecay, (float) (fwd - use_last[(size_t) key]));
-        use_last[(size_t) key] = fwd;
-        if (add) sc += 1.0f;
-        return sc;
-    }
-
     // the promotions' copies on the copy stream - at a forward's end: during it, each 20+ MB copy would hold up the
     // forward's own small copies behind it on the GPU's one host -> device engine (its plans, the CPU lane's parts)
     void issue_promotions(Dev& d) {
@@ -3814,7 +3787,8 @@ struct Model::Impl {
         if (d.n_pending == 0) return;
         const double tw = now();
         for (int s = 0; s < d.n_slots; ++s)
-            if (d.slot_pend[(size_t) s] >= 0 && fwd - d.slot_iss[(size_t) s] >= o.promote_lag &&
+            if (d.slot_pend[(size_t) s] >= 0 && res_ != nullptr &&
+                res_->promotion_mature(fwd, d.slot_iss[(size_t) s]) &&
                 cudaEventSynchronize(d.slot_ev[(size_t) s]) == cudaSuccess) {
                 d.slot_owner[(size_t) s] = d.slot_pend[(size_t) s];
                 d.slot_pend[(size_t) s] = -1;
@@ -3824,20 +3798,34 @@ struct Model::Impl {
         st.t_promo += now() - tw;
     }
 
+    // (mm3-promote-145 step 1: the promotion policy is the shared residency's - the decayed heat, the gain,
+    //  the pending cap and the lag are its options (seat_promotion), the same routing trace gives the same
+    //  promotions as the old rule did (residency_test's parity section).  The slot tables, the copies and
+    //  their events stay the engine's: the policy decides, it never moves a byte)
+    // a staging slot's owner's promotion heat (the residency's; the old rule's score(ok, false))
+    float slot_owner_heat(long long ok) {
+        const int pl = moe_of[(size_t) (ok / 1024)];
+        if (pl < 0) return -1.0f;   // (unreachable: a slot's owner is always a routed layer's expert)
+        return (float) res_->promotion_heat(pl, ok % 1024);
+    }
+
     // expert e of layer l ran on the CPU lane: when it keeps coming back, copied into a staging slot meanwhile (the
     // slot whose expert scores least, not used in this forward nor pending)
     void consider_promotion(const Layer& l, Dev& d, int e) {
+        if (res_ == nullptr) return;
+        const int pl = moe_of[(size_t) (&l - L.data())];
+        if (pl < 0) return;   // (unreachable: only a routed layer's experts reach here)
+        res_->note_promotion(pl, e);   // (the old score(key, true): this use counts, decayed - before any refusal)
+        if (!o.promote || l.host_blob.empty() || l.host_blob[(size_t) e] == nullptr || d.n_slots == 0) return;
+        if (!res_->want_promotion(pl, e, d.n_pending)) return;
         const long long key = (long long) (&l - L.data()) * 1024 + e;
-        const float sc = score(key, true);
-        if (!o.promote || l.host_blob.empty() || l.host_blob[(size_t) e] == nullptr || sc < kPromote ||
-            d.n_pending >= kMaxPending || d.n_slots == 0)
-            return;
+        const float sc = (float) res_->promotion_heat(pl, e);
         int best = -1;
         float bs = sc;
         for (int s = 0; s < d.n_slots; ++s) {
             if (d.slot_pend[(size_t) s] >= 0 || d.slot_used[(size_t) s] == fwd) continue;
             const long long ok = d.slot_owner[(size_t) s];
-            const float os = ok < 0 ? -1.0f : score(ok, false);
+            const float os = ok < 0 ? -1.0f : slot_owner_heat(ok);
             if (os < bs) {
                 bs = os;
                 best = s;
@@ -4035,11 +4023,11 @@ struct Model::Impl {
         float* pw = (float*) (d.plan_h + 8);
         std::vector<CpuExpert> cpu;
         std::vector<int> from_files, from_slot;   // (file_evict: the CPU lane's experts from the files, their cpu index)
-        // (of the experts the CPU lane would take, lane_split's - ones in the pinned pool - to staging slots instead)
+        // (of the experts the CPU lane would take, lane_stage's - ones in the pinned pool - to staging slots instead)
         int to_stage = 0, to_help = 0;
         // SAGUARO_MM3_DECODE_HELP=1: the card beside d (its NUMA node) stages and computes some of them over its own link
         Dev* hd = nullptr;
-        if (lane && lane_copy > 0) {
+        if (lane && lane_costs.copy > 0) {
             int cand = 0;
             for (int i = 0; i < g.k_exp; ++i)
                 cand += w[i] >= 0.0f && tskip != 2 && on_cpu(l, d, top[i]) && pooled(l, top[i]);
@@ -4050,11 +4038,11 @@ struct Model::Impl {
             const int hi = dh_on && cand >= 2 ? helper_of_any(d) : -1;
             if (hi >= 0 && D[(size_t) hi].slot_bytes >= l.blob) {
                 hd = &D[(size_t) hi];
-                const int s2 = lane_split2(cand);   // (two links: the copies split between them)
+                const int s2 = ex::lane_stage(lane_costs, cand, 2, 0.1);   // (two links: the copies split between them, the helper's hand-offs 0.1 ms)
                 to_help = s2 / 2;
                 to_stage = s2 - to_help;
             } else {
-                to_stage = lane_split(cand);
+                to_stage = ex::lane_stage(lane_costs, cand);
             }
         }
         int help_e[8], help_n = 0;
@@ -4148,7 +4136,7 @@ struct Model::Impl {
                 st.t_lane += dt;
                 flag = 1;
                 st.cpu_experts += (long) cpu.size();
-                if (lane_copy > 0) lane_retime((int) cpu.size(), 1e3 * dt);
+                if (lane_costs.copy > 0) lane_retime((int) cpu.size(), 1e3 * dt);
             }
             if (help_n > 0) {   // (the helper's experts' sum joins the CPU lane's part)
                 if (cpu.empty()) std::memset(part, 0, (size_t) g.dim * 4);
@@ -4744,6 +4732,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(d0.h, d0.emb_h, (size_t) R * g.dim * 4, cudaMemcpyHostToDevice, d0.s));
         }
         ++fwd;
+        if (res_ != nullptr) res_->note_forward();   // (mm3-promote-145: the promotion heat's frame - the old score's fwd)
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
             refresh_slots(d);
@@ -4847,6 +4836,7 @@ struct Model::Impl {
 
     bool chunk_(const int* ids, int T, int pos0, int want, float* logits, bool logits_dev, std::string& err) {
         ++fwd;
+        if (res_ != nullptr) res_->note_forward();   // (mm3-promote-145: the promotion heat's frame - the old score's fwd)
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
             refresh_slots(d);

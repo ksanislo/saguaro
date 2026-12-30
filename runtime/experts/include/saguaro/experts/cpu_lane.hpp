@@ -39,6 +39,35 @@ struct LaneShare {
 bool plan_layer(const int32_t* ids, int64_t n_tok, int64_t k, int64_t n_expert, const std::function<int32_t(int32_t)>& slot_of,
                 const std::function<bool(int32_t)>& can_upload, const LaneShare& share, LayerPlan& out);
 
+/// The measured times of one PC's CPU lane and staging copy (ms) - the CPU / staging split's inputs, timed at the
+/// load (an expert's copy from the pinned pool, the CPU lane's time for one expert and for four) and revised in
+/// decode where the start-up's do not hold: `cpu1` an expert on the CPU lane, `cpu_add` each more in the same call,
+/// `copy` an expert's copy into a staging slot.  `copy` 0: not measured - no split.
+struct LaneCosts {
+    double cpu1 = 0, cpu_add = 0, copy = 0;
+    /// The CPU lane's time for c of the layer's experts (0: none of them on the lane).
+    double cpu(int c) const { return c > 0 ? cpu1 + (c - 1) * cpu_add : 0.0; }
+};
+
+/// How many of the m experts the CPU lane would take go to the staging slots instead: the fewest that bring
+/// max(CPU lane, copies) down by more than a tenth.  `links` 1: this card's link alone, the copies running s at a
+/// time; 2: this card's and the helper's, the copies split between them - (s + 1) / 2 on this card's - and the
+/// helper's hand-offs costing `handoff` ms.  0: every expert on the CPU lane (not measured, or none to stage).
+inline int lane_stage(const LaneCosts& k, int m, int links = 1, double handoff = 0.0) {
+    if (k.copy <= 0 || m <= 0) return 0;
+    int best = 0;
+    double bt = k.cpu(m);
+    for (int s = 1; s <= m; ++s) {
+        const double cp = links > 1 ? ((s + 1) / 2) * k.copy + handoff : s * k.copy;
+        const double t = std::max(k.cpu(m - s), cp);
+        if (t < bt * 0.9) {
+            bt = t;
+            best = s;
+        }
+    }
+    return best;
+}
+
 /// `jobs` experts of `rows` rows each, cut into tasks for the threads of one or two NUMA nodes.  A node's threads take
 /// the same share of every expert's rows (the pages with those rows are on that node), and each node's rows are cut
 /// into about three tasks a thread.  Boundaries are multiples of `unit` rows (what a kernel computes together).

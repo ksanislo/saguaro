@@ -38,4 +38,19 @@ inline uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uin
     return room > margin ? room - margin : 0;
 }
 
+/// The headroom a load leaves the OS beside the engine's pinned host memory and the KV streaming's host cache
+/// (bytes): `override_gb` the caller's own setting when it is given (`override_given` - its SAGUARO_<FAMILY>_
+/// RAM_HEADROOM_GB figure, clamped never negative, as the old programs clamped it), else on AMD (`amd`) 16 GB
+/// whole - ROCm's pinned host memory is TTM pages the kernel swaps out under pressure (a 9 GB headroom on 91 GB
+/// with a third of the experts read from the files: swap-ins at ~400 MB/s, a 1K prompt not read in 4 minutes), and
+/// the experts read from the files need the page cache - else a tenth of the machine's RAM (`ram_total`) kept
+/// between 4 and 16 GB, 8 GB when the total is not known.
+inline double headroom_bytes(bool override_given, double override_gb, uint64_t ram_total, bool amd) {
+    if (override_given) return std::max(0.0, override_gb) * (double) (1u << 30);
+    if (amd) return 16.0 * (double) (1u << 30);
+    const double t = (double) ram_total;
+    return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (double) (1u << 30))) * (double) (1u << 30)
+                 : 8.0 * (double) (1u << 30);
+}
+
 }  // namespace saguaro::experts

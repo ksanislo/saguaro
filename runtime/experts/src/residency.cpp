@@ -400,6 +400,54 @@ uint64_t Residency::vram_bytes(int card) const {
 
 uint64_t Residency::ram_bytes() const { return ram_used_; }
 
+// ---- the promotion policy (PLAN-mm3-promote-145 step 1) --------------------------------------------
+// The old rule's arithmetic like for like (mm3_model.cu's score / consider_promotion, deleted with
+// this step): a float heat per pair, decayed by pow(decay, forwards since its last use) at the read,
+// one added per counted use, the gain compared as that float.  The policy decides; the engine's slots,
+// copies and events stay its own.
+
+void Residency::note_forward() { ++promo_.fwd; }
+
+namespace {
+// One pair's heat decayed to the current forward (the old score's first lines); the pair's slot in
+// promo_ is ensured first.
+float decay_to(std::vector<float>& heat, std::vector<int64_t>& last, int64_t k, int64_t fwd, double decay) {
+    if (heat.empty()) {
+        heat.assign((size_t) last.size(), 0.0f);
+    }
+    float& h = heat[(size_t) k];
+    h *= std::pow((float) decay, (float) (fwd - last[(size_t) k]));
+    last[(size_t) k] = fwd;
+    return h;
+}
+}  // namespace
+
+void Residency::note_promotion(int64_t l, int64_t e) {
+    if (l < 0 || l >= facts_.geo.n_layers || e < 0 || e >= facts_.geo.n_expert) return;
+    if (promo_.last.empty()) promo_.last.assign((size_t) facts_.geo.n(), 0);
+    const int64_t k = l * facts_.geo.n_expert + e;
+    const float h = decay_to(promo_.heat, promo_.last, k, promo_.fwd, decay);
+    promo_.heat[(size_t) k] = h + 1.0f;
+}
+
+double Residency::promotion_heat(int64_t l, int64_t e) {
+    if (l < 0 || l >= facts_.geo.n_layers || e < 0 || e >= facts_.geo.n_expert) return 0.0;
+    if (promo_.last.empty()) promo_.last.assign((size_t) facts_.geo.n(), 0);
+    const int64_t k = l * facts_.geo.n_expert + e;
+    return decay_to(promo_.heat, promo_.last, k, promo_.fwd, decay);
+}
+
+bool Residency::want_promotion(int64_t l, int64_t e, int pending) {
+    if (promote_gain <= 0.0 || max_pending <= 0) return false;   // off: nothing is approved
+    if (l < 0 || l >= facts_.geo.n_layers || e < 0 || e >= facts_.geo.n_expert) return false;
+    if (pending >= max_pending) return false;
+    if (promo_.last.empty()) promo_.last.assign((size_t) facts_.geo.n(), 0);
+    const float gain = (float) promote_gain;   // the old rule compared its float heat against its float gain
+    return decay_to(promo_.heat, promo_.last, l * facts_.geo.n_expert + e, promo_.fwd, decay) >= gain;
+}
+
+void Residency::restore_promotion(const PromotionState& s) { promo_ = s; }
+
 // ---- the engines' profile file formats (the plan's rule 5) ------------------------------------------
 
 bool read_strp_profile(const std::string& path, int64_t n_layers, int64_t n_expert,

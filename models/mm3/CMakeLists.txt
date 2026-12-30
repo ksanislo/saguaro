@@ -24,6 +24,13 @@ if(MAYA_BUILD_TESTS)
   #  Mover on the engine's slot tables; a CPU build has no mm3_engine, so the test links the policy directly)
   target_link_libraries(mm3_spec_test PRIVATE mm3_model Threads::Threads maya_warnings saguaro_experts_residency)
   add_test(NAME mm3_spec_test COMMAND mm3_spec_test)
+  # (mm3-promote-145 step 2: the lane's split and the load's headroom - the shared rules (runtime/experts'
+  # cpu_lane.hpp's lane_stage over LaneCosts, ram_budget.hpp's headroom_bytes) against the engine's old ones, the
+  # same timings give the same split at 1, 2 and 4 cards and on 2 NUMA nodes; pure host, no engine, no card - the
+  # root's mm3 lane tests sit behind the GPU guard, this one rides the CPU build like mm3_spec_test does)
+  add_executable(mm3_lane_split_test ${PROJECT_SOURCE_DIR}/tests/mm3_lane_split_test.cpp)
+  target_include_directories(mm3_lane_split_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/experts/include)
+  add_test(NAME mm3_lane_split_test COMMAND mm3_lane_split_test)
   # (mm3-stages-144 unit 6) StagesDrive over a fake pipe, on CPU: the host's lanes over the engine's pipe_tick and a
   # read beside the steps - no engine, no card (the header is plain data and std::function, so the test links neither)
   add_executable(mm3_stages_test tests/mm3_stages_test.cpp)

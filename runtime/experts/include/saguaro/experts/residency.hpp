@@ -264,6 +264,55 @@ public:
     // decision moves; the engine whose rule carries a margin sets it (hy4 sets it from its own setting).
     double swap_margin = 0.0;
 
+    // ---- the promotion policy (PLAN-mm3-promote-145 step 1: mm3's staging-slot rule, shared once) ----
+    // An expert the engine keeps computing off a card is promoted - copied into a slot - while its
+    // decayed heat passes `promote_gain` and the engine has fewer than `max_pending` promotions under
+    // way; a promotion's slot is its own `promote_lag` forwards after its copy began.  The heat is the
+    // engine's to feed: every use that counts (a routed pair computed off a card, a promoted slot's
+    // hit) goes through note_promotion, and it decays by `decay` a forward the engine marks with
+    // note_forward.  The slots, the copies and their events stay the engine's - the policy decides, it
+    // never moves a byte.  OFF until the caller sets it (the other families set nothing and are
+    // unchanged, their tests pin it): `decay` 1.0 ages no heat and `promote_gain` 0 or less approves
+    // nothing.  The arithmetic is the old rule's like for like (mm3_model.cu's score /
+    // consider_promotion): the heat is float, decayed by pow(decay, forwards since the last use), the
+    // gain compared as that float - the same trace gives the same promotions.
+    double decay = 1.0;          ///< the promotion heat's factor per forward (mm3's 0.95)
+    double promote_gain = 0.0;   ///< the heat a pair's uses must pass for its promotion (mm3's 1.8)
+    int max_pending = 0;         ///< promotions under way at once (mm3's 4)
+    int promote_lag = 0;         ///< forwards from a copy's beginning to its slot's ownership
+
+    // One forward has passed (the engine marks it where it counts its own forwards): from here a
+    // pair's heat reads decayed by `decay` for every forward since its last use - decay^n exactly,
+    // read at the heat (the old rule's lazy per-key decay), so a trace gives the same heats run to run.
+    void note_forward();
+
+    // A use that feeds the promotion heat (a routed pair the engine computed off a card, a promoted
+    // slot's hit): its heat gains one, decayed to this forward.
+    void note_promotion(int64_t l, int64_t e);
+
+    // The pair's promotion heat now - decayed to this forward, nothing added.  The candidate's own
+    // approval figure, and the engine's scoring of its slots' owners: the eviction takes the least.
+    double promotion_heat(int64_t l, int64_t e);
+
+    // The approval: the pair's heat (this forward's note_promotion included) passes `promote_gain`,
+    // and the engine's promotions under way (`pending`: its slots' own count - one per card's slots,
+    // the policy never counts them twice) are fewer than `max_pending`.  An out-of-range pair: false.
+    bool want_promotion(int64_t l, int64_t e, int pending);
+
+    // The lag: a promotion whose copy began `begun` forwards ago (the engine's forward counter's
+    // frame, as its issue site records) is its slot's own once `promote_lag` forwards have passed.
+    bool promotion_mature(int64_t now, int64_t begun) const { return now - begun >= promote_lag; }
+
+    // The promotion policy's state apart from the table (the heats, their forwards): an engine that
+    // rebuilds the policy from what stands carries it over - the run's heats are not the placement's.
+    struct PromotionState {
+        std::vector<float> heat;
+        std::vector<int64_t> last;
+        int64_t fwd = 0;
+    };
+    const PromotionState& promotion_state() const { return promo_; }
+    void restore_promotion(const PromotionState& s);
+
 private:
     struct Resv {  // one pair's reservation: `partner`'s room held for `owner`'s layers' experts
         int owner = -1, partner = -1;
@@ -293,6 +342,7 @@ private:
     std::vector<std::vector<std::pair<int32_t, int32_t>>> given_;  // per card index: given, not yet back
     uint64_t ram_used_ = 0;
     Stats st_;
+    PromotionState promo_;   // the promotion policy's state (the heat, its forwards)
 };
 
 // ---- the engines' profile file formats, read as they are (the plan's rule 5) ------------------------
