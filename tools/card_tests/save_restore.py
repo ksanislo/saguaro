@@ -40,6 +40,8 @@ TURN2 = "Now in five words."
 
 READBACK_RE = re.compile(r"read back a saved conversation of (\d+) tokens in ([\d.]+) s")
 QFN_READ_RE = re.compile(r"sessions: (?:reading .*? back from disk|switched to .*? from disk)")
+HOST_READ_RE = re.compile(r"conv: a chat of (\d+) tokens read back from its file")   # (the model host)
+HOST_SAVE_RE = re.compile(r"conv: a chat of \d+ tokens saved: [^,]*")
 QFN_SAVE_RE = re.compile(r"sessions: saved .*?(?: to disk| after its turn)")
 # the answers are 48 tokens: a thinking model would spend them all on its reasoning (content '', finish length -
 # the b10 G4 run on mortar's Qwen4), so both turns ask with the thinking off; the check is the save, not the answer
@@ -54,10 +56,10 @@ def readback_evidence(engine_log: str, serve_log: str) -> dict:
     """The save and the read-back as the logs say them (recorded snippets are what the CPU test feeds this)."""
     out = {"read_line": None, "save_line": None, "gate_line": None}
     for log in (engine_log, serve_log):
-        m = list(READBACK_RE.finditer(log)) or list(QFN_READ_RE.finditer(log))
+        m = list(READBACK_RE.finditer(log)) or list(QFN_READ_RE.finditer(log)) or list(HOST_READ_RE.finditer(log))
         if m and out["read_line"] is None:
             out["read_line"] = m[-1].group(0)
-        m = list(QFN_SAVE_RE.finditer(log))
+        m = list(QFN_SAVE_RE.finditer(log)) or list(HOST_SAVE_RE.finditer(log))
         if m and out["save_line"] is None:
             out["save_line"] = m[-1].group(0)
         if out["gate_line"] is None:
