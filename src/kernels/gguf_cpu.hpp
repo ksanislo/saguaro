@@ -1,4 +1,4 @@
-// src/ds4/ds4_gguf_cpu.hpp - a GGUF's MXFP4 experts on the CPU lane of maya-ds4 (the format: ds4_gguf.cuh).  The
+// src/kernels/gguf_cpu.hpp - a GGUF's MXFP4 experts on the CPU lane of maya-ds4 (the format: ds4_gguf.cuh).  The
 // weights are read where they lie (the GGUF file's mapping), each block decoded once for all the activations of a
 // call (mx_rows: int8 dots, the CPU's best vector tier at run time; a scalar loop otherwise).
 #pragma once
@@ -16,9 +16,9 @@ constexpr int kMxCpuMaxN = 8;   // activations a call
 /// (k % 32 == 0) as MXFP4 blocks, rb bytes apart.  (F32 activations: the tests' and the benchmark's old path.)
 void mx_cpu_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const float* const* x, int n, float* const* y);
 
-/// A GGUF's low-bit experts (ds4_iq.cuh's types) on the CPU lane - ggml-cpu's arithmetic through the GLM CPU lane's
+/// A GGUF's low-bit experts (iq.cuh's types) on the CPU lane - ggml-cpu's arithmetic through the GLM CPU lane's
 /// native experts (maya::kernels::cpu::native_*: its AVX-512 / AVX2 multi-token rows where they are ggml's bit for bit,
-/// ggml's dots otherwise; ds4_iq_cpu.cpp): an activation quantized once to the weight type's vec_dot_type (Q8_K: an F32
+/// ggml's dots otherwise; iq_cpu.cpp): an activation quantized once to the weight type's vec_dot_type (Q8_K: an F32
 /// scale per 256 values - the device takes one per 32, so the two sides agree to that rounding), each row one dot.
 struct IqCpu {
     int tg = 0, td = 0, n_embd = 0, n_ff = 0;
@@ -52,13 +52,13 @@ void iq_cpu_rows(int type, const uint8_t* w, size_t rb, int k, const void* const
 /// The CPU lane's MXFP4 rows in the device's arithmetic (ds4_gguf.cu's mx_dot): the activations rounded to int8 per 32
 /// values as the device rounds them (q8_round's q and scale), each block's products summed exactly in integers, then
 /// times (weight scale x activation scale) into F32 sums - the same numbers as the device up to the order of the
-/// blocks' sums.  The vector tiers (ds4_mx_kern.inc): AVX2 vpmaddubsw, AVX-VNNI and AVX-512 (VNNI) vpdpbusd, AVX1
+/// blocks' sums.  The vector tiers (mx_kern.inc): AVX2 vpmaddubsw, AVX-VNNI and AVX-512 (VNNI) vpdpbusd, AVX1
 /// (no AVX2: 128-bit pmaddubsw, the FMA emulated exactly in double); the CPU's
 /// fastest is taken at run time (DS4_MX_TIER=<name> picks another one it runs).  Every tier, the scalar one included,
 /// sums in the same order: they give the same bits, so the choice never changes an answer.
 enum MxTier { kMxScalar = 0, kMxAvx2, kMxAvxVnni, kMxAvx512, kMxAvx512Vnni, kMxAvx1, kMxTiers };
 /// Bytes of an activation of k values (k % 32 == 0) for mx_rows: the int8 values in quads of blocks, then a scale and
-/// an offset correction a block in groups of 8 (ds4_mx_kern.inc) - 1.25 k for k % 256 == 0.
+/// an offset correction a block in groups of 8 (mx_kern.inc) - 1.25 k for k % 256 == 0.
 inline size_t mx_act_bytes(int k) {
     const size_t nb = (size_t) k / 32;
     return 128 * ((nb + 3) / 4) + 64 * ((nb + 7) / 8);
@@ -75,15 +75,30 @@ void mx_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* con
 /// The same with tier t (the scalar one when the CPU does not run t, or k % 256 != 0); pf: bytes prefetched ahead.
 void mx_rows_tier(int t, const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, int n,
                   float* const* y, int pf = 0);
-int mx_tier();                   // the tier mx_rows takes (measured on first use: the fastest a core, ds4_gguf_cpu.cpp)
+int mx_tier();                   // the tier mx_rows takes (measured on first use: the fastest a core, gguf_cpu.cpp)
 const char* mx_tier_report();    // the measurement behind it (each candidate's time), or how it was picked
 bool mx_tier_ok(int t);          // this CPU runs tier t
 const char* mx_tier_name(int t);
 /// Whether the rows of `type` are ds4's own here (IQ3_XXS / IQ3_S on AVX2 / AVX-512 VBMI, IQ2_XS / IQ1_M on AVX-512
-/// without VBMI - ds4_iq512_kern.inc, DS4_IQ512; IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ1_S / Q2_K on AVX without AVX2 -
+/// without VBMI - iq512_kern.inc, DS4_IQ512; IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ1_S / Q2_K on AVX without AVX2 -
 /// iq_avx1_kern.inc: ggml-cpu's numbers bit for bit, checked against its dot on first use;
 /// DS4_IQ_OWN=0 turns them off) rather than ggml's / the GLM lane's.
 bool iq_cpu_own_rows(int type);
+/// IQ2_XXS experts re-coded at 4 bits a weight (saguaro-hy4's CPU lane keeps its hottest experts so in spare RAM): the
+/// same integer sums and float steps as ggml-cpu's dot, bit for bit, from a nibble mask and a byte shuffle instead of
+/// the grid's index and table work.  q4x_ok: this CPU runs them and they give ggml's bits (checked once; DS4_IQ_Q4X=0
+/// never); q4x_row_bytes: a row of n values; q4x_convert: rows of IQ2_XXS (src_row bytes apart) into the form;
+/// q4x_gate_up / q4x_down: iq_cpu_gate_up / iq_cpu_down on rows of the form (the same epilogue).
+bool iq_cpu_q4x_ok(int type);
+size_t iq_cpu_q4x_row_bytes(int n);
+void iq_cpu_q4x_convert(const uint8_t* src, size_t src_row, int rows, int n, uint8_t* dst);
+void iq_cpu_q4x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                        float* const* ff, int r0, int r1, float limit);
+void iq_cpu_q4x_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0,
+                     int r1);
+/// The length of the rows the lane will run (its experts' inputs), before its first call: the choice between this
+/// CPU's row forms (own()) is timed on rows of it - the first one said is kept
+void iq_cpu_row_hint(int n);
 /// Load-time preparation of the same guarded one/multi CPU row selection/parity checks.
 void iq_cpu_prepare_rows(int type);
 /// IQ1_S's own multi-token rows (the same bits as ggml-cpu's dot): allowed by default; the engine turns them off where

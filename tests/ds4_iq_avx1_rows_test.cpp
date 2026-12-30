@@ -188,7 +188,7 @@ void bench(int type, int nt, RowsFn fn = nullptr, const char* name = nullptr) {
                 gg::iq_cpu_own_rows(type) ? "on" : "off");
 }
 
-// AVX with the OS saving the YMM state, without AVX2 (the rows' own check: ds4_iq_cpu.cpp's iq_isa, avx1)
+// AVX with the OS saving the YMM state, without AVX2 (the rows' own check: iq_cpu.cpp's iq_isa, avx1)
 bool cpu_avx1() {
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     __builtin_cpu_init();

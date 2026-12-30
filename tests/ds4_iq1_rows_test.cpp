@@ -1,4 +1,4 @@
-// tests/ds4_iq1_rows_test.cpp - the CPU lane's IQ1_S rows (src/ds4/ds4_iq_cpu.cpp: iq_cpu_gate_up / iq_cpu_down, as
+// tests/ds4_iq1_rows_test.cpp - the CPU lane's IQ1_S rows (src/kernels/iq_cpu.cpp: iq_cpu_gate_up / iq_cpu_down, as
 // the engine calls them) against ggml-cpu's own dot, bit for bit: every row of random IQ1_S experts (any bit pattern is
 // a valid block: 11-bit grid indices, a 3-bit scale and the delta's sign), DeepSeek-V4.1-Flash's geometry and a smaller
 // one, 1 to 16 tokens a call, whole matrices and row ranges that start mid-way.  No GPU.

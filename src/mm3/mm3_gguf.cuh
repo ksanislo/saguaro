@@ -1,6 +1,6 @@
 // src/mm3/mm3_gguf.cuh - maya-mm3's GGUF weights on the device (MiniMax-M3.1-Flash's Maya quants, tools/mm3/pack_gguf.py):
 // the dense matrices in ggml's block types (Q4_K, Q5_K, Q6_K, Q8_0 ...) and the routed experts in its low-bit ones (IQ1_S,
-// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS ...), run by maya-ds4's kernels (src/ds4/ds4_iq.cuh) with MiniMax's swigluoai.
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS ...), run by the shared kernels (src/kernels/iq.cuh) with MiniMax's swigluoai.
 //
 // They stand in for the EXL3 matrices behind the same interface (mm3_exl3.hpp: an x3::Mat / x3::ExpertLayout with fmt
 // kFmtGG; mm3_exl3.cu's entry points hand them here), so the engine's paths - the token, a verify window, the chunked
@@ -57,7 +57,7 @@ void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int 
 /// cuBLAS handle): allocated here at the load, so the plan counts it.  scratch_bytes() (mm3_gguf_host.hpp): what prepare() takes a stream.
 bool prepare(cudaStream_t s);
 /// The prompt path's dense GEMMs (gemm_rows with beta 0): 0 the BLAS (cuBLAS / hipBLAS's FP16 GEMM), 1 hipBLASLt with
-/// each shape's fastest kernel measured on this GPU at its first product (src/ds4/ds4_lt; the picks kept in
+/// each shape's fastest kernel measured on this GPU at its first product (src/kernels/lt; the picks kept in
 /// set_lt_store's file) - an AMD build with hipBLASLt only, else the BLAS.  The prefill calibration chooses.
 void set_gemm(int backend);
 int gemm_backend();

@@ -1,5 +1,5 @@
 // src/hy4/hy4_kernels.cuh - saguaro-hy4's own kernels (hy4_kernels.cu): what Hy4-flash adds to the GGUF matrices that
-// src/ds4/ds4_iq runs.  Every activation is F32 [rows][width] unless said otherwise; a "window" is T tokens of one
+// src/kernels/iq runs.  Every activation is F32 [rows][width] unless said otherwise; a "window" is T tokens of one
 // sequence at positions pos[0..T-1] (consecutive), T <= kMaxWin on the token path, any T on the prompt path.
 #pragma once
 

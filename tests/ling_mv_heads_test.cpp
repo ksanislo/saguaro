@@ -30,7 +30,7 @@ namespace iq = maya::ds4::gguf::iq;
 namespace {
 
 // one mv_heads call's shape: the four strides as the engine passes them, plus what one job writes -
-// y[c * ycs + row] for c < ncol, row < n, off the head's own y (src/ds4/ds4_iq.cu:1414)
+// y[c * ycs + row] for c < ncol, row < n, off the head's own y (src/kernels/iq.cu's mv_heads_kernel)
 struct Shape {
     const char* what;
     int H;

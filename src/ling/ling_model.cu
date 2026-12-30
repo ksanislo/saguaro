@@ -18,7 +18,7 @@
 #include "saguaro/platform/give_back.hpp"
 #include "saguaro/platform/cpu_relax.hpp"
 #include "saguaro/mem/host_book.hpp"
-#include "ds4_iq.cuh"
+#include "../kernels/iq.cuh"
 #include "hy4_kernels.cuh"
 #include "saguaro/program/prompt_chunks.hpp"
 #include "saguaro/kernels/glm_batch.hpp"

@@ -1,5 +1,5 @@
 // tests/ling_mixed_gu_test.cu - maya-ling's routed experts whose gate and up are of different types (Maya-M / Maya-L
-// give a few layers a larger up), on the shared src/ds4/ds4_iq.cu built as maya-ling builds it (MAYA_LING_SWIGLU: the
+// give a few layers a larger up), on the shared src/kernels/iq.cu built as maya-ling builds it (MAYA_LING_SWIGLU: the
 // post-SiLU clamp, a negative limit), random blocks, no model:
 //   * the token path (iq::gate_up, a plan of experts) and the window path (groups of entries): h against a double
 //     reference on ggml's own dequantized rows and the int8 inputs, the clamp off, Ling's post-SiLU clamp, DeepSeek's;
@@ -146,7 +146,7 @@ std::vector<float> q8_round(const float* x, int k) {   // (the light sets' round
     }
     return v;
 }
-// the activation maya-ling's kernels apply (ds4_iq.cu's swiglu under MAYA_LING_SWIGLU), in double
+// the activation maya-ling's kernels apply (iq.cu's swiglu under MAYA_LING_SWIGLU), in double
 double act_ref(double g, double u, double lim) {
     if (lim > 0) {
         g = std::min(g, lim);

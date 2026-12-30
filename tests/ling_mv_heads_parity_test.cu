@@ -1,5 +1,5 @@
-// tests/ling_mv_heads_parity_test.cu - iq::mv_heads as saguaro-ling links it (src/ling/ling_ds4_compat.cu on
-// src/ds4/ds4_iq.cu's mv()) against the same H jobs built by hand the way the callers' reference form does -
+// tests/ling_mv_heads_parity_test.cu - iq::mv_heads as saguaro-ling links it (the shared src/kernels/iq.cu's
+// mv_heads_kernel family) against the same H jobs built by hand the way the callers' reference form does -
 // hy4_model.cu:5545-5558, where `j.y = y + (size_t) h * ldyh` sits two lines under the mv_heads call the tree keeps
 // bit-equal to it (:5543) - and handed to mv() 64 at a time (:5560).  Random weights, no model:
 //   * mv_heads' y bit for bit the hand-built jobs' y, for head counts across mv()'s own kMaxJobs (8) and past the 64
@@ -12,7 +12,7 @@
 // `scratch/<cfg>/ling_mv_heads_parity_test` on a box with an NVIDIA device.  The card-free half of the same contract
 // is tests/ling_mv_heads_test.cpp.
 // ling_mv_heads_parity_test
-#include "../src/ling/ds4_iq.cuh"
+#include "../src/kernels/iq.cuh"
 
 #include <cuda_fp16.h>
 

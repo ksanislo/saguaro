@@ -4,7 +4,7 @@
 //
 // The units are the kernel's own pointer arithmetic, member by member - mv_heads_kernel does
 // b.w += blockIdx.y * w_st; b.xq += blockIdx.y * xq_st; b.xd += blockIdx.y * xd_st; b.y += blockIdx.y * y_st
-// (v1.1.84:src/ds4/ds4_iq.cu:1551-1554, this tree's copy of that kernel src/hy4/ds4/ds4_iq.cu:1357-1360), so each
+// (v1.1.84:src/ds4/ds4_iq.cu:1551-1554; this tree's copy: src/kernels/iq.cu's mv_heads_kernel), so each
 // stride counts what its member points at: w_stride and xq_stride in **bytes** (a uint8_t row, an int8_t row),
 // xd_stride and y_stride in **float elements** (the F32 scales, the F32 output).  The calls the engine makes pass them
 // that way (src/ling/ling_model.cu:2127 / :2142 the k_b / v_b decode, :4108 / :4130 the window pair, with y_stride the

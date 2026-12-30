@@ -56,7 +56,7 @@ inline size_t scratch_bytes(const Geo& g, const Engram& eg, const ScratchIn& in)
     return f * 4 + f16 * 2 + ints * 4 + att * 6 + kScrSub * in.dense_max * 4 + deq * g.kv_row() * 2 + (96u << 20);
 }
 
-// What a load without a warm-up still allocates on the card at its first request: the light sets' rows (ds4_iq.cu
+// What a load without a warm-up still allocates on the card at its first request: the light sets' rows (iq.cu
 // light_buf: 512 experts x 16 rows of 8192 int8 and their float twins, for the one stream that runs sets), the
 // hyper-connections' sums (hy4_kernels.cu hc_part_buf, hc_wsum_buf, hc_cnt_buf, rms_wsum_buf), the staging's second map.
 // AMD: the engine's own charge there (plan()'s hip_later).  cuBLAS's workspace is not measured: Options::reserve_gb's.

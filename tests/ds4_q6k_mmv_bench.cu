@@ -1,4 +1,4 @@
-// tests/ds4_q6k_mmv_bench.cu - the tuned dense Q6_K mat-vec (SAGUARO_DS4_Q6K_MMV, ds4_iq.cu's q6k_mmv_kernel) against
+// tests/ds4_q6k_mmv_bench.cu - the tuned dense Q6_K mat-vec (SAGUARO_DS4_Q6K_MMV, iq.cu's q6k_mmv_kernel) against
 // the generic low-bit GEMV on the device, at the DS4 pack's dense shapes: the outputs bit for bit (the CPU test pins
 // the arithmetic; this pins the kernel as compiled - the sm_75 and sm_61 codegen included), then each arm's time,
 // interleaved and order-rotated like the other benches here.  Needs a GPU, no model; it is the manager's card check

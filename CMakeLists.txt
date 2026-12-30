@@ -1927,21 +1927,22 @@ int main() {
       set_source_files_properties(src/kernels/lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
       target_link_libraries(mm3_engine PUBLIC roc::hipblaslt)
     endif()
-    # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4) on the ggml block-type kernels
-    # and CPU rows of src/hy4/ds4 (upstream Maya v1.1.72's src/ds4/ds4_iq* + our AVX1 rows; the other engines keep
-    # src/ds4's) and saguaro-mm3's OS helpers
+    # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4) on the shared quant kernels
+    # (src/kernels: the v1.1.72 copy's minimum/maximum rounding forms behind DS4_IQ_MIN_FORMS, merged in - the other
+    # engines compile the same files without the flag) and saguaro-mm3's OS helpers
     if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-      set(_hy4_iq_sources src/hy4/ds4/ds4_iq.cu src/hy4/ds4/ds4_lt.cu)
-      set(_hy4_iq_cpu_sources src/hy4/ds4/ds4_iq_cpu.cpp src/hy4/ds4/ds4_gguf_cpu.cpp)
+      set(_hy4_iq_sources src/kernels/iq.cu src/kernels/lt.cu)
+      set(_hy4_iq_cpu_sources src/kernels/iq_cpu.cpp src/kernels/gguf_cpu.cpp)
       add_executable(maya-hy4 src/hy4/hy4_main.cpp src/hy4/hy4_model.cu src/hy4/hy4_vision.cu src/hy4/hy4_kernels.cu
                               src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp ${_hy4_iq_sources} ${_hy4_iq_cpu_sources})
       set_target_properties(maya-hy4 PROPERTIES OUTPUT_NAME saguaro-hy4)   # the program's name (the target keeps its old one)
       if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
-        set_source_files_properties(src/hy4/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
+        set_source_files_properties(src/kernels/lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
         target_link_libraries(maya-hy4 PRIVATE roc::hipblaslt)
       endif()
-      # (src/hy4/ds4 before src/ds4: the copies' own headers first, the unchanged ones from src/ds4)
-      target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/hy4/ds4 src/ds4
+      # (the shared kernels' own headers travel with the files in src/kernels; the unchanged src/ds4 headers -
+      #  ds4_pcie.hpp and friends - are included by relative path, and src/ds4 stays on the include path as it was)
+      target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/ds4
                                                   src/mm3 third_party/ggml)
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads)
@@ -1988,7 +1989,7 @@ int main() {
       endif()
       # the CPU lane kernels' build: a hash of their sources (the engine remembers per PC whether its 4-bit expert
       # copies pay, by this too)
-      file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/hy4/ds4/ds4_iq_cpu.* src/kernels/iq512_kern.inc
+      file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/kernels/iq_cpu.* src/kernels/iq512_kern.inc
            src/kernels/cpu/iq*.cpp src/kernels/cpu/iq*.inc include/saguaro/kernels/cpu/iq*.hpp
            include/saguaro/kernels/cpu/iq*.inc)
       list(SORT _hy4_lane_src)
@@ -2003,15 +2004,15 @@ int main() {
       set_property(SOURCE src/hy4/hy4_lane.cpp APPEND PROPERTY COMPILE_DEFINITIONS HY4_LANE_KERNELS=k${_hy4_lane_sum})
       # the CPU lane alone (no GPU, no model): a call's time / GB/s by expert format and a hash of its outputs
       add_executable(hy4_lane_bench EXCLUDE_FROM_ALL tests/hy4_lane_bench.cpp src/hy4/hy4_lane.cpp ${_hy4_iq_cpu_sources})
-      target_include_directories(hy4_lane_bench PRIVATE include src/hy4 src/hy4/ds4 src/ds4 third_party/ggml)
+      target_include_directories(hy4_lane_bench PRIVATE include src/hy4 src/ds4 third_party/ggml)
       target_link_libraries(hy4_lane_bench PRIVATE maya_kernels_cpu Threads::Threads)
       target_compile_definitions(hy4_lane_bench PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
       if(MAYA_BUILD_TESTS)
         # the routed experts (no model): token, window and prompt forms against per-matrix GEMVs (GPU)
         add_executable(hy4_experts_test tests/hy4_experts_test.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
-                                        src/hy4/ds4/ds4_iq.cu ${_hy4_iq_cpu_sources})
+                                        src/kernels/iq.cu ${_hy4_iq_cpu_sources})
         target_include_directories(hy4_experts_test PRIVATE ${_maya_gpu_include_directories} include src/hy4
-                                                           src/hy4/ds4 src/ds4 third_party/ggml)
+                                                           src/ds4 third_party/ggml)
         target_link_libraries(hy4_experts_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
         target_compile_definitions(hy4_experts_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
         add_test(NAME hy4_experts_test COMMAND hy4_experts_test)
@@ -2205,16 +2206,16 @@ int main() {
       target_sources(ik2_kernels PRIVATE src/ik2/ik2_pascal.cu)
       target_compile_definitions(ik2_kernels PUBLIC SAGUARO_IK2_PASCAL=1)
     endif()
-    # (the offload path's exact CPU lane, ik2_lane.cpp, on saguaro-hy4's lane threads and src/hy4/ds4's CPU rows, as
-    #  saguaro-hy4 builds them; built without contraction)
-    set(_ik2_lane_sources src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/hy4/ds4/ds4_iq_cpu.cpp src/hy4/ds4/ds4_gguf_cpu.cpp)
+    # (the offload path's exact CPU lane, ik2_lane.cpp, on saguaro-hy4's lane threads and the shared CPU rows in
+    #  src/kernels, as saguaro-hy4 builds them; built without contraction)
+    set(_ik2_lane_sources src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/kernels/iq_cpu.cpp src/kernels/gguf_cpu.cpp)
     if(MSVC OR _maya_clang_cl)   # (no contraction either way: the CPU lane's rows must match the GPU's bit for bit, as saguaro-ling's)
       set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
     else()
       set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     endif()
     add_executable(saguaro-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_lane_sources})
-    target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/hy4/ds4 src/ds4 src/mm3 third_party/ggml)
+    target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/ds4 src/mm3 third_party/ggml)
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}
                           Threads::Threads maya_spec strata_fmt)
     target_compile_definitions(saguaro-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
@@ -2266,10 +2267,10 @@ int main() {
       set_source_files_properties(src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu src/ik2/ik2_main.cu src/ik2/ik2_draft.cu
                                   PROPERTIES COMPILE_OPTIONS "-ffp-contract=on")
     endif()
-    if(_ik2_hip)   # (the prompt's FP16 GEMMs on hipBLASLt, each shape's kernel measured and kept - ds4_lt.cu)
-      target_sources(saguaro-ik2 PRIVATE src/hy4/ds4/ds4_lt.cu)
+    if(_ik2_hip)   # (the prompt's FP16 GEMMs on hipBLASLt, each shape's kernel measured and kept - lt.cu)
+      target_sources(saguaro-ik2 PRIVATE src/kernels/lt.cu)
       if(MAYA_HIPBLASLT_AVAILABLE)
-        set_source_files_properties(src/hy4/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
+        set_source_files_properties(src/kernels/lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
         target_link_libraries(saguaro-ik2 PRIVATE roc::hipblaslt)
       endif()
     endif()
@@ -2345,7 +2346,7 @@ int main() {
     if(NOT _ik2_hip)
     # (the offload path's exact lane: the GPU's rows against the CPU's forms bit for bit; the staging plan, the fetch)
     add_executable(ik2_off_test tests/ik2_off_test.cu ${_ik2_lane_sources})
-    target_include_directories(ik2_off_test PRIVATE include src/hy4 src/hy4/ds4 src/ds4 third_party/ggml)
+    target_include_directories(ik2_off_test PRIVATE include src/hy4 src/ds4 third_party/ggml)
     target_link_libraries(ik2_off_test PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads)
     target_compile_definitions(ik2_off_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
     target_compile_options(ik2_off_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
@@ -2369,11 +2370,10 @@ int main() {
     endif()
   endif()
 
-  # saguaro-ling: Ling-3.2-air (llama.cpp's bailingmoe3): its own engine (src/ling) on the ggml block-type GEMVs of
-  # this tree's src/ds4 (ds4_iq.cu: its mixed gate / up of two types works with kActSwiglu, as Ling's GGUFs ask, and it
-  # carries the MAYA_LING_SWIGLU clamp) and of src/hy4/ds4's CPU lane (ds4_iq_cpu.cpp / ds4_gguf_cpu.cpp: the
-  # iq_cpu_q4x_* rows and iq_cpu_row_hint that src/hy4/hy4_lane.cpp calls live only in that copy), plus saguaro-hy4's
-  # small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_61+ on Linux and
+  # saguaro-ling: Ling-3.2-air (llama.cpp's bailingmoe3): its own engine (src/ling) on the shared quant kernels of
+  # src/kernels (iq.cu: its mixed gate / up of two types works with kActSwiglu, as Ling's GGUFs ask, and it carries
+  # the MAYA_LING_SWIGLU clamp; iq_cpu.cpp / gguf_cpu.cpp: the iq_cpu_q4x_* rows and iq_cpu_row_hint that
+  # src/hy4/hy4_lane.cpp calls), plus saguaro-hy4's small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_61+ on Linux and
   # Windows (Pascal on its own kernels, L3, guarded for real for 1.2.8 (L5): the tensor-core kernels are per-device gated at
   # sm_70+ and a Pascal device pass compiles out of them - ds4_iq.cu's wg F32 kernels and the DP4A rows,
   # ling_kernels.cu's mla_dec falling back to glmd::mla_dec, glmd_batch's mla_prompt_f32, hy4_kernels.cu's attn_tc /
@@ -2389,11 +2389,11 @@ int main() {
   # All seven ling targets are in the default build (as upstream v1.1.84's maya-ling block had them) since L0 - the
   # engine, U84b's four tests, and the two mv_heads tests the review round added (ling_mv_heads_test, which holds the
   # head offsets to their units with no card, and ling_mv_heads_parity_test, which compares the calls on one):
-  # the CUDA sm_75 build gets through 14 of 15 objects and links (REPORT-l0-ling-build.md, which also carries the two
-  # port items - the two ds4 copies above with src/ling/ds4_iq.cuh and src/ling/ds4_gguf_cpu.hpp routing each engine's
-  # own files to them, and upstream v1.1.84's MAYA_LING_SWIGLU clamp hooks in src/hy4/ds4/ds4_iq_cpu.cpp, added as
-  # guarded regions and byte-equal to it, so saguaro-hy4's objects are the code they were - and iq::mv_heads, which
-  # src/ling/ling_ds4_compat.cu builds on src/ds4's mv()).
+  # the CUDA sm_75 build gets through 14 of 15 objects and links (REPORT-l0-ling-build.md).  The two ds4 copies that
+  # report's port items named are one source now (PLAN-quant-kernels-one-145): the engines read the shared src/kernels
+  # files, upstream v1.1.84's MAYA_LING_SWIGLU clamp hooks are guarded regions of them byte-equal to what saguaro-ling
+  # had, and iq::mv_heads is the shared iq.cu's mv_heads_kernel family - the compat wrapper src/ling/ling_ds4_compat.cu
+  # built on mv() is gone with the copies.
   # Nothing here is EXCLUDE_FROM_ALL; if a target breaks again, exclude it and say why here, the way U84b step 3 had
   # to.  The HIP path of src/ling has been compiled and run since L6 (1.2.8): tools/hip_syntax_check.py covers the
   # whole build's configs (gfx1100 / gfx1201), an RX 9070 XT built it in build-hip and ran the setup end to end, and
@@ -2439,11 +2439,11 @@ int main() {
   if(_ling_os AND ((MAYA_ENABLE_CUDA AND (_ling_archs OR NOT _ling_filter)) OR MAYA_ENABLE_HIP))
     # (ling_engine: everything but the program's main, for saguaro-ling and for the model host's family, models/ling)
     add_library(ling_engine OBJECT src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
-                                src/ling/ling_parity.cpp src/ling/ling_ds4_compat.cu
+                                src/ling/ling_parity.cpp
                                 src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
                                 src/kernels/cuda/glmd_dec.cu src/kernels/cuda/glmd_batch.cu
-                                src/kernels/iq.cu src/hy4/ds4/ds4_iq_cpu.cpp src/ds4/ds4_lane_parity.cpp
-                                src/hy4/ds4/ds4_gguf_cpu.cpp src/kernels/lt.cu)
+                                src/kernels/iq.cu src/kernels/iq_cpu.cpp src/ds4/ds4_lane_parity.cpp
+                                src/kernels/gguf_cpu.cpp src/kernels/lt.cu)
     add_executable(saguaro-ling src/ling/ling_main.cu)
     target_link_libraries(saguaro-ling PRIVATE ling_engine)
     if(MSVC OR _maya_clang_cl)   # (no contraction either way: the CPU lane's rows must match the GPU's bit for bit)
@@ -2451,22 +2451,22 @@ int main() {
     else()
       set_source_files_properties(src/ling/ling_parity.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     endif()
-    # (src/ling first is where the engine's own two routing headers live - ds4_iq.cuh -> src/kernels' lane + mv_heads,
-    #  ds4_gguf_cpu.hpp -> src/hy4/ds4's CPU lane - so each of the engine's files reads the copy whose definitions it
-    #  links, and ling_parity.cpp's TU, which reads ds4_gguf_cpu.hpp directly and hy4_lane.hpp's copy of it, sees the
-    #  entities once; the moved quant kernels' own headers (par_exp.h, cpu_prepare_rows.hpp, iq1_codes.hpp,
-    #  iq512_kern.inc, mx_kern.inc) travel with the files in src/kernels, and the unchanged ones (ds4_os.hpp,
-    #  ds4_watchdog.hpp, ds4_lane_parity.hpp, ds4_pdl.cuh) come from src/ds4)
+    # (src/ling first is where the engine's own headers live; the quant kernels are the shared src/kernels' files -
+    #  one copy every engine's files read and link - and the unchanged ones (ds4_os.hpp, ds4_watchdog.hpp,
+    #  ds4_lane_parity.hpp, ds4_pdl.cuh) come from src/ds4)
     target_include_directories(ling_engine PUBLIC ${_maya_gpu_include_directories} include src/ling src/hy4
                                                     src/ds4 src/mm3 src/kernels/cuda third_party/ggml
                                                     runtime/experts/include runtime/mem/include)
     # (unit 3: the experts' tiers on the shared expert code - runtime/experts' RAM store and drive's read cache)
     target_link_libraries(ling_engine PUBLIC maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
                                                ${_maya_gpu_blas_target} saguaro_experts_tier Threads::Threads)
-    # MAYA_LING_SWIGLU: the post-SiLU clamp (a negative limit) in the shared kernel sources (ds4_iq.cu, ds4_iq_cpu.cpp,
-    # ds4_lane_parity.cpp, ds4_par_exp.h) - defined for this target ONLY, so every other engine compiles exactly the
-    # sources it had before Ling
-    target_compile_definitions(ling_engine PUBLIC MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+    # MAYA_LING_SWIGLU: the post-SiLU clamp (a negative limit) in the shared kernel sources (src/kernels/iq.cu,
+    # src/kernels/iq_cpu.cpp, ds4_lane_parity.cpp, par_exp.h) - defined for this target ONLY, so every other engine
+    # compiles exactly the sources it had before Ling.  (No DS4_IQ_MIN_FORMS here or for saguaro-ik2: the flag was
+    # defined for both before the copies merged, and inert - neither compiled the source that reads it - and the merged
+    # iq.cu would wake the minimum forms on their HIP builds, changing bits no engine here asks for; saguaro-hy4's
+    # targets keep it, the build the forms were made for)
+    target_compile_definitions(ling_engine PUBLIC MAYA_DS4_IQ_ONLY MAYA_LING_SWIGLU)
     saguaro_host_own_names(ling ling_engine saguaro-ling)
     if(MAYA_ENABLE_HIP)   # (L11, PLAN-l11-ling-hip-elastic: the elastic K/V and the give-way expert pool (src/ling/
                           #  ling_model.cu over src/ling/ling_vmm.hpp) grow on hipMemAddressReserve / hipMemCreate /
@@ -2534,21 +2534,20 @@ int main() {
       target_include_directories(ling_mixed_gu_test PRIVATE ${_maya_gpu_include_directories} include src/ds4
                                                             third_party/ggml)
       target_link_libraries(ling_mixed_gu_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
-      target_compile_definitions(ling_mixed_gu_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+      target_compile_definitions(ling_mixed_gu_test PRIVATE MAYA_DS4_IQ_ONLY MAYA_LING_SWIGLU)
       if(_ling_filter)
         set_target_properties(ling_mixed_gu_test PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
       endif()
       add_test(NAME ling_mixed_gu_test COMMAND ling_mixed_gu_test)
       set_tests_properties(ling_mixed_gu_test PROPERTIES TIMEOUT 600)
-      # mv_heads (src/ling/ling_ds4_compat.cu, built as saguaro-ling builds it) against the same H jobs built by hand
-      # the callers' way - w / xq in bytes, xd / y in float elements: bit for bit, and every head writing its own rows
-      # of the output and nothing else (a poison buffer shows both).  Needs a card: the build only proves it compiles.
-      add_executable(ling_mv_heads_parity_test tests/ling_mv_heads_parity_test.cu src/kernels/iq.cu
-                                               src/ling/ling_ds4_compat.cu)
+      # mv_heads (the shared src/kernels/iq.cu's, built as saguaro-ling builds it) against the same H jobs built by
+      # hand the callers' way - w / xq in bytes, xd / y in float elements: bit for bit, and every head writing its own
+      # rows of the output and nothing else (a poison buffer shows both).  Needs a card: the build only proves it compiles.
+      add_executable(ling_mv_heads_parity_test tests/ling_mv_heads_parity_test.cu src/kernels/iq.cu)
       target_include_directories(ling_mv_heads_parity_test PRIVATE ${_maya_gpu_include_directories} include src/ling
                                                                    src/ds4 third_party/ggml)
       target_link_libraries(ling_mv_heads_parity_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
-      target_compile_definitions(ling_mv_heads_parity_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+      target_compile_definitions(ling_mv_heads_parity_test PRIVATE MAYA_DS4_IQ_ONLY MAYA_LING_SWIGLU)
       if(_ling_filter)
         set_target_properties(ling_mv_heads_parity_test PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
       endif()
@@ -3458,7 +3457,7 @@ if(MAYA_NATIVE_EXPERTS)
                                 COMPILE_DEFINITIONS "MAYA_IQV_SPLIT=1")
   elseif(MAYA_CPU_X86)
     # (the second-generation IQ2 / IQ3 rows: each function's instruction set its own, no contraction; run only
-    #  where the caller's CPU check says so - saguaro-hy4's src/hy4/ds4/ds4_iq_cpu.cpp)
+    #  where the caller's CPU check says so - the shared src/kernels/iq_cpu.cpp)
     set_source_files_properties(src/kernels/cpu/iq2v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     set_source_files_properties(src/kernels/cpu/iq3v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     # (no VNNI / VBMI needed - cpu_avx512bw_ok() is enough to run them; no FP contraction: their sums must take
@@ -3538,8 +3537,8 @@ if(MAYA_NATIVE_EXPERTS)
       set_tests_properties(ds4_iq1_rows_measured PROPERTIES ENVIRONMENT DS4_IQ1_PDEP=1)
       # saguaro-ling's CPU lane (the post-SiLU clamp: iq_cpu_gate_up / iq_cpu_q4x_gate_up with a negative limit, built
       # with MAYA_LING_SWIGLU as saguaro-ling builds that file) against ggml-cpu's dot, bit for bit.  No GPU.
-      add_executable(ling_gu_clamp_test tests/ling_gu_clamp_test.cpp src/hy4/ds4/ds4_iq_cpu.cpp)
-      target_include_directories(ling_gu_clamp_test PRIVATE include src/hy4/ds4 src/ds4 third_party/ggml)
+      add_executable(ling_gu_clamp_test tests/ling_gu_clamp_test.cpp src/kernels/iq_cpu.cpp)
+      target_include_directories(ling_gu_clamp_test PRIVATE include third_party/ggml)
       target_compile_definitions(ling_gu_clamp_test PRIVATE MAYA_LING_SWIGLU)
       target_link_libraries(ling_gu_clamp_test PRIVATE maya_kernels_cpu)
       add_test(NAME ling_gu_clamp_test COMMAND ling_gu_clamp_test)
@@ -3547,8 +3546,8 @@ if(MAYA_NATIVE_EXPERTS)
     # hy4::Lane::parallel_for's thread safety under concurrent callers (e.g. Ling's 2-GPU stage_worker threads
     # staging unpinned experts at once; src/hy4/hy4_lane.cpp over the CPU rows; no GPU, no model)
     add_executable(hy4_lane_concurrent_test tests/hy4_lane_concurrent_test.cpp src/hy4/hy4_lane.cpp
-                        src/hy4/ds4/ds4_iq_cpu.cpp src/hy4/ds4/ds4_gguf_cpu.cpp)
-    target_include_directories(hy4_lane_concurrent_test PRIVATE include src/hy4 src/hy4/ds4 src/ds4 third_party/ggml)
+                        src/kernels/iq_cpu.cpp src/kernels/gguf_cpu.cpp)
+    target_include_directories(hy4_lane_concurrent_test PRIVATE include src/hy4 src/ds4 third_party/ggml)
     find_package(Threads REQUIRED)
     target_link_libraries(hy4_lane_concurrent_test PRIVATE maya_kernels_cpu Threads::Threads)
     target_compile_definitions(hy4_lane_concurrent_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)

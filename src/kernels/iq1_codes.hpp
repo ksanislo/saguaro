@@ -1,4 +1,4 @@
-// src/ds4/ds4_iq1_codes.hpp - IQ1_S / IQ1_M's grid values as the int8 codes ds4_iq.cu's kernels dot, host and device
+// src/kernels/iq1_codes.hpp - IQ1_S / IQ1_M's grid values as the int8 codes iq.cu's kernels dot, host and device
 // alike (tests/ds4_iq_host_test.cpp builds IQ1_M's code table with these and checks it against ggml's own decode).
 //
 // iq1s_grid_gpu (ggml-common.h) holds a grid entry's 8 values as nibbles n = g + 1 (g in {-1, 0, 1}): values 0..3 in
@@ -6,7 +6,7 @@
 // group's delta (IQ1S_DELTA): as the code 8 g +- 1 the scale is d s / 8, so a sub-block's sum stays an exact integer
 // dot.  The 11-bit grid index and the delta's sign of a group are 12 bits of an IQ1_M block side by side (a qs byte,
 // then a qh nibble: 3 index bits and the sign), so IQ1_M's codes can come from one table of 4096 entries - the grid
-// lookup and the delta's bias in one load (ds4_iq.cu's persistent kernels: the table built once a block).
+// lookup and the delta's bias in one load (iq.cu's persistent kernels: the table built once a block).
 #pragma once
 
 #include <cstdint>
