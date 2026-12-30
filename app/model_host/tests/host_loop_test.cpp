@@ -3228,6 +3228,55 @@ void window_points_case(bool device) {
     }
 }
 
+// (chat-restore-direct-145, review Finding 1) A WINDOWED conversation - a Tier::both part, the chat longer than
+// its window - comes back with the switch on.  take_places takes the windowed part's host tier with the places
+// and sets the split the read routes by (fill_piece: the cells below the split to the host region, the rest to
+// the card); without the split every cell is routed to the card, the read fails past its cells, and the next
+// ask drops the record - file and all (D-013) - so the chat is read from 0 instead.  The save is made with the
+// window running (the file image holds the whole chat either way); the control proves the save reads windowed
+// with the switch off, as window_points_case's filed chat does.
+void windowed_direct_case(bool device) {
+    g_seat = device ? "device seat, windowed direct restore" : "host seat, windowed direct restore";
+    const std::string dir = temp_dir("wdirect", device);
+    // (the chat (900) runs past the window: its cells part slides)
+    const auto window = [](conv::StoreConfig& sc, sched::HostConfig&) { sc.window_cells = 256; };
+    std::vector<int32_t> next;
+    {
+        Rig r(device, 1, 0, 4, 4, dir, 64, -1, toy::kContext, nullptr, 2048, window);
+        r.submit(0, prompt_of(1, 900), 8);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(prompt_of(1, 900), 8));
+        next = cat(cat(prompt_of(1, 900), r.ev.s[0].toks), prompt_of(9, 4));
+        r.store->save_all();
+    }
+    {   // (the control, over the same folder: the switch off comes back the parked way, windowed)
+        Rig r(device, 1, 0, 4, 4, dir, 64, -1, toy::kContext, nullptr, 2048, window);
+        r.submit(0, next, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
+        CHECK(r.ev.s[0].reused > 0);
+    }
+    {   // with it on: the same chat comes back straight into its windowed places - and its save is not lost
+        Rig r(device, 1, 0, 4, 4, dir, 64, -1, toy::kContext, nullptr, 2048, [](conv::StoreConfig& sc, sched::HostConfig&) {
+            sc.window_cells = 256;
+            sc.restore_direct = true;
+        });
+        r.submit(0, next, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
+        CHECK(r.ev.s[0].reused > 0);   // (the windowed state came back whole: nothing read from 0, nothing dropped)
+        CHECK(r.store->records().size() == 1);
+        std::error_code ec;
+        int files = 0;
+        for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+            if (e.path().extension() == ".sgcv") ++files;
+        CHECK(files == 1);   // (the save is the chat's: it was not refused and deleted)
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // An answer ends beside another: the hook runs once, never while a chat opens or is read.
 void ended_case(bool device) {
     g_seat = device ? "device seat, an answer ends beside others" : "host seat, an answer ends beside others";
@@ -4788,6 +4837,8 @@ int main() {
     lone_points_case();
     window_points_case(false);
     window_points_case(true);
+    windowed_direct_case(false);
+    windowed_direct_case(true);
     thinking_stop_cases(false);
     thinking_stop_cases(true);
     lone_read_case(true);

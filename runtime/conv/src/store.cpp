@@ -1420,7 +1420,11 @@ bool Store::fill_piece(std::span<const model::PartView> views, size_t i, int64_t
             const model::PartRegion& dst = hs ? v.host : reg;
             const int64_t at = hs ? c : (win ? c - v.split : c);
             int64_t n = e - c;
-            if (!hs) n = std::min(n, reg.cells - at);
+            // (the host tier's copy ends at the split - the cells past it belong to the VRAM region below, as
+            //  fill_views lays them; uncapped, the whole image would land in the host tier and the card's
+            //  window would be left empty)
+            if (hs) n = std::min(n, v.split - c);
+            else n = std::min(n, reg.cells - at);
             if (!dst.base || n <= 0 || at + n > dst.cells) return false;
             if (!mem_.copy(static_cast<uint8_t*>(dst.base) + (size_t) (run * dst.stride() + at) * rb, dst.dev, s, -1,
                            (size_t) n * rb))
@@ -1451,6 +1455,7 @@ bool Store::take_places(Record& r, std::string& err) {
             r.tier = Tier::file;
             return false;
         }
+        r.views[i].split = ns;   // (the read routes by it: fill_piece sends the cells below the split to the host tier)
     }
     recount(r);
     r.tier = Tier::file;   // (the record is not resident until its file has read into the places)
