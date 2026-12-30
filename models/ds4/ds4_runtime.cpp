@@ -69,12 +69,48 @@ struct Ds4Model::Impl {
                 return Status::fail("ds4: conversation " + std::to_string(row.conv) + "'s part " + p.name +
                                     " does not reach position " + std::to_string(end));
         }
+        // (ds4-layer-split-145 F1) Multi-card: host_state_multi emits one rings part per card, each containing
+        // the contiguous rings of its own layers.  Find the right rings part for each layer and calculate the
+        // offset within that part.
+        const bool multi_card = spec.placement && spec.placement->devices.size() > 1;
         size_t at = 0;
-        auto* rings = (uint8_t*) parts[at++].vram.base;
-        for (size_t i = 0; i < lay.win_at.size(); ++i) {
-            h.win.push_back(rings + lay.win_at[i]);
-            h.c_kv.push_back(lay.comp_bytes[i] ? (float*) (rings + lay.kv_at[i]) : nullptr);
-            h.c_score.push_back(lay.comp_bytes[i] ? (float*) (rings + lay.score_at[i]) : nullptr);
+        if (multi_card) {
+            std::vector<std::pair<uint8_t*, LayerRange>> card_rings;
+            while (at < parts.size() && spec.state[at].name == "rings") {
+                card_rings.push_back({(uint8_t*) parts[at].vram.base, spec.state[at].layers});
+                ++at;
+            }
+            for (size_t i = 0; i < lay.win_at.size(); ++i) {
+                uint8_t* rings_base = nullptr;
+                int rings_first_layer = 0;
+                for (const auto& pr : card_rings) {
+                    if ((int) i >= pr.second.begin && (int) i < pr.second.end) {
+                        rings_base = pr.first;
+                        rings_first_layer = pr.second.begin;
+                        break;
+                    }
+                }
+                if (rings_base == nullptr)
+                    return Status::fail("ds4: layer " + std::to_string(i) + " has no rings part");
+                const uint64_t offset = lay.win_at[i] - lay.win_at[rings_first_layer];
+                h.win.push_back(rings_base + offset);
+                if (lay.comp_bytes[i]) {
+                    const uint64_t kv_off = lay.kv_at[i] - lay.win_at[rings_first_layer];
+                    const uint64_t score_off = lay.score_at[i] - lay.win_at[rings_first_layer];
+                    h.c_kv.push_back((float*) (rings_base + kv_off));
+                    h.c_score.push_back((float*) (rings_base + score_off));
+                } else {
+                    h.c_kv.push_back(nullptr);
+                    h.c_score.push_back(nullptr);
+                }
+            }
+        } else {
+            auto* rings = (uint8_t*) parts[at++].vram.base;
+            for (size_t i = 0; i < lay.win_at.size(); ++i) {
+                h.win.push_back(rings + lay.win_at[i]);
+                h.c_kv.push_back(lay.comp_bytes[i] ? (float*) (rings + lay.kv_at[i]) : nullptr);
+                h.c_score.push_back(lay.comp_bytes[i] ? (float*) (rings + lay.score_at[i]) : nullptr);
+            }
         }
         for (size_t j = 0; j < lay.sources.size(); ++j) h.ckv.push_back((uint8_t*) parts[at++].vram.base);
         for (const auto& s : lay.sources) h.ik.push_back(s.ik ? (uint8_t*) parts[at++].vram.base : nullptr);
