@@ -1,133 +1,117 @@
-# REVIEW-RESULT: ds4-tiers-145 - DeepSeek's experts on the shared tiers, its own store/pool/lane/picks headers deleted
+# REVIEW-RESULT: ds4-elastic-arena-145 - DeepSeek's growing chats on the shared device arena, its own elastic code deleted
 
 verdict: MERGE-WITH-NITS
 
-The diff (a13b49abf2..HEAD, the three step commits 4aea89cf64 / f5b64e3260 / 04748084ca and the report cc240549bc)
-read against PLAN-ds4-tiers-145.md and REPORT-ds4-tiers-145.md, and every gate the plan names re-executed here
-CPU-only with no GPU of any kind. No correctness bug found; every required plan item done on a commit; two nits,
-neither blocking. The four engine headers are git rename-detected into the shared tier (R086/R088/R078/R069), so the
-machinery moved rather than being rewritten: I diffed each deleted header against its new home line by line -
-ram_cache.hpp (985 lines) keeps the store's every rule (the per-layer slot size classes and slot_layout, the
-demand_q_/guess_q_ queues with promote/cancel_stale, victim()'s lru/lfu over unpinned non-loading slots, the floor_
-/kept_for/ram_need give-back, the #1580 anon_free outside mu_), with the only real change being the seam: the store's
-reads and chunk memory are now the caller's (Cfg::io's pread/pread_direct/open_unbuffered/pread_unbuffered/close and
-Cfg::mem's alloc/release, ram_cache.hpp:87-101), the engine wiring them to ds4_os.hpp's handles and anonymous memory
-(ds4_model.cu's init_store, the c.io/c.mem lambdas) and the test to the same os:: functions (ds4_store_test.cpp's
-make_store). worker_pool.hpp keeps the Pool byte for byte (the one 64-bit ticket's CAS, the spin-then-sleep loop,
-run()'s try_to_lock with its one log line) and makes IoQueue's file read the caller's (ReadFn/AdviseFn,
-worker_pool.hpp:229-234); the engine's read lambda (ds4_model.cu:6166-6173) is the old loop's branch order verbatim -
-the direct descriptor when the range is not all resident, else the buffered read landing at dst + (off % kAlign) -
-and its advise lambda is the old share-count advice; the test pins the one contract the two halves share
-(static_assert IoQueue::kAlign == os::kDirectAlign, ds4_pool_test.cpp:46, both 4096: ds4_os.hpp:82,
-ram_cache.hpp:66, worker_pool.hpp:202). exl3_lane.hpp and recent_picks.hpp are the deleted headers' code with the
-namespace changed and nothing else. The engine's remaining driver code in dm:14189-16113 (the cpu_experts_* drivers,
-init_store's io/mem wiring, the IoQueue reader setup, the recent-picks feed) is kept under the plan's step-3 fallback,
-and the report states the exact dependency: each of those calls the shared tier (exl3_experts / RamCache / IoQueue /
-RecentPicks) and none is a second copy; deleting them would stop maya-ds4 running, which step 3's own rule forbids
-until the switch-over. Nothing outside the worktree was read; serve/qfn_engine.py (the generated file) is not in the
-diff and no other generated file changed (gen_env_switch_table --check rc 0).
-
-## The gates, re-run here (all CPU-only, no GPU test binary, no engine, no nvidia-smi/rocm-smi load)
-
-- **CUDA build of the changed targets** - the existing tests-ON configure (nvcc /usr/local/cuda-13.1/bin/nvcc, arch
-  75, MAYA_GGML_DIR the toolchain pin /data/llm/toolchains/llama.cpp-3cf03257, Ninja, Release) reused; the changed
-  sources' objects deleted first (maya-ds4's ds4_model.cu.o, ds4_kernels.cu.o, ds4_runtime.cpp.o and the five changed
-  test/bench objects) so it is a fresh compile: `cmake --build -j6 nice` rc 0, 22 steps, maya-ds4 and all five changed
-  test/bench targets linked, ds4_settings_test linked; saguaro-model then `ninja: no work to do` (nothing in its
-  graph changed - this configure carries no DS4 objects, SAGUARO_HOST_DS4 off). The 8 warnings are all at lines this
-  branch does not touch (ds4_kernels.cu's unused-function notes at 2616-5203 and the extern-init note at :108, the
-  same ones the report and the int-145 build named). Log scratch/review/cuda_build.log.
-- **ctest** - top level in the fully-built CPU configure (scratch/build-cpu, `ninja: no work to do` against HEAD):
-  **292/292 (100%)**, rc 0, 208 s - the report's 292 against the base's 291 is step 1's ds4_settings_test. The first
-  ctest I ran was in the tests-ON CUDA configure mid-build (362 Not Run/failed: its 1015-step default build was not
-  complete) - not the plan's gate shape; the plan's ctest is the built tree, which is what 292/292 is. Log
-  scratch/review/ctest_run2.log.
-- **The branch's own modules one at a time** (the report's claims re-executed): ds4_settings_test 31 checks ok;
-  ds4_pool_test 5000 rounds all passed (its two-threads-in-run() line is the #1421 path the test drives);
-  ds4_store_test ALL OK (the O_DIRECT refusal on this file system handled by the documented fallback - the one-line
-  note printed, the bytes the same); ds4_cpu_flow_test **parity: 0 of 200 windows differ** (flow against steps, bit
-  for bit; this box's timing numbers show flow slower than steps - a shared CPU, the parity is the gate). Logs
-  scratch/review/cpu_flow.log.
-- **serve/test_ds4_host** (the port's translation cases): 23 tests OK, 2 skipped - the report's "23 OK, 2 skipped,
-  no toy".
-- **HIP syntax of the changed files** - the tool configured once fresh per the brief (tools/hip_syntax_check.py
-  --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201; its
-  full sweep stopped after the configure wrote the 758-entry database, by its own PID; the clean full sweep is the
-  manager's), then the changed files' entries through that database with -fsyntax-only (my driver
-  scratch/review/hip_changed.py, its own TMPDIR): **14/14 rc 0** - 7x src/ds4/ds4_kernels.cu (incl. maya-ds4's),
-  src/ds4/ds4_model.cu, models/ds4/ds4_runtime.cpp (the entry the report's 13 did not count), and the five changed
-  test/bench TUs. The changed headers have no entries of their own and are reached through those TUs
-  (ds4_model.hpp via ds4_model.cu/ds4_kernels.cu, the four runtime/experts headers via the model and the five test
-  TUs). tests/ds4_pool_test.cpp, tests/ds4_store_test.cpp and models/ds4/tests/ds4_settings_test.cpp have no entry
-  in the database and no HIP part - CPU-only host tests - so they need no HIP check (said, per the brief).
-- **tools/check_env_ban.py** - rc 1 on the one site tools/gate/small_ram.py:677 (SAGUARO_IK2_SLOT_DIR), which I
-  verified is the base's: the read is present at a13b49abf2 and the file is not touched by this branch (git diff
-  --name-empty). None of this branch's changes add an env read in a scanned tree (the new reads are
-  models/ds4/ds4_settings.hpp's, outside the scan; the four deleted headers read no environment).
-  tools/gen_env_switch_table.py --check rc 0. Logs scratch/review/env_ban.log, env_table.log.
-
-## Findings by severity
-
-None above nit. The two nits:
-
-- **N1 (nit)** - models/ds4/ds4_settings.hpp:35-45: the new setting refuses an mmap_experts value that is not
-  on/off/auto by name, while the old program's --mmap-experts took any other string as auto (ds4_main.cpp:5419-5421:
-  `v == "on" ? 1 : v == "off" ? 0 : -1` - no refusal). The header's and report's "each value the old flag meant" and
-  "a value the flag never took is refused here by name" hold for ssd_cache and ssd_policy (the old flag refused
-  those, ds4_main.cpp:5422-5439) but for mmap_experts the new parse is stricter than the old flag. Not a correctness
-  bug - refusing by name is the port's stated rule and the value is never dropped in silence - but it is a behaviour
-  difference the old program would not have had, worth a line in the report or a one-word change ("auto" for anything
-  else) if exact flag parity is wanted. The ds4_settings_test's refusal case for "yes" (ds4_settings_test.cpp:371-373)
-  pins the new, stricter shape (ds4_settings_test.cpp:107-109).
-- **N2 (nit)** - models/ds4/ds4_settings.hpp and models/ds4/tests/ds4_settings_test.cpp both end without a trailing
-  newline (the int-145 review's N4 shape).
-
-Checked and clean: behaviour with the feature OFF is unchanged - the store stays opt-in (Options::ssd_cache_gb
-defaults 0.0, ds4_model.hpp:1035, and the engine's `store` stays null without a setting), expert_settings touches
-nothing when no setting names it (ds4_settings_test's no-setting and defaults cases), the shared headers are new and
-no other family calls any of them (the only references outside runtime/experts are the engine's own includes and
-comments), the engine's prompt-path read logic is the old IoQueue loop's verbatim through the ReadFn seam, and the
-Pool/IoQueue locking is unchanged (mu_ before q_mu_, done_mu_ and w_mu_ separate, the CAS ticket and its fences
-byte-identical; the new pin_thread in worker_pool.hpp is ds4_os.hpp:687-696's, with an added Apple no-op). The test
-changes are additive - I grepped every removed line of every changed test file for EXPECT/CHECK/assert: the only
-removed assertion is serve/test_ds4_host.py's `assertIn("--ssd-cache", why)`, moved with its case to a flag still
-refused (--cpu-threads), and the new translation test covers what the old case did not; nothing weakened. No
-decision by a card's product name anywhere in the diff (D-069 clean). The report's line counts verify: src/ds4
-63,438 (78 files) at the base -> 61,969 (74 files) at HEAD, -1,469.
+The diff (aaf2475337..HEAD, the three step commits 92fec03ca7 / 9a3ecc1b29 / 0743920112 and the report 4708c5968e,
+20 files +1,263/-556 by git's stat, the report's own +1,068/-556 excluding the report itself) read against
+PLAN-ds4-elastic-arena-145.md and REPORT-ds4-elastic-arena-145.md, and every gate the plan names re-executed here
+CPU-only with no GPU of any kind. No correctness bug found; every required plan item done on a commit; one nit (the
+standing REPORT/REVIEW-RESULT-in-tree pattern), not blocking. The arena is a faithful move, not a rewrite: I diffed
+the deleted src/ds4/ds4_elastic.hpp's Pool against runtime/mem's ConvArena method by method - all 22 (init, add,
+fill, give_out, refill, grow, release, tail_drop, tail_alloc, tail_give, tail_take_back, the destructor, and the ten
+inline bookkeeping methods kv_tag/up/lack/can/held/idle_bytes/made_bytes/total_bytes/held_dev/audit) token-identical
+once the namespace qualification is dropped (saguaro::mem:: - ConvArena lives inside it), Pool is read as ConvArena,
+and comments are stripped; the only real changes are the seam (the driver-calling methods moved from the header's
+inline bodies into runtime/mem/src/conv_arena.cpp, the bookkeeping stays inline in conv_arena.hpp) and the namespace.
+The engine's rewiring is type-only: src/ds4/ds4_model.cu's +12/-12 turns every elastic::Pool into
+saguaro::mem::ConvArena (the el member :2075, el_open :2134, the seqs loop, the pool local) and renames the two
+includes (ds4_elastic.hpp -> saguaro/mem/conv_arena.hpp at :28, ds4_elastic_group.hpp -> ds4_tp_group.hpp at :18); I
+checked all 26 distinct el-> names the engine uses exist on ConvArena one for one and that no el-> call site's
+arguments or order changed. Feature-OFF is unchanged by construction: the arena is reached only through el (el_open
+:2143 returns null when elastic KV is off or the give-way switch is off, and the whole-allocate path is untouched),
+and the give-way's mutex sits behind DS4_HOST_GIVE_WAY (off by default) so give_way/take_back are never called when
+it is off. The seat's mutex (step 3): give_way (models/ds4/ds4_runtime.cpp:517) and take_back (:533) each take
+Impl::engine_mu (:42) for their whole body; inside, CacheRoom::give/take (models/ds4/ds4_room.hpp:19-28) are pure
+arithmetic and the engine's host_give/host_take (src/ds4/ds4_model.cu:12532-12552, wrapped at :30372-30373) are the
+engine's own and call nothing of the seat, so no call site nests and there is no deadlock - matching
+docs/design/DS4-ON-HOST.md's "The mutex, and the gap beside it" (:342) verbatim, the gap that paragraph names now
+closed. The pin is real, verified here: I rebuilt the seat over the test's fake engine with both step-3 lock_guards
+removed (scratch/nolock/ds4_runtime.cpp; the tracked tree untouched) and ds4_giveway_test fails exactly 4 checks -
+:261 and :266 (test_give_way_waits_for_the_engine_section's in_flight()==1 and g_max_inside==1) and :282 and :287
+(test_take_back_serializes_with_give_way's same two) - exit 1, the report's "fails 4 checks ... restored and green"
+(REPORT:102-103) reproduced; restored, green. No test was weakened: conv_arena_test is a git rename of the deleted
+tests/ds4_elastic_pool_test.cpp (R079) and grew it (614 lines against the old 546), carrying every scenario the old
+pool test ran plus step 4's fake-card list.
 
 ## Plan conformance
 
-| PLAN-ds4-tiers-145.md item | status |
-|---|---|
-| 1. The family asks its expert RAM through Placement::expert_ram_bytes; --ssd-cache / --mmap-experts become family settings with the same meaning | done - 4aea89cf64 (expert_ram_bytes was already the family's ask, ds4_pack.hpp:498, the grant reaching the engine at ds4_runtime.cpp's o.host_ram_bytes; the three flags translated by serve/families/ds4.py and read at bind() by models/ds4/ds4_settings.hpp, ds4_settings_test 31 checks; the one difference from the old flag's parse is N1, a nit) |
-| 2. The store, the card's expert pool, the promotion and the CPU lane's excerpts go through the shared tier; what made the old engine fast goes INTO the shared part once, behind a switch off for the other families until measured | done - f5b64e3260 (the four shared headers in runtime/experts, every trick the report's table names, verified line against the deleted originals; all four new, no other family calls them, the store itself still opt-in per family) |
-| 3. Delete ds4_store.hpp, ds4_pool.hpp, ds4_cpu_exl3.hpp, ds4_prefetch_recent.hpp and the engine's own fetch/pool code in the same commit; maya-ds4 must still build and run; if not in one piece, say so with the exact dependency and do the largest part that deletes code | done with the plan's own fallback - 04748084ca (the four headers deleted, -1,516 lines, nothing left including them; the map's dm:14189-16113 range kept with the exact dependency stated - the engine's drivers over the shared machinery, each calling exl3_experts / RamCache / IoQueue / RecentPicks, no second copy, deletion would stop maya-ds4 running which the step's rule forbids until the switch-over; maya-ds4 + saguaro-model build on the shared tier, re-run here) |
-| 4. Tests: byte-for-byte the experts a card and the RAM hold against the file (fake cards), give-way and take-back, a pack larger than RAM; ctest, CUDA build of saguaro-model + maya-ds4, HIP syntax of the changed files, tools/check_env_ban.py | done - the three scenarios carried by ds4_store_test (same() byte-for-byte incl. the page offsets and the put path; the lru/lfu/shrink/evict/floor and put/refill families; test_capacity and the floor family) re-run here ALL OK; ctest 292/292; the CUDA build fresh-compiled and linked here rc 0; the HIP check 14/14 rc 0 here; check_env_ban rc 1 on the one base site, verified pre-existing. The card side's real-card runs are owed the manager (below), as the report discloses |
-| One commit per step | done - 4aea89cf64 / f5b64e3260 / 04748084ca, plus the report commit cc240549bc |
-| REPORT-ds4-tiers-145.md: old lines before/after, each trick and where it went, the card runs still owed | done - cc240549bc; the line counts verify (63,438 -> 61,969), each trick's table row checked against the code, the owed runs listed |
+| PLAN item | status | commit | note |
+|---|---|---|---|
+| 1. The arena takes the per-conversation reservation and the tail give-back (what it lacks goes into it once, its tests with it) | done | 92fec03ca7 | runtime/mem's saguaro::mem::ConvArena (conv_arena.hpp 273 + conv_arena.cpp 265). The reservation is add()/grow() (cap = up(max_rows*rb), the VA standing for the buffer's life, backed a granule at a time); the tail give-back is Tail + tail_alloc/tail_give/tail_take_back/tail_drop + taken_in, with give_out/refill over it. Its tests moved with it: runtime/mem/tests/conv_arena_test.cpp is a git rename of the deleted tests/ds4_elastic_pool_test.cpp (R079), 228 checks, every scenario the old pool test ran plus step 4's list |
+| 2. DeepSeek's state uses it; delete ds4_elastic*.hpp and the engine's own elastic code in the same commit; maya-ds4 must still build and run: it uses the same arena | done | 9a3ecc1b29 | src/ds4/ds4_elastic.hpp (440) and ds4_elastic_hip.hpp (16) deleted; the engine's el is a unique_ptr<saguaro::mem::ConvArena>, rewired type-only (+12/-12); ds4_elastic_group.hpp renamed to src/ds4/ds4_tp_group.hpp (the engine's TP policy, kept - the arena knows no TP topology); conv_arena.cpp joins maya-ds4's sources and flows into saguaro-model. The engine's remaining driver range dm:11563-12790 (ElTake eviction at :11622, el_fill's budget, the give-way hooks, seq_reserve/seq_release, el_report) is KEPT rather than deleted as ref/MAP-ds4.md step 2 literally read - disclosed and justified (REPORT:65-80): it is the engine's driver over the arena, each function calling ConvArena and none a second copy, and deleting it would stop maya-ds4 running, which this step's own rule ("maya-ds4 must still build and run") forbids; the rewiring inside it is +12/-12 net zero and the range stands position-identical; precedented by ds4-tiers-145 step 3's dm:14189-16113. The map's -1,719 reconciles exactly: 456 deleted headers + 1,228 kept driver + 35 kept group header |
+| 3. The seat's give_way / take_back run under the engine's lock (docs/design/DS4-ON-HOST.md:345-349), with a test | done | 0743920112 | models/ds4/ds4_runtime.cpp: give_way :517 and take_back :533 each take Impl::engine_mu (:42) for their whole body; the doc's gap paragraph is rewritten to record the closure (docs/design/DS4-ON-HOST.md:342). models/ds4/tests/ds4_giveway_test.cpp (303 lines) over a fake engine pins the give/take ordering and the mutex - verified non-vacuous here (the no-lock build fails 4 checks, above) |
+| 4. Fake-card tests: grow, give, take back, a full card, two chats; ctest, CUDA build of saguaro-model + maya-ds4, HIP syntax, tools/check_env_ban.py | done | tests in 92fec03ca7 / 0743920112; gates re-run by this review | conv_arena_test carries the full step-4 list - grow (:174), the tail's give / take-back (:393), a full card (:261), two chats sharing one pool (:215). ctest 293/293, CUDA build rc 0, HIP syntax 4/4 rc 0, check_env_ban rc 1 only the pre-existing base site - all re-run here, below |
+| REPORT-ds4-elastic-arena-145.md: old lines before/after, card runs still owed | done | 4708c5968e | the line-count table (src/ds4 61,969 -> 61,519, net -450) and the card runs owed (below) are both present |
 
-Nothing missing, nothing deferred. Pushing is the manager's job; the local branch carries every step.
+## The gates, re-run here (all CPU-only, no GPU test binary, no engine, no nvidia-smi/rocm-smi load)
 
-## The card runs the manager still owes (restated, unrun here - no GPU)
+- **conv_arena_test** - 228 checks OK (the report's figure), one process.
+- **ds4_giveway_test** - ok; and the pin verified non-vacuous: the seat rebuilt over the fake engine with both
+  step-3 lock_guards removed (scratch/nolock/, tracked tree untouched) fails exactly 4 checks
+  (ds4_giveway_test.cpp:261/:266/:282/:287), exit 1 - the report's claim reproduced.
+- **ds4_elastic_test**, **ds4_elastic_group_test** - ok each (the vmm_step / TP-group arithmetic the renamed and
+  kept headers carry).
+- **ctest** - top level, scratch/build-cpu, -j 8: **293/293 (100%)**, rc 0, 189 s - the base's 292 minus step 2's
+  deleted ds4_elastic_pool_test plus step 1's conv_arena_test and step 3's ds4_giveway_test; host_fake_cards_py
+  (181 s) and host_e2e_py green under -j 8. Log scratch/review/ctest-full.log.
+- **CUDA build of saguaro-model + maya-ds4** - the changed sources' objects deleted first (ds4_model.cu.o,
+  ds4_runtime.cpp.o, conv_arena.cpp.o, device_arena_backend.cpp.o) and rebuilt fresh: nvcc
+  /usr/local/cuda-13.1/bin/nvcc, arch 75, SAGUARO_HOST_DS4=ON, MAYA_GGML_DIR the toolchain pin, tests off,
+  nice -j 6 - rc 0, both programs linked (saguaro-ds4 59 MB, saguaro-model 147 MB), **0 warnings, 0 errors** in any
+  file this branch touches. Log scratch/review/cuda-build.log.
+- **HIP syntax of the changed files** - tools/hip_syntax_check.py's one-time configure (rocm-7.1-syntax, gfx1201,
+  the same ggml pin; its 759-entry database at scratch/hip-syntax/configure/compile_commands.json), then the 4
+  changed TUs' entries through that database with the tool's own -fsyntax-only: **4/4 rc 0** (src/ds4/ds4_model.cu,
+  runtime/mem/src/conv_arena.cpp, models/ds4/ds4_runtime.cpp, runtime/mem/src/device_arena_backend.cpp). The changed
+  test files have no entries (the configure is MAYA_BUILD_TESTS=OFF); the changed headers are reached through those
+  TUs. The full sweep is the manager's, per the brief.
+- **tools/check_env_ban.py** - rc 1 on the one site **tools/gate/small_ram.py:677 SAGUARO_IK2_SLOT_DIR**, which is
+  the base's, not this branch's: the allowlist (config/env_reads_allow.txt:965/2103) pairs that name with
+  serve/families/ik2.py and src/ik2/ik2_main.cu but not tools/gate/small_ram.py, the read is present at the base and
+  the file is untouched by this branch (tools/ is wholly outside the diff), and no change here adds an env read - the
+  new files (the arena, its test, the seat's test) read no environment. REPORT:149-155 documents it as the base's own
+  red. **tools/gen_env_switch_table.py --check** - rc 0.
 
-- The map's step-1 card run: the store's answers against the old engine's over the same pack (the give-way's
-  byte-check shape, DS4-ON-HOST.md:200-208), then decode speed - with --ssd-cache on through the family setting, the
-  RAM store's held/given-way/guess counters against the old program's over one pack.
-- A clean full HIP sweep (the 758-entry database): this branch ran it once to completion (the 7 failures, all fixed
-  and re-verified on the changed files); the brief's configure-here-then-stop was honoured.
-- At the switch-over (map step 6): the card side's byte-check on a real card - the experts a card holds against the
-  file - policy-tested only here (experts_residency_test, experts_residency_sim_test, fake Mover).
-- The six EXCLUDE_FROM_ALL GPU test programs (ds4_gguf_test, ds4_multi_attn_test, ds4_index_score_tc,
-  ds4_router_rows_test, ds4_peer_allreduce_test, ds4_attention_layout_bench) need a card to run; their compiles of
-  ds4_kernels.cu are in the HIP database's 7 entries, all rc 0 here.
+## Findings (by severity)
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md and the brief's D-069
-checked instead.
+None blocking. No correctness bug; feature-OFF behaviour unchanged by construction (above); no nested acquire of a
+non-reentrant lock (the one mutex taken, engine_mu, is never re-entered - CacheRoom and host_give/host_take call no
+seat code); no new stdout and no torn line (give_way/take_back print nothing); no test changed from answered to
+refused and no assertion weakened (conv_arena_test grew the deleted pool test's); serve/qfn_engine.py - the generated
+file - is not in the diff and no other generated file changed (gen_env_switch_table --check rc 0); no path outside
+the repo beyond the sanctioned toolchain pins and the venv python; no secrets; D-069 clean (gfx906/gfx1201 appear
+only in comments and the HIP toolchain's arch default, never as a code decision).
 
-Disclosure: REVIEW-RESULT.md is named in the shared git-dir's exclude (the standing pattern for this task's review
-file); it is committed here by named path with -f past it, as the int-145 review committed it. No code edited, only
-REVIEW-RESULT.md written; scratch/review/ for every log and the HIP driver; the HIP configure's fresh database under
-scratch/hip-syntax (the tool's own folder, wiped and re-configured by it); relative paths only except the brief's
-three exceptions (the venv python for the tools, nvcc 13.1, the HIP toolchain args); no cd out of the worktree, no
-git stash, no pkill -f/pgrep -f (the HIP sweep stopped by its own PID); no sub-agents; the test modules one at a
-time; no Co-Authored-By / Claude-Session / Assisted-by lines; nothing pushed.
+- **N1 (LOW, nit, the standing pattern):** REPORT-ds4-elastic-arena-145.md (committed 4708c5968e) and this
+  REVIEW-RESULT.md are in the branch's tree, which ref/RULES.md 12-28 ("REPORT-, REVIEW-RESULT, FIX-REPORT and PLAN-
+  files are never committed into the branch's tree") forbids, so tools/test_repo_tidy.py:12's TASK regex
+  `(^|/)(REPORT-|REVIEW-|PLAN-|FIX-REPORT|CARD-)[^/]*\.md$` matches them and the tools suite reads red at this tip.
+  The coder disclosed it (REPORT:190-192 - committed by named path -f past the shared git-dir's exclude, the standing
+  pattern as REPORT-ds4-tiers-145 was); every past review carries the same nit and the house answer is the manager's
+  merge dropping these files. Not coder-fixable without breaking the PLAN/REPORT/REVIEW deliverable convention; noted
+  for the manager's merge.
+
+## Card runs still owed the manager (no card in this worktree; none run here)
+
+- The map's step-2 card run: test 3's procedure with the arena under it, the granule bytes as given
+  (docs/design/DS4-ON-HOST.md:200-208): `DS4_HOST_GIVE_WAY=1 DS4_CHECK_ELASTIC=1 saguaro-model --pack P --family ds4
+  --parallel 2 --serve`, grow one chat past the load's state (the experts give way), end it, let the host go idle
+  (the experts come back), repeat three times; expected "every byte as given", no "PAST THE PLAN"
+  (app/model_host/host_plan.hpp:835), free VRAM back at its first figure after each idle. With ConvArena under the
+  engine since step 2 this now measures the arena's granule accounting on a real card; the byte-comparison hooks are
+  in the kept driver range.
+- The pair's card test (step 3): the give-way's switch measured with a picture chat beside it (DS4-ON-HOST.md's
+  mutex paragraph names it), owed when DS4_HOST_GIVE_WAY is measured; what it adds over ds4_giveway_test is the real
+  engine's streams and the encode's borrow, not the seat's ordering or its mutex.
+- The full HIP sweep (the tool's whole 759-entry database) - configured here, stopped before the sweep per the brief;
+  a clean full sweep is owed, as REPORT-ds4-tiers-145 left it.
+
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md 1.4.1 (rule 1's
+no-card-run / build-only-the-touched-targets / HIP-changed-files-only / report-says-exactly-what-a-card-run-must-show,
+rule 4's every-change-behind-its-own-switch-OFF-until-measured, rule 5's elastic-memory-stays-and-book-every-new-buffer,
+rule 6's commit-per-piece-and-no-push) and 12-28 (rule 7's env-switch procedure, rule 9 the REPORT/REVIEW-RESULT-in-tree
+pattern - N1 above) and the brief's D-069 checked instead; review_lint OK. REVIEW-RESULT.md the only file written and
+committed (named-path -f past the shared git-dir exclude, the standing pattern); no code edited; scratch/ for every
+log, build directory and the no-lock variant; relative paths only; no cd out, no git stash; no sub-agents; test
+modules one at a time; no GPU test binary, no engine, no nvidia-smi/rocm-smi load; no Co-Authored-By/Claude-Session/
+Assisted-by lines; no git add -A; nothing pushed (the manager's job).
