@@ -1,11 +1,14 @@
-// src/ds4/ds4_store.hpp - the RAM expert store (--ssd-cache; opt-in): the CPU lane's experts that are read in place (a
-// GGUF's routed experts the GPUs do not hold, --mmap-experts) kept whole in RAM slots of the store's own instead of the
-// OS page cache - which knows nothing of which experts are hot, reads a page at a time as the lane faults, and gives
-// them up to any other I/O.
+// ram_cache.hpp - the RAM expert store (--ssd-cache; opt-in), shared by the model families whose CPU lane reads experts
+// in place: the routed experts the GPUs do not hold kept whole in RAM slots of the store's own instead of the OS page
+// cache - which knows nothing of which experts are hot, reads a page at a time as the lane faults, and gives them up to
+// any other I/O.  Moved here from src/ds4/ds4_store.hpp (ds4-tiers-145 step 2, ref/MAP-ds4.md 2.1): the store, its
+// slot classes, its demand-before-guess read queue and its give-back are the shared tier's now; the model's files are
+// the caller's handles and its memory the caller's allocations, supplied as RamCache::Cfg's `io` and `mem` (the DeepSeek
+// engine wires them to src/ds4/ds4_os.hpp: O_DIRECT descriptors, buffered handles, anonymous memory).
 //  - a slot holds one expert: its three matrices, each in a region of whole 4096-byte pages, read from the model's
-//    files past the page cache (Linux: O_DIRECT - Pack's dfds; elsewhere, or where the file system refuses it, through
-//    the buffered handles), so each read lands its matrix at the region's start + (file offset % 4096): nothing is moved
-//    after the read, and a matrix lies at the page offset the file's mapping has it at
+//    files past the page cache (Linux: O_DIRECT - the model's unbuffered handles; elsewhere, or where the file system
+//    refuses it, through the buffered handles), so each read lands its matrix at the region's start + (file offset %
+//    4096): nothing is moved after the read, and a matrix lies at the page offset the file's mapping has it at
 //  - a slot is its layer's own size: each region the span of that matrix's aligned read at any page offset (its bytes
 //    rounded up to whole pages, and the page its file offset may start into), so an expert takes its own bytes, not
 //    the largest layer's (a GGUF quantizes its layers differently), and layers of one quantization take one size.  The
@@ -20,16 +23,15 @@
 //    class that asks late, or whose chunks were given back, still gets slots, and not one given back again at once
 //  - reads queue by kind: a demand read (the CPU lane waits for it) always before a guess (the lookahead's); a guess
 //    asked for becomes a demand read, and a guess still queued once the token is past its layer is dropped unread
-//    (with SAGUARO_DS4_PREFETCH_RECENT the guesses are fed in the recent-pick order - the conversation's recent
-//    picks first, then the profile's heat, then the gate's; the queue's rules are the same whatever their order)
+//    (the guesses are fed in whatever order the caller asks - the DeepSeek engine's, the conversation's recent picks
+//    first, then the profile's heat, then the gate's: saguaro/experts/recent_picks.hpp - the queue's rules are the
+//    same whatever their order)
 //  - the slots come in chunks (a class's) as they are first needed, while `grow_room` of RAM stays free beside them;
 //    watch() gives chunks back from the end (the newest first, of any class) when the free RAM falls below `floor`
 //  - put(): an expert whose bytes are in memory already (one the VRAM cache gives back to the CPU lane) copied into a
 //    slot - no read
 // Host code only (no GPU runtime): tests/ds4_store_test.cpp runs it over a file of fake experts.
 #pragma once
-
-#include "ds4_os.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -48,7 +50,7 @@
 #include <utility>
 #include <vector>
 
-namespace maya::ds4 {
+namespace saguaro::experts {
 
 /// --ssd-cache auto's size: the RAM free now less `room` (the system's and the owner's programs), at most `cap` (every
 /// expert it could hold); 0 below `min` (too little to be worth a store)
@@ -58,9 +60,11 @@ inline uint64_t store_auto_bytes(uint64_t avail, uint64_t room, uint64_t cap, ui
     return b >= min ? b : 0;
 }
 
-class ExpertStore {
+class RamCache {
 public:
-    static constexpr uint64_t kAlign = os::kDirectAlign;
+    /// the page a slot's regions are cut at (and the alignment an unbuffered read of a file needs)
+    static constexpr uint64_t kAlign = 4096;
+    static constexpr intptr_t kBadHandle = -1;
     /// a layer's experts in the files: expert e's matrix r (0 gate, 1 up, 2 down) is bytes[r] at off[r] + e stride[r]
     /// of file file[r] (n_exp 0: a layer the store does not cover); n_hold: how many of them it holds at once at most
     /// (-1: n_exp) - the CPU lane's, where the VRAM's never come in; a class has no more slots than its layers' sum
@@ -69,11 +73,31 @@ public:
         int file[3] = {-1, -1, -1};
         uint64_t off[3] = {0, 0, 0}, stride[3] = {0, 0, 0}, bytes[3] = {0, 0, 0};
     };
-    /// the model's files: each one's handle for buffered reads from any thread (os::open_par), its unbuffered one
-    /// (os::open_direct; kBadFd: none) and its path (for `unbuffered`)
+    /// the model's files: each one's handle for buffered reads from any thread (the caller's own; kBadHandle: none),
+    /// its unbuffered one (kBadHandle: none - read() then goes straight to the buffered handle) and its path (for
+    /// `unbuffered`'s per-reader handles)
     struct Files {
-        std::vector<os::fd_t> buf, direct;
+        std::vector<intptr_t> buf, direct;
         std::vector<std::string> paths;
+    };
+    /// the model's files as reads, and the store's memory as allocations - the caller's own (the DeepSeek engine's are
+    /// src/ds4/ds4_os.hpp's: O_DIRECT descriptors, buffered handles, anonymous memory).  The store opens and frees
+    /// nothing of its own: it reads through these and grows its chunks through them.  A null `pread` or `alloc`: every
+    /// read fails and the store never grows (init still succeeds - it is the caller's choice to run without them).
+    struct Io {
+        // one span of a file into dst (the store passes the destination the bytes must land at: for a buffered read
+        // the region's start + the file offset's page lead)
+        std::function<bool(intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst)> pread;
+        // the same past the page cache, an aligned span into dst (the bytes land at dst + off % kAlign); null: never
+        std::function<bool(intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst)> pread_direct;
+        // (`unbuffered`: Windows' slow path - a per-reader handle of its own, opened as first needed)
+        std::function<intptr_t(const std::string& path)> open_unbuffered;
+        std::function<bool(intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst)> pread_unbuffered;
+        void (*close)(intptr_t fd) = nullptr;   // a reader's own unbuffered handle, when the store ends
+    };
+    struct Mem {
+        std::function<void*(size_t bytes)> alloc;   // a chunk's memory (the caller's NUMA rule)
+        void (*release)(void* p, size_t bytes) = nullptr;
     };
     enum Policy { kLru = 0, kLfu = 1 };
     /// (tests) a read about to start
@@ -93,11 +117,13 @@ public:
         int readers = 8;                       // reading threads
         float decay = 0.9f;                    // lfu: a layer's heats x decay every `decay_every` asks of the layer
         int decay_every = 256;
-        // (Windows) each reader its own FILE_FLAG_NO_BUFFERING handles (os::open_unbuffered) - Windows' unbuffered
-        // reads of a mapped file take a slow path (ds4_os.hpp), so off by default there: the buffered handles
+        // (Windows) each reader its own unbuffered handles (`io.open_unbuffered`) - Windows' unbuffered reads of a
+        // mapped file take a slow path, so off by default there: the buffered handles
         bool unbuffered = false;
         std::function<uint64_t()> ram_avail;   // the RAM this process can still get (null or ~0: unknown)
         std::function<void(const ReadNote&)> before_read;   // (tests) called by a reader before each read
+        Io io;   // the model's files as reads (pread: required)
+        Mem mem;   // the store's memory as allocations (alloc: required for the store to hold anything)
     };
     /// counters (any thread): asks served from a slot, asks read (or not: no_slot), the lookahead's guesses (asked for
     /// later, given up unasked, dropped unread), slots given up for another expert, reads failed, experts put, bytes
@@ -118,10 +144,10 @@ public:
         std::vector<uint64_t> gen;   // (its slots' gen at begin(): the slot holds its expert while they match)
     };
 
-    ExpertStore() = default;
-    ExpertStore(const ExpertStore&) = delete;
-    ExpertStore& operator=(const ExpertStore&) = delete;
-    ~ExpertStore() {
+    RamCache() = default;
+    RamCache(const RamCache&) = delete;
+    RamCache& operator=(const RamCache&) = delete;
+    ~RamCache() {
         {
             std::lock_guard<std::mutex> lk(w_mu_);
             w_quit_ = true;
@@ -136,7 +162,8 @@ public:
         }
         q_cv_.notify_all();
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
-        for (const Chunk& c : chunks_) os::anon_free(c.p, c.bytes);
+        for (const Chunk& c : chunks_)
+            if (cfg_.mem.release) cfg_.mem.release(c.p, c.bytes);
     }
 
     /// a slot's bytes for layer g's experts (0: a layer the store does not cover), and where matrix r's region starts
@@ -562,7 +589,8 @@ public:
             for (size_t k = 0; k < cls_.size(); ++k)
                 cls_[k].grow_ok = av >= cfg_.floor && av >= ram_need((int) k, chunk_n((int) k) * cls_[k].bytes);
         }
-        for (const auto& ch : to_free) os::anon_free(ch.first, ch.second);
+        for (const auto& ch : to_free)
+            if (cfg_.mem.release) cfg_.mem.release(ch.first, ch.second);
         return gave;
     }
 
@@ -760,7 +788,11 @@ private:
             c.grow_ok = false;   // (until watch() sees the room)
             return false;
         }
-        uint8_t* p = (uint8_t*) os::anon_alloc(bytes, -1, 1);
+        if (!cfg_.mem.alloc) {
+            c.grow_ok = false;
+            return false;
+        }
+        uint8_t* p = (uint8_t*) cfg_.mem.alloc(bytes);
         if (p == nullptr) {
             c.grow_ok = false;
             return false;
@@ -862,40 +894,42 @@ private:
     // one matrix into its region: unbuffered (the aligned span, the bytes landing at dst + the lead), else buffered
     // straight to where they belong.  A file whose unbuffered read fails where the buffered one then works (a file
     // system or a USB bridge that opens with O_DIRECT but refuses its reads) is read buffered from then on
-    bool read(const Job& j, std::vector<os::fd_t>& own, std::vector<char>& tried) {
+    bool read(const Job& j, std::vector<intptr_t>& own, std::vector<char>& tried) {
         const size_t f = (size_t) j.file;
         bool direct_failed = false;
-        if (f < files_.direct.size() && files_.direct[f] != os::kBadFd && !no_direct_[f].load(std::memory_order_relaxed)) {
-            if (os::pread_direct(files_.direct[f], j.dst, j.len, j.off)) {
+        if (cfg_.io.pread_direct && f < files_.direct.size() && files_.direct[f] != kBadHandle &&
+            !no_direct_[f].load(std::memory_order_relaxed)) {
+            if (cfg_.io.pread_direct(files_.direct[f], j.off, j.len, j.dst)) {
                 counts_.direct_bytes.fetch_add((int64_t) j.len, std::memory_order_relaxed);
                 return true;
             }
             direct_failed = true;
         }
-        if (cfg_.unbuffered && f < files_.paths.size()) {
+        if (cfg_.unbuffered && cfg_.io.open_unbuffered && f < files_.paths.size()) {
             if (own.size() <= f) {
-                own.resize(f + 1, os::kBadFd);
+                own.resize(f + 1, kBadHandle);
                 tried.resize(f + 1, 0);
             }
             if (!tried[f]) {
                 tried[f] = 1;
-                own[f] = os::open_unbuffered(files_.paths[f]);
+                own[f] = cfg_.io.open_unbuffered(files_.paths[f]);
             }
-            if (own[f] != os::kBadFd && os::pread_unbuffered(own[f], j.dst, j.len, j.off)) {
+            if (own[f] != kBadHandle && cfg_.io.pread_unbuffered &&
+                cfg_.io.pread_unbuffered(own[f], j.off, j.len, j.dst)) {
                 counts_.direct_bytes.fetch_add((int64_t) j.len, std::memory_order_relaxed);
                 return true;
             }
         }
-        const bool ok = f < files_.buf.size() && files_.buf[f] != os::kBadFd &&
-                        os::pread_par(files_.buf[f], j.dst + j.off % kAlign, j.len, j.off);
+        const bool ok = cfg_.io.pread && f < files_.buf.size() && files_.buf[f] != kBadHandle &&
+                        cfg_.io.pread(files_.buf[f], j.off, j.len, j.dst + j.off % kAlign);
         if (ok && direct_failed && !no_direct_[f].exchange(true)) {
             counts_.direct_off.fetch_add(1, std::memory_order_relaxed);
-            std::fprintf(stderr, "saguaro ds4: RAM store: unbuffered reads of file %zu fail - it is read through the page cache\n", f);
+            std::fprintf(stderr, "saguaro: the RAM store: unbuffered reads of file %zu fail - it is read through the page cache\n", f);
         }
         return ok;
     }
     void reader() {
-        std::vector<os::fd_t> own;   // (unbuffered: this reader's own handles, opened as first needed)
+        std::vector<intptr_t> own;   // (unbuffered: this reader's own handles, opened as first needed)
         std::vector<char> tried;
         for (;;) {
             Job j;
@@ -914,7 +948,8 @@ private:
             sp.left.fetch_sub(1, std::memory_order_acq_rel);
             landed();
         }
-        for (os::fd_t f : own) os::close_fd(f);
+        for (intptr_t f : own)
+            if (cfg_.io.close) cfg_.io.close(f);
     }
 
     Cfg cfg_;
@@ -947,4 +982,4 @@ private:
     Counts counts_;
 };
 
-}  // namespace maya::ds4
+}  // namespace saguaro::experts

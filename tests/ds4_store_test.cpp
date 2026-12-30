@@ -1,18 +1,20 @@
-// ds4_store_test: the RAM expert store (src/ds4/ds4_store.hpp, --ssd-cache) over files of fake experts, CPU only -
+// ds4_store_test: the RAM expert store (runtime/experts ram_cache.hpp, --ssd-cache) over files of fake experts, CPU only -
 // the reads (unbuffered where the file system takes O_DIRECT, and buffered), where a matrix lands in its slot, which
 // expert gives way (lru, lfu), the read queue (demand before guesses, a guess asked for, stale guesses dropped), the
 // store giving RAM back below its floor (a fake free-RAM figure), preload (the hottest kept longest), the miss split's
 // order (hits at once, each miss as its read lands, a failed read read in place), put() and acquire(); and layers of
 // different sizes: each expert's slot its own size, the budget spent by those bytes, eviction within a size, RAM
 // given back across sizes, two layers of one size whose matrices split it otherwise, the room kept (in the budget and
-// in RAM) for a size that holds none.  And the recent-pick guess signal (src/ds4/ds4_prefetch_recent.hpp,
-// SAGUARO_DS4_PREFETCH_RECENT): the ring's most-recent-picks order, the recents-then-heat candidates, and the
-// store's queue over guesses fed in that order (a guessed read that becomes demand promoted, stale ones dropped).
+// in RAM) for a size that holds none.  And the recent-pick guess signal (saguaro/experts/recent_picks.hpp - the
+// shared tier's ring since ds4-tiers-145 step 2, SAGUARO_DS4_PREFETCH_RECENT): the ring's most-recent-picks order, the
+// recents-then-heat candidates, and the store's queue over guesses fed in that order (a guessed read that becomes
+// demand promoted, stale ones dropped).
 // Usage: ds4_store_test [dir] (the fake model's files are written there, ~2 MB, and removed; default: the current
 // directory - a file system that enforces O_DIRECT's alignment, ext4 or xfs, tests the unbuffered reads for real).
-// Build: g++ -std=c++17 -O2 -pthread -I src/ds4 tests/ds4_store_test.cpp
-#include "ds4_prefetch_recent.hpp"
-#include "ds4_store.hpp"
+// Build: g++ -std=c++20 -O2 -pthread -I src/ds4 -I runtime/experts/include tests/ds4_store_test.cpp
+#include "saguaro/experts/recent_picks.hpp"
+#include "saguaro/experts/ram_cache.hpp"
+#include "ds4_os.hpp"
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -33,7 +35,7 @@
 #include <utility>
 #include <vector>
 
-using maya::ds4::ExpertStore;
+using saguaro::experts::RamCache;
 namespace os = maya::ds4::os;
 
 namespace {
@@ -66,9 +68,9 @@ uint8_t byte_at(int f, uint64_t p) {
 }
 struct Model {
     std::vector<std::string> paths;
-    std::vector<ExpertStore::Geo> geo;
-    ExpertStore::Files files;   // (direct)
-    ExpertStore::Files plain;   // (buffered only)
+    std::vector<RamCache::Geo> geo;
+    RamCache::Files files;   // (direct)
+    RamCache::Files plain;   // (buffered only)
     bool direct_open = false;
     ~Model() {
         for (os::fd_t f : files.buf) os::close_fd(f);
@@ -80,7 +82,7 @@ bool make_model(const std::string& dir, Model& m) {
     uint64_t size[3] = {777, 0, 0};
     m.geo.resize(7);
     for (int l = 0; l < 3; ++l) {
-        ExpertStore::Geo& g = m.geo[(size_t) l];
+        RamCache::Geo& g = m.geo[(size_t) l];
         g.n_exp = kExp;
         const int f = l < 2 ? 0 : 1;
         for (int r = 0; r < 3; ++r) {
@@ -91,11 +93,11 @@ bool make_model(const std::string& dir, Model& m) {
             size[f] += kExp * kBytes[r];
         }
     }
-    ExpertStore::Geo& bad = m.geo[3];   // (past the end)
+    RamCache::Geo& bad = m.geo[3];   // (past the end)
     bad = m.geo[2];
     for (int r = 0; r < 3; ++r) bad.off[r] = size[1] + 1000000 + (uint64_t) r * 100000;
     for (int l = 4; l < 7; ++l) {
-        ExpertStore::Geo& g = m.geo[(size_t) l];
+        RamCache::Geo& g = m.geo[(size_t) l];
         g.n_exp = kExp;
         for (int r = 0; r < 3; ++r) {
             g.file[r] = 2;
@@ -127,7 +129,7 @@ bool make_model(const std::string& dir, Model& m) {
     return m.files.buf[0] != os::kBadFd && m.files.buf[1] != os::kBadFd && m.files.buf[2] != os::kBadFd;
 }
 bool same(const Model& m, int layer, int e, int r, const uint8_t* p) {
-    const ExpertStore::Geo& g = m.geo[(size_t) layer];
+    const RamCache::Geo& g = m.geo[(size_t) layer];
     const uint64_t off = g.off[r] + (uint64_t) e * g.stride[r];
     if (((uintptr_t) p) % 4096 != off % 4096) return false;   // (the page offset the file's mapping has it at)
     for (uint64_t i = 0; i < g.bytes[r]; ++i)
@@ -139,7 +141,7 @@ struct Mem {
     std::vector<uint8_t> v[3];
     const uint8_t* p[3];
     Mem(const Model& m, int l, int e) {
-        const ExpertStore::Geo& g = m.geo[(size_t) l];
+        const RamCache::Geo& g = m.geo[(size_t) l];
         for (int r = 0; r < 3; ++r) {
             for (uint64_t i = 0; i < g.bytes[r]; ++i)
                 v[r].push_back(byte_at(g.file[r], g.off[r] + (uint64_t) e * g.stride[r] + i));
@@ -153,9 +155,9 @@ struct Gate {
     std::mutex mu;
     std::condition_variable cv;
     std::set<std::pair<int, int>> shut;
-    std::vector<ExpertStore::ReadNote> notes;
+    std::vector<RamCache::ReadNote> notes;
     int misaligned = 0;
-    void hook(const ExpertStore::ReadNote& n) {
+    void hook(const RamCache::ReadNote& n) {
         std::unique_lock<std::mutex> lk(mu);
         notes.push_back(n);
         if (((uintptr_t) n.dst) % 4096 != 0) ++misaligned;
@@ -176,7 +178,7 @@ struct Gate {
         std::lock_guard<std::mutex> lk(mu);
         return notes.size();
     }
-    std::vector<ExpertStore::ReadNote> seen() {
+    std::vector<RamCache::ReadNote> seen() {
         std::lock_guard<std::mutex> lk(mu);
         return notes;
     }
@@ -194,31 +196,45 @@ struct Mk {
     size_t budget = 0;      // (bytes; 0: `slots` of the first covered layer's slot)
     int from = 0, to = 4;   // the layers the store covers, [from, to): 0-3 one size (the tests before the sizes)
     int hold = -1;          // (their n_hold)
-    ExpertStore::Policy policy = ExpertStore::kLru;
+    RamCache::Policy policy = RamCache::kLru;
     int readers = 4;
     bool direct = true;
     Gate* gate = nullptr;
     std::function<uint64_t()> avail;
 };
-bool make_store(const Model& m, const Mk& k, ExpertStore& st) {
-    ExpertStore::Cfg c;
+bool make_store(const Model& m, const Mk& k, RamCache& st) {
+    RamCache::Cfg c;
     c.chunk_slots = k.chunk;
     c.policy = k.policy;
     c.readers = k.readers;
     c.ram_avail = k.avail;
-    if (k.gate != nullptr) c.before_read = [g = k.gate](const ExpertStore::ReadNote& n) { g->hook(n); };
-    std::vector<ExpertStore::Geo> geo = m.geo;
+    // (the store reads and allocates through the caller's handles and memory - here ds4_os's, as the engine's are)
+    c.io.pread = [](intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst) {
+        return os::pread_par((os::fd_t) fd, dst, len, off);
+    };
+    c.io.pread_direct = [](intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst) {
+        return os::pread_direct((os::fd_t) fd, dst, len, off);
+    };
+    c.io.open_unbuffered = [](const std::string& path) { return (intptr_t) os::open_unbuffered(path); };
+    c.io.pread_unbuffered = [](intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst) {
+        return os::pread_unbuffered((os::fd_t) fd, dst, len, off);
+    };
+    c.io.close = [](intptr_t fd) { os::close_fd((os::fd_t) fd); };
+    c.mem.alloc = [](size_t bytes) { return os::anon_alloc(bytes, -1, 1); };
+    c.mem.release = [](void* p, size_t bytes) { os::anon_free(p, bytes); };
+    if (k.gate != nullptr) c.before_read = [g = k.gate](const RamCache::ReadNote& n) { g->hook(n); };
+    std::vector<RamCache::Geo> geo = m.geo;
     for (int l = 0; l < (int) geo.size(); ++l)
         if (l < k.from || l >= k.to) geo[(size_t) l].n_exp = 0;   // (a layer it does not cover)
         else geo[(size_t) l].n_hold = k.hold;
-    c.budget = k.budget != 0 ? k.budget : k.slots * ExpertStore::slot_layout(geo[(size_t) k.from]);
+    c.budget = k.budget != 0 ? k.budget : k.slots * RamCache::slot_layout(geo[(size_t) k.from]);
     std::string err;
     return st.init(c, geo, k.direct ? m.files : m.plain, err);
 }
 
 // a window's ask of experts es of layer l: every one handed out, then released; returns the kinds begin() gave
-std::vector<uint8_t> ask(ExpertStore& st, const Model& m, int l, const std::vector<int>& es, bool check = true) {
-    ExpertStore::Hold h;
+std::vector<uint8_t> ask(RamCache& st, const Model& m, int l, const std::vector<int>& es, bool check = true) {
+    RamCache::Hold h;
     st.begin(l, es.data(), (int) es.size(), h);
     const std::vector<uint8_t> kinds = h.st;
     std::vector<int> out;
@@ -226,7 +242,7 @@ std::vector<uint8_t> ask(ExpertStore& st, const Model& m, int l, const std::vect
     while (st.next(h, out, true))
         for (int i : out) {
             ++got;
-            if (check && h.st[(size_t) i] == ExpertStore::kHit)
+            if (check && h.st[(size_t) i] == RamCache::kHit)
                 for (int r = 0; r < 3; ++r) EXPECT(same(m, l, h.e[(size_t) i], r, st.mat(h, i, r)));
         }
     EXPECT(got == es.size());
@@ -236,11 +252,11 @@ std::vector<uint8_t> ask(ExpertStore& st, const Model& m, int l, const std::vect
 
 void test_auto_size() {
     const uint64_t G = 1ull << 30;
-    EXPECT(maya::ds4::store_auto_bytes(64 * G, 12 * G, 100 * G, 4 * G) == 52 * G);
-    EXPECT(maya::ds4::store_auto_bytes(64 * G, 12 * G, 30 * G, 4 * G) == 30 * G);
-    EXPECT(maya::ds4::store_auto_bytes(14 * G, 12 * G, 100 * G, 4 * G) == 0);
-    EXPECT(maya::ds4::store_auto_bytes(10 * G, 12 * G, 100 * G, 4 * G) == 0);
-    EXPECT(maya::ds4::store_auto_bytes(~0ull, 12 * G, 100 * G, 4 * G) == 0);
+    EXPECT(saguaro::experts::store_auto_bytes(64 * G, 12 * G, 100 * G, 4 * G) == 52 * G);
+    EXPECT(saguaro::experts::store_auto_bytes(64 * G, 12 * G, 30 * G, 4 * G) == 30 * G);
+    EXPECT(saguaro::experts::store_auto_bytes(14 * G, 12 * G, 100 * G, 4 * G) == 0);
+    EXPECT(saguaro::experts::store_auto_bytes(10 * G, 12 * G, 100 * G, 4 * G) == 0);
+    EXPECT(saguaro::experts::store_auto_bytes(~0ull, 12 * G, 100 * G, 4 * G) == 0);
 }
 
 void test_reads(const Model& m, bool direct) {
@@ -248,16 +264,16 @@ void test_reads(const Model& m, bool direct) {
     Mk k;
     k.direct = direct;
     k.gate = &gate;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.slot_bytes(0) % 4096 == 0);
     std::vector<int> all;
     for (int e = 0; e < kExp; ++e) all.push_back(e);
     for (int l = 0; l < 3; ++l) {
         const std::vector<uint8_t> a = ask(st, m, l, all);
-        EXPECT(std::count(a.begin(), a.end(), ExpertStore::kMiss) == kExp);
+        EXPECT(std::count(a.begin(), a.end(), RamCache::kMiss) == kExp);
         const std::vector<uint8_t> b = ask(st, m, l, all);   // (all here now)
-        EXPECT(std::count(b.begin(), b.end(), ExpertStore::kHit) == kExp);
+        EXPECT(std::count(b.begin(), b.end(), RamCache::kHit) == kExp);
     }
     EXPECT(st.counts().misses.load() == 3 * kExp);
     EXPECT(st.counts().hits.load() == 3 * kExp);
@@ -280,20 +296,20 @@ void test_direct_refused(const Model& m) {
     for (const std::string& p : m.paths) bad.plain.direct.push_back(os::fd_t(::open(p.c_str(), O_WRONLY)));
     Mk k;
     k.direct = false;   // (bad.plain: the refusing handles as the direct ones)
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(bad, k, st));
     std::vector<int> all;
     for (int e = 0; e < kExp; ++e) all.push_back(e);
     for (int l = 0; l < 3; ++l) {
         const std::vector<uint8_t> a = ask(st, m, l, all);
-        EXPECT(std::count(a.begin(), a.end(), ExpertStore::kMiss) == kExp);
+        EXPECT(std::count(a.begin(), a.end(), RamCache::kMiss) == kExp);
     }
     EXPECT(st.counts().failed.load() == 0);
     EXPECT(st.counts().direct_bytes.load() == 0);
     EXPECT(st.counts().direct_off.load() == 2);   // (once a file)
     for (os::fd_t f : bad.plain.direct) os::close_fd(f);
     bad.paths.clear();   // (m's files: m removes them)
-    bad.files = ExpertStore::Files{};
+    bad.files = RamCache::Files{};
 #else
     (void) m;
 #endif
@@ -302,7 +318,7 @@ void test_direct_refused(const Model& m) {
 void test_lru(const Model& m) {
     Mk k;
     k.slots = 4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     for (int e : {0, 1, 2, 3}) ask(st, m, 0, {e});   // A B C D
     ask(st, m, 0, {0});                               // A again
@@ -317,8 +333,8 @@ void test_lru(const Model& m) {
 void test_lfu(const Model& m) {
     Mk k;
     k.slots = 4;
-    k.policy = ExpertStore::kLfu;
-    ExpertStore st;
+    k.policy = RamCache::kLfu;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     for (int e : {0, 1, 2, 3, 0, 0, 2}) ask(st, m, 1, {e});   // heats A 3, B 1, C 2, D 1 (B the older of the ones)
     ask(st, m, 1, {4});                                     // E: B
@@ -332,21 +348,21 @@ void test_lfu(const Model& m) {
 void test_pinned(const Model& m) {
     Mk k;
     k.slots = 4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     const std::vector<int> four = {0, 1, 2, 3};
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(2, four.data(), 4, h);
     std::vector<int> out;
     while (st.next(h, out, true)) {
     }
     const std::vector<uint8_t> k5 = ask(st, m, 2, {4});   // (every slot pinned: nothing to give up)
-    EXPECT(k5.size() == 1 && k5[0] == ExpertStore::kNone);
+    EXPECT(k5.size() == 1 && k5[0] == RamCache::kNone);
     EXPECT(st.counts().no_slot.load() == 1);
     EXPECT(st.counts().evicted.load() == 0);
     st.release(h);
     const std::vector<uint8_t> k6 = ask(st, m, 2, {4});
-    EXPECT(k6.size() == 1 && k6[0] == ExpertStore::kMiss);
+    EXPECT(k6.size() == 1 && k6[0] == RamCache::kMiss);
 }
 
 void test_queue(const Model& m) {
@@ -355,7 +371,7 @@ void test_queue(const Model& m) {
         Mk k;
         k.readers = 1;
         k.gate = &gate;
-        ExpertStore st;
+        RamCache st;
         EXPECT(make_store(m, k, st));
         gate.close(0, 1);
         EXPECT(st.guess(0, 1));
@@ -364,7 +380,7 @@ void test_queue(const Model& m) {
         EXPECT(st.guess(0, 3));
         EXPECT(!st.guess(0, 3));   // (on its way already)
         const int d = 4;
-        ExpertStore::Hold h;
+        RamCache::Hold h;
         st.begin(1, &d, 1, h);
         gate.open(0, 1);
         std::vector<int> out;
@@ -372,7 +388,7 @@ void test_queue(const Model& m) {
         }
         st.release(h);
         EXPECT(wait_for([&] { return gate.count() == 12; }));
-        const std::vector<ExpertStore::ReadNote> n = gate.seen();
+        const std::vector<RamCache::ReadNote> n = gate.seen();
         EXPECT(n[0].layer == 0 && n[0].e == 1 && n[0].guess);
         for (int i = 1; i <= 3; ++i) EXPECT(n[(size_t) i].layer == 1 && n[(size_t) i].e == 4 && !n[(size_t) i].guess);
         for (int i = 4; i < 12; ++i) EXPECT(n[(size_t) i].guess);
@@ -387,7 +403,7 @@ void test_queue(const Model& m) {
         Mk k;
         k.readers = 1;
         k.gate = &gate;
-        ExpertStore st;
+        RamCache st;
         EXPECT(make_store(m, k, st));
         gate.close(0, 5);
         EXPECT(st.guess(0, 5));
@@ -397,9 +413,9 @@ void test_queue(const Model& m) {
         EXPECT(st.guess(1, 2));
         EXPECT(st.guess(2, 7));
         const int d = 7;   // layer 2's guess asked for
-        ExpertStore::Hold h;
+        RamCache::Hold h;
         st.begin(2, &d, 1, h);
-        EXPECT(h.st[0] == ExpertStore::kMiss);
+        EXPECT(h.st[0] == RamCache::kMiss);
         EXPECT(st.counts().guess_used.load() == 1);
         EXPECT(st.cancel_stale(1) == 2);   // (0/6 and 1/2; 0/5 is being read: it finishes)
         EXPECT(st.counts().cancelled.load() == 2);
@@ -408,10 +424,10 @@ void test_queue(const Model& m) {
         std::vector<int> out;
         while (st.next(h, out, true)) {
         }
-        EXPECT(h.st[0] == ExpertStore::kHit);
+        EXPECT(h.st[0] == RamCache::kHit);
         st.release(h);
         EXPECT(wait_for([&] { return gate.count() == 9; }));   // 0/5, 2/7 (asked), 0/5's other two, 2/6
-        const std::vector<ExpertStore::ReadNote> n = gate.seen();
+        const std::vector<RamCache::ReadNote> n = gate.seen();
         EXPECT(n[1].layer == 2 && n[1].e == 7 && !n[1].guess && n[3].e == 7);
         EXPECT(n[4].layer == 0 && n[4].e == 5 && n[5].e == 5);
         EXPECT(n[6].layer == 2 && n[6].e == 6 && n[6].guess);
@@ -421,12 +437,13 @@ void test_queue(const Model& m) {
     }
 }
 
-// SAGUARO_DS4_PREFETCH_RECENT (ds4_prefetch_recent.hpp): the ring keeps each layer's most recent picks, newest
-// first and distinct (a re-pick moves an expert to the front, stamped with the window that picked it), and the
-// candidate order is the recents then the heat, deduped, at most 2 * keep (qfn_prefetch.cpp's list_locked)
+// SAGUARO_DS4_PREFETCH_RECENT (saguaro/experts/recent_picks.hpp - the shared tier's ring since ds4-tiers-145
+// step 2): the ring keeps each layer's most recent picks, newest first and distinct (a re-pick moves an expert to
+// the front, stamped with the window that picked it), and the candidate order is the recents then the heat, deduped,
+// at most 2 * keep (qfn_prefetch.cpp's list_locked)
 void test_prefetch_recent_book() {
-    using maya::ds4::RecentPicks;
-    using maya::ds4::prefetch_candidates;
+    using saguaro::experts::prefetch_candidates;
+    using saguaro::experts::RecentPicks;
     RecentPicks rp;
     rp.init({8, 8}, 3);
     EXPECT(rp.keep() == 3);
@@ -478,7 +495,7 @@ void test_prefetch_recent_queue(const Model& m) {
     Mk k;
     k.readers = 1;
     k.gate = &gate;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     // layer 0's recents (newest first): 5, then 3; the gate's guesses add 6 and 7 - fed in that order
     gate.close(0, 5);
@@ -489,9 +506,9 @@ void test_prefetch_recent_queue(const Model& m) {
     EXPECT(st.guess(0, 7));
     // the token arrives at layer 0: its picks are the recent 3 (its guess becomes demand) and 4 (a miss)
     const int d[2] = {3, 4};
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(0, d, 2, h);
-    EXPECT(h.st[0] == ExpertStore::kMiss && h.st[1] == ExpertStore::kMiss);
+    EXPECT(h.st[0] == RamCache::kMiss && h.st[1] == RamCache::kMiss);
     EXPECT(st.counts().guess_used.load() == 1);   // (3: its guess asked for)
     EXPECT(st.cancel_stale(1) == 2);   // (6 and 7 - still all queued: dropped unread; 5 is being read: it finishes)
     EXPECT(st.counts().cancelled.load() == 2);
@@ -499,10 +516,10 @@ void test_prefetch_recent_queue(const Model& m) {
     std::vector<int> out;
     while (st.next(h, out, true)) {
     }
-    EXPECT(h.st[0] == ExpertStore::kHit && h.st[1] == ExpertStore::kHit);
+    EXPECT(h.st[0] == RamCache::kHit && h.st[1] == RamCache::kHit);
     st.release(h);
     EXPECT(wait_for([&] { return st.has(0, 3) && st.has(0, 5) && st.has(0, 4); }));
-    const std::vector<ExpertStore::ReadNote> n = gate.seen();
+    const std::vector<RamCache::ReadNote> n = gate.seen();
     EXPECT(n.size() == 9);   // (5's three, 3's three, 4's three - 6's and 7's dropped unread)
     for (const auto& x : n) EXPECT(!(x.layer == 0 && (x.e == 6 || x.e == 7)));
     // (the order: 5's first read (held), then 3's three - the promoted guess, ahead of the queue's rest - then
@@ -521,18 +538,18 @@ void test_preload(const Model& m) {
     {
         Mk k;
         k.slots = 4;
-        ExpertStore st;
+        RamCache st;
         EXPECT(make_store(m, k, st));
         const std::vector<std::pair<int, int>> list = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}};
         EXPECT(st.preload(list, 0) == 4);   // (the hottest four)
         EXPECT(st.has(0, 0) && st.has(0, 1) && st.has(0, 2) && st.has(0, 3) && !st.has(0, 4) && !st.has(0, 5));
         const std::vector<uint8_t> a = ask(st, m, 0, {0, 1, 2, 3});
-        EXPECT(std::count(a.begin(), a.end(), ExpertStore::kHit) == 4);
+        EXPECT(std::count(a.begin(), a.end(), RamCache::kHit) == 4);
     }
     {   // the list's last (the spare ones) give way first, the hottest last
         Mk k;
         k.slots = 4;
-        ExpertStore st;
+        RamCache st;
         EXPECT(make_store(m, k, st));
         EXPECT(st.preload({{1, 0}, {1, 1}, {2, 6}, {2, 7}}, 0) == 4);
         ask(st, m, 0, {0});
@@ -545,7 +562,7 @@ void test_preload(const Model& m) {
     {   // leave: a slot's bytes kept for the demand
         Mk k;
         k.slots = 4;
-        ExpertStore st;
+        RamCache st;
         EXPECT(make_store(m, k, st));
         EXPECT(st.preload({{0, 0}, {0, 1}, {0, 2}, {0, 3}}, st.slot_bytes(0)) == 3);
         EXPECT(st.preload({{0, 0}, {0, 1}}, 0) == 0);   // (here already)
@@ -560,7 +577,7 @@ void test_shrink(const Model& m) {
     k.slots = 8;
     k.chunk = 2;
     k.avail = [&] { return avail.load(); };
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     std::vector<std::pair<int, int>> list;
     for (int e = 0; e < kExp; ++e) list.push_back({0, e});
@@ -581,11 +598,11 @@ void test_shrink(const Model& m) {
     EXPECT(!st.has(0, 0) && !st.has(0, 7));
     EXPECT(st.counts().shrunk.load() == 4);
     const std::vector<uint8_t> a = ask(st, m, 0, {1});   // (no chunk while RAM is short: read in place)
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kNone);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kNone);
     avail = 9 * G;   // (above the floor, but not 8 GB beside a chunk yet... 9 GB is)
     EXPECT(st.watch() == 0);
     const std::vector<uint8_t> b = ask(st, m, 0, {1});
-    EXPECT(b.size() == 1 && b[0] == ExpertStore::kMiss);
+    EXPECT(b.size() == 1 && b[0] == RamCache::kMiss);
     EXPECT(st.slots_now() == 2);
     avail = 5 * G;   // (above the floor: kept, but no new chunk)
     EXPECT(st.watch() == 0);
@@ -601,16 +618,16 @@ void test_split(const Model& m) {
     Gate gate;
     Mk k;
     k.gate = &gate;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.preload({{1, 0}}, 0) == 1);
     gate.close(1, 1);
     gate.close(1, 2);
     gate.close(1, 3);
     const std::vector<int> es = {3, 0, 2, 1};   // (D, A, C, B: A held)
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(1, es.data(), 4, h);
-    EXPECT(h.st[1] == ExpertStore::kHit && h.st[0] == ExpertStore::kMiss && h.st[3] == ExpertStore::kMiss);
+    EXPECT(h.st[1] == RamCache::kHit && h.st[0] == RamCache::kMiss && h.st[3] == RamCache::kMiss);
     std::vector<int> out;
     EXPECT(st.next(h, out, false) && out.size() == 1 && out[0] == 1);   // the hit at once
     EXPECT(!st.next(h, out, false));                                    // (the misses not in)
@@ -631,7 +648,7 @@ void test_split(const Model& m) {
         gate.close(1, 4);
         gate.close(1, 5);
         const std::vector<int> two = {4, 5};
-        ExpertStore::Hold h2;
+        RamCache::Hold h2;
         st.begin(1, two.data(), 2, h2);
         gate.open(1, 4);
         gate.open(1, 5);
@@ -641,12 +658,12 @@ void test_split(const Model& m) {
     }
     {   // a read that fails: read in place (no slot, no bytes), the slot back
         const std::vector<int> one = {2};
-        ExpertStore::Hold h3;
+        RamCache::Hold h3;
         const size_t held0 = st.held();
         st.begin(3, one.data(), 1, h3);
-        EXPECT(h3.st[0] == ExpertStore::kMiss);
+        EXPECT(h3.st[0] == RamCache::kMiss);
         EXPECT(st.next(h3, out, true) && out.size() == 1);
-        EXPECT(h3.st[0] == ExpertStore::kNone && st.mat(h3, 0, 0) == nullptr);
+        EXPECT(h3.st[0] == RamCache::kNone && st.mat(h3, 0, 0) == nullptr);
         st.release(h3);
         EXPECT(st.counts().failed.load() == 1);
         EXPECT(st.held() == held0 && !st.has(3, 2));
@@ -657,13 +674,13 @@ void test_split(const Model& m) {
 void test_put(const Model& m) {
     Mk k;
     k.slots = 2;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     const Mem x(m, 1, 3);   // (layer 1's expert 3, as VRAM would give it back)
     EXPECT(st.put(1, 3, x.p));
     EXPECT(!st.put(1, 3, x.p));   // (here already)
     const std::vector<uint8_t> a = ask(st, m, 1, {3});   // (same() checks the bytes and their page offset)
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kHit);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kHit);
     EXPECT(st.counts().put.load() == 1 && st.counts().misses.load() == 0);
     ask(st, m, 0, {0});
     ask(st, m, 0, {1});   // (full: the put one, the oldest, gives way)
@@ -683,7 +700,7 @@ void test_put(const Model& m) {
 void test_sizes(const Model& m) {
     Mk k;
     k.to = 7;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     for (int l = 0; l < 4; ++l) EXPECT(st.slot_bytes(l) == kSlot0);
     EXPECT(st.slot_bytes(4) == kSlot4);
@@ -698,7 +715,7 @@ void test_capacity(const Model& m) {
     k.from = 4;
     k.to = 7;
     k.budget = 4 * kSlot4 + 4 * kSlot5;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.slots_max() == k.budget / kSlot4);   // (none made yet: what the budget buys at the smallest size)
     std::vector<std::pair<int, int>> list;
@@ -712,35 +729,35 @@ void test_capacity(const Model& m) {
     for (int e = 0; e < 4; ++e) EXPECT(st.has(4, e) && st.has(5, e));
     EXPECT(!st.has(4, 4) && !st.has(5, 4));
     const std::vector<uint8_t> a = ask(st, m, 4, {0, 1, 2, 3});   // (same(): the bytes, at their page offset)
-    EXPECT(std::count(a.begin(), a.end(), ExpertStore::kHit) == 4);
+    EXPECT(std::count(a.begin(), a.end(), RamCache::kHit) == 4);
     const std::vector<uint8_t> b = ask(st, m, 5, {0, 1, 2, 3});
-    EXPECT(std::count(b.begin(), b.end(), ExpertStore::kHit) == 4);
+    EXPECT(std::count(b.begin(), b.end(), RamCache::kHit) == 4);
 }
 
 // a miss gives up an expert of its own size - the policy's choice among them (lru the least recently asked for, lfu
 // the coldest) - and never one of another size, older or colder as it may be
-void test_evict_sizes(const Model& m, ExpertStore::Policy policy) {
+void test_evict_sizes(const Model& m, RamCache::Policy policy) {
     Mk k;
     k.from = 4;
     k.to = 7;
     k.chunk = 2;
     k.policy = policy;
     k.budget = 2 * kSlot4 + 2 * kSlot5;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     // (5/0 the oldest of all and as cold as any; 4/0 older than 4/1, and hotter)
     for (const auto& x : std::vector<std::pair<int, int>>{{5, 0}, {5, 1}, {4, 0}, {4, 0}, {4, 0}, {4, 1}})
         ask(st, m, x.first, {x.second});
     ask(st, m, 4, {2});   // a small one: a small one gives way - lru 4/0, lfu 4/1 - and 5/0 stays
     EXPECT(st.has(5, 0) && st.has(5, 1) && st.has(4, 2));
-    if (policy == ExpertStore::kLru) EXPECT(!st.has(4, 0) && st.has(4, 1));
+    if (policy == RamCache::kLru) EXPECT(!st.has(4, 0) && st.has(4, 1));
     else EXPECT(st.has(4, 0) && !st.has(4, 1));
     ask(st, m, 6, {0});   // layer 6, the large size: 5/0 gives way (lfu: as cold as 5/1, and older)
     EXPECT(!st.has(5, 0) && st.has(5, 1) && st.has(6, 0));
     EXPECT(st.counts().evicted.load() == 2 && st.counts().no_slot.load() == 0);
     EXPECT(st.held() == 4 && st.held_bytes() == k.budget);
     const std::vector<uint8_t> b = ask(st, m, 6, {0});   // (where layer 6's regions put it: same() on the hit)
-    EXPECT(b.size() == 1 && b[0] == ExpertStore::kHit);
+    EXPECT(b.size() == 1 && b[0] == RamCache::kHit);
 }
 
 // RAM given back across sizes: the newest chunk first, whichever size it holds; the bytes it gave back buy the other
@@ -754,7 +771,7 @@ void test_shrink_sizes(const Model& m) {
     k.chunk = 2;
     k.budget = 4 * kSlot5 + 2 * kSlot4;
     k.avail = [&] { return avail.load(); };
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.preload({{5, 0}, {5, 1}, {4, 0}, {4, 1}, {5, 2}, {5, 3}}, 0) == 6);   // (chunks: 5's, 4's, 5's again)
     EXPECT(st.slots_now() == 6 && st.held_bytes() == k.budget);
@@ -763,11 +780,11 @@ void test_shrink_sizes(const Model& m) {
     EXPECT(st.slots_now() == 4 && st.held_bytes() == 2 * kSlot5 + 2 * kSlot4);
     EXPECT(!st.has(5, 2) && !st.has(5, 3) && st.has(5, 0) && st.has(4, 1));
     const std::vector<uint8_t> a = ask(st, m, 5, {0, 1});
-    EXPECT(std::count(a.begin(), a.end(), ExpertStore::kHit) == 2);
+    EXPECT(std::count(a.begin(), a.end(), RamCache::kHit) == 2);
     avail = 100 * G;
     EXPECT(st.watch() == 0);
     const std::vector<uint8_t> b = ask(st, m, 4, {2});   // (a chunk of layer 4's size, from the bytes given back)
-    EXPECT(b.size() == 1 && b[0] == ExpertStore::kMiss);
+    EXPECT(b.size() == 1 && b[0] == RamCache::kMiss);
     EXPECT(st.slots_now() == 6 && st.held_bytes() == 2 * kSlot5 + 3 * kSlot4);
     avail = 3 * G;
     EXPECT(st.watch() == 3);
@@ -782,7 +799,7 @@ void test_landing(const Model& m) {
     k.to = 7;
     k.chunk = 8;
     k.budget = 8 * kSlot5;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     std::vector<std::pair<int, int>> list;
     for (int e = 0; e < 4; ++e) {
@@ -792,9 +809,9 @@ void test_landing(const Model& m) {
     EXPECT(st.preload(list, 0) == 8);
     EXPECT(st.slots_now() == 8);   // (one chunk)
     const std::vector<uint8_t> a = ask(st, m, 5, {0, 1, 2, 3});   // (same(): every matrix's bytes and page offset)
-    EXPECT(std::count(a.begin(), a.end(), ExpertStore::kHit) == 4);
+    EXPECT(std::count(a.begin(), a.end(), RamCache::kHit) == 4);
     const std::vector<uint8_t> b = ask(st, m, 6, {0, 1, 2, 3});
-    EXPECT(std::count(b.begin(), b.end(), ExpertStore::kHit) == 4);
+    EXPECT(std::count(b.begin(), b.end(), RamCache::kHit) == 4);
     EXPECT(st.put(6, 5, Mem(m, 6, 5).p));   // (from memory: 5/0, the least recently asked for, gives way)
     EXPECT(!st.has(5, 0) && st.has(6, 5) && st.has(5, 1));
     const int s = st.acquire(6, 5);
@@ -804,13 +821,13 @@ void test_landing(const Model& m) {
         st.unpin(s);
     }
     const std::vector<uint8_t> c = ask(st, m, 6, {0, 1, 2, 3});   // (its neighbours untouched)
-    EXPECT(std::count(c.begin(), c.end(), ExpertStore::kHit) == 4);
+    EXPECT(std::count(c.begin(), c.end(), RamCache::kHit) == 4);
 }
 
 // a slot follows its matrices' sizes, not where they sit in the files: two layers of one quantization, one at page
 // boundaries and one not, take one slot size (each region the aligned read's span at any lead)
 void test_slot_follows_bytes() {
-    ExpertStore::Geo a;
+    RamCache::Geo a;
     a.n_exp = kExp;
     const uint64_t b[3] = {8192, 8192, 4096};   // (whole pages: at a page boundary every read starts there)
     for (int r = 0; r < 3; ++r) {
@@ -818,10 +835,10 @@ void test_slot_follows_bytes() {
         a.bytes[r] = a.stride[r] = b[r];
         a.off[r] = (uint64_t) (r + 1) << 20;
     }
-    ExpertStore::Geo u = a;
+    RamCache::Geo u = a;
     for (int r = 0; r < 3; ++r) u.off[r] += 100;
-    EXPECT(ExpertStore::slot_layout(a) == ExpertStore::slot_layout(u));
-    EXPECT(ExpertStore::slot_layout(u) == 8 * 4096);   // (3 + 3 + 2 pages: a lead up to a page before each matrix)
+    EXPECT(RamCache::slot_layout(a) == RamCache::slot_layout(u));
+    EXPECT(RamCache::slot_layout(u) == 8 * 4096);   // (3 + 3 + 2 pages: a lead up to a page before each matrix)
 }
 
 // a size that asks late still gets slots: each size's first chunk stays kept for it while it holds none, so the first
@@ -830,15 +847,15 @@ void test_floor(const Model& m) {
     Mk k;
     k.to = 7;
     k.budget = 4 * kSlot0 + kSlot4 + kSlot5;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     std::vector<std::pair<int, int>> list;
     for (int e = 0; e < kExp; ++e) list.push_back({0, e});
     EXPECT(st.preload(list, 0) == 2);   // (layer 0's size: 2 slots, the others' first ones kept)
     const std::vector<uint8_t> a = ask(st, m, 4, {0});
     const std::vector<uint8_t> b = ask(st, m, 5, {0, 1});
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss);
-    EXPECT(b.size() == 2 && b[0] == ExpertStore::kMiss && b[1] == ExpertStore::kMiss);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss);
+    EXPECT(b.size() == 2 && b[0] == RamCache::kMiss && b[1] == RamCache::kMiss);
     EXPECT(st.counts().no_slot.load() == 0 && st.held() == 5);
 }
 
@@ -849,7 +866,7 @@ void test_preload_sizes(const Model& m) {
     k.from = 4;
     k.to = 7;
     k.budget = 4 * kSlot4 + kSlot5;   // (layer 4's chunk of four, then one slot of layer 5's size: the budget spent)
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.preload({{4, 0}, {5, 0}, {5, 1}, {4, 1}}, 0) == 3);   // (5/1: no slot of its size; 4/1: a free one)
     EXPECT(st.has(4, 1) && !st.has(5, 1) && st.slots_now() == 5);
@@ -863,7 +880,7 @@ void test_class_cap(const Model& m) {
     k.to = 5;
     k.chunk = 3;
     k.budget = (size_t) 1 << 20;   // (more than every expert's bytes)
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     std::vector<std::pair<int, int>> list;
     for (int e = 0; e < kExp; ++e) list.push_back({4, e});
@@ -871,7 +888,7 @@ void test_class_cap(const Model& m) {
     EXPECT(st.slots_now() == 8 && st.held_bytes() == 8 * kSlot4);
     Mk k2 = k;
     k2.hold = 5;
-    ExpertStore s2;
+    RamCache s2;
     EXPECT(make_store(m, k2, s2));
     EXPECT(s2.preload(list, 0) == 5 && s2.slots_now() == 5);
     Mk k3;   // (3 of each layer's: layer 4's size 3, layers 5-6's 6; the budget every one of them, chunks of 4)
@@ -879,7 +896,7 @@ void test_class_cap(const Model& m) {
     k3.to = 7;
     k3.hold = 3;
     k3.budget = 3 * kSlot4 + 6 * kSlot5;
-    ExpertStore s3;
+    RamCache s3;
     EXPECT(make_store(m, k3, s3));
     std::vector<std::pair<int, int>> all3;
     for (int l = 4; l < 7; ++l)
@@ -893,13 +910,13 @@ void test_cancel_kinds(const Model& m) {
     Mk k;
     k.readers = 1;
     k.gate = &gate;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.preload({{0, 0}}, 0) == 1);
     EXPECT(st.put(0, 1, Mem(m, 0, 1).p));
     gate.close(0, 2);
     const int d = 2;
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(0, &d, 1, h);   // (a demand read, held at its first matrix)
     EXPECT(wait_for([&] { return gate.count() == 4; }));
     EXPECT(st.guess(0, 3));   // (its three reads queued behind the demand's)
@@ -909,7 +926,7 @@ void test_cancel_kinds(const Model& m) {
     std::vector<int> out;
     while (st.next(h, out, true)) {
     }
-    EXPECT(h.st[0] == ExpertStore::kHit);
+    EXPECT(h.st[0] == RamCache::kHit);
     st.release(h);
     EXPECT(st.held() == 3);
 }
@@ -920,7 +937,7 @@ void test_guess_fail_class(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.budget = kSlot0 + kSlot4;   // (one slot of layer 0's size, one of layer 4's)
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.guess(3, 1));   // (layer 3's reads fail)
     EXPECT(wait_for([&] {
@@ -930,7 +947,7 @@ void test_guess_fail_class(const Model& m) {
     EXPECT(st.held() == 0 && !st.has(3, 1) && st.slots_now() == 1);
     ask(st, m, 4, {0});
     const std::vector<uint8_t> a = ask(st, m, 0, {0});
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss);
     EXPECT(st.slots_now() == 2 && st.held() == 2 && st.has(4, 0) && st.has(0, 0));
 }
 
@@ -940,7 +957,7 @@ void test_guess_evicted(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.budget = kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.guess(4, 0));
     EXPECT(wait_for([&] { return st.has(4, 0); }));   // (landed, never asked: the oldest)
@@ -963,7 +980,7 @@ void test_guess_shrunk(const Model& m) {
     k.readers = 1;
     k.gate = &gate;
     k.avail = [&] { return avail.load(); };
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.guess(0, 0));
     EXPECT(wait_for([&] { return st.has(0, 0); }));
@@ -985,12 +1002,12 @@ void test_preload_fail(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.budget = kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.preload({{3, 0}, {4, 0}}, 0) == 1);
     EXPECT(st.counts().failed.load() == 1 && !st.has(3, 0) && st.has(4, 0) && st.held() == 1);
     const std::vector<uint8_t> a = ask(st, m, 0, {0});
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss && st.slots_now() == 2);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss && st.slots_now() == 2);
     EXPECT(st.counts().evicted.load() == 0 && st.has(4, 0));
 }
 
@@ -1002,7 +1019,7 @@ void test_put_shrunk(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.avail = [&] { return avail.load(); };
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.preload({{0, 0}}, 0) == 1);
     EXPECT(st.put(4, 2, Mem(m, 4, 2).p));
@@ -1012,7 +1029,7 @@ void test_put_shrunk(const Model& m) {
     avail = 100 * G;
     EXPECT(st.watch() == 0);
     const std::vector<uint8_t> a = ask(st, m, 4, {2});
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss && st.slots_now() == 2);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss && st.slots_now() == 2);
 }
 
 // a size that asks late and may hold fewer than floor_: only its hold is kept for it, so a budget of every expert the
@@ -1023,7 +1040,7 @@ void test_floor_hold(const Model& m) {
     k.to = 7;
     k.hold = 3;
     k.budget = 3 * kSlot4 + 6 * kSlot5;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     std::vector<std::pair<int, int>> list;
     for (int l : {6, 5, 4})
@@ -1042,7 +1059,7 @@ void test_floor_regiven(const Model& m) {
     k.chunk = 1;
     k.budget = 2 * kSlot4 + kSlot5;
     k.avail = [&] { return avail.load(); };
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     ask(st, m, 5, {0});   // (layer 5's chunk: one slot)
     avail = 4 * G - 1;
@@ -1054,7 +1071,7 @@ void test_floor_regiven(const Model& m) {
     ask(st, m, 4, {2});   // (a third slot of 4's would take 5's room: 4/0 gives way)
     EXPECT(st.slots_now() == 2 && !st.has(4, 0) && st.has(4, 1) && st.has(4, 2));
     const std::vector<uint8_t> a = ask(st, m, 5, {1});
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss && st.slots_now() == 3 && st.held_bytes() == k.budget);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss && st.slots_now() == 3 && st.held_bytes() == k.budget);
 }
 
 // the free RAM a chunk needs: a size that holds slots leaves room for the first chunk of one that holds none, and is
@@ -1069,7 +1086,7 @@ void test_ram_room(const Model& m) {
     k.chunk = 2;
     k.budget = 8 * kSlot4 + 8 * kSlot5;
     k.avail = [&] { return avail.load(); };
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     ask(st, m, 4, {0});   // (layer 4's first chunk: 2 slots)
     avail = 8 * G + 2 * kSlot4 + 2 * kSlot5 - 1;   // (grow_room and a chunk of 4's, but not 5's first chunk beside them)
@@ -1077,31 +1094,31 @@ void test_ram_room(const Model& m) {
     ask(st, m, 4, {2});   // (no chunk for 4: 4/0 gives way)
     EXPECT(st.slots_now() == 2 && !st.has(4, 0) && st.has(4, 2));
     const std::vector<uint8_t> a = ask(st, m, 5, {0});   // (5's first chunk: 4's refusal is its own)
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss && st.slots_now() == 4);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss && st.slots_now() == 4);
     avail = 4 * G - 1;
     EXPECT(st.watch() == 1 && !st.has(5, 0));   // (5's chunk, the newest, given back)
     const std::vector<uint8_t> b = ask(st, m, 5, {1});   // (no chunk while it gives back)
-    EXPECT(b.size() == 1 && b[0] == ExpertStore::kNone && st.slots_now() == 2);
+    EXPECT(b.size() == 1 && b[0] == RamCache::kNone && st.slots_now() == 2);
     avail = 4 * G - 1 + 2 * kSlot5;   // (what that give-back left free: below floor and the chunk)
     EXPECT(st.watch() == 0);
     const std::vector<uint8_t> c = ask(st, m, 5, {2});
-    EXPECT(c.size() == 1 && c[0] == ExpertStore::kNone && st.slots_now() == 2);
+    EXPECT(c.size() == 1 && c[0] == RamCache::kNone && st.slots_now() == 2);
     avail = 6 * G + 2 * kSlot5 - 1;   // (5's first chunk and just under halfway from floor to grow_room)
     EXPECT(st.watch() == 0);
     const std::vector<uint8_t> c2 = ask(st, m, 5, {4});
-    EXPECT(c2.size() == 1 && c2[0] == ExpertStore::kNone && st.slots_now() == 2);
+    EXPECT(c2.size() == 1 && c2[0] == RamCache::kNone && st.slots_now() == 2);
     avail = 6 * G + 2 * kSlot5;   // (halfway: room above floor, so the give-back does not take it again at once)
     EXPECT(st.watch() == 0);
     ask(st, m, 4, {3});   // (4 holds slots: still no chunk for it)
     EXPECT(st.slots_now() == 2);
     const std::vector<uint8_t> d = ask(st, m, 5, {3});
-    EXPECT(d.size() == 1 && d[0] == ExpertStore::kMiss && st.slots_now() == 4);
+    EXPECT(d.size() == 1 && d[0] == RamCache::kMiss && st.slots_now() == 4);
 }
 
 // the preload's tail: the lowest count first, experts of equal count across the layers in turn
 void test_by_count() {
     std::vector<std::pair<int, int>> out;
-    ExpertStore::by_count({{0, {4, 0}}, {0, {4, 1}}, {0, {5, 0}}, {0, {5, 1}}, {1, {4, 2}}, {0, {6, 0}}}, out);
+    RamCache::by_count({{0, {4, 0}}, {0, {4, 1}}, {0, {5, 0}}, {0, {5, 1}}, {1, {4, 2}}, {0, {6, 0}}}, out);
     const std::vector<std::pair<int, int>> want = {{4, 0}, {5, 0}, {6, 0}, {4, 1}, {5, 1}, {4, 2}};
     EXPECT(out == want);
 }
@@ -1112,22 +1129,22 @@ void test_hold_refilled(const Model& m) {
     Mk k;
     k.slots = 1;
     k.chunk = 1;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     const int d = 1;
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(3, &d, 1, h);   // (layer 3's reads fail)
-    EXPECT(h.st[0] == ExpertStore::kMiss);
+    EXPECT(h.st[0] == RamCache::kMiss);
     EXPECT(wait_for([&] {
         st.watch();
         return st.counts().failed.load() == 1;
     }));
     EXPECT(st.put(3, 1, Mem(m, 2, 1).p));   // (layer 2's bytes, layer 3's sizes: into the one slot again)
     std::vector<int> out;
-    EXPECT(st.next(h, out, true) && h.st[0] == ExpertStore::kNone && st.mat(h, 0, 0) == nullptr);
+    EXPECT(st.next(h, out, true) && h.st[0] == RamCache::kNone && st.mat(h, 0, 0) == nullptr);
     st.release(h);
     const std::vector<uint8_t> a = ask(st, m, 0, {0});   // (3/1 unpinned: it gives way)
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss && !st.has(3, 1));
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss && !st.has(3, 1));
 }
 
 // a window released before it looks again, its failed slot refilled and pinned by another since: the release leaves
@@ -1136,10 +1153,10 @@ void test_release_refilled(const Model& m) {
     Mk k;
     k.slots = 1;
     k.chunk = 1;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     const int d = 1;
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(3, &d, 1, h);   // (layer 3's reads fail)
     EXPECT(wait_for([&] {
         st.watch();
@@ -1150,7 +1167,7 @@ void test_release_refilled(const Model& m) {
     EXPECT(s >= 0);
     st.release(h);
     const std::vector<uint8_t> a = ask(st, m, 0, {0});   // (still pinned: nothing to give up)
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kNone && st.has(3, 1));
+    EXPECT(a.size() == 1 && a[0] == RamCache::kNone && st.has(3, 1));
     if (s >= 0) st.unpin(s);
 }
 
@@ -1161,13 +1178,13 @@ void test_demand_fail_class(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.budget = kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     ask(st, m, 4, {0});
     ask(st, m, 3, {2});   // (layer 3's reads fail)
     EXPECT(st.counts().failed.load() == 1 && st.held() == 1 && !st.has(3, 2));
     const std::vector<uint8_t> a = ask(st, m, 0, {0});
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss && st.slots_now() == 2 && st.has(4, 0));
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss && st.slots_now() == 2 && st.has(4, 0));
     EXPECT(st.counts().evicted.load() == 0);
 }
 
@@ -1181,7 +1198,7 @@ void test_guess_cancel_class(const Model& m) {
     k.readers = 1;
     k.gate = &gate;
     k.budget = kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     gate.close(4, 0);
     EXPECT(st.guess(4, 0));
@@ -1191,7 +1208,7 @@ void test_guess_cancel_class(const Model& m) {
     gate.open(4, 0);
     EXPECT(wait_for([&] { return st.has(4, 0); }));
     const std::vector<uint8_t> a = ask(st, m, 0, {2});
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss && st.slots_now() == 2 && st.has(4, 0));
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss && st.slots_now() == 2 && st.has(4, 0));
     EXPECT(st.counts().evicted.load() == 0);
 }
 
@@ -1204,25 +1221,25 @@ void test_asked_guess_fail(const Model& m) {
     k.readers = 1;
     k.gate = &gate;
     k.budget = 2 * kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     gate.close(0, 0);
     EXPECT(st.guess(0, 0));
     EXPECT(wait_for([&] { return gate.count() == 1; }));
     EXPECT(st.guess(3, 1));   // (layer 3's reads fail)
     const int d = 1;
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(3, &d, 1, h);
-    EXPECT(h.st[0] == ExpertStore::kMiss && st.counts().guess_used.load() == 1);
+    EXPECT(h.st[0] == RamCache::kMiss && st.counts().guess_used.load() == 1);
     gate.open(0, 0);
     std::vector<int> out;
-    EXPECT(st.next(h, out, true) && h.st[0] == ExpertStore::kNone && st.mat(h, 0, 0) == nullptr);
+    EXPECT(st.next(h, out, true) && h.st[0] == RamCache::kNone && st.mat(h, 0, 0) == nullptr);
     st.release(h);
     EXPECT(st.counts().failed.load() == 1 && !st.has(3, 1) && st.counts().guess_wasted.load() == 0);
     EXPECT(wait_for([&] { return st.has(0, 0); }));
     ask(st, m, 4, {0});
     const std::vector<uint8_t> a = ask(st, m, 1, {0});
-    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss && st.slots_now() == 3);
+    EXPECT(a.size() == 1 && a[0] == RamCache::kMiss && st.slots_now() == 3);
     EXPECT(st.counts().evicted.load() == 0);
 }
 
@@ -1233,21 +1250,21 @@ void test_asked_guess_cancel(const Model& m) {
     Mk k;
     k.readers = 1;
     k.gate = &gate;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     gate.close(0, 0);
     EXPECT(st.guess(0, 0));
     EXPECT(wait_for([&] { return gate.count() == 1; }));
     EXPECT(st.guess(1, 1) && st.guess(1, 2));
     const int d = 1;
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(1, &d, 1, h);
     EXPECT(st.cancel_stale(1) == 1);
     gate.open(0, 0);
     std::vector<int> out;
     while (st.next(h, out, true)) {
     }
-    EXPECT(h.st[0] == ExpertStore::kHit && !st.has(1, 2) && st.counts().cancelled.load() == 1);
+    EXPECT(h.st[0] == RamCache::kHit && !st.has(1, 2) && st.counts().cancelled.load() == 1);
     st.release(h);
 }
 
@@ -1258,7 +1275,7 @@ void test_asked_guess_evicted(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.budget = kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.guess(4, 0));
     ask(st, m, 4, {0});
@@ -1282,13 +1299,13 @@ void test_asked_guess_shrunk(const Model& m) {
     k.readers = 1;
     k.gate = &gate;
     k.avail = [&] { return avail.load(); };
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     gate.close(4, 0);
     EXPECT(st.guess(4, 0));
     EXPECT(wait_for([&] { return gate.count() == 1; }));
     const int d = 0;
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(4, &d, 1, h);
     avail = 3 * G;
     EXPECT(st.watch() == 0);   // (reading)
@@ -1308,7 +1325,7 @@ void test_preload_evict_class(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.budget = 2 * kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.preload({{0, 0}, {0, 1}, {4, 0}}, 0) == 3);
     ask(st, m, 0, {2});
@@ -1322,10 +1339,10 @@ void test_put_no_slot(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.budget = kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     const int d = 0;
-    ExpertStore::Hold h;
+    RamCache::Hold h;
     st.begin(4, &d, 1, h);
     std::vector<int> out;
     while (st.next(h, out, true)) {
@@ -1344,7 +1361,7 @@ void test_put_evicted_class(const Model& m) {
     k.to = 5;
     k.chunk = 1;
     k.budget = kSlot0 + kSlot4;
-    ExpertStore st;
+    RamCache st;
     EXPECT(make_store(m, k, st));
     EXPECT(st.put(4, 0, Mem(m, 4, 0).p));
     ask(st, m, 0, {0});
@@ -1381,8 +1398,8 @@ int main(int argc, char** argv) {
     test_put(m);
     test_sizes(m);
     test_capacity(m);
-    test_evict_sizes(m, ExpertStore::kLru);
-    test_evict_sizes(m, ExpertStore::kLfu);
+    test_evict_sizes(m, RamCache::kLru);
+    test_evict_sizes(m, RamCache::kLfu);
     test_shrink_sizes(m);
     test_landing(m);
     test_slot_follows_bytes();

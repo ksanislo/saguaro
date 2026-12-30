@@ -17,7 +17,7 @@
 #include "ds4_borrow.hpp"
 #include "ds4_elastic_group.hpp"
 #include "ds4_ep.hpp"
-#include "ds4_cpu_exl3.hpp"
+#include "saguaro/experts/exl3_lane.hpp"   // (ds4-tiers-145 step 2: the CPU lane's EXL3 flow - the shared tier's four steps and their flow)
 #include "ds4_ablate.hpp"
 
 #include "ds4_pdl.cuh"   // (SAGUARO_DS4_GRAPHS: the launch hooks the window's graphs journal through)
@@ -46,9 +46,9 @@
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
-#include "ds4_pool.hpp"
+#include "saguaro/experts/worker_pool.hpp"   // (ds4-tiers-145 step 2: the CPU workers and the file-read queue - the shared tier's, the ticket's CAS and all)
 #include "ds4_path_policy.hpp"
-#include "ds4_prefetch_recent.hpp"   // (SAGUARO_DS4_PREFETCH_RECENT: the conversation's recent picks lead the guesses)
+#include "saguaro/experts/recent_picks.hpp"   // (ds4-tiers-145: the conversation's recent picks lead the guesses - the shared tier's ring, SAGUARO_DS4_PREFETCH_RECENT's signal)
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_read_group.hpp"        // (SAGUARO_DS4_READ_GROUP: the layer-major chunk groups - the order and the byte maths)
@@ -56,7 +56,7 @@
 #include "ds4_reader_pin.hpp"        // (SAGUARO_DS4_READER_PIN: the prompt path's readers on the GPU's own NUMA node)
 #include "ds4_ram_slice.hpp"
 #include "ds4_tp_kind.hpp"
-#include "ds4_store.hpp"
+#include "saguaro/experts/ram_cache.hpp"   // (ds4-tiers-145: the RAM expert store - the shared tier's, its reads and memory the engine's own handles)
 #include "ds4_vision.cuh"
 #include "ds4_ernie_rx.h"
 #if !defined(_WIN32)
@@ -114,6 +114,19 @@ namespace x3 = maya::kernels::exl3;
 namespace kc = maya::kernels::cpu;
 namespace gf = maya::kernels::glmf;
 namespace gg = maya::ds4::gguf;
+// (ds4-tiers-145 step 2: the experts' machinery is the shared tier's now - runtime/experts, saguaro_experts_tier.
+// The engine's own copies are gone; the names below are the shared ones, as the engine used them.)
+using saguaro::experts::compact_rows;
+using saguaro::experts::cpu_relax;
+using saguaro::experts::exl3_experts;
+using saguaro::experts::Exl3Lane;
+using saguaro::experts::IoQueue;
+using saguaro::experts::LaneEnt;
+using saguaro::experts::Pool;
+using saguaro::experts::RamCache;
+using saguaro::experts::prefetch_candidates;
+using saguaro::experts::RecentPicks;
+using saguaro::experts::store_auto_bytes;
 
 #define CK(call)                                                                            \
     do {                                                                                    \
@@ -2015,7 +2028,7 @@ struct Model::Impl {
     std::atomic<int64_t> eg_pf_rows_n{0}, eg_pf_hits_n{0}, eg_pf_reads_n{0}, eg_pf_wait_ns{0}, eg_pf_io_ns{0};
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
-    Exl3Lane lane_x;                            // (cpu_experts' view of them, ds4_cpu_exl3.hpp)
+    Exl3Lane lane_x;                            // (cpu_experts' view of them, exl3_lane.hpp)
     // the state
     int64_t pos = 0;
     std::vector<int32_t> toks, ctoks;
@@ -2374,7 +2387,7 @@ struct Model::Impl {
     // (DS4_AHEAD_ORDER=0: the CPU lane computes a layer's experts in expert order, not the ones asked for early first)
     bool ahead_order = std::getenv("SAGUARO_DS4_AHEAD_ORDER") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_AHEAD_ORDER")) != 0;
     // SAGUARO_DS4_PREFETCH_RECENT=<n> (0 / unset: off - the gate-only guesses): n the conversation's most recent
-    // picks a layer keeps for the guesses (1..64; ds4_prefetch_recent.hpp, QFN's recent-pick signal ported -
+    // picks a layer keeps for the guesses (1..64; recent_picks.hpp, QFN's recent-pick signal ported -
     // qfn_prefetch.cpp's record / list_locked): the recents - then the profile's heat - lead the gate's guesses in
     // the lookahead's prefetches (ahead_ask) and DS4_PREFETCH's ring copies (xp_ask).  A pick one token old is this
     // conversation's expert; the gate's guesses are wrong by a whole window too (qfn_prefetch.cpp:40).  The same
@@ -2531,13 +2544,13 @@ struct Model::Impl {
     std::thread ram_th;
     int ram_inflight = 0, ram_held = 0;
     bool ram_tier = std::getenv("SAGUARO_DS4_RAM_TIER") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_RAM_TIER")) != 0;
-    // the RAM expert store (--ssd-cache, DS4_STORE_GB; ds4_store.hpp; opt-in until measured): a GGUF's in-place CPU-lane
+    // the RAM expert store (--ssd-cache, DS4_STORE_GB; runtime/experts ram_cache.hpp; opt-in until measured): a GGUF's in-place CPU-lane
     // experts of the trunk kept whole in RAM slots of its own instead of the page cache - read past it (Linux O_DIRECT),
     // lru or lfu deciding which gives way, preloaded from the profile.  The CPU lane computes the ones it holds while it
     // reads the others, each as its read lands (DS4_STORE_SPLIT); an expert the VRAM cache gives back is put in from VRAM
     // (DS4_STORE_PUT); the lookahead's guesses go into its queue, behind the demand reads, only with DS4_STORE_AHEAD=1.
     // Null: off - the page cache, as before.  (Declared before ln_pool: the PCIe lane's readers copy out of it)
-    std::unique_ptr<ExpertStore> store;
+    std::unique_ptr<RamCache> store;
     bool store_split = true, store_put = true, store_ahead = false, store_flow = true;
     // an expert the CPU lane would read from the files that the store covers
     // (not one held out of VRAM between a prompt's parts: it goes back)
@@ -6144,7 +6157,22 @@ struct Model::Impl {
                     cudaSetDevice(devs[di].id);
                     cp->flow = true;
                     cp->dev = (int) di;
-                    cp->io = std::make_unique<IoQueue>(n_readers);
+                    cp->io = std::make_unique<IoQueue>(
+                        n_readers,
+                        // (ds4-tiers-145 step 2: the file read is the queue's caller's - the engine's own handles and
+                        // O_DIRECT rules (ds4_os.hpp): past the page cache where the direct descriptor and the range
+                        // allow it, buffered otherwise or where it fails, the bytes landing at dst + off % kAlign
+                        // either way, as the queue's lead expects)
+                        [](const IoQueue::Job& j, bool& direct) {
+                            if (j.dfd != os::kBadFd && !(j.map != nullptr && os::resident(j.map, (size_t) j.len)) &&
+                                os::pread_direct(j.dfd, j.dst, j.len, j.off)) {
+                                direct = true;
+                                return true;
+                            }
+                            return os::pread_par(j.fd, j.dst + (j.off % IoQueue::kAlign), j.len, j.off);
+                        },
+                        // (DS4_FLOW_DOWN_SHARE's last count drops the range from the page cache, as it did)
+                        [](intptr_t fd, uint64_t off, uint64_t len) { os::advise((os::fd_t) fd, off, len, false); });
                     cp->stage_item.assign((size_t) cp->S, -1);
                     cp->stage_ev.resize((size_t) cp->S);
                     cp->ring_fill.resize((size_t) cp->ring_n);
@@ -10065,7 +10093,7 @@ struct Model::Impl {
         };
         if (!pk.gguf) return off("it holds a GGUF's experts only");
         if (ram_tier) return off("the RAM tier (SAGUARO_DS4_RAM_TIER) is on");
-        std::vector<ExpertStore::Geo> geo((size_t) g.nl);   // (the trunk's layers: the drafter's stay in place)
+        std::vector<RamCache::Geo> geo((size_t) g.nl);   // (the trunk's layers: the drafter's stay in place)
         const bool spare = store_env("DS4_STORE_SPARE", 1) != 0;
         size_t lane = 0, smin = ~(size_t) 0, smax = 0;   // (the in-place CPU-lane experts; the smallest, largest slot)
         uint64_t cap = 0;   // (every expert it may hold, at its own size: the lane's, and VRAM's with DS4_STORE_SPARE)
@@ -10075,7 +10103,7 @@ struct Model::Impl {
             if (l.mtp || l.il < 0 || l.il >= g.nl || l.lay.fmt != gg::kFmtMXFP4 || l.packed_host || l.n_exp == 0 ||
                 !l.mx_e_off[0].empty() || !l.mx_e_off[1].empty() || !l.mx_e_off[2].empty())
                 continue;   // (the store takes a layer's experts as a run a role: one across two files stays in place)
-            ExpertStore::Geo& gl = geo[(size_t) l.il];
+            RamCache::Geo& gl = geo[(size_t) l.il];
             gl.n_exp = l.n_exp;
             for (int r = 0; r < 3; ++r) {
                 gl.file[r] = l.mx_file[r];
@@ -10085,7 +10113,7 @@ struct Model::Impl {
             }
             int in = 0;
             for (int e = 0; e < l.n_exp; ++e) in += file_read(l, e) ? 1 : 0;
-            const size_t sb = ExpertStore::slot_layout(gl);
+            const size_t sb = RamCache::slot_layout(gl);
             smin = std::min(smin, sb);
             smax = std::max(smax, sb);
             lane += (size_t) in;
@@ -10096,7 +10124,7 @@ struct Model::Impl {
             }
         }
         for (const auto& x : none_in)   // (the room kept for it comes on top of the lane's experts, not out of them)
-            if (x.second > 0) cap += (uint64_t) x.first * (uint64_t) std::min(ExpertStore::Cfg{}.chunk_slots, (size_t) x.second);
+            if (x.second > 0) cap += (uint64_t) x.first * (uint64_t) std::min(RamCache::Cfg{}.chunk_slots, (size_t) x.second);
         if (lane == 0) return off(copy_mode ? "every CPU-lane expert is copied into RAM" : "no expert is read in place");
         const double req = store_request();
         uint64_t bytes = 0;
@@ -10111,19 +10139,33 @@ struct Model::Impl {
         } else {
             bytes = std::min<uint64_t>(cap, (uint64_t) (req * 1e9));
         }
-        ExpertStore::Cfg c;
+        RamCache::Cfg c;
         c.budget = (size_t) bytes;
         c.floor = (size_t) (std::max(0.0, store_env("DS4_STORE_FLOOR_GB", 4.0)) * 1e9);
         c.grow_room = std::max(c.floor, (size_t) (std::max(0.0, store_env("DS4_STORE_GROW_GB", 8.0)) * 1e9));
-        c.policy = o.ssd_policy == 1 ? ExpertStore::kLfu : ExpertStore::kLru;
+        c.policy = o.ssd_policy == 1 ? RamCache::kLfu : RamCache::kLru;
         if (const char* v = saguaro_env("DS4_STORE_POLICY"))   // (beside the flag's default)
-            if (o.ssd_policy == 0 && std::string(v) == "lfu") c.policy = ExpertStore::kLfu;
+            if (o.ssd_policy == 0 && std::string(v) == "lfu") c.policy = RamCache::kLfu;
         c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
 #if defined(_WIN32)
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
 #endif
         c.ram_avail = [this] { return ram_room(); };
-        ExpertStore::Files f;
+        // (ds4-tiers-145: the store reads and allocates through the engine's own handles and memory - ds4_os.hpp's)
+        c.io.pread = [](intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst) {
+            return os::pread_par((os::fd_t) fd, dst, len, off);
+        };
+        c.io.pread_direct = [](intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst) {
+            return os::pread_direct((os::fd_t) fd, dst, len, off);
+        };
+        c.io.open_unbuffered = [](const std::string& path) { return (intptr_t) os::open_unbuffered(path); };
+        c.io.pread_unbuffered = [](intptr_t fd, uint64_t off, uint64_t len, uint8_t* dst) {
+            return os::pread_unbuffered((os::fd_t) fd, dst, len, off);
+        };
+        c.io.close = [](intptr_t fd) { os::close_fd((os::fd_t) fd); };
+        c.mem.alloc = [](size_t bytes) { return os::anon_alloc(bytes, -1, 1); };
+        c.mem.release = [](void* p, size_t bytes) { os::anon_free(p, bytes); };
+        RamCache::Files f;
         bool direct = c.unbuffered;
         for (size_t i = 0; i < pk.files.size(); ++i) {
             f.buf.push_back(i < pk.pfds.size() && pk.pfds[i] != os::kBadFd ? pk.pfds[i] : pk.fds[i]);
@@ -10131,7 +10173,7 @@ struct Model::Impl {
             f.paths.push_back(pk.paths[i]);
             direct = direct || f.direct.back() != os::kBadFd;
         }
-        auto made = std::make_unique<ExpertStore>();
+        auto made = std::make_unique<RamCache>();
         std::string err;
         if (!made->init(c, geo, f, err)) return off(err);
         store = std::move(made);
@@ -10144,7 +10186,7 @@ struct Model::Impl {
         else std::snprintf(sizes, sizeof sizes, "slots of %.2f to %.2f MB", smin / 1e6, smax / 1e6);
         std::fprintf(stderr, "saguaro ds4: RAM store (--ssd-cache): %.1f GB, each expert at its own size (%s; the CPU lane reads "
                              "%zu in place), %s, %d readers, %s; below %.1f GB of free RAM it gives RAM back\n",
-                     bytes / 1e9, sizes, lane, c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
+                     bytes / 1e9, sizes, lane, c.policy == RamCache::kLfu ? "lfu" : "lru", c.readers,
                      direct ? "reads past the page cache" : "reads through the page cache (no unbuffered handle)",
                      c.floor / 1e9);
         if (store_env("DS4_STORE_PRELOAD", 1.0) != 0) {
@@ -10162,8 +10204,8 @@ struct Model::Impl {
                             if (l.slot[(size_t) e] >= 0) vram.push_back({prof[(size_t) l.il * g.n_exp + e], {l.il, e}});
             for (const auto& x : unseen)
                 if (store->covers(x.first)) fresh.push_back({0u, x});
-            ExpertStore::by_count(vram, list);
-            ExpertStore::by_count(fresh, list);
+            RamCache::by_count(vram, list);
+            RamCache::by_count(fresh, list);
             const double t0 = now_ms();
             const size_t n = store->preload(list, 0);
             size_t hot_in = 0;   // (preload passes over an expert whose class is full: a later one may come in)
@@ -14190,10 +14232,10 @@ struct Model::Impl {
     // tokens, in rows slot0 ..) computed together: each node its column part of every matrix, from memory on that node,
     // in four steps (the gate / up split-K pieces, each preparing its two input blocks of every token; each band's
     // sums / codebook / Hadamard / swiglu and that block of the down input, which both nodes then read whole; the down
-    // pieces; the down bands) - an EXL3 layer's as one flowing batch a node (ds4_cpu_exl3.hpp).  yd[slot] gets each
+    // pieces; the down bands) - an EXL3 layer's as one flowing batch a node (exl3_lane.hpp).  yd[slot] gets each
     // row's expert output.
     using Ent = LaneEnt;
-    // (the lane's own flow - ds4_cpu_exl3.hpp's design in the GGUF family's two phases: the gate / up jobs and the
+    // (the lane's own flow - exl3_lane.hpp's design in the GGUF family's two phases: the gate / up jobs and the
     // down jobs of one batch, a down job of an entry waiting only for that entry's gate / up jobs (its h's quant
     // between them a job too), not a barrier every entry pays for the slowest one's tail.  The jobs are the phases'
     // own - the same sums, bit for bit - only their start times move; a job waits only for jobs claimed before it
@@ -14954,7 +14996,7 @@ struct Model::Impl {
     }
 
     // (serve_lane) a window's CPU-lane entries with the RAM store on: their experts it covers held or read into it
-    // (ExpertStore::begin - demand reads, before any guess), the entries that wait for nothing computed first, then each
+    // (RamCache::begin - demand reads, before any guess), the entries that wait for nothing computed first, then each
     // miss as its read lands (several that landed together in one call); DS4_STORE_SPLIT=0: every read waited for, then
     // the window in one call.  An entry's rows are its own (its slots' outputs, its tokens' inputs quantized alike), so
     // the outputs are the same either way and the same as the page cache's; an expert the store could not take (no slot
@@ -14977,7 +15019,7 @@ struct Model::Impl {
             }
         }
         if (ne == 0 || n < (int) ents.size()) return cpu_experts(l, x, ents, ldx, ord);
-        ExpertStore::Hold h;
+        RamCache::Hold h;
         store->begin(l.il, es, ne, h);
         if (store_ahead) store->cancel_stale(l.il);   // (the token is at this layer: its other guesses are wrong)
         std::vector<int> got;
@@ -15013,7 +15055,7 @@ struct Model::Impl {
     // the store's counters into st (the service thread's; read by stats())
     void store_stats() {
         if (!store) return;
-        const ExpertStore::Counts& c = store->counts();
+        const RamCache::Counts& c = store->counts();
         st.store_slots = (int64_t) store->slots_max();
         st.store_held = (int64_t) store->held();
         st.store_hits = c.hits.load(std::memory_order_relaxed);

@@ -6,7 +6,7 @@
 // that node's physical cores (CPU i is on node i % 2 here, CPUs 0..43 the physical cores), each call computing
 // --per-call experts' gate and up (all columns) from one activation: the time of a matrix pass and its GB/s.
 #include "saguaro/kernels/cpu/exl3_cpu.hpp"
-#include "../src/ds4/ds4_pool.hpp"
+#include "saguaro/experts/worker_pool.hpp"
 
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     std::vector<int> cpus;
     for (int c = 0; c < 44; ++c)
         if (node < 0 || c % 2 == node) cpus.push_back(c);
-    maya::ds4::Pool pool(threads - 1, std::vector<int>(cpus.begin() + 1, cpus.end()));
+    saguaro::experts::Pool pool(threads - 1, std::vector<int>(cpus.begin() + 1, cpus.end()));
     {
         cpu_set_t set;
         CPU_ZERO(&set);

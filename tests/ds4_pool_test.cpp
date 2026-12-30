@@ -1,11 +1,15 @@
-// ds4_pool_test: IoQueue's device-copy jobs (DS4_FLOW_HELPER's copies out of the helper's pool), CPU only - a fake
-// copy function stands in for the GPU runtime; DS4_FLOW_DOWN_PART's compact_rows - in place against a naive gather,
-// alone and on IoQueue's three kinds of job; DS4_TP_BORROW's tail arithmetic (ds4_borrow.hpp); and Pool::start waking
-// a worker that is going to sleep (a batch no caller helps); Pool::run with one caller and two at once (#1421): every
-// job of a batch once, with its own caller's fn, and run() returns only when they are done.
-// Build: g++ -std=c++17 -O2 -pthread -I src/ds4 tests/ds4_pool_test.cpp
+// ds4_pool_test: the shared tier's worker pool and file-read queue (saguaro/experts/worker_pool.hpp, the engine's
+// ds4_pool.hpp since ds4-tiers-145 step 2), CPU only: IoQueue's device-copy jobs (DS4_FLOW_HELPER's copies out of
+// the helper's pool) - a fake copy function stands in for the GPU runtime; DS4_FLOW_DOWN_PART's compact_rows - in
+// place against a naive gather, alone and on IoQueue's three kinds of job; DS4_TP_BORROW's tail arithmetic
+// (ds4_borrow.hpp); and Pool::start waking a worker that is going to sleep (a batch no caller helps); Pool::run
+// with one caller and two at once (#1421): every job of a batch once, with its own caller's fn, and run() returns
+// only when they are done.  The queue's file read is the caller's now: the test's reader is the engine's buffered
+// branch (ds4_os.hpp's pread_par), the same bytes the engine's read would land.
+// Build: g++ -std=c++20 -O2 -pthread -I src/ds4 -I runtime/experts/include tests/ds4_pool_test.cpp
 #include "ds4_borrow.hpp"
-#include "ds4_pool.hpp"
+#include "ds4_os.hpp"
+#include "saguaro/experts/worker_pool.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -23,8 +27,9 @@
 #include <unistd.h>
 #endif
 
-using maya::ds4::IoQueue;
-using maya::ds4::Pool;
+using saguaro::experts::compact_rows;
+using saguaro::experts::IoQueue;
+using saguaro::experts::Pool;
 
 namespace {
 
@@ -36,6 +41,15 @@ int failures = 0;
             ++failures;                                                      \
         }                                                                    \
     } while (0)
+
+// The queue's file read is the caller's (ds4-tiers-145 step 2): the test's reader is the engine's buffered branch -
+// ds4_os.hpp's pread_par into dst + the lead, the same bytes the engine's own read lands (no O_DIRECT job here).
+// The engine's read and the queue agree on the alignment the lead is taken at (the contract between them).
+static_assert(IoQueue::kAlign == (uint64_t) maya::ds4::os::kDirectAlign, "the queue's lead and the engine's O_DIRECT alignment are one");
+bool test_read(const IoQueue::Job& j, bool& direct) {
+    (void) direct;
+    return maya::ds4::os::pread_par(j.fd, j.dst + (j.off % IoQueue::kAlign), j.len, j.off);
+}
 
 std::string g_temp_file;   // (the file atexit removes: a capturing lambda cannot become a void(*)())
 // The run's temp file lives in the system's temp dir (TMPDIR), carries this run's pid, and is removed when the
@@ -76,7 +90,7 @@ void wait_left(IoQueue& q, const std::atomic<int>& left) {
 }
 
 void device_copy_ok() {
-    IoQueue q(2);
+    IoQueue q(2, &test_read);
     std::vector<uint8_t> src(1 << 20), dst(1 << 20, 0), keep(16, 7);
     for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t) (i * 31 + 5);
     std::atomic<int> left{1};
@@ -103,7 +117,7 @@ void device_copy_ok() {
 }
 
 void device_copy_fails() {
-    IoQueue q(1);
+    IoQueue q(1, &test_read);
     std::vector<uint8_t> src(4096, 1), dst(4096, 0);
     std::atomic<int> left{2};
     std::atomic<bool> bad{false};
@@ -125,7 +139,7 @@ void device_copy_fails() {
 }
 
 void memory_copy_unchanged() {
-    IoQueue q(1);
+    IoQueue q(1, &test_read);
     std::vector<uint8_t> src(8192, 9), dst(8192, 0);
     std::atomic<int> left{1};
     std::atomic<bool> bad{false};
@@ -142,7 +156,7 @@ void memory_copy_unchanged() {
 }
 
 void many_device_copies() {   // (an item's three parts, many items, several threads)
-    IoQueue q(8);
+    IoQueue q(8, &test_read);
     const int items = 300;
     std::vector<std::vector<uint8_t>> src(items * 3), dst(items * 3);
     std::vector<std::atomic<int>> left(items);
@@ -259,7 +273,7 @@ bool compacts(size_t rows, size_t pitch, size_t off, size_t len) {
     for (size_t i = n; i < n + guard; ++i) buf[i] = 0xA5;
     for (size_t r = 0; r < rows; ++r)   // (the naive gather: row r's part, from the untouched input)
         for (size_t i = 0; i < len; ++i) want[r * len + i] = pat(r * pitch + off + i);
-    maya::ds4::compact_rows(buf.data(), rows, pitch, off, len);
+    compact_rows(buf.data(), rows, pitch, off, len);
     bool ok = std::memcmp(buf.data(), want.data(), want.size()) == 0;
     for (size_t i = n; i < n + guard; ++i) ok = ok && buf[i] == 0xA5;
     return ok;
@@ -309,7 +323,7 @@ void compact_rows_jobs() {
         j.clen = len;
     };
     {   // (a memory copy: off ignored, compacted at dst)
-        IoQueue q(1);
+        IoQueue q(1, &test_read);
         std::vector<uint8_t> dst(n, 0);
         std::atomic<int> left{1};
         std::atomic<bool> bad{false};
@@ -324,7 +338,7 @@ void compact_rows_jobs() {
         EXPECT(std::memcmp(dst.data() + want.size(), src.data() + want.size(), n - want.size()) == 0);
     }
     {   // (a device copy - the helper pool's: compacted at dst, the device bytes the whole copy's)
-        IoQueue q(2);
+        IoQueue q(2, &test_read);
         std::vector<uint8_t> dst(n, 0);
         std::atomic<int> left{1};
         std::atomic<bool> bad{false};
@@ -340,7 +354,7 @@ void compact_rows_jobs() {
         EXPECT(std::memcmp(dst.data(), want.data(), want.size()) == 0);
     }
     {   // (a failed device copy: nothing compacted, counted, bad)
-        IoQueue q(1);
+        IoQueue q(1, &test_read);
         std::vector<uint8_t> dst(n, 0);
         std::atomic<int> left{1};
         std::atomic<bool> bad{false};
@@ -372,7 +386,7 @@ void compact_rows_jobs() {
         ::close(fd);
         const maya::ds4::os::fd_t f = maya::ds4::os::open_par(path);
         EXPECT(f != maya::ds4::os::kBadFd);
-        IoQueue q(1);
+        IoQueue q(1, &test_read);
         std::vector<uint8_t> dst(lead + n, 0x5A), keep(n, 0);
         std::atomic<int> left{1};
         std::atomic<bool> bad{false};

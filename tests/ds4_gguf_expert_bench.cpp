@@ -9,7 +9,7 @@
 // three roles): gg::mx_rows on mx_quant's activations; DS4_MX_TIER=<name> picks the tier.  DS4_BENCH_EXPERTS=<n>: fewer
 // experts (default 64).
 #include "../src/ds4/ds4_gguf_cpu.hpp"
-#include "../src/ds4/ds4_pool.hpp"
+#include "saguaro/experts/worker_pool.hpp"
 #include "saguaro/kernels/cpu/native_expert.hpp"
 
 #include "ggml.h"
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
                 maya::kernels::cpu::native_multi_rows_exact(ty[2]) ? "on" : "off");
     constexpr int RB = 64;
     for (int nth : counts) {
-        maya::ds4::Pool pool(std::max(0, nth - 1));
+        saguaro::experts::Pool pool(std::max(0, nth - 1));
         for (int nt : toks) {
             const int reps = 4 * n_exp;
             double t_gu = 0, t_dn = 0;

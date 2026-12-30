@@ -1,18 +1,22 @@
-// src/ds4/ds4_cpu_exl3.hpp - the CPU lane's EXL3 experts: a window's entries (an entry: one expert for up to
-// kExl3CpuMaxN of its tokens) over the NUMA nodes' pools, node X computing its share of every matrix - the gate / up
-// columns [X n_ff / NH, ..), then (h whole) the down columns [X dim / NH, ..).
+// runtime/experts/include/saguaro/experts/exl3_lane.hpp - the CPU lane's EXL3 experts: a window's entries (an
+// entry: one expert for up to kExl3CpuMaxN of its tokens) over the NUMA nodes' pools, node X computing its share
+// of every matrix - the gate / up columns [X n_ff / NH, ..), then (h whole) the down columns [X dim / NH, ..).
+// Moved here once (ds4-tiers-145 step 2, map 2.3: from src/ds4/ds4_cpu_exl3.hpp - the engine's own copy is gone).
+// The maths is already shared (src/kernels/cpu/exl3_cpu.cpp, maya::kernels::cpu); what the shared part lacked was
+// the four-step NUMA flow orchestration, and here it is: four batches, each job waiting only for the jobs its sums
+// read - bit-identical without three waits a layer for the slowest job (ds4_cpu_exl3.hpp:8-14's design).  A flow
+// job waits only for jobs of its own node's batch claimed before it, or (step 2) for the other nodes' step-1 jobs,
+// which wait for nothing but their own node's step 0: every claimed job runs on some thread, so the batch always
+// ends.
 //
 // Four steps, each cut into jobs: (0) the gate / up sums of 256-input pieces, (1) a 128-column band's sums over the
-// pieces -> its outputs, the SwiGLU, the down's input block prepared, (2) the down's sums of 128-input pieces, (3) a
-// band's sums over the pieces -> the outputs.  Steps: four batches, each started once the whole previous one is done.
-// Flow: one batch a node, its jobs in step order, each job waiting only for the jobs whose sums it reads (counters by
-// entry) - the same arithmetic in the same order, bit for bit, without three waits a layer for the slowest job.  A
-// flow job waits only for jobs of its own node's batch claimed before it, or (step 2) for the other nodes' step-1 jobs,
-// which wait for nothing but their own node's step 0: every claimed job runs on some thread, so the batch always ends.
+// pieces -> its outputs, the SwiGLU, the down's input block prepared, (2) the down's sums of 128-input pieces,
+// (3) a band's sums over the pieces -> the outputs.  Steps: four batches, each started once the whole previous one
+// is done.
 #pragma once
 
 #include "saguaro/kernels/cpu/exl3_cpu.hpp"
-#include "ds4_pool.hpp"
+#include "saguaro/experts/worker_pool.hpp"   // (cpu_relax: the flow's waits)
 
 #include <atomic>
 #include <cmath>
@@ -21,13 +25,13 @@
 #include <functional>
 #include <memory>
 
-namespace maya::ds4 {
+namespace saguaro::experts {
 
 /// One expert of a window for n of its tokens: the CPU lane's rows slot0 .. slot0 + n - 1.  src[r]: a GGUF expert's
 /// matrix r in a RAM store slot (--ssd-cache) for this call, else null (where the layer has it)
 struct LaneEnt {
     int e = 0, n = 0, slot0 = 0;
-    int tok[kernels::cpu::kExl3CpuMaxN] = {};
+    int tok[maya::kernels::cpu::kExl3CpuMaxN] = {};
     const uint8_t* src[3] = {nullptr, nullptr, nullptr};
 };
 
@@ -195,4 +199,4 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
     nodes(J0 + J1 + J2 + J3, f, -1);
 }
 
-}  // namespace maya::ds4
+}  // namespace saguaro::experts

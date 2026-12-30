@@ -1,20 +1,22 @@
-// src/ds4/ds4_prefetch_recent.hpp - SAGUARO_DS4_PREFETCH_RECENT (the recent-pick signal of REPORT-ds4-qfn-ideas.md's
-// brief 1, QFN's qfn_prefetch ported): the decode prefetch's second guess signal.  DS4 guesses the next layers'
-// experts from their router gate (DS4_AHEAD's lookahead, DS4_PREFETCH's ring); QFN's own comment rates that guess
-// weak - "DS4's guesses are wrong by a whole window too" (qfn_prefetch.cpp:40) - and adds a stronger, complementary
-// one: the conversation's own recent picks, newest first ("a pick one token old is this conversation's expert",
+// runtime/experts/include/saguaro/experts/recent_picks.hpp - the conversation's recent picks, per layer: the decode
+// prefetch's second guess signal (SAGUARO_DS4_PREFETCH_RECENT on the DeepSeek engine, off until measured).  Moved
+// here once (ds4-tiers-145 step 2, from src/ds4/ds4_prefetch_recent.hpp - the engine's own copy is gone; the
+// switch stays the engine's, the component is the shared part's).  DS4 guesses the next layers' experts from their
+// router gate (DS4_AHEAD's lookahead, DS4_PREFETCH's ring); QFN's own comment rates that guess weak - "DS4's
+// guesses are wrong by a whole window too" (qfn_prefetch.cpp:40) - and adds a stronger, complementary one: the
+// conversation's own recent picks, newest first ("a pick one token old is this conversation's expert",
 // qfn_prefetch.cpp:39-41), then the profile's heat for what has not been routed lately (list_locked).
 //  - each layer keeps its most recent `keep` picks (the ring below): an expert distinct - a re-pick moves it to the
 //    front - each stamped with the window that picked it (the request's seq + 1; 0: never, as qfn_prefetch.cpp's)
 //  - record() stamps a request's picks as they go by; prefetch_candidates() lists a layer's guess candidates: the
 //    recents first (newest first, at most `keep`), then the caller's heat (the profile's hottest, deduped), at most
 //    2 * keep of them - qfn_prefetch.cpp's list_locked's shape, its recents / heat caps kept
-//  - the model feeds the list to the prefetches ahead of the gate's guesses (ds4_model.cu's ahead_ask / xp_ask):
+//  - the model feeds the list to the prefetches ahead of the gate's guesses (the DS4 engine's ahead_ask / xp_ask):
 //    the same experts are fetched / staged, only in a better order - a placement-class change (the DS4 placement
 //    effect), never a routing one
-// Host code only (no GPU runtime): tests/ds4_store_test.cpp runs the ring and the candidate order over it.  The
-// service thread is the only reader and writer (record at each request's picks, list at the next layers' guesses),
-// so there is no mutex here - QFN's is for its multi-threaded dispatch (qfn_prefetch.hpp:25-26).
+// Host code only (no GPU runtime): the engine's tests run the ring and the candidate order over it.  The service
+// thread is the only reader and writer (record at each request's picks, list at the next layers' guesses), so
+// there is no mutex here - QFN's is for its multi-threaded dispatch (qfn_prefetch.hpp:25-26).
 #pragma once
 
 #include <algorithm>
@@ -22,7 +24,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace maya::ds4 {
+namespace saguaro::experts {
 
 /// The conversation's recent picks, per layer (qfn_prefetch.cpp's record / list_locked, ported): each layer's
 /// ring holds its most recent `keep` picks, newest first, each stamped with the window that picked it.
@@ -95,4 +97,4 @@ inline void prefetch_candidates(const RecentPicks& rp, size_t layer, const std::
     }
 }
 
-}  // namespace maya::ds4
+}  // namespace saguaro::experts

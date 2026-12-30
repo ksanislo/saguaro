@@ -45,7 +45,8 @@ struct Options {
     // the CPU lane's experts read in place from the model's files, the page cache keeping what fits, instead of
     // copied into RAM: 1 on, 0 off, -1 (auto) where the RAM this process can get does not hold them
     int mmap_experts = -1;
-    // --ssd-cache (ds4_store.hpp; opt-in until measured): a GGUF's in-place CPU-lane experts kept whole in a RAM store
+    // --ssd-cache (runtime/experts ram_cache.hpp; opt-in until measured): a GGUF's in-place CPU-lane experts kept
+    // whole in a RAM store
     // of this many GB, read past the page cache - 0 off, < 0 auto (the free RAM less 12 GB); --ssd-policy: which expert
     // gives way, 0 lru, 1 lfu
     double ssd_cache_gb = 0.0;

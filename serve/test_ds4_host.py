@@ -115,14 +115,29 @@ class Ds4HostTranslation(WithFolder):
         self.assertIn("ERNIE", str(cm.exception))
 
     def test_what_the_host_does_not_do_is_refused_by_name(self):
-        for extra, flag in ((["--ssd-cache", "auto"], "--ssd-cache"), (["--ssd-policy", "lru"], "--ssd-policy"),
-                            (["--mmap-experts", "on"], "--mmap-experts"),
-                            (["--cpu-threads", "8"], "--cpu-threads"), (["--ids", "/m/ids"], "--ids"),
+        for extra, flag in ((["--cpu-threads", "8"], "--cpu-threads"), (["--ids", "/m/ids"], "--ids"),
                             (["--weird"], "--weird")):
             with self.subTest(flag=flag):
                 with self.assertRaises(ValueError) as cm:
                     self.convert(config(self), ARGS + extra)
                 self.assertIn(flag, str(cm.exception))
+
+    def test_the_experts_store_flags_are_family_settings(self):
+        """(ds4-tiers-145 step 1, DS4-ON-HOST.md unit 7: --mmap-experts / --ssd-cache / --ssd-policy are the
+        family's settings now, with the engine's own meaning - the value goes on as it was given, the family
+        reads it at the load (models/ds4/ds4_settings.hpp).)"""
+        out = self.convert(config(self), ARGS + ["--mmap-experts", "auto", "--ssd-cache", "40",
+                                                 "--ssd-policy", "lfu"])
+        self.assertEqual(out["env"]["SAGUARO_DS4_MMAP_EXPERTS"], "auto")
+        self.assertEqual(out["env"]["SAGUARO_DS4_SSD_CACHE"], "40")
+        self.assertEqual(out["env"]["SAGUARO_DS4_SSD_POLICY"], "lfu")
+        notes = dict(n.split(": ", 1) for n in out["host_notes"] if ": " in n)
+        for flag in ("--mmap-experts auto", "--ssd-cache 40", "--ssd-policy lfu"):
+            self.assertIn(flag, notes, flag)
+        # the engine's flag's own values, as the setup writes them (saguaro.py's --ssd-cache auto on a HIP box)
+        out = self.convert(config(self), ARGS + ["--ssd-cache", "auto", "--mmap-experts", "off"])
+        self.assertEqual(out["env"]["SAGUARO_DS4_SSD_CACHE"], "auto")
+        self.assertEqual(out["env"]["SAGUARO_DS4_MMAP_EXPERTS"], "off")
 
     def test_vision_is_translated_not_refused(self):
         """(ds4-pictures-144 unit 6: the host serves the pack's own vision tower, so --vision is translated, not
@@ -216,7 +231,7 @@ class Ds4HostSwitch(WithFolder):
         self.assertTrue(ds4.carries_ds4(full))
 
     def test_served_refuses_to_start_rather_than_fall_back_when_asked(self):
-        cfg = config(self, env={ds4.SWITCH: "1"}, args=list(ARGS) + ["--ssd-cache", "auto"])
+        cfg = config(self, env={ds4.SWITCH: "1"}, args=list(ARGS) + ["--cpu-threads", "8"])
         with self.assertRaises(ValueError):
             ds4.served(cfg, cfg["args"])
 
@@ -236,11 +251,11 @@ class Ds4HostSwitch(WithFolder):
         self.assertIn(str(d / "saguaro-model"), str(cm.exception))
 
     def test_served_says_why_when_the_host_cannot(self):
-        cfg = config(self, args=list(ARGS) + ["--ssd-cache", "auto"])
+        cfg = config(self, args=list(ARGS) + ["--cpu-threads", "8"])
         with mock.patch.object(ds4, "DEFAULT_HOST", True), mock.patch.object(sys, "platform", "linux"):
             out, why = ds4.served(cfg, cfg["args"])
         self.assertIs(out, cfg)
-        self.assertIn("--ssd-cache", why)
+        self.assertIn("--cpu-threads", why)
 
     def test_host_exe_finds_the_hosts_own(self):
         cfg = config(self)
