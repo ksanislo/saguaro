@@ -89,7 +89,8 @@ except Exception:                                        # noqa: BLE001 - the lo
     _RESTORE_RE = re.compile(r"ctx_source=(?:disk|ram)\b|sess_event=restored|conversation cache: restored"
                              r"|back from disk|read back a saved conversation"
                              r"|took back a \d+-token conversation"
-                             r"|glm slots: fast take \d+ positions(?! from RAM)")
+                             r"|glm slots: fast take \d+ positions(?! from RAM)"
+                             r"|\[host\] conv: a chat of \d+ tokens read back from its file")
 
     def _restore_lines(text: str) -> list:
         return [ln.strip() for ln in text.splitlines() if _RESTORE_RE.search(ln)]
@@ -100,6 +101,7 @@ _SAVE_RES = (
     re.compile(r"sess_event=(turn_saved|wrote)\b.*?sess_tokens=(\d+)"),    # long_ctx_check.py:106 SAVE_EVENT_RE
     re.compile(r"wrote a conversation to\b"),                             # long_ctx_check.py:124 DS4_SAVE_RE
     re.compile(r"glm slots: (?:fast )?save (\d+) positions(?! to RAM)"),  # long_ctx_check.py:125 GLM_SAVE_RE
+    re.compile(r"\[host\] conv: a chat of (\d+) tokens saved:"),         # long_ctx_check.py's HOST_SAVE_RE
 )
 
 
