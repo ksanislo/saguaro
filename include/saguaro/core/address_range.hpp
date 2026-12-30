@@ -1,4 +1,4 @@
-// include/saguaro_qfn/platform/address_range.hpp - a reserved address range whose pages are backed only where used: the
+// include/saguaro/core/address_range.hpp - a reserved address range whose pages are backed only where used: the
 // elastic K/V host copies (layer.cpp's HostPool) reserve the whole context as address space and pin pieces of it.
 // The same four calls as Maya's include/saguaro/core/granule_arena.hpp (reserve_ / back_ / unback_ / unmap_):
 //   Linux / macOS: mmap(MAP_NORESERVE) - a page is backed when the driver's register touches it; madvise(MADV_DONTNEED)
@@ -23,7 +23,7 @@
 // AMD on Linux: ROCm keeps a range's registration in the driver after hipHostUnregister returned success, and the
 // driver faults the discarded pages in again some ms later (RX 9070 XT, ROCm 7.1; tools/card_tests/host_lock_probe.cpp).
 // So a range given back is also locked, and commit_range opens it again before the next registration.
-#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && defined(__linux__) && !defined(SAGUARO_RANGE_LOCK)
+#if (defined(MAYA_USE_HIP) || defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && defined(__linux__) && !defined(SAGUARO_RANGE_LOCK)
 #define SAGUARO_RANGE_LOCK 1
 #endif
 

@@ -229,8 +229,8 @@ int main() {
         // munmap, so the one last unregister while the pointer is still alive is what brings the fake's pinned
         // figure back - the check below is the driver's shape on a card.
         maya::gpu::fake::fail_next_unregistrations(2);
-        std::memset(base, 0x5a, 4096);
         CHECK(seat2->range_fit(base, 4096), "the piece backs again");
+        std::memset(base, 0x5a, 4096);   // (after the fit: a piece given back is locked)
         bool gave_back2 = false;
         gave_back2 = seat2->range_fit(base, 0);   // the give-back: refused (1 of 2); the range stays open
         CHECK(gave_back2, "the give-back runs");
@@ -285,6 +285,40 @@ int main() {
               (unsigned long long) mem::refused_giveback_bytes().load(std::memory_order_relaxed));
         seat3->range_close(base3);
     }
+
+    // ---- phase D: what an RX 9070 XT showed (tools/card_tests/hip_chat_ram_probe.cpp, 20 rounds of 20): the pages
+    // go, and the driver has every one back within 2 s.  So a piece given back is locked until it is backed again;
+    // and a refused give-back must not be retried on a piece that is in use again.
+#if defined(__linux__)
+    maya::gpu::fake::configure(maya::gpu::fake::Config{});
+    auto seat4 = mem::make_device_part_memory();
+    unsigned char* b4 = (unsigned char*) seat4->range_open(-1, 1, 4096);
+    CHECK(b4 != nullptr, "the host range opens");
+    if (b4 != nullptr) {
+        int fd[2] = {-1, -1};
+        CHECK(::pipe(fd) == 0, "pipe");
+        const auto readable = [&] { char x; return ::write(fd[1], b4, 1) == 1 && ::read(fd[0], &x, 1) == 1; };
+        CHECK(seat4->range_fit(b4, 4096), "the piece backs");
+        std::memset(b4, 0x5a, 4096);
+        CHECK(readable(), "a backed piece is open");
+        CHECK(seat4->range_fit(b4, 0), "the give-back runs");
+        CHECK(!readable(), "a piece given back is locked: the driver cannot fault its pages in again");
+        CHECK(seat4->range_fit(b4, 4096), "the piece backs again");
+        CHECK(readable() && b4[0] == 0 && b4[4095] == 0, "it is open again and reads as zero");
+
+        std::memset(b4, 0x5a, 4096);
+        maya::gpu::fake::fail_next_unregistrations(2);   // the give-back's, and the retry's at the next fit
+        CHECK(seat4->range_fit(b4, 0), "the give-back runs, refused");
+        CHECK(seat4->range_fit(b4, 4096), "the piece is taken again while its give-back stands");
+        CHECK(mem::refused_giveback_bytes().load(std::memory_order_relaxed) == 0, "its give-back ended there");
+        std::memset(b4, 0xa5, 4096);
+        seat4->release_pinned(seat4->alloc_pinned(64));   // (two seat calls: each retries what was refused)
+        CHECK(readable() && b4[0] == 0xa5 && b4[4095] == 0xa5, "a retry never discards a piece in use");
+        seat4->range_close(b4);
+        ::close(fd[0]);
+        ::close(fd[1]);
+    }
+#endif
 
     if (fails) {
         std::fprintf(stderr, "store_hip_ram_test: %d checks failed\n", fails);

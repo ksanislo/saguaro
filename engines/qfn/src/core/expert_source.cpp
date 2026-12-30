@@ -25,7 +25,7 @@ void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const
 #include "saguaro_qfn/core/pinned.hpp"
 #include "saguaro_qfn/platform/memory.hpp"
 #include "saguaro_qfn/platform/numa_cpus.hpp"
-#include "saguaro_qfn/platform/address_range.hpp"   // discard_range / commit_range: the give-way's pages stay given back on HIP
+#include "saguaro/core/address_range.hpp"   // discard_range / commit_range: the give-way's pages stay given back on HIP
 #include "saguaro_qfn/core/conversation_memory.hpp"   // PLAN-repin-off-batch: the take-back worker's free-RAM figure
 #include "saguaro_qfn/core/ram_giveback_policy.hpp"   // PLAN-repin-off-batch: giveback::take_back_round
 #include "saguaro_qfn/kernels/elementwise.hpp"

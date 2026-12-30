@@ -3,7 +3,7 @@
 // steps a growing conversation pays for the positions it uses, and the trim that gives RAM back to
 // the expert tier when it is parked.  Pure arithmetic - no GPU, no allocation.
 #define SAGUARO_RANGE_LOCK 1   // the AMD form of the give-back
-#include "saguaro_qfn/platform/address_range.hpp"
+#include "saguaro/core/address_range.hpp"
 #if defined(__linux__)
 #include <unistd.h>
 #endif

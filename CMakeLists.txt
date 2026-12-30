@@ -468,6 +468,9 @@ target_include_directories(saguaro_experts_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DI
 target_include_directories(saguaro_experts_tier PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engines/qfn/include)
 find_package(Threads REQUIRED)
 target_link_libraries(saguaro_experts_tier PUBLIC saguaro_experts_residency Threads::Threads)
+if(MAYA_ENABLE_HIP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(saguaro_experts_tier PRIVATE SAGUARO_RANGE_LOCK=1)   # (host code: no HIP define reaches it)
+endif()
 # ---- maya_exec_choose --------------------------------------------------------
 # The pure exec::choose (PLAN-migration P9 item 1; PLAT-3): one parallel plan for every engine - the layer
 # split / tensor parallel / expert parallel per card set, the link each step's traffic takes (NVLink, P2P on
@@ -1190,7 +1193,7 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(store_hip_ram_test PRIVATE include runtime/conv/include runtime/mem/include
     runtime/exec/include runtime/sample/include runtime/artifact/include src/gpu/fake/compat src/gpu/fake)
   target_link_libraries(store_hip_ram_test PRIVATE maya_gpu_fake Threads::Threads)
-  target_compile_definitions(store_hip_ram_test PRIVATE
+  target_compile_definitions(store_hip_ram_test PRIVATE SAGUARO_RANGE_LOCK=1
     HIP_RAM_TEST_LOG="${CMAKE_CURRENT_BINARY_DIR}/store_hip_ram_test_stderr.log")
   add_test(NAME store_hip_ram_test COMMAND store_hip_ram_test)
   set_tests_properties(store_hip_ram_test PROPERTIES TIMEOUT 120)

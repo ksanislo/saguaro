@@ -34,7 +34,7 @@
 // AMD on Linux: ROCm keeps a granule's registration in the driver after hipHostUnregister returned success, and
 // the driver faults the discarded pages in again (tools/card_tests/host_lock_probe.cpp).  So a granule given
 // back is also locked, and back_ opens it again before the next pin - the same SAGUARO_RANGE_LOCK rule as
-// engines/qfn/include/saguaro_qfn/platform/address_range.hpp.
+// include/saguaro/core/address_range.hpp.
 #if (defined(MAYA_USE_HIP) || defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && defined(__linux__) && !defined(SAGUARO_RANGE_LOCK)
 #define SAGUARO_RANGE_LOCK 1
 #endif

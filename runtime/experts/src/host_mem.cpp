@@ -1,7 +1,7 @@
 // runtime/experts/src/host_mem.cpp - see saguaro/experts/host_mem.hpp.
 #include "saguaro/experts/host_mem.hpp"
 
-#include "saguaro_qfn/platform/address_range.hpp"   // discard_range / commit_range
+#include "saguaro/core/address_range.hpp"   // discard_range / commit_range
 #include "saguaro_qfn/platform/numa.hpp"            // numa_map
 
 #include <iterator>

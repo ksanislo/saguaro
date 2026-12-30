@@ -21,7 +21,7 @@
 #include "saguaro_qfn/core/pin_budget.hpp"
 #include "saguaro_qfn/core/progress.hpp"   // hang-2111: a finished host K/V (un)registration step beats
 #include "saguaro_qfn/platform/numa.hpp"
-#include "saguaro_qfn/platform/address_range.hpp"   // the elastic host copies' reserve / commit / give-back (Windows too)
+#include "saguaro/core/address_range.hpp"   // the elastic host copies' reserve / commit / give-back (Windows too)
 #include "saguaro_qfn/core/native_dense.hpp"
 #include "saguaro_qfn/core/native_head.hpp"
 #include "saguaro_qfn/kernels/bf16_bits.hpp"

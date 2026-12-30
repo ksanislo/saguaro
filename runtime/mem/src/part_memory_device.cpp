@@ -5,6 +5,7 @@
 #include "saguaro/mem/giveback_refusals.hpp"
 #include "saguaro/mem/gpu_queues.hpp"
 #include "saguaro/mem/part_memory.hpp"
+#include "saguaro/core/address_range.hpp"   // discard_range / commit_range: the lock AMD needs
 
 #include <cuda_runtime.h>
 #if defined(SAGUARO_GPU_METAL)
@@ -36,7 +37,7 @@ namespace {
 // hears is mortar's day of 31 GiB of "other".  QFN's trim says its refusals the same way, in one line with
 // the errno and the bytes really still held (engines/qfn/src/core/layer.cpp:1100-1143,
 // amd-host-trim-keeps-ram; the contract QFN counts a refused discard as still held:
-// engines/qfn/include/saguaro_qfn/platform/address_range.hpp:65-68).
+// include/saguaro/core/address_range.hpp:65-68).
 enum RefusalSite { kSiteUnregister, kSiteDiscard, kSiteProbe, kSiteResident, kSiteCount };
 
 void refusal_said(RefusalSite site, const char* what, uint64_t bytes, int err) {
@@ -307,7 +308,10 @@ private:
     bool back(Range& r, Map& m) {
         char* const at = (char*) r.base + m.a * r.gran;
         const size_t bytes = (m.b - m.a) * r.gran;
-        if (r.dev < 0) return pin(at, bytes);
+        if (r.dev < 0) {
+            forget_refused(at, bytes);   // (a later retry must not unregister and discard the piece's next use)
+            return strata::platform::commit_range(at, bytes) && pin(at, bytes);
+        }
         if (be_->vmm_create(r.dev, bytes, &m.handle) != BackendError::ok || m.handle == 0) return false;
         if (be_->vmm_map(r.dev, at, bytes, m.handle) != BackendError::ok) {
             (void) be_->vmm_release(m.handle);
@@ -337,8 +341,10 @@ private:
             return;
         }
 #if defined(__linux__)
-        if (madvise(at, bytes, MADV_DONTNEED) != 0) {
-            refusal_said(kSiteDiscard, "the discard of a chat's RAM piece", bytes, errno);
+        // (AMD: discarded AND locked - unlocked, the driver faults every page in again within 2 s, measured on an
+        // RX 9070 XT, 20 rounds of 20: tools/card_tests/hip_chat_ram_probe.cpp)
+        if (const int e = strata::platform::discard_range(at, bytes); e != 0) {
+            refusal_said(kSiteDiscard, "the discard of a chat's RAM piece", bytes, e);
             refuse(at, bytes, false, true);
             return;
         }
@@ -455,7 +461,7 @@ private:
             }
             if (landed && q.discard) {
 #if defined(__linux__)
-                if (madvise(q.p, q.bytes, MADV_DONTNEED) != 0) {
+                if (strata::platform::discard_range(q.p, q.bytes) != 0) {
                     landed = false;
                 } else if (pages_resident(q.p, q.bytes)) {
                     // (review MA): the discard answered success but the pages are still held - the entry
@@ -476,6 +482,9 @@ private:
             it = refused_.erase(it);
         }
     }
+
+    // A piece about to be backed again: its refused give-back ends here, with one last unregister.
+    void forget_refused(void* p, size_t bytes) { drop_refused_in(p, bytes); }
 
     // A range's unmap drops every refused give-back kept inside its span (hip_chat_ram-145 review F2): on a
     // real driver the kernel drops the registration with the pages, so a retry against the dead pointer
