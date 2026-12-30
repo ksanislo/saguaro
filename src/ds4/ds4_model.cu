@@ -5382,10 +5382,13 @@ struct Model::Impl {
                                 std::vector<uint8_t> h(kTestBytes, 42);
                                 uint8_t *d_a = nullptr, *d_b = nullptr;
                                 bool test_ok = true;
+                                // (ds4-layer-split-145 F2-nit-1) the routed allocator (MEM-1's ledger), the
+                                // pattern the fix cites: peer_experts.cpp:65 allocates its test buffers with
+                                // routed_cudaMalloc, and this file tracks its own allocations the same way
                                 cudaSetDevice(dev_a);
-                                if (cudaMalloc(&d_a, kTestBytes) != cudaSuccess) { cudaGetLastError(); test_ok = false; }
+                                if (mem_route::routed_cudaMalloc(&d_a, kTestBytes) != cudaSuccess) { cudaGetLastError(); test_ok = false; }
                                 cudaSetDevice(dev_b);
-                                if (cudaMalloc(&d_b, kTestBytes) != cudaSuccess) { cudaGetLastError(); test_ok = false; }
+                                if (mem_route::routed_cudaMalloc(&d_b, kTestBytes) != cudaSuccess) { cudaGetLastError(); test_ok = false; }
                                 if (test_ok) {
                                     // dev_a -> dev_b
                                     cudaSetDevice(dev_a);
@@ -5416,8 +5419,8 @@ struct Model::Impl {
                                         test_ok = std::memcmp(back.data(), h.data(), kTestBytes) == 0;
                                     }
                                 }
-                                cudaSetDevice(dev_a); if (d_a) cudaFree(d_a);
-                                cudaSetDevice(dev_b); if (d_b) cudaFree(d_b);
+                                cudaSetDevice(dev_a); if (d_a) mem_route::routed_cudaFree(d_a);   // (un-record before the raw free, F2)
+                                cudaSetDevice(dev_b); if (d_b) mem_route::routed_cudaFree(d_b);
                                 peer_ok = test_ok;
                                 if (!peer_ok) {
                                     // Disable peer access if the test failed (peer_experts.cpp:167-168)
