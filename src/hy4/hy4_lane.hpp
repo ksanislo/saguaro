@@ -2,6 +2,10 @@
 // model's file (read in place - the page cache keeps what it can) while the GPU computes the others.  The arithmetic is
 // maya-ds4's CPU rows for a GGUF's experts (src/kernels/iq_cpu.cpp: ggml-cpu's dots, its native multi-token rows where
 // they are ggml's bits) with the clamped SwiGLU between gate / up and down.
+//  ik2 and ling run their own CPU lanes on this same Lane (ik2_lane.cpp:5, ling_model.hpp:23 include this header);
+//  the Lane stays engine-local and is not moved to the shared tier - the shared cpu_lane.hpp is decisions only, "the
+//  kernels and the threads are the engine's" (cpu_lane.hpp:1-2), so a lane's threads belong to its engine - and
+//  ref/MAP-hy4.md re-points ik2 and ling onto a shared lane only after ling-remove-old-145 (hy4-tiers-145 step 3).
 #pragma once
 
 #include <atomic>

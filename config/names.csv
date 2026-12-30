@@ -18,8 +18,8 @@ SAGUARO_ADAPT_PICK_INLINE,engines/qfn/src/program/generate.cpp:3566;serve/qfn_ho
 SAGUARO_ADAPT_SIGNAL,models/qfn/qfn_tier.cpp:246,unset,"2188: on Windows the default is the host function. Under WDDM a stream's work sits in the driver's command buffer until something flushes it, and nothing does while the host only spins on the pinned int: the first request stopped with ...",TUNING
 SAGUARO_ADMIT_MAX_WAIT_S,serve/qfn_engine.py:329;serve/qfn_host.py:361,30.0,"--batch: new requests take the control lines (one prompt read at a time) short prompts first: a prompt of at most SAGUARO_ADMIT_SHORT_FIRST tokens goes before longer ones (opt-in; unset or 0: whoever gets the lock first), and a longer one ...",TUNING
 SAGUARO_ADMIT_SHORT_FIRST,serve/qfn_engine.py:326;serve/qfn_host.py:361,unset (off),"with batch slots, new requests take the control lines (one prompt read at a time) short first: at most N tokens goes before longer ones, and a longer one counts as short once it waited `SAGUARO_ADMIT_MAX_WAIT_S` (30)",TUNING
-SAGUARO_ALLOW,saguaro.py:9563;serve/server.py:13389,unset (every client `--host` reaches),"the client networks the server answers (CIDR or addresses, comma-separated); the config's `""allow""` and `--allow` say the same. Loopback is always let in",TUNING
-SAGUARO_API_KEY,saguaro.py:9562;serve/server.py:13418;tools/ds4/concurrent_check.py:144;tools/hip/bench_prefill.py:35;tools/hip/bench_prefill.py:36;tools/saguaro_top/fetch.py:63,unset (no key; a warning on a network-reachable server),"the keys the server accepts, several comma-separated; the config's `""api_key""` is the same (only the config can give a key a priority - see *A key's own priority* above)",KEEP-SETTING
+SAGUARO_ALLOW,saguaro.py:9563;serve/server.py:13395,unset (every client `--host` reaches),"the client networks the server answers (CIDR or addresses, comma-separated); the config's `""allow""` and `--allow` say the same. Loopback is always let in",TUNING
+SAGUARO_API_KEY,saguaro.py:9562;serve/server.py:13424;tools/ds4/concurrent_check.py:144;tools/hip/bench_prefill.py:35;tools/hip/bench_prefill.py:36;tools/saguaro_top/fetch.py:63,unset (no key; a warning on a network-reachable server),"the keys the server accepts, several comma-separated; the config's `""api_key""` is the same (only the config can give a key a priority - see *A key's own priority* above)",KEEP-SETTING
 SAGUARO_ARENA_LOCK,engines/qfn/src/core/pinned.cu:539;engines/qfn/src/core/pinned.cu:601;engines/qfn/src/core/pinned.cu:630;engines/qfn/src/core/pinned.cu:719;engines/qfn/src/core/pinned.cu:770;src/core/pinned.cu:178;src/core/pinned.cu:204,unset,153-igpu (UMA mode): nothing is registered; the whole arena stays resident through the working-set lock instead,TUNING
 SAGUARO_ARENA_MMAP,engines/qfn/src/core/expert_source.cpp:6628;models/qfn/qfn_engine.cpp:606;models/qfn/qfn_tier.cpp:39,unset,SAGUARO_ARENA_MMAP=1 (a small-RAM machine whose GPUs hold most experts): the arena is the pack's experts.bin,TUNING
 SAGUARO_ARENA_PIN_GIB,engines/qfn/src/core/pinned.cu:437;engines/qfn/src/core/pinned.cu:443,unset,undocumented,TUNING
@@ -82,7 +82,7 @@ SAGUARO_BUILD_OUTPUT,setup.py:127,unset,"the installer: `full` prints every line
 SAGUARO_BURST_BET,engines/qfn/src/program/generate.cpp:4675;engines/qfn/src/program/generate.cpp:19876;serve/qfn_host.py:361,unset,"burst-b2 (SAGUARO_BURST_BET=1, default off): the AIMD bet over the lookup window's width during a copy burst (docs/design/burst-b.md 3.6, the DankAttn arm's bet shape). It pairs with SAGUARO_BURST_EDIT's",TUNING
 SAGUARO_BURST_EDIT,engines/qfn/src/program/generate.cpp:4669;engines/qfn/src/program/generate.cpp:19871;serve/qfn_host.py:361,0 (off),"burst-a: the suffix drafter re-locks onto the unchanged text past an edit - the lookup cursor re-locks forward (+16 within 512 tokens) onto the unchanged text, and a streak of copy rounds (back-to-back full lookup windows, no MTP in ...",TUNING
 SAGUARO_BURST_WIDE,engines/qfn/include/saguaro_qfn/kernels/verify_kernels.hpp:46,unset,"SAGUARO_BURST_WIDE (default 0 = off): the wide verify window's switch, read once per process (the ""=1""",TUNING
-SAGUARO_CACHE_CLEAR_API,serve/server.py:11095;serve/test_cache_clear.py:28,off,"the server: `POST /v1/cache/clear` (Basalt #2576's shape - the ops idea for the long-running serve), emptying this server's conversation cache while the engine runs: the Conversations rows and the client sessions' records go (the labels' ...",TUNING
+SAGUARO_CACHE_CLEAR_API,serve/server.py:11101;serve/test_cache_clear.py:28,off,"the server: `POST /v1/cache/clear` (Basalt #2576's shape - the ops idea for the long-running serve), emptying this server's conversation cache while the engine runs: the Conversations rows and the client sessions' records go (the labels' ...",TUNING
 SAGUARO_CACHE_MESSAGE_BOUNDARY,engines/qfn/src/program/generate.cpp:10917;engines/qfn/src/program/generate.cpp:17179,off,"the turn checkpoint an admitted read takes also lands on a message boundary inside the turn, so a resumed conversation picks up at a message edge. The same tokens",TUNING
 SAGUARO_CACHE_ROOT_RUN,engines/qfn/src/program/generate.cpp:3153;engines/qfn/src/program/generate.cpp:9935;engines/qfn/src/program/generate.cpp:10930;engines/qfn/src/program/generate.cpp:17167;serve/qfn_host.py:361,unset,"SAGUARO_CACHE_ROOT_RUN (Strata #9729, on by default; =0 for the first-boundary scan): the same switch",TUNING
 SAGUARO_CANCEL_STOP,serve/server.py:2910;serve/server.py:3166,unset,"the server: a cancelled or disconnected request on an engine that can pause (`READY ... pause`) is stopped with `PAUSE keep`, so the engine keeps the conversation - the prompt's state set aside for the next turn - instead of `STOP` ...",TUNING
@@ -116,7 +116,7 @@ SAGUARO_DBG_FORCE_SLOW_LAYER,engines/qfn/src/prefill/prefill.cpp:5102,unset,"583
 SAGUARO_DBG_GDN,engines/qfn/src/kernels/cuda/verify_kernels.cu:1056;engines/qfn/src/kernels/cuda/verify_kernels.cu:1178,unset,undocumented,TUNING
 SAGUARO_DBG_NAN,engines/qfn/src/core/verify.cpp:4290;engines/qfn/src/prefill/gemm.cu:1838;engines/qfn/src/prefill/prefill.cpp:6315;engines/qfn/src/prefill/prefill.cpp:6782,unset,debug: the first non-finite head,TUNING
 SAGUARO_DBG_ROUTE_OVERRIDE,engines/qfn/src/prefill/prefill.cpp:4993;engines/qfn/src/prefill/prefill.cpp:5008,unset,"RESEARCH HOOK (141-research, opt-in, never on by default): SAGUARO_DBG_FEAT=<file> dumps, per MoE layer and chunk, the routed ids + weights (and for the layers in SAGUARO_DBG_FEAT_LAYERS the router-input hidden state, bf16) ...",TUNING
-SAGUARO_DEBUG,runtime/conv/src/store.cpp:32;serve/mcp.py:129;serve/server.py:8879;serve/server.py:8943;serve/test_server.py:264,off,"echo the MCP servers' stderr to the console, and keep every generated id of a request (the raw model text a parse problem ate)",DEBUG
+SAGUARO_DEBUG,runtime/conv/src/store.cpp:32;serve/mcp.py:129;serve/server.py:8885;serve/server.py:8949;serve/test_server.py:264,off,"echo the MCP servers' stderr to the console, and keep every generated id of a request (the raw model text a parse problem ate)",DEBUG
 SAGUARO_DEBUG_SLOT_GUARD,engines/qfn/include/saguaro_qfn/core/slot_give_guard.hpp:60,off,"debug (P124e round 10): every handout of an expert-cache slot or chunk - the elastic K/V's give, the elastic-slots give and its relief / free-to-driver, the trims, and the prompt loan's relayout - is checked against the ACTIVE loan ...",DEBUG
 SAGUARO_DEBUG_VA,engines/qfn/include/saguaro_qfn/core/va_debug.hpp:20;src/ik2/ik2_main.cu:2494,off,"debug (P124e round 12): one stderr line for every address-space op - every VMM `reserve` / `map` / `unmap` / `release` (cuMemAddressReserve/hipMemAddressReserve, cuMemMap/hipMemMap and their unmap/free) and every pinned host `pin` / ...",DEBUG
 SAGUARO_DECODE_TIMING,engines/qfn/src/program/generate.cpp:17811;serve/qfn_host.py:361,unset,SAGUARO_DECODE_TIMING=1: where a request's decode time goes (one line per request),TUNING
@@ -488,8 +488,8 @@ SAGUARO_DS4_REQUIRE_ALL_RAM,src/ds4/ds4_model.cu:10249,`0`,"`1`, with `--mmap-ex
 SAGUARO_DS4_RESIDENT_SKIP_W,src/ds4/ds4_kernels.cu:4331,unset,"SAGUARO_DS4_RESIDENT_SKIP_W / SAGUARO_DS4_RESIDENT_TOPK, read once; 0 = off",TUNING
 SAGUARO_DS4_RESIDENT_TOPK,src/ds4/ds4_kernels.cu:4332,unset,"SAGUARO_DS4_RESIDENT_SKIP_W / SAGUARO_DS4_RESIDENT_TOPK, read once; 0 = off",TUNING
 SAGUARO_DS4_RESTORE_KEEP_EARLY,src/ds4/ds4_model.cu:13027,unset,undocumented,TUNING
-SAGUARO_DS4_RESTORE_POINTS,serve/server.py:1747;serve/server.py:11666;src/ds4/ds4_model.cu:12997,4,"`N` (1-16): the server asks for the points, and the engine keeps up to N a conversation besides its three - the least recently used gives way, the shared start last - in RAM, in every conversation it holds and in every kept conversation's ...",TUNING
-SAGUARO_DS4_RESTORE_TAIL,serve/server.py:1747;serve/server.py:11666,512,how many tokens before the prompt's end the tail point sits; `0`: no tail point,TUNING
+SAGUARO_DS4_RESTORE_POINTS,serve/server.py:1747;serve/server.py:11672;src/ds4/ds4_model.cu:12997,4,"`N` (1-16): the server asks for the points, and the engine keeps up to N a conversation besides its three - the least recently used gives way, the shared start last - in RAM, in every conversation it holds and in every kept conversation's ...",TUNING
+SAGUARO_DS4_RESTORE_TAIL,serve/server.py:1747;serve/server.py:11672,512,how many tokens before the prompt's end the tail point sits; `0`: no tail point,TUNING
 SAGUARO_DS4_RESTORE_TAIL_AUTO,src/ds4/ds4_main.cpp:1847,1,"the engine leaves the tail point out where it measured its cost higher than reading its tokens again (above); `0`: kept on every read, as before",TUNING
 SAGUARO_DS4_RESTORE_TURNS,serve/server.py:1754,6,"the server (DeepSeek): up to N earlier turn starts besides the last one are asked for as restore points too, spread over the conversation on a fixed grid (a compaction or chain summary that keeps the history up to one of them then reads ...",TUNING
 SAGUARO_DS4_REWIND,src/ds4/ds4_main.cpp:1927,unset,REWIND (SAGUARO_DS4_REWIND=1): the conversation in the model goes back to `limit` itself (its compressed,TUNING
@@ -603,7 +603,7 @@ SAGUARO_ENGINE_NICE,serve/qfn_engine.py:5129,"+5 on Linux where the desktop is d
 SAGUARO_ENGINE_QUIT_S,serve/server.py:3237;src/ds4/ds4_main.cpp:4130,50,"the server: how long the engine gets to end (and keep its conversation, with `SAGUARO_GLM_SLOT_KEEP`) after a stop - SIGTERM and SIGHUP are handled like Ctrl+C, a second one is ignored (a second Ctrl+C ends the server at once); a ...",TUNING
 SAGUARO_ENGINE_READY_S,serve/qfn_engine.py:351,900.0,"how long an engine start may take before the server ends it (the next request tries again); 0 waits for ever, as before. The config's `""engine_ready_s""` sets the same",TUNING
 SAGUARO_ENGINE_STALL_S,serve/qfn_engine.py:320;serve/server.py:1675,90.0,"the server: an engine silent this long that also used no CPU, disk or GPU in that time is stuck - it is ended, the request gets an error and the next request starts it again (a silent engine that is working is never ended); `0` = off",TUNING
-SAGUARO_ENGINE_WRAP_S,serve/server.py:13989,40,"the server: on a stop, a request in progress is wrapped up instead of dropped - its thinking is closed at once and it answers for up to this long (then it is cut), so the client gets an answer and the turn ends; requests still queued are ...",TUNING
+SAGUARO_ENGINE_WRAP_S,serve/server.py:13995,40,"the server: on a stop, a request in progress is wrapped up instead of dropped - its thinking is closed at once and it answers for up to this long (then it is cut), so the client gets an answer and the turn ends; requests still queued are ...",TUNING
 SAGUARO_EXCHANGE_ROTATE,engines/qfn/src/core/expert_source.cpp:4710;engines/qfn/src/kernels/cpu/pool.cpp:633,unset,undocumented,TUNING
 SAGUARO_EXIT_SAVE,engines/qfn/src/program/generate.cpp:2112;serve/qfn_host.py:320,on,save-tuning: the exit save - at the engine's end the current conversation is written and everything queued lands (today). `0`: the engine ends without writing the current conversation - what is on disk is what the last turn (or park) left ...,TUNING
 SAGUARO_EXIT_SAVE_S,include/saguaro/program/exit_save.hpp:86,unset,The exit save under way: made at QUIT with what is left to write; says the budget (the INFO line for the server,TUNING
@@ -1078,7 +1078,7 @@ SAGUARO_GLM_SVC_CPUS,src/core/glm_fast_path.cu:3003,unset,undocumented,TUNING
 SAGUARO_GLM_SVC_TRACE,src/core/glm_fast_path.cu:6693,unset,undocumented,DEBUG
 SAGUARO_GLM_TAB_ZC,src/core/glm_fast_path.cu:1065;src/core/glm_fast_path.cu:7516,0.0,the boundary's expert-table update kernel reads its pinned buffers in place instead of copying them first: the copy no longer queues behind background expert moves on the copy engine (a boundary waited up to ~3 ms beside ...,TUNING
 SAGUARO_GLM_TEST_PIPE,src/core/glm_pack_test.cpp:36,unset,undocumented,DEBUG
-SAGUARO_GLM_THINK_RESERVE,serve/server.py:8065;serve/server.py:8320,1024,"the server: the token reserve for the final answer when a request's output limit is tiny. The config's `""thinking_budget""` (default no limit since 1.3.3; GLM Maya-XS 8192) is lowered by a request's `max_tokens` (or the context left) only ...",TUNING
+SAGUARO_GLM_THINK_RESERVE,serve/server.py:8071;serve/server.py:8326,1024,"the server: the token reserve for the final answer when a request's output limit is tiny. The config's `""thinking_budget""` (default no limit since 1.3.3; GLM Maya-XS 8192) is lowered by a request's `max_tokens` (or the context left) only ...",TUNING
 SAGUARO_GLM_TIER_DIAG,src/core/glm_fast_path.cu:8290,unset,undocumented,TUNING
 SAGUARO_GLM_TIER_DIAG_EVERY,src/core/glm_fast_path.cu:8291,unset,undocumented,TUNING
 SAGUARO_GLM_TIER_GC,src/core/glm_fast_path.cu:7612,unset,"SAGUARO_GLM_DEMOTE=all: every VRAM victim drops into the RAM tier (its victim by the RAM policy), not only one whose count beats the RAM tier's least-used. The routes are recency-heavy - an expert just evicted from VRAM is often the next ...",TUNING
@@ -1182,99 +1182,86 @@ SAGUARO_HOST_GROW_RESERVE_MIB,engines/qfn/src/core/layer.cpp:1350,10240,undocume
 SAGUARO_HOST_POINTS,models/glimmer/glm_spec.hpp:185;models/nemochonk/model/nc_spec.hpp:243,unset,"SAGUARO_HOST_POINTS (gl-edit-reuse-144; OFF until measured, the host's switch - the load's line says it",TUNING
 SAGUARO_HOT_FLAG,tools/maya_bench.py:727,unset,undocumented,DEBUG
 SAGUARO_HTTP_BACKLOG,serve/httpserver.py:40,256,"the listen backlog (socketserver's own 5 reset early clients in a 30-40 client burst; the requests wait in the server, not the kernel)",TUNING
-SAGUARO_HY4_APU_DEDICATED_GB,src/hy4/hy4_model.cu:2682,unset,"endif if defined(_WIN32) && defined(MAYA_USE_HIP) AMD under Windows (experimental), an APU's GPU (Strix Halo / Gorgon Halo): HIP counts its carve-out plus shared system memory, and what fills into the shared part pages under Windows (GLM's ...",TUNING
-SAGUARO_HY4_ATTN_FLASH,src/hy4/hy4_kernels.cu:3591;src/hy4/hy4_model.cu:7029,unset,"(attn_flash on the prompt path: NVIDIA, HY4_ATTN_FLASH=0 off)",TUNING
-SAGUARO_HY4_ATTN_FORK,src/hy4/hy4_model.cu:11097,unset,"(the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)",TUNING
+SAGUARO_HY4_APU_DEDICATED_GB,src/hy4/hy4_model.cu:2626,unset,"endif if defined(_WIN32) && defined(MAYA_USE_HIP) AMD under Windows (experimental), an APU's GPU (Strix Halo / Gorgon Halo): HIP counts its carve-out plus shared system memory, and what fills into the shared part pages under Windows (GLM's ...",TUNING
+SAGUARO_HY4_ATTN_FLASH,src/hy4/hy4_kernels.cu:3591;src/hy4/hy4_model.cu:6967,unset,"(attn_flash on the prompt path: NVIDIA, HY4_ATTN_FLASH=0 off)",TUNING
+SAGUARO_HY4_ATTN_FORK,src/hy4/hy4_model.cu:10310,unset,"(the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)",TUNING
 SAGUARO_HY4_ATTN_HB,src/hy4/hy4_kernels.cu:3507,32,"attn_kernel's heads a block: 8 on NVIDIA, 32 on AMD (HY4_ATTN_HB=8 / 16 / 32 sets it there - the same sums)",TUNING
 SAGUARO_HY4_ATTN_OLD,src/hy4/hy4_kernels.cu:3558,unset,"(8 heads a block - NVIDIA, or HY4_ATTN_HB=8 on AMD: attn2_kernel, attn_kernel's sums in fewer loads; HY4_ATTN_OLD:",TUNING
-SAGUARO_HY4_ATTN_PAD8,src/hy4/hy4_model.cu:7035,unset,(attn_prompt / attn_sparse: the keys padded to a multiple of 8 - HY4_ATTN_PAD8=0: as before),TUNING
-SAGUARO_HY4_ATTN_SUB,models/hy4/hy4_spec.hpp:380;src/hy4/hy4_model.cu:13452,unset,"(HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)",TUNING
+SAGUARO_HY4_ATTN_PAD8,src/hy4/hy4_model.cu:6973,unset,(attn_prompt / attn_sparse: the keys padded to a multiple of 8 - HY4_ATTN_PAD8=0: as before),TUNING
+SAGUARO_HY4_ATTN_SUB,models/hy4/hy4_spec.hpp:380;src/hy4/hy4_model.cu:12637,unset,"(HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)",TUNING
 SAGUARO_HY4_ATTN_TC,src/hy4/hy4_kernels.cu:3522,unset,attn_tc_kernel for the token windows: NVIDIA from Volta on (HY4_ATTN_TC=0: attn2_kernel); its shared memory past,TUNING
 SAGUARO_HY4_ATTN_WMMA,src/hy4/hy4_kernels.cu:3622,unset,"if defined(MAYA_USE_HIP) (the device's arch once a device: gfx11 - RDNA 3 / 3.5 - by default; gfx12 only with HY4_ATTN_WMMA=1, not measured there; HY4_ATTN_WMMA=0 off everywhere)",TUNING
 SAGUARO_HY4_ATTN_WMMA_G,src/hy4/hy4_kernels.cu:3644,unset,G: the groups of 16 heads a block sharing a staged tile - 2 where the heads come in 32s (HY4_ATTN_WMMA_G=1: one),TUNING
-SAGUARO_HY4_BENCH_GAP_US,src/hy4/hy4_main.cpp:1768,unset,(a pause before each call),DEBUG
-SAGUARO_HY4_BENCH_Q4X,src/hy4/hy4_main.cpp:1749,unset,(every expert's 4-bit copy),DEBUG
-SAGUARO_HY4_BENCH_THREADS,src/hy4/hy4_main.cpp:1773,unset,"(these thread counts only: ""1,6"")",DEBUG
-SAGUARO_HY4_CREW_PIN,src/hy4/hy4_model.cu:13186,unset,(HY4_CREW_PIN: a member's thread on its GPU's NUMA node's cores - 1; or one core of them - 2. Off: wherever),TUNING
+SAGUARO_HY4_BENCH_GAP_US,src/hy4/hy4_main.cpp:1762,unset,(a pause before each call),DEBUG
+SAGUARO_HY4_BENCH_Q4X,src/hy4/hy4_main.cpp:1743,unset,(every expert's 4-bit copy),DEBUG
+SAGUARO_HY4_BENCH_THREADS,src/hy4/hy4_main.cpp:1767,unset,"(these thread counts only: ""1,6"")",DEBUG
+SAGUARO_HY4_CREW_PIN,src/hy4/hy4_model.cu:12371,unset,(HY4_CREW_PIN: a member's thread on its GPU's NUMA node's cores - 1; or one core of them - 2. Off: wherever),TUNING
 SAGUARO_HY4_CREW_SPIN_MS,src/hy4/hy4_tp.cpp:40;src/ling/ling_model.cu:2838,unset,undocumented,TUNING
-SAGUARO_HY4_DENSE_MAX,models/hy4/hy4_spec.hpp:383;src/hy4/hy4_model.cu:5946,unset,"The card's buffers beside the weights: the engine's own sum for the step's (hy4_scratch.hpp), what the first request still allocates, and a prompt's staging slots for the experts that are not on the card. The dense prompt span at its base ...",TUNING
-SAGUARO_HY4_DEV_LOGITS,models/hy4/hy4_spec.hpp:437,unset,"(unit 2, SAGUARO_HY4_DEV_LOGITS=1) The logits window stays on the card: the placement says so and the host puts",TUNING
-SAGUARO_HY4_DFLY_DUMP,src/hy4/hy4_model.cu:920,unset,"(tests: one draft round's inputs and states, dfly_draft)",DEBUG
-SAGUARO_HY4_DFLY_DUMP_ROUND,src/hy4/hy4_model.cu:11595,unset,undocumented,DEBUG
-SAGUARO_HY4_DRAFT_FILE,src/hy4/hy4_model.cu:15095,unset,undocumented,KEEP-SETTING
-SAGUARO_HY4_DRAFT_HEAD,src/hy4/hy4_model.cu:6367;src/hy4/hy4_model.cu:11510,unset,the drafts' head: as the MTP block's (the model's BF16 head rounded to Q4_K; HY4_DRAFT_HEAD=q8: Q8_0),TUNING
-SAGUARO_HY4_DRAFT_IDS,src/hy4/hy4_main.cpp:2030,unset,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
-SAGUARO_HY4_DRAFT_MEASURE,src/hy4/hy4_main.cpp:2191,unset,undocumented,TUNING
-SAGUARO_HY4_DRAFT_PROF,src/hy4/hy4_model.cu:11121,unset,undocumented,DEBUG
-SAGUARO_HY4_DRAFT_PROMPT,src/hy4/hy4_main.cpp:2044,512,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
-SAGUARO_HY4_DRAFT_ROUNDS,src/hy4/hy4_main.cpp:2044,3,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
-SAGUARO_HY4_DRAFT_TIE,src/hy4/hy4_main.cpp:2163,0.02,undocumented,TUNING
-SAGUARO_HY4_DRAFT_TOKENS,src/hy4/hy4_main.cpp:2038;src/hy4/hy4_main.cpp:2045,192,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
-SAGUARO_HY4_DUMP,src/hy4/hy4_model.cu:3433;src/hy4/hy4_model.cu:6677,unset,"------------------------------------------------------------ the forward HY4_DUMP=1: the sums of the steps the reference graph names (its eval callback's), for the comparison - rows of",DEBUG
-SAGUARO_HY4_EG_ASYNC,src/hy4/hy4_model.cu:10965,unset,"A token window's Engram rows with tensor parallel: looked up on a thread of their own while the members queue their layers - a row is a random page of the table, a page fault at its first touch (the table is not mapped in ahead: ...",TUNING
-SAGUARO_HY4_EG_DUMP,src/hy4/hy4_model.cu:6259,unset,undocumented,DEBUG
-SAGUARO_HY4_EG_EARLY,src/hy4/hy4_model.cu:3944,unset,"An Engram layer of a tensor-parallel member's token window: its lookup rows, their norm and their GEMV (25 MB of weights every member reads, and nothing of the layer's state) go on the side stream behind the layer before's FFN partial - ...",TUNING
-SAGUARO_HY4_EG_POPULATE,src/hy4/hy4_model.cu:6265,unset,"its pages mapped into this process in the background (mm3::os::populate_mapped: Linux MADV_POPULATE_READ, Windows PrefetchVirtualMemory, else a read a page - on every platform, #1069): a window's lookups land on random pages of tens of GB ...",TUNING
-SAGUARO_HY4_EG_RANDOM,src/hy4/hy4_model.cu:6229,unset,"if !defined(_WIN32) a lookup reads one 96-byte row of tens of GB: without this, each page fault reads the kernel's read-around (128 KB by default) into the page cache - ~30x the pages the rows need, pushing the CPU lane's experts out of ...",TUNING
-SAGUARO_HY4_EG_SERIAL,src/hy4/hy4_model.cu:11976,unset,undocumented,TUNING
-SAGUARO_HY4_EG_WILLNEED,src/hy4/hy4_model.cu:10918,unset,"A token window's Engram rows' pages asked for first, all of them (MADV_WILLNEED: the kernel starts their reads side by side and returns), then looked up: a row whose page is not in the page cache was one read from the disk after another - ...",TUNING
-SAGUARO_HY4_ENGRAM_EPS,src/hy4/hy4_model.cu:6235,unset,undocumented,TUNING
-SAGUARO_HY4_ENGRAM_SCALES,src/hy4/hy4_model.cu:6240,unset,undocumented,TUNING
+SAGUARO_HY4_DENSE_MAX,models/hy4/hy4_spec.hpp:383;src/hy4/hy4_model.cu:5888,unset,"The card's buffers beside the weights: the engine's own sum for the step's (hy4_scratch.hpp), what the first request still allocates, and a prompt's staging slots for the experts that are not on the card. The dense prompt span at its base ...",TUNING
+SAGUARO_HY4_DEV_LOGITS,models/hy4/hy4_spec.hpp:432,unset,"(unit 2, SAGUARO_HY4_DEV_LOGITS=1) The logits window stays on the card: the placement says so and the host puts",TUNING
+SAGUARO_HY4_DFLY_DUMP,src/hy4/hy4_model.cu:886,unset,"(tests: one draft round's inputs and states, dfly_draft)",DEBUG
+SAGUARO_HY4_DFLY_DUMP_ROUND,src/hy4/hy4_model.cu:10808,unset,undocumented,DEBUG
+SAGUARO_HY4_DRAFT_FILE,src/hy4/hy4_model.cu:14097,unset,undocumented,KEEP-SETTING
+SAGUARO_HY4_DRAFT_HEAD,src/hy4/hy4_model.cu:6309;src/hy4/hy4_model.cu:10723,unset,the drafts' head: as the MTP block's (the model's BF16 head rounded to Q4_K; HY4_DRAFT_HEAD=q8: Q8_0),TUNING
+SAGUARO_HY4_DRAFT_IDS,src/hy4/hy4_main.cpp:2024,unset,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
+SAGUARO_HY4_DRAFT_MEASURE,src/hy4/hy4_main.cpp:2185,unset,undocumented,TUNING
+SAGUARO_HY4_DRAFT_PROF,src/hy4/hy4_model.cu:10334,unset,undocumented,DEBUG
+SAGUARO_HY4_DRAFT_PROMPT,src/hy4/hy4_main.cpp:2038,512,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
+SAGUARO_HY4_DRAFT_ROUNDS,src/hy4/hy4_main.cpp:2038,3,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
+SAGUARO_HY4_DRAFT_TIE,src/hy4/hy4_main.cpp:2157,0.02,undocumented,TUNING
+SAGUARO_HY4_DRAFT_TOKENS,src/hy4/hy4_main.cpp:2032;src/hy4/hy4_main.cpp:2039,192,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
+SAGUARO_HY4_DUMP,src/hy4/hy4_model.cu:3377;src/hy4/hy4_model.cu:6615,unset,"------------------------------------------------------------ the forward HY4_DUMP=1: the sums of the steps the reference graph names (its eval callback's), for the comparison - rows of",DEBUG
+SAGUARO_HY4_EG_ASYNC,src/hy4/hy4_model.cu:10178,unset,"A token window's Engram rows with tensor parallel: looked up on a thread of their own while the members queue their layers - a row is a random page of the table, a page fault at its first touch (the table is not mapped in ahead: ...",TUNING
+SAGUARO_HY4_EG_DUMP,src/hy4/hy4_model.cu:6201,unset,undocumented,DEBUG
+SAGUARO_HY4_EG_EARLY,src/hy4/hy4_model.cu:3888,unset,"An Engram layer of a tensor-parallel member's token window: its lookup rows, their norm and their GEMV (25 MB of weights every member reads, and nothing of the layer's state) go on the side stream behind the layer before's FFN partial - ...",TUNING
+SAGUARO_HY4_EG_POPULATE,src/hy4/hy4_model.cu:6207,unset,"its pages mapped into this process in the background (mm3::os::populate_mapped: Linux MADV_POPULATE_READ, Windows PrefetchVirtualMemory, else a read a page - on every platform, #1069): a window's lookups land on random pages of tens of GB ...",TUNING
+SAGUARO_HY4_EG_RANDOM,src/hy4/hy4_model.cu:6171,unset,"if !defined(_WIN32) a lookup reads one 96-byte row of tens of GB: without this, each page fault reads the kernel's read-around (128 KB by default) into the page cache - ~30x the pages the rows need, pushing the CPU lane's experts out of ...",TUNING
+SAGUARO_HY4_EG_SERIAL,src/hy4/hy4_model.cu:11183,unset,undocumented,TUNING
+SAGUARO_HY4_EG_WILLNEED,src/hy4/hy4_model.cu:10131,unset,"A token window's Engram rows' pages asked for first, all of them (MADV_WILLNEED: the kernel starts their reads side by side and returns), then looked up: a row whose page is not in the page cache was one read from the disk after another - ...",TUNING
+SAGUARO_HY4_ENGRAM_EPS,src/hy4/hy4_model.cu:6177,unset,undocumented,TUNING
+SAGUARO_HY4_ENGRAM_SCALES,src/hy4/hy4_model.cu:6182,unset,undocumented,TUNING
 SAGUARO_HY4_EV_POLL_US,src/hy4/hy4_lane.cpp:271,unset,undocumented,TUNING
 SAGUARO_HY4_EXPERTS_K,tests/hy4_experts_test.cu:765,unset,"HY4_EXPERTS_K=N: the K-quants' forms alone, N draws (two builds' bits side by side: the minimum term's rounding)",DEBUG
-SAGUARO_HY4_FAT_ROWS,src/hy4/hy4_model.cu:10258,unset,undocumented,TUNING
-SAGUARO_HY4_FETCH,src/hy4/hy4_model.cu:8645,unset,undocumented,TUNING
-SAGUARO_HY4_FETCH_AHEAD,src/hy4/hy4_model.cu:8672,0.0,undocumented,TUNING
-SAGUARO_HY4_FETCH_BLOCKS,src/hy4/hy4_model.cu:8829,unset,undocumented,TUNING
-SAGUARO_HY4_FETCH_CACHE,src/hy4/hy4_model.cu:8671,1.0,undocumented,TUNING
-SAGUARO_HY4_FETCH_FILE,src/hy4/hy4_model.cu:8617,unset,undocumented,KEEP-SETTING
-SAGUARO_HY4_FETCH_GB,src/hy4/hy4_model.cu:8716,unset,undocumented,TUNING
-SAGUARO_HY4_FETCH_HORIZON,src/hy4/hy4_model.cu:8673,256.0,undocumented,TUNING
-SAGUARO_HY4_FETCH_LANE_FILE,src/hy4/hy4_model.cu:8717,0.0,undocumented,KEEP-SETTING
-SAGUARO_HY4_FETCH_MEASURE,src/hy4/hy4_model.cu:8690,unset,undocumented,TUNING
-SAGUARO_HY4_FETCH_PROF,src/hy4/hy4_model.cu:8368,unset,"(HY4_FETCH_PROF=1: one GPU's token windows timed - the host's queueing, the GPU's layers, the wall)",DEBUG
-SAGUARO_HY4_FETCH_ROUNDS,src/hy4/hy4_model.cu:13494,3,undocumented,TUNING
-SAGUARO_HY4_FETCH_TOKENS,src/hy4/hy4_model.cu:13493,32,undocumented,TUNING
-SAGUARO_HY4_FETCH_WARM,src/hy4/hy4_model.cu:13493,4,undocumented,TUNING
-SAGUARO_HY4_FFN_FORK,src/hy4/hy4_model.cu:4061,unset,"A tensor-parallel member's token window, the FFN in two chains side by side: the routed down's and the shared expert's GEMVs, lat's int8 rows and the shared expert to its end on the side stream, the router, its picks and the experts' ...",TUNING
-SAGUARO_HY4_FUSE,src/hy4/hy4_model.cu:12845,unset,HY4_FUSE=1: the q_b / wo / shared-down GEMVs' int8 rows made in the step before them (k::rms_q8 and the like),TUNING
+SAGUARO_HY4_FAT_ROWS,src/hy4/hy4_model.cu:9493,unset,undocumented,TUNING
+SAGUARO_HY4_FFN_FORK,src/hy4/hy4_model.cu:4005,unset,"A tensor-parallel member's token window, the FFN in two chains side by side: the routed down's and the shared expert's GEMVs, lat's int8 rows and the shared expert to its end on the side stream, the router, its picks and the experts' ...",TUNING
+SAGUARO_HY4_FUSE,src/hy4/hy4_model.cu:12030,unset,HY4_FUSE=1: the q_b / wo / shared-down GEMVs' int8 rows made in the step before them (k::rms_q8 and the like),TUNING
 SAGUARO_HY4_GEMV56,src/hy4/hy4_kernels.cu:440,unset,(5 and 6 columns: their own instances - a window of 5 tokens paid for the 8-column one's code; a column's sums are the same lanes' in the same order whatever the instance. HY4_GEMV56=0: as before),TUNING
 SAGUARO_HY4_GEMV_AHEAD,src/hy4/hy4_kernels.cu:443,unset,"if !defined(MAYA_USE_HIP) (gemv4a_kernel: 4 steps' loads together up to 4 columns, 3 with more - the registers; HY4_GEMV_AHEAD=0: as before)",TUNING
 SAGUARO_HY4_GEMV_OLD,src/hy4/hy4_kernels.cu:422,unset,undocumented,TUNING
-SAGUARO_HY4_GIVE_WAY,models/hy4/hy4_spec.hpp:466,unset,"(unit 4, SAGUARO_HY4_GIVE_WAY=1) The expert VRAM gives way to the chats' growth: the load keeps the chats' memory at their first cells (the Store's initial_cells) and reserves each layer's expert slots in blocks behind one range each; a ...",TUNING
+SAGUARO_HY4_GIVE_WAY,models/hy4/hy4_spec.hpp:461,unset,"(unit 4, SAGUARO_HY4_GIVE_WAY=1) The expert VRAM gives way to the chats' growth: the load keeps the chats' memory at their first cells (the Store's initial_cells) and reserves each layer's expert slots in blocks behind one range each; a ...",TUNING
 SAGUARO_HY4_GROUP_PAR2,src/hy4/hy4_kernels.cu:3703;tests/hy4_kernels_test.cu:1076,unset,(=0: group_par_kernel),TUNING
 SAGUARO_HY4_GROUP_SERIAL,src/hy4/hy4_kernels.cu:3702;tests/hy4_kernels_test.cu:1075,unset,(the earlier one-thread sort),TUNING
 SAGUARO_HY4_HC_ONE,src/hy4/hy4_kernels.cu:3407,unset,"(HY4_HC_ONE=1: one launch, the last block of a token finishing it - measured no faster: the launches queue ahead)",TUNING
-SAGUARO_HY4_HC_ROWS,src/hy4/hy4_model.cu:1688,unset,undocumented,TUNING
+SAGUARO_HY4_HC_ROWS,src/hy4/hy4_model.cu:1636,unset,undocumented,TUNING
 SAGUARO_HY4_HC_SPLIT,src/hy4/hy4_kernels.cu:3415,on,"Hy4-Flash: the hyper-connection's finish runs over more of the GPU instead of one SM per token - a token's 512-thread block was one SM's work: its sums are made in the kernel's own order over four blocks of four warps (pass one), then the ...",TUNING
 SAGUARO_HY4_HOST,models/hy4/hy4_family.cpp:76,unset,undocumented,TUNING
-SAGUARO_HY4_HOST_JOIN,models/hy4/hy4_spec.hpp:456,unset,"(hy4-joined-144) The host family's joined pass: a step's rows - several chats' - run in ONE window over the conversations' memory each (the engine's forward_rows, unit 3), as the other host families run a step's rows (ik2's joined pass ...",TUNING
-SAGUARO_HY4_HOST_STAGE,src/hy4/hy4_model.cu:11762,unset,"The layer split's hand-offs between GPUs (a layer's GPU to the next layer's, the last to the head's): a peer copy only where the driver offers peer access, the IOMMU translates neither GPU's DMA (iommu_translates - #1100) and a test copy ...",TUNING
-SAGUARO_HY4_HOT,src/hy4/hy4_model.cu:9146;src/hy4/hy4_model.cu:15140;tools/test_setup_hy4.py:296,on,"Hy4-Flash: in a layer whose routed experts a GPU holds only some of, the hot ones the CPU lane would run are swapped into VRAM from a learned profile (`SAGUARO_HY4_HOT_LEARN=1` learns it again); `0` off; under tensor parallel only when set ...",KEEP-SETTING
-SAGUARO_HY4_HOT_FILE,src/hy4/hy4_model.cu:9159,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",KEEP-SETTING
-SAGUARO_HY4_HOT_HORIZON,src/hy4/hy4_model.cu:9156,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
-SAGUARO_HY4_HOT_LEARN,src/hy4/hy4_model.cu:9187,unset,"(HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a",TUNING
-SAGUARO_HY4_HOT_LOG,src/hy4/hy4_model.cu:9158,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",DEBUG
-SAGUARO_HY4_HOT_MARGIN,src/hy4/hy4_model.cu:9157,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
-SAGUARO_HY4_HOT_SEED,src/hy4/hy4_model.cu:9183,unset,"(HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a",TUNING
-SAGUARO_HY4_HOT_SWAPS,src/hy4/hy4_model.cu:9155,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
-SAGUARO_HY4_INJECT,src/hy4/hy4_model.cu:3433;src/hy4/hy4_model.cu:6695,unset,"HY4_INJECT=<dir> (tests): the reference's own tensors (a dump's files: int32 4, int64 ne[4], F32 data) as each layer's input, and its outputs measured against them - every layer's error alone A file holds the whole prompt's rows (a dump in ...",TUNING
-SAGUARO_HY4_INJECT_FROM,src/hy4/hy4_model.cu:6778,unset,undocumented,TUNING
-SAGUARO_HY4_IX_CHECK,src/hy4/hy4_model.cu:2412,unset,undocumented,DEBUG
-SAGUARO_HY4_IX_FORK,src/hy4/hy4_model.cu:11096,unset,"(the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)",TUNING
-SAGUARO_HY4_IX_GEMM,src/hy4/hy4_model.cu:5966,unset,undocumented,TUNING
-SAGUARO_HY4_IX_GEMM_FROM,src/hy4/hy4_model.cu:5970,unset,undocumented,TUNING
-SAGUARO_HY4_IX_SPLIT,src/hy4/hy4_model.cu:5980,unset,undocumented,TUNING
-SAGUARO_HY4_IX_SPLIT_FROM,src/hy4/hy4_model.cu:5981,unset,undocumented,TUNING
+SAGUARO_HY4_HOST_JOIN,models/hy4/hy4_spec.hpp:451,unset,"(hy4-joined-144) The host family's joined pass: a step's rows - several chats' - run in ONE window over the conversations' memory each (the engine's forward_rows, unit 3), as the other host families run a step's rows (ik2's joined pass ...",TUNING
+SAGUARO_HY4_HOST_STAGE,src/hy4/hy4_model.cu:10975,unset,"The layer split's hand-offs between GPUs (a layer's GPU to the next layer's, the last to the head's): a peer copy only where the driver offers peer access, the IOMMU translates neither GPU's DMA (iommu_translates - #1100) and a test copy ...",TUNING
+SAGUARO_HY4_HOT,src/hy4/hy4_model.cu:8366;src/hy4/hy4_model.cu:14142;tools/test_setup_hy4.py:296,on,"Hy4-Flash: in a layer whose routed experts a GPU holds only some of, the hot ones the CPU lane would run are swapped into VRAM from a learned profile (`SAGUARO_HY4_HOT_LEARN=1` learns it again); `0` off; under tensor parallel only when set ...",KEEP-SETTING
+SAGUARO_HY4_HOT_FILE,src/hy4/hy4_model.cu:8379,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",KEEP-SETTING
+SAGUARO_HY4_HOT_HORIZON,src/hy4/hy4_model.cu:8376,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
+SAGUARO_HY4_HOT_LEARN,src/hy4/hy4_model.cu:8407,unset,"(HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a",TUNING
+SAGUARO_HY4_HOT_LOG,src/hy4/hy4_model.cu:8378,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",DEBUG
+SAGUARO_HY4_HOT_MARGIN,src/hy4/hy4_model.cu:8377,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
+SAGUARO_HY4_HOT_SEED,src/hy4/hy4_model.cu:8403,unset,"(HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a",TUNING
+SAGUARO_HY4_HOT_SWAPS,src/hy4/hy4_model.cu:8375,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
+SAGUARO_HY4_INJECT,src/hy4/hy4_model.cu:3377;src/hy4/hy4_model.cu:6633,unset,"HY4_INJECT=<dir> (tests): the reference's own tensors (a dump's files: int32 4, int64 ne[4], F32 data) as each layer's input, and its outputs measured against them - every layer's error alone A file holds the whole prompt's rows (a dump in ...",TUNING
+SAGUARO_HY4_INJECT_FROM,src/hy4/hy4_model.cu:6716,unset,undocumented,TUNING
+SAGUARO_HY4_IX_CHECK,src/hy4/hy4_model.cu:2356,unset,undocumented,DEBUG
+SAGUARO_HY4_IX_FORK,src/hy4/hy4_model.cu:10309,unset,"(the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)",TUNING
+SAGUARO_HY4_IX_GEMM,src/hy4/hy4_model.cu:5908,unset,undocumented,TUNING
+SAGUARO_HY4_IX_GEMM_FROM,src/hy4/hy4_model.cu:5912,unset,undocumented,TUNING
+SAGUARO_HY4_IX_SPLIT,src/hy4/hy4_model.cu:5922,unset,undocumented,TUNING
+SAGUARO_HY4_IX_SPLIT_FROM,src/hy4/hy4_model.cu:5923,unset,undocumented,TUNING
 SAGUARO_HY4_IX_WMMA,src/hy4/hy4_kernels.cu:3930,unset,(HY4_IX_WMMA=0: ix_score's own kernel; the device as attention_wmma's),TUNING
-SAGUARO_HY4_KV_GROW,src/hy4/hy4_model.cu:9056,unset,"HY4_KV_GROW (opt-in, HY4_KV_GROW=1; one GPU, the latent cache in VRAM - no KV streaming -, no GPU fetch): an",TUNING
-SAGUARO_HY4_KV_HOST_ELASTIC,src/hy4/hy4_model.cu:4335,unset,(G3) whether this run pins the streamed rows granule by granule as they are written (HY4_KV_HOST_ELASTIC,TUNING
-SAGUARO_HY4_KV_HOST_STEP,src/hy4/hy4_model.cu:2256;src/hy4/hy4_model.cu:2265;src/hy4/hy4_model.cu:4384,0,"endif (G4) the positions a start charges rows for: the elastic step (the same HY4_KV_HOST_STEP that sizes the host granules), capped at the context - a larger --max-context changes nothing at the load (kv_grow_rows and kv_host_grow back / ...",TUNING
-SAGUARO_HY4_KV_MORE,src/hy4/hy4_model.cu:2282,unset,"(--kv-streaming auto: streaming for more routed experts in VRAM too - opt-in, HY4_KV_MORE=1: on one V100 with",TUNING
-SAGUARO_HY4_KV_SPILL_MIN_MBS,src/hy4/hy4_model.cu:2050,unset,undocumented,TUNING
-SAGUARO_HY4_KV_SPILL_RES,src/hy4/hy4_model.cu:1952,unset,the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS),TUNING
-SAGUARO_HY4_KV_SPILL_SLOTS,src/hy4/hy4_model.cu:1942,unset,the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS),TUNING
-SAGUARO_HY4_KV_VRAM_ELASTIC,src/hy4/hy4_model.cu:2217,unset,HY4_KV_VRAM_ELASTIC: on by default (=0 pins the rows whole at the load). AMD was off for 1.2.5; g15/g16's,TUNING
+SAGUARO_HY4_KV_GROW,src/hy4/hy4_model.cu:8277,unset,"HY4_KV_GROW (opt-in, HY4_KV_GROW=1; one GPU, the latent cache in VRAM - no KV streaming -): an",TUNING
+SAGUARO_HY4_KV_HOST_ELASTIC,src/hy4/hy4_model.cu:4279,unset,(G3) whether this run pins the streamed rows granule by granule as they are written (HY4_KV_HOST_ELASTIC,TUNING
+SAGUARO_HY4_KV_HOST_STEP,src/hy4/hy4_model.cu:2204;src/hy4/hy4_model.cu:2213;src/hy4/hy4_model.cu:4328,0,"endif (G4) the positions a start charges rows for: the elastic step (the same HY4_KV_HOST_STEP that sizes the host granules), capped at the context - a larger --max-context changes nothing at the load (kv_grow_rows and kv_host_grow back / ...",TUNING
+SAGUARO_HY4_KV_MORE,src/hy4/hy4_model.cu:2230,unset,"(--kv-streaming auto: streaming for more routed experts in VRAM too - opt-in, HY4_KV_MORE=1: on one V100 with",TUNING
+SAGUARO_HY4_KV_SPILL_MIN_MBS,src/hy4/hy4_model.cu:1998,unset,undocumented,TUNING
+SAGUARO_HY4_KV_SPILL_RES,src/hy4/hy4_model.cu:1900,unset,the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS),TUNING
+SAGUARO_HY4_KV_SPILL_SLOTS,src/hy4/hy4_model.cu:1890,unset,the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS),TUNING
+SAGUARO_HY4_KV_VRAM_ELASTIC,src/hy4/hy4_model.cu:2165,unset,HY4_KV_VRAM_ELASTIC: on by default (=0 pins the rows whole at the load). AMD was off for 1.2.5; g15/g16's,TUNING
 SAGUARO_HY4_LANE_NT,src/hy4/hy4_lane.cpp:574,32,undocumented,TUNING
 SAGUARO_HY4_LANE_PIN_CALLER,src/hy4/hy4_lane.cpp:272,unset,undocumented,TUNING
 SAGUARO_HY4_LANE_RESERVE,src/hy4/hy4_lane.cpp:289,unset,undocumented,TUNING
@@ -1282,110 +1269,106 @@ SAGUARO_HY4_LANE_RESERVE_CORES,src/hy4/hy4_lane.cpp:294,unset,undocumented,TUNIN
 SAGUARO_HY4_LANE_RESERVE_LOG,src/hy4/hy4_lane.cpp:295,unset,undocumented,DEBUG
 SAGUARO_HY4_LANE_SPIN_US,src/hy4/hy4_lane.cpp:267,unset,undocumented,TUNING
 SAGUARO_HY4_LANE_WAITS,src/hy4/hy4_lane.cpp:261,unset,undocumented,TUNING
-SAGUARO_HY4_LANE_WARM,src/hy4/hy4_model.cu:6551,unset,"one node: the lane's experts read into this process in the background when the RAM holds them all (file cache included) - a decode's first touch of an expert then pays no page fault a page, nor the disk after a cold start. Asked for ...",TUNING
-SAGUARO_HY4_LAST_ALONE,src/hy4/hy4_main.cpp:1446,unset,"(the prompt's last token read alone, on the token path, after the rest: a repeat of this request finds every token before it in the caches and reads that one alone too - the same row, the same first logits, so the same answer as the first ...",TUNING
-SAGUARO_HY4_LAT16,models/hy4/hy4_spec.hpp:384;src/hy4/hy4_model.cu:2409,unset,HY4_LAT16=1: a prompt chunk's latent rows rounded to F16 once a layer for the routed experts' gate / up sets,TUNING
-SAGUARO_HY4_LATE_FILE,src/hy4/hy4_model.cu:2737,unset,undocumented,KEEP-SETTING
-SAGUARO_HY4_LATE_MB,src/hy4/hy4_model.cu:2737,unset,undocumented,TUNING
-SAGUARO_HY4_LEND,src/hy4/hy4_model.cu:9491,0,"a PC whose GPU holds only some of a layer's routed experts: between prompts a GPU's prompt buffers (the one block a prompt chunk works in, about 1.2 GB per 1,024 tokens of `--chunk`) sit idle but for a token window's few. With `1` the rest ...",TUNING
-SAGUARO_HY4_LEND_ASYNC,src/hy4/hy4_model.cu:9509,1,"`SAGUARO_HY4_LEND=1`: `0` copies the freed room's experts back before the prompt's call returns, so its answer runs on them (a longer wait for the first token); on: in the background during the answer, the rest at the request's end, and ...",TUNING
-SAGUARO_HY4_LEND_FAULT,src/hy4/hy4_model.cu:9444;src/hy4/hy4_model.cu:10077,0,"a test knob for `SAGUARO_HY4_LEND`: `once` makes the first copy a background copier thread issues fail, once a run (its expert is copied again in line between requests, as after any failed copy); `always` makes every refill copy after the ...",TUNING
-SAGUARO_HY4_LEND_LOG,src/hy4/hy4_model.cu:9508,0,"`SAGUARO_HY4_LEND=1`: `1` logs the records at the start, and each prompt's and each picture's carve (what it kept and freed), each refill and when it was published",DEBUG
-SAGUARO_HY4_LEND_MTP,src/hy4/hy4_model.cu:9494,0,"with `SAGUARO_HY4_LEND=1` and the MTP block loaded: `1` lends beside it - the block's passes between prompts go in pieces of the token window's 16 rows, the room its buffers have then. Unset, the MTP block keeps lending off (its INFO line ...",TUNING
-SAGUARO_HY4_LEND_NOSTAGE,src/hy4/hy4_model.cu:9511,512,"`SAGUARO_HY4_LEND=1`: a prompt of up to this many tokens (and under a full `--chunk`) is read without the staging slots - its experts outside VRAM run on the CPU lane, none streamed - so a short turn frees little more than the token ...",TUNING
-SAGUARO_HY4_LEND_THREADS,src/hy4/hy4_model.cu:9510,2,`SAGUARO_HY4_LEND=1`: the background threads a GPU that copy the freed room's experts back from the model's file during the answer,TUNING
-SAGUARO_HY4_LOGIT_HASH,src/hy4/hy4_model.cu:4066,unset,"A token window's kernels write the next GEMV's int8 rows themselves (k::Q8Out: the hyper-connections' mix, the norms, the attention's combine, the gate's product, the SwiGLU, the experts' sum - q8_rows' arithmetic on the values they ...",DEBUG
-SAGUARO_HY4_LT,src/hy4/hy4_model.cu:6717,unset,"AMD: the prompt path's FP16 GEMMs on hipBLASLt, each shape's fastest kernel measured on this GPU (ds4_lt, as maya-ds4's and maya-mm3's prompt GEMMs) - hipBLAS's FP16 GEMM is several times slower on a Radeon. HY4_LT=0:",TUNING
-SAGUARO_HY4_LT_STORE,src/hy4/hy4_model.cu:5832,unset,undocumented,TUNING
-SAGUARO_HY4_MEASURE,src/hy4/hy4_model.cu:13661,unset,"docs in the model's tokens). First the copies: a prompt chunk and 64 tokens one at a time give the routing counts they are made by, the lane is left idle until the builder has been through them (and the placer is done), then the text goes ...",TUNING
-SAGUARO_HY4_MEASURE_IDS,src/hy4/hy4_main.cpp:2020;src/hy4/hy4_model.cu:13662,unset,(its '#' lines: a comment),TUNING
-SAGUARO_HY4_MEASURE_S,src/hy4/hy4_model.cu:13702,300.0,undocumented,TUNING
-SAGUARO_HY4_MTP_EAGER,src/hy4/hy4_model.cu:11090,unset,"Up to n drafts after `tok` at position pos (the caches hold every position before it): each MTP step's top token and its probability, the first from the trunk's state at pos - 1 (the ring's), the next from the step before's state; stops ...",TUNING
-SAGUARO_HY4_MTP_FULL,src/hy4/hy4_model.cu:11116;src/hy4/hy4_model.cu:14927,unset,undocumented,TUNING
+SAGUARO_HY4_LANE_WARM,src/hy4/hy4_model.cu:6493,unset,"one node: the lane's experts read into this process in the background when the RAM holds them all (file cache included) - a decode's first touch of an expert then pays no page fault a page, nor the disk after a cold start. Asked for ...",TUNING
+SAGUARO_HY4_LAST_ALONE,src/hy4/hy4_main.cpp:1440,unset,"(the prompt's last token read alone, on the token path, after the rest: a repeat of this request finds every token before it in the caches and reads that one alone too - the same row, the same first logits, so the same answer as the first ...",TUNING
+SAGUARO_HY4_LAT16,models/hy4/hy4_spec.hpp:384;src/hy4/hy4_model.cu:2353,unset,HY4_LAT16=1: a prompt chunk's latent rows rounded to F16 once a layer for the routed experts' gate / up sets,TUNING
+SAGUARO_HY4_LATE_FILE,src/hy4/hy4_model.cu:2681,unset,undocumented,KEEP-SETTING
+SAGUARO_HY4_LATE_MB,src/hy4/hy4_model.cu:2681,unset,undocumented,TUNING
+SAGUARO_HY4_LEND,src/hy4/hy4_model.cu:8728,0,"a PC whose GPU holds only some of a layer's routed experts: between prompts a GPU's prompt buffers (the one block a prompt chunk works in, about 1.2 GB per 1,024 tokens of `--chunk`) sit idle but for a token window's few. With `1` the rest ...",TUNING
+SAGUARO_HY4_LEND_ASYNC,src/hy4/hy4_model.cu:8745,1,"`SAGUARO_HY4_LEND=1`: `0` copies the freed room's experts back before the prompt's call returns, so its answer runs on them (a longer wait for the first token); on: in the background during the answer, the rest at the request's end, and ...",TUNING
+SAGUARO_HY4_LEND_FAULT,src/hy4/hy4_model.cu:8686;src/hy4/hy4_model.cu:9313,0,"a test knob for `SAGUARO_HY4_LEND`: `once` makes the first copy a background copier thread issues fail, once a run (its expert is copied again in line between requests, as after any failed copy); `always` makes every refill copy after the ...",TUNING
+SAGUARO_HY4_LEND_LOG,src/hy4/hy4_model.cu:8744,0,"`SAGUARO_HY4_LEND=1`: `1` logs the records at the start, and each prompt's and each picture's carve (what it kept and freed), each refill and when it was published",DEBUG
+SAGUARO_HY4_LEND_MTP,src/hy4/hy4_model.cu:8731,0,"with `SAGUARO_HY4_LEND=1` and the MTP block loaded: `1` lends beside it - the block's passes between prompts go in pieces of the token window's 16 rows, the room its buffers have then. Unset, the MTP block keeps lending off (its INFO line ...",TUNING
+SAGUARO_HY4_LEND_NOSTAGE,src/hy4/hy4_model.cu:8747,512,"`SAGUARO_HY4_LEND=1`: a prompt of up to this many tokens (and under a full `--chunk`) is read without the staging slots - its experts outside VRAM run on the CPU lane, none streamed - so a short turn frees little more than the token ...",TUNING
+SAGUARO_HY4_LEND_THREADS,src/hy4/hy4_model.cu:8746,2,`SAGUARO_HY4_LEND=1`: the background threads a GPU that copy the freed room's experts back from the model's file during the answer,TUNING
+SAGUARO_HY4_LOGIT_HASH,src/hy4/hy4_model.cu:4010,unset,"A token window's kernels write the next GEMV's int8 rows themselves (k::Q8Out: the hyper-connections' mix, the norms, the attention's combine, the gate's product, the SwiGLU, the experts' sum - q8_rows' arithmetic on the values they ...",DEBUG
+SAGUARO_HY4_LT,src/hy4/hy4_model.cu:6655,unset,"AMD: the prompt path's FP16 GEMMs on hipBLASLt, each shape's fastest kernel measured on this GPU (ds4_lt, as maya-ds4's and maya-mm3's prompt GEMMs) - hipBLAS's FP16 GEMM is several times slower on a Radeon. HY4_LT=0:",TUNING
+SAGUARO_HY4_LT_STORE,src/hy4/hy4_model.cu:5774,unset,undocumented,TUNING
+SAGUARO_HY4_MEASURE,src/hy4/hy4_model.cu:12665,unset,"docs in the model's tokens). First the copies: a prompt chunk and 64 tokens one at a time give the routing counts they are made by, the lane is left idle until the builder has been through them (and the placer is done), then the text goes ...",TUNING
+SAGUARO_HY4_MEASURE_IDS,src/hy4/hy4_main.cpp:2014;src/hy4/hy4_model.cu:12666,unset,(its '#' lines: a comment),TUNING
+SAGUARO_HY4_MEASURE_S,src/hy4/hy4_model.cu:12706,300.0,undocumented,TUNING
+SAGUARO_HY4_MTP_EAGER,src/hy4/hy4_model.cu:10303,unset,"Up to n drafts after `tok` at position pos (the caches hold every position before it): each MTP step's top token and its probability, the first from the trunk's state at pos - 1 (the ring's), the next from the step before's state; stops ...",TUNING
+SAGUARO_HY4_MTP_FULL,src/hy4/hy4_model.cu:10329;src/hy4/hy4_model.cu:13929,unset,undocumented,TUNING
 SAGUARO_HY4_MTP_Q4K,src/hy4/hy4_model.cu:286,unset,ggml's quantize_row_q4_K_ref over rows of k BF16 values (k % 256 == 0): the MTP block's routed experts in the type the model's own are. HY4_MTP_Q4K=1 (off by default: the rounding is slow - 512 experts some 10 to 18 s more of a,TUNING
-SAGUARO_HY4_MTP_SYNC,src/hy4/hy4_model.cu:2841,unset,undocumented,TUNING
+SAGUARO_HY4_MTP_SYNC,src/hy4/hy4_model.cu:2785,unset,undocumented,TUNING
 SAGUARO_HY4_MV_BENCH,tests/hy4_experts_test.cu:758,unset,undocumented,DEBUG
 SAGUARO_HY4_MV_BENCH_SHAPES,tests/hy4_experts_test.cu:602,unset,"HY4_MV_BENCH=1: mv_heads's time a launch, rows packed (SAGUARO_IQ_MV_RW) vs one a warp, in turns, at Hy4's attention head shapes (k_b: k = nope, n = kv_lora; v_b: k = kv_lora, n = v_mla; a tensor-parallel member's heads), with the two ...",DEBUG
-SAGUARO_HY4_MV_HEADS,src/hy4/hy4_model.cu:6978,-1,undocumented,TUNING
-SAGUARO_HY4_NARROW,src/hy4/hy4_model.cu:1749,unset,Whether an F32 tensor's values are all BF16's (their low 16 bits zero: a checkpoint's BF16 weights written as F32) - looked at once a tensor (HY4_NARROW=0: never),TUNING
-SAGUARO_HY4_NO_WARMUP,src/hy4/hy4_model.cu:13848,unset,undocumented,TUNING
-SAGUARO_HY4_PEER,src/hy4/hy4_model.cu:11763,unset,"The layer split's hand-offs between GPUs (a layer's GPU to the next layer's, the last to the head's): a peer copy only where the driver offers peer access, the IOMMU translates neither GPU's DMA (iommu_translates - #1100) and a test copy ...",TUNING
-SAGUARO_HY4_PF_ATTN_EARLY,src/hy4/hy4_model.cu:3859,unset,undocumented,TUNING
-SAGUARO_HY4_PF_BLOCKS,src/hy4/hy4_model.cu:3858,unset,"range read twice - the second pass faster where the cache held it), a call's matrices are cut to what it holds, and a GPU whose cache holds less than 8 MB reads nothing ahead (an RTX 5060 Ti: about 24 MB of the 14 to 23 MB a layer's ...",TUNING
-SAGUARO_HY4_PF_SMALL,src/hy4/hy4_model.cu:3878,unset,"(queued on the member's prefetch stream, started when what its main stream holds so far is done; the matrices in their order as far as the cache holds them) (after: started when that event is done instead) (first: a few small arrays of ...",TUNING
-SAGUARO_HY4_PP,src/hy4/hy4_model.cu:12252,unset,"(HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO line. HY4_PP unset: nothing (no line), the serial loop",TUNING
-SAGUARO_HY4_PP_KEEP_MB,src/hy4/hy4_model.cu:12299,256,"hx: its own allocation on the head GPU, from the VRAM the plan left free (never from the decode placement), keeping HY4_PP_KEEP_MB (256 MB default) free",TUNING
-SAGUARO_HY4_PREFETCH,src/hy4/hy4_model.cu:3851;src/hy4/hy4_model.cu:3853,unset,"more, whose experts would push them out of the cache again); behind the FFN's: the next layer's attention matrices, in the order its kernels read them. Those GEMVs then read the cache, where the memory was idle for the sum's round trip. ...",TUNING
-SAGUARO_HY4_PROF,src/hy4/hy4_model.cu:6697,unset,undocumented,DEBUG
-SAGUARO_HY4_PSTREAM,models/hy4/hy4_spec.hpp:403;src/hy4/hy4_model.cu:2361,unset,(off; =1: on),TUNING
-SAGUARO_HY4_PSTREAM_HEAD_GB,src/hy4/hy4_model.cu:8520,unset,undocumented,TUNING
-SAGUARO_HY4_PSTREAM_MIN_T,src/hy4/hy4_model.cu:8512,unset,undocumented,TUNING
-SAGUARO_HY4_PSTREAM_VERIFY,src/hy4/hy4_model.cu:1526,unset,undocumented,DEBUG
+SAGUARO_HY4_MV_HEADS,src/hy4/hy4_model.cu:6916,-1,undocumented,TUNING
+SAGUARO_HY4_NARROW,src/hy4/hy4_model.cu:1697,unset,Whether an F32 tensor's values are all BF16's (their low 16 bits zero: a checkpoint's BF16 weights written as F32) - looked at once a tensor (HY4_NARROW=0: never),TUNING
+SAGUARO_HY4_NO_WARMUP,src/hy4/hy4_model.cu:12851,unset,undocumented,TUNING
+SAGUARO_HY4_PEER,src/hy4/hy4_model.cu:10976,unset,"The layer split's hand-offs between GPUs (a layer's GPU to the next layer's, the last to the head's): a peer copy only where the driver offers peer access, the IOMMU translates neither GPU's DMA (iommu_translates - #1100) and a test copy ...",TUNING
+SAGUARO_HY4_PF_ATTN_EARLY,src/hy4/hy4_model.cu:3803,unset,undocumented,TUNING
+SAGUARO_HY4_PF_BLOCKS,src/hy4/hy4_model.cu:3802,unset,"range read twice - the second pass faster where the cache held it), a call's matrices are cut to what it holds, and a GPU whose cache holds less than 8 MB reads nothing ahead (an RTX 5060 Ti: about 24 MB of the 14 to 23 MB a layer's ...",TUNING
+SAGUARO_HY4_PF_SMALL,src/hy4/hy4_model.cu:3822,unset,"(queued on the member's prefetch stream, started when what its main stream holds so far is done; the matrices in their order as far as the cache holds them) (after: started when that event is done instead) (first: a few small arrays of ...",TUNING
+SAGUARO_HY4_PP,src/hy4/hy4_model.cu:11437,unset,"(HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO line. HY4_PP unset: nothing (no line), the serial loop",TUNING
+SAGUARO_HY4_PP_KEEP_MB,src/hy4/hy4_model.cu:11484,256,"hx: its own allocation on the head GPU, from the VRAM the plan left free (never from the decode placement), keeping HY4_PP_KEEP_MB (256 MB default) free",TUNING
+SAGUARO_HY4_PREFETCH,src/hy4/hy4_model.cu:3795;src/hy4/hy4_model.cu:3797,unset,"more, whose experts would push them out of the cache again); behind the FFN's: the next layer's attention matrices, in the order its kernels read them. Those GEMVs then read the cache, where the memory was idle for the sum's round trip. ...",TUNING
+SAGUARO_HY4_PROF,src/hy4/hy4_model.cu:6635,unset,undocumented,DEBUG
 SAGUARO_HY4_PUB_BLOCKS,src/hy4/hy4_kernels.cu:4338,unset,"(3 blocks at most, as the read-back's: a window's partial went out on up to 16 - measured equal or about 1% slower on eight RTX 5060 Ti. HY4_PUB_BLOCKS: another count)",TUNING
 SAGUARO_HY4_PULL_BLOCKS,src/hy4/hy4_kernels.cu:4312,unset,"(the read-back kernel's blocks at most: 3 - 768 threads, a token's 768 loads of 16 bytes one each, a window of four's four each. More blocks read a window's sum more slowly: 8 blocks about 1% slower over four prompts on eight RTX 5060 Ti ...",TUNING
-SAGUARO_HY4_Q4X,models/hy4/hy4_spec.hpp:415;src/hy4/hy4_model.cu:7802,unset,"The RAM the CPU lane may take for copies of its experts re-coded at 4 bits (hy4_model.cu q4x_start: the IQ2_XXS form only, nine quarters of its bytes at most, a quarter of the machine's RAM, SAGUARO_HY4_Q4X=0 none, SAGUARO_HY4_Q4X_GB at ...",KEEP-SETTING
-SAGUARO_HY4_Q4X_FILE,src/hy4/hy4_model.cu:7834;src/hy4/hy4_model.cu:8219;src/hy4/hy4_model.cu:8622;src/hy4/hy4_model.cu:15100,unset,"the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)",KEEP-SETTING
-SAGUARO_HY4_Q4X_GB,models/hy4/hy4_spec.hpp:423;src/hy4/hy4_model.cu:7819,unset,"The RAM the CPU lane may take for copies of its experts re-coded at 4 bits (hy4_model.cu q4x_start: the IQ2_XXS form only, nine quarters of its bytes at most, a quarter of the machine's RAM, SAGUARO_HY4_Q4X=0 none, SAGUARO_HY4_Q4X_GB at ...",TUNING
-SAGUARO_HY4_Q4X_MEASURE,src/hy4/hy4_model.cu:7844;src/hy4/hy4_model.cu:8691,unset,"the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)",TUNING
-SAGUARO_HY4_Q4X_PROBE,src/hy4/hy4_model.cu:7871,unset,"(0: the timed turns decide, whatever the probe says)",TUNING
-SAGUARO_HY4_Q8_FUSE,src/hy4/hy4_model.cu:4050,unset,"A token window's kernels write the next GEMV's int8 rows themselves (k::Q8Out: the hyper-connections' mix, the norms, the attention's combine, the gate's product, the SwiGLU, the experts' sum - q8_rows' arithmetic on the values they ...",TUNING
-SAGUARO_HY4_RAM_HEADROOM_GB,src/hy4/hy4_model.cu:2274;src/hy4/hy4_model.cu:2647;src/hy4/hy4_model.cu:2695,unset,(--kv-streaming auto) whether the RAM holds `host` bytes of rows beside the system's headroom (the larger of 8 GB and a tenth of the RAM; HY4_RAM_HEADROOM_GB sets it) - left: what it has for them,TUNING
-SAGUARO_HY4_RING_SLACK,models/hy4/hy4_spec.hpp:395;src/hy4/hy4_model.cu:5847,unset,"(HY4_RING_SLACK=N: a ring's positions beyond its window - tests: a small ring, rewinds past it at small sizes)",TUNING
+SAGUARO_HY4_Q4X,models/hy4/hy4_spec.hpp:410;src/hy4/hy4_model.cu:7740,unset,"The RAM the CPU lane may take for copies of its experts re-coded at 4 bits (hy4_model.cu q4x_start: the IQ2_XXS form only, nine quarters of its bytes at most, a quarter of the machine's RAM, SAGUARO_HY4_Q4X=0 none, SAGUARO_HY4_Q4X_GB at ...",KEEP-SETTING
+SAGUARO_HY4_Q4X_FILE,src/hy4/hy4_model.cu:7772;src/hy4/hy4_model.cu:8151;src/hy4/hy4_model.cu:14102,unset,"the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)",KEEP-SETTING
+SAGUARO_HY4_Q4X_GB,models/hy4/hy4_spec.hpp:418;src/hy4/hy4_model.cu:7757,unset,"The RAM the CPU lane may take for copies of its experts re-coded at 4 bits (hy4_model.cu q4x_start: the IQ2_XXS form only, nine quarters of its bytes at most, a quarter of the machine's RAM, SAGUARO_HY4_Q4X=0 none, SAGUARO_HY4_Q4X_GB at ...",TUNING
+SAGUARO_HY4_Q4X_MEASURE,src/hy4/hy4_model.cu:7782,unset,"the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)",TUNING
+SAGUARO_HY4_Q4X_PROBE,src/hy4/hy4_model.cu:7809,unset,"(0: the timed turns decide, whatever the probe says)",TUNING
+SAGUARO_HY4_Q8_FUSE,src/hy4/hy4_model.cu:3994,unset,"A token window's kernels write the next GEMV's int8 rows themselves (k::Q8Out: the hyper-connections' mix, the norms, the attention's combine, the gate's product, the SwiGLU, the experts' sum - q8_rows' arithmetic on the values they ...",TUNING
+SAGUARO_HY4_RAM_HEADROOM_GB,src/hy4/hy4_model.cu:2222;src/hy4/hy4_model.cu:2591;src/hy4/hy4_model.cu:2639,unset,(--kv-streaming auto) whether the RAM holds `host` bytes of rows beside the system's headroom (the larger of 8 GB and a tenth of the RAM; HY4_RAM_HEADROOM_GB sets it) - left: what it has for them,TUNING
+SAGUARO_HY4_RING_SLACK,models/hy4/hy4_spec.hpp:395;src/hy4/hy4_model.cu:5789,unset,"(HY4_RING_SLACK=N: a ring's positions beyond its window - tests: a small ring, rewinds past it at small sizes)",TUNING
 SAGUARO_HY4_RMS_AHEAD,src/hy4/hy4_kernels.cu:3372,unset,(=0: as before),TUNING
 SAGUARO_HY4_RMS_SPLIT,src/hy4/hy4_kernels.cu:3373,on,"Hy4-Flash: the RMS norm of a few rows (32 or fewer - a decode's window) runs over more of the GPU instead of one SM per row - a row's squares are summed in the kernel's own order over eight warps (pass one), then the row is scaled and ...",TUNING
-SAGUARO_HY4_ROUTE,src/hy4/hy4_model.cu:8208,unset,undocumented,TUNING
+SAGUARO_HY4_ROUTE,src/hy4/hy4_model.cu:8140,unset,undocumented,TUNING
 SAGUARO_HY4_ROUTER_SORT,src/hy4/hy4_kernels.cu:3686,unset,(the block-wide sort: the earlier kernel),TUNING
 SAGUARO_HY4_ROUTER_WARP,src/hy4/hy4_kernels.cu:3687,unset,(the one-warp picks),TUNING
-SAGUARO_HY4_ROUTE_FILE,src/hy4/hy4_model.cu:8218,unset,"(the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)",KEEP-SETTING
-SAGUARO_HY4_ROUTE_MEASURE,src/hy4/hy4_model.cu:8226,unset,"(the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)",TUNING
-SAGUARO_HY4_ROWS,models/hy4/hy4_spec.hpp:444,unset,"(unit 3, SAGUARO_HY4_ROWS=1) The decode step's rows run in one window over the conversations' memory each (the",TUNING
-SAGUARO_HY4_ROW_TOP_HOST,src/hy4/hy4_model.cu:3647,unset,(HY4_ROW_TOP_HOST: every row's top found by the caller),TUNING
-SAGUARO_HY4_SAVE,src/hy4/hy4_model.cu:6767,unset,undocumented,TUNING
-SAGUARO_HY4_SLOT_BG_GB,src/hy4/hy4_main.cpp:852,8,"Hy4-Flash's saved conversations (the folder `SAGUARO_HY4_SLOT_DIR` keeps aside, [HY4-FLASH.md](HY4-FLASH.md)): a conversation set aside by another request, or at the engine's end, is written to the folder on a writer thread - captured to ...",TUNING
-SAGUARO_HY4_SLOT_DAYS,src/hy4/hy4_main.cpp:856,unset,undocumented,TUNING
-SAGUARO_HY4_SLOT_DIR,src/hy4/hy4_main.cpp:1277,unset,undocumented,KEEP-SETTING
-SAGUARO_HY4_SLOT_GB,src/hy4/hy4_main.cpp:851,unset,"(auto: the disk decides, a number caps, 0: none)",KEEP-SETTING
-SAGUARO_HY4_SLOT_MIN,src/hy4/hy4_main.cpp:850,unset,undocumented,TUNING
+SAGUARO_HY4_ROUTE_FILE,src/hy4/hy4_model.cu:8150,unset,"(the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)",KEEP-SETTING
+SAGUARO_HY4_ROUTE_MEASURE,src/hy4/hy4_model.cu:8158,unset,"(the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)",TUNING
+SAGUARO_HY4_ROWS,models/hy4/hy4_spec.hpp:439,unset,"(unit 3, SAGUARO_HY4_ROWS=1) The decode step's rows run in one window over the conversations' memory each (the",TUNING
+SAGUARO_HY4_ROW_TOP_HOST,src/hy4/hy4_model.cu:3591,unset,(HY4_ROW_TOP_HOST: every row's top found by the caller),TUNING
+SAGUARO_HY4_SAVE,src/hy4/hy4_model.cu:6705,unset,undocumented,TUNING
+SAGUARO_HY4_SLOT_BG_GB,src/hy4/hy4_main.cpp:846,8,"Hy4-Flash's saved conversations (the folder `SAGUARO_HY4_SLOT_DIR` keeps aside, [HY4-FLASH.md](HY4-FLASH.md)): a conversation set aside by another request, or at the engine's end, is written to the folder on a writer thread - captured to ...",TUNING
+SAGUARO_HY4_SLOT_DAYS,src/hy4/hy4_main.cpp:850,unset,undocumented,TUNING
+SAGUARO_HY4_SLOT_DIR,src/hy4/hy4_main.cpp:1271,unset,undocumented,KEEP-SETTING
+SAGUARO_HY4_SLOT_GB,src/hy4/hy4_main.cpp:845,unset,"(auto: the disk decides, a number caps, 0: none)",KEEP-SETTING
+SAGUARO_HY4_SLOT_MIN,src/hy4/hy4_main.cpp:844,unset,undocumented,TUNING
 SAGUARO_HY4_SOFTMAX_WARP,src/hy4/hy4_kernels.cu:3977,unset,undocumented,TUNING
-SAGUARO_HY4_SPARSE,src/hy4/hy4_model.cu:5972,unset,undocumented,TUNING
-SAGUARO_HY4_SPARSE_FRAC,src/hy4/hy4_model.cu:5974,unset,undocumented,TUNING
-SAGUARO_HY4_SPARSE_STAT,src/hy4/hy4_model.cu:2403,unset,"(inside the dense span, past kDenseBase: the gathered rows taken where they are under this share of the span's - the GEMMs' time goes with the rows; HY4_SPARSE_FRAC, percent; 0: the span's own dense path there)",TUNING
-SAGUARO_HY4_SPARSE_SUB,src/hy4/hy4_model.cu:5973,unset,undocumented,TUNING
-SAGUARO_HY4_STAGE_MB,src/hy4/hy4_model.cu:11853,8,undocumented,TUNING
-SAGUARO_HY4_STREAM,src/hy4/hy4_model.cu:8209,unset,undocumented,TUNING
-SAGUARO_HY4_STREAM_PIPE,src/hy4/hy4_model.cu:10377,unset,"experts_streamed in two halves of kStage / 2 slots, in flight together (HY4_STREAM_PIPE=1; off by default: one pass at a time,",TUNING
+SAGUARO_HY4_SPARSE,src/hy4/hy4_model.cu:5914,unset,undocumented,TUNING
+SAGUARO_HY4_SPARSE_FRAC,src/hy4/hy4_model.cu:5916,unset,undocumented,TUNING
+SAGUARO_HY4_SPARSE_STAT,src/hy4/hy4_model.cu:2347,unset,"(inside the dense span, past kDenseBase: the gathered rows taken where they are under this share of the span's - the GEMMs' time goes with the rows; HY4_SPARSE_FRAC, percent; 0: the span's own dense path there)",TUNING
+SAGUARO_HY4_SPARSE_SUB,src/hy4/hy4_model.cu:5915,unset,undocumented,TUNING
+SAGUARO_HY4_STAGE_MB,src/hy4/hy4_model.cu:11066,8,undocumented,TUNING
+SAGUARO_HY4_STREAM,src/hy4/hy4_model.cu:8141,unset,undocumented,TUNING
+SAGUARO_HY4_STREAM_PIPE,src/hy4/hy4_model.cu:9612,unset,"experts_streamed in two halves of kStage / 2 slots, in flight together (HY4_STREAM_PIPE=1; off by default: one pass at a time,",TUNING
 SAGUARO_HY4_SUM_PER,src/hy4/hy4_tp.cpp:109,unset,undocumented,TUNING
 SAGUARO_HY4_TOP1_ONE,src/hy4/hy4_kernels.cu:4464,unset,(the earlier one-block kernel),TUNING
-SAGUARO_HY4_TP_CHECK,src/hy4/hy4_model.cu:12846,unset,undocumented,DEBUG
-SAGUARO_HY4_TP_DOWN,src/hy4/hy4_model.cu:2862,unset,"(--tp auto: where the group of N does not hold the model, one GPU fewer - the one left out holds the head, the drafts and a helper's share of the experts - before the layer split. HY4_TP_DOWN=0: N only)",TUNING
-SAGUARO_HY4_TP_DRAFT_HEAD,src/hy4/hy4_model.cu:2511,unset,undocumented,TUNING
-SAGUARO_HY4_TP_EV,src/hy4/hy4_model.cu:3751;src/hy4/hy4_model.cu:3758,unset,"HY4_TP_EV: member 0's GPU time by part of each layer (events on its stream: the attention, its sum's wait, the",TUNING
-SAGUARO_HY4_TP_EV_M,src/hy4/hy4_model.cu:12853,unset,(HY4_TP_EV's member),TUNING
-SAGUARO_HY4_TP_EXPERTS,src/hy4/hy4_model.cu:1133;src/hy4/hy4_model.cu:3461,unset,undocumented,TUNING
-SAGUARO_HY4_TP_F32,src/hy4/hy4_model.cu:1088,unset,"... in F16 (half the bytes over PCIe and through the host's memory): each part's rows [part][Tc][E] and their factors [part][Tc], the sum's and its factors (HY4_TP_F32: the F32 sums)",TUNING
-SAGUARO_HY4_TP_HAND0,src/hy4/hy4_model.cu:12852,unset,(HY4_TP_HAND0: member 0 hands every layer's),TUNING
-SAGUARO_HY4_TP_HAND_INLINE,src/hy4/hy4_model.cu:12851,unset,(a window's routing copy on its stream),TUNING
-SAGUARO_HY4_TP_HEAD,src/hy4/hy4_model.cu:3425,unset,undocumented,TUNING
-SAGUARO_HY4_TP_HEAD_MEMBER,src/hy4/hy4_model.cu:3430,unset,"(HY4_TP_HEAD_MEMBER=1: also where the head's GPU is member 0 and whatever the head's type - every member its quarter of the rows, member 0 the few left over as the head GPU's part; the same logits)",TUNING
-SAGUARO_HY4_TP_HEAD_UNITS,src/hy4/hy4_model.cu:3437,1,"(the head's GPU: a member's share of the rows - its memory may be faster, but the final state reaches it two copies after the members have theirs, and the window ends when the last part is in. HY4_TP_HEAD_UNITS: its share in members' ...",TUNING
-SAGUARO_HY4_TP_HELPER,src/hy4/hy4_model.cu:3360,unset,"the helpers: every other GPU, its units its memory's speed against the slowest member's (HY4_TP_HELPER=0: none,",TUNING
-SAGUARO_HY4_TP_LANE,src/hy4/hy4_model.cu:2933,unset,"The group does not hold every routed expert: each member takes as many of every layer's as its VRAM holds (unsplit, the most routed first) and the others are the CPU lane's, as on the layer split: the cache in 8-bit rows where --kv auto ...",TUNING
-SAGUARO_HY4_TP_LATENT_SUM,src/hy4/hy4_model.cu:12843,unset,"the FFN's partials summed in the model's space - each member's (and helper's) routed sum projected up by ffn_routed_up first: a third less to send than [the latent sum | the shared expert's], the same projections (HY4_TP_LATENT_SUM=1: the ...",TUNING
-SAGUARO_HY4_TP_MIXED,src/hy4/hy4_model.cu:3307;src/hy4/hy4_model.cu:3328,unset,undocumented,TUNING
-SAGUARO_HY4_TP_NO_STAGGER,src/hy4/hy4_model.cu:12867,unset,"------------------------------------------------------------ a prompt chunk in two staggered halves A chunk's rows split in two (A, B): each layer's attention and FFN of one half computed while the other half's sum goes through the host - ...",TUNING
-SAGUARO_HY4_TP_ONE_BLOCK,src/hy4/hy4_model.cu:1090,unset,(HY4_TP_ONE_BLOCK: a chunk's sum in one piece),TUNING
-SAGUARO_HY4_TP_PART_NODES,src/hy4/hy4_model.cu:3610,unset,undocumented,TUNING
-SAGUARO_HY4_TP_PROF,src/hy4/hy4_model.cu:4069,unset,undocumented,DEBUG
-SAGUARO_HY4_TP_PULL_MAIN,src/hy4/hy4_model.cu:12868,unset,(the read-backs on the main stream: before),TUNING
-SAGUARO_HY4_TP_SKIP_COPY,src/hy4/hy4_model.cu:12850,unset,"(debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY",TUNING
-SAGUARO_HY4_TP_SKIP_SUM,src/hy4/hy4_model.cu:12849,unset,"(debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY",TUNING
-SAGUARO_HY4_TP_SUM_EACH,src/hy4/hy4_model.cu:12856,unset,"(HY4_TP_SUM_EACH: each part added as it comes - measured slower on a window of 4: the team's one sum over every part reads each once, the adds read the sum again each time)",TUNING
-SAGUARO_HY4_TP_SUM_STREAM,src/hy4/hy4_model.cu:12860,unset,"(a token window's sum: every summing thread waits for the members' parts in their order and adds each over its own values as it comes - when the last member's part comes, its addition alone is left, where the team's sum of all the parts ...",TUNING
+SAGUARO_HY4_TP_CHECK,src/hy4/hy4_model.cu:12031,unset,undocumented,DEBUG
+SAGUARO_HY4_TP_DOWN,src/hy4/hy4_model.cu:2806,unset,"(--tp auto: where the group of N does not hold the model, one GPU fewer - the one left out holds the head, the drafts and a helper's share of the experts - before the layer split. HY4_TP_DOWN=0: N only)",TUNING
+SAGUARO_HY4_TP_DRAFT_HEAD,src/hy4/hy4_model.cu:2455,unset,undocumented,TUNING
+SAGUARO_HY4_TP_EV,src/hy4/hy4_model.cu:3695;src/hy4/hy4_model.cu:3702,unset,"HY4_TP_EV: member 0's GPU time by part of each layer (events on its stream: the attention, its sum's wait, the",TUNING
+SAGUARO_HY4_TP_EV_M,src/hy4/hy4_model.cu:12038,unset,(HY4_TP_EV's member),TUNING
+SAGUARO_HY4_TP_EXPERTS,src/hy4/hy4_model.cu:1097;src/hy4/hy4_model.cu:3405,unset,undocumented,TUNING
+SAGUARO_HY4_TP_F32,src/hy4/hy4_model.cu:1052,unset,"... in F16 (half the bytes over PCIe and through the host's memory): each part's rows [part][Tc][E] and their factors [part][Tc], the sum's and its factors (HY4_TP_F32: the F32 sums)",TUNING
+SAGUARO_HY4_TP_HAND0,src/hy4/hy4_model.cu:12037,unset,(HY4_TP_HAND0: member 0 hands every layer's),TUNING
+SAGUARO_HY4_TP_HAND_INLINE,src/hy4/hy4_model.cu:12036,unset,(a window's routing copy on its stream),TUNING
+SAGUARO_HY4_TP_HEAD,src/hy4/hy4_model.cu:3369,unset,undocumented,TUNING
+SAGUARO_HY4_TP_HEAD_MEMBER,src/hy4/hy4_model.cu:3374,unset,"(HY4_TP_HEAD_MEMBER=1: also where the head's GPU is member 0 and whatever the head's type - every member its quarter of the rows, member 0 the few left over as the head GPU's part; the same logits)",TUNING
+SAGUARO_HY4_TP_HEAD_UNITS,src/hy4/hy4_model.cu:3381,1,"(the head's GPU: a member's share of the rows - its memory may be faster, but the final state reaches it two copies after the members have theirs, and the window ends when the last part is in. HY4_TP_HEAD_UNITS: its share in members' ...",TUNING
+SAGUARO_HY4_TP_HELPER,src/hy4/hy4_model.cu:3304,unset,"the helpers: every other GPU, its units its memory's speed against the slowest member's (HY4_TP_HELPER=0: none,",TUNING
+SAGUARO_HY4_TP_LANE,src/hy4/hy4_model.cu:2877,unset,"The group does not hold every routed expert: each member takes as many of every layer's as its VRAM holds (unsplit, the most routed first) and the others are the CPU lane's, as on the layer split: the cache in 8-bit rows where --kv auto ...",TUNING
+SAGUARO_HY4_TP_LATENT_SUM,src/hy4/hy4_model.cu:12028,unset,"the FFN's partials summed in the model's space - each member's (and helper's) routed sum projected up by ffn_routed_up first: a third less to send than [the latent sum | the shared expert's], the same projections (HY4_TP_LATENT_SUM=1: the ...",TUNING
+SAGUARO_HY4_TP_MIXED,src/hy4/hy4_model.cu:3251;src/hy4/hy4_model.cu:3272,unset,undocumented,TUNING
+SAGUARO_HY4_TP_NO_STAGGER,src/hy4/hy4_model.cu:12052,unset,"------------------------------------------------------------ a prompt chunk in two staggered halves A chunk's rows split in two (A, B): each layer's attention and FFN of one half computed while the other half's sum goes through the host - ...",TUNING
+SAGUARO_HY4_TP_ONE_BLOCK,src/hy4/hy4_model.cu:1054,unset,(HY4_TP_ONE_BLOCK: a chunk's sum in one piece),TUNING
+SAGUARO_HY4_TP_PART_NODES,src/hy4/hy4_model.cu:3554,unset,undocumented,TUNING
+SAGUARO_HY4_TP_PROF,src/hy4/hy4_model.cu:4013,unset,undocumented,DEBUG
+SAGUARO_HY4_TP_PULL_MAIN,src/hy4/hy4_model.cu:12053,unset,(the read-backs on the main stream: before),TUNING
+SAGUARO_HY4_TP_SKIP_COPY,src/hy4/hy4_model.cu:12035,unset,"(debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY",TUNING
+SAGUARO_HY4_TP_SKIP_SUM,src/hy4/hy4_model.cu:12034,unset,"(debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY",TUNING
+SAGUARO_HY4_TP_SUM_EACH,src/hy4/hy4_model.cu:12041,unset,"(HY4_TP_SUM_EACH: each part added as it comes - measured slower on a window of 4: the team's one sum over every part reads each once, the adds read the sum again each time)",TUNING
+SAGUARO_HY4_TP_SUM_STREAM,src/hy4/hy4_model.cu:12045,unset,"(a token window's sum: every summing thread waits for the members' parts in their order and adds each over its own values as it comes - when the last member's part comes, its addition alone is left, where the team's sum of all the parts ...",TUNING
 SAGUARO_HY4_VISION_F16,src/hy4/hy4_vision.cu:445,unset,undocumented,KEEP-SETTING
 SAGUARO_HY4_VISION_F32,src/hy4/hy4_vision.cu:343;src/hy4/hy4_vision.cu:466,unset,(attention's products in TF32; =1: plain F32),TUNING
 SAGUARO_HY4_VISION_FP16,src/hy4/hy4_vision.cu:455,unset,undocumented,TUNING
-SAGUARO_HY4_VISION_LEND,src/hy4/hy4_model.cu:2787,unset,undocumented,TUNING
-SAGUARO_HY4_WCACHE,src/hy4/hy4_model.cu:2437,unset,"HY4_ATTN_SUB: a layer's attention matrices (Hy4-flash: ~70 M values a layer) decoded to F16 once for all its sub-chunks - the sub-chunks of a chunk run a layer at a time, so each sub-chunk's GEMMs would decode them again (a V100, a 16K ...",TUNING
+SAGUARO_HY4_VISION_LEND,src/hy4/hy4_model.cu:2731,unset,undocumented,TUNING
+SAGUARO_HY4_WCACHE,src/hy4/hy4_model.cu:2381,unset,"HY4_ATTN_SUB: a layer's attention matrices (Hy4-flash: ~70 M values a layer) decoded to F16 once for all its sub-chunks - the sub-chunks of a chunk run a layer at a time, so each sub-chunk's GEMMs would decode them again (a V100, a 16K ...",TUNING
 SAGUARO_HY4_WIN_SUBMIT,src/hy4/hy4_kernels.cu:4293,unset,undocumented,TUNING
 SAGUARO_IDLE_GATE_TEST_UNSET_VARIABLE,tests/idle_gate_test.cpp:95,60,undocumented,DEBUG
 SAGUARO_IDX_FP16,models/qfn/qfn_engine.cpp:1922;serve/qfn_host.py:265,unset,"SAGUARO_IDX_FP16=1 (opt-in): the QSA indexer's pooled keys as fp16, half their VRAM (qsa.hpp; HIP builds only)",TUNING
@@ -1729,7 +1712,7 @@ SAGUARO_LOGPOS,engines/qfn/metal/src/engine/window.cpp:4391;engines/qfn/src/prog
 SAGUARO_LOGPOS_EXTRA,engines/qfn/src/program/generate.cpp:16382;serve/qfn_host.py:361,unset,"SAGUARO_LOGPOS=<path>: the teacher-forced log-probability of every token read here (every token is committed and nxt[t] is the prompt's own next token), appended to <path>; the last column is the log-probability of SAGUARO_LOGPOS_EXTRA ...",TUNING
 SAGUARO_LOGPOS_TOPK,engines/qfn/src/core/verify.cpp:4456,0,"SAGUARO_LOGPOS_TOPK=K: the K most likely tokens and their log-probabilities too (`id:logprob`), for a",TUNING
 SAGUARO_LOG_ASYNC,engines/qfn/include/saguaro_qfn/core/async_log.hpp:321,on,"the Qwen engine (`saguaro-qfn`; the model host installs it the same way at the load): its stderr is a pipe into a bounded queue of whole lines (1024 lines of 1 KiB, a longer line cut and marked) that two threads carry to the real stderr ...",DEBUG
-SAGUARO_LOG_CLIENT_META,serve/server.py:6207;serve/test_conversations.py:388,off,"a NEW conversation logs once what the client sent beside its prompt - the session headers (`x-session-affinity`, `X-Session-Id`, `x-parent-session-id`, `X-Title`), the User-Agent and the body's `prompt_cache_key` / `user` / `metadata.*` ...",DEBUG
+SAGUARO_LOG_CLIENT_META,serve/server.py:6213;serve/test_conversations.py:388,off,"a NEW conversation logs once what the client sent beside its prompt - the session headers (`x-session-affinity`, `X-Session-Id`, `x-parent-session-id`, `X-Title`), the User-Agent and the body's `prompt_cache_key` / `user` / `metadata.*` ...",DEBUG
 SAGUARO_LOG_TIME,serve/logctx.py:28,1,"every line the server and the engine print starts with the date and time, and a request line names its request, conversation and slot; `0`: off; the config's `""log_time""` is the same",DEBUG
 SAGUARO_LOOKAHEAD,models/qfn/qfn_engine.cpp:7289,unset,SAGUARO_LOOKAHEAD_STATS=1 (measurement only): run the predictor on any tier and score it against the real routing,TUNING
 SAGUARO_LOOKAHEAD_K,models/qfn/qfn_engine.cpp:7300,10,CS-T: routing-aware prefetch of the file tier (the GGUF in place): the next layer's router on this layer's MoE input predicts its experts and their pages are warmed meanwhile. It only warms pages; SAGUARO_LOOKAHEAD=0 is the A/B arm ...,TUNING
@@ -1739,7 +1722,7 @@ SAGUARO_LOOP_GUARD,serve/server.py:1521,on,"the server, every model: an answer t
 SAGUARO_LOOP_GUARD_COLLAPSE_MAX,serve/loop_guard.py:846,32000,"the server: how many characters of conversation (content, reasoning and tool calls, roughly tokens x 3.5) the loop guard may still rewrite history in. Above it the prompt is left whole - a collapse changes the prompt's prefix, so the ...",TUNING
 SAGUARO_LOOP_GUARD_HESITATION,serve/loop_guard.py:350;serve/test_loop_guard.py:800,off,"the server, every model: the hesitation half of the loop guard - a model stuck writing short prose lines again and again while it thinks (""Wait."" / ""Let me check."" ...) is closed out of it: every 128 thinking tokens the last 16 non-empty ...",TUNING
 SAGUARO_LOOP_GUARD_MEMO,serve/loop_guard.py:474,off (0),"the server: `1`: the loop guard's scans of the whole conversation on every request (`tool_blocked`, `echoes`, `tool_repeat`, `collapse`, `said_before`: 34 ms at 1,700 messages, measured on the CPU) keep what they work out of one message's ...",TUNING
-SAGUARO_MAX_BODY_MIB,serve/server.py:9552;serve/test_security.py:220,0,the most a request body may hold: larger ones are answered 413 before they are read; 0 or an unreadable value: the default,TUNING
+SAGUARO_MAX_BODY_MIB,serve/server.py:9558;serve/test_security.py:220,0,the most a request body may hold: larger ones are answered 413 before they are read; 0 or an unreadable value: the default,TUNING
 SAGUARO_MEMORY_LIMIT_MIB,models/qfn/qfn_engine.cpp:1610,unset,undocumented,TUNING
 SAGUARO_METAL_ALLOC_LOG,engines/qfn/metal/src/gpu/runtime.cpp:426,unset,"SAGUARO_METAL_ALLOC_LOG=1: every allocation of 16 MB or more, with the running total (memory budgets on small Macs)",DEBUG
 SAGUARO_METAL_ALLOW_ANY_GPU,src/metal/glm_metal_load.cpp:244,unset,"a GPU without Apple7-class simdgroup support (an Intel Mac's GPU, a virtual Mac's) runs no matrix product in Metal: the graphs would fall back to the CPU and stop at the first one whose weights sit in GPU-only memory (a ggml assert) - say ...",TUNING
@@ -1913,7 +1896,7 @@ SAGUARO_MMVQ_IL_T1,engines/qfn/include/saguaro_qfn/kernels/mmvq_il_table.hpp:174
 SAGUARO_MMVQ_IL_WIDE,engines/qfn/include/saguaro_qfn/kernels/mmvq_il_table.hpp:243,unset,undocumented,TUNING
 SAGUARO_MMVQ_WAVE,engines/qfn/src/kernels/cuda/native_mmvq.cu:1881;engines/qfn/src/kernels/mmvq_multi_parity.cpp:327,unset,"if defined(SAGUARO_HIP_GFX906) ---- AMD (wave64) layout: one wavefront per R rows, four wavefronts per block, the row's blocks strided over the 64 lanes exactly as the CUDA kernels stride them over a block (kbx = lane / T, stride 64 / T) ...",TUNING
 SAGUARO_MOCK_RELOAD_S,serve/admin.py:62,2,undocumented,TUNING
-SAGUARO_MOCK_TOK_S,serve/server.py:13706,unset,undocumented,TUNING
+SAGUARO_MOCK_TOK_S,serve/server.py:13712,unset,undocumented,TUNING
 SAGUARO_MODELS_DIR,tools/qwen4_dayone.py:257,unset,undocumented,DEBUG
 SAGUARO_MODEL_MANAGEMENT,serve/server.py:1481,on,"the server: llama.cpp's model management endpoints `POST /models/load`, `POST /models/unload` and `GET /models/sse`, for API clients and commands (load the model, free its GPU memory, watch its state). They need the API key when one is ...",TUNING
 SAGUARO_MTP_BATCH,engines/qfn/src/prefill/prefill.cpp:2221,unset,undocumented,TUNING
@@ -1939,7 +1922,7 @@ SAGUARO_NAN_INJECT,engines/qfn/src/core/verify.cpp:6255,unset,"debug (#879): the
 SAGUARO_NC_EP_PER_LAYER,models/nemochonk/model/nc_experts.cpp:263,unset,"SAGUARO_NC_EP_PER_LAYER (ELASTIC-HOST-PLAN §4, step 5): off/on per layer instead of per pair - a chunk",TUNING
 SAGUARO_NC_EXPERT_TIER,models/nemochonk/model/nc_place.hpp:1112,unset,SAGUARO_NC_EXPERT_TIER=1: the experts no card holds in runtime/experts' RAM store and read cache instead of this,TUNING
 SAGUARO_NORM_ROPE,engines/qfn/src/kernels/cuda/native_rope.cu:202,unset,AMD: opt in until rope_parity check 6 passes there,TUNING
-SAGUARO_NOTES_DIR,serve/server.py:12074,unset,undocumented,KEEP-SETTING
+SAGUARO_NOTES_DIR,serve/server.py:12080,unset,undocumented,KEEP-SETTING
 SAGUARO_NO_ACQUIRE,engines/qfn/strata_control/acquisition.py:26,off,forbid the auto-acquisition of components and models for the whole process: the missing thing raises with the explicit command that gets it,TUNING
 SAGUARO_NO_ARENA_THP,engines/qfn/src/core/pinned.cu:355;engines/qfn/src/core/pinned.cu:360,unset,"771: with THP ""always"" the kernel already backs this mapping with huge pages where it can; the extra MADV_HUGEPAGE only adds direct reclaim and compaction on every fault (defrag=madvise), which on a fragmented machine stretched a 25 s ...",TUNING
 SAGUARO_NO_AVXVNNI,engines/qfn/src/kernels/cpu/expert_layout.cpp:263;engines/qfn/src/kernels/cpu/iq_avx2_parity.cpp:559,unset,undocumented,TUNING
@@ -1974,7 +1957,7 @@ SAGUARO_OWNED_PRICE,models/qfn/qfn_engine.cpp:6175,unset,"The MiB the prompt pat
 SAGUARO_P2P_HANDOFF,engines/qfn/src/program/generate.cpp:1166;models/qfn/qfn_host_engine.cpp:785;models/qfn/qfn_prompt.cpp:204,off,`1`: a stage boundary whose writer can reach the reader's VRAM hands off peer to peer instead of through host memory; `2`: the prompt path's chunks too (2 buffers of a chunk per boundary). The same bytes,TUNING
 SAGUARO_P40_EXPERT,tools/settings_schema.py:688,gone - the setting `p40_expert` (settings-1311-env-to-toml),"The env switch no longer works: `p40_expert` (true by default again since rc1 - D-063, GitHub #34: off cost a P40 14-22 % of decode, so 1.4's off is undone; inert on every other card, the kernels' own sm_61 and shape guards keeping it out ...",DEBUG
 SAGUARO_P40_SHGATE,tools/settings_schema.py:688,gone - the setting `p40_shgate` (settings-1311-env-to-toml),"The env switch no longer works: `p40_shgate` (true by default) - the shared expert's gate row is computed in the router's launch and applied by the combine kernel; false: the gate keeps its own launch, the same output",DEBUG
-SAGUARO_PACK_TEMPLATE,serve/server.py:12428,unset,"the server: `1` lets a GLM-5 pack answer with the chat template that ships with it, instead of the server's `glm5_chat_template.jinja` (which otherwise replaces a pack's - CYBER-FROST always keeps its own)",KEEP-SETTING
+SAGUARO_PACK_TEMPLATE,serve/server.py:12434,unset,"the server: `1` lets a GLM-5 pack answer with the chat template that ships with it, instead of the server's `glm5_chat_template.jinja` (which otherwise replaces a pack's - CYBER-FROST always keeps its own)",KEEP-SETTING
 SAGUARO_PARALLEL_LOAD,engines/qfn/src/core/expert_source.cpp:6470,off (Linux only),`1`: read the experts into the RAM tier at load with `pread` on a thread per NUMA node; `SAGUARO_PARALLEL_LOAD_REGISTER=first\|overlap` orders registering the copies. The same tokens,TUNING
 SAGUARO_PARALLEL_LOAD_BENCH,engines/qfn/src/core/parallel_load_test.cpp:27,unset,"SAGUARO_PARALLEL_LOAD_BENCH=1: 48 layers x 64 experts of ~2 MiB (6 GiB) instead, timed (fresh anonymous memory)",DEBUG
 SAGUARO_PARALLEL_LOAD_REGISTER,engines/qfn/src/core/expert_source.cpp:6478;engines/qfn/src/core/expert_source.cpp:6483,unset,undocumented,TUNING
@@ -2005,7 +1988,7 @@ SAGUARO_PCIE_BALANCE,engines/qfn/src/program/generate.cpp:679;serve/qfn_host.py:
 SAGUARO_PCIE_FAST_LINK,engines/qfn/src/platform/pcie_probe.cpp:59;engines/qfn/src/platform/pcie_probe.cpp:63,unset,"Strata PR #8859's port (opt-in SAGUARO_PCIE_FAST_LINK=1, default off until the card A/B): the fast-link rule (saguaro_qfn/core/pcie_fast_link.hpp) - on a discrete card whose measured link is fast (>= 20 GB/s, and >= 0.75 of",TUNING
 SAGUARO_PCIE_FRAC_DEFAULT,engines/qfn/src/platform/pcie_probe.cpp:100;models/qfn/qfn_engine.cpp:2327,unset,"HIP outside gfx12: the same refinement, opt-in with SAGUARO_PCIE_FRAC_DEFAULT=auto (#2224). Its author gate-measured it on an",TUNING
 SAGUARO_PCIE_MIN1,engines/qfn/src/core/expert_source.cpp:5583,unset,"SAGUARO_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical",TUNING
-SAGUARO_PCIE_SAFE,src/hy4/hy4_model.cu:2370,unset,SAGUARO_PCIE_SAFE=1 (a host-safety switch for PCs that reset when all cards stream weights from host memory at,TUNING
+SAGUARO_PCIE_SAFE,src/hy4/hy4_model.cu:2314,unset,SAGUARO_PCIE_SAFE=1 (a host-safety switch for PCs that reset when all cards stream weights from host memory at,TUNING
 SAGUARO_PEER_DIRECT,engines/qfn/src/core/peer_experts.cpp:261,unset,undocumented,TUNING
 SAGUARO_PEER_HOT,models/qfn/qfn_engine.cpp:3678,0.45,"Multi-GPU: SAGUARO_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window). Of the first SAGUARO_PEER_HOT_AT (default 8700, ~ the ...",TUNING
 SAGUARO_PEER_HOT_AT,models/qfn/qfn_engine.cpp:3680,8700,"Multi-GPU: SAGUARO_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window). Of the first SAGUARO_PEER_HOT_AT (default 8700, ~ the ...",TUNING
@@ -2109,7 +2092,7 @@ SAGUARO_PREFILL_WARM,engines/qfn/src/prefill/prefill.cpp:1602;engines/qfn/src/pr
 SAGUARO_PRESET_DIR,engines/qfn/strata_control/presets.py:46,unset,undocumented,KEEP-SETTING
 SAGUARO_PRIMARY_DEVICE,models/qfn/qfn_engine.cpp:659;models/qfn/qfn_engine.cpp:1647,0,SAGUARO_PRIMARY_DEVICE: which VISIBLE device the engine's own session runs on. The Windows HIP runtime,TUNING
 SAGUARO_PRIORITY_AGE_S,serve/server.py:535,0.0,the server: set above 0: a queued low request that has waited this many seconds counts as a normal one (see Request priority below). Off by default: a low request waits as long as a higher-priority one uses or waits for the model - it is ...,TUNING
-SAGUARO_PRIORITY_IDLE_S,serve/ranks.py:90;serve/server.py:542;serve/server.py:11679;serve/test_qfn_rank_sched.py:201;serve/test_qfn_rank_sched.py:217;serve/test_server.py:4663,5,"the server: the idle rule for `low` requests (see Request priority below): a low request starts, or resumes after a pause, only when nothing normal or high runs or waits AND none finished in the last this many seconds - so a person's ...",TUNING
+SAGUARO_PRIORITY_IDLE_S,serve/ranks.py:90;serve/server.py:542;serve/server.py:11685;serve/test_qfn_rank_sched.py:201;serve/test_qfn_rank_sched.py:217;serve/test_server.py:4663,5,"the server: the idle rule for `low` requests (see Request priority below): a low request starts, or resumes after a pause, only when nothing normal or high runs or waits AND none finished in the last this many seconds - so a person's ...",TUNING
 SAGUARO_PRIORITY_READS,serve/qfn_engine.py:342;serve/server.py:559;serve/test_priority_reads.py:53;serve/test_priority_reads.py:341;serve/test_priority_reads.py:392,off,"the server (and the QFN engine, through the inherited environment): `1` arms priority-aware prompt reads (P4). On, the driver's read queue (`serve/qfn_engine.py`) orders its waiters by the request's queue level - a high request's read goes ...",TUNING
 SAGUARO_PROFILE_DIR,engines/qfn/strata_control/private_files.py:418;engines/qfn/strata_control/private_files.py:514;engines/qfn/strata_control/profiles.py:39,LOCALAPPDATA,undocumented,KEEP-SETTING
 SAGUARO_PROMPTS,engines/qfn/metal/tests/serve_probe.py:37;engines/qfn/metal/tests/serve_probe.py:43,unset,undocumented,DEBUG
@@ -2119,7 +2102,7 @@ SAGUARO_PROMPT_ATTN_Q4,engines/qfn/src/kernels/cuda/qsa_prompt_attn.cu:2691,unse
 SAGUARO_PROMPT_ATTN_Q4_TC,engines/qfn/src/kernels/cuda/qsa_prompt_attn.cu:2697,unset,"Turing runs mode 4 as pairs of m16n8k8 MMAs (another summation order than the FP32 kernel it replaces): manual opt-in SAGUARO_PROMPT_ATTN_Q4_TC=1 (#1581, c3c: qsa_prompt_attn_parity at 4096/512 and 1500/512 on an RTX 2080 Super).",TUNING
 SAGUARO_PROMPT_ATTN_V1,engines/qfn/src/kernels/cuda/qsa_prompt_attn.cu:2719,unset,"SAGUARO_PROMPT_ATTN_V1=1 (debug): the first version, same accuracy, another summation order - the control",TUNING
 SAGUARO_PROMPT_DIRECT,models/qfn/qfn_resident.cpp:331,unset,MODEL-UPDATE round 2 (opt-in SAGUARO_PROMPT_DIRECT=1): the prompt path's batched reads unbuffered while,TUNING
-SAGUARO_PULL_COMMAND,serve/server.py:5804,unset,"the server: a JSON list naming the command that downloads a model, `{model}` replaced by the repo id - it replaces Saguaro's own download in the Models page's download slot",TUNING
+SAGUARO_PULL_COMMAND,serve/server.py:5810,unset,"the server: a JSON list naming the command that downloads a model, `{model}` replaced by the repo id - it replaces Saguaro's own download in the Models page's download slot",TUNING
 SAGUARO_Q2_BITPLANE,engines/qfn/src/kernels/cpu/q2_avx1.cpp:179;engines/qfn/src/kernels/cpu/q2_avx2.cpp:147,unset,undocumented,TUNING
 SAGUARO_Q2_WARP,engines/qfn/src/kernels/cuda/native_mmvq.cu:2777,unset,undocumented,TUNING
 SAGUARO_Q6P_GRID,engines/qfn/src/kernels/cuda/native_mmvq.cu:2209,0,undocumented,TUNING
@@ -2202,13 +2185,13 @@ SAGUARO_REPIN_STEP_MIB,engines/qfn/include/saguaro_qfn/core/expert_source.hpp:13
 SAGUARO_REPO,engines/qfn/metal/tests/serve_probe.py:15,unset,undocumented,DEBUG
 SAGUARO_REQUEST_LINES,serve/qfn_engine.py:1566;serve/qfn_host.py:361,off,"`1`: one stdout line per finished request, from the engine's own summary line in its log",TUNING
 SAGUARO_REQUEST_QUIET_S,serve/server.py:1689,900,"the server: a running request whose engine has printed nothing of its own (no `T` / `PP` / `DONE` line) for this long is ended with an error and gives its queue place back - a prompt read reports `PP` as it goes, so quiet means lost, not ...",TUNING
-SAGUARO_REQUEST_TIMEOUT_S,serve/server.py:9542,0,the server: the seconds one socket read or write may wait - a client that sends half a request and nothing more must not hold its thread for ever. Per operation: an answer that writes nothing while it thinks is not cut,TUNING
+SAGUARO_REQUEST_TIMEOUT_S,serve/server.py:9548,0,the server: the seconds one socket read or write may wait - a client that sends half a request and nothing more must not hold its thread for ever. Per operation: an answer that writes nothing while it thinks is not cut,TUNING
 SAGUARO_REQUIRE_SIGNED_COMPONENTS,engines/qfn/strata_control/engine_component.py:61,off,"refuse an unsigned or unverifiable engine package instead of taking it; `SAGUARO_UPDATE_TRUSTED_KEYS` names a file of extra feed public keys (the owner's documented override, said when in effect)",TUNING
 SAGUARO_RESERVE_RESTARTED,serve/server.py:2111,unset,undocumented,TUNING
 SAGUARO_RESIDENT_BUDGET_CAP,models/qfn/qfn_engine.cpp:5427,unset,"P124x (a): the resident tier keeps a real margin beside it (resident_policy.hpp). `--resident-budget-gib` names what the tier may pin; the shared K/V pool (the live streamed K/V and the parked conversations, one budget), the turn-save ...",TUNING
 SAGUARO_RESIDENT_HEADROOM_GIB,models/qfn/qfn_engine.cpp:1084;models/qfn/qfn_engine.cpp:1095;models/qfn/qfn_engine.cpp:5486,unset,A/B arms: SAGUARO_RESIDENT_PIN=0 keeps the copy pageable (the --resident-cpu-experts form); SAGUARO_RESIDENT_HEADROOM_GIB=N leaves N GiB of the available RAM free instead of 4,TUNING
 SAGUARO_RESIDENT_PIN,models/qfn/qfn_engine.cpp:1082;models/qfn/qfn_engine.cpp:1093;models/qfn/qfn_engine.cpp:5499,unset,A/B arms: SAGUARO_RESIDENT_PIN=0 keeps the copy pageable (the --resident-cpu-experts form);,TUNING
-SAGUARO_RESTART_ON_UPDATE,serve/admin.py:135;serve/admin.py:221;serve/admin.py:246;serve/admin.py:251;serve/admin.py:273;serve/admin.py:278;serve/admin.py:309;serve/server.py:5644;serve/server.py:5751;serve/server.py:5777;serve/server.py:5782;serve/server.py:9956;serve/server.py:10138;serve/server.py:11980;serve/server.py:12153;serve/server.py:12178;serve/update.py:33,unset,the server: set by `saguaro.py` when it starts the server (so it can start it again): a saved port then applies at once - the server ends and starts again on the new port - instead of only at the next start by hand,TUNING
+SAGUARO_RESTART_ON_UPDATE,serve/admin.py:135;serve/admin.py:221;serve/admin.py:246;serve/admin.py:251;serve/admin.py:273;serve/admin.py:278;serve/admin.py:309;serve/server.py:5650;serve/server.py:5757;serve/server.py:5783;serve/server.py:5788;serve/server.py:9962;serve/server.py:10144;serve/server.py:11986;serve/server.py:12159;serve/server.py:12184;serve/update.py:33,unset,the server: set by `saguaro.py` when it starts the server (so it can start it again): a saved port then applies at once - the server ends and starts again on the new port - instead of only at the next start by hand,TUNING
 SAGUARO_RESTORE_BATCH,engines/qfn/src/core/conversation_copy.hpp:201;serve/qfn_host.py:361,off (opt-in),"X3: restoring a parked conversation batches each layer's five K/V parts into ONE threaded host copy on a persistent copy-thread pool, instead of one call per part (the 12-02 log's ""26 threaded / 39 single memcpy"", 65 thread spawns and ...",TUNING
 SAGUARO_REWIND_PARK,engines/qfn/src/program/generate.cpp:15529;serve/qfn_host.py:361,unset,SAGUARO_REWIND_PARK=1 / SAGUARO_SLOT_SOLO=0 restore the parks below: the outgoing main conversation is,TUNING
 SAGUARO_RING_BYTES,engines/qfn/src/prefill/prefill.cpp:352,unset,"...and what that buys on THIS pack, never past ring_cap(): the slot count `init` lays out, and what the auto chunk scan treats as a full ring. A pack whose blobs are larger than Q2_0's gets fewer slots for the same bytes, which is the ...",TUNING
@@ -2250,8 +2233,8 @@ SAGUARO_SELECT_SM75,engines/qfn/src/kernels/cuda/qsa_select.cu:2435,off,"`1`: co
 SAGUARO_SELECT_SM75_TPC,engines/qfn/src/kernels/cuda/qsa_select.cu:2456,unset,undocumented,TUNING
 SAGUARO_SELECT_WMMA,engines/qfn/src/kernels/cuda/qsa_select.cu:2496,unset,"if defined(__HIPCC__) AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (SAGUARO_SELECT_WMMA=1): it selects slightly differently from the warp",TUNING
 SAGUARO_SEL_OVERLAP,engines/qfn/src/prefill/prefill.cpp:4836,unset,"SAGUARO_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?",TUNING
-SAGUARO_SERVER_HEAP_TRIM,serve/server.py:11810,1,the server hands freed memory back to the system a while after the work that used it; `0` = off (the process keeps it),TUNING
-SAGUARO_SERVER_LOG,serve/server.py:13500,"the config's `""log""`","the server: this server's own `[saguaro]` lines go to that file as well as the terminal (the engine's output is already appended there, so the file tells both sides of a request); `0` = terminal only",DEBUG
+SAGUARO_SERVER_HEAP_TRIM,serve/server.py:11816,1,the server hands freed memory back to the system a while after the work that used it; `0` = off (the process keeps it),TUNING
+SAGUARO_SERVER_LOG,serve/server.py:13506,"the config's `""log""`","the server: this server's own `[saguaro]` lines go to that file as well as the terminal (the engine's output is already appended there, so the file tells both sides of a request); `0` = terminal only",DEBUG
 SAGUARO_SESSION_APPEND,engines/qfn/src/program/generate.cpp:9341;serve/qfn_host.py:316,unset,"SAGUARO_SESSION_APPEND=0: whole v1/v2 files, as before (both kinds are always read)",TUNING
 SAGUARO_SESSION_BUFFERED,engines/qfn/src/core/conversation_file.cpp:346;engines/qfn/src/core/conversation_file_test.cpp:319,unset,undocumented,TUNING
 SAGUARO_SESSION_GOLDEN_PRINT,engines/qfn/src/core/conversation_file_test.cpp:234,unset,undocumented,DEBUG
@@ -2365,8 +2348,8 @@ SAGUARO_START_RETRY_S,serve/server.py:337,30,"the server: after a start that fai
 SAGUARO_STATE_DIR,engines/qfn/strata_control/private_files.py:419;engines/qfn/strata_control/private_files.py:514,unset,undocumented,KEEP-SETTING
 SAGUARO_STATE_HASH,engines/qfn/src/program/generate.cpp:18500;serve/qfn_host.py:361,unset,undocumented,TUNING
 SAGUARO_STATE_HASH_GDN,engines/qfn/src/prefill/prefill.cpp:6927;engines/qfn/src/program/generate.cpp:18538,unset,debug: the GDN states as the prompt path leaves them,TUNING
-SAGUARO_SUPERVISOR,serve/server.py:13526,auto,"the server: the name of a model switcher that owns this server's starts, stops and switches. Left unset it looks at its parent process (llama-swap: our parent after its shell exec'd us) - when its `cmd:` starts us through a wrapper script ...",TUNING
-SAGUARO_SWITCH,serve/server.py:13532,unset,"the page answers on this port from the first second of the load (issue #20); this bind doubles as the old ""is the port free"" check: a second start stops here, before the minutes of loading. SAGUARO_SWITCH=1 (set by saguaro.py when it ...",TUNING
+SAGUARO_SUPERVISOR,serve/server.py:13532,auto,"the server: the name of a model switcher that owns this server's starts, stops and switches. Left unset it looks at its parent process (llama-swap: our parent after its shell exec'd us) - when its `cmd:` starts us through a wrapper script ...",TUNING
+SAGUARO_SWITCH,serve/server.py:13538,unset,"the page answers on this port from the first second of the load (issue #20); this bind doubles as the old ""is the port free"" check: a second start stops here, before the minutes of loading. SAGUARO_SWITCH=1 (set by saguaro.py when it ...",TUNING
 SAGUARO_SYCL_BIN,serve/qfn_engine.py:4696,the launcher's own `build-sycl-aot/strata`,the Intel launcher script is not the engine: the server's feature check reads the real binary this names,TUNING
 SAGUARO_TAP_FILE,engines/qfn/src/core/verify.cpp:1006,unset,"DFlash2 taps: set_taps (the drafter) or SAGUARO_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise.",KEEP-SETTING
 SAGUARO_TAP_LAYERS,engines/qfn/src/core/verify.cpp:1015,"5,15,25,35,45","DFlash2 taps: set_taps (the drafter) or SAGUARO_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise. PLAN-bl36: on a layer split every stage captures the taps its layers produce (tap_split.hpp) into its own",TUNING

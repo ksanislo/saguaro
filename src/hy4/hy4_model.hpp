@@ -78,10 +78,9 @@ struct Options {
     bool vision_auto = true;      // (not asked for by name: a pack without one runs text only, no error)
     bool room_report = false;     // --room-report: say how much less free VRAM each GPU could have had with this start's
                                   // choices unchanged (Model::room_report; the plan only - the start is the same)
-    std::string gpu_fetch;        // --gpu-fetch off|auto|gpu|lane|K (empty: HY4_FETCH, else off) - see Impl::Fetch
     bool trial = false;           // a drafting trial's load (--drafting auto / on, hy4_main.cpp): the plan, the weights
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
-                                  // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
+                                  // no 4-bit copies, nothing written (memory files, profile, room report)
     bool verbose = false;
     bool external_state = false;  // the caller owns the conversations' memory (the model host): no cache is allocated or
                                   // planned here, every forward runs over what Model::bind_state named (one GPU, no KV

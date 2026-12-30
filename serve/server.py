@@ -4021,6 +4021,12 @@ DELETED_ENV_NAMES = {
     "SAGUARO_GLM_KDA_GRAPH": "pinned to the compiled default: GLM decode graphs on in CUDA builds unless "
                              "SAGUARO_GLM_DEFER_CPU is set, off in HIP builds",
     "SAGUARO_GLM_MULTI_BOUNDARY": "pinned to 32, the multi-conversation tier-boundary cadence's only value",
+    **dict.fromkeys(("SAGUARO_HY4_FETCH", "SAGUARO_HY4_FETCH_FILE", "SAGUARO_HY4_FETCH_GB",
+                     "SAGUARO_HY4_FETCH_MEASURE", "SAGUARO_HY4_FETCH_PROF"),
+                    "gone with Hy4's fetch of experts to the card: the processor computes the experts the cards do not hold"),
+    **dict.fromkeys(("SAGUARO_HY4_PSTREAM", "SAGUARO_HY4_PSTREAM_HEAD_GB",
+                     "SAGUARO_HY4_PSTREAM_MIN_T", "SAGUARO_HY4_PSTREAM_VERIFY"),
+                    "gone with Hy4's pinned copies of experts: the processor computes the experts the cards do not hold"),
     "SAGUARO_KEEP_EMPTY_TURNS": "nothing reads it; an empty completed assistant turn is dropped from the next prompt",
     "SAGUARO_NO_PRESET": "nothing reads or sets it; the start applies the active saved tuning",
     "SAGUARO_OFFLINE": "nothing reads it; the offline policy is the env's offline group and the URL check, not this name",

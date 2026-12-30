@@ -268,7 +268,8 @@ Plan Residency::step_plan(Mover& mover, uint64_t budget) {
             continue;
         }
         // No free slot: swap with the coldest unpinned resident on an eligible card, behind the gain
-        // guard (QFN's --adapt-min-gain shape; strictly hotter at swap_gain 1.0 - nemochonk's rule).
+        // guard (QFN's --adapt-min-gain shape; strictly hotter at swap_gain 1.0 - nemochonk's rule;
+        // swap_margin: hy4's additive term, 0 by default).
         int64_t coldest_k = -1;
         int coldest_card = -1;
         double coldest_heat = 0;
@@ -287,7 +288,7 @@ Plan Residency::step_plan(Mover& mover, uint64_t budget) {
             }
         }
         if (coldest_k < 0) continue;
-        if (!(m.heat > swap_gain * coldest_heat)) continue;
+        if (!(m.heat > swap_gain * coldest_heat + swap_margin)) continue;
         const int64_t cl = coldest_k / facts_.geo.n_expert, ce = coldest_k % facts_.geo.n_expert;
         if (!mover.drop(cl, ce)) continue;
         release(cl, ce);

@@ -1762,11 +1762,6 @@ src/hy4/hy4_model.cu	SAGUARO_HY4_EG_WILLNEED
 src/hy4/hy4_model.cu	SAGUARO_HY4_ENGRAM_EPS
 src/hy4/hy4_model.cu	SAGUARO_HY4_ENGRAM_SCALES
 src/hy4/hy4_model.cu	SAGUARO_HY4_FAT_ROWS
-src/hy4/hy4_model.cu	SAGUARO_HY4_FETCH
-src/hy4/hy4_model.cu	SAGUARO_HY4_FETCH_FILE
-src/hy4/hy4_model.cu	SAGUARO_HY4_FETCH_GB
-src/hy4/hy4_model.cu	SAGUARO_HY4_FETCH_MEASURE
-src/hy4/hy4_model.cu	SAGUARO_HY4_FETCH_PROF
 src/hy4/hy4_model.cu	SAGUARO_HY4_FFN_FORK
 src/hy4/hy4_model.cu	SAGUARO_HY4_FUSE
 src/hy4/hy4_model.cu	SAGUARO_HY4_HC_ROWS
@@ -1815,10 +1810,6 @@ src/hy4/hy4_model.cu	SAGUARO_HY4_PP
 src/hy4/hy4_model.cu	SAGUARO_HY4_PP_KEEP_MB
 src/hy4/hy4_model.cu	SAGUARO_HY4_PREFETCH
 src/hy4/hy4_model.cu	SAGUARO_HY4_PROF
-src/hy4/hy4_model.cu	SAGUARO_HY4_PSTREAM
-src/hy4/hy4_model.cu	SAGUARO_HY4_PSTREAM_HEAD_GB
-src/hy4/hy4_model.cu	SAGUARO_HY4_PSTREAM_MIN_T
-src/hy4/hy4_model.cu	SAGUARO_HY4_PSTREAM_VERIFY
 src/hy4/hy4_model.cu	SAGUARO_HY4_Q4X
 src/hy4/hy4_model.cu	SAGUARO_HY4_Q4X_FILE
 src/hy4/hy4_model.cu	SAGUARO_HY4_Q4X_GB

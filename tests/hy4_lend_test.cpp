@@ -4,8 +4,7 @@
 //    lend[s - n1]; no table (lending off): base + s * stride for every slot; 64-bit offsets (a 50 MB blob, slot 600)
 //  - lend_off_reason: each reason's exact text (the INFO line's parenthesis), first match wins in the contract's order,
 //    nullptr where nothing refuses; HY4_HOT (upstream's default) is no reason, and nothing is read from the environment
-//  - lend_carve_stage: the prompt carve takes the staging slots for a full chunk, past HY4_LEND_NOSTAGE, and whenever
-//    HY4_PSTREAM streams the chunk (the F3 case: a short chunk PSTREAM writes into the staging slots)
+//  - lend_carve_stage: the prompt carve takes the staging slots for a full chunk, or past HY4_LEND_NOSTAGE
 //  - lend_rec_off / lend_n_records / lend_kept: the records hottest at the top, their count, and which survive a prompt
 //    carve of [0, need) - exactly the ones wholly at or above need (a seeded random sweep against the definition)
 #include "../src/hy4/hy4_lend.hpp"
@@ -56,7 +55,6 @@ const char* const kUnset = "HY4_LEND unset";
 const char* const kMtp = "the MTP block is loaded; HY4_LEND_MTP=1 lends beside it";
 const char* const kDfly = "the DFly2 drafter is loaded";
 const char* const kTp = "tensor parallel";
-const char* const kFetch = "the GPU fetch";
 const char* const kGrow = "HY4_KV_GROW (it renumbers the expert slots)";
 const char* const kChunk = "no prompt chunks (--chunk at the token window)";
 const char* const kAll = "every expert in VRAM";
@@ -120,7 +118,7 @@ int test_off_reason() {
     CHECK(same(hy4::lend_off_reason(hy4::LendGate{}), kUnset));
     {
         const hy4::LendGate d;
-        CHECK(!d.asked && !d.mtp && !d.lend_mtp && !d.dfly && d.tp == 1 && !d.gpu_fetch && !d.kv_grow && d.chunk == 0 &&
+        CHECK(!d.asked && !d.mtp && !d.lend_mtp && !d.dfly && d.tp == 1 && !d.kv_grow && d.chunk == 0 &&
               d.window == 0 && !d.experts_outside);
     }
     // each reason alone, its exact text
@@ -156,11 +154,6 @@ int test_off_reason() {
         g.tp = tp;
         CHECK(hy4::lend_off_reason(g) == nullptr);
     }
-    {
-        hy4::LendGate g = on();
-        g.gpu_fetch = true;
-        CHECK(same(hy4::lend_off_reason(g), kFetch));
-    }
     {   // F2: HY4_KV_GROW refused
         hy4::LendGate g = on();
         g.kv_grow = true;
@@ -193,7 +186,6 @@ int test_off_reason() {
         g.lend_mtp = false;
         g.dfly = true;
         g.tp = 4;
-        g.gpu_fetch = true;
         g.kv_grow = true;
         g.chunk = 64;
         g.window = 64;
@@ -206,8 +198,6 @@ int test_off_reason() {
         g.dfly = false;
         CHECK(same(hy4::lend_off_reason(g), kTp));
         g.tp = 1;
-        CHECK(same(hy4::lend_off_reason(g), kFetch));
-        g.gpu_fetch = false;
         CHECK(same(hy4::lend_off_reason(g), kGrow));
         g.kv_grow = false;
         CHECK(same(hy4::lend_off_reason(g), kChunk));
@@ -216,7 +206,7 @@ int test_off_reason() {
         g.experts_outside = true;
         CHECK(hy4::lend_off_reason(g) == nullptr);
     }
-    // pairs: the earlier reason wins over the later in every pair (8 conditions, the contract's order)
+    // pairs: the earlier reason wins over the later in every pair (7 conditions, the contract's order)
     {
         auto set = [](hy4::LendGate& g, int i) {
             switch (i) {
@@ -224,15 +214,14 @@ int test_off_reason() {
                 case 1: g.mtp = true; g.lend_mtp = false; break;
                 case 2: g.dfly = true; break;
                 case 3: g.tp = 2; break;
-                case 4: g.gpu_fetch = true; break;
-                case 5: g.kv_grow = true; break;
-                case 6: g.chunk = g.window; break;
+                case 4: g.kv_grow = true; break;
+                case 5: g.chunk = g.window; break;
                 default: g.experts_outside = false; break;
             }
         };
-        const char* const text[8] = {kUnset, kMtp, kDfly, kTp, kFetch, kGrow, kChunk, kAll};
-        for (int a = 0; a < 8; ++a)
-            for (int b = a; b < 8; ++b) {
+        const char* const text[7] = {kUnset, kMtp, kDfly, kTp, kGrow, kChunk, kAll};
+        for (int a = 0; a < 7; ++a)
+            for (int b = a; b < 7; ++b) {
                 hy4::LendGate g = on();
                 set(g, b);
                 set(g, a);
@@ -255,12 +244,11 @@ int test_off_reason() {
         g.asked = false;
         CHECK(same(hy4::lend_off_reason(g), kUnset));
     }
-    // a pure function of the gate: the environment (SAGUARO_HY4_HOT on, SAGUARO_HY4_LEND=0, SAGUARO_HY4_KV_GROW=1,
-    // SAGUARO_HY4_FETCH=1) changes nothing
+    // a pure function of the gate: the environment (SAGUARO_HY4_HOT on, SAGUARO_HY4_LEND=0, SAGUARO_HY4_KV_GROW=1)
+    // changes nothing
     set_env("SAGUARO_HY4_HOT", "1");
     set_env("SAGUARO_HY4_LEND", "0");
     set_env("SAGUARO_HY4_KV_GROW", "1");
-    set_env("SAGUARO_HY4_FETCH", "1");
     set_env("SAGUARO_HY4_LEND_MTP", "0");
     CHECK(hy4::lend_off_reason(on()) == nullptr);
     {
@@ -281,53 +269,34 @@ int test_off_reason() {
 }
 
 int test_carve_stage() {
-    const long long chunk = 1024, nostage = 512, min_T = 128;
-    // a full chunk: staged (with and without PSTREAM)
-    for (bool ps : {false, true}) {
-        CHECK(hy4::lend_carve_stage(chunk, chunk, nostage, ps, min_T));
-        CHECK(hy4::lend_carve_stage(chunk + 1, chunk, nostage, ps, min_T));
-    }
-    // past HY4_LEND_NOSTAGE: staged; at it and below without PSTREAM: not
-    CHECK(hy4::lend_carve_stage(nostage + 1, chunk, nostage, false, min_T));
-    CHECK(hy4::lend_carve_stage(chunk - 1, chunk, nostage, false, min_T));
-    CHECK(!hy4::lend_carve_stage(nostage, chunk, nostage, false, min_T));
-    CHECK(!hy4::lend_carve_stage(nostage - 1, chunk, nostage, false, min_T));
-    CHECK(!hy4::lend_carve_stage(min_T, chunk, nostage, false, min_T));   // (PSTREAM off: its min_T means nothing)
-    CHECK(!hy4::lend_carve_stage(1, chunk, nostage, false, min_T));
-    CHECK(!hy4::lend_carve_stage(0, chunk, nostage, false, min_T));
-    // F3: PSTREAM streams the chunk (T >= its min T) - staged even at or below NOSTAGE
-    CHECK(hy4::lend_carve_stage(min_T, chunk, nostage, true, min_T));
-    CHECK(hy4::lend_carve_stage(min_T + 1, chunk, nostage, true, min_T));
-    CHECK(hy4::lend_carve_stage(300, chunk, nostage, true, min_T));
-    CHECK(hy4::lend_carve_stage(nostage, chunk, nostage, true, min_T));
-    // ... and below its min T (PSTREAM does not stream it) at or below NOSTAGE: not
-    CHECK(!hy4::lend_carve_stage(min_T - 1, chunk, nostage, true, min_T));
-    CHECK(!hy4::lend_carve_stage(1, chunk, nostage, true, min_T));
-    // PSTREAM's min T above NOSTAGE: past NOSTAGE staged anyway, below it not
-    CHECK(hy4::lend_carve_stage(600, chunk, nostage, true, 700));
-    CHECK(!hy4::lend_carve_stage(400, chunk, nostage, true, 700));
-    CHECK(!hy4::lend_carve_stage(nostage, chunk, nostage, true, nostage + 1));
-    CHECK(hy4::lend_carve_stage(nostage, chunk, nostage, true, nostage));
+    const long long chunk = 1024, nostage = 512;
+    // a full chunk: staged
+    CHECK(hy4::lend_carve_stage(chunk, chunk, nostage));
+    CHECK(hy4::lend_carve_stage(chunk + 1, chunk, nostage));
+    // past HY4_LEND_NOSTAGE: staged; at it and below: not
+    CHECK(hy4::lend_carve_stage(nostage + 1, chunk, nostage));
+    CHECK(hy4::lend_carve_stage(chunk - 1, chunk, nostage));
+    CHECK(!hy4::lend_carve_stage(nostage, chunk, nostage));
+    CHECK(!hy4::lend_carve_stage(nostage - 1, chunk, nostage));
+    CHECK(!hy4::lend_carve_stage(1, chunk, nostage));
+    CHECK(!hy4::lend_carve_stage(0, chunk, nostage));
     // a chunk at or below NOSTAGE: the full chunk staged, one short of it not
-    CHECK(hy4::lend_carve_stage(256, 256, nostage, false, min_T));
-    CHECK(!hy4::lend_carve_stage(255, 256, nostage, false, min_T));
-    CHECK(hy4::lend_carve_stage(512, 512, nostage, false, min_T));   // (T == chunk == nostage)
-    CHECK(!hy4::lend_carve_stage(511, 512, nostage, false, min_T));
+    CHECK(hy4::lend_carve_stage(256, 256, nostage));
+    CHECK(!hy4::lend_carve_stage(255, 256, nostage));
+    CHECK(hy4::lend_carve_stage(512, 512, nostage));   // (T == chunk == nostage)
+    CHECK(!hy4::lend_carve_stage(511, 512, nostage));
     // NOSTAGE 0: every carve staged
-    CHECK(hy4::lend_carve_stage(1, chunk, 0, false, min_T));
+    CHECK(hy4::lend_carve_stage(1, chunk, 0));
     // the whole definition over a grid
     for (long long c : {1LL, 64LL, 128LL, 512LL, 1024LL, 4096LL})
         for (long long ns : {0LL, 1LL, 127LL, 512LL, 2048LL})
-            for (long long mt : {1LL, 64LL, 128LL, 600LL})
-                for (int ps = 0; ps < 2; ++ps)
-                    for (long long T = 0; T <= c + 2; T += (c > 600 ? 7 : 1)) {
-                        const bool want = T >= c || T > ns || (ps != 0 && T >= mt);
-                        if (hy4::lend_carve_stage(T, c, ns, ps != 0, mt) != want) {
-                            std::fprintf(stderr, "lend_carve_stage(%lld, %lld, %lld, %d, %lld) != %d\n", T, c, ns, ps,
-                                         mt, (int) want);
-                            return 1;
-                        }
-                    }
+            for (long long T = 0; T <= c + 2; T += (c > 600 ? 7 : 1)) {
+                const bool want = T >= c || T > ns;
+                if (hy4::lend_carve_stage(T, c, ns) != want) {
+                    std::fprintf(stderr, "lend_carve_stage(%lld, %lld, %lld) != %d\n", T, c, ns, (int) want);
+                    return 1;
+                }
+            }
     return 0;
 }
 

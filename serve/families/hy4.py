@@ -50,7 +50,7 @@ HOST_WAY = {
 REFUSED = {
     "--profile": "the model host reads no Hy4 expert profile yet",
     "--profile-out": "the host does not save an expert profile",
-    "--gpu-fetch": "the model host runs the engine's GPU fetch off",
+    "--gpu-fetch": "the engine's GPU fetch is gone: the CPU lane runs the experts VRAM does not hold",
     "--main-gpu": "tensor parallel's main card is not on the model host (it runs Hy4 on one card)",
     "--layer-split": "a hand layer split is not on the model host (its split is the family's even one)",
     "--snap-every": "the host keeps its own conversation store; the engine's restore points are not read",
