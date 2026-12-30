@@ -98,6 +98,14 @@ void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_
 /// The lane's rows of this visit into y (none: nothing waited for); a lane silent for 20 s sets ls->err and goes on.
 void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStream_t s);
 
+/// The joined step's lane (ik2-lane-145): one row's picks the dynamic cache does not hold (off_cache_plan's cls 1)
+/// posted to the lane - a LaneJob (their e / sg / su, the row's x [C] at kLaneJobX) and the ls for off_lane_wait's
+/// copy - while the cache's own plan and the fetch list stand untouched (an expert the lane computes is still
+/// fetched for the next steps; the card's hits run as the one-token path's lane parity does, off_gate_up_x /
+/// off_down_x over the cls).  A row without misses posts nothing (ls->n 0: the wait returns at once).  One warp.
+void off_lane_post(const int* top, int K, const float* sg, const float* su, const float* x, int C, int layer,
+                   OffCount* cnt, LaneJob* job, LaneState* ls, const int* cls, cudaStream_t s);
+
 /// The misses of one visit (blob[i] null: not in the tier) into staging: a slot holding the expert already (tag) is
 /// reused, else the clock's next slot that the visit does not use is taken and the expert listed for the copy.
 /// host: the layer's pinned experts as the device sees them (expert e at host + e * hstride), key0 = layer * E.

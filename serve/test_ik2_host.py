@@ -254,6 +254,39 @@ class Ik2Host(unittest.TestCase):
             self.assertEqual(out["env"]["SAGUARO_IK2_KV"], "fp8")               # (the family's own reads go along)
             self.assertEqual(out["env"]["SAGUARO_IK2_ROOM_MB"], "1024")
 
+    def test_the_cpu_lane_goes_as_the_engine_reads_it(self):
+        # (ik2-lane-145 step 2: the CPU lane's settings are translated, not refused - they ride in the config's "env"
+        #  to the engine with their old meaning (the hosted load's lane_init reads them as saguaro-ik2 does).  The
+        #  lane's width is SAGUARO_IK2_LANE_THREADS' or the size trial's; --threads is the old engine's pinned-load /
+        #  CPU-pool count, which the host does not run, so it stays a note and is never the lane's width.  The
+        #  CPU-only decode path and the two-GPU modes stay refused by name.)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d)
+            env = {"SAGUARO_IK2_LANE": "1", "SAGUARO_IK2_LANE_THREADS": "4", "SAGUARO_IK2_LANE_ROWS": "avx2",
+                   "SAGUARO_IK2_LANE_NUMA": "1", "SAGUARO_IK2_LANE_TUNE": "1"}
+            out = self.convert({**cfg, "env": env}, ARGS)
+            for k, v in env.items():
+                self.assertEqual(out["env"][k], v, k)                           # (each goes as it is)
+            self.assertTrue(any("CPU lane" in n for n in out["host_notes"]))
+            # (the width names itself, 0 included - the lane's smallest size)
+            out = self.convert({**cfg, "env": {"SAGUARO_IK2_LANE_THREADS": "0"}}, ARGS)
+            self.assertEqual(out["env"]["SAGUARO_IK2_LANE_THREADS"], "0")
+            self.assertTrue(any("CPU lane" in n for n in out["host_notes"]))
+            # (--threads: a HOST_WAY note (ARGS carries --threads 8), never silently dropped, never the lane's width)
+            out = self.convert(cfg, ARGS)
+            self.assertTrue(any("--threads" in n for n in out["host_notes"]))
+            self.assertNotIn("SAGUARO_IK2_LANE_THREADS", out["env"])
+            # (ik2-lane-145 step 5: --threads 0 is the same note - the host's lane sizes itself whatever --threads
+            #  says, 0 included (the lane's smallest width is the trial's to give, never this flag's), so it stays a
+            #  note and never becomes the lane's width)
+            out = self.convert(cfg, ARGS[:8] + ["--threads", "0"] + ARGS[10:])
+            self.assertTrue(any("--threads" in n for n in out["host_notes"]))
+            self.assertNotIn("SAGUARO_IK2_LANE_THREADS", out["env"])
+            # (the CPU-only decode path and the two-GPU modes are still refused by name)
+            for k in ("SAGUARO_IK2_CPU", "SAGUARO_IK2_EP", "SAGUARO_IK2_TP"):
+                with self.assertRaisesRegex(ValueError, k):
+                    self.convert({**cfg, "env": {k: "1"}}, ARGS)
+
     def test_the_server_wires_it(self):
         self.assertIn("ik2_host", server.main.__code__.co_names)               # (the start's branch is there)
         self.assertEqual(server.HOST_DEFAULTS_KEY.get("ik2"), "ik2")           # (its sampling defaults are the model's)

@@ -442,6 +442,8 @@ NONREADS = {
     # knob is read at its point of use (the cites below); the tuple rows are the name table
     ("serve/server.py", "SAGUARO_DS4_KEEP_THINKING"):
         "SERVER_ENV's tuple member (:11277); the read is serve/frontend.py:362",
+    ("serve/families/ik2.py", "SAGUARO_IK2_LANE_THREADS"):
+        "HOST_WAY's words for --threads; the read is src/ik2/ik2_main.cu's, LANE_ENV hands it on",
     ("serve/server.py", "SAGUARO_LATE_CLOSE"):
         "SERVER_ENV's tuple member (:11280); the read is server.py:1015",
     ("serve/server.py", "SAGUARO_UPDATE_CHECK"):

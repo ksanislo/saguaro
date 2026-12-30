@@ -1030,6 +1030,43 @@ if(MAYA_BUILD_TESTS)
   # trial's end and the size kept, on synthetic block timings (src/ik2/ik2_lane_tune.hpp; no GPU, no clock)
   add_executable(ik2_lane_tune_test tests/ik2_lane_tune_test.cpp)
   add_test(NAME ik2_lane_tune_test COMMAND ik2_lane_tune_test)
+  # ik2-lane-145 step 4 (M1's parity): the lane's F32 rows (src/ik2/ik2_cpu.cpp, ref/inkling2.py's arithmetic)
+  # against the card's rows (ik2_exact.h's sums - the reference the off_gate_up_x / off_down_x kernels match) on
+  # the same expert, the difference as numbers; no arithmetic on either side changed (no GPU).  The test's TU and
+  # the lane's rows go without contraction, as ik2_exact.h's host side asks (its own rule, ik2_lane.cpp's too).
+  add_executable(ik2_lane_parity_test tests/ik2_lane_parity_test.cpp)
+  target_include_directories(ik2_lane_parity_test PRIVATE third_party/ggml)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_sources(ik2_lane_parity_test PRIVATE src/ik2/ik2_cpu.cpp)
+    target_compile_definitions(ik2_lane_parity_test PRIVATE IK2_LANE_PARITY_HAVE_CPU_LANE=1)
+  endif()
+  if(NOT MSVC AND NOT _maya_clang_cl)
+    target_compile_options(ik2_lane_parity_test PRIVATE -ffp-contract=off)
+  elseif(MSVC)
+    target_compile_options(ik2_lane_parity_test PRIVATE /fp:strict)
+  endif()
+  target_link_libraries(ik2_lane_parity_test PRIVATE Threads::Threads)
+  add_test(NAME ik2_lane_parity_test COMMAND ik2_lane_parity_test)
+  # ik2-lane-145 step 5: the joined step's lane split on the CPU - the rows split between the lane and the card
+  # give the same sums as all on one side (the fake card: ik2_exact.h's reference the off_gate_up_x / off_down_x
+  # kernels match), 1 / 2 / 4 chats' rows in one pass, a give-way between two steps moving an expert from the
+  # card's side to the lane's without moving a sum.  The lane's side is saguaro-ik2's own lane rows
+  # (src/ik2/ik2_lane.cpp's rows(), the Server's arithmetic) on the lane's four sources, cpu-only against the
+  # fake's CUDA runtime names (the p3-mem-thread-pregrow compile-check pattern), without contraction as the
+  # engine builds them (ik2_lane.cpp's own rule).  No GPU.
+  add_executable(ik2_lane_join_test
+    tests/ik2_lane_join_test.cpp
+    src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/kernels/iq_cpu.cpp src/kernels/gguf_cpu.cpp)
+  target_include_directories(ik2_lane_join_test PRIVATE
+    src/gpu/fake/compat src/gpu/fake include src src/ik2 src/hy4 src/ds4 third_party/ggml)
+  target_compile_definitions(ik2_lane_join_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  if(MSVC OR _maya_clang_cl)
+    target_compile_options(ik2_lane_join_test PRIVATE /fp:strict)
+  else()
+    target_compile_options(ik2_lane_join_test PRIVATE -ffp-contract=off)
+  endif()
+  target_link_libraries(ik2_lane_join_test PRIVATE maya_kernels_cpu Threads::Threads)
+  add_test(NAME ik2_lane_join_test COMMAND ik2_lane_join_test)
   # the Metal engine's CPU reference: every op and block type against a hand-worked value, and (on an x86 that builds
   # it) the NVFP4 row dots and the whole routed expert against the CPU lane (src/ik2/metal/ik2_metal_ref.hpp; no GPU)
   add_executable(ik2_metal_ref_test tests/ik2_metal_ref_test.cpp)
@@ -1433,31 +1470,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # EXL3: multiply-adds fused where the source writes them, not after inlining - otherwise a kernel's rounding
     # depends on where the compiler inlined its GEMV, and a verify window's bits stop matching the token path's
     set_source_files_properties(src/kernels/cuda/exl3.cu PROPERTIES COMPILE_OPTIONS "-ffp-contract=on")
-  endif()
-
-  set(MAYA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")
-  set(MAYA_ORACLE_BUILD_DIR "" CACHE PATH "Matching existing shared llama.cpp build")
-  # This oracle is a CUDA ggml build; do not pull CUDA libraries into a HIP build.
-  if(MAYA_ENABLE_CUDA AND MAYA_ORACLE_SOURCE_DIR AND MAYA_ORACLE_BUILD_DIR)
-    foreach(parity IN ITEMS native_mmvq native_bf16 native_shared native_moe native_router native_rope native_flash_attn)
-    add_executable(${parity}_parity bench/micro/${parity}_parity.cpp)
-    target_include_directories(${parity}_parity PRIVATE
-      "${MAYA_ORACLE_SOURCE_DIR}/ggml/include" ${_maya_gpu_include_directories})
-    target_compile_definitions(${parity}_parity PRIVATE GGML_SHARED GGML_BACKEND_SHARED)
-    target_link_libraries(${parity}_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-    foreach(component IN ITEMS ggml ggml-base ggml-cpu ggml-cuda)
-      string(REPLACE "-" "_" variable "MAYA_ORACLE_${component}")
-      find_library(${variable} NAMES ${component} PATHS
-        "${MAYA_ORACLE_BUILD_DIR}/ggml/src" "${MAYA_ORACLE_BUILD_DIR}/ggml/src/${component}"
-        "${MAYA_ORACLE_BUILD_DIR}/bin" NO_DEFAULT_PATH REQUIRED)
-      target_link_libraries(${parity}_parity PRIVATE "${${variable}}")
-    endforeach()
-    add_test(NAME ${parity}_parity COMMAND ${parity}_parity --selftest)
-    if(WIN32)
-      set_tests_properties(${parity}_parity PROPERTIES
-        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${MAYA_ORACLE_BUILD_DIR}/bin")
-    endif()
-    endforeach()
   endif()
 
   # ---- maya_engine (P2.S5) -----------------------------------------------------

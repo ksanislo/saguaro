@@ -35,7 +35,14 @@ _carries: dict = {}
 # the host does these in its own way: option -> what stands there instead (a note at the start, never a silent drop)
 HOST_WAY = {
     "--serve": "the host serves", "--serve-ik2": "the host serves",
-    "--threads": "the host's path has no CPU lane yet - its threads do nothing there",
+    # (ik2-lane-145 step 2: the host runs the CPU lane now, but it sizes itself - the load's timing and the decode's
+    #  size trial (SAGUARO_IK2_LANE_TUNE) - the way saguaro-ik2 does, its speed being the mark.  The engine's --threads
+    #  sized its own pinned expert load and its SAGUARO_IK2_CPU pool (src/ik2/ik2_main.cu:14250, :12938), neither of
+    #  which the host runs (the family loads the experts, the CPU-only path is refused); naming it as the lane's width
+    #  would fix that width and drop the trial.  A fixed width is SAGUARO_IK2_LANE_THREADS', which goes as it is.)
+    "--threads": "the host's CPU lane sizes itself (the load's timing, the decode's size trial); --threads was the "
+                 "engine's own pinned-load / CPU-pool count, which the host does not run - a fixed lane width is "
+                 "SAGUARO_IK2_LANE_THREADS'",
     "--cache-gb": "the host's plan sizes the expert cache (ik2_spec.hpp's placement)",
     "--eos": "the tokenizer's", "--image-token": "the tokenizer's", "--user-token": "the tokenizer's",
     "--kv-streaming": "the model host slides its own K/V window - the family's kv_global is the host's windowed part "
@@ -54,11 +61,19 @@ IGNORED_ENV = frozenset("SAGUARO_IK2_" + k for k in """SLOT_DAYS SLOT_GB SLOT_MI
  DRAFT_SNAP DRAFT_SNAP_RINGS DRAFT_START DRAFT_TIE DRAFT_TOKENS DRAFT_TRUST DRAFT_WIDTH
  KV_START LOOKUP LOOKUP_MATCH LOOKUP_WIDTH SNAP_MSG SNAP SNAPSHOT_COPY_THREADS""".split())
 
-# answers or the layout would come out different without them: refused, never dropped (the older two-GPU modes and
-# the CPU lane are outside what the host runs - docs/design/IK2-ON-HOST.md's "What is refused, by name")
-REFUSED_ENV = ("SAGUARO_IK2_EP", "SAGUARO_IK2_TP", "SAGUARO_IK2_CPU",
-               "SAGUARO_IK2_LANE", "SAGUARO_IK2_LANE_THREADS", "SAGUARO_IK2_LANE_ROWS", "SAGUARO_IK2_LANE_NUMA",
-               "SAGUARO_IK2_LANE_TUNE")
+# answers or the layout would come out different without them: refused, never dropped (the two-GPU modes are unit 6's,
+# and the CPU-only decode path is no card's - both outside what the host runs, docs/design/IK2-ON-HOST.md's "What is
+# refused, by name").  The CPU lane's own settings are NOT here since ik2-lane-145: the host runs the lane (LANE_ENV
+# below), so they go to the engine as they are - their old meaning - instead of being refused.
+REFUSED_ENV = ("SAGUARO_IK2_EP", "SAGUARO_IK2_TP", "SAGUARO_IK2_CPU")
+
+# (ik2-lane-145 step 2: the CPU lane's settings, translated with their old meaning - the engine reads them at its load
+# (src/ik2/ik2_main.cu's lane_init and its SAGUARO_IK2_LANE* getenvs) exactly as it reads them in saguaro-ik2.  They
+# ride in the config's "env" to the host process (serve/server.py's child_env), so the hosted load sees them.  The
+# lane's width is SAGUARO_IK2_LANE_THREADS' (unset: the load's timing and the decode's size trial choose it, the way
+# saguaro-ik2 does); --threads is not it (HOST_WAY above).)
+LANE_ENV = ("SAGUARO_IK2_LANE", "SAGUARO_IK2_LANE_THREADS", "SAGUARO_IK2_LANE_ROWS", "SAGUARO_IK2_LANE_NUMA",
+            "SAGUARO_IK2_LANE_TUNE")
 
 KV_OK = ("", "f16", "fp16", "fp8", "e4m3")     # models/ik2/ik2_spec.hpp's kv_value_bytes: q4 is not on the host
 
@@ -202,6 +217,13 @@ def to_host(cfg: dict, args: list) -> dict:
                          "runs tensor parallel (the engine refuses --tp with --kv-streaming on); start with "
                          + SWITCH + "=0")
     notes = [f"{k}: {HOST_WAY[k]}" for k in sorted(opts) if k in HOST_WAY]
+    # (ik2-lane-145 step 2: the CPU lane's settings go to the engine as they are (LANE_ENV's comment) - one note at
+    #  the start naming the ones set, so a config that turns the lane on says so, never a silent pass-through)
+    lane_set = [k for k in LANE_ENV if var(k) != ""]
+    if lane_set:
+        notes.append("the CPU lane: " + ", ".join(sorted(lane_set)) + " go to the engine as they are - the host runs "
+                     "the lane (ik2-lane-145), its rows joining the shared step; its width is SAGUARO_IK2_LANE_THREADS' "
+                     "or the size trial's, not --threads'")
     # (ik2-pictures-144 item 3: pictures - the config's "vision" entry becomes the host's tower, as QFN's does
     # (serve/qfn_host.py:319): mmproj + vision_exe are the host's --mmproj / --vision-exe (app/model_host/
     # host_main.cpp:847-851), the family's declaration carries the vision fact (models/ik2/ik2_spec.hpp's

@@ -5792,7 +5792,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
         if (g_off) {   // (the offload path: the picks the tier does not hold copied into staging, their slots filled)
             const auto& st = g_offs.stage[g_offs.pool[l]];
-            if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
+            if (g_lane && !g_off_dynamic) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside
+                //  the fetch - the staging tier's lane, saguaro-ik2's own.  The host's lane (g_off_dynamic) is the
+                //  dynamic cache's misses in the joined step's lane branch (par_step, ik2-lane-145): no second,
+                //  fixed tier beside the cache.)
                 k::off_lane_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.stride[0], st, g_offs.fl, g_offs.cnt,
                                  g_offs.heat, g_offs.cost, g_offs.fmt[l], W.xq, C, W.sg, W.su, l, g_offs.job_d,
                                  g_offs.ls, g_offs.cls, g_s, g_two.on);
@@ -9306,13 +9309,46 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                 k::moe_combine_conv(W.y32, W.inv + o, W.wt + o, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
                                     W.r + (size_t) t * C, W.h + (size_t) t * C, g_s);
             };
-            for (int r0 = 0; r0 < T; r0 += rows_per) {
-                const int r1 = std::min(T, r0 + rows_per);
-                const int a = r0 * c.K, b = r1 * c.K;
-                k::off_cache_plan(W.blob + a, rtop + a, b - a, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl,
-                                  g_offs.cnt, g_offs.heat, nullptr, g_s);
-                k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
-                for (int t = r0; t < r1; ++t) join_row(t);
+            if (g_lane) {   // (ik2-lane-145: the lane's rows in the joined step - the misses the dynamic cache does
+                //  not hold when the step needs them (off_cache_plan's cls 1) on the CPU lane (saguaro-ik2's own F32
+                //  rows, the Server's), the card's hits in ik2_exact.h's sums (off_gate_up_x / off_down_x over the
+                //  cls) as the one-token path's lane parity runs them, the lane's rows into y (off_lane_wait), the
+                //  combine as always.  The cache's plan and the fetch stand untouched - an expert the lane computes
+                //  is still fetched for the next steps.  One row's misses are one job: posted before the round's
+                //  copies (the lane runs beside them), the card's hits after, then the row's wait and combine; the
+                //  next row's job is posted once this row's has been waited for (the mailbox holds one job).)
+                for (int r0 = 0; r0 < T; r0 += rows_per) {
+                    const int r1 = std::min(T, r0 + rows_per);
+                    const int a = r0 * c.K, b = r1 * c.K;
+                    k::off_cache_plan(W.blob + a, rtop + a, b - a, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl,
+                                      g_offs.cnt, g_offs.heat, g_offs.cls_dyn, g_s);
+                    k::off_lane_post(rtop + a, c.K, W.sg + a, W.su + a, W.xq + (size_t) r0 * C, C, l, g_offs.cnt,
+                                     g_offs.job_d, g_offs.ls, g_offs.cls_dyn, g_s);
+                    k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+                    for (int t = r0; t < r1; ++t) {
+                        const size_t o = (size_t) t * c.K;
+                        const int* cl = g_offs.cls_dyn + (t - r0) * c.K;
+                        k::off_gate_up_x(W.blob + o, cl, c.K, Ly.ty[0], Ly.eb[0], W.xq + (size_t) t * C, C, c.F,
+                                         W.sg + o, W.su + o, c.gate_cap, c.up_cap, g_offs.hx, g_s);
+                        k::off_down_x(W.blob + o, cl, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], g_offs.hx, C, c.F, W.y32, g_s);
+                        k::off_lane_wait(g_offs.ls, g_offs.done_d, C, W.y32, g_s);
+                        k::moe_combine_conv(W.y32, W.inv + o, W.wt + o, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
+                                            W.r + (size_t) t * C, W.h + (size_t) t * C, g_s);
+                        if (t + 1 < r1)
+                            k::off_lane_post(rtop + o + c.K, c.K, W.sg + o + c.K, W.su + o + c.K,
+                                             W.xq + (size_t) (t + 1) * C, C, l, g_offs.cnt, g_offs.job_d, g_offs.ls,
+                                             cl + c.K, g_s);
+                    }
+                }
+            } else {
+                for (int r0 = 0; r0 < T; r0 += rows_per) {
+                    const int r1 = std::min(T, r0 + rows_per);
+                    const int a = r0 * c.K, b = r1 * c.K;
+                    k::off_cache_plan(W.blob + a, rtop + a, b - a, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl,
+                                      g_offs.cnt, g_offs.heat, nullptr, g_s);
+                    k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+                    for (int t = r0; t < r1; ++t) join_row(t);
+                }
             }
         } else {
             int* rtop = W.route_d;
@@ -15432,10 +15468,23 @@ int main(int argc, char** argv) {
 #else
         const char* lane_def = "auto";
 #endif
-        const std::string lw = g_two.want || g_kv_streaming ? "0" : le && *le ? le : lane_def;
-        if (lw != "0" && !g_off_dynamic) {
+        const std::string lw = g_two.want || g_kv_streaming
+                                   ? "0"
+                                   : le && *le ? (g_off_dynamic && std::string(le) != "0" ? "1" : le)
+                                               : (g_off_dynamic ? "0" : lane_def);
+        // (ik2-lane-145: the host's lane - the experts-in-RAM load (g_off_dynamic) initialises the lane too, off by
+        //  default until a card run shows the gain: SAGUARO_IK2_LANE naming it (any value but 0) asks for it, and on
+        //  the host the ask is the lane on - the joined step's lane takes every miss the dynamic cache does not hold
+        //  (no cost split to weigh there, so "auto" has nothing to decide).  saguaro-ik2's own modes are unchanged.)
+        if (lw != "0") {
             g_lane = lane_init(M, lw, getenv("SAGUARO_IK2_LANE_THREADS") ? std::atoi(getenv("SAGUARO_IK2_LANE_THREADS")) : -1);
             if (!g_lane) maya::platform::protocol_printf("lane parity: off - an expert format the exact lane does not have\n");
+#ifdef SAGUARO_IK2_HOSTED
+            else if (g_off_dynamic)
+                maya::platform::protocol_printf(
+                        "NOTE the host's CPU lane: the joined step's misses the dynamic cache does not hold go to it "
+                        "(SAGUARO_IK2_LANE=0: off, the card fetches and computes them)\n");
+#endif
         }
         g_split_lane_auto = g_two.want && g_lane && lw == "auto";   // (the split: decided by its own timings, below)
 #if !defined(MAYA_USE_HIP) && !defined(_WIN32)
@@ -19018,8 +19067,11 @@ void hosted_run(Model& M, HostedCall& c) {
     //  bound is the plan's own: par_join_rows_per_round > 0, a round's picks never past the fetch list's
     //  kOffMaxK.  One row alone keeps its path and speed (rows.size() > 1 above); the switch off, the rows run
     //  one after another as before.)
+    // (ik2-lane-145: the join admits the lane's rows too - SAGUARO_IK2_LANE's ask on the host initialises the lane
+    //  under g_off_dynamic (the load), and par_step's lane branch runs the dynamic cache's misses on it; the !g_lane
+    //  that kept every lane start off the join is gone with it.)
     if (one && !g_fast)
-        one = g_host_join && g_off_dynamic && !g_lane &&
+        one = g_host_join && g_off_dynamic &&
               ik2plan::par_join_rows_per_round((int) c.rows.size(), M.c.K, k::kOffMaxK) > 0;
     static_assert(kParMax == ik2::host::kMaxRows);
     if (one) return hosted_par(M, c);
