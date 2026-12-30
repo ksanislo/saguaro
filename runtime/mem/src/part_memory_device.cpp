@@ -69,6 +69,7 @@ public:
     }
 
     void* alloc(int dev, size_t bytes) override {
+        retry_refused();
         if (dev < 0) return std::calloc(bytes ? bytes : 1, 1);
         if (cudaSetDevice(dev) != cudaSuccess) return nullptr;
         void* p = nullptr;
@@ -81,6 +82,7 @@ public:
     }
     void release(void* p, int dev) override {
         if (p == nullptr) return;
+        retry_refused();
         if (dev < 0) {
             std::free(p);
             return;
@@ -89,15 +91,19 @@ public:
         be_->free_device(p);
     }
     void* alloc_pinned(size_t bytes) override {
+        retry_refused();
         void* p = nullptr;
         if (be_->alloc_host(bytes ? bytes : 1, true, &p) != BackendError::ok || p == nullptr) return nullptr;
         std::memset(p, 0, bytes ? bytes : 1);
         return p;
     }
     void release_pinned(void* p) override {
-        if (p != nullptr) be_->free_host(p);
+        if (p == nullptr) return;
+        retry_refused();
+        be_->free_host(p);
     }
     void* range_open(int dev, int64_t runs, size_t stride) override {
+        retry_refused();
         Range r;
         r.dev = dev;
         r.runs = runs;
@@ -146,6 +152,7 @@ public:
         return it == ranges_.end() ? 0 : (size_t) std::count(it->second.held.begin(), it->second.held.end(), (char) 1) * it->second.gran;
     }
     bool range_fit(void* p, size_t want) override {
+        retry_refused();
         const auto it = ranges_.find(p);
         if (it == ranges_.end()) return false;
         Range& r = it->second;
@@ -368,6 +375,30 @@ private:
     void refuse(void* p, size_t bytes, bool unreg, bool discard) {
         refused_.push_back({p, bytes, unreg, discard});
         refused_giveback_bytes().fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    // A refused give-back lands at the next seat call (hip_chat_ram-145 step 3): the driver's refusal is a
+    // refusal of the moment, and the bytes are held until it lands - the ledger names them while it stands.
+    // A retry still refused says nothing new: the first line named it, and the figure stands until it lands.
+    void retry_refused() {
+        for (auto it = refused_.begin(); it != refused_.end();) {
+            Refused& q = *it;
+            bool landed = true;
+            if (q.unreg && be_->unregister_host(q.p) != BackendError::ok) landed = false;
+            if (landed && q.discard) {
+#if defined(__linux__)
+                if (madvise(q.p, q.bytes, MADV_DONTNEED) != 0) landed = false;
+#else
+                q.discard = false;   // (no madvise here: the piece's pages go with its unmap)
+#endif
+            }
+            if (!landed) {
+                ++it;
+                continue;
+            }
+            refused_giveback_bytes().fetch_sub(q.bytes, std::memory_order_relaxed);
+            it = refused_.erase(it);
+        }
     }
 
     Backend* be_;
