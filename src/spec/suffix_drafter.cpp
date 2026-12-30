@@ -35,6 +35,7 @@ void SuffixDrafter::reset() {
     filled_ = 0;
     filled_long_ = 0;
     last_match_ = 0;
+    cursor_ = -1;
 }
 
 void SuffixDrafter::sync(const int32_t* tokens, size_t n) {
@@ -107,6 +108,12 @@ void SuffixDrafter::grow() {
     }
 }
 
+void SuffixDrafter::reserve(size_t tokens) {
+    // (the engine's caller-sized seat: grow both tables toward what the history will need, never past the ceiling -
+    // grow() replays the history, so the slots keep the same contents at the new size)
+    while (table_.size() < tokens * 2 && table_.size() < cap_) grow();
+}
+
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
@@ -159,6 +166,13 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
                             find_slot(table_, key_at(cur), false)};
     size_t best_end = 0;
     int best_len = 0;
+    int best_score = 0;
+    // burst-a (qfn-drafts-145's port of the engine's): while the switch is on and the streak gate is up, a candidate
+    // the forward cursor can re-lock onto - the unchanged text past an edit, its end just past the last locked
+    // position and within kRelockWindow tokens of it - scores the bonus.  Only real matches (len >= min_match) are
+    // lifted, so a hash collision or a bigram can never win on the bonus alone.  Off (the default for every family
+    // until measured): score is len and this is exactly the comparison it was.
+    const bool relock = burst_edit_ && burst_active_;
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
         for (int w = 0; w < s->n; ++w) {
@@ -166,14 +180,30 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
             if (p >= cur) continue;                             // the current suffix itself
             int len = 0;
             while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+            int score = len;
+            if (relock && len >= min_match_ && cursor_ >= 0 && (long long) p > cursor_
+                && (long long) p - cursor_ <= kRelockWindow)
+                score += kRelockBonus;
+            if (score > best_score) { best_score = score; best_len = len; best_end = p; }   // most recent first, so ties keep the newer
         }
     }
     if (best_len < min_match_) return 0;
+    if (burst_edit_) cursor_ = (long long) best_end;        // the cursor follows the lock while the switch is on
     last_match_ = best_len;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+    return k;
+}
+
+int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
+    if (n_extra <= 0) return propose(max_k, out);
+    // the index holds the history's keys only (the engine's comment, both tables here): appended without indexing,
+    // the extra tokens just form the suffix - a match may read back into them, and the slots never see them
+    const size_t n0 = hist_.size();
+    hist_.insert(hist_.end(), extra, extra + n_extra);
+    const int k = propose(max_k, out);
+    hist_.resize(n0);
     return k;
 }
 

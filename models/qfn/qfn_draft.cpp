@@ -211,7 +211,9 @@ bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
         // (a whole chunk's records now: a buffer freed beside a running window waits for it with the driver's lock held)
         if (!s.d->bind(wt, head, s.rows, err, &m->owner) || !s.d->reserve_prefill(std::max<int64_t>(narrow, o.prefill_chunk), err)) return err = who + err, false;
     }
-    if (o.suffix_draft > 0) m->text = std::make_unique<TextDrafts>((int) m->seats.size(), o.suffix_draft, std::clamp(o.spec, 2, narrow));
+    // qfn-drafts-145 (S6): the copied-text drafter is the runtime's shared one (qfn_lookup.hpp over
+    // maya::spec::SuffixDrafter); its index is sized to the load's max context - the conversation's text cannot pass it
+    if (o.suffix_draft > 0) m->text = std::make_unique<TextDrafts>((int) m->seats.size(), o.suffix_draft, std::clamp(o.spec, 2, narrow), (size_t) o.max_context);
     p_ = std::move(m);
     std::fprintf(stderr, "[host] MTP drafts: %d alone (chain probability at least %.2f), %d beside other chats while at most %d "
                          "decode; %zu drafters on card %d, %.0f MiB\n",

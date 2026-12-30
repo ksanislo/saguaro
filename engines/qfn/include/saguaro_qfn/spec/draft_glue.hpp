@@ -5,6 +5,9 @@
 // unit): the DFlash2 drafter's "could not be set up, the MTP drafts instead" note, and the --lookup-chain
 // draft-source helpers.  generate.cpp includes this and calls through; nothing here reads a device, an env or a
 // clock, so the unit test runs on the CPU alone.
+// qfn-drafts-145 (S6): df2_vram_note's implementation is models/qfn/qfn_draft_glue.cpp's now (the host's only
+// strata::spec call; spec/* stays compiled for the old program only until S10, the header stays engines/qfn's).
+// chain_tail and extra_sources_* stay in src/spec/draft_glue.cpp - the old program's lookup-chain glue.
 #pragma once
 
 #include "saguaro_qfn/spec/suffix_drafter.hpp"   // chain_tail reads the suffix drafter's history

@@ -13,7 +13,7 @@ int main() {
         for (int i = 0; i < 40; ++i) text.push_back(100 + i);
     const std::span<const int32_t> seen(text.data(), text.size() - 20);   // ... 119, and 120 comes next
 
-    saguaro::model::qfn::TextDrafts t(2, 3, 5);
+    saguaro::model::qfn::TextDrafts t(2, 3, 5, 1 << 12);   // (the index's capacity: the load's max context in production)
     check(t.most() == 4, "a window of 5 holds 4 drafts");
     auto pick = [&](int32_t first, int room, int sure = 2) {
         std::vector<int32_t> d = {first, 7, 0, 0, 0};

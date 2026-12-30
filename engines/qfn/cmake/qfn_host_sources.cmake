@@ -93,10 +93,11 @@ set(SAGUARO_QFN_SRC_ENGINE_METAL src/core/step_metal.cpp)
 # gemm.cu / kernels.cu; the Metal host archive on its own - the .cu kernels are the CUDA / HIP tree's).
 set(SAGUARO_QFN_SRC_PREFILL_HOST src/prefill/prefill.cpp)
 
-# The ngram / PLE / direct-file hosts: on CUDA / HIP they live in strata_kernels beside the .cu kernels
-# (ngram.cpp shares ple.cu's geometry constants); the Metal host archive compiles the same three.
+# The direct-file host: on CUDA / HIP it lives in strata_kernels beside the .cu kernels; the Metal host archive
+# compiles it too.  qfn-drafts-145 (S6): ngram.cpp left this list for the family seat (models/qfn/qfn_ngram.cpp,
+# SAGUARO_QFN_SRC_PROGRAM below - the host's PLE layer is the family's; ple.cu still shares the geometry
+# constants through the header), and ple_reader.cpp leaves it at S6's next step (models/qfn/qfn_ple_reader.cpp).
 set(SAGUARO_QFN_SRC_NGRAM
-  src/kernels/ngram.cpp
   src/ngram/ple_reader.cpp
   src/platform/direct_file.cpp)
 
@@ -105,12 +106,17 @@ set(SAGUARO_QFN_SRC_NGRAM
 # their archives - registry.cpp, batch_stall.cpp and session_identity.cpp are now models/qfn TUs riding
 # SAGUARO_QFN_SRC_PROGRAM below, and stage_serve.cpp (the 9-line include-only seat of the header-only StageServe /
 # StagePools templates) is gone: generate.cpp instantiates those templates itself, so no TU needed them.
+# qfn-drafts-145 (S6): df2_vram_note's implementation left draft_glue.cpp for the family seat
+# (models/qfn/qfn_draft_glue.cpp - the host's only strata::spec call, qfn_engine.cpp's --draft dflash2 failure
+# path; it rides SAGUARO_QFN_SRC_PROGRAM below).  What stays here is the old program's: the host's copied-text
+# drafter is the runtime's shared SuffixDrafter / DraftPolicy now (models/qfn/qfn_lookup.hpp), so strata_spec is
+# linked by the strata target only until S10 - no spec TU is in saguaro-model's inputs after this step.
 set(SAGUARO_QFN_SRC_SPEC
   src/spec/suffix_drafter.cpp
   src/spec/controller.cpp
   src/spec/draft_policy.cpp
   src/spec/draft_source.cpp
-  src/spec/draft_glue.cpp)      # P4 item 1: the drafting glue moved out of generate.cpp
+  src/spec/draft_glue.cpp)      # P4 item 1: the drafting glue moved out of generate.cpp (df2_vram_note's body: models/qfn)
 set(SAGUARO_QFN_SRC_SCHED src/sched/group_policy.cpp)
 # P4 item 1's nineteenth unit: the ReadPipeline's read/run - not CPU-only (it compiles under the GPU gate on
 # CUDA / HIP and under metal_compat on Metal); both backends compile it.
@@ -150,6 +156,9 @@ set(SAGUARO_QFN_SRC_PROGRAM
   ../../models/qfn/qfn_batch_stall.cpp    #   per-request Turbo; runtime/sched's host loop owns the read order)
   ../../models/qfn/qfn_session_identity.cpp # qfn-probes-145 (S5): the session identity + park preflight, from
                                              #   strata_conv (runtime/conv's Store owns the conversations, S1)
+  ../../models/qfn/qfn_ngram.cpp            # qfn-drafts-145 (S6): the PLE n-gram hash + table read, from
+  ../../models/qfn/qfn_draft_glue.cpp       #   strata_kernels / strata_spec (the host's PLE layer and its one
+                                            #   strata::spec call are the family's; the headers stay engines/qfn's)
   ../../runtime/platform/src/lock.cpp)   # p3-memory-modes (MEM-11): the platform lock library's one source
 
 # The Metal backend's own sources - no CUDA / HIP seat:

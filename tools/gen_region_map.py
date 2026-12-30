@@ -274,7 +274,8 @@ MOVED: dict[str, str] = {
     "R87": "models/qfn/qfn_engine.cpp",   # CUDA0's session
     "R89": "models/qfn/qfn_engine.cpp",   # node_of
     "R91": "models/qfn/qfn_engine.cpp",   # SAGUARO_LOOKAHEAD_K
-    "R04": "engines/qfn/src/spec/draft_glue.cpp",        # df2_vram_note (P4 spec/ move)
+    "R04": "models/qfn/qfn_draft_glue.cpp",              # df2_vram_note (P4 spec/ move; qfn-drafts-145 moved it to
+                                                         #   the family seat - the host's only strata::spec call)
     "R11": "engines/qfn/src/spec/draft_glue.cpp",        # chain_tail
     "R12": "engines/qfn/include/saguaro_qfn/turbo/registry.hpp",   # Turbo (strata::turbo)
     "R30": "engines/qfn/src/exec/split_search.cpp",        # carve_bytes (P4 exec/ move)

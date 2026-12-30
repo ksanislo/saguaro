@@ -1,4 +1,8 @@
-// src/kernels/ngram.cpp - P2.S4: the PLE n-gram hash and the IQ4_NL table read.
+// models/qfn/qfn_ngram.cpp - P2.S4: the PLE n-gram hash and the IQ4_NL table read.
+// (engines/qfn/src/kernels/ngram.cpp until qfn-drafts-145 S6: the host's PLE layer - the model's own pack read and
+// its forward's row hash - is the family's, so the TU left strata_kernels for the family seat; the header stays
+// engines/qfn's until S10 because ple.cu and the engine's core share its constants, and the strata target compiles
+// this TU through SAGUARO_QFN_SRC_PROGRAM - one copy, both backends.  A move, not a deletion.)
 //
 // See include/saguaro_qfn/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "saguaro_qfn/kernels/ngram.hpp"
