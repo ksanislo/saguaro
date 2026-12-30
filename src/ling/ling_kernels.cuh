@@ -10,6 +10,7 @@
 #include "saguaro/kernels/router_sigmoid.hpp"
 #include "saguaro/kernels/glm_kda.hpp"
 #include "saguaro/kernels/iq_kernels.hpp"
+#include "saguaro/kernels/quantize_act.hpp"
 
 namespace ling::k {
 
@@ -120,12 +121,13 @@ void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLa
 /// scratch_val / scratch_idx must hold at least 128 floats / 128 ints.
 void argmax_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, int* out_id, cudaStream_t s);
 
-/// Fused residual add + RMSNorm + Q8_0 row quantization (T >= 1, E <= 4096, E % 32 == 0).
-/// Updates x[t] += a[t] (+ b[t]) in-place, writes normalized F32 to cur_out (optional), and Q8_0 to (xq, xd).
-void add_rmsnorm_q8(float* x, const float* a, const float* w, int T, int E, float eps, float* cur_out, int8_t* xq,
-                    float* xd, cudaStream_t s);
-void add2_rmsnorm_q8(float* x, const float* a, const float* b, const float* w, int T, int E, float eps, float* cur_out,
-                     int8_t* xq, float* xd, cudaStream_t s);
+// (ling-kernels-145 step 4) The fused residual-add + RMSNorm + Q8_0 row quantization now lives in the
+// shared src/kernels/cuda/quantize_act.cu (declared in saguaro/kernels/quantize_act.hpp); the names stay
+// bound here so the engine's call sites are unchanged and call the shared kernel - the same launches, the
+// same bits.  Ling's own copies are deleted.  (The kernel's one contractible accumulation is pinned to
+// __fmaf_rn so the destination file's -ffp-contract=off cannot split the FFMA - see quantize_act.cu.)
+using maya::kernels::add_rmsnorm_q8;
+using maya::kernels::add2_rmsnorm_q8;
 
 /// Pack routing outputs (ids, w, who) into one contiguous 96-byte device struct for single D2H transfer in kCpu mode.
 struct RoutePack {

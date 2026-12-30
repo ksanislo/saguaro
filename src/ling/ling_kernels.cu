@@ -784,62 +784,6 @@ __global__ void __launch_bounds__(128)
     }
 }
 
-// ---- Fused add / add2 + RMSNorm + Q8_0 quantization (T >= 1, E <= 4096) ----
-template <int NADD>
-__global__ void __launch_bounds__(512)
-    add_rmsnorm_q8_kernel(float* __restrict__ x, const float* __restrict__ a, const float* __restrict__ b,
-                          const float* __restrict__ w, int E, float eps, float* __restrict__ cur_out,
-                          int8_t* __restrict__ xq, float* __restrict__ xd) {
-    __shared__ float s_sum[16];
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    float* xr = x + (size_t) t * E;
-    const float* ar = a + (size_t) t * E;
-    const float* br = (NADD == 2) ? (b + (size_t) t * E) : nullptr;
-    float* cr = cur_out != nullptr ? (cur_out + (size_t) t * E) : nullptr;
-    int8_t* qr = xq + (size_t) t * E;
-    float* dr = xd + (size_t) t * (E / 32);
-
-    float xv[8], wv[8];
-    float ss = 0.0f;
-    const int n_iter = (E + 511) >> 9;
-    for (int j = 0; j < n_iter; ++j) {
-        const int i = tid + j * 512;
-        if (i < E) {
-            float v = xr[i] + ar[i];
-            if constexpr (NADD == 2) v += br[i];
-            xr[i] = v;
-            xv[j] = v;
-            wv[j] = w[i];
-            ss += v * v;
-        }
-    }
-    ss = warp_sum_f(ss);
-    if (lane == 0) s_sum[warp] = ss;
-    __syncthreads();
-    if (tid < 16) {
-        float v = s_sum[tid];
-        for (int o = 8; o > 0; o >>= 1) v += lanes16_xor_f(v, o);
-        if (tid == 0) s_sum[0] = rsqrtf(v / (float) E + eps);
-    }
-    __syncthreads();
-    const float inv = s_sum[0];
-
-    for (int j = 0; j < n_iter; ++j) {
-        const int i = tid + j * 512;
-        if (i < E) {
-            const float o = xv[j] * inv * wv[j];
-            if (cr != nullptr) cr[i] = o;
-            const float am = warp_max_f(fabsf(o));
-            const float sc = am / 127.0f;
-            qr[i] = (int8_t) (am > 0.0f ? __float2int_rn(o / sc) : 0);
-            if (lane == 0) dr[i >> 5] = sc;
-        }
-    }
-}
-
 __global__ void __launch_bounds__(32)
     pack_route_cpu_kernel(const int* __restrict__ ids, const float* __restrict__ w, const int* __restrict__ who,
                           int n_used, RoutePack* __restrict__ dst) {
@@ -1822,18 +1766,6 @@ void argmax_f32(const float* logits, int n, float* scratch_val, int* scratch_idx
     constexpr int kBlocks = 128;
     argmax_stage1_kernel<<<kBlocks, 256, 0, s>>>(logits, n, scratch_val, scratch_idx);
     argmax_stage2_kernel<<<1, 128, 0, s>>>(scratch_val, scratch_idx, kBlocks, out_id);
-}
-
-void add_rmsnorm_q8(float* x, const float* a, const float* w, int T, int E, float eps, float* cur_out, int8_t* xq,
-                    float* xd, cudaStream_t s) {
-    if (T <= 0) return;
-    add_rmsnorm_q8_kernel<1><<<(unsigned) T, 512, 0, s>>>(x, a, nullptr, w, E, eps, cur_out, xq, xd);
-}
-
-void add2_rmsnorm_q8(float* x, const float* a, const float* b, const float* w, int T, int E, float eps, float* cur_out,
-                     int8_t* xq, float* xd, cudaStream_t s) {
-    if (T <= 0) return;
-    add_rmsnorm_q8_kernel<2><<<(unsigned) T, 512, 0, s>>>(x, a, b, w, E, eps, cur_out, xq, xd);
 }
 
 void pack_route_cpu(const int* ids, const float* w, const int* who, int n_used, RoutePack* dst, cudaStream_t s) {
