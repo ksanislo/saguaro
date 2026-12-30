@@ -10,8 +10,11 @@
 // phase A kills the seat's host range, so a chat's give-back never reaches unback() there: a refused
 // unregister's entry now carries the discard (the retry madvises once the unregister lands - without it the
 // pages stay resident while the figure drops), and a refused give-back whose range closes dies with the
-// unmap instead of retrying a dead pointer (review F2).  CPU only: the fake's device and pinned memory is
-// host memory underneath; no card, no engine.
+// unmap instead of retrying a dead pointer (review F2).  Phase C (review MD) adds the fake's "did nothing"
+// shape - the unregister answers success while the registration lives on (unreg_did_nothing_next): the
+// fake keeps the entry, and the seat's mincore check (review MA) lands the give-back only on pages that
+// verifiably went.  CPU only: the fake's device and pinned memory is host memory underneath; no card, no
+// engine.
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/giveback_refusals.hpp"
 #include "saguaro/mem/part_memory.hpp"
@@ -242,10 +245,51 @@ int main() {
               maya::gpu::fake::pinned_bytes());
     }
 
+    // ---- phase C (review MD): the fake's "did nothing" shape - host_unregister answers success while the
+    // registration lives on (the fake keeps the entry; its pinned figure keeps counting the bytes: the plan's
+    // explanation (b), the state the seat's mincore check (review MA) exists for).  What this phase pins:
+    // the shape exists and is observable - the call's answer says nothing true, the fake still holds the
+    // registration - and the seat's new residency check runs and does not false-positive: the fake's memory
+    // is not pinned (the registration is bookkeeping), so the seat's discard really takes the pages and the
+    // seat's criterion (the pages, not the calls' answers) lands the give-back - the test's own mincore reads
+    // the same state.  The negative half - pages still resident at the check -> refused - cannot be built on
+    // the fake: the fake's memory is real and the seat's madvise a real MADV_DONTNEED, so nothing between
+    // the madvise and the check can re-dirty the pages (the fake's code runs at unregister time, before the
+    // discard).  On a card under (b) the driver holds the pages (the registration alive), the check reads
+    // resident, and the give-back is refused and retried - that half is the manager's card run's ground (the
+    // probe's mincore at 0 s / 2 s, review MB, names it).
+    maya::gpu::fake::configure(maya::gpu::fake::Config{});
+    auto seat3 = mem::make_device_part_memory();
+    void* base3 = seat3->range_open(-1, 1, 4096);
+    CHECK(base3 != nullptr, "the host range opens");
+    if (base3 != nullptr) {
+        CHECK(seat3->range_fit(base3, 4096), "the piece backs");
+        std::memset(base3, 0x5a, 4096);   // resident: what the discard must undo
+        maya::gpu::fake::unreg_did_nothing_next(1);   // the give-back's unregister answers success, does nothing
+        bool gave_back3 = false;
+        gave_back3 = seat3->range_fit(base3, 0);
+        CHECK(gave_back3, "the give-back runs");
+        CHECK(maya::gpu::fake::pinned_bytes() == ((size_t) 2 << 20),
+              "the call answered success while the registration lives on - the fake still holds the piece's 2 MiB (%zu)",
+              maya::gpu::fake::pinned_bytes());
+#if defined(__linux__)
+        {
+            unsigned char vec = 1;
+            CHECK(::mincore(base3, 4096, &vec) == 0, "mincore reads the piece's residency");
+            CHECK((vec & 1) == 0,
+                  "the fake's memory is not pinned: the seat's discard really took - the seat's criterion is the pages");
+        }
+#endif
+        CHECK(mem::refused_giveback_bytes().load(std::memory_order_relaxed) == 0,
+              "the give-back whose pages verifiably went lands - the residency check does not false-positive (%llu)",
+              (unsigned long long) mem::refused_giveback_bytes().load(std::memory_order_relaxed));
+        seat3->range_close(base3);
+    }
+
     if (fails) {
         std::fprintf(stderr, "store_hip_ram_test: %d checks failed\n", fails);
         return 1;
     }
-    std::fprintf(stderr, "store_hip_ram_test: ok (200 chats grown, parked and left; the bytes held returned to the start; the refusal path's retry lands the discard and the closed range's refused give-back dies with its unmap)\n");
+    std::fprintf(stderr, "store_hip_ram_test: ok (200 chats grown, parked and left; the bytes held returned to the start; the refusal path's retry lands the discard and the closed range's refused give-back dies with its unmap; the did-nothing unregister's registration outlives the successful answer and the seat's residency check lands only on pages that verifiably went)\n");
     return 0;
 }

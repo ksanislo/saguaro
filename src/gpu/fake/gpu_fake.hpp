@@ -189,6 +189,12 @@ void fail_next_allocations(int n);
 /// The next `n` host_unregister calls refuse (hip_chat_ram-145: the driver's refusal a give-back meets on a
 /// real card - the seat must not lose it, and the test proves the bytes come back when it lands).
 void fail_next_unregistrations(int n);
+/// The next `n` host_unregister calls answer success while the registration lives on (hip_chat_ram-145
+/// review MD, the plan's MEASURED wanted "did nothing" shape: the driver's unregister deferred, or a
+/// neighbour piece's - the call's answer says nothing true).  The fake keeps the entry: its pinned figure
+/// keeps counting the bytes, the registration's shape a real card's explanation (b) takes.  configure()
+/// resets it with the rest of the state.
+void unreg_did_nothing_next(int n);
 /// Every allocation of at least `bytes` refuses while the rule stands (0: the rule is off).
 void fail_allocations_at_least(size_t bytes);
 /// A fake foreign process holds `bytes` of VRAM (the game-pressure case: the card is taken); free falls by it.

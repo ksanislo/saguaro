@@ -1142,6 +1142,9 @@ if(MAYA_BUILD_TESTS)
   # Phase B pins the refusal path F1 lives in on the seat's own range paths (the AMD shape kills the host
   # range): the refused unregister's entry carries the discard (the retry madvises once it lands - the
   # piece's pages go, mincore says so) and a refused give-back whose range closes dies with the unmap.
+  # Phase C adds the fake's "did nothing" shape (review MD): the unregister answers success while the
+  # registration lives on (unreg_did_nothing_next - the fake keeps the entry), and the seat's mincore
+  # check (review MA) lands the give-back only on pages that verifiably went.
   add_executable(store_hip_ram_test runtime/conv/tests/store_hip_ram_test.cpp runtime/conv/src/store.cpp
                             runtime/conv/src/session_io.cpp runtime/conv/src/session_log.cpp
                             runtime/mem/src/part_memory_device.cpp runtime/mem/src/backend_cuda.cpp)

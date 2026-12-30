@@ -65,6 +65,7 @@ struct State {
     uint64_t next_handle = 1;
     int fail_next = 0;                                // the next N allocation attempts refuse
     int fail_unreg_next = 0;                          // the next N host_unregister calls refuse (hip_chat_ram-145)
+    int unreg_noop_next = 0;                          // the next N host_unregister calls answer success while the registration lives on (review MD)
     size_t fail_min = 0;                              // every allocation of at least this refuses (0: off)
     uint64_t register_calls = 0;                      // host_register calls made (p3-host-arena's "no register on the step path")
 };
@@ -507,6 +508,15 @@ Error host_unregister(void* p) {
         set_err(kErrorMemoryAllocation);
         return kErrorMemoryAllocation;
     }
+    // (hip_chat_ram-145 review MD / the plan's "did nothing" shape): the call answers success while the
+    // registration lives on - the entry stays, the fake's pinned figure keeps counting the bytes.  A real
+    // driver's shape (b): the unregister deferred, or a neighbour piece's.  The pages' residency itself is
+    // the caller's memory's own business (the seat proves it with mincore after the give-back - review MA);
+    // the fake's half is the registration that outlives the "successful" answer.
+    if (st().unreg_noop_next > 0) {
+        --st().unreg_noop_next;
+        return kSuccess;
+    }
     auto it = st().host_allocs.find(p);
     if (it == st().host_allocs.end()) {
         set_err(kErrorInvalidValue);
@@ -642,6 +652,11 @@ void fail_next_allocations(int n) {
 void fail_next_unregistrations(int n) {
     std::lock_guard<std::mutex> g(mtx());
     st().fail_unreg_next = n;
+}
+
+void unreg_did_nothing_next(int n) {
+    std::lock_guard<std::mutex> g(mtx());
+    st().unreg_noop_next = n;
 }
 
 void fail_allocations_at_least(size_t bytes) {
