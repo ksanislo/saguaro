@@ -775,9 +775,9 @@ engines/qfn/src/program/load_helpers.cpp	SAGUARO_TRACE
 engines/qfn/src/program/overrides.cpp	SAGUARO_OVERRIDE
 engines/qfn/src/sched/group_policy.cpp	SAGUARO_BATCH_GROUPS_NV_SERIAL
 engines/qfn/src/sched/group_policy.cpp	SAGUARO_BATCH_MTP_SERIAL
-engines/qfn/src/sched/read_run.cpp	SAGUARO_BATCH_READS_CHUNK
-engines/qfn/src/sched/read_run.cpp	SAGUARO_BATCH_READS_DECODE_WINDOWS
-engines/qfn/src/sched/read_run.cpp	SAGUARO_SLOT_ADMIT_MULTI
+engines/qfn/src/sched/read_beats.cpp	SAGUARO_BATCH_READS_CHUNK
+engines/qfn/src/sched/read_beats.cpp	SAGUARO_BATCH_READS_DECODE_WINDOWS
+engines/qfn/src/sched/read_beats.cpp	SAGUARO_SLOT_ADMIT_MULTI
 engines/qfn/src/turbo/registry.cpp	SAGUARO_ROUTE_PRIOR
 engines/qfn/src/turbo/registry.cpp	SAGUARO_ROUTE_RESIDENT
 engines/qfn/strata_control/presets.py	SAGUARO_PRESET_DIR
