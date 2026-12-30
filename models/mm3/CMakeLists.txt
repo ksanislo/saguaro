@@ -20,7 +20,9 @@ if(MAYA_BUILD_TESTS)
                  ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
   target_include_directories(mm3_spec_test PRIVATE ${PROJECT_SOURCE_DIR}/src/mm3 ${PROJECT_SOURCE_DIR}/runtime/conv/include
                                              ${PROJECT_SOURCE_DIR}/runtime/sched/include)
-  target_link_libraries(mm3_spec_test PRIVATE mm3_model Threads::Threads maya_warnings)
+  # (mm3-experts-145 step 1: the give-way's test rides on the shared residency - the policy's give_up over a fake
+  #  Mover on the engine's slot tables; a CPU build has no mm3_engine, so the test links the policy directly)
+  target_link_libraries(mm3_spec_test PRIVATE mm3_model Threads::Threads maya_warnings saguaro_experts_residency)
   add_test(NAME mm3_spec_test COMMAND mm3_spec_test)
   # (mm3-stages-144 unit 6) StagesDrive over a fake pipe, on CPU: the host's lanes over the engine's pipe_tick and a
   # read beside the steps - no engine, no card (the header is plain data and std::function, so the test links neither)

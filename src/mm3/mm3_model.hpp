@@ -100,6 +100,19 @@ struct HostKv {
     int split = 0;
 };
 
+/// Why the n layers' caches cannot be a sequence's (empty: they can).  k16 / v16: a BF16 K / V cache.
+/// (Model::set_host_kv asks this first - a refusal leaves the sequence as it was.)
+inline std::string host_kv_fault(const HostKv* layers, size_t n, bool k16, bool v16) {
+    for (size_t li = 0; li < n; ++li) {
+        const HostKv& h = layers[li];
+        if (h.split > 0 && (k16 || v16 || !h.hkc || !h.hks || !h.hvc || !h.hvs))
+            return "layer " + std::to_string(li) + " has no host rows below position " + std::to_string(h.split);
+        if (h.kc == nullptr || h.vc == nullptr || h.ic == nullptr || (!k16 && h.ks == nullptr) || (!v16 && h.vs == nullptr))
+            return "layer " + std::to_string(li) + " has no memory for its caches";
+    }
+    return {};
+}
+
 struct Stats {
     double load_s = 0;
     long staged = 0;              // expert blobs copied into staging slots

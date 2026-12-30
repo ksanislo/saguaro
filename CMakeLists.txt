@@ -1927,8 +1927,10 @@ int main() {
     target_include_directories(mm3_engine PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
     target_include_directories(maya-mm3 PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
     # (the CPU lane: the shared CPU EXL3 kernels, used as they are; ggml-cpu's dots for a GGUF's experts)
+    # (mm3-experts-145 step 1: the shared residency's give-way policy and the experts tier - the engine's Mover
+    #  over the nine-piece blobs rides on experts::Residency; the family links both, as nemochonk's does)
     target_link_libraries(mm3_engine PUBLIC maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
-                                            ${_maya_gpu_blas_target})
+                                            ${_maya_gpu_blas_target} saguaro_experts_residency saguaro_experts_tier)
     target_link_libraries(maya-mm3 PRIVATE mm3_engine)
     # (ds4_iq.cu without the rest of maya-ds4: its dependent launch (src/ds4/ds4_pdl.cuh) and its AMD prompt experts'
     #  MMQ (MAYA_DS4_EXPERT_MMQ) left out - MiniMax's kernels launch as before)
