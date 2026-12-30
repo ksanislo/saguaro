@@ -1174,6 +1174,26 @@ if(MAYA_BUILD_TESTS)
   target_compile_definitions(store_stress_test PRIVATE STRESS_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/store_stress_test_files")
   add_test(NAME store_stress_test COMMAND store_stress_test)
   set_tests_properties(store_stress_test PROPERTIES TIMEOUT 120)
+  # hip_chat_ram-145 step 3: on AMD a chat that leaves RAM gives its memory back - the store over the real
+  # device seat on a fake card that behaves like HIP (a registered page's device pointer is a different
+  # address: no growth in place; the driver refuses one unregister): 200 chats grown, parked and left, and
+  # the bytes the fake holds return to the start (the one refused give-back lands at the seat's retry).
+  # Phase B pins the refusal path F1 lives in on the seat's own range paths (the AMD shape kills the host
+  # range): the refused unregister's entry carries the discard (the retry madvises once it lands - the
+  # piece's pages go, mincore says so) and a refused give-back whose range closes dies with the unmap.
+  # Phase C adds the fake's "did nothing" shape (review MD): the unregister answers success while the
+  # registration lives on (unreg_did_nothing_next - the fake keeps the entry), and the seat's mincore
+  # check (review MA) lands the give-back only on pages that verifiably went.
+  add_executable(store_hip_ram_test runtime/conv/tests/store_hip_ram_test.cpp runtime/conv/src/store.cpp
+                            runtime/conv/src/session_io.cpp runtime/conv/src/session_log.cpp
+                            runtime/mem/src/part_memory_device.cpp runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(store_hip_ram_test PRIVATE include runtime/conv/include runtime/mem/include
+    runtime/exec/include runtime/sample/include runtime/artifact/include src/gpu/fake/compat src/gpu/fake)
+  target_link_libraries(store_hip_ram_test PRIVATE maya_gpu_fake Threads::Threads)
+  target_compile_definitions(store_hip_ram_test PRIVATE
+    HIP_RAM_TEST_LOG="${CMAKE_CURRENT_BINARY_DIR}/store_hip_ram_test_stderr.log")
+  add_test(NAME store_hip_ram_test COMMAND store_hip_ram_test)
+  set_tests_properties(store_hip_ram_test PROPERTIES TIMEOUT 120)
   # PLAN-rt-experts-residency step 3: the five rules each pinned by a test - never an expert skipped
   # (no Turbo here), a step's experts never dropped while it runs, the same input gives the same
   # placement, a give-up of N bytes frees >= N or says how much it could, and the profile file formats

@@ -2,6 +2,7 @@
 // mem::Backend (MEM-1: backend_cuda.cpp holds the raw calls); the copies and the zero fill through the device
 // runtime. One source for CUDA, HIP (include/saguaro/hip_compat) and gpu::fake (src/gpu/fake/compat).
 #include "saguaro/mem/backend.hpp"
+#include "saguaro/mem/giveback_refusals.hpp"
 #include "saguaro/mem/gpu_queues.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
@@ -12,10 +13,13 @@
 
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>   // sysconf: mincore's addresses are page multiples, the page size is asked of the OS
 #endif
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +31,37 @@
 namespace saguaro::mem {
 namespace {
 
+// A refused give-back's line (hip_chat_ram-145 step 2): said once per site, then at most once a minute with
+// the bytes since - a run of refusals (a whole chat's pieces) must not drown the log, and a refusal nobody
+// hears is mortar's day of 31 GiB of "other".  QFN's trim says its refusals the same way, in one line with
+// the errno and the bytes really still held (engines/qfn/src/core/layer.cpp:1100-1143,
+// amd-host-trim-keeps-ram; the contract QFN counts a refused discard as still held:
+// engines/qfn/include/saguaro_qfn/platform/address_range.hpp:65-68).
+enum RefusalSite { kSiteUnregister, kSiteDiscard, kSiteProbe, kSiteResident, kSiteCount };
+
+void refusal_said(RefusalSite site, const char* what, uint64_t bytes, int err) {
+    struct State {
+        std::chrono::steady_clock::time_point last{};
+        uint64_t since = 0;
+        int err = 0;
+    };
+    static State st[kSiteCount];
+    State& s = st[site];
+    s.since += bytes;
+    if (err != 0) s.err = err;
+    const auto now = std::chrono::steady_clock::now();
+    if (s.last.time_since_epoch().count() != 0 && now - s.last < std::chrono::seconds(60)) return;
+    s.last = now;
+    char wb[96] = {};
+    if (s.err != 0) std::snprintf(wb, sizeof wb, " (error %d: %s)", s.err, std::strerror(s.err));
+    std::fprintf(stderr, "[mem] a give-back was refused: %s of %llu bytes%s - that much RAM is really still "
+                         "held until it lands\n",
+                 what, (unsigned long long) s.since, wb);
+    s.since = 0;
+    s.err = 0;   // (review N2: the line sums the refusals since the last one; the next line starts clean,
+                 //  not carrying this window's errno forever)
+}
+
 class DevicePartMemory final : public PartMemory {
 public:
     DevicePartMemory() : be_(make_cuda_backend()) {}
@@ -37,6 +72,7 @@ public:
     }
 
     void* alloc(int dev, size_t bytes) override {
+        retry_refused();
         if (dev < 0) return std::calloc(bytes ? bytes : 1, 1);
         if (cudaSetDevice(dev) != cudaSuccess) return nullptr;
         void* p = nullptr;
@@ -49,6 +85,7 @@ public:
     }
     void release(void* p, int dev) override {
         if (p == nullptr) return;
+        retry_refused();
         if (dev < 0) {
             std::free(p);
             return;
@@ -57,15 +94,19 @@ public:
         be_->free_device(p);
     }
     void* alloc_pinned(size_t bytes) override {
+        retry_refused();
         void* p = nullptr;
         if (be_->alloc_host(bytes ? bytes : 1, true, &p) != BackendError::ok || p == nullptr) return nullptr;
         std::memset(p, 0, bytes ? bytes : 1);
         return p;
     }
     void release_pinned(void* p) override {
-        if (p != nullptr) be_->free_host(p);
+        if (p == nullptr) return;
+        retry_refused();
+        be_->free_host(p);
     }
     void* range_open(int dev, int64_t runs, size_t stride) override {
+        retry_refused();
         Range r;
         r.dev = dev;
         r.runs = runs;
@@ -91,6 +132,7 @@ public:
             if (r.va == MAP_FAILED) return nullptr;
             r.base = (void*) (((uintptr_t) r.va + gran - 1) / gran * gran);
             if (!same_address(r.base, gran)) {
+                drop_refused_in(r.va, r.va_bytes);   // (before the unmap: the last unregister needs the pointer alive - review F2)
                 munmap(r.va, r.va_bytes);
                 return nullptr;
             }
@@ -114,6 +156,7 @@ public:
         return it == ranges_.end() ? 0 : (size_t) std::count(it->second.held.begin(), it->second.held.end(), (char) 1) * it->second.gran;
     }
     bool range_fit(void* p, size_t want) override {
+        retry_refused();
         const auto it = ranges_.find(p);
         if (it == ranges_.end()) return false;
         Range& r = it->second;
@@ -137,6 +180,7 @@ public:
         if (it == ranges_.end()) return;
         (void) range_fit(p, 0);
         Range& r = it->second;
+        drop_refused_in(r.va, r.va_bytes);   // (before the unmap: the registration dies with the pages - review F2)
         if (r.dev >= 0) (void) be_->vmm_addr_free(r.va, r.va_bytes);
 #if defined(__linux__)
         else munmap(r.va, r.va_bytes);
@@ -281,9 +325,35 @@ private:
             (void) be_->vmm_release(m.handle);
             return;
         }
-        (void) be_->unregister_host(at);
+        // (hip_chat_ram-145 step 2: the answers are checked - a refusal is said with its size, kept for the
+        // retry and counted for the ledger.  Review F1: the entry carries the discard too - the retry
+        // madvises only once the unregister lands (the pages are pinned until it lands, and a madvise over
+        // them would answer nothing true), but the discard must not be lost when the unregister does land:
+        // on the keep-open range paths the address stays for the record's next owner, and a give-back whose
+        // pages stay resident while the figure drops is this branch's own silent retention re-introduced)
+        if (be_->unregister_host(at) != BackendError::ok) {
+            refusal_said(kSiteUnregister, "the unregister of a chat's RAM piece", bytes, 0);
+            refuse(at, bytes, true, true);
+            return;
+        }
 #if defined(__linux__)
-        (void) madvise(at, bytes, MADV_DONTNEED);
+        if (madvise(at, bytes, MADV_DONTNEED) != 0) {
+            refusal_said(kSiteDiscard, "the discard of a chat's RAM piece", bytes, errno);
+            refuse(at, bytes, false, true);
+            return;
+        }
+        // (hip_chat_ram-145 review MA / the plan's explanation (b)): a "successful" unregister whose
+        // registration lives on (deferred, or a neighbour piece's) leaves the pages resident - the driver
+        // holds them - and a give-back the code believes landed is mortar's silent retention through the
+        // other explanation: the rc's said success, the retry list never sees it, the figure drops and the
+        // bytes stay held.  The pages are checked while the pointer is still mapped: still resident ->
+        // refused too, and the retry re-attempts both the unregister and the discard (the entry carries
+        // both, as the refused unregister's does - review F1).
+        if (pages_resident(at, bytes)) {
+            refusal_said(kSiteResident, "the unregister that answered success with the pages still resident",
+                         bytes, 0);
+            refuse(at, bytes, true, true);
+        }
 #endif
     }
     static bool pin(void* p, size_t bytes) {
@@ -299,11 +369,133 @@ private:
             if (pin(p, bytes)) {
                 same_ = cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess && d == p ? 1 : 0;
                 (void) cudaGetLastError();
-                (void) be_->unregister_host(p);
+                // (hip_chat_ram-145 step 2: the probe's unregister is a give-back like any other - a refusal
+                // is said, kept for the retry and counted; the piece's address space goes with the range's
+                // munmap below, and the registration is what must land)
+                if (be_->unregister_host(p) != BackendError::ok) {
+                    refusal_said(kSiteProbe, "the unregister of the in-place probe's piece", bytes, 0);
+                    refuse(p, bytes, true, false);
+                }
             }
             if (same_ == 0) std::fprintf(stderr, "[mem] pinned memory cannot grow in place on this card: a chat's part in RAM moves as it grows\n");
         }
         return same_ == 1;
+    }
+
+    // A give-back the driver or the OS refused (hip_chat_ram-145): kept so the retry lands it (step 3) and
+    // the ledger can name it (step 2).  No lock of its own: the seat is used off the decode stream, one
+    // owner (part_memory.hpp's rule - ranges_ and same_ stand on the same one).
+    struct Refused {
+        void* p = nullptr;
+        size_t bytes = 0;
+        bool unreg = false;    // unregister_host was refused
+        bool discard = false;  // madvise(MADV_DONTNEED) was refused
+    };
+    std::vector<Refused> refused_;
+
+    void refuse(void* p, size_t bytes, bool unreg, bool discard) {
+        refused_.push_back({p, bytes, unreg, discard});
+        refused_giveback_bytes().fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    // (hip_chat_ram-145 review MA / the plan's explanation (b)): the give-back's proof that the pages really
+    // went - a few pages of the piece sampled with mincore while the pointer is still mapped (the plan's "a
+    // few pages, cheap": at most kProbePages, evenly spaced, the span's ends included - the last sample pinned
+    // to the piece's last page).  The sampling is sparse by design - 16 of up to npages pages, 512 for a 2 MiB
+    // piece at sysconf's page size - so a piece whose held pages are a sparse subset of its pages can still
+    // slip the check; the shape it is for is the plan's named (b): the registration lives on and the driver
+    // holds the piece's pages.  A page still resident after the unregister and the discard both answered
+    // success means the registration lives on - deferred, or a neighbour piece's - and the driver holds the
+    // pages (the measurement: ~40 GiB resident against 26.6 GiB of live chats, ref/mortar-mappings.txt).
+    // A range mincore cannot read is no proof of held bytes: false (the give-back lands).
+    static constexpr size_t kProbePages = 16;
+    bool pages_resident(void* p, size_t bytes) {
+#if defined(__linux__)
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        if (ps <= 0 || bytes < (size_t) ps) return false;
+        const size_t pagesz = (size_t) ps;
+        const size_t npages = bytes / pagesz;   // (the piece's whole pages: bytes is a whole multiple of gran, >= 2 MiB)
+        if (npages == 0) return false;
+        const size_t step = npages > kProbePages ? (npages - 1) / (kProbePages - 1) : 1;
+        for (size_t i = 0; i < npages; i += step) {
+            // (review NB): the piece's own i-th page - the offset was missing, so every iteration asked about
+            // the first page - and the last sample pinned to npages - 1, so the span's ends are really
+            // sampled, as the comment above claims.
+            const size_t at = (i + step >= npages) ? (npages - 1) : i;
+            unsigned char v = 0;
+            if (::mincore((char*) p + at * pagesz, pagesz, &v) != 0) return false;
+            if (v & 1) return true;
+        }
+        return false;
+#else
+        (void) p;
+        (void) bytes;
+        return false;
+#endif
+    }
+
+    // A refused give-back lands at the next seat call (hip_chat_ram-145 step 3): the driver's refusal is a
+    // refusal of the moment, and the bytes are held until it lands - the ledger names them while it stands.
+    // A retry still refused says nothing new: the first line named it, and the figure stands until it lands.
+    void retry_refused() {
+        for (auto it = refused_.begin(); it != refused_.end();) {
+            Refused& q = *it;
+            bool landed = true;
+            if (q.unreg) {
+                if (be_->unregister_host(q.p) != BackendError::ok) {
+                    landed = false;
+                } else {
+                    // (review NA): the unregister landed - from here the entry carries the discard alone, so
+                    // a refused madvise retries on its own instead of every later retry unregistering a
+                    // pointer that is no longer registered (which errors on a real driver and on the fake,
+                    // stranding the entry until the range's munmap: a transient madvise failure becoming
+                    // permanent retention, the exact failure class this branch fights).
+                    q.unreg = false;
+                }
+            }
+            if (landed && q.discard) {
+#if defined(__linux__)
+                if (madvise(q.p, q.bytes, MADV_DONTNEED) != 0) {
+                    landed = false;
+                } else if (pages_resident(q.p, q.bytes)) {
+                    // (review MA): the discard answered success but the pages are still held - the entry
+                    // stands and the bytes stay counted as refused until the pages actually go (the plan's
+                    // explanation (b): the seat keeps counting a give-back as refused until it is proven
+                    // landed, by the pages and not by the calls' answers alone).
+                    landed = false;
+                }
+#else
+                q.discard = false;   // (no madvise here: the piece's pages go with its unmap)
+#endif
+            }
+            if (!landed) {
+                ++it;
+                continue;
+            }
+            refused_giveback_bytes().fetch_sub(q.bytes, std::memory_order_relaxed);
+            it = refused_.erase(it);
+        }
+    }
+
+    // A range's unmap drops every refused give-back kept inside its span (hip_chat_ram-145 review F2): on a
+    // real driver the kernel drops the registration with the pages, so a retry against the dead pointer
+    // would fail forever - the figure inflated for the process's life, every seat call retrying a doomed
+    // unregister, and a reused address unregistering a later occupant's registration.  The pages go with
+    // the unmap: the bytes are not held, so the entry and the figure go with it.  One last unregister
+    // while the pointer is still alive gives the refusal of the moment one more chance to land.
+    void drop_refused_in(void* va, size_t bytes) {
+        const uintptr_t lo = (uintptr_t) va;
+        const uintptr_t hi = lo + bytes;
+        for (auto it = refused_.begin(); it != refused_.end();) {
+            const uintptr_t at = (uintptr_t) it->p;
+            if (at >= lo && at < hi) {
+                if (it->unreg) (void) be_->unregister_host(it->p);
+                refused_giveback_bytes().fetch_sub(it->bytes, std::memory_order_relaxed);
+                it = refused_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     Backend* be_;

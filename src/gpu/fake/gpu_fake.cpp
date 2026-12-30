@@ -64,6 +64,8 @@ struct State {
     std::unordered_map<uint64_t, Chunk> chunks;       // VMM physical chunks
     uint64_t next_handle = 1;
     int fail_next = 0;                                // the next N allocation attempts refuse
+    int fail_unreg_next = 0;                          // the next N host_unregister calls refuse (hip_chat_ram-145)
+    int unreg_noop_next = 0;                          // the next N host_unregister calls answer success while the registration lives on (review MD)
     size_t fail_min = 0;                              // every allocation of at least this refuses (0: off)
     uint64_t register_calls = 0;                      // host_register calls made (p3-host-arena's "no register on the step path")
 };
@@ -499,6 +501,22 @@ Error host_register(void* p, size_t bytes, int node) {
 
 Error host_unregister(void* p) {
     std::lock_guard<std::mutex> g(mtx());
+    // (hip_chat_ram-145: the driver's refusal - the call itself refuses, whatever the pointer; the seat keeps
+    // the give-back and tries again, and this test's 200 chats prove the bytes come back when it lands)
+    if (st().fail_unreg_next > 0) {
+        --st().fail_unreg_next;
+        set_err(kErrorMemoryAllocation);
+        return kErrorMemoryAllocation;
+    }
+    // (hip_chat_ram-145 review MD / the plan's "did nothing" shape): the call answers success while the
+    // registration lives on - the entry stays, the fake's pinned figure keeps counting the bytes.  A real
+    // driver's shape (b): the unregister deferred, or a neighbour piece's.  The pages' residency itself is
+    // the caller's memory's own business (the seat proves it with mincore after the give-back - review MA);
+    // the fake's half is the registration that outlives the "successful" answer.
+    if (st().unreg_noop_next > 0) {
+        --st().unreg_noop_next;
+        return kSuccess;
+    }
     auto it = st().host_allocs.find(p);
     if (it == st().host_allocs.end()) {
         set_err(kErrorInvalidValue);
@@ -518,6 +536,13 @@ Error host_get_device_pointer(void** dev, void* host) {
     if (dev == nullptr || host == nullptr) {
         set_err(kErrorInvalidValue);
         return kErrorInvalidValue;
+    }
+    // the AMD shape (hip_chat_ram-145): the device pointer is a DIFFERENT address - the cards' own answer the
+    // seat's same_address() probe reads as "cannot grow in place".  The offset is never dereferenced (the
+    // probe only compares); no host allocation lives near it.
+    if (st().cfg.disjoint_device_pointer) {
+        *dev = (void*) ((uintptr_t) host + (1ull << 40));
+        return kSuccess;
     }
     // the fake's host memory is the device's: the device pointer is the host address (unified, as the Mac's is)
     *dev = host;
@@ -622,6 +647,16 @@ Error launch_noop_on(Stream s, double seconds) {
 void fail_next_allocations(int n) {
     std::lock_guard<std::mutex> g(mtx());
     st().fail_next = n;
+}
+
+void fail_next_unregistrations(int n) {
+    std::lock_guard<std::mutex> g(mtx());
+    st().fail_unreg_next = n;
+}
+
+void unreg_did_nothing_next(int n) {
+    std::lock_guard<std::mutex> g(mtx());
+    st().unreg_noop_next = n;
 }
 
 void fail_allocations_at_least(size_t bytes) {

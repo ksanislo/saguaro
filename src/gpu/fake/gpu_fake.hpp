@@ -84,9 +84,14 @@ struct Config {
     // Unified-memory mode (MU-4): one pool shared by the device and the host allocations - the "as a Mac"
     // shape the L1 scenario tests run on Linux.  unified_facts carries the capacity's input; vram_bytes, the
     // per-node host caps and the TTM-style pinned limit do not bind in this mode (there is no separate host
-    // tier: D-045, SPEC LIFE-10's unified wording).
+    // tier - D-045).
     bool unified = false;
     UnifiedFacts unified_facts;
+    // The AMD shape (hip_chat_ram-145): a registered page's device pointer is a DIFFERENT address from its
+    // host's - the cards' own answer (the RX 9070 XT's cudaHostGetDevicePointer), which the seat's
+    // same_address() probe reads as "pinned memory cannot grow in place" and refuses the range.  Off by
+    // default: the fake's host memory IS the device's (unified, as the Mac's is).
+    bool disjoint_device_pointer = false;
 };
 
 /// (Re)shape the fake device and reset every counter. The first use configures the default shape.
@@ -181,6 +186,15 @@ Error launch_noop_on(Stream s, double seconds = -1.0);
 // ---- fault injection and the fake foreign process (ARCH 15's L1 list)
 /// The next `n` allocation attempts (device, VMM chunk, host, pinned) refuse.
 void fail_next_allocations(int n);
+/// The next `n` host_unregister calls refuse (hip_chat_ram-145: the driver's refusal a give-back meets on a
+/// real card - the seat must not lose it, and the test proves the bytes come back when it lands).
+void fail_next_unregistrations(int n);
+/// The next `n` host_unregister calls answer success while the registration lives on (hip_chat_ram-145
+/// review MD, the plan's MEASURED wanted "did nothing" shape: the driver's unregister deferred, or a
+/// neighbour piece's - the call's answer says nothing true).  The fake keeps the entry: its pinned figure
+/// keeps counting the bytes, the registration's shape a real card's explanation (b) takes.  configure()
+/// resets it with the rest of the state.
+void unreg_did_nothing_next(int n);
 /// Every allocation of at least `bytes` refuses while the rule stands (0: the rule is off).
 void fail_allocations_at_least(size_t bytes);
 /// A fake foreign process holds `bytes` of VRAM (the game-pressure case: the card is taken); free falls by it.
