@@ -45,6 +45,9 @@ int main(int argc, char** argv) {
 #if defined(SAGUARO_QFN_HOST_ENGINE)   // (it serves Qwen's configs)
         bad |= std::puts("saguaro-model: carries the QFN engine") < 0;
 #endif
+#if defined(SAGUARO_HOST_IK2)    // (models/ik2 over src/ik2's engine: it serves Inkling 2's configs)
+        bad |= std::puts("saguaro-model: carries the Inkling family") < 0;
+#endif
 #if defined(SAGUARO_HOST_LING)   // (models/ling over src/ling's engine: it serves Ling-3.2-air's configs)
         bad |= std::puts("saguaro-model: carries the Ling family") < 0;
 #endif

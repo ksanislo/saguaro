@@ -12,8 +12,7 @@ maps onto `SAGUARO_DS4_HOST_DRAFT` and the config's `draft` width one to one, `-
 that the host has no confidence floor to set - and the pictures are the host's now, unit 6 below: `--vision on/off`
 is a note either way, the tower standing or falling with the pack); a layout the host does not run yet falls back to
 `saguaro-ds4` with one log line. `saguaro-ds4` stays the default (`DEFAULT_HOST` in `serve/families/ds4.py`, flipped
-after the card tests below). Setup pairs the DS4 build with a `saguaro-model` that carries the family
-(`HOST_FAMILY_TARGETS` in `saguaro.py`). No card has run any of this.
+after the card tests below). Every Linux build with an NVIDIA or AMD card carries the family. No card has run any of this.
 
 ds4-joined-144's review read the four jobs together and answered with file:line, in `REPORT-ds4-joined-144.md`: the
 give-way is safe while a drafted step runs - it moves expert granules only, never a conversation's state or a draft ring
@@ -164,7 +163,7 @@ drafter is on" / "no drafter").
 Build once (the arch the box's card wants; 75 is the T4's, 61 the P40's):
 
     cmake -S . -B build-host -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc \
-          -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_HOST_DS4=ON
+          -DCMAKE_CUDA_ARCHITECTURES=75
     cmake --build build-host --target maya-ds4 saguaro-model -j6
 
 **1. The serve parity (unit 1a; one card, no drafter).** `bench/ds4_host_check.py` runs both programs over the same

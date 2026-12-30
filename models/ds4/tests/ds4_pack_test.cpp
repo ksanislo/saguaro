@@ -608,7 +608,7 @@ int main(int argc, char** argv) {
     CHECK(fam != nullptr);
     if (fam) {
         const sm::Status st = fam->factory(cfg)->bind({});
-        CHECK(!st.ok && st.message.find("SAGUARO_HOST_DS4") != std::string::npos);
+        CHECK(!st.ok && st.message.find("built without the DeepSeek-V4.1 engine") != std::string::npos);
     }
 
     // ---- the state through the host's Store

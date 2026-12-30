@@ -28,7 +28,7 @@ DEFAULT_HOST = False        # (PLAN-ports-server-144, the one constant: True ser
 PROGRAM = "saguaro-ds4"
 SHOWN = "DeepSeek-V4.1-Flash"
 FAMILY = "ds4"
-CARRIES = b"saguaro-model: carries the DeepSeek family"   # (app/model_host/main.cpp: in a build with SAGUARO_HOST_DS4=ON)
+CARRIES = b"saguaro-model: carries the DeepSeek family"   # (app/model_host/main.cpp: in every GPU build)
 WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on {PROGRAM} instead'
 
 DRAFT_WIDTH = 15             # (the host's drafting width: the verify window holds kWin = 16 tokens

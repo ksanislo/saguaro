@@ -95,8 +95,7 @@ Status Hy4Family::bind(const BindInput&) {
                             "this path does not read - leave it out");
     if (std::string why; !env_fits(x.geo.pack.g, x.cfg.max_context, x.shape, why)) return Status::fail("hy4: " + why);
 #if !defined(HY4_FAMILY_ENGINE)
-    return Status::fail("hy4: this build has no GPU engine for Hy4-Flash (a CUDA or HIP build with "
-                        "-DSAGUARO_HOST_HY4=ON)");
+    return Status::fail("hy4: this build has no GPU engine for Hy4-Flash (it needs a CUDA or a HIP build)");
 #else
     // (unit 7) the vision gate - the same one describe() declared the picture fact by (vision_in_pack +
     // vision_geometry): where the pack carries the tower and its geometry runs, the engine loads it (o.vision) and

@@ -699,7 +699,7 @@ class Steps(unittest.TestCase):
             meta = maya.compile_engine_hip(pc, root / "llama", "source-sha", target=maya.LING_TARGET)
         conf, build_cmd = steps.call_args.args[:2]
         self.assertEqual(str(root / "build-hip"), conf[conf.index("-B") + 1])      # (configured into the HIP folder)
-        self.assertIn("-DSAGUARO_HOST_LING=ON", conf)             # (the family is registered in the host it builds with)
+        self.assertIn("-DSAGUARO_QFN_HOST=ON", conf)   # (the one model host, with every family in it)
         self.assertEqual(build_cmd[build_cmd.index("--target") + 1:][:2],
                          [maya.LING_TARGET, maya.MODEL_HOST_TARGET])       # (the family's engine and the host that carries it)
         self.assertEqual([s for s in self.said if s.startswith("engine compiled:")],
@@ -712,7 +712,7 @@ class Steps(unittest.TestCase):
 
     def test_a_fresh_nvidia_setup_builds_both_programs(self):
         """(update-from-143-144 step 4: a fresh Ling setup on NVIDIA builds BOTH programs - saguaro-ling and the
-        model host that carries the family, one cmake call with -DSAGUARO_HOST_LING=ON - so the first start after
+        model host that carries the family, one cmake call - so the first start after
         the setup has the host the config is served on.  The AMD twin is test_the_amd_build_says_the_file_it_built
         above; the start/refresh path's twin is tools/test_maya_refresh_targets.py's.)"""
         root = self.root
@@ -761,7 +761,7 @@ class Steps(unittest.TestCase):
             maya.compile_engine(["75"], [0], str(nvcc), None, root / "llama", "src", target=maya.LING_TARGET)
         self.assertEqual(len(confs), 1, confs)
         self.assertEqual(confs[0][1], ["saguaro-ling", "saguaro-model"])   # (one call, both programs)
-        self.assertIn("-DSAGUARO_HOST_LING=ON", confs[0][0])               # (the host carries Ling's family)
+        self.assertIn("-DSAGUARO_QFN_HOST=ON", confs[0][0])   # (the one model host, with every family in it)
         self.assertTrue((build / "saguaro-ling").is_file())
         self.assertTrue((build / "saguaro-model").is_file())
 

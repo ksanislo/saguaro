@@ -103,11 +103,13 @@ class FakeInstall:
         def fake_steps(conf, build_cmd, env, bat, nvcc=None, clean=None):
             target = build_cmd[build_cmd.index("--target") + 1]
             built.append(target)
+            if SG.MODEL_HOST_TARGET in build_cmd:       # (every engine's build makes the one model host too)
+                (self.build / "saguaro-model").write_text("host-after")
             if target == "maya":
                 (self.build / ("saguaro-glm" + self.ext)).write_text("engine-maya-after")
             return None
 
-        fakeS = SimpleNamespace(ARM=False, ENGINE_SOURCES=("src",), source_hash=lambda *_: "new",
+        fakeS = SimpleNamespace(ARM=False, cpu_info=lambda: ("a test CPU", True, False), ENGINE_SOURCES=("src",), source_hash=lambda *_: "new",
                                 arm_cpu_arch=lambda: None)
         return [
             patch("setup.gpus", lambda: [{"index": 0, "arch": self.card}]),   # (not this machine's own cards)
@@ -121,6 +123,7 @@ class FakeInstall:
             patch.object(SG, "HY4_EXE", self.build / "saguaro-hy4"),
             patch.object(SG, "IK2_EXE", self.build / "saguaro-ik2"),
             patch.object(SG, "LING_EXE", self.build / "saguaro-ling"),
+            patch.object(SG, "MODEL_HOST_EXE", self.build / "saguaro-model"),
             patch.object(SG, "S", fakeS),
             patch.object(SG, "mem_gb", return_value=(64.0, 48.0)),
             patch.object(SG, "pick_cmake", return_value="cmake"),

@@ -65,12 +65,15 @@ class StartStampTest(unittest.TestCase):
         rec = {"format": BS.STAMP_FORMAT, "target": target, "options": options or {},
                "stamp": BS.compute_stamp(self.root, target, options or {})}
         (self.build / f"{target}.stamp").write_text(json.dumps(rec))
+        (self.build / "saguaro-model").write_text("host")      # (the one model host is made by the same build)
+        BS.write_stamp(self.build / "saguaro-model.stamp", "saguaro-model", {}, BS.compute_stamp(self.root, "saguaro-model", {}))
         return rec
 
     def _refresh(self, meta=None):
         if meta is not None:
             (self.build / "MAYA-BUILD.json").write_text(json.dumps(meta))
         with mock.patch.object(SG, "ROOT", self.root), mock.patch.object(SG, "BUILD", self.build), \
+                mock.patch.object(SG, "MODEL_HOST_EXE", self.build / "saguaro-model"), \
                 mock.patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"), \
                 mock.patch.object(SG, "version_engine_targets", return_value={self.exe.resolve(): "maya"}), \
                 mock.patch.object(SG.S, "source_hash", return_value="new"), \
@@ -141,7 +144,7 @@ class StartStampTest(unittest.TestCase):
                 mock.patch.object(SG, "read_json", return_value=None):
             self.assertIn("no build stamp", SG.refresh_engine(self.cfg))
         with mock.patch.object(SG, "engine_stamp_verdict", return_value=("unknown", "maya", None)), \
-                mock.patch.object(SG, "read_json", return_value=_meta(self.root)), \
+                mock.patch.object(SG, "read_json", return_value=_meta(self.root, targets=["maya", "saguaro-model"])), \
                 mock.patch.object(SG, "version_engine_targets", return_value={self.exe.resolve(): "maya"}), \
                 mock.patch.object(SG.S, "source_hash", return_value="new"), \
                 mock.patch.object(SG, "compile_engine") as compile_engine:

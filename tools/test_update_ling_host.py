@@ -4,7 +4,7 @@ tools/test_update_cli.py's and tools/test_update_walk.py's), with the compiler r
 real compile, no network.  What is pinned:
 
   1. the update builds saguaro-model BEFORE the restart: a Ling config's engine rebuild is one cmake call that
-     makes BOTH targets (saguaro-ling and saguaro-model, -DSAGUARO_HOST_LING=ON among them), the run itself never
+     makes BOTH targets (saguaro-ling and saguaro-model), the run itself never
      starts a server ("the server is not started - restart it in the supervisor"), so the host the new code's
      start serves the config on is built during the update, before the supervisor's restart.
   2. a Ling engine whose stamp IS the tree's still builds the host (engine_stamp_verdict's mate check): the
@@ -82,7 +82,7 @@ class LingInstall:
         self.ling.write_text("engine-ling-before")
         if with_old_host:
             # (a 1.4.3 install that also ran Qwen: saguaro-model IS there, built by 1.4.3 - it carries no Ling
-            #  family, the marker app/model_host/main.cpp prints only with -DSAGUARO_HOST_LING=ON)
+            #  family, the marker app/model_host/main.cpp prints in every GPU build)
             self.host.write_text("host-143-without-the-ling-family")
         self.cfg_path = root / "saguaro-ling-3.2-air.json"
         self.cfg_path.write_text(json.dumps({
@@ -187,7 +187,7 @@ class UpdateBuildsTheLingHost(unittest.TestCase):   #  runs on a Mac, where want
         self.assertEqual(len(inst.calls), 1, inst.calls)          # (one cmake call ...)
         conf, targets = inst.calls[0]
         self.assertEqual(targets, ["saguaro-ling", "saguaro-model"], targets)   # (... both programs)
-        self.assertIn("-DSAGUARO_HOST_LING=ON", conf)               # (the host carries Ling's family)
+        self.assertIn("-DSAGUARO_QFN_HOST=ON", conf)                # (the one model host, with every family in it)
         self.assertTrue(inst.host.is_file() and LING.carries_ling(inst.host))
         self.assertEqual(inst.ling.read_text(), "engine-ling-after")
         self.assertEqual(sorted(inst.stamp_meta()["targets"]), ["saguaro-ling", "saguaro-model"])

@@ -161,7 +161,7 @@ committed). No card has run in any of these worktrees.
 Build (one T4, sm_75; the host path, the old program and the family's card tests):
 
     cmake -S . -B build-t4 -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 \
-        -DSAGUARO_HOST_IK2=ON -DMAYA_BUILD_TESTS=ON
+        -DMAYA_BUILD_TESTS=ON
     cmake --build build-t4 -j6 --target saguaro-model saguaro-ik2 ik2_card_test ik2_kernels_test
 
 1. **The family without the host** - the greedy baseline every later step is compared with (`ik2_card_test` prints

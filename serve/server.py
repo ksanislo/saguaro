@@ -4011,7 +4011,7 @@ def ik2_lt_store(cfg: dict) -> Path | None:
 # pinned to its compiled default (the four behaviour-changing ones) or went with its feature (the DEAD names' doc
 # rows).  A config's env or the shell still carrying one is named once at load (child_env's NOTE line, the
 # legacy_env_names complaint's kind) instead of being silently ignored.
-DELETED_ENV_NAMES = {
+DELETED_ENV_NAMES = {   # (plain text only: tools/migrate_renamed_env.py reads this table without running it)
     "SAGUARO_ALLOWED_HOSTS": "nothing reads it; this server reads no \"allowed_hosts\" key either (SETTINGS.md)",
     "SAGUARO_DROP_CACHE_ON_EXIT": "nothing reads it; the start's cache hint names the drop_caches command",
     "SAGUARO_GLM_BESIDE_STREAM": "pinned to on: a prompt read beside a decode under --kv-streaming always takes "
@@ -4021,12 +4021,15 @@ DELETED_ENV_NAMES = {
     "SAGUARO_GLM_KDA_GRAPH": "pinned to the compiled default: GLM decode graphs on in CUDA builds unless "
                              "SAGUARO_GLM_DEFER_CPU is set, off in HIP builds",
     "SAGUARO_GLM_MULTI_BOUNDARY": "pinned to 32, the multi-conversation tier-boundary cadence's only value",
-    **dict.fromkeys(("SAGUARO_HY4_FETCH", "SAGUARO_HY4_FETCH_FILE", "SAGUARO_HY4_FETCH_GB",
-                     "SAGUARO_HY4_FETCH_MEASURE", "SAGUARO_HY4_FETCH_PROF"),
-                    "gone with Hy4's fetch of experts to the card: the processor computes the experts the cards do not hold"),
-    **dict.fromkeys(("SAGUARO_HY4_PSTREAM", "SAGUARO_HY4_PSTREAM_HEAD_GB",
-                     "SAGUARO_HY4_PSTREAM_MIN_T", "SAGUARO_HY4_PSTREAM_VERIFY"),
-                    "gone with Hy4's pinned copies of experts: the processor computes the experts the cards do not hold"),
+    "SAGUARO_HY4_FETCH": "gone with Hy4's fetch of experts to the card: the processor computes the experts the cards do not hold",
+    "SAGUARO_HY4_FETCH_FILE": "gone with Hy4's fetch of experts to the card: the processor computes the experts the cards do not hold",
+    "SAGUARO_HY4_FETCH_GB": "gone with Hy4's fetch of experts to the card: the processor computes the experts the cards do not hold",
+    "SAGUARO_HY4_FETCH_MEASURE": "gone with Hy4's fetch of experts to the card: the processor computes the experts the cards do not hold",
+    "SAGUARO_HY4_FETCH_PROF": "gone with Hy4's fetch of experts to the card: the processor computes the experts the cards do not hold",
+    "SAGUARO_HY4_PSTREAM": "gone with Hy4's pinned copies of experts: the processor computes the experts the cards do not hold",
+    "SAGUARO_HY4_PSTREAM_HEAD_GB": "gone with Hy4's pinned copies of experts: the processor computes the experts the cards do not hold",
+    "SAGUARO_HY4_PSTREAM_MIN_T": "gone with Hy4's pinned copies of experts: the processor computes the experts the cards do not hold",
+    "SAGUARO_HY4_PSTREAM_VERIFY": "gone with Hy4's pinned copies of experts: the processor computes the experts the cards do not hold",
     "SAGUARO_KEEP_EMPTY_TURNS": "nothing reads it; an empty completed assistant turn is dropped from the next prompt",
     "SAGUARO_LINK_PICK": "pinned to the measured pick: the pair's path - peer, the driver's copy or pinned host memory - "
                          "is still chosen at load by the arrival-time timing in runtime/exec's card copy, the driver / off "

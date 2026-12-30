@@ -744,7 +744,7 @@ class StampCoversTheTree(unittest.TestCase):
 
     def test_the_ported_families_are_the_same_everywhere(self):
         """A family on the model host is a name in the CMake list, a row in families.hpp, a name in HOST_FAMILIES and a
-        folder in the setup's list; every switch is off by default."""
+        folder in the setup's list; every build carries them all: there is no switch."""
         import re
         import setup as SU
         top = (self.REPO / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -757,7 +757,7 @@ class StampCoversTheTree(unittest.TestCase):
             self.assertIn(f"add_subdirectory(models/{f})", top)
             self.assertIn("models/" + f, BS.ENGINE_STAMP_INPUTS["saguaro-model"])
             self.assertIn("models/" + f, SU.ENGINE_SOURCES)
-        self.assertRegex(top, r'option\(SAGUARO_HOST_\$\{_F\} "[^"]*" OFF\)')
+        self.assertNotRegex(top, r"option\(SAGUARO_HOST_")
 
     def test_every_folder_qfns_cmake_reaches_outside_its_own_is_in_the_list(self):
         import re

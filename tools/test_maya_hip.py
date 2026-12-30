@@ -407,6 +407,7 @@ class HipSetupTests(unittest.TestCase):
         cfg = {"exe": str(build / "saguaro-ds4"), "backend": "hip", "gpu": [0]}
         with patch.object(maya, "EXE", build / "saguaro-glm"), patch.object(maya, "DS4_EXE", build / "saguaro-ds4"), \
                 patch.object(maya, "MM3_EXE", build / "maya-mm3"), patch.object(maya, "BUILD", build), \
+                patch.object(maya, "MODEL_HOST_EXE", build / "saguaro-model"), \
                 patch.object(maya, "STAMP", build / "MAYA-BUILD.json"), \
                 patch.object(maya.S, "source_hash", return_value="new-sha"), \
                 patch.object(maya, "hip_clang", return_value=self.rocm / "llvm/bin/clang++"), \
@@ -417,10 +418,11 @@ class HipSetupTests(unittest.TestCase):
             self.assertEqual(compile_hip.call_args.kwargs["target"], "maya-ds4")
             compile_hip.reset_mock()
             # the per-target stamp is what the next start trusts: write it (and the binary) as a build would
-            (build / "saguaro-ds4").write_text("engine")
-            (build / "maya-ds4.stamp").write_text(json.dumps(
-                {"format": maya.BS.STAMP_FORMAT, "target": "maya-ds4", "options": {},
-                 "stamp": maya.BS.compute_stamp(self.root, "maya-ds4", {})}))
+            for name, t in (("saguaro-ds4", "maya-ds4"), ("saguaro-model", "saguaro-model")):   # (one build, both programs)
+                (build / name).write_text("engine")
+                (build / f"{t}.stamp").write_text(json.dumps(
+                    {"format": maya.BS.STAMP_FORMAT, "target": t, "options": {},
+                     "stamp": maya.BS.compute_stamp(self.root, t, {})}))
             maya.refresh_engine(cfg)                    # compiled from this source already: nothing to do
             compile_hip.assert_not_called()
 

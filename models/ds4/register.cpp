@@ -21,7 +21,7 @@ public:
 
 private:
     static constexpr const char* kWhy =
-        "ds4: this saguaro-model is built without the DeepSeek-V4.1 engine (cmake -DSAGUARO_HOST_DS4=ON); "
+        "ds4: this saguaro-model is built without the DeepSeek-V4.1 engine (a build without a GPU); "
         "saguaro-ds4 serves it";
 };
 }  // namespace

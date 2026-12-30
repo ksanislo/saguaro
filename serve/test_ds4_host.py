@@ -239,7 +239,7 @@ class Ds4HostSwitch(WithFolder):
 
     def test_served_refuses_a_host_without_the_family_when_asked(self):
         """(small-fixes2-144 item 5: SAGUARO_DS4_HOST=1 where the installed saguaro-model does not carry the DS4
-        family - installs do not build it (saguaro.py's HOST_PAIRED): the start is refused here in plain words,
+        family - a build from before 1.4.5: the start is refused here in plain words,
         with the way back beside it (serve/server.py's ap.error), rather than started to fail inside the engine.)"""
         d = self.folder()
         (d / "saguaro-ds4").write_bytes(b"x")
@@ -285,8 +285,7 @@ class Ds4HostParity(unittest.TestCase):
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
 class Ds4HostWiring(unittest.TestCase):
     def test_the_server_refuses_the_start_when_the_host_lacks_the_family(self):
-        """SAGUARO_DS4_HOST=1: the toy host stands in for saguaro-model and carries no DS4 family (installs do not
-        build it: saguaro.py's HOST_PAIRED), so the start is refused before anything launches - in plain words,
+        """SAGUARO_DS4_HOST=1: the toy host stands in for saguaro-model and carries no DS4 family (as a build from before 1.4.5), so the start is refused before anything launches - in plain words,
         with the way back beside it (small-fixes2-144 item 5).  Without serve/server.py's loop this start would
         reach for the config's saguaro-ds4 instead; without the check it would launch the toy and fail inside the
         engine ("no family 'ds4' is registered")."""
