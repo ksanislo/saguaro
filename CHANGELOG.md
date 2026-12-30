@@ -285,6 +285,10 @@ Switches, all off until measured:
 - `SAGUARO_GLM_HOST_DRAFT_BATCH`: one draft call drafts every conversation of a GLM step in groups, instead of one
   conversation a step; off, the drafts run one row a step as before.
 
+Known limit, as in 1.4.3: on a machine with little free RAM, a very long chat may not come back after a restart ("no
+memory for part kv_q8"), because it needs room twice while it is read from its file. On a PC with 32 GB, a chat of
+330K tokens did not come back, one of 199K did. The file stays. A fix is planned for 1.4.5.
+
 ### Saguaro 1.4.3 (2026-12-28)
 
 - **Qwen4-35B-A3B and Qwen3.8-Flash-Next now run on Saguaro's model host** (`saguaro-model`), the program that serves
