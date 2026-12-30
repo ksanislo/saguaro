@@ -1,6 +1,8 @@
-// src/config/env.cpp - the map's M1 (config/): the read-once env helpers (R05)'s definitions, moved verbatim out of
+// models/qfn/qfn_env.cpp - the map's M1 (config/): the read-once env helpers (R05)'s definitions, moved verbatim out of
 // generate.cpp's anonymous namespace (include/saguaro_qfn/config/env.hpp declares them).  The bodies and their doc
 // comments are the moved ones; the env reads ride this .cpp (the map's C5).  CPU only: no model, no GPU.
+// qfn-probes-145 (S5): the TU left engines/qfn's strata_config archive for the family seat - the host's load reads the
+// knobs the family's own load fills; the header stays engines/qfn's (generate.cpp and the engine include it too).
 #include "saguaro_qfn/config/env.hpp"
 
 #include "saguaro_qfn/core/conversation_cache.hpp"   // strata::core::spread_max_checkpoints (session_max_ckpt_count)

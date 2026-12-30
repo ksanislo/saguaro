@@ -1,11 +1,13 @@
-// src/conv/session_identity.cpp - the session identity, the ckpt-usage counters and the park/spill preflight
+// models/qfn/qfn_session_identity.cpp - the session identity, the ckpt-usage counters and the park/spill preflight
 // (P4 item 1's fourteenth unit, PLAN-p4-unit-14; the map's R41 - conv/'s second slice, M7's): generate.cpp's main()
 // moved here (include/saguaro_qfn/conv/session_identity.hpp).  Not CPU-only: disk_checks_of's state_of reads
 // SessionState's qsa_alloc through conversation_snapshot.hpp, which reaches <cuda_runtime.h> via session.hpp (the
-// unit-12 coupling), so this TU joins the GPU gate beside strata_mem and the Metal build compiles it under
-// metal_compat (engines/qfn/metal/CMakeLists.txt's host list).  The bodies are the moved ones with the capture reads
-// going through the explicit state struct (REPORT-p4-unit-14.md lists every rewritten line); the region's one env
-// read (SAGUARO_KV_ROT, the config fingerprint's kv_rot) moved with the code, as the map's C5 rule says.
+// unit-12 coupling), so this TU joins the GPU gate and the Metal build compiles it under metal_compat.  The bodies are
+// the moved ones with the capture reads going through the explicit state struct (REPORT-p4-unit-14.md lists every
+// rewritten line); the region's one env read (SAGUARO_KV_ROT, the config fingerprint's kv_rot) moved with the code, as
+// the map's C5 rule says.  qfn-probes-145 (S5): the TU left engines/qfn's strata_conv archive for the family seat -
+// runtime/conv's Store owns the conversations (S1) and the family's own seat fills the park preflight; it now rides
+// SAGUARO_QFN_SRC_PROGRAM (the program list both backends compile), the header stays engines/qfn's.
 
 #include "saguaro_qfn/conv/session_identity.hpp"
 

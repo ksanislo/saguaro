@@ -1,8 +1,11 @@
-// src/obs/batch_stall.cpp - the batch stall report and the adaptive-tier readers (P4 item 1's ninth unit,
+// models/qfn/qfn_batch_stall.cpp - the batch stall report and the adaptive-tier readers (P4 item 1's ninth unit,
 // PLAN-p4-unit-9; the map's R08 + R21's obs half): generate.cpp's anonymous-namespace region moved here
 // (include/saguaro_qfn/obs/batch_stall.hpp).  Host only: no model, no GPU, no device call - the clock reads, the env
 // reads and the stdio are the whole of it.  The bodies are the moved ones, verbatim (REPORT-p4-unit-9.md's verbatim
-// check); the BatchStallWatch / BatchStallPhase structs and their comments are in the header.
+// check); the BatchStallWatch / BatchStallPhase structs and their comments are in the header.  qfn-probes-145 (S5): the
+// TU left engines/qfn's strata_obs archive for the family seat - runtime/sched's host loop owns the read order and the
+// stalled() hook, the family's own seat fills the report; the header stays engines/qfn's (generate.cpp and the engine
+// include it too).
 
 #include "saguaro_qfn/obs/batch_stall.hpp"
 

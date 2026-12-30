@@ -1,7 +1,9 @@
-// src/config/options.cpp - the map's M1 (config/): apply_repeatable (R09) and parse_i64_list (R13)'s definitions,
+// models/qfn/qfn_options.cpp - the map's M1 (config/): apply_repeatable (R09) and parse_i64_list (R13)'s definitions,
 // moved verbatim out of generate.cpp's anonymous namespace (include/saguaro_qfn/config/options.hpp declares them).  The
 // bodies and their doc comment are the moved ones.  CPU only: no model, no GPU - the repeatable mapping (the pure
 // decision of saguaro_qfn/program/repeatable.hpp) and the id-list parse are the whole of it.
+// qfn-probes-145 (S5): the TU left engines/qfn's strata_config archive for the family seat - the host's load reads the
+// Options the family's own load fills; the header stays engines/qfn's (generate.cpp and the engine include it too).
 #include "saguaro_qfn/config/options.hpp"
 
 #include "saguaro_qfn/program/repeatable.hpp"   // strata::program::set_repeatable / RepeatableView / apply (apply_repeatable)

@@ -1584,33 +1584,13 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_include_directories(strata_serve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_serve PUBLIC strata_prefill)
 
-  # P4 item 1's fourteenth unit (PLAN-p4-unit-14; the map's R41 - conv/'s second slice, M7's): the session identity +
-  # the ckpt-usage counters + the park/spill preflight moved out of generate.cpp's main() (session_identity / ckpt_use /
-  # park_ss / park_draft / disk_checks_of, with the explicit SessionIdentityState the moved lambdas' captures became;
-  # include/saguaro_qfn/conv/session_identity.hpp).  NOT a CPU-only unit - disk_checks_of's state_of reads SessionState's
-  # qsa_alloc through conversation_snapshot.hpp, which reaches <cuda_runtime.h> via session.hpp (the unit-12 coupling) -
-  # so it joins the GPU gate beside strata_mem, and the Metal build compiles the file under metal_compat
-  # (cmake/qfn_host_sources.cmake's list).  The moved body keeps generate.cpp's `#if defined(SAGUARO_USE_HIP)` backend-name
-  # line verbatim, so the library must see the same SAGUARO_USE_HIP the strata target does: link the same GPU runtime
-  # target strata links - when a GPU build (the strata_platform pattern).
-  add_library(strata_conv STATIC ${SAGUARO_QFN_SRC_CONV})
-  target_include_directories(strata_conv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-  if(DEFINED _strata_gpu_runtime_target)
-    target_link_libraries(strata_conv PRIVATE ${_strata_gpu_runtime_target})
-  endif()
-
-  # P4 item 1's seventeenth unit (PLAN-p4-unit-17; the map's M12 leaf, R16): the stage serve threads moved out of
-  # generate.cpp's anonymous namespace (include/saguaro_qfn/exec/stage_serve.hpp).  NOT a CPU-only unit - the moved
-  # types' serve loop calls strata::core::Verifier, whose header reaches <cuda_runtime.h> (verify.hpp - the
-  # strata_mem coupling above) - and the types are templates over generate.cpp's file-local Drive (the map's
-  # R14/R15 stay - qwen4-ep-build's territory), so every definition rides the header and the TU is the unit's
-  # compilation seat; it joins the GPU gate beside strata_mem, and the Metal build seats the file under
-  # metal_compat (cmake/qfn_host_sources.cmake's list, the unit-8/9/12 seat).
-  add_library(strata_exec STATIC ${SAGUARO_QFN_SRC_EXEC})
-  target_include_directories(strata_exec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-  if(DEFINED _strata_gpu_runtime_target)
-    target_link_libraries(strata_exec PRIVATE ${_strata_gpu_runtime_target})
-  endif()
+  # qfn-probes-145 (S5): strata_conv and strata_exec are gone.  session_identity.cpp (P4 item 1's fourteenth unit,
+  # the map's R41) is now models/qfn/qfn_session_identity.cpp and rides SAGUARO_QFN_SRC_PROGRAM (cmake/
+  # qfn_host_sources.cmake), so the strata target and the model host compile it directly; it still reaches
+  # <cuda_runtime.h> via session.hpp, and the program list's targets link the GPU runtime target strata links.
+  # stage_serve.cpp (P4 item 1's seventeenth unit, the map's R16) was the 9-line include-only compilation seat of the
+  # header-only StageServe / StagePools templates - generate.cpp instantiates them itself, so no TU was needed and the
+  # library left with its only source.
 
   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
   # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
@@ -1656,7 +1636,9 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # (saguaro/conv/claims.hpp; the same crossing the table's runtime libraries make above) - runtime/mem/include
   # is directory-scoped at the top of this file (line 41)
   target_include_directories(strata PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/conv/include")
-  target_link_libraries(strata PRIVATE strata_obs strata_config strata_conv strata_platform strata_engine strata_prefill strata_spec strata_turbo strata_sched strata_model strata_mem strata_exec strata_serve ${_strata_gpu_runtime_target})
+  # qfn-probes-145 (S5): strata_obs / _config / _conv / _turbo / _exec left this line with their archives - the five
+  # TUs they held are models/qfn's now and ride SAGUARO_QFN_SRC_PROGRAM (compiled into strata and the host directly).
+  target_link_libraries(strata PRIVATE strata_platform strata_engine strata_prefill strata_spec strata_sched strata_model strata_mem strata_serve ${_strata_gpu_runtime_target})
   if(TARGET pattn_int_test)   # the engine that writes pattn_int_test's captures (not built by default)
     add_executable(strata_pattn_capture EXCLUDE_FROM_ALL $<TARGET_PROPERTY:strata,SOURCES> tests/cuda/pattn_int/capture.cpp)
     target_include_directories(strata_pattn_capture PRIVATE $<TARGET_PROPERTY:strata,INCLUDE_DIRECTORIES>)
@@ -2529,11 +2511,9 @@ endif()
 # Plan v0.3 P6: speculation components that need no GPU.
 add_library(strata_spec STATIC ${SAGUARO_QFN_SRC_SPEC})
 target_include_directories(strata_spec PUBLIC include)
-# P4 item 1's second unit (PLAN-p4-unit-2; the map's M4): the turbo registry moved out of generate.cpp's file
-# scope (R12 - the Turbo struct, the request line's parse, the drop/skip refusals, the g_turbo_* layout globals).
-# CPU only: no model, no GPU - the env reads, the stdio refusals and the atomics are the whole of it.
-add_library(strata_turbo STATIC ${SAGUARO_QFN_SRC_TURBO})
-target_include_directories(strata_turbo PUBLIC include)
+# qfn-probes-145 (S5): strata_turbo is gone - P4 item 1's second unit (the map's M4, R12: the Turbo struct, the
+# request line's parse, the drop/skip refusals, the g_turbo_* layout globals) is now models/qfn/qfn_turbo_registry.cpp
+# and rides SAGUARO_QFN_SRC_PROGRAM (the host's wire carries the per-request Turbo the family's own seat routes).
 # P4 item 1's third unit (PLAN-p4-unit-3; the map's M10, sched/'s first slice): the batch-group policy moved out
 # of generate.cpp's main() (R31's pure half - the Options -> batch_groups::Input adapter and the window clamp,
 # with the explicit GroupPolicy state struct the moved lambdas' captures became).  CPU only: no model, no GPU -
@@ -2571,35 +2551,25 @@ target_include_directories(strata_platform PUBLIC include)
 if(DEFINED _strata_gpu_runtime_target)
   target_link_libraries(strata_platform PRIVATE ${_strata_gpu_runtime_target})
 endif()
-# P4 item 1's ninth unit (PLAN-p4-unit-9; the map's R08 + R21's obs half): the batch stall detector + the stall
-# report + the adaptive-tier readers moved out of generate.cpp's anonymous namespace
-# (include/saguaro_qfn/obs/batch_stall.hpp).  CPU only: no model, no GPU - the clock reads, the env reads and the stdio
-# are the whole of it (the map's "host-only", "GPU owed: none").  stall_report reaches strata::platform
-# (stage_text / mem_sample / disk_wait_threads, host_telemetry.cpp) and strata::core::progress (inline), so this is
-# a static archive the CPU build compiles but never links into an executable - only the GPU-gated strata target
-# links it, ahead of strata_platform so those symbols resolve there.  No GPU runtime link: batch_stall.cpp carries
-# no SAGUARO_USE_HIP guard (only stall_report's _WIN32 MiniDump arm).  SwapHome stays in generate.cpp - a
-# cudaStream_t device type the map's R08 "obs/ + exec/" scopes to exec/, consumed only by resident_stage_swaps.
-add_library(strata_obs STATIC ${SAGUARO_QFN_SRC_OBS})
-target_include_directories(strata_obs PUBLIC include)
+# qfn-probes-145 (S5): strata_obs is gone - P4 item 1's ninth unit (the map's R08 + R21's obs half: the batch stall
+# detector, the stall report, the adaptive-tier readers) is now models/qfn/qfn_batch_stall.cpp and rides
+# SAGUARO_QFN_SRC_PROGRAM.  runtime/sched's host loop owns the read order and the stalled() hook; the family's own
+# seat fills the report.  stall_report still reaches strata::platform (stage_text / mem_sample / disk_wait_threads,
+# host_telemetry.cpp) and strata::core::progress (inline), which the program list's targets resolve through their
+# strata_platform / strata_engine links.  SwapHome stays in generate.cpp - a cudaStream_t device type the map's R08
+# "obs/ + exec/" scopes to exec/, consumed only by resident_stage_swaps.
 # P4 item 1's eleventh unit (PLAN-p4-unit-11; the map's M11's leaf, R24): the control vector's GGUF loader moved
 # out of generate.cpp's main() (a free host function - include/saguaro_qfn/model/control_vectors.hpp).  It needs no GPU
 # headers to compile (the host's GGUF file reads are its own); the one strata::kernels::cvec_upload call the moved
 # body carries resolves through the strata target's strata_kernels link, exactly as it did in generate.cpp.
 add_library(strata_model STATIC ${SAGUARO_QFN_SRC_MODEL})
 target_include_directories(strata_model PUBLIC include)
-# P4 split's M1 (PLAN-p4-qfn-host-api step 1; the map's config/ leaf): the Options struct (R85) + apply_repeatable
-# (R09) + parse_i64_list (R13) + the read-once env helpers (R05) moved out of generate.cpp's anonymous namespace
-# (include/saguaro_qfn/config/options.hpp + env.hpp, src/config/options.cpp + env.cpp - the env reads ride the .cpp, the
-# map's C5).  CPU only: no model, no GPU - the struct's defaults, the repeatable mapping and the env reads are the
-# whole of it (the map's config/ leaf).  strata_config is a static archive the CPU build compiles but never links
-# into an executable - only the GPU-gated strata target links it (the strata_platform pattern; the archive is
-# self-contained - every callee it reaches is inline in a header - so its link seat is free).  options.hpp reaches
-# saguaro_qfn/core/settings_file.hpp, whose JSON reader (strata_fmt/sf_json.h) lives in the top tree's src/ - the same
-# crossing the strata target makes above, so the archive takes the path too (PUBLIC: the header is public).
-add_library(strata_config STATIC ${SAGUARO_QFN_SRC_CONFIG})
-target_include_directories(strata_config PUBLIC include)
-target_include_directories(strata_config PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+# qfn-probes-145 (S5): strata_config is gone - P4 split's M1 (the map's config/ leaf: the Options struct R85,
+# apply_repeatable R09, parse_i64_list R13, the read-once env helpers R05) is now models/qfn/qfn_options.cpp +
+# qfn_env.cpp and rides SAGUARO_QFN_SRC_PROGRAM.  The host's load reads the Options the family's own load fills; the
+# headers stay engines/qfn's (generate.cpp and the engine include them too).  options.hpp still reaches
+# saguaro_qfn/core/settings_file.hpp, whose JSON reader (strata_fmt/sf_json.h) lives in the top tree's src/ - the
+# program list's targets already take that crossing (the strata target's PRIVATE ../../src path above).
 if(SAGUARO_BUILD_TESTS)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)
@@ -2651,9 +2621,10 @@ if(SAGUARO_BUILD_TESTS)
   target_link_libraries(draft_glue_test PRIVATE strata_spec)
   add_test(NAME draft_glue_test COMMAND draft_glue_test)
   # P4 item 1's second unit (PLAN-p4-unit-2; the map's M4): the turbo registry moved out of generate.cpp's file
-  # scope (R12).  CPU only: no model, no GPU.
-  add_executable(registry_test src/turbo/registry_test.cpp)
-  target_link_libraries(registry_test PRIVATE strata_turbo)
+  # scope (R12).  CPU only: no model, no GPU.  qfn-probes-145 (S5): the registry TU is models/qfn's now (strata_turbo
+  # is gone), so the test compiles it directly - the same self-contained CPU TU the archive held.
+  add_executable(registry_test src/turbo/registry_test.cpp ../../models/qfn/qfn_turbo_registry.cpp)
+  target_include_directories(registry_test PRIVATE include)
   add_test(NAME registry_test COMMAND registry_test)
   # P4 item 1's third unit (PLAN-p4-unit-3; the map's M10, sched/'s first slice): the batch-group policy moved out
   # of generate.cpp's main() (R31's pure half).  CPU only: no model, no GPU.  P4 item 1's fifth unit
