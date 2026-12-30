@@ -232,7 +232,10 @@ target_link_libraries(strata_metal_kernels PUBLIC strata_metal_host mtl_rt mtl_a
 # lock library's one source) beside MU-2's Mac pressure sampler - generate.cpp's fmonitor sets Samplers::mac to it
 # and the arena's unified drain acts on its asks.  (evict_ple_cache.cpp and split_search.cpp are in the shared
 # program list; the CUDA / HIP build has always compiled them.)
-add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM} ${SAGUARO_QFN_SRC_PROGRAM_METAL})
+# qfn-saves-145 step 2: the engine's session files ride the program's sources - strata_metal_host's
+# SAGUARO_QFN_SRC_ENGINE no longer carries them, and the Metal host (saguaro_qfn_host below) takes neither this
+# list nor strata's sources.
+add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM} ${SAGUARO_QFN_SRC_SESSION} ${SAGUARO_QFN_SRC_PROGRAM_METAL})
 # P3 (p3-engine-settings): --settings-file's reader (saguaro_qfn/core/settings_file.hpp) takes the top tree's
 # JSON reader (src/strata_fmt/sf_json.h) the way the engine takes Saguaro's shared hip_compat layer: the
 # include path crosses the trees ("strata_fmt/sf_json.h")

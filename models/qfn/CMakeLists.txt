@@ -49,8 +49,13 @@ if(MAYA_BUILD_TESTS)
   add_executable(qfn_store_test tests/qfn_store_test.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
                  ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
                  ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
+  # qfn-saves-145: the test reads the header-only RAM sampler (conversation_memory.hpp) and the identity hash's
+  # inline bodies (conversation_file.hpp) through the header - the sampler's include of the macOS memory
+  # sampler ("platform/mac/mac_memory.hpp") resolves through runtime/mem, the engine's own include root for it
+  # (engines/qfn/CMakeLists.txt's directory scope)
   target_include_directories(qfn_store_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                      ${PROJECT_SOURCE_DIR}/engines/qfn/include
+                                                     ${PROJECT_SOURCE_DIR}/runtime/mem
                                                      ${PROJECT_SOURCE_DIR}/runtime/mem/include
                                                      ${PROJECT_SOURCE_DIR}/runtime/exec/include
                                                      ${PROJECT_SOURCE_DIR}/runtime/sample/include

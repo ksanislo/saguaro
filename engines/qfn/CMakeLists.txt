@@ -314,7 +314,7 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_include_directories(park_numa_test PRIVATE include)
   target_link_libraries(park_numa_test PRIVATE Threads::Threads)
   add_test(NAME park_numa_test COMMAND park_numa_test)
-  add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
+  add_executable(conversation_memory_test src/core/conversation_memory_test.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
@@ -1308,9 +1308,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   endif()
 
   # available_host_bytes(): MemAvailable, cgroup limits and the operator's --memory-limit-mib cap on fixture directories
-  # - no GPU, no CUDA
+  # - no GPU, no CUDA.  (qfn-saves-145 step 1: the sampler is header-only - conversation_memory.hpp carries the
+  # bodies, the .cpp left every build's inputs - so the test compiles the header's own code.)
   if(SAGUARO_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/memory_guard_test.cpp")
-    add_executable(memory_guard_test tests/core/memory_guard_test.cpp src/core/conversation_memory.cpp)
+    add_executable(memory_guard_test tests/core/memory_guard_test.cpp)
     target_include_directories(memory_guard_test PRIVATE include)
     add_test(NAME memory_guard_test COMMAND memory_guard_test)
     set_tests_properties(memory_guard_test PROPERTIES TIMEOUT 60)
@@ -1490,16 +1491,18 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     set_tests_properties(expert_cache_slot_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
   if(SAGUARO_BUILD_CONVERSATION_TESTS)
-    add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
+    # qfn-saves-145 step 2: strata_engine no longer carries the engine's session files (SAGUARO_QFN_SRC_SESSION),
+    # so the three conversation tests compile them directly (they link strata_engine for everything else)
+    add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp ${SAGUARO_QFN_SRC_SESSION})
     target_link_libraries(conversation_snapshot_test PRIVATE strata_engine)
     add_test(NAME conversation_snapshot_test COMMAND conversation_snapshot_test)
     set_tests_properties(conversation_snapshot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-    add_executable(conversation_validation_test src/core/conversation_validation_test.cpp)
+    add_executable(conversation_validation_test src/core/conversation_validation_test.cpp ${SAGUARO_QFN_SRC_SESSION})
     target_link_libraries(conversation_validation_test PRIVATE strata_engine)
     add_test(NAME conversation_validation_test COMMAND conversation_validation_test)
     set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
     if(NOT SAGUARO_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp)
+      add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp ${SAGUARO_QFN_SRC_SESSION})
       target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
       target_link_options(conversation_transfer_test PRIVATE
         -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
@@ -1617,7 +1620,9 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
 
   # MU-8: the program's sources come from the one list (cmake/qfn_host_sources.cmake, SAGUARO_QFN_SRC_PROGRAM);
   # the Metal backend's strata target adds its own seat there (SAGUARO_QFN_SRC_PROGRAM_METAL).
-  add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM})
+  # qfn-saves-145 step 2: the engine's session files ride the program's SOURCES, not its LINK_LIBRARIES -
+  # saguaro_qfn_host takes strata's LINK_LIBRARIES (_qfn_program_libs), so the host does not get them.
+  add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM} ${SAGUARO_QFN_SRC_SESSION})
   set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
@@ -2536,16 +2541,19 @@ endif()
 # GPU include seat and the PUBLIC strata_prefill link its Prefill symbols resolve through), and the Metal strata
 # target seats it in cmake/qfn_host_sources.cmake's list.
 if(DEFINED _strata_gpu_runtime_target)
-  target_sources(strata_sched PRIVATE src/sched/read_run.cpp)
+  # qfn-saves-145 step 2: read_beats.cpp (the region's five read-beat accessors) rides beside read_run.cpp -
+  # the host's br_dec_windows call pulls it out of strata_sched without read_run.o's checkpoint machinery, the
+  # last wire from the host's link to the engine's session files (SAGUARO_QFN_SRC_SESSION)
+  target_sources(strata_sched PRIVATE src/sched/read_run.cpp src/sched/read_beats.cpp)
   target_include_directories(strata_sched PUBLIC ${_strata_gpu_include_directories})
   target_link_libraries(strata_sched PUBLIC strata_prefill)
 endif()
 # P4 item 1's eighth unit (PLAN-p4-unit-8; the map's M2 remainders, R18 + R19): the host-memory telemetry + the
 # disk/IO probes moved out of generate.cpp's anonymous namespace (include/saguaro_qfn/platform/host_telemetry.hpp).
 # CPU only: no model, no GPU - the /proc and sysfs reads, the two env reads and the stdio are the whole of it.
-# ram_note reaches strata::core::memory_source_name (conversation_memory.cpp, compiled into the GPU-gated
-# strata_engine), so this is a static archive the CPU build compiles but never links into an executable - only the
-# GPU-gated strata target links it, ahead of strata_engine so that symbol resolves there.
+# ram_note reaches strata::core::memory_source_name - header-only since qfn-saves-145 step 1 (the sampler's bodies
+# are conversation_memory.hpp's; the old conversation_memory.cpp TU left every build's inputs) - so this is a static
+# archive the CPU build compiles but never links into an executable.
 add_library(strata_platform STATIC ${SAGUARO_QFN_SRC_PLATFORM})
 target_include_directories(strata_platform PUBLIC include)
 # launch_blocking keeps generate.cpp's `#if defined(SAGUARO_USE_HIP)` line verbatim, so the library must see the

@@ -64,7 +64,8 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/model/control_vectors.hpp"   // (P4 item 1's eleventh unit: the control vector loader - the map's R24 - moved to saguaro_qfn/model/)
 #include "saguaro_qfn/mem/chunk_plan.hpp"   // (P4 item 1's twelfth unit: the chunk plan - the map's R35 - moved to saguaro_qfn/mem/)
 #include "saguaro_qfn/exec/split_search.hpp"   // (P4 item 1's thirteenth unit: the layer split's search - the map's R30 - moved to saguaro_qfn/exec/)
-#include "saguaro_qfn/conv/session_identity.hpp"   // (P4 item 1's fourteenth unit: the session identity + the ckpt-usage counters + the park/spill preflight - the map's R41 - moved to saguaro_qfn/conv/)
+// (qfn-saves-145 step 1: session_identity.hpp dropped - the session identity, the ckpt-usage counters and the
+// park/spill preflight serve the strata program's generate.cpp alone; the host's saves are runtime/conv's Store's.)
 #include "saguaro_qfn/exec/stage_serve.hpp"   // (P4 item 1's seventeenth unit: the stage serve threads - the map's R16 - moved to saguaro_qfn/exec/)
 #include "saguaro_qfn/serve/admission_parse.hpp"   // (P4 item 1's fifteenth unit: the admission line parse - the map's R67 - moved to saguaro_qfn/serve/)
 #include "saguaro_qfn/core/arch_defaults.hpp"
@@ -87,10 +88,9 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/core/expert_cache.hpp"
 #include "saguaro_qfn/core/residency_report.hpp"   // S3 (a): SAGUARO_QFN_RESIDENCY, the VRAM breakdown in expert slots
 #include "saguaro_qfn/core/cold_quant_plan.hpp"    // S3 (c): SAGUARO_QFN_COLD_QUANT, the mixed-precision residency plan
-#include "saguaro_qfn/core/conversation_snapshot.hpp"
-#include "saguaro_qfn/core/conversation_file.hpp"
-#include "saguaro_qfn/core/session_save_reclaim.hpp"
-#include "saguaro_qfn/core/session_dir.hpp"
+// (qfn-saves-145 step 1: the engine's conversation_snapshot / conversation_file / session_save_reclaim / session_dir
+// headers left the host's include list - the host's saves, checkpoints and park are runtime/conv's Store's
+// (qfn_store_test), and these four served the strata program's generate.cpp, which the host does not compile.)
 #include "saguaro_qfn/core/conversation_memory.hpp"
 #include "saguaro_qfn/core/park_policy.hpp"
 #include "saguaro_qfn/core/park_numa.hpp"   // X3: SAGUARO_PARK_NUMA - parked 16 MiB segments land on the parking thread's node
@@ -273,12 +273,15 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #endif
 #endif
 
-#include "../../engines/qfn/src/conv/checkpoint.hpp"   // (P4 item 1's tenth unit: the conversation checkpoint machinery - the map's M7 first slice, R22 - moved to src/conv/, the plan's path, beside the ../ includes above; CUDA-typed, so it sits with the <cuda_runtime.h> include, after the _WIN32 block above - its own <windows.h> include is then a no-op and the Windows order is unchanged)
+// (qfn-saves-145 step 1: checkpoint.hpp dropped - the conversation checkpoint machinery (checkpoint_save/restore,
+// ConvStreams, CheckpointPool, JobThread) served generate.cpp's save path; the host's checkpoints are runtime/conv's
+// Store's.  read_beat.hpp below reached it and is dropped with it; yarn.hpp and read_run.hpp stay.)
 #include "../../engines/qfn/src/conv/yarn.hpp"   // (P4 item 1's eighteenth unit: the YaRN K/V-row machinery - the map's R59, M17 - moved to src/conv/, beside unit 10's header above; same CUDA-typed seat, same reasoning)
 #include "../../engines/qfn/src/sched/read_run.hpp"   // (P4 item 1's nineteenth unit: the ReadPipeline's read/run - the map's R71 - moved to src/sched/, unit 10's precedent: CUDA-typed, so it sits with the ../ include above)
 #include <cuda_runtime.h>
-#include "saguaro_qfn/serve/read_beat.hpp"   // (P4 item 1's sixteenth unit: the fast-lane read + the decode-turn gate - the map's R72 - moved to saguaro_qfn/serve/; the header reaches ../conv/checkpoint.hpp, so this include sits with it - the Windows order above is unchanged)
-#include "saguaro_qfn/config/options.hpp"   // (P4 split's M1, PLAN-p4-qfn-host-api step 1: the map's config/ leaf - R85's Options struct + R09's apply_repeatable + R13's parse_i64_list - moved to include/saguaro_qfn/config/; the fill points stay and the re-exports stand where the blocks stood.  CPU-safe, so it sits after the read_beat seat and the Windows order above is unchanged)
+// (qfn-saves-145 step 1: read_beat.hpp dropped - the fast-lane read and the decode-turn gate are generate.cpp's;
+// the host's read path is runtime/sched's host_loop.  It reached ../conv/checkpoint.hpp, now also gone.)
+#include "saguaro_qfn/config/options.hpp"   // (P4 split's M1, PLAN-p4-qfn-host-api step 1: the map's config/ leaf - R85's Options struct + R09's apply_repeatable + R13's parse_i64_list - moved to include/saguaro_qfn/config/; the fill points stay and the re-exports stand where the blocks stood.  CPU-safe, so it sits here and the Windows order above is unchanged)
 #include "saguaro_qfn/config/env.hpp"       // (R05's read-once env helpers, the same move; the env reads ride models/qfn/qfn_env.cpp - the map's C5)
 #include "../../engines/qfn/src/program/load_helpers.hpp"   // the helpers the load shares with generate.cpp
 #include "saguaro_qfn/platform/pcie_probe.hpp"      // (P4 split's M2, PLAN-p4-qfn-host-api step 2: the map's R25 - the PCIe/pool probes + PcieAuto + the warm-thread globals - moved to saguaro_qfn/platform/pcie_probe.{hpp,cpp}; the re-exports stand where the region stood.  Not CPU-only - the Metal build compiles the .cpp under metal_compat - so it sits after the M1 seats and the Windows order above is unchanged)

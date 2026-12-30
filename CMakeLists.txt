@@ -3097,7 +3097,7 @@ if(MAYA_BUILD_TESTS)
       engines/qfn/tests/core/relief_fence_test.cpp
       engines/qfn/src/core/expert_source.cpp engines/qfn/src/core/expert_cache.cpp engines/qfn/src/core/vmm.cpp
       engines/qfn/src/core/pinned.cu
-      engines/qfn/src/core/qfn_prefetch.cpp engines/qfn/src/core/conversation_memory.cpp
+      engines/qfn/src/core/qfn_prefetch.cpp
       engines/qfn/src/platform/memory.cpp engines/qfn/src/platform/numa_cpus.cpp engines/qfn/src/platform/numa.cpp
       engines/qfn/src/platform/numa_placement.cpp engines/qfn/src/core/numa_place.cpp
       engines/qfn/src/kernels/cpu/expert_layout.cpp engines/qfn/src/kernels/cpu/hadamard.cpp

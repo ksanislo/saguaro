@@ -142,7 +142,10 @@ void deeper(const ReadRunState& st, const strata::conv::ConvCheckpoint*& land, c
 // The region's five read-beat statics, as accessors - the first call reads what the main()-level static read
 // (the unit-13 stage_room pattern), so the value is the same and the reads land in this .cpp under src/ (the
 // map's C5 rule).  generate.cpp's remaining consumers (the read-beat gate and the multi-admission's loan sizing,
-// R72/R73's territory) call through.
+// R72/R73's territory) call through.  qfn-saves-145 step 2: the five BODIES moved to src/sched/read_beats.cpp
+// (the declarations stay here) - the host's one call into the region (qfn_read.cpp's br_dec_windows) then pulls
+// that object out of strata_sched, not read_run.o, and read_run.o's checkpoint machinery (-> conversation_state
+// .cpp, one of the engine's session files) stays engine-side while the five leave saguaro-model's inputs.
 
 /// SAGUARO_SLOT_ADMIT_MULTI: the admissions' reads go through the prompt path's queue (the moved static's body,
 /// verbatim).

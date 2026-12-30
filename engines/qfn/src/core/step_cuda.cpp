@@ -2,11 +2,10 @@
 // MU-6 part 1 (PLAN-p4-qfn-model-1): the BIND's forwarding.
 //
 // Every method here is a SEAT unless the bind maps it: the CUDA/HIP path it stands for is the shared host's own
-// layer-graph code (the Verifier, the Prefill, the MTP drafter, the conversation_snapshot / session free
-// functions), reached inline where the seam's #if defined(SAGUARO_GPU_METAL) arms are compiled out.  On a
-// CUDA/HIP build those arms are not compiled, so no seam call site reaches CudaStep today; the methods the bind
-// maps forward to the bound host entry point (the decode window's lifecycle -> Verifier, the conversation
-// checkpoints -> conversation_snapshot.hpp's free functions), and the rest keep MU-6a's seat report, each naming
+// layer-graph code (the Verifier, the Prefill, the MTP drafter, the session free functions), reached inline where
+// the seam's #if defined(SAGUARO_GPU_METAL) arms are compiled out.  On a CUDA/HIP build those arms are not
+// compiled, so no seam call site reaches CudaStep today; the methods the bind maps forward to the bound host entry
+// point (the decode window's lifecycle -> Verifier), and the rest keep MU-6a's seat report, each naming
 // at its body why the seam's signature cannot carry the host entry point's arguments yet - routing those is
 // MU-6's routing unit (part 2), which deletes the seam's #if sites and has the shared code call the Model.
 //
@@ -17,12 +16,12 @@
 // its routing.
 //
 // This translation unit includes the defining headers of what it forwards to (verify.hpp's Verifier /
-// VerifyHits / PoolMultiFn, weights.hpp's WeightTable, conversation_snapshot.hpp's checkpoint free functions);
-// they are strata_engine's own (the file is listed beside them there), so the adds are same-library - the
-// CUDA/HIP targets' link line is unchanged.
+// VerifyHits / PoolMultiFn, weights.hpp's WeightTable); they are strata_engine's own (the file is listed beside
+// them there), so the adds are same-library - the CUDA/HIP targets' link line is unchanged.  (qfn-saves-145 step 1:
+// conversation_snapshot.hpp's checkpoint free functions left the host's build - the host's checkpoints are the
+// Store's - and with them the checkpoint seat's forwarding; the pair refuses as the file's other seats do.)
 #include "saguaro_qfn/core/step_cuda.hpp"
 
-#include "saguaro_qfn/core/conversation_snapshot.hpp"
 #include "saguaro_qfn/core/verify.hpp"
 #include "saguaro_qfn/core/weights.hpp"
 
@@ -143,23 +142,18 @@ bool CudaStep::window_checkpoint_check(const ConversationCheckpoint& /*c*/, std:
     error = kSeat;
     return false;
 }
-bool CudaStep::window_checkpoint_save(ConversationCheckpoint& c, const SessionState* ss, std::string& error) {
-    if (bind_.g == nullptr || ss == nullptr) {
-        error = kSeat;
-        return false;
-    }
-    return conversation_checkpoint_save(c, *ss, *bind_.g, error);
+// qfn-saves-145 step 1: the engine's checkpoint save/restore (conversation_state.cpp) left the host's build - the
+// host's checkpoints are runtime/conv's Store's (Store::checkpoint / restore_checkpoint).  These overrides were
+// never reached on CUDA/HIP: the only caller of the seam's pair is conversation_state.cpp's Metal arm, and
+// generate.cpp's own saves call the free functions directly.  They refuse as the file's other seats do.
+bool CudaStep::window_checkpoint_save(ConversationCheckpoint& /*c*/, const SessionState* /*ss*/, std::string& error) {
+    error = kSeat;
+    return false;
 }
-bool CudaStep::window_checkpoint_restore(const ConversationCheckpoint& c, const SessionState* ss,
+bool CudaStep::window_checkpoint_restore(const ConversationCheckpoint& /*c*/, const SessionState* /*ss*/,
                                          std::string& error) {
-    if (bind_.g == nullptr || ss == nullptr) {
-        error = kSeat;
-        return false;
-    }
-    // The seam's signature hands a const SessionState* (the Metal window's restore reads none of it); the free
-    // function restores INTO the session, which the callers (conversation_state.cpp) always pass mutable - the
-    // const is the seam's, not the pointee's.  The routing unit (part 2) widens the seam's signature.
-    return conversation_checkpoint_restore(c, const_cast<SessionState&>(*ss), *bind_.g, error);
+    error = kSeat;
+    return false;
 }
 bool CudaStep::window_checkpoint_sizes(std::array<uint64_t, 5>& /*sizes*/) {
     // SEAT: the five sizes are one state's K/V part sizes at an extent (conversation_kv_part_sizes per
