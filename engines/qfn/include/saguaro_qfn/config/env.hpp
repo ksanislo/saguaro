@@ -1,6 +1,7 @@
 // include/saguaro_qfn/config/env.hpp - the map's M1 (config/): generate.cpp's anonymous-namespace read-once env helpers
-// (the map's R05) moved verbatim out of engines/qfn/src/program/generate.cpp; src/config/env.cpp holds the
-// definitions and the env reads - the map's C5: the reads ride the .cpp under src/, never this header.
+// (the map's R05) moved verbatim out of engines/qfn/src/program/generate.cpp; models/qfn/qfn_env.cpp holds the
+// definitions and the env reads (src/config/env.cpp until the qfn-probes-145 step) - the map's C5: the reads ride
+// the .cpp, never this header.
 //
 // Each helper keeps its read-once static: the first call reads its env, and the call sites did not move, so every
 // read happens at the same point as before the move (the report's M1 section carries the check).  One helper's

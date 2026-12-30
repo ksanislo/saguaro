@@ -5,9 +5,10 @@
 //
 // The fill points stay where they are: main()'s parse loop, the settings resolution and the load's refinements still
 // write o.<field> in generate.cpp - this move carries the type and its two functions (the definitions in
-// src/config/options.cpp), and generate.cpp's re-exports stand where the blocks stood, so every o.<field> site reads
-// the same struct unchanged.  apply_repeatable's doc comment rides its definition in the .cpp (the host_telemetry
-// seat's shape: the bodies and their comments are the moved ones, verbatim).
+// models/qfn/qfn_options.cpp, src/config/options.cpp until the qfn-probes-145 step), and generate.cpp's re-exports
+// stand where the blocks stood, so every o.<field> site reads the same struct unchanged.  apply_repeatable's doc
+// comment rides its definition in the .cpp (the host_telemetry seat's shape: the bodies and their comments are the
+// moved ones, verbatim).
 //
 // CPU only: no model, no GPU - the struct's defaults (its one env-backed default, strata::core::coupled_draft_env,
 // reads when Options is constructed, at the same point as before), the repeatable mapping (saguaro_qfn/program/
