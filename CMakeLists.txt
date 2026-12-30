@@ -1903,7 +1903,7 @@ int main() {
   if((MAYA_ENABLE_CUDA AND (_mm3_archs OR NOT _mm3_filter)) OR MAYA_ENABLE_HIP)
     # (a GGUF's weights - tools/mm3/pack_gguf.py, MiniMax's Maya quants: the shared ggml block-type kernels, src/kernels/iq,
     #  on the device and its CPU rows on the CPU lane - mm3_gguf.cu, mm3_cpu_gg.cpp)
-    set(_mm3_gguf_sources src/mm3/mm3_gguf.cu src/mm3/mm3_gv.cu src/kernels/iq.cu src/kernels/lt.cu)   # (lt: mm3_gguf.cu's AMD GEMMs)
+    set(_mm3_gguf_sources src/mm3/mm3_gguf.cu src/kernels/iq.cu src/kernels/lt.cu)   # (lt: mm3_gguf.cu's AMD GEMMs)
     set(_mm3_gguf_cpu_sources src/mm3/mm3_cpu_gg.cpp src/kernels/iq_cpu.cpp src/kernels/gguf_cpu.cpp)
     # (AMD (HIP) builds the same engine: the EXL3 kernels' HIP paths as the shared exl3.cu's, tensor parallel over
     #  peer copies, the DSpark draft and the vision tower through hipBLAS - include/saguaro/hip_compat)

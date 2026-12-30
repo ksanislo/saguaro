@@ -3,7 +3,6 @@
 #include "mm3_gguf.cuh"
 
 #include "mm3_env.hpp"
-#include "mm3_gv.cuh"
 #include "../kernels/iq.cuh"
 #include "../kernels/lt.hpp"
 
@@ -116,37 +115,6 @@ __global__ void __launch_bounds__(256) q8k_kernel(const float* __restrict__ x, s
 void q8(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
     q8_kernel<<<dim3((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows), kThreads, 0, s>>>(x, ldx, k, q, d);
 }
-// q8_kernel's rounding (the same q, d) with each 32's two 16-value sums of q (mm3_gv's minimum term: low 16 bits the
-// first half's, high the second's)
-__global__ void __launch_bounds__(kThreads) q8s_kernel(const float* __restrict__ x, size_t ldx, int k,
-                                                       int8_t* __restrict__ q, float* __restrict__ d, int* __restrict__ sums) {
-    const int r = blockIdx.y, b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (b * 32 >= k) return;
-    const float v = x[(size_t) r * ldx + (size_t) b * 32 + lane];
-    const float am = warp_max32(fabsf(v));
-    const float sc = am / 127.0f;
-    const int qi = am > 0.0f ? __float2int_rn(v / sc) : 0;
-    q[(size_t) r * k + (size_t) b * 32 + lane] = (int8_t) qi;
-    int sm = qi;
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
-    sm += __builtin_amdgcn_ds_swizzle(sm, 0x201f);
-    sm += __builtin_amdgcn_ds_swizzle(sm, 0x101f);
-    sm += __builtin_amdgcn_update_dpp(0, sm, 0x4e, 0xf, 0xf, false);
-    sm += __builtin_amdgcn_update_dpp(0, sm, 0xb1, 0xf, 0xf, false);
-#else
-#pragma unroll
-    for (int o = 8; o > 0; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
-#endif
-    const int hi = __shfl_sync(0xffffffffu, sm, 16);
-    if (lane == 0) {
-        d[(size_t) r * (k / 32) + b] = sc;
-        sums[(size_t) r * (k / 32) + b] = (sm & 0xffff) | (hi << 16);
-    }
-}
-void q8s(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, int* sums, cudaStream_t s) {
-    q8s_kernel<<<dim3((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows), kThreads, 0, s>>>(x, ldx, k, q, d,
-                                                                                                      sums);
-}
 bool iq_q8k() {   // SAGUARO_MM3_IQ_Q8K=0: the experts' activations a scale a 32 (the dense GEMVs' rounding)
     static const bool on = [] {
         const char* v = ::mm3::env("MM3_IQ_Q8K");
@@ -234,7 +202,6 @@ struct Scratch {
     float* h = nullptr;      // [8][kMaxEmbd]: a token's experts' activations (moe_gate_up's h when the caller gives none)
     int8_t *xq = nullptr, *hq = nullptr, *mq = nullptr;   // int8 rows: x [kMaxEnt], h [kMaxEnt * 8], the GEMVs'
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     //   [kMaxMvJobs * kMaxMvCols] inputs; their scales
-    int* ms = nullptr;       // the GEMVs' inputs' 16-value sums (mm3_gv)
     uint16_t* wb = nullptr;  // a GEMM's FP16 weight band (kBand bytes)
     cublasHandle_t blas = nullptr;
 };
@@ -250,8 +217,7 @@ Scratch* scratch(cudaStream_t s) {
         cudaMalloc(&sc.h, (size_t) 8 * kMaxEmbd * 4) != cudaSuccess || cudaMalloc(&sc.xq, kNx) != cudaSuccess ||
         cudaMalloc(&sc.xd, kNx / 32 * 4) != cudaSuccess || cudaMalloc(&sc.hq, kNh) != cudaSuccess ||
         cudaMalloc(&sc.hd, kNh / 32 * 4) != cudaSuccess || cudaMalloc(&sc.mq, kNm) != cudaSuccess ||
-        cudaMalloc(&sc.md, kNm / 32 * 4) != cudaSuccess || cudaMalloc(&sc.ms, kNm / 32 * 4) != cudaSuccess ||
-        cudaMalloc(&sc.wb, kBand) != cudaSuccess) {
+        cudaMalloc(&sc.md, kNm / 32 * 4) != cudaSuccess || cudaMalloc(&sc.wb, kBand) != cudaSuccess) {
         cudaGetLastError();
         fail("scratch: out of device memory");
         return nullptr;
@@ -353,8 +319,6 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     Scratch* sc = scratch(s);
     if (sc == nullptr) return false;
     iq::MvJob J[x3::kMaxMvJobs];
-    gv::Job G[x3::kMaxMvJobs];
-    bool fast = gv::enabled();   // (mm3_gv's GEMVs: the same sums, read faster - every job theirs, else none)
     for (int i = 0; i < n; ++i) {
         const x3::MvJob& q = jobs[i];
         const x3::Mat& m = *q.m;
@@ -375,8 +339,6 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
                 same = j;
         if (same >= 0) {
             at = (size_t) same * x3::kMaxMvCols * kMaxQK;
-        } else if (fast) {
-            q8s(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, sc->ms + at / 32, s);
         } else {
             q8(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, s);
         }
@@ -393,29 +355,6 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         b.ycs = q.ncol > 1 ? q.y_cs : (size_t) m.n;
         b.bias = q.bias;
         b.alpha = q.alpha;
-        gv::Job& f = G[i];
-        f.w = b.w;
-        f.ld = b.ld;
-        f.type = b.type;
-        f.k = b.k;
-        f.n = b.n;
-        f.ncol = b.ncol;
-        f.xq = b.xq;
-        f.xd = b.xd;
-        f.xs = sc->ms + at / 32;
-        f.y = b.y;
-        f.ycs = b.ycs;
-        f.bias = b.bias;
-        f.alpha = b.alpha;
-        fast = fast && gv::covered(f);
-    }
-    if (fast) {
-        if (!gv::run(G, n, s)) {
-            fail("mv: mm3_gv refused covered jobs");
-            return false;
-        }
-        check("mv");
-        return true;
     }
     if (!iq::mv(J, n, s)) {
         fail("mv: a type not covered");
