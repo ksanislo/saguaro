@@ -4147,7 +4147,7 @@ int QfnEngine::load_sessions() {
         const char* v = std::getenv("SAGUARO_PIPED_MTP");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    const int piped_mtp_max = strata::qfn::piped_mtp_max_default(stages.size() <= 1);
+    const int piped_mtp_max = strata::qfn::piped_mtp_max_default(stages.size() <= 1, 0);   // (0: the site's today's pass-through atoi)
     const char* batch_mtp_env = std::getenv("SAGUARO_BATCH_MTP");
     bool& batch_mtp = state_.batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
     // SAGUARO_PIPED_MTP=1: the pipelined slot groups run --batch-mtp's drafts (it implies --batch-mtp on a layer split)
