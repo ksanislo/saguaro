@@ -1523,13 +1523,15 @@ def _step_stock_start(beta: str, a, host: str) -> str:
     exit 1
   fi
 """
-    chat = f"""\"$BETA/.venv/bin/python\" - \"$PORT\" <<'PY' || rc=1
+    chat = f"""\"$BETA/.venv/bin/python\" - \"$PORT\" \"$CFG\" <<'PY' || rc=1
 import json, sys, urllib.request
+with open(sys.argv[2], encoding="utf-8") as f:
+    key = json.load(f).get("api_key")
 req = urllib.request.Request(
     f"http://127.0.0.1:{{sys.argv[1]}}/v1/chat/completions",
     data=json.dumps({{"model": "stock-start", "messages": [{{"role": "user", "content": "ping"}}],
                       "max_tokens": 4, "stream": False}}).encode(),
-    headers={{"Content-Type": "application/json"}})
+    headers={{"Content-Type": "application/json", **({{"Authorization": "Bearer " + str(key)}} if key else {{}})}})
 with urllib.request.urlopen(req, timeout=300) as resp:
     assert resp.status == 200 and json.load(resp)["choices"], "no choices in the stock start's first chat"
 PY
