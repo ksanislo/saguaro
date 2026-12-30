@@ -204,6 +204,15 @@ public:
     void quiet() override;
     // several passes a call: the pairs of cards work on neighbouring passes at once
     int read_chunk() const override { return opt_.max_chunk * 4; }
+    // (PLAN-slow-read-chat-145) the fewest tokens NemoChonk's reads take when the host sizes a read's next chunk by
+    // TIME while a chat waits or answers (HostConfig::read_wait_chunk / read_chunk's beside path; QFN's rule for the
+    // same gap, batch_read.hpp's beside_chunk).  NemoChonk reads at 14-21 tok/s with most experts in RAM, so the
+    // host's 512-token floor made the chunk beside a chat a ~25 s pause and the chat crawled (one step per chunk:
+    // ref/small-ram-saguaro-nemochonk-nano-c-server.out, 26 tokens in 290 s).  This is the chunk that keeps that
+    // pause to a few seconds at NemoChonk's rate; it is the family's own floor, so only NemoChonk reads small beside
+    // a chat and a lone read keeps its whole chunk (read_chunk).  The card run - small-ram (c) on two T4s - is the
+    // measure that confirms/tunes the figure.
+    int64_t read_chunk_least() const override { return 64; }
     // (host-late-prompt-144) a read ends at its next pass when another request came (ReadCtx::yield): the pass is the
     // engine's smallest block - a whole pass over the experts the pass streams (read_pass, nc_model.cpp) - so a read
     // gives way at a pass's end, never inside it (the plan's "do not cut it smaller").  prefill() checks ctx.yield
