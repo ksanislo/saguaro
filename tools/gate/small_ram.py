@@ -463,7 +463,7 @@ def ask(port: int, messages: list, max_tokens: int, timeout: float = REQ_TIMEOUT
                 if not choices:
                     continue
                 delta = choices[0].get("delta") or {}
-                piece = delta.get("content")
+                piece = delta.get("content") or delta.get("reasoning_content")   # (a thinking model may spend the cap on it)
                 if piece:
                     if ttft is None:
                         ttft = time.time() - t0
@@ -495,7 +495,8 @@ def _from_json(resp: dict, t0: float) -> Answer:
     if not choices:
         return Answer(error=f"no choices in the answer ({json.dumps(resp)[:200]})", ttft_s=t)
     c = choices[0]
-    text = (c.get("message") or {}).get("content") or ""
+    m = c.get("message") or {}
+    text = m.get("content") or m.get("reasoning_content") or ""
     usage = resp.get("usage") or {}
     n = usage.get("completion_tokens")
     n = int(n) if n else (len(text) // 4 or 1)
