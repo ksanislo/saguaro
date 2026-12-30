@@ -130,10 +130,9 @@ int main() { strata::kernels::f_shared(0); return 0; }
 # the fixture's entries in the ones it fills (an empty set(...) is a legal entry: the parser takes its empty list)
 QFN_SRC_SETS = ("SAGUARO_QFN_SRC_CORE", "SAGUARO_QFN_SRC_ENGINE", "SAGUARO_QFN_SRC_ENGINE_METAL",
                 "SAGUARO_QFN_SRC_PREFILL_HOST", "SAGUARO_QFN_SRC_NGRAM", "SAGUARO_QFN_SRC_SPEC",
-                "SAGUARO_QFN_SRC_TURBO", "SAGUARO_QFN_SRC_SCHED", "SAGUARO_QFN_SRC_SCHED_GPU",
-                "SAGUARO_QFN_SRC_PLATFORM", "SAGUARO_QFN_SRC_OBS", "SAGUARO_QFN_SRC_MODEL",
-                "SAGUARO_QFN_SRC_MEM", "SAGUARO_QFN_SRC_SERVE", "SAGUARO_QFN_SRC_CONV",
-                "SAGUARO_QFN_SRC_EXEC", "SAGUARO_QFN_SRC_METAL_EXTRA")
+                "SAGUARO_QFN_SRC_SCHED", "SAGUARO_QFN_SRC_SCHED_GPU", "SAGUARO_QFN_SRC_PLATFORM",
+                "SAGUARO_QFN_SRC_MODEL", "SAGUARO_QFN_SRC_MEM", "SAGUARO_QFN_SRC_SERVE",
+                "SAGUARO_QFN_SRC_METAL_EXTRA")
 
 
 def qfn_sources_cmake(entries_by_set: dict) -> str:
