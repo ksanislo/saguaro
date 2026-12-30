@@ -2068,6 +2068,7 @@ LONGCTX_REFUSAL_RE = re.compile(
     r"|has no room for another conversation's state"
     r"|no expert slots left to give a context"
     r"|gave all it can"
+    r"|\[host\] slot \d+ ends at \d+ tokens: no memory|The answer was stopped here: no memory"
     r"|BADM \d+ 0 (?:ram|solo)\b")
 
 
@@ -2130,7 +2131,8 @@ def longctx_needle_verdict(finish, tokens, max_tokens, answer, needle) -> str | 
 LONGCTX_RESTORE_RE = re.compile(r"ctx_source=(?:disk|ram)\b|sess_event=restored|conversation cache: restored"
                                 r"|back from disk|read back a saved conversation"
                                 r"|took back a \d+-token conversation"
-                                r"|glm slots: fast take \d+ positions(?! from RAM)")
+                                r"|glm slots: fast take \d+ positions(?! from RAM)"
+                                r"|\[host\] conv: a chat of \d+ tokens read back from its file")
 
 
 def longctx_restore_lines(text: str) -> list:

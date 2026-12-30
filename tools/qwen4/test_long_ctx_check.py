@@ -254,6 +254,17 @@ class WaitSavedEngines(TempDir):
         #  case below cost a full 2 s - PLAN-tools-suite-fast.md's shorter-poll, the match rule unchanged)
         return LCC.wait_saved(self.FakeLogs(text), (0, 0), expected, 0.05, poll=0.01)
 
+    def test_the_model_hosts_lines(self):
+        """The host's own words (mortar, 1.4.4-rc1's gate, where the saves were on the disk and none was seen)."""
+        ln = ("[host] conv: a chat of 1041810 tokens saved: 14305.4 of 14371.6 MB written (a new file), "
+              "its file 14305.4 MB\n")
+        self.assertIsNotNone(self.wait(ln, 1041771))
+        self.assertIsNone(self.wait(ln, 1048000))
+        back = "[host] conv: a chat of 198852 tokens read back from its file (3295 MB, 900 ms)"
+        self.assertEqual(RG.longctx_restore_lines(back), [back])
+        end = "[host] slot 1 ends at 5321 tokens: no memory for 120 s, nothing left to give and no other"
+        self.assertEqual(RG.longctx_refusal_lines(end), [end])
+
     def test_qfn_lines(self):
         self.assertIsNotNone(self.wait("INFO sess_event=turn_saved sess_tokens=1049000"))
         self.assertIsNone(self.wait("INFO sess_event=turn_saved sess_tokens=100000"))   # (an earlier turn's)
