@@ -411,6 +411,27 @@ class SaveRestoreParsing(unittest.TestCase):
         ev = save_restore.readback_evidence(self.ENGINE_MM3, "")
         self.assertIn("read back a saved conversation of 3012 tokens", ev["read_line"])
 
+    def test_the_model_hosts_lines(self):
+        """The model host's own words (mortar, 1.4.4-rc1's gate): the save, the read-back, the drafts, the usage."""
+        log = ("[host] conv: a chat of 3041 tokens saved: 172.0 of 172.0 MB written (a new file), its file 172.0 MB\n"
+               "[host] conv: a chat of 3041 tokens read back from its file (172 MB, 17 ms)\n")
+        ev = save_restore.readback_evidence(log, "")
+        self.assertIn("3041 tokens read back from its file", ev["read_line"])
+        self.assertIn("3041 tokens saved", ev["save_line"])
+        import importlib.util, tempfile
+        mods = {}
+        for name in ("served_smoke", "vision_smoke"):
+            spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / "qwen4" / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mods[name])
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "server.log"
+            f.write_text("[host] slot 6 done (stop): 35 tokens in 221.8 ms, 10 steps; drafts 24 of 24 accepted (2.40 per step)\n")
+            self.assertEqual(mods["served_smoke"]._draft_counts([f]), [("24", "24")])
+        self.assertEqual(mods["vision_smoke"].usage_reads(
+            {"usage": {"prompt_tokens": 1830, "prompt_tokens_details": {"cached_tokens": 1813}}}), [(1830, 1813, 17)])
+        self.assertEqual(mods["vision_smoke"].usage_reads({}), [])
+
     def test_qfn_session_events(self):
         ev = save_restore.readback_evidence("", self.SERVE_QFN)
         self.assertIn("from disk", ev["read_line"])       # "reading ... back from disk" / "switched to ... from disk"

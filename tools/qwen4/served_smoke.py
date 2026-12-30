@@ -149,7 +149,9 @@ def _draft_counts(logs: list) -> list:
     acc = []
     for f in logs:
         try:
-            acc += re.findall(r"drafts accepted (\d+) of (\d+)", pathlib.Path(f).read_text(errors="replace"))
+            text = pathlib.Path(f).read_text(errors="replace")
+            acc += re.findall(r"drafts accepted (\d+) of (\d+)", text)
+            acc += re.findall(r"slot \d+ done .*?drafts (\d+) of (\d+) accepted", text)   # (the model host's line)
         except OSError:
             pass
     return acc

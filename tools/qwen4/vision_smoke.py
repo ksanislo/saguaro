@@ -186,6 +186,13 @@ def pic_conv(img: bytes, first: str | None = None) -> list:
     return msgs
 
 
+def usage_reads(r: dict) -> list:
+    """(prompt, reused, read) as the answer's usage says it: the model host logs no such line per request."""
+    u = r.get("usage") or {}
+    p, c = u.get("prompt_tokens") or 0, (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    return [(p, c, p - c)] if p else []
+
+
 def reads_after(log: pathlib.Path, anchor: str, start: int = 0, wait_s: float = 15.0) -> tuple:
     """The engine's (prompt, reused, read) of each request after `anchor` (from `start`) in its log, and where the
     text ends; waits for one at least (the engine writes its line after the answer went out).  The line's shape
@@ -247,20 +254,24 @@ def check_disk(a, cfg: dict, start, stop, log: pathlib.Path) -> tuple:
     start()
     load_s = time.time() - t0
     t1 = time.time()
-    same = answer(chat(a.port, pic_conv(digits_png(), first), max_tokens=32, **THINK_OFF))
+    same_r = chat(a.port, pic_conv(digits_png(), first), max_tokens=32, **THINK_OFF)
+    same = answer(same_r)
     same_s = time.time() - t1
     # (the restarted server may begin its log again: from its read-back line on)
-    # (the read-back line: QFN's "... conversation back from disk")
+    # (the read-back line: QFN's "... conversation back from disk", the model host's "... read back from its file")
     text = log_since(log, 0)
-    anchor = max(("read back a saved conversation", "conversation back from disk"), key=text.rfind)
+    host = "[host] " in text
+    anchor = max(("read back a saved conversation", "conversation back from disk", "tokens read back from its file"),
+                 key=text.rfind)
     at = text.rfind(anchor)   # (the last one: an earlier item's conversation may have come back from disk too)
-    r1, mark2 = reads_after(log, anchor, max(at, 0))
+    r1, mark2 = (usage_reads(same_r), 0) if host else reads_after(log, anchor, max(at, 0))
     text = log_since(log, 0)
     back = [text[at:].splitlines()[0].strip()] if at >= 0 else []
     t2 = time.time()
-    other = answer(chat(a.port, pic_conv(digits_png("24"), first), max_tokens=32, **THINK_OFF))
+    other_r = chat(a.port, pic_conv(digits_png("24"), first), max_tokens=32, **THINK_OFF)
+    other = answer(other_r)
     other_s = time.time() - t2
-    r2, _ = reads_after(log, "", mark2)
+    r2 = usage_reads(other_r) if host else reads_after(log, "", mark2)[0]
     pic_at = pic_start(tokenizer(cfg))
     ok = ("42" in first and "50" in same and bool(back) and len(r1) == 1 and r1[0][1] >= r1[0][0] - 64
           and len(r2) == 1 and r2[0][1] <= pic_at and bool(other))
