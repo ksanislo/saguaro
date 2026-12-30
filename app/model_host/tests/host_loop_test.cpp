@@ -4694,9 +4694,68 @@ void read_company_cases(bool device) {
                      fmt(reads_on).c_str());
         CHECK((reads_off == V{512, 1024, 6143, 6144}));   // (off: the lone call - max(4096, 8192), to the
                                                           //  checkpoint in one go)
-        CHECK((reads_on == V{512, 1024, 4352, 6143, 6144}));   // (on: no lone call within the window - the
-                                                               //  company's 3328, then the rest)
+         CHECK((reads_on == V{512, 1024, 4352, 6143, 6144}));   // (on: no lone call within the window - the
+                                                                //  company's 3328, then the rest)
     }
+}
+
+// (PLAN-slow-read-chat-145 step 1) the shape measured on the two T4s (ref/small-ram-saguaro-nemochonk-nano-c-server.out):
+// a 24,650-token read at 14-21 tok/s (most experts in RAM) and a 28-token chat sent 2 s into it - no words at the
+// client after 300 s (the server counted 26 tokens at 290 s).  This case is the diagnosis: the same shape on the toy,
+// the read's chunks made slow by the sleeping hook (read_hold_ms), and it prints WHERE THE CHAT'S TIME GOES - when
+// its own prompt is read, when its first step runs, when its tokens go out - beside the read's own chunk plan.  The
+// two causes the plan names are both here: the chunk is too long (every gap between the chat's tokens is a whole read
+// chunk) and the chat gets one step per chunk (read_rows takes one chunk and returns, decode_turn steps the chat once).
+// (The toy's prefill is one blocking call, so - unlike NemoChonk's passes - a chunk under way cannot be cut: the chat
+// is sent between chunks here, its own 28-token read goes in at once; on the card the chat's read waited the chunk
+// under way, the 26 s of the log.  What the toy pins is the spacing after that: one step per chunk.)
+void slow_read_chat_case(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a chat beside a slow read" : "host seat, a chat beside a slow read";
+    using MS = std::chrono::steady_clock;
+    const auto now_ms = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(MS::now().time_since_epoch()).count();
+    };
+    // NemoChonk's chunk is 2048 (read_chunk = max_chunk * 4) and two rows let the chat decode beside the read
+    // (--parallel 2).  read_hold_ms 600: a 2048-token chunk takes ~600 ms, the measured rate ~3.4 tok/ms - slow
+    // enough for the chunk's length to show in the chat's gaps, fast enough for the case to stay inside its time.
+    toy::faults().read_hold_ms = 600;
+    auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", 2048, -1, 16384, nullptr, 2048, nullptr, 1, 1);
+    const auto long_p = prompt_of(90, 12288), chat_p = prompt_of(91, 28);
+    r->submit(0, long_p, 3);
+    // the read has begun (its first chunk done): the chat goes in, as the gate's (c) sends it 2 s into the read
+    while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+    CHECK(!r->ev.s[0].read.empty() && r->ev.s[0].error.empty());
+    const int64_t t_send = now_ms();
+    r->submit(1, chat_p, 32);
+    int64_t t_prompt = 0, t_first = 0;
+    std::vector<int64_t> tok_at;   // each chat token's ms after the chat was sent
+    for (int i = 0; i < 200000 && !r->loop->idle(); ++i) {
+        const size_t pr = r->ev.s[1].read.size(), nt = r->ev.s[1].toks.size();
+        if (!r->loop->step()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            continue;
+        }
+        const int64_t now = now_ms() - t_send;
+        if (!t_prompt && r->ev.s[1].read.size() > pr) t_prompt = now;
+        if (r->ev.s[1].toks.size() > nt) {
+            for (size_t k = nt; k < r->ev.s[1].toks.size(); ++k) tok_at.push_back(now);
+            if (!t_first) t_first = now;
+        }
+    }
+    r->run();
+    toy::faults().read_hold_ms = 0;
+    CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3) && r->ev.s[0].error.empty());
+    CHECK(r->ev.s[1].toks == toy::toy_greedy(chat_p, 32) && r->ev.s[1].error.empty());
+    std::string chunks, gaps;
+    for (int64_t c : r->ev.s[0].read) chunks += std::to_string(c) + " ";
+    for (int64_t g : tok_at) gaps += std::to_string(g) + " ";
+    std::fprintf(stderr, "[slow-read-chat] the read's chunk ends: %s\n", chunks.c_str());
+    std::fprintf(stderr, "[slow-read-chat] the chat: its prompt read done %lld ms after it was sent, its first token "
+                         "%lld ms after, its tokens at %s ms\n",
+                 (long long) t_prompt, (long long) t_first, gaps.c_str());
+    std::fprintf(stderr, "[slow-read-chat] the interleaving (a read chunk end: its slot, a token: -1):");
+    for (int s : r->ev.reads) std::fprintf(stderr, " %d", s);
+    std::fprintf(stderr, "\n");
 }
 
 int main() {
@@ -4745,6 +4804,8 @@ int main() {
     read_wait_cases(true);
     read_company_cases(false);
     read_company_cases(true);
+    slow_read_chat_case(false);
+    slow_read_chat_case(true);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;
