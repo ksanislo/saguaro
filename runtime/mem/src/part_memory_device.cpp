@@ -400,11 +400,14 @@ private:
 
     // (hip_chat_ram-145 review MA / the plan's explanation (b)): the give-back's proof that the pages really
     // went - a few pages of the piece sampled with mincore while the pointer is still mapped (the plan's "a
-    // few pages, cheap": at most kProbePages, evenly spaced, the span's ends included).  A page still
-    // resident after the unregister and the discard both answered success means the registration lives on -
-    // deferred, or a neighbour piece's - and the driver holds the pages (the measurement: ~40 GiB resident
-    // against 26.6 GiB of live chats, ref/mortar-mappings.txt).  A range mincore cannot read is no proof of
-    // held bytes: false (the give-back lands).
+    // few pages, cheap": at most kProbePages, evenly spaced, the span's ends included - the last sample pinned
+    // to the piece's last page).  The sampling is sparse by design - 16 of up to npages pages, 512 for a 2 MiB
+    // piece at sysconf's page size - so a piece whose held pages are a sparse subset of its pages can still
+    // slip the check; the shape it is for is the plan's named (b): the registration lives on and the driver
+    // holds the piece's pages.  A page still resident after the unregister and the discard both answered
+    // success means the registration lives on - deferred, or a neighbour piece's - and the driver holds the
+    // pages (the measurement: ~40 GiB resident against 26.6 GiB of live chats, ref/mortar-mappings.txt).
+    // A range mincore cannot read is no proof of held bytes: false (the give-back lands).
     static constexpr size_t kProbePages = 16;
     bool pages_resident(void* p, size_t bytes) {
 #if defined(__linux__)
@@ -415,8 +418,12 @@ private:
         if (npages == 0) return false;
         const size_t step = npages > kProbePages ? (npages - 1) / (kProbePages - 1) : 1;
         for (size_t i = 0; i < npages; i += step) {
+            // (review NB): the piece's own i-th page - the offset was missing, so every iteration asked about
+            // the first page - and the last sample pinned to npages - 1, so the span's ends are really
+            // sampled, as the comment above claims.
+            const size_t at = (i + step >= npages) ? (npages - 1) : i;
             unsigned char v = 0;
-            if (::mincore(p, pagesz, &v) != 0) return false;
+            if (::mincore((char*) p + at * pagesz, pagesz, &v) != 0) return false;
             if (v & 1) return true;
         }
         return false;
