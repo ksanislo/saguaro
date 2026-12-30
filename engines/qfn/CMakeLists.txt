@@ -2317,13 +2317,16 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # `ngram.cpp` was host-only in `strata_kernels` because `ple.cu` shares its geometry constants (the constants are
   # the header's; ple.cu never called a symbol from it).  qfn-drafts-145 (S6) moved the TU to the family seat
   # (models/qfn/qfn_ngram.cpp - the host's PLE layer is the family's); the tests that read through it compile the
-  # moved TU directly, as ple_reader_test has always compiled ple_reader.cpp.
+  # moved TU directly, as ple_reader_test has always compiled ple_reader.cpp.  (Review fix F1: PleTable's methods
+  # call into PleReader, which no linked library carries after the move, so ple_parity compiles qfn_ple_reader.cpp
+  # too - the ple_reader_test shape.)
   #
   # The pack, the original GGUF and the ggml capture are all REQUIRED inputs: this test's oracles are real
   # artifacts, so the working directory is pinned to the source tree and a missing input is a hard error
   # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
   # re-learning.
-  add_executable(ple_parity src/kernels/ple_parity.cpp ../../models/qfn/qfn_ngram.cpp)
+  add_executable(ple_parity src/kernels/ple_parity.cpp ../../models/qfn/qfn_ngram.cpp
+                 ../../models/qfn/qfn_ple_reader.cpp)
   target_include_directories(ple_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   set(SAGUARO_PLE_FIXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro" CACHE PATH
@@ -3840,7 +3843,10 @@ if(SAGUARO_NATIVE_EXPERTS)
   endif()
   if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     if(NOT TARGET native_expert_parity)   # (the top project defines this name too - one target per name in one CMake)
-      add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
+      # (Review fix F1: check_gguf_ple/check_load read through PleTable, whose methods call into PleReader - after
+      #  the S6 move neither is in any library this target links, so both moved TUs are compiled directly)
+      add_executable(native_expert_parity src/kernels/native_expert_parity.cpp ../../models/qfn/qfn_ngram.cpp
+                     ../../models/qfn/qfn_ple_reader.cpp)
       target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
       # strata_engine: the --load-check mode runs the engine's start-up checks (NativeDense, check_experts_gguf)
       target_link_libraries(native_expert_parity PRIVATE strata_engine strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
@@ -3914,14 +3920,17 @@ if(SAGUARO_NATIVE_EXPERTS)
   endif()
   # #296's real-weight checks (OrcaRouter Q4_K_S files; docs/ORCA_Q4_K_S.md) - test programs, not part of a release
   if(SAGUARO_ENABLE_CUDA AND SAGUARO_BUILD_TESTS)
-    # (qfn-drafts-145 S6: the PLE table's TU is models/qfn/qfn_ngram.cpp's now; the tests compile it directly)
-    add_executable(ple_q5_parity src/kernels/ple_q5_parity.cpp ../../models/qfn/qfn_ngram.cpp)
+    # (qfn-drafts-145 S6: the PLE table's TU is models/qfn/qfn_ngram.cpp's and the reader's is models/qfn/
+    #  qfn_ple_reader.cpp's now; the tests compile both directly - review fix F1, the reader half was missing)
+    add_executable(ple_q5_parity src/kernels/ple_q5_parity.cpp ../../models/qfn/qfn_ngram.cpp
+                   ../../models/qfn/qfn_ple_reader.cpp)
     target_link_libraries(ple_q5_parity PRIVATE strata_kernels strata_artifact ggml-base ${_strata_gpu_runtime_target})
     add_executable(q5_projection_parity src/kernels/q5_projection_parity.cpp)
     target_include_directories(q5_projection_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(q5_projection_parity PRIVATE strata_kernels strata_artifact ggml-base ${_strata_gpu_runtime_target})
     # #291: the FP8 PLE table (tools/ple_fp8_pack.py) through PleTable vs the checkpoint's own values
-    add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp ../../models/qfn/qfn_ngram.cpp)
+    add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp ../../models/qfn/qfn_ngram.cpp
+                   ../../models/qfn/qfn_ple_reader.cpp)
     target_link_libraries(ple_fp8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
 endif()
