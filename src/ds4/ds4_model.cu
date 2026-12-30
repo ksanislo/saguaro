@@ -30,14 +30,14 @@
 
 #include "ds4_gguf.cuh"
 #if defined(MAYA_USE_HIP)
-#include "ds4_iq.cuh"
+#include "../kernels/iq.cuh"
 #endif
-#include "ds4_gguf_cpu.hpp"
-#include "ds4_iq.cuh"
+#include "../kernels/gguf_cpu.hpp"
+#include "../kernels/iq.cuh"
 #include "ds4_kernels.cuh"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_peer_vmm.hpp"          // (SAGUARO_DS4_PEER_VMM: peer access per allocation, not per context)
-#include "ds4_lt.hpp"
+#include "../kernels/lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_multi_attn.hpp"
@@ -45,7 +45,7 @@
 #include "ds4_pcie.cuh"
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
-#include "ds4_q6k.cuh"
+#include "../kernels/q6k.cuh"
 #include "saguaro/experts/worker_pool.hpp"   // (ds4-tiers-145 step 2: the CPU workers and the file-read queue - the shared tier's, the ticket's CAS and all)
 #include "ds4_path_policy.hpp"
 #include "saguaro/experts/recent_picks.hpp"   // (ds4-tiers-145: the conversation's recent picks lead the guesses - the shared tier's ring, SAGUARO_DS4_PREFETCH_RECENT's signal)

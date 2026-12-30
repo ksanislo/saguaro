@@ -315,7 +315,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         }
         s0 = s1 = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
     } else if constexpr (T == T_IQ1_M) {
-        // as DeepSeek's iq1_decode (src/ds4/ds4_iq.cu): a value d s (g + delta) with g in {-1, 0, 1} and delta +-1/8 is the
+        // as DeepSeek's iq1_decode  (src/kernels/iq.cu): a value d s (g + delta) with g in {-1, 0, 1} and delta +-1/8 is the
         // int8 code 8 g +- 1 times d s / 8 - iq1s_grid_gpu's nibble n = g + 1 times 8 in bits 3..6 of each byte, biased by
         // 0x79 (+1/8: 8 n - 7) or 0x77 (-1/8: 8 n - 9), the top bit flipped back (no byte carries into the next)
         const uint32_t* g = (const uint32_t*) grid;

@@ -1,6 +1,6 @@
 // src/hy4/hy4_lane.hpp - saguaro-hy4's CPU lane: the routed experts that are not in VRAM, computed on the CPU from the
 // model's file (read in place - the page cache keeps what it can) while the GPU computes the others.  The arithmetic is
-// maya-ds4's CPU rows for a GGUF's experts (src/ds4/ds4_iq_cpu.cpp: ggml-cpu's dots, its native multi-token rows where
+// maya-ds4's CPU rows for a GGUF's experts (src/kernels/iq_cpu.cpp: ggml-cpu's dots, its native multi-token rows where
 // they are ggml's bits) with the clamped SwiGLU between gate / up and down.
 #pragma once
 
@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "ds4/ds4_gguf_cpu.hpp"
+#include "../kernels/gguf_cpu.hpp"
 
 namespace hy4 {
 

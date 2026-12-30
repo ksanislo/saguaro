@@ -527,7 +527,7 @@ inline uint64_t pinned_bytes(const Facts& f, int cards, int P, int rows = 1) {
 }
 
 // What a card gives out after the load, outside the engine's own buffers: the prompt kernels' rows at the first read
-// (src/ds4/ds4_iq.cu light_buf: 512 experts x 16 rows x 8192, INT8 and a scale per 32), exact; the recorded step of each
+// (src/kernels/iq.cu light_buf: 512 experts x 16 rows x 8192, INT8 and a scale per 32), exact; the recorded step of each
 // chat and the kernels' code, not measured; on AMD the libraries' own memory as Hy4 charges it (src/hy4/hy4_plan.hpp).
 inline uint64_t late_bytes(int rows, bool hip) {
     const uint64_t light = 512ull * 16 * 8192 + 512ull * 16 * 1024;

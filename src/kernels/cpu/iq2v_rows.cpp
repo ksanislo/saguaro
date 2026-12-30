@@ -1,5 +1,5 @@
 // src/kernels/cpu/iq2v_rows.cpp - the CPU lane's IQ2_XXS and IQ2_S rows, second generation: ggml-cpu's dot to the
-// bit, a third to a half faster than the lane's earlier rows.  ds4_iq_cpu.cpp checks each form against ggml-cpu's dot
+// bit, a third to a half faster than the lane's earlier rows.  iq_cpu.cpp checks each form against ggml-cpu's dot
 // and takes the fastest this CPU runs (own(): g_iq2v / g_iq2sv).  Built for the baseline x86-64 with each function's
 // instruction set its own (GCC / Clang target attributes; MSVC: /arch:AVX2 on this file, for its VEX encodings, and
 // the AVX-512 form compiled from this file under /arch:AVX512 - the avx512 variant - IQ2V_PART below), so a form
@@ -41,7 +41,7 @@
 #define IQX_TARGET(s)
 #endif
 #define IQ_AVX2 IQX_TARGET("avx2,fma")
-// AVX-VNNI's intrinsics: GCC 11, Clang 12, MSVC 2022 (as ds4_gguf_cpu.cpp's MXFP4 tier)
+// AVX-VNNI's intrinsics: GCC 11, Clang 12, MSVC 2022 (as gguf_cpu.cpp's MXFP4 tier)
 // (MAYA_NO_AVXVNNI: the assembler has no AVX-VNNI - Rocky / RHEL 9's binutils 2.35 - so the tier is left out,
 //  vnni_form() says so and the AVX2 form runs in its place; CMake checks it)
 #if !defined(MAYA_NO_AVXVNNI) && \

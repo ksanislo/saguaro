@@ -79,8 +79,8 @@ class RealTree(unittest.TestCase):
         b = built()
         self.assertEqual(set(C.classify("src/hy4/hy4_lane.cpp", b)[0]), {"Hy4", "Inkling"})    # maya-ik2's CPU lane
         self.assertLessEqual({"DeepSeek", "MiniMax", "Hy4"}, set(C.classify("src/ds4/ds4_os.hpp", b)[0]))
-        # (ours: saguaro-hy4 and saguaro-ik2 build their IQ CPU rows from their own src/hy4/ds4 copy)
-        self.assertLessEqual({"DeepSeek", "MiniMax"}, set(C.classify("src/ds4/ds4_iq_cpu.cpp", b)[0]))
+        # (ours: the shared src/kernels CPU rows every engine now builds from)
+        self.assertLessEqual({"DeepSeek", "MiniMax"}, set(C.classify("src/kernels/iq_cpu.cpp", b)[0]))
 
     def test_shared_python_and_build_files_touch_all(self):
         b = built()

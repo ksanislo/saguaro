@@ -47,7 +47,7 @@
 #include "saguaro/spec/suffix_drafter.hpp"
 #include "../ds4/ds4_watchdog.hpp"   // (--serve's heartbeat rule, maya-ds4's)
 #ifdef MAYA_USE_HIP
-#include "ds4_lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
+#include "../kernels/lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
 #endif
 #include "saguaro/kernels/cpu/pool.hpp"
 #include "saguaro/platform/fatal_trace.hpp"

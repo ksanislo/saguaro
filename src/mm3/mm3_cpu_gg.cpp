@@ -1,5 +1,5 @@
 // src/mm3/mm3_cpu_gg.cpp - maya-mm3's CPU lane for a GGUF's routed experts (mm3_cpu.hpp's gg_run): maya-ds4's CPU rows
-// (src/ds4/ds4_iq_cpu.cpp - ggml-cpu's dots, or its own multi-token rows where they are their bits) on the lane's
+// (src/kernels/iq_cpu.cpp - ggml-cpu's dots, or its own multi-token rows where they are their bits) on the lane's
 // threads, with MiniMax's swigluoai between gate / up and down.
 //
 // A call: the tokens' x rounded once to each activation type the gate and up take (ggml's Q8_K for the i-quants: the
@@ -9,7 +9,7 @@
 // slot by slot: a token's sum is the same bits in a window as alone.
 #include "mm3_cpu.hpp"
 
-#include "../ds4/ds4_gguf_cpu.hpp"
+#include "../kernels/gguf_cpu.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -1,4 +1,4 @@
-// src/ds4/ds4_lt.hpp - the prompt path's dense GEMMs on hipBLASLt (AMD): each shape's fastest kernel, measured here.
+// src/kernels/lt.hpp - the prompt path's dense GEMMs on hipBLASLt (AMD): each shape's fastest kernel, measured here.
 //
 // hipBLASLt's own first pick for these shapes is often a slow kernel (gfx1151, a chunk of 2048 rows: ~5 TFLOP/s, the
 // best of its candidates ~25-35): the first product of a shape times the heuristic's candidates once on this GPU and

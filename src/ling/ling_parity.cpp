@@ -1,9 +1,9 @@
 // src/ling/ling_parity.cpp - GPU-identical CPU expert lane (-ffp-contract=off) and ggml row verification.
 #include "ling_parity.hpp"
 
-#include "ds4_gguf_cpu.hpp"
+#include "../kernels/gguf_cpu.hpp"
 #include "ds4_lane_parity.hpp"
-#include "ds4_par_exp.h"
+#include "../kernels/par_exp.h"
 
 #include <ggml-cpu.h>
 #include <ggml.h>
@@ -67,7 +67,7 @@ inline int q3k_scale(const uint8_t* sc, int j) {
     return (int) v - 32;
 }
 
-// Compute one 32-value sub-block dot matching ds4_iq.cu::sub_dot<T, -1> bit-for-bit.
+// Compute one 32-value sub-block dot matching iq.cu::sub_dot<T, -1> bit-for-bit.
 float sub_dot_exact(int type, const uint8_t* row, int kb, const int8_t* xq) {
     const int ib = kb & 7;
     int8_t wq[32];
@@ -191,7 +191,7 @@ float row_parity_exact(int type, const uint8_t* row, int k, const void* act, int
         }
         acc[lane] = a;
     }
-    // Pairwise XOR-shuffle order matching ds4_iq.cu::lanes_sum<RW>
+    // Pairwise XOR-shuffle order matching iq.cu::lanes_sum<RW>
     for (int step = lpr >> 1; step >= 1; step >>= 1) {
         for (int i = 0; i < step; ++i) acc[i] = acc[i] + acc[i + step];
     }

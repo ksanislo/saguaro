@@ -291,7 +291,7 @@ bool mat_supported(uint32_t type) {
 }
 
 #if NEMOCHONK_MMQ
-// QFN's prompt products (engines/qfn/src/prefill/moe_mmq.cu, the DS4 dense use in src/ds4/ds4_iq.cu mmq_up): a
+// QFN's prompt products (engines/qfn/src/prefill/moe_mmq.cu, the DS4 dense use in src/kernels/iq.cu mmq_up): a
 // Q8_0 or K-quant (Q4_K / Q5_K / Q6_K) matrix times rows past the GEMV's through llama.cpp's MMQ - q8_1
 // activations laid out (DS) for the weight type, int8 tensor cores, f32 out
 namespace {
@@ -316,7 +316,7 @@ bool mmq_on() {
 }
 // x (rows, cols) quantized once for every product of a group; false: not taken (the caller's kernels run).
 // `type` is the weight's ggml type: the q8_1 activations are laid out (DS) for it, so it must be the type
-// mmq_run puts in Product.type - the DS4 dense pattern (src/ds4/ds4_iq.cu's quantize / p.type pair)
+// mmq_run puts in Product.type - the DS4 dense pattern (src/kernels/iq.cu's quantize / p.type pair)
 MmqDev* mmq_prepare(const float* x, int64_t rows, int64_t cols, int type) {
     if (!mmq_on() || rows < kMmqMinRows || cols % 256) return nullptr;
     const int d = dev::current_device();

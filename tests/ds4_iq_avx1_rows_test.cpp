@@ -11,7 +11,7 @@
 //   ds4_iq_avx1_rows_test --bench         single-thread timing of each type's rows on the path this run takes (1, 2
 //                                         and 4 tokens, 64-row calls over ~96 MB of weights); run it with
 //                                         DS4_IQ_OWN=1 and DS4_IQ_OWN=0 to compare ours with ggml-cpu's dot
-#include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/kernels/gguf_cpu.hpp"
 
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -188,7 +188,7 @@ void bench(int type, int nt, RowsFn fn = nullptr, const char* name = nullptr) {
                 gg::iq_cpu_own_rows(type) ? "on" : "off");
 }
 
-// AVX with the OS saving the YMM state, without AVX2 (the rows' own check: ds4_iq_cpu.cpp's iq_isa, avx1)
+// AVX with the OS saving the YMM state, without AVX2 (the rows' own check: iq_cpu.cpp's iq_isa, avx1)
 bool cpu_avx1() {
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     __builtin_cpu_init();

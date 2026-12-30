@@ -1,5 +1,5 @@
 // tests/ds4_iq_host_test.cpp - maya-ds4's i-quant pieces that run on the host, no GPU:
-//   - IQ1_M's code table (the persistent device kernels' decode: src/ds4/ds4_iq1_codes.hpp), built here as the device
+//   - IQ1_M's code table (the persistent device kernels' decode: src/kernels/iq1_codes.hpp), built here as the device
 //     builds it from ggml's grid: each entry against the codes worked out value by value from ggml's int8 grid, then
 //     every value of IQ1_M blocks decoded through it (codes, scales, d / 8: the products the kernels take) equal to
 //     ggml's own dequantize_row_iq1_m bit for bit - blocks that take every entry of the table, and random ones;
@@ -7,8 +7,8 @@
 //   - IQ4_NL experts on the CPU lane (iq_cpu_gate_up / iq_cpu_down, as the engine calls them) bit for bit ggml-cpu's
 //     own dot, alone and beside other types, DeepSeek-V4.1-Flash's geometry, a tensor-parallel member's (n_ff 1152)
 //     and a small one, 1 to 16 tokens a call, whole matrices and row ranges that start mid-way.
-#include "../src/ds4/ds4_gguf_cpu.hpp"
-#include "../src/ds4/ds4_iq1_codes.hpp"
+#include "../src/kernels/gguf_cpu.hpp"
+#include "../src/kernels/iq1_codes.hpp"
 
 // (the GPU builds' tables - iq1s_grid_gpu, the device kernels' grid; ggml's C / C++ branch has the CPU's iq1s_grid
 // instead, and its SYCL branch declares the GPU ones as plain arrays)

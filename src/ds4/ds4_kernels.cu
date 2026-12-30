@@ -4,7 +4,7 @@
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
-#include "ds4_q6k.cuh"
+#include "../kernels/q6k.cuh"
 #include "saguaro/experts/worker_pool.hpp"   // (ds4-tiers-145 step 2: the CPU workers - the shared tier's pool)
 
 #include <cuda_fp16.h>

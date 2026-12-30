@@ -1,9 +1,9 @@
-// src/ds4/ds4_q6k_mmv.hpp - the tuned dense Q6_K mat-vec's arithmetic (SAGUARO_DS4_Q6K_MMV, X11), shared between the
-// device kernel (ds4_iq.cu's q6k_mmv_kernel) and its CPU test (tests/ds4_q6k_mmv_test.cpp), which runs the whole
+// src/kernels/q6k_mmv.hpp - the tuned dense Q6_K mat-vec's arithmetic (SAGUARO_DS4_Q6K_MMV, X11), shared between the
+// device kernel (iq.cu's q6k_mmv_kernel) and its CPU test (tests/ds4_q6k_mmv_test.cpp), which runs the whole
 // kernel body - the lanes' sub-block walks, the dots, the warp butterfly - for both bodies and checks them bit for bit.
 //
 // The dense Q6_K of a GGUF goes through ds4_iq's generic low-bit GEMV: a warp a row, lane l the sub-blocks
-// kb = l, l + 32, ..., and every one of those sub-blocks decoded from a fresh pair of 9-word windows (ds4_iq.cu's
+// kb = l, l + 32, ..., and every one of those sub-blocks decoded from a fresh pair of 9-word windows (iq.cu's
 // decode<kQ6_K>).  For this type that is unpack-bound on a T4: 18 loads, two align-and-shift address setups and an
 // integer multiply per 32 values, every one of them loop-variant.  But a lane's sub-blocks are one quarter of every
 // fourth superblock - kb = lane + 32t keeps kb & 7 constant, and four superblocks are 840 bytes, a multiple of 4 - so
@@ -50,7 +50,7 @@ DS4_Q6K_HD inline uint32_t ld4w(const void* p) {   // 4 bytes from a 4-byte alig
 #endif
 }
 
-DS4_Q6K_HD inline uint16_t ldhw(const void* p) {   // the block scale's 2 bytes (ds4_iq.cu's h2f reads the same)
+DS4_Q6K_HD inline uint16_t ldhw(const void* p) {   // the block scale's 2 bytes (iq.cu's h2f reads the same)
 #if defined(__CUDACC__) || defined(__HIPCC__)
     return *(const uint16_t*) p;
 #else
@@ -81,10 +81,10 @@ DS4_Q6K_HD inline int dot4(int a, int b, int acc) {
 #endif
 }
 
-// the two F32 steps of the dot tail, named so the test can pin them: an explicit multiply (ds4_iq.cu's fmul_no_fma /
+// the two F32 steps of the dot tail, named so the test can pin them: an explicit multiply (iq.cu's fmul_no_fma /
 // __fmul_rn: never contracted - the CPU test builds -ffp-contract=off for the same reason) and the accumulator's fma
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-DS4_Q6K_HD inline float mul_rn(float a, float b) { return __fmul_rn(a, b); }   // (ds4_iq.cu's fmul_no_fma)
+DS4_Q6K_HD inline float mul_rn(float a, float b) { return __fmul_rn(a, b); }   // (iq.cu's fmul_no_fma)
 #else
 DS4_Q6K_HD inline float mul_rn(float a, float b) { return a * b; }
 #endif
@@ -93,7 +93,7 @@ DS4_Q6K_HD inline float mul_rn(float a, float b) { return a * b; }
 DS4_Q6K_HD inline float fma_rn(float a, float b, float c) { return fmaf(a, b, c); }
 
 // a 32-value sub-block of a Q6_K row: 32 int8 codes (four to a word), the two 16-value int8 scales, the F16 block
-// scale - ds4_iq.cu's Sub for kQ6_K (no minimum: Ty<kQ6_K>::MIN is 0)
+// scale - iq.cu's Sub for kQ6_K (no minimum: Ty<kQ6_K>::MIN is 0)
 struct Q6kSub {
     int q[8];
     int s0, s1;
@@ -112,7 +112,7 @@ DS4_Q6K_HD inline void q6k_codes(const uint32_t lw[9], const uint32_t hw[9], uin
     }
 }
 
-// ---------------------------------------------------------------- the generic body (ds4_iq.cu's decode<kQ6_K>)
+// ---------------------------------------------------------------- the generic body (iq.cu's decode<kQ6_K>)
 // one sub-block, its two 9-word windows loaded and funnel-shifted per call: the loop-variant address arithmetic the
 // tuned body hoists.  The reference the tuned codes, and the whole-row outputs, must match bit for bit.
 DS4_Q6K_HD inline void q6k_sub_generic(const uint8_t* __restrict__ row, int kb, Q6kSub& s) {
@@ -183,7 +183,7 @@ DS4_Q6K_HD inline void q6k_lane_step(Q6kLane& ln) {
     ln.dp += kLaneStep;
 }
 
-// sub_dot's Q6_K case verbatim (ds4_iq.cu, Ty<kQ6_K>::MIN == 0 so no minimum term): the two halves' exact integer
+// sub_dot's Q6_K case verbatim (iq.cu, Ty<kQ6_K>::MIN == 0 so no minimum term): the two halves' exact integer
 // dots against the 32 int8 activations, then d * (s0 * lo + s1 * hi) as one explicit multiply
 DS4_Q6K_HD inline float q6k_sub_dot(const Q6kSub& s, const int32_t xa[4], const int32_t xb[4]) {
     int lo = dot4(s.q[0], xa[0], 0);

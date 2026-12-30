@@ -1,11 +1,11 @@
 // src/mm3/mm3_gguf.cu - maya-mm3's GGUF weights on the device (mm3_gguf.cuh): the activations' rounding, the dense
-// GEMVs and GEMMs, the routed experts' passes and their combine around maya-ds4's kernels (src/ds4/ds4_iq.cu).
+// GEMVs and GEMMs, the routed experts' passes and their combine around the shared kernels (src/kernels/iq.cu).
 #include "mm3_gguf.cuh"
 
 #include "mm3_env.hpp"
 #include "mm3_gv.cuh"
-#include "../ds4/ds4_iq.cuh"
-#include "../ds4/ds4_lt.hpp"
+#include "../kernels/iq.cuh"
+#include "../kernels/lt.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>

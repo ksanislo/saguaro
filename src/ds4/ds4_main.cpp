@@ -36,7 +36,7 @@
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
-#include "ds4_iq.cuh"
+#include "../kernels/iq.cuh"
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_slots.hpp"

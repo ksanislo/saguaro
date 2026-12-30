@@ -25,8 +25,8 @@
 #include "hy4_ring.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_spill.hpp"
-#include "ds4/ds4_iq.cuh"
-#include "ds4/ds4_lt.hpp"
+#include "../kernels/iq.cuh"
+#include "../kernels/lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "saguaro/program/prompt_chunks.hpp"   // (PF1: a forward's equal chunks)
@@ -2753,7 +2753,7 @@ struct Model::Impl {
         //  experts is charged here, before the expert residency is sized - ROCm keeps more of the free figure for
         //  itself than the open's reading left room for: the 32K start died on a 198 MiB cudaMalloc 8 s into the
         //  load and the 131K one on the iq light sets' scratch at the warm-up - 64 MB of int8 rows and their 8 MB
-        //  float twin (kLightMaxExp kLightRows rows of 8192: ds4_iq.cu), a set per device and stream, so two are
+        //  float twin (kLightMaxExp kLightRows rows of 8192: iq.cu), a set per device and stream, so two are
         //  counted.  hipBLASLt's 64 MB workspace needs no charging here: prepare() above took it before the free
         //  VRAM was read (batch 8's fix), and a card it would not sit on never allocates it (init_dev says so
         //  once).  What is left - the warm-up's first kernels' buffers, the 198 MiB one and the runtime's own

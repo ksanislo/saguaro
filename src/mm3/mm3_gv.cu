@@ -1,6 +1,6 @@
 // src/mm3/mm3_gv.cu - maya-mm3's dense GEMVs (mm3_gv.cuh).  The block layouts are ggml's (ggml-common.h, MIT,
-// third_party/ggml/LICENSE); each sub-block's codes and scales are exactly ds4_iq.cu's decode (the same integers and
-// floats), its sum exactly ds4_iq.cu's sub_dot, so a row's sums are ds4_iq's mv's to the bit.
+// third_party/ggml/LICENSE); each sub-block's codes and scales are exactly iq.cu's decode (the same integers and
+// floats), its sum exactly iq.cu's sub_dot, so a row's sums are ds4_iq's mv's to the bit.
 #include "mm3_gv.cuh"
 
 #include <cuda_fp16.h>
@@ -28,7 +28,7 @@ __device__ __forceinline__ uint32_t funnel(uint32_t lo, uint32_t hi, uint32_t sh
     return (uint32_t) ((((unsigned long long) hi << 32) | lo) >> sh);
 }
 
-// a sub-block's codes and scales (ds4_iq.cu's Sub): weight i = d s q_i - m, s / m of its half
+// a sub-block's codes and scales (iq.cu's Sub): weight i = d s q_i - m, s / m of its half
 struct Sub {
     int q[8];
     float d, m;    // (the K-quants with a minimum: m0 = m1 = m)
@@ -183,7 +183,7 @@ struct Raw<kQ8_0> {   // 34 bytes (2-aligned): d | qs[32]; a sub-block is a bloc
 template <int T>
 constexpr bool kMin = T == kQ4_K || T == kQ5_K;
 
-// ds4_iq.cu's sub_dot to the bit: an exact integer dot, its scales in F32 with explicit roundings; the minimum's sums
+// iq.cu's sub_dot to the bit: an exact integer dot, its scales in F32 with explicit roundings; the minimum's sums
 // (sl, sh: the activations' 16-value sums, the same integers its dp4a with 0x01010101 make)
 template <int T>
 __device__ __forceinline__ float dot(const Sub& s, const int4& xa, const int4& xb, int sums) {
@@ -203,7 +203,7 @@ __device__ __forceinline__ float dot(const Sub& s, const int4& xa, const int4& x
     return v;
 }
 
-__device__ __forceinline__ float warp_sum(float v) {   // (ds4_iq.cu's butterfly)
+__device__ __forceinline__ float warp_sum(float v) {   // (iq.cu's butterfly)
 #if defined(MAYA_USE_HIP) && defined(__gfx906__)
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f));
     v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f));

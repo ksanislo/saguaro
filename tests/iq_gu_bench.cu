@@ -1,8 +1,8 @@
 // tests/iq_gu_bench.cu - ds4_iq's token-window experts (iq::gate_up / iq::down, the grouped form) alone on Hy4-flash's
 // routed experts (1536 x 1536, IQ2_XXS and IQ3_XXS): G experts of NE entries each, time and a checksum (random blocks,
 // no model).  Built by hand: nvcc -O3 -std=c++17 -arch=sm_70 -DMAYA_DS4_IQ_ONLY -DDS4_IQ_MIN_FORMS -Iinclude -Isrc
-// -I<ggml>/src -I<ggml>/include tests/iq_gu_bench.cu src/ds4/ds4_iq.cu -o iq_gu_bench
-#include "ds4/ds4_iq.cuh"
+// -I<ggml>/src -I<ggml>/include tests/iq_gu_bench.cu src/kernels/iq.cu -o iq_gu_bench
+#include "kernels/iq.cuh"
 
 #include <cuda_fp16.h>
 #include <cstdio>

@@ -1,4 +1,4 @@
-// src/ds4/ds4_iq.cuh - a GGUF's routed experts in ggml's low-bit block types on the device for maya-ds4: the i-quants
+// src/kernels/iq.cuh - a GGUF's routed experts in ggml's low-bit block types on the device for maya-ds4: the i-quants
 // IQ1_S, IQ1_M, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and the K-quants Q2_K, Q3_K, Q4_K (256 values a block, ggml's
 // layouts: ggml-common.h, llama.cpp MIT), IQ4_NL (32 values a block); Q5_K and Q6_K for a GGUF's dense matrices.  ds4_gguf.cu sends an expert
 // layer's gate / up, or its down, here when that role is not MXFP4 (x3::ExpertLayout::fmt kFmtMXFP4 with K[r] = role
@@ -74,7 +74,7 @@ struct Args {
     float lin = 0.0f;        // (kActSitu) its linear beta
     int tu = 0;              // the up's type when it is not the gate's (0: tg; any act): gate and up then in two passes,
                              // the gate's sums in h first - each value the same as one pass gives
-    int pexp = 0;            // 1: the token kernels' SwiGLU takes exp_portable (ds4_par_exp.h, DS4_LANE_PARITY), the
+    int pexp = 0;            // 1: the token kernels' SwiGLU takes exp_portable (par_exp.h, DS4_LANE_PARITY), the
                              // CPU lane's exp bit for bit, in place of CUDA's expf (its ex2.approx)
 };
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
@@ -167,6 +167,15 @@ struct MvJob {
     float alpha = 1.0f;
 };
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
+/// H jobs alike but for their offsets, in one launch (a 3D matrix's heads): job h = b with w + h w_stride (bytes),
+/// xq + h xq_stride, xd + h xd_stride, y + h y_stride; each row's sums as mv's.  false: a type or size mv refuses.
+bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t xd_stride, size_t y_stride,
+              cudaStream_t s);
+/// (tests) mv_heads's short-row form (SAGUARO_IQ_MV_RW: rows of at most 16 sub-blocks packed 2 or 4 a warp, the same
+/// bits): 1 / 0 on / off whatever the environment, -1 back to SAGUARO_IQ_MV_RW (default: on with gfx1100)
+void set_mv_rows(int on);
+/// (tests) whether mv_heads packs short rows on the current GPU now (set_mv_rows, else SAGUARO_IQ_MV_RW, else gfx1100)
+bool mv_rows_on();
 
 /// The tuned dense Q6_K mat-vec (X11, SAGUARO_DS4_Q6K_MMV / DS4_Q6K_MMV, default off): enabled() is the switch's
 /// state, taken() the mv launches it has taken since process start (the INFO counter: taken() > 0 proves the kernel
@@ -185,11 +194,18 @@ bool decode_values(int type, const uint8_t* w, int k, int n, float* sub, float* 
 /// The token / window kernels and the light sets of experts of <= 4 rows for the types of a large codebook (IQ1_S,
 /// IQ1_M, IQ2_S: 8 KiB and more), maya-ds4's on CUDA: a grid of the blocks the device holds at once, each block loading
 /// its codebook once and taking work items (a group, a tile of rows) round it - IQ1_M's codes then from a table of 4096
-/// entries (ds4_iq1_codes.hpp).  Each output the same lanes' sums in the same order as the full grid's: the same bits.
+/// entries (iq1_codes.hpp).  Each output the same lanes' sums in the same order as the full grid's: the same bits.
 /// DS4_IQ_PERSIST=0 (SAGUARO_DS4_IQ_PERSIST): the full grids, as before (HIP and maya-mm3: always); unset: on for a device of
 /// compute capability 8.0 and up, off below (a V100 is about 2% slower with them); 1: on everywhere.  (tests)
 /// set_persist(1 / 0): on / off for the calls after it, -1: the environment's again.
 bool persist_on();
 void set_persist(int on);
+
+/// (saguaro-hy4 on AMD, card batch 13) the light sets' scratch (light_buf: kLightMaxExp kLightRows rows, 64 MB and
+/// their float twin) is made at the first set - after the engine's plan has placed everything on the cards.  The
+/// engine registers a callback around its load and warm-up: a scratch that does not fit may then take a layer's
+/// resident experts back off the device (the expert cache gives way) and the allocation tries once more.  The
+/// pointer is null at every other allocation and while the engine answers.
+void set_give_way(void (*fn)(size_t));
 
 }  // namespace maya::ds4::gguf::iq

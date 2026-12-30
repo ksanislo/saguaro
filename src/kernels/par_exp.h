@@ -1,4 +1,4 @@
-// src/ds4/ds4_par_exp.h - the experts' SwiGLU with an exp of plain IEEE operations, the same bits on the device and on
+// src/kernels/par_exp.h - the experts' SwiGLU with an exp of plain IEEE operations, the same bits on the device and on
 // the CPU lane (DS4_LANE_PARITY, mw00/project-maya#644).  CUDA's expf goes through ex2.approx (the SFU's own
 // approximation), which a CPU cannot reproduce; this exp uses only fma, multiply, add and an exact power-of-two scale,
 // each rounded once, so a host built with -ffp-contract=off and the device's _rn intrinsics give every value alike.

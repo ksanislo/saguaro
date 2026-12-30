@@ -17,7 +17,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "../src/hy4/ds4/ds4_iq.cuh"
+#include "../src/kernels/iq.cuh"
 #include "../src/hy4/hy4_kernels.cuh"
 #include "../src/hy4/hy4_lane.hpp"
 

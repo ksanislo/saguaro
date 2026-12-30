@@ -79,7 +79,7 @@ struct Sc16Tab {
 constexpr Sc16Tab sc16_4;
 
 // qwords t[a] t[b] t[c] t[d] without the shuffle port: broadcast loads put together by dword blends (p015), not
-// set_epi64x's inserts (ds4_iq_cpu.cpp's tab4)
+// set_epi64x's inserts (iq_cpu.cpp's tab4)
 inline __m256i bq(const uint64_t* p) { return _mm256_castpd_si256(_mm256_broadcast_sd((const double*) p)); }
 inline __m256i tab4(const uint64_t* t, unsigned a, unsigned b, unsigned c, unsigned d) {
     return _mm256_blend_epi32(_mm256_blend_epi32(bq(t + a), bq(t + b), 0x0C),

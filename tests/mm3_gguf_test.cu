@@ -1,4 +1,4 @@
-// tests/mm3_gguf_test.cu - maya-mm3's GGUF weights (src/mm3/mm3_gguf.cu over maya-ds4's src/ds4/ds4_iq.cu, the CPU
+// tests/mm3_gguf_test.cu - maya-mm3's GGUF weights (src/mm3/mm3_gguf.cu over maya-ds4's src/kernels/iq.cu, the CPU
 // lane's mm3_cpu_gg.cpp) on random blocks, no model:
 //   * the dense types (Q4_K, Q5_K, Q6_K, Q8_0): the kernels' values, the FP16 rows and the host's rows equal to ggml's
 //     dequantize_row_*; the GEMVs (1, 3, 16 activations) against a double reference on the int8 activations; the
@@ -15,7 +15,7 @@
 #include "../src/mm3/mm3_gguf.cuh"
 #include "../src/mm3/mm3_gguf_host.hpp"
 #include "../src/mm3/mm3_gv.cuh"
-#include "../src/ds4/ds4_iq.cuh"
+#include "../src/kernels/iq.cuh"
 
 #include "ggml.h"   // (the reference values: ggml's own dequantize_row_*)
 

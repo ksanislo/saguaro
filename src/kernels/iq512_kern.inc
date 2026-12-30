@@ -1,5 +1,5 @@
-// src/ds4/ds4_iq512_kern.inc - the CPU lane's exact AVX-512 rows that need no VBMI: IQ2_XS, IQ3_XXS and IQ1_M.
-// ds4_iq_cpu.cpp includes it once a tier, inside its unnamed namespace (after hsum_ggml, tab4, tab8, fold, scales4),
+// src/kernels/iq512_kern.inc - the CPU lane's exact AVX-512 rows that need no VBMI: IQ2_XS, IQ3_XXS and IQ1_M.
+// iq_cpu.cpp includes it once a tier, inside its unnamed namespace (after hsum_ggml, tab4, tab8, fold, scales4),
 // with
 //   IQX_NS    the tier's namespace
 //   IQX_ATTR  the tier's instruction set as a function attribute (GCC / Clang: target(...); MSVC: nothing) on every

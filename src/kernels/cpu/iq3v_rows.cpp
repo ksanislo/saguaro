@@ -1,5 +1,5 @@
 // src/kernels/cpu/iq3v_rows.cpp - the CPU lane's IQ3_XXS and IQ4_XS rows, second generation, and the rows of its 4-bit
-// IQ2_XXS copies (Q4X): ggml-cpu's dot to the bit, faster.  ds4_iq_cpu.cpp checks each form against ggml-cpu's dot and
+// IQ2_XXS copies (Q4X): ggml-cpu's dot to the bit, faster.  iq_cpu.cpp checks each form against ggml-cpu's dot and
 // takes the fastest this CPU runs (own(): g_iq3v / g_iq4v; iq_cpu_q4x_ok: g_q4xv).  Built for the baseline x86-64
 // with each function's instruction set its own (GCC / Clang target attributes; MSVC: /arch:AVX2 on this file, and the
 // AVX-512 forms compiled from this file under /arch:AVX512 - the avx512 variant - IQ3V_PART below), so a form runs

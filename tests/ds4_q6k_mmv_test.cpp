@@ -1,5 +1,5 @@
-// tests/ds4_q6k_mmv_test.cpp - the tuned dense Q6_K mat-vec's arithmetic (SAGUARO_DS4_Q6K_MMV, src/ds4/
-// ds4_q6k_mmv.hpp) bit for bit against the generic low-bit GEMV it replaces for that type (ds4_iq.cu's
+// tests/ds4_q6k_mmv_test.cpp - the tuned dense Q6_K mat-vec's arithmetic (SAGUARO_DS4_Q6K_MMV, src/kernels/
+// q6k_mmv.hpp) bit for bit against the generic low-bit GEMV it replaces for that type (iq.cu's
 // decode<kQ6_K> + sub_dot through mv_kernel's lane walk and warp butterfly).  Both bodies run on the host, over all
 // 32 lanes, in the device's orders: per-sub-block codes, per-value ggml-order decode (q6k_values' products), whole
 // rows for many shapes and alignments, the edge blocks (a zero scale, a subnormal one, every code, every scale, NaN
@@ -8,7 +8,7 @@
 //
 // Build the accumulation pins: -ffp-contract=off, so no multiply here fuses into an fma (the device pins the same
 // steps: __fmul_rn's multiply, the mv kernel's fmaf).
-#include "../src/ds4/ds4_q6k_mmv.hpp"
+#include "../src/kernels/q6k_mmv.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -40,7 +40,7 @@ bool same_bits(float a, float b) {
 }
 
 // ---------------------------------------------------------------- ggml's own row decode (the contract both bodies
-// must keep): ggml's dequantize_row_q6_K as ds4_q6k.cuh's q6k_values - (d * scale) * (q - 32) - copied from that
+// must keep): ggml's dequantize_row_q6_K as q6k.cuh's q6k_values - (d * scale) * (q - 32) - copied from that
 // host function's loop shape, byte extraction from the block layout, sharing no code with the kernel bodies
 std::vector<float> ggml_row(const uint8_t* b, int nblk) {
     std::vector<float> y((size_t) nblk * 256);

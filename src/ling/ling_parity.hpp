@@ -12,7 +12,7 @@
 namespace ling::par {
 
 /// True when `type` has bit-exact GPU-parity CPU row arithmetic (IQ2_XXS/IQ2_S/IQ3_XXS/IQ3_S/MXFP4 via ds4::par,
-/// plus Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q8_0/IQ4_NL/IQ4_XS matching ds4_iq.cu lane reduction).
+/// plus Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q8_0/IQ4_NL/IQ4_XS matching iq.cu lane reduction).
 bool supported(int type);
 
 /// Exact Q8_K per-256 activation rounding (same bits as GPU q8k_rows / maya::ds4::par::quant).

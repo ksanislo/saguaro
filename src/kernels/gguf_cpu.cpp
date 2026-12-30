@@ -1,5 +1,5 @@
-// src/ds4/ds4_gguf_cpu.cpp - a GGUF's MXFP4 experts on the CPU lane (see ds4_gguf_cpu.hpp).
-#include "ds4_gguf_cpu.hpp"
+// src/kernels/gguf_cpu.cpp - a GGUF's MXFP4 experts on the CPU lane (see gguf_cpu.hpp).
+#include "gguf_cpu.hpp"
 
 #include "saguaro/kernels/cpu/exl3_cpu.hpp"
 
@@ -31,8 +31,11 @@
 #endif
 #define MX_AVX2 MX_TARGET("avx2,fma")
 // AVX-VNNI's intrinsics: GCC 11, Clang 12, MSVC 2022
-#if defined(MX_X86) && (defined(_MSC_VER) || (defined(__clang__) && __clang_major__ >= 12) || \
-                        (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+// (MAYA_NO_AVXVNNI: the toolchain's assembler has no AVX-VNNI - Rocky / RHEL 9's binutils 2.35 with any GCC, #535's
+//  "unsupported instruction `vpdpbusd'" - so the tier is left out and the AVX2 one runs; CMake checks it)
+#if defined(MX_X86) && !defined(MAYA_NO_AVXVNNI) && \
+    (defined(_MSC_VER) || (defined(__clang__) && __clang_major__ >= 12) || \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
 #define MX_AVXVNNI 1
 #endif
 
@@ -123,35 +126,35 @@ MX_AVX2 void rows_avx2(const uint8_t* w, size_t rb, int k, int r0, int r1, const
     }
 }
 
-// ---- the int8 path's vector tiers (ds4_mx_kern.inc)
+// ---- the int8 path's vector tiers (mx_kern.inc)
 #define MXK_NS mx_avx2
 #define MXK_ATTR MX_TARGET("avx2,fma")
 #define MXK_256 1
-#include "ds4_mx_kern.inc"
+#include "mx_kern.inc"
 #if defined(MX_AVXVNNI)
 #define MXK_NS mx_avxvnni
 #define MXK_ATTR MX_TARGET("avx2,fma,avxvnni")
 #define MXK_256 1
 #define MXK_VNNI 1
-#include "ds4_mx_kern.inc"
+#include "mx_kern.inc"
 #endif
 #define MXK_NS mx_avx1
 #define MXK_ATTR MX_TARGET("avx")
 #define MXK_128 1
-#include "ds4_mx_kern.inc"
+#include "mx_kern.inc"
 #define MXK_NS mx_avx512
 #define MXK_ATTR MX_TARGET("avx512f,avx512bw,fma")
 #define MXK_512 1
-#include "ds4_mx_kern.inc"
+#include "mx_kern.inc"
 #define MXK_NS mx_avx512vnni
 #define MXK_ATTR MX_TARGET("avx512f,avx512bw,avx512vnni,fma")
 #define MXK_512 1
 #define MXK_VNNI 1
-#include "ds4_mx_kern.inc"
+#include "mx_kern.inc"
 #endif
 
-// ---- the int8 path's scalar tier: ds4_mx_kern.inc's order (8 accumulators, block j of a group of 8 into L(j)), so it
-// gives the vector tiers' bits - also the tests' check on them.  The activation's layout (ds4_mx_kern.inc), for any k
+// ---- the int8 path's scalar tier: mx_kern.inc's order (8 accumulators, block j of a group of 8 into L(j)), so it
+// gives the vector tiers' bits - also the tests' check on them.  The activation's layout (mx_kern.inc), for any k
 // % 32 == 0: the int8 values in quads (a partial last quad padded), then per group of 8 blocks the scales and the
 // offset corrections in lane order (a partial last group padded)
 inline int act_lane(int b) { return 8 * (b >> 3) + ((b & 7) & 1) * 4 + ((b & 7) >> 1); }
