@@ -1,0 +1,167 @@
+// tools/card_tests/hip_chat_ram_probe.cpp - the hip-chat-ram-145 card probe (PLAN-hip-chat-ram-145 step 4).
+//
+// On mortar (RX 9070 XT, HIP) a chat that leaves RAM does not give its memory back: after "the least recently used
+// leaves it" the host's RssAnon climbs by the chat's share and only an engine restart clears it (ref/mortar-ledger.txt;
+// mangonel and the P40 PC do not show it).  The CPU-side work (hip-chat-ram-145 steps 1-3) found and fixed what the
+// code shows - a refused give-back is now said, kept and retried (part_memory_device.cpp) - but whether the PAGES
+// actually come back after a hipHostFree / a hipHostUnregister + MADV_DONTNEED is the driver's answer, and that can
+// only be had ON THE CARD.  This probe isolates exactly those give-backs, in the shapes the engine uses, and prints
+// this process's RssAnon after each step so the climb (or the return) is plain.
+//
+// Per round, in the engine's own shapes (backend_cuda.cpp alloc_host/free_host; part_memory_device.cpp's pin()):
+//   taken      hipHostMalloc 2 GiB (cudaHostAlloc, the pinned host tier a chat's RAM is) and touch it,
+//   grown      the AMD "moves as it grows": a second hipHostMalloc, the copy into it, the FIRST freed,
+//   registered one mmap'd range hipHostRegister'd (Portable|Mapped) and touched - the in-place range's shape,
+//   freed      the give-back: hipHostFree the grown copy, hipHostUnregister + MADV_DONTNEED + munmap the range.
+// 20 rounds of that, RssAnon printed after every step.  It reads its OWN /proc/self/status - never a running
+// engine's smaps (the job's rule).  Nothing here starts the engine or touches a model.
+//
+// Build (AMD - the card this is for):   hipcc -O2 -o hip_chat_ram_probe hip_chat_ram_probe.cpp
+// Build (CUDA, for comparison):         nvcc -O2 -x cu hip_chat_ram_probe.cpp -o hip_chat_ram_probe
+// Run:   ./hip_chat_ram_probe [MiB] [rounds]     (defaults 2048 20 - the plan's 20 x 2 GiB; < 1 minute there)
+//
+// Read the output as: after each round's "freed", RssAnon should fall back to ~the start.  If it does, the give-back
+// returns the pages and the held RAM the ledger shows is the engine's own keeping (a kept piece, a copy).  If "freed"
+// climbs round over round instead, the driver holds the pages after the free/unregister - then the rc/errno lines say
+// whether a call refused, and (rc=0 but RssAnon flat) the pages are still pinned or locked by the driver after all.
+// A slower machine can take fewer rounds or a smaller size; the shape is what matters, not the count.
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cerrno>
+#include <cstdint>
+
+#include <sys/mman.h>
+
+// One source for the two builds, the engine's own shape: the cuda* names on CUDA, the hip* names on HIP.  hipcc
+// defines __HIPCC__; nvcc does not, so it takes the CUDA branch.
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__) || defined(__HIP_PLATFORM_NVIDIA__)
+#include <hip/hip_runtime.h>
+#define HMALLOC(p, n, f)  hipHostMalloc((p), (n), (f))
+#define HFREE(p)          hipHostFree(p)
+#define HREG(p, n, f)     hipHostRegister((p), (n), (f))
+#define HUNREG(p)         hipHostUnregister(p)
+#define HDEF              hipHostMallocDefault
+#define HPORTABLE         hipHostRegisterPortable
+#define HMAPPED           hipHostRegisterMapped
+#define HSETDEV(d)        hipSetDevice(d)
+#define HINIT()           hipFree(0)
+#define HSUCC             hipSuccess
+#define HNAME             "hip"
+#else
+#include <cuda_runtime.h>
+#define HMALLOC(p, n, f)  cudaHostAlloc((p), (n), (f))
+#define HFREE(p)          cudaFreeHost(p)
+#define HREG(p, n, f)     cudaHostRegister((p), (n), (f))
+#define HUNREG(p)         cudaHostUnregister(p)
+#define HDEF              cudaHostAllocDefault
+#define HPORTABLE         cudaHostRegisterPortable
+#define HMAPPED           cudaHostRegisterMapped
+#define HSETDEV(d)        cudaSetDevice(d)
+#define HINIT()           cudaFree(0)
+#define HSUCC             cudaSuccess
+#define HNAME             "cuda"
+#endif
+
+// This process's anonymous resident set, in MiB (-1 when it cannot be read).  /proc/self/status, not smaps.
+static double rss_anon_mib() {
+    std::FILE* f = std::fopen("/proc/self/status", "r");
+    if (f == nullptr) return -1.0;
+    char line[256];
+    double mib = -1.0;
+    while (std::fgets(line, sizeof line, f) != nullptr) {
+        if (std::strncmp(line, "RssAnon:", 8) == 0) {
+            mib = std::atol(line + 8) / 1024.0;   // the field is in kB
+            break;
+        }
+    }
+    std::fclose(f);
+    return mib;
+}
+
+static void mark(const char* what) {
+    std::printf("  %-24s RssAnon %8.1f MiB\n", what, rss_anon_mib());
+    std::fflush(stdout);
+}
+
+// A driver/madvise result line: the rc, and the errno when it failed.
+static void say_rc(const char* what, int rc) {
+    if (rc == 0) { std::printf("  %s rc=0\n", what); return; }
+    char b[192];
+    std::snprintf(b, sizeof b, "  %s rc=%d errno=%d (%s)", what, rc, errno, std::strerror(errno));
+    std::puts(b);
+}
+
+static void* reserve_range(uint64_t bytes) {
+    void* m = ::mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return m == MAP_FAILED ? nullptr : m;
+}
+
+// One round in the engine's shapes; every give-back's answer is said, and RssAnon printed after each step.
+static void run_round(uint64_t bytes, int round) {
+    std::printf("== round %d: %llu MiB taken, grown, registered, freed ==\n", round,
+                (unsigned long long) (bytes >> 20));
+
+    // taken: the pinned host tier a chat's RAM is (alloc_host's cudaHostAlloc / hipHostMalloc), touched.
+    void* taken = nullptr;
+    int e = HMALLOC(&taken, (size_t) bytes, HDEF);
+    say_rc("take: HostMalloc", e);
+    if (e != HSUCC || taken == nullptr) return;
+    std::memset(taken, 1, (size_t) bytes);
+    mark("taken");
+
+    // grown: the AMD "moves as it grows" - a second pinned buffer, the copy into it, the first one freed.
+    void* grown = nullptr;
+    e = HMALLOC(&grown, (size_t) bytes, HDEF);
+    say_rc("grow: HostMalloc", e);
+    if (e == HSUCC && grown != nullptr) {
+        std::memcpy(grown, taken, (size_t) bytes);   // the copy faults the new buffer in, as the engine's does
+        say_rc("grow: free the old", HFREE(taken));
+        taken = nullptr;
+    } else {
+        grown = taken;   // (no second buffer: give the first one back below)
+    }
+    mark("grown");
+
+    // registered: the in-place range's shape - one mmap'd range, hipHostRegister'd Portable|Mapped, touched.
+    uint8_t* range = (uint8_t*) reserve_range(bytes);
+    if (range != nullptr) {
+        say_rc("register", HREG(range, (size_t) bytes, HPORTABLE | HMAPPED));
+        std::memset(range, 1, (size_t) bytes);
+    } else {
+        std::printf("  register: reserve refused (errno %d)\n", errno);
+    }
+    mark("registered");
+
+    // freed: the give-back - the grown copy freed, the range unregistered, discarded and unmapped.
+    if (grown != nullptr) say_rc("free: HostFree", HFREE(grown));
+    if (range != nullptr) {
+        say_rc("free: unregister", HUNREG(range));
+        say_rc("free: discard", ::madvise(range, (size_t) bytes, MADV_DONTNEED));
+        ::munmap(range, (size_t) bytes);
+    }
+    mark("freed");   // RssAnon should be back to ~the start here if the give-back returned the pages
+}
+
+int main(int argc, char** argv) {
+    uint64_t mib = 2048;
+    int rounds = 20;
+    if (argc > 1) { long n = std::atol(argv[1]); if (n > 0) mib = (uint64_t) n; }
+    if (argc > 2) { long n = std::atol(argv[2]); if (n > 0) rounds = (int) n; }
+    const uint64_t bytes = mib << 20;
+    std::printf("hip_chat_ram_probe: %d rounds x %llu MiB, %s build\n", rounds,
+                (unsigned long long) mib, HNAME);
+    mark("start");
+    // a context, as the engine has one (the registration's device mapping needs it; the probe still runs without)
+    if (HSETDEV(0) != HSUCC) std::printf("  (set device failed - continuing)\n");
+    if (HINIT() != HSUCC) std::printf("  (context init failed - continuing; the driver may not map the pages)\n");
+    const double start = rss_anon_mib();
+    for (int i = 1; i <= rounds; ++i) run_round(bytes, i);
+    const double end = rss_anon_mib();
+    mark("end");
+    std::printf("hip_chat_ram_probe: RssAnon %0.1f MiB at the start, %0.1f MiB at the end (%+0.1f MiB over %d rounds)\n",
+                start, end, end - start, rounds);
+    return 0;
+}
