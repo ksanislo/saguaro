@@ -3004,6 +3004,23 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(ds4_elastic_pool_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
   add_test(NAME ds4_elastic_pool_test COMMAND ds4_elastic_pool_test)
   set_tests_properties(ds4_elastic_pool_test PROPERTIES TIMEOUT 120)
+  # (PLAN-ds4-elastic-arena-145 step 1: the arena's conversation pool - runtime/mem's ConvArena, the engine's
+  #  elastic pool's mechanics moved here once (its step 2 deletes src/ds4/ds4_elastic*.hpp and the engine's own
+  #  copy) - over gpu::fake's driver surface, the ds4_elastic_pool_test pattern above: the same VMM family
+  #  through a saguaro::mem::Backend* (CudaBackend, runtime/mem/src/backend_cuda.cpp) and the pool's own
+  #  runtime/mem/src/conv_arena.cpp, both against the fake's compat shim - so the pool's whole path runs on
+  #  CPU: init's granularity and refusals, add's reservations, fill's granules, grow's map + grant + zero and
+  #  its all-or-nothing rollback (a FlakyBackend wrapper), release, the tail's give / take-back with the bytes
+  #  kept, give_out / refill, audit, the destructor - and the plan's step 4 fake-card list: grow, give, take
+  #  back, a full card (the fake refuses a create past its VRAM), two chats sharing one pool with the Ledger's
+  #  rows apart.  No GPU, no CUDA toolkit.)
+  add_executable(conv_arena_test
+    runtime/mem/tests/conv_arena_test.cpp runtime/mem/src/conv_arena.cpp runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(conv_arena_test PRIVATE
+    src/gpu/fake/compat src/gpu/fake runtime/mem/include)
+  target_link_libraries(conv_arena_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
+  add_test(NAME conv_arena_test COMMAND conv_arena_test)
+  set_tests_properties(conv_arena_test PROPERTIES TIMEOUT 120)
   # (PLAN-p7-ds4-port-3 step 2: the DS4 engine's Broker driver - src/ds4/ds4_broker.hpp - over fake
   #  engine hooks: the claim book + the Broker's table walk + the settle give-back + the growth
   #  queue, on the compiled give-way table.  CPU only: no GPU, no CUDA, no engine - the driver is
