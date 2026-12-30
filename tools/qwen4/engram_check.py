@@ -7,7 +7,7 @@
 The engram-table-bf16 plan (PLAN-engram-table-bf16.md) swaps ONLY per_layer_token_embd.weight under a quant:
 the engine reads the table from a GGUF of its own (--ple-gguf; without it the shard that holds the table is
 found by name - generate.cpp:4316-4321), and a companion is any GGUF holding that one tensor in a type the
-loader takes.  This checks a candidate companion the way PleTable::open does (engines/qfn/src/kernels/ngram.cpp:256-343),
+loader takes.  This checks a candidate companion the way PleTable::open does (models/qfn/qfn_ngram.cpp:262),
 using the repo's own GGUF v3 header reader (engines/qfn/tools/qfn_gguf_reader.py, as tools/qwen4/detok.py does) -
 the header only, so a 41 GB file checks in a second and the table's bytes are never read:
 
