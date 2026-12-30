@@ -132,6 +132,10 @@ Fixed:
 - Qwen on the model host: a prompt read no longer fails with "a device sync after the read failed" when a very long
   chat is moved back onto the cards at the same moment. The read waited for the whole card to be idle; it now waits for
   its own work only, as `saguaro-qfn` does.
+- **Qwen on one NVIDIA card with one chat at a time and pictures: long chats no longer end with "no memory".** For that
+  choice the setup turns on `vram_elastic`, whose expert cache never gave its room to a growing chat on the model host
+  (Linux, since 1.4.3). The host now leaves it off: the experts make room for the chats and the pictures. Your config
+  stays as it is. For 1.4.3, `"vram_elastic": false` in the config does the same.
 - **An idle Qwen engine is no longer stopped a minute after its last answer.** On `saguaro-qfn` the engine could still
   count itself busy when an answer ended before its last window did, and the watchdog then stopped it for making no
   progress. (#74, thanks to Maro-Valenday)
