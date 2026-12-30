@@ -1028,6 +1028,23 @@ if(MAYA_BUILD_TESTS)
   # trial's end and the size kept, on synthetic block timings (src/ik2/ik2_lane_tune.hpp; no GPU, no clock)
   add_executable(ik2_lane_tune_test tests/ik2_lane_tune_test.cpp)
   add_test(NAME ik2_lane_tune_test COMMAND ik2_lane_tune_test)
+  # ik2-lane-145 step 4 (M1's parity): the lane's F32 rows (src/ik2/ik2_cpu.cpp, ref/inkling2.py's arithmetic)
+  # against the card's rows (ik2_exact.h's sums - the reference the off_gate_up_x / off_down_x kernels match) on
+  # the same expert, the difference as numbers; no arithmetic on either side changed (no GPU).  The test's TU and
+  # the lane's rows go without contraction, as ik2_exact.h's host side asks (its own rule, ik2_lane.cpp's too).
+  add_executable(ik2_lane_parity_test tests/ik2_lane_parity_test.cpp)
+  target_include_directories(ik2_lane_parity_test PRIVATE third_party/ggml)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_sources(ik2_lane_parity_test PRIVATE src/ik2/ik2_cpu.cpp)
+    target_compile_definitions(ik2_lane_parity_test PRIVATE IK2_LANE_PARITY_HAVE_CPU_LANE=1)
+  endif()
+  if(NOT MSVC AND NOT _maya_clang_cl)
+    target_compile_options(ik2_lane_parity_test PRIVATE -ffp-contract=off)
+  elseif(MSVC)
+    target_compile_options(ik2_lane_parity_test PRIVATE /fp:strict)
+  endif()
+  target_link_libraries(ik2_lane_parity_test PRIVATE Threads::Threads)
+  add_test(NAME ik2_lane_parity_test COMMAND ik2_lane_parity_test)
   # the Metal engine's CPU reference: every op and block type against a hand-worked value, and (on an x86 that builds
   # it) the NVFP4 row dots and the whole routed expert against the CPU lane (src/ik2/metal/ik2_metal_ref.hpp; no GPU)
   add_executable(ik2_metal_ref_test tests/ik2_metal_ref_test.cpp)
