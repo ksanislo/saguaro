@@ -832,8 +832,25 @@ class ModelHostEngine:
                         if not self.alive():
                             break
                         continue
-                    if item is not None and item[0] == "batch_token" and spill is not None:
-                        spill += [int(t) for t in item[1].get("tokens") or ()]
+                    if item is not None and item[0] == "blp":
+                        lp_wait = item[1].get("lp")   # (the next token's row, as in the loop above: the blp
+                                                      #  precedes its batch_token - a cut leaves the rows of the
+                                                      #  tokens written ahead in this queue, not dropped)
+                    elif item is not None and item[0] == "batch_token" and spill is not None:
+                        # (pause-logprobs-145: a paused answer's tokens written ahead of the cut come with their
+                        #  entries like every other asked token's - the drain pairs the row the same way the loop
+                        #  above does, so the spill the server hands on carries one entry per token, in order)
+                        for t in item[1].get("tokens") or ():
+                            if n_top is None:
+                                spill.append(int(t))
+                                continue
+                            tk = LpToken(int(t))
+                            got = parse_lp(lp_wait.split()) if isinstance(lp_wait, str) else None
+                            if got is None or got[0] != int(t):
+                                raise ValueError("the model host did not write the logprobs of a token it wrote")
+                            tk.lp = (got[1], got[2])
+                            lp_wait = None
+                            spill.append(tk)
                     if item is not None and item[0] == "bdone":
                         # (the server leaves at the stop token, before the bdone: these are still its figures -
                         #  without them every answer that ended by itself reported 0 cached tokens)
