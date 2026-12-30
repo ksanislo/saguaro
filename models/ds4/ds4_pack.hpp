@@ -582,6 +582,9 @@ inline ModelSpec describe_host(const ModelConfig& cfg) {
     if (draft) s.caps.drafts = {DraftKind::dspark};
     s.state.clear();
     Placement pl;
+    pl.layout = "single";   // (ds4-layer-split-145 F4) the base set this before the ok check; the refusal
+                            // path left it empty where it printed "single" (cosmetic, but a host line
+                            // printing the layout would print an empty string)
     if (!ok) {
         pl.notes.push_back("ds4: " + why);
         s.placement = pl;
