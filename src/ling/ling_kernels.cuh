@@ -11,6 +11,7 @@
 #include "saguaro/kernels/glm_kda.hpp"
 #include "saguaro/kernels/iq_kernels.hpp"
 #include "saguaro/kernels/quantize_act.hpp"
+#include "saguaro/kernels/sampler.hpp"
 
 namespace ling::k {
 
@@ -117,9 +118,11 @@ void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStre
 void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
                         int k_gpu, bool cache, float decay, cudaStream_t s);
 
-/// Fast 2-stage parallel argmax over n floats (vocab = 157184) -> *out_id (1 int on device).
-/// scratch_val / scratch_idx must hold at least 128 floats / 128 ints.
-void argmax_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, int* out_id, cudaStream_t s);
+// (ling-kernels-145 step 5) The two-stage argmax and the top-1 + softmax probability now live in the shared
+// src/kernels/cuda/sampler.cu (declared in saguaro/kernels/sampler.hpp); the names stay bound here so the
+// engine's call sites are unchanged and call the shared kernel - the same launches, the same bits.  Ling's
+// own copies are deleted.
+using maya::kernels::argmax_f32;
 
 // (ling-kernels-145 step 4) The fused residual-add + RMSNorm + Q8_0 row quantization now lives in the
 // shared src/kernels/cuda/quantize_act.cu (declared in saguaro/kernels/quantize_act.hpp); the names stay
@@ -178,12 +181,10 @@ void route_db_publish(const float* cur, int64_t ncur, const RoutePack* d_pack, R
 void route_db_publish_win(const float* cur, int64_t ncur, const RoutePackWin* d_packs, int npacks,
                           RoutePackWin* h_packs, float* h_cur, uint32_t* d_seq, cudaStream_t s);
 
-/// Fast 2-stage on-device top-1 + softmax confidence probability for a single logit row (writes 2 floats: {bits(id), prob}).
-void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, cudaStream_t s);
-
-/// Fast batched on-device argmax for W logit rows [W][n] -> out_ids[W].
-void argmax_rows_f32(const float* logits, int W, int n, float* scratch_val, int* scratch_idx, int* out_ids,
-                     cudaStream_t s);
+// (ling-kernels-145 step 5) top1_prob_f32 and argmax_rows_f32 moved to the shared src/kernels/cuda/sampler.cu
+// with argmax_f32 (see above); the names stay bound here.
+using maya::kernels::top1_prob_f32;
+using maya::kernels::argmax_rows_f32;
 
 /// Copy W contiguous rows from src [W][E] into ring buffer ring [R][E] at positions (pos0 + t) % R.
 void store_hring(const float* src, int W, int E, float* ring, int R, int pos0, cudaStream_t s);

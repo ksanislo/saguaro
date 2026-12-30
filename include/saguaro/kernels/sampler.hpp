@@ -96,4 +96,23 @@ inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* win
     }
 }
 
+// (ling-kernels-145 step 5) Ling-3.2-air's two-stage argmax and top-1 + softmax confidence pick, moved
+// verbatim from src/ling/ling_kernels.cu (src/kernels/cuda/sampler.cu has the launches).  DEVICE pointers,
+// like the rest of this header; `stream` is the caller's cudaStream_t passed as void*.  No family that did
+// not call these gets them by default.
+//
+// Fast 2-stage parallel argmax over n floats (vocab = 157184) -> *out_id (1 int on device).  scratch_val /
+// scratch_idx must hold at least 128 floats / 128 ints (stage 1: 128 blocks x 256, stage 2: 1 block x 128);
+// ties resolve to the higher value, then the lower index.
+void argmax_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, int* out_id, void* stream);
+
+// Fast 2-stage on-device top-1 + softmax confidence probability for a single logit row (writes 2 floats:
+// {bits(id), prob}).  scratch_val must hold 256 floats: [0..127] the per-block maxima, [128..255] their
+// sumexp; scratch_idx 128 ints.
+void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, void* stream);
+
+// Fast batched on-device argmax for W logit rows [W][n] -> out_ids[W] (the same scratch as argmax_f32).
+void argmax_rows_f32(const float* logits, int W, int n, float* scratch_val, int* scratch_idx, int* out_ids,
+                     void* stream);
+
 }  // namespace maya::kernels
