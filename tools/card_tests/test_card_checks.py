@@ -577,6 +577,18 @@ class ElasticParsing(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("did not grow", line)
 
+    def test_a_full_card_whose_experts_give_the_room_passes(self):
+        ev = elastic_start.elastic_evidence(
+            "saguaro batch: elastic slots: CUDA0's expert cache gives 526 MiB to the slots or the context state (269 slots)\n"
+            "saguaro batch: elastic slots: CUDA0's expert cache gives 144 MiB to the slots or the context state (72 slots)\n")
+        self.assertEqual(ev["gave_mib"], 670)
+        res = {"answered": True, "tail": "a", "prompt_tokens": 8000,
+               "before": {"used": 32661045248, "kv": None, "source": "nvidia-smi"},
+               "after": {"used": 32247906304, "kv": None, "source": "nvidia-smi"}, "evidence": ev}
+        ok, line = elastic_start.elastic_verdict(res)
+        self.assertTrue(ok, line)
+        self.assertIn("gave 670 MiB", line)
+
     def test_before_and_after_from_different_sources_do_not_compare(self):
         # an engine-parts sum from /metrics against a whole-card used figure from the smi tool is not
         # a grow measurement - name the mismatch instead of judging it
