@@ -8,6 +8,11 @@ names-union-141 takes over the other scanner's test for the one read kind only i
 built-name table (P7) - a comprehension building SAGUARO_ names from bare keys reads through its
 environ.get loop, and a table never read through yields nothing.
 
+names-list-145 adds the shapes the tree grew since (NamesList145Tests, one fixture line per rule):
+the settings helpers' environment-name argument (R11), the message-format lambda (nonread), a test's
+message assertion (R12's test-data), the CMake cache entry (nonread), the name-argument reader lambda
+(P8), the generator built-name table (P9) and the prefix operand (P10).
+
     python -m unittest tools.test_names_scan -v
 """
 import shutil
@@ -117,6 +122,60 @@ OLD = re.compile(r"MAYA_OLD_NAME")
 value = cache.get("MAYA_ENABLE_CUDA")
 """
 
+# --- names-list-145: the shapes step 1 taught the scanner ------------------------------------------
+
+# R11: the settings helper getenvs its environment-name argument (ds4_settings.hpp:24-28's shape)
+CPP_SETTINGS_HELPER = """\
+#include <cstdlib>
+#include <string>
+struct Cfg {};
+std::string probe_setting(const Cfg& cfg, const char* key, const char* env_name) {
+    const char* v = std::getenv(env_name);
+    return v == nullptr ? std::string() : std::string(v);
+}
+std::string probe(const Cfg& cfg) {
+    return probe_setting(cfg, "mmap_experts", "SAGUARO_FIXTURE_SETTINGS_HELPER");
+}
+"""
+
+# the message-format lambda (glm_pack.hpp:272-275's shape): said("SAGUARO_X", v) is message data, the
+# getenv beside it is the read
+CPP_MSG_FORMAT = """\
+#include <cstdlib>
+#include <string>
+std::string refused() {
+    const auto said = [](const char* k, const char* v) {
+        return std::string(k) + "=" + v + " is not served on the model host yet; unset it";
+    };
+    if (const char* v = std::getenv("SAGUARO_FIXTURE_MSG_FORMAT")) return said("SAGUARO_FIXTURE_MSG_FORMAT", v);
+    return {};
+}
+"""
+
+# R12: a test's check that the refusal message names the switch - the nested call's argument the
+# table-check shape cannot see (hy4_spec_test.cpp:817's shape)
+CPP_TEST_ASSERT = """\
+CHECK(refuses(cfg, "SAGUARO_FIXTURE_TEST_ASSERT"));
+check(has(bind_error(cfg), "SAGUARO_FIXTURE_TEST_NESTED"), "a config that will not parse");
+"""
+
+# P8/P9/P10: the name-argument reader lambda (qfn_host.py:254's shape), the generator built-name table
+# (ik2.py:50's shape) and the prefix operand it builds from
+PY_LAMBDA_GEXPR = '''\
+import os
+var = lambda k: os.environ.get(k, "").strip()
+on = lambda k: var(k) not in ("", "0")
+IGNORED = frozenset("SAGUARO_FIXTURE_G_" + k for k in """ALPHA BETA""".split())
+if on("SAGUARO_FIXTURE_LAMBDA"):
+    pass
+out = sorted(k for k in IGNORED if var(k))
+'''
+
+# the CMake cache entry's name (saguaro.py:4033's shape): CMakeCache.txt, not env
+PY_CACHE_VALUE = """\
+cache_ok = cached_cache_value(BUILD, "MAYA_FIXTURE_CACHE") == "ON"
+"""
+
 # the built-name table (names-union-141, P7 - taken over from the other scanner's test): a comprehension
 # builds SAGUARO_ names from bare keys, assigned to a constant and read through a loop that environ.get's
 # the loop variable (settings_schema.py's DEAD_SWITCHES / dead_switch_note).  LIVE is built but never read
@@ -144,7 +203,12 @@ class Fixture(unittest.TestCase):
                           ("src/probe.metal", METAL_PROBE), ("models/probe.cpp", MODELS_FIXTURE),
                           ("runtime/probe.cpp", RUNTIME_FIXTURE),
                           ("tools/table.py", PY_TREES), ("tools/cacheprobe.py", PY_CACHE),
-                          ("tools/built.py", PY_BUILT)):
+                          ("tools/built.py", PY_BUILT),
+                          ("src/settingsprobe.cpp", CPP_SETTINGS_HELPER),
+                          ("src/msgformat.cpp", CPP_MSG_FORMAT),
+                          ("tests/assert_probe.cpp", CPP_TEST_ASSERT),
+                          ("tools/lambda_gexpr.py", PY_LAMBDA_GEXPR),
+                          ("tools/cachevalue.py", PY_CACHE_VALUE)):
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(body, encoding="utf-8")
@@ -293,6 +357,63 @@ class NewReadKindTests(Fixture):
             self.assertEqual(py[name].shape, "built-table", name)
         self.assertEqual(len({py[n].line for n in ("SAGUARO_ALPHA", "SAGUARO_BETA", "SAGUARO_GAMMA")}), 1)
         self.assertNotIn("SAGUARO_DELTA", py)
+
+
+class NamesList145Tests(Fixture):
+    """The shapes names-list-145 step 1 taught the scanner: each rule has its fixture line here, and
+    the scan's own invariant (nothing unclassified) covers them through the fixture's every row."""
+
+    def test_a_settings_helper_reads_its_environment_name(self):
+        # (R11: ds4_setting / vision_setting* / mm3's setting getenv the name their argument carries -
+        #  the config's "settings" block first, the environment as fallback)
+        o = self.cpp()["SAGUARO_FIXTURE_SETTINGS_HELPER"]
+        self.assertEqual(o.kind, "read")
+        self.assertEqual(o.shape, "settings-helper")
+
+    def test_a_message_format_lambda_is_no_read(self):
+        # (glm_pack.hpp:272-275's said: the lambda formats the name into the refusal's message; the
+        #  getenv beside it is the read)
+        by_name = [o for o in NS.scan_cpp(self.root) if o.name == "SAGUARO_FIXTURE_MSG_FORMAT"]
+        self.assertEqual({(o.kind, o.shape) for o in by_name},
+                         {("read", "getenv"), ("nonread", "message-format")})
+
+    def test_a_tests_message_assertion_is_test_data(self):
+        # (R12: CHECK(refuses(cfg, "SAGUARO_X")) and has(bind_error(cfg), "SAGUARO_X") - a check that
+        #  the message names the switch; the table-check shape cannot see the nested call's argument)
+        cpp = self.cpp()
+        for name in ("SAGUARO_FIXTURE_TEST_ASSERT", "SAGUARO_FIXTURE_TEST_NESTED"):
+            self.assertEqual(cpp[name].kind, "nonread", name)
+            self.assertEqual(cpp[name].shape, "test-data", name)
+
+    def test_a_cmake_cache_name_is_no_read(self):
+        # (cached_cache_value reads CMakeCache.txt, saguaro.py:3109 - not env)
+        o = self.py()["MAYA_FIXTURE_CACHE"]
+        self.assertEqual(o.kind, "nonread")
+        self.assertEqual(o.shape, "cache-value")
+
+    def test_a_reader_lambda_call_reads_the_name(self):
+        # (P8: var / on - a lambda whose body reads its parameter through environ.get, on through var)
+        py = self.py()
+        o = py["SAGUARO_FIXTURE_LAMBDA"]
+        self.assertEqual(o.kind, "read")
+        self.assertEqual(o.shape, "env-lambda")
+
+    def test_a_generator_built_table_reads_through_its_loop(self):
+        # (P9: frozenset("SAGUARO_FIXTURE_G_" + k for k in <key string>.split()) - the loop reading the
+        #  loop variable through the P8 reader is the read site, as in P7; the prefix operand is no name)
+        py = self.py()
+        for name in ("SAGUARO_FIXTURE_G_ALPHA", "SAGUARO_FIXTURE_G_BETA"):
+            self.assertEqual(py[name].kind, "read", name)
+            self.assertEqual(py[name].shape, "built-table", name)
+        self.assertEqual(len({py[n].line for n in ("SAGUARO_FIXTURE_G_ALPHA", "SAGUARO_FIXTURE_G_BETA")}), 1)
+        self.assertEqual(py["SAGUARO_FIXTURE_G_"].kind, "nonread")   # (P10: the prefix itself)
+        self.assertEqual(py["SAGUARO_FIXTURE_G_"].shape, "prefix")
+
+    def test_nothing_in_the_new_fixtures_is_unclassified(self):
+        # (the invariant again, over just the step 1 fixtures)
+        occs = NS.scan_cpp(self.root) + NS.scan_py(self.root)
+        bad = [o for o in occs if o.kind == "unclassified"]
+        self.assertEqual(bad, [])
 
 
 class SecondArgLiteral(unittest.TestCase):
