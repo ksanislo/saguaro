@@ -66,4 +66,14 @@ if(MAYA_BUILD_TESTS)
                            ${PROJECT_SOURCE_DIR}/runtime/sched/include)
   target_link_libraries(ds4_tower_test PRIVATE maya_warnings)
   add_test(NAME ds4_tower_test COMMAND ds4_tower_test)
+
+  # (ds4-tiers-145 step 1) the family's experts' store settings (ds4_settings.hpp): each value the old program's
+  # flag meant, the settings block over the environment, a bad value refused by name - no engine, no pack, no card
+  add_executable(ds4_settings_test tests/ds4_settings_test.cpp)
+  target_include_directories(ds4_settings_test PRIVATE ${PROJECT_SOURCE_DIR}/models/ds4
+                           ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                           ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                           ${PROJECT_SOURCE_DIR}/runtime/sample/include ${PROJECT_SOURCE_DIR}/src/ds4)
+  target_link_libraries(ds4_settings_test PRIVATE maya_warnings)
+  add_test(NAME ds4_settings_test COMMAND ds4_settings_test)
 endif()

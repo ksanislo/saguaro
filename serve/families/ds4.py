@@ -8,10 +8,11 @@ to_host() gives the model-host config that serve/model_host.py starts, from the 
 from: every engine option the config makes is either the host's (a key of the model-host config), the engine's
 own (an environment variable the DS4 engine reads wherever it runs), the host's own way (a note beside it), or
 refused by name - never dropped in silence.  The DeepSeek family's host side is models/ds4 over src/ds4's engine
-(docs/design/DS4-ON-HOST.md, units 1b and 6 done): one card - tensor parallel, several cards, the RAM/SSD
-expert store and ERNIE's MLA caches are refused by name until their units land; the drafters are done (ds4-joined
-item 4: --dspark is translated, not refused) and the pictures are done (ds4-pictures-144 unit 6: the pack's own
-vision tower behind the host's seat, --vision translated, not refused).
+(docs/design/DS4-ON-HOST.md, units 1b, 6 and 7 done): one card - tensor parallel, several cards and ERNIE's MLA
+caches are refused by name until their units land; the drafters are done (ds4-joined item 4: --dspark is
+translated, not refused), the pictures are done (ds4-pictures-144 unit 6: the pack's own vision tower behind the
+host's seat, --vision translated, not refused) and the experts' RAM/SSD store is (ds4-tiers-145 step 1:
+--mmap-experts / --ssd-cache / --ssd-policy are family settings, translated with the engine's own meaning).
 
 CPU only; no GPU, no engine, no card.
 """
@@ -56,9 +57,6 @@ HOST_WAY = {
 
 # refused by name: the host has no part of it, or running it would change what a request does
 REFUSED = {
-    "--mmap-experts": "the model host's plan sizes the experts' RAM store; --mmap-experts is a later unit",
-    "--ssd-cache": "the model host's plan sizes the experts' RAM/SSD store; --ssd-cache is a later unit",
-    "--ssd-policy": "the model host's plan sizes the experts' RAM/SSD store; --ssd-policy is a later unit",
     "--cpu-threads": "the host's engine takes the PC's cores for its lane",
     "--layer-split": "a hand layer split is not on the model host (its split is the family's even one)",
     "--images": "a one-shot flag; the server's requests carry their own pictures",
@@ -122,6 +120,27 @@ class Ds4Port(host_port.Port):
             else:
                 self.refuse(f"--tp {tp} is not served by the model host: tensor parallelism is a later unit "
                             f"(ds4: bind() refuses tp > 1)")
+        # (ds4-tiers-145 step 1: the experts' RAM/SSD store is the family's own - the three flags that size it
+        # become family settings with the engine's own meaning: the value goes on as it was given (the family
+        # reads it at the load, models/ds4/ds4_settings.hpp, and a value the engine's flag never took is
+        # refused there by name), the engine takes it as its --mmap-experts / --ssd-cache / --ssd-policy took it)
+        me = self.take(opts, "--mmap-experts")
+        if me is not None:
+            env["SAGUARO_DS4_MMAP_EXPERTS"] = str(me)
+            way.append(f"--mmap-experts {me}: the family's setting - the CPU lane's experts read in place from "
+                       f"the model's files (auto: where the RAM this process can get does not hold them), as the "
+                       f"engine's flag took it")
+        sc = self.take(opts, "--ssd-cache")
+        if sc is not None:
+            env["SAGUARO_DS4_SSD_CACHE"] = str(sc)
+            way.append(f"--ssd-cache {sc}: the family's setting - the in-place experts kept whole in a RAM store "
+                       f"of this size (a size in GB, auto, off), read past the page cache, as the engine's flag "
+                       f"took it")
+        sp = self.take(opts, "--ssd-policy")
+        if sp is not None:
+            env["SAGUARO_DS4_SSD_POLICY"] = str(sp)
+            way.append(f"--ssd-policy {sp}: the family's setting - which expert of the RAM store gives way "
+                       f"(lru: the least recently asked for, lfu: the lowest heat), as the engine's flag took it")
         updates = self.base(cfg, opts, way)
         if len(updates["devices"]) > 1:
             self.refuse("the model host runs DeepSeek on one card yet; several cards are a later unit")

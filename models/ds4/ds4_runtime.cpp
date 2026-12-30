@@ -4,6 +4,7 @@
 #include "ds4/ds4_pack.hpp"
 #include "ds4/ds4_room.hpp"
 #include "ds4/ds4_tower.hpp"
+#include "ds4_settings.hpp"
 #include "ds4_model.hpp"
 #include "ds4_startup.hpp"
 
@@ -222,6 +223,14 @@ Status Ds4Model::bind(const BindInput& in) {
     // The switch is the engine's (DS4_HOST_GIVE_WAY), off until measured; 0: the take does not stand.)
     if (!p.cfg.cache_take_bytes.empty() && p.cfg.cache_take_bytes[0] > 0)
         o.host_take_bytes = p.cfg.cache_take_bytes[0];
+    // (ds4-tiers-145 step 1, DS4-ON-HOST.md unit 7) the family's own settings for the experts' tiers: the RAM/SSD
+    // store's three flags with the engine's own meaning (models/ds4/ds4_settings.hpp; the serve/ port writes them
+    // into the config's env, serve/families/ds4.py).  Empty settings leave the engine's defaults, as before; a
+    // value the engine's flag never took is refused here by name.
+    {
+        std::string why;
+        if (!expert_settings(p.cfg, o, why)) return Status::fail("ds4: " + why);
+    }
     std::string err;
     if (!p.engine.load(o, err)) return Status::fail("ds4: " + err);
     // the state the host was told about is the state the engine reads
