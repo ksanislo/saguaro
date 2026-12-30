@@ -1682,9 +1682,13 @@ bool Store::save_root(const Record& r, std::string& err) {
         for (Record* q : recs_)
             if (q->root) {
                 ++n;
+                // chat-restore-fix-145 (Finding 2.1): a root whose direct read is under way is not dropped -
+                //  its reader fills its places; as every other drop caller, a busy one stays too.  When all
+                //  are busy or fetching the count stands over until a read ends (the next save_root evicts).
+                if (q->fetch || q->busy) continue;
                 if (!v || q->stamp < v->stamp) v = q;
             }
-        if (n <= kMaxRoots) break;
+        if (n <= kMaxRoots || !v) break;
         drop(*v);
     }
     return true;
@@ -2790,6 +2794,11 @@ Record* Store::adopt(const std::string& file, std::string& err) {
 }
 
 void Store::forget(Record& r) {
+    // chat-restore-fix-145 (Finding 2.1): a direct read's reader fills the record's own places - forgetting
+    // a record whose read is under way must not free them under it.  The record stays until service() takes
+    // the read over; every drop caller exempts a fetching record, this is the last line.
+    if (r.fetch && r.fetch->direct && (r.fetch->state == IoState::queued || r.fetch->state == IoState::running))
+        return;
     if (r.out) sent_.push_back(Sent{r.out, false, {}, 0});
     if (r.save) io_->stop(*r.save);   // (the writer lets go of its memory; a fetch under way owns what it reads into)
     recs_.erase(std::remove(recs_.begin(), recs_.end(), &r), recs_.end());
