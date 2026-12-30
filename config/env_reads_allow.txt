@@ -245,6 +245,7 @@ engines/qfn/src/core/session_dir.cpp	SAGUARO_TURN_SAVE_MIN_TOKENS
 engines/qfn/src/core/session_dir.cpp	SAGUARO_WRITE_BUDGET_GIB
 engines/qfn/src/core/verify.cpp	SAGUARO_BATCH_ATTN_ROWS
 engines/qfn/src/core/verify.cpp	SAGUARO_BATCH_GDN_GROUPS
+engines/qfn/src/core/verify.cpp	SAGUARO_BATCH_SELF_COMMIT
 engines/qfn/src/core/verify.cpp	SAGUARO_COMMIT_BATCH
 engines/qfn/src/core/verify.cpp	SAGUARO_COMMIT_SYNC
 engines/qfn/src/core/verify.cpp	SAGUARO_COMMIT_TIMING
@@ -777,12 +778,12 @@ engines/qfn/tools/_paths.py	SAGUARO_INSTALL_DIR
 engines/qfn/tools/vision/strata_vision.cpp	SAGUARO_READ_AHEAD
 engines/qfn/tools/vision/strata_vision.cpp	SAGUARO_VISION_ARCH_CHECK
 models/fake/saguaro_fake.py	SAGUARO_FAKE_ADMIT_WHY
+models/qfn/piped_mtp_default.hpp	SAGUARO_PIPED_MTP_MAX
 models/qfn/qfn_batch_stall.cpp	SAGUARO_ADAPT_EVICT_SYNC
 models/qfn/qfn_batch_stall.cpp	SAGUARO_ADAPT_LAG
 models/qfn/qfn_batch_stall.cpp	SAGUARO_ADAPT_NOWAIT
 models/qfn/qfn_batch_stall.cpp	SAGUARO_ADAPT_OVERLAP
 models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_DRAFTS
-models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_MAX
 models/qfn/qfn_draft.cpp	SAGUARO_QFN_STEP_TRACE
 models/qfn/qfn_draft.cpp	SAGUARO_SPLIT_MTP_BATCH
 models/qfn/qfn_engine.cpp	SAGUARO_ADAPT_CALLBACK_WARMUP
@@ -845,7 +846,6 @@ models/qfn/qfn_engine.cpp	SAGUARO_PIN_BY_NEED
 models/qfn/qfn_engine.cpp	SAGUARO_PIN_BY_NEED_SKIP
 models/qfn/qfn_engine.cpp	SAGUARO_PIPED_MTP
 models/qfn/qfn_engine.cpp	SAGUARO_PIPED_MTP_DRAFTS
-models/qfn/qfn_engine.cpp	SAGUARO_PIPED_MTP_MAX
 models/qfn/qfn_engine.cpp	SAGUARO_PIPELINE_AUTO
 models/qfn/qfn_engine.cpp	SAGUARO_PIPELINE_AUTO_MIN_STAGES
 models/qfn/qfn_engine.cpp	SAGUARO_PLE_AUTO_MMAP
@@ -2307,6 +2307,7 @@ tools/check_tests_leave_nothing.py	SAGUARO_TEST_BUILD_TOP
 tools/ds4/concurrent_check.py	SAGUARO_API_KEY
 tools/gate/g0.py	SAGUARO_G0_KERNEL_CMD
 tools/gate/run.py	SAGUARO_CLOCK_CMD
+tools/gate/small_ram.py	SAGUARO_IK2_SLOT_DIR
 tools/gate/test_gate_run.py	SAGUARO_TEST_EXE
 tools/gen_env_switch_table.py	SAGUARO_X
 tools/hip/bench_prefill.py	SAGUARO_API_KEY
