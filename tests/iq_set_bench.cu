@@ -2,7 +2,7 @@
 // experts (1536 x 1536, IQ2_XXS and IQ3_XXS): time, TFLOP/s and a checksum by rows an expert (random blocks, no
 // model).  Built by hand: nvcc -O3 -std=c++17 -arch=sm_70 -DMAYA_DS4_IQ_ONLY -DDS4_IQ_MIN_FORMS -Iinclude -Isrc
 // -I<ggml>/src -I<ggml>/include tests/iq_set_bench.cu src/ds4/ds4_iq.cu -o iq_set_bench
-#include "ds4/ds4_iq.cuh"
+#include "kernels/iq.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>

@@ -1,11 +1,11 @@
-// src/ling/ds4_iq.cuh - the header this folder puts in front of src/ds4's for the engine's own files (their quoted
-// #include "ds4_iq.cuh" finds this folder first, so saguaro-ling reads this and src/ds4/ds4_iq.cu, the file it links,
-// keeps reading its own): this tree's flat ds4_iq lane - the copy whose mixed gate / up of two types works with
+// src/ling/ds4_iq.cuh - the header this folder puts in front of the shared kernels' for the engine's own files (their
+// quoted #include "ds4_iq.cuh" finds this folder first, so saguaro-ling reads this and src/kernels/iq.cu, the file it
+// links, keeps reading its own): this tree's flat iq lane - the copy whose mixed gate / up of two types works with
 // kActSwiglu (src/hy4/ds4's copy splits those only for kActOai, which is why ling builds this one) and which already
 // carries the MAYA_LING_SWIGLU post-SiLU clamp - plus the one symbol upstream's engine calls and this copy lacks:
 // iq::mv_heads, defined on top of mv() in src/ling/ling_ds4_compat.cu.
 #pragma once
-#include "../ds4/ds4_iq.cuh"
+#include "../kernels/iq.cuh"
 
 namespace maya::ds4::gguf::iq {
 

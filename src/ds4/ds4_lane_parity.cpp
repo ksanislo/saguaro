@@ -2,7 +2,7 @@
 // Built with -ffp-contract=off (CMakeLists.txt): every float operation below is the one written, rounded once.
 #include "ds4_lane_parity.hpp"
 
-#include "ds4_par_exp.h"
+#include "../kernels/par_exp.h"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP

@@ -1,7 +1,7 @@
 // tests/iq_mv_bench.cu - ds4_iq's Q6_K and Q8_0 GEMVs (iq::mv) alone on Hy4-flash's shapes (its attention, the DFly2
 // drafter's, the shared expert's): time and GB/s by column count (random blocks, no model).  Built by hand: nvcc -O3 -arch=sm_70 -DMAYA_DS4_IQ_ONLY -DDS4_IQ_MIN_FORMS -Iinclude
 // -Isrc tests/iq_mv_bench.cu src/ds4/ds4_iq.cu -o iq_mv_bench; MAYA_IQ_MV_ROWS etc. as for the engine.
-#include "ds4/ds4_iq.cuh"
+#include "kernels/iq.cuh"
 
 #include <cuda_fp16.h>
 #include <cstdio>

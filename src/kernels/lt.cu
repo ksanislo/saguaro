@@ -1,5 +1,5 @@
-// src/ds4/ds4_lt.cu - see ds4_lt.hpp.
-#include "ds4_lt.hpp"
+// src/kernels/lt.cu - see lt.hpp.
+#include "lt.hpp"
 
 #include <string>
 

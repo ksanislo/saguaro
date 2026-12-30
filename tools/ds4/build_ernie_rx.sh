@@ -12,7 +12,7 @@ flags=(-std=c++20 -O2 -x hip --offload-arch="${HIP_ARCH:-gfx1031}" -DMAYA_USE_HI
        -Iinclude/saguaro/hip_compat -Iinclude -Isrc -Isrc/ds4 -Ithird_party/ggml
        -include include/saguaro/hip_compat/cuda_runtime.h)
 objs=()
-for f in src/ds4/ds4_ernie_rx.cu src/ds4/ds4_gguf.cu src/ds4/ds4_iq.cu ${EXTRA_SRC:-}; do
+for f in src/ds4/ds4_ernie_rx.cu src/ds4/ds4_gguf.cu src/kernels/iq.cu ${EXTRA_SRC:-}; do
     o="$out/$(basename "$f" .cu).o"
     if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ -n "${FORCE:-}" ]; then "$hipcc" "${flags[@]}" -c "$f" -o "$o"; fi
     objs+=("$o")

@@ -782,13 +782,13 @@ def _mtp_paths(block: dict) -> list:
 
 
 _ENGRAM_FMTS = ("IQ4_NL", "Q6_K", "Q5_K")     # (the Engram / n-gram table's row formats the engine reads:
-                                              #  src/ds4/ds4_q6k.cuh:150-160, the part 1 report's gate)
+                                              #  src/kernels/q6k.cuh:150-160, the part 1 report's gate)
 
 
 def _table_paths(block: dict, entry: dict) -> list:
     """The one shared table an ISTA build's shards run to (the entry's note points at companions.table): the
     entry's own table types name it first (the catalog read them from the build's shards), else the
-    engine-readable Engram row formats at the repo root (their shards carry no table - src/ds4/ds4_q6k.cuh:150-160;
+    engine-readable Engram row formats at the repo root (their shards carry no table - src/kernels/q6k.cuh:150-160;
     the shared table is published once at the root; the engine reads it beside the model under its own shard
     name).  Which of the engine-readable tables an ISTA build's shards actually run to is the card's to say, not
     the catalog's: the fetch takes its best answer and the REPORT says so."""

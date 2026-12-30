@@ -2,7 +2,7 @@
 // experts (src/kernels/cpu/native_expert.cpp), whose arithmetic is ggml-cpu's - and for IQ3_XXS / IQ3_S (Maya-S's
 // down, Maya-M's gate / up / down), the IQ2s and IQ4_XS rows of our own, the same numbers bit for bit, faster.
 #include "ds4_gguf_cpu.hpp"
-#include "ds4_cpu_prepare_rows.hpp"
+#include "../../kernels/cpu_prepare_rows.hpp"
 
 #if defined(MAYA_NATIVE_EXPERTS)
 #include "saguaro/kernels/cpu/iq2v_rows.hpp"
@@ -824,11 +824,11 @@ IQ_512 void iq3_rows_512(const uint8_t* w, size_t rb, int nb, const block_q8_K* 
 bool g_iq1m_fma = true;   // IQ1_M's last step one FMA (gcc's build of ggml-cpu) or a multiply then an add (own())
 #define IQX_NS iqx
 #define IQX_ATTR IQX_TARGET("avx512f,avx512bw,avx512vl,avx512dq,bmi2,avx2,fma")
-#include "ds4_iq512_kern.inc"
+#include "../../kernels/iq512_kern.inc"
 #define IQX_NS iqx_pop
 #define IQX_ATTR IQX_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vpopcntdq,bmi2,avx2,fma")
 #define IQX_POP 1
-#include "ds4_iq512_kern.inc"
+#include "../../kernels/iq512_kern.inc"
 bool g_x512_18 = false;   // IQ3_XXS on these rows rather than the ones above (own())
 // IQ2_XXS's / IQ2_S's second-generation rows (saguaro/kernels/cpu/iq2v_rows.hpp): the form own() took (0: the rows
 // above), and whether a call of several tokens takes it on an AVX-512 CPU too (else the native lane's AVX-512 rows)

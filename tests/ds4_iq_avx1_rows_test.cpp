@@ -11,7 +11,7 @@
 //   ds4_iq_avx1_rows_test --bench         single-thread timing of each type's rows on the path this run takes (1, 2
 //                                         and 4 tokens, 64-row calls over ~96 MB of weights); run it with
 //                                         DS4_IQ_OWN=1 and DS4_IQ_OWN=0 to compare ours with ggml-cpu's dot
-#include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/kernels/gguf_cpu.hpp"
 
 #include "ggml-cpu.h"
 #include "ggml.h"

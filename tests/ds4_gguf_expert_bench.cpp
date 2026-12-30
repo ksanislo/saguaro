@@ -8,7 +8,7 @@
 // helping), as the lane runs them.  DS4_IQ_OWN=0 SAGUARO_NO_IQ128=1: ggml-cpu's dots, to compare.  MXFP4 experts (all
 // three roles): gg::mx_rows on mx_quant's activations; DS4_MX_TIER=<name> picks the tier.  DS4_BENCH_EXPERTS=<n>: fewer
 // experts (default 64).
-#include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/kernels/gguf_cpu.hpp"
 #include "../src/ds4/ds4_pool.hpp"
 #include "saguaro/kernels/cpu/native_expert.hpp"
 

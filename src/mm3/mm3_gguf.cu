@@ -4,8 +4,8 @@
 
 #include "mm3_env.hpp"
 #include "mm3_gv.cuh"
-#include "../ds4/ds4_iq.cuh"
-#include "../ds4/ds4_lt.hpp"
+#include "../kernels/iq.cuh"
+#include "../kernels/lt.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>

@@ -130,27 +130,27 @@ MX_AVX2 void rows_avx2(const uint8_t* w, size_t rb, int k, int r0, int r1, const
 #define MXK_NS mx_avx2
 #define MXK_ATTR MX_TARGET("avx2,fma")
 #define MXK_256 1
-#include "ds4_mx_kern.inc"
+#include "../../kernels/mx_kern.inc"
 #if defined(MX_AVXVNNI)
 #define MXK_NS mx_avxvnni
 #define MXK_ATTR MX_TARGET("avx2,fma,avxvnni")
 #define MXK_256 1
 #define MXK_VNNI 1
-#include "ds4_mx_kern.inc"
+#include "../../kernels/mx_kern.inc"
 #endif
 #define MXK_NS mx_avx1
 #define MXK_ATTR MX_TARGET("avx")
 #define MXK_128 1
-#include "ds4_mx_kern.inc"
+#include "../../kernels/mx_kern.inc"
 #define MXK_NS mx_avx512
 #define MXK_ATTR MX_TARGET("avx512f,avx512bw,fma")
 #define MXK_512 1
-#include "ds4_mx_kern.inc"
+#include "../../kernels/mx_kern.inc"
 #define MXK_NS mx_avx512vnni
 #define MXK_ATTR MX_TARGET("avx512f,avx512bw,avx512vnni,fma")
 #define MXK_512 1
 #define MXK_VNNI 1
-#include "ds4_mx_kern.inc"
+#include "../../kernels/mx_kern.inc"
 #endif
 
 // ---- the int8 path's scalar tier: ds4_mx_kern.inc's order (8 accumulators, block j of a group of 8 into L(j)), so it

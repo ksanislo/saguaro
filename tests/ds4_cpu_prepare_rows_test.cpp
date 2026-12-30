@@ -1,6 +1,6 @@
 // CPU-only startup orchestration regression: no model, GPU, ISA-specific rows or timing assertions.
-#include "../src/ds4/ds4_cpu_prepare_rows.hpp"
-#include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/kernels/cpu_prepare_rows.hpp"
+#include "../src/kernels/gguf_cpu.hpp"
 
 #include <cstdio>
 #include <stdexcept>

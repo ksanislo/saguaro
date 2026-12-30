@@ -5,7 +5,7 @@
 //
 //   DS4_IQ1_PDEP=0 ds4_iq1_rows_test   the rows without pdep, on any CPU (the form AMD Zen / Zen+ / Zen 2 take by default)
 //   DS4_IQ1_PDEP=1 ds4_iq1_rows_test   the measured choice (ggml-cpu's dot for one token, pdep where it times faster)
-#include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/kernels/gguf_cpu.hpp"
 
 #include "ggml-cpu.h"
 #include "ggml.h"

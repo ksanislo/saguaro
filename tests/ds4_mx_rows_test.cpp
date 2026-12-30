@@ -4,7 +4,7 @@
 // activations -128 / 127), and sums where fma and a double-rounded mul + add differ (the AVX1 tier's slow lanes).
 // NaN against NaN counts as equal (the payload of a NaN is not an answer).
 //   ds4_mx_rows_test [--bench]     --bench: ns a row and token, every tier, 1 / 2 / 4 / 8 tokens, one thread, in L2
-#include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/kernels/gguf_cpu.hpp"
 
 #include <algorithm>
 #include <chrono>

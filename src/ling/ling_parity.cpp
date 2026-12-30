@@ -3,7 +3,7 @@
 
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_lane_parity.hpp"
-#include "ds4_par_exp.h"
+#include "../kernels/par_exp.h"
 
 #include <ggml-cpu.h>
 #include <ggml.h>

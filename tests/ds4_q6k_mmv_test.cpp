@@ -8,7 +8,7 @@
 //
 // Build the accumulation pins: -ffp-contract=off, so no multiply here fuses into an fma (the device pins the same
 // steps: __fmul_rn's multiply, the mv kernel's fmaf).
-#include "../src/ds4/ds4_q6k_mmv.hpp"
+#include "../src/kernels/q6k_mmv.hpp"
 
 #include <algorithm>
 #include <cmath>

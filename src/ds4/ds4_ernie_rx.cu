@@ -16,7 +16,7 @@
 
 #include "ds4_ernie_rx.h"
 #include "ds4_gguf.cuh"
-#include "ds4_iq.cuh"
+#include "../kernels/iq.cuh"
 
 #if defined(_WIN32)
 #define ERNX_EXPORT __declspec(dllexport)

@@ -1,7 +1,7 @@
 // src/ds4/ds4_iq.cu - a GGUF's low-bit routed experts on the device (see ds4_iq.cuh).  The block layouts and grids are
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
 #include "ds4_iq.cuh"
-#include "ds4_iq1_codes.hpp"
+#include "../../kernels/iq1_codes.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
 #include "saguaro/kernels/lane_xor.hpp"   // warp sums in registers on RDNA

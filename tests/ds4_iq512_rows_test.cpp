@@ -13,7 +13,7 @@
 //                                         and 4 tokens, 64-row calls over ~96 MB of weights); run it with
 //                                         DS4_IQ512=1, DS4_IQ512=0 and DS4_IQ_OWN=0 to compare the rows; --bench --glm
 //                                         also times the GLM lane's AVX-512 multi-token rows against its AVX2 ones
-#include "../src/ds4/ds4_gguf_cpu.hpp"
+#include "../src/kernels/gguf_cpu.hpp"
 #include "saguaro/kernels/cpu/expert_layout.hpp"
 #include "saguaro/kernels/cpu/iq_avx2.hpp"
 #include "saguaro/kernels/cpu/iq_avx512.hpp"

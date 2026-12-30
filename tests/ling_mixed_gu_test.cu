@@ -8,7 +8,7 @@
 //     gate's F32 sums kept in graw between the two passes;
 //   * a layer of one type keeps the one-pass kernels: tu = the gate's type gives the bits of tu = 0.
 // ling_mixed_gu_test
-#include "../src/ds4/ds4_iq.cuh"
+#include "../src/kernels/iq.cuh"
 
 #include "ggml.h"
 

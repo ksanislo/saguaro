@@ -4,7 +4,7 @@
 #include "saguaro/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #include "saguaro/platform/saguaro_env.hpp"
 
-#include "ds4_iq.cuh"
+#include "../kernels/iq.cuh"
 #include "ds4_numerics.cuh"
 
 #include <cuda_fp16.h>

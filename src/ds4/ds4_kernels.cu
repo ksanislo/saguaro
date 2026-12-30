@@ -4,7 +4,7 @@
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
-#include "ds4_q6k.cuh"
+#include "../kernels/q6k.cuh"
 #include "ds4_pool.hpp"
 
 #include <cuda_fp16.h>

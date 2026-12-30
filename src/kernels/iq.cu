@@ -1,10 +1,10 @@
-// src/ds4/ds4_iq.cu - a GGUF's low-bit routed experts on the device (see ds4_iq.cuh).  The block layouts and grids are
+// src/kernels/iq.cu - a GGUF's low-bit routed experts on the device (see iq.cuh).  The block layouts and grids are
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
-#include "ds4_iq.cuh"
-#include "ds4_iq1_codes.hpp"
-#include "ds4_par_exp.h"
-#include "ds4_pdl.cuh"
-#include "ds4_q6k_mmv.hpp"            // the tuned dense Q6_K mat-vec's arithmetic (X11, SAGUARO_DS4_Q6K_MMV)
+#include "iq.cuh"
+#include "iq1_codes.hpp"
+#include "par_exp.h"
+#include "../ds4/ds4_pdl.cuh"
+#include "q6k_mmv.hpp"            // the tuned dense Q6_K mat-vec's arithmetic (X11, SAGUARO_DS4_Q6K_MMV)
 #include "saguaro/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
 #include "saguaro/prefill/moe_mmq.hpp"

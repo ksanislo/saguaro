@@ -11,12 +11,12 @@
 // test_decode_trims) | --persist (the persistent grids alone) | --devices (every GPU in one process: each one's default
 // stream and its own, bit for bit)
 #include "../src/ds4/ds4_gguf.cuh"
-#include "../src/ds4/ds4_gguf_cpu.hpp"
-#include "../src/ds4/ds4_iq.cuh"
+#include "../src/kernels/gguf_cpu.hpp"
+#include "../src/kernels/iq.cuh"
 #include "../src/ds4/ds4_kernels.cuh"
 #include "../src/ds4/ds4_markov_q8.hpp"
 #include "../src/ds4/ds4_pcie.cuh"
-#include "../src/ds4/ds4_q6k.cuh"
+#include "../src/kernels/q6k.cuh"
 
 #include "ggml.h"   // (the low-bit types' reference values: ggml's own dequantize_row_*)
 

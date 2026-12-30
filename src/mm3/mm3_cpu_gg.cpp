@@ -9,7 +9,7 @@
 // slot by slot: a token's sum is the same bits in a window as alone.
 #include "mm3_cpu.hpp"
 
-#include "../ds4/ds4_gguf_cpu.hpp"
+#include "../kernels/gguf_cpu.hpp"
 
 #include <algorithm>
 #include <cmath>

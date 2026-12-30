@@ -15,7 +15,7 @@
 #include "../src/mm3/mm3_gguf.cuh"
 #include "../src/mm3/mm3_gguf_host.hpp"
 #include "../src/mm3/mm3_gv.cuh"
-#include "../src/ds4/ds4_iq.cuh"
+#include "../src/kernels/iq.cuh"
 
 #include "ggml.h"   // (the reference values: ggml's own dequantize_row_*)
 
