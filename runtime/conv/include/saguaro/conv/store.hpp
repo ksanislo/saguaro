@@ -467,7 +467,7 @@ private:
     bool move_record_window(Record& r, int64_t window, std::string& err);   // one record's windowed regions toward a
                                              // cap; a busy record keeps its window (a step under way stays valid)
     bool host_room(size_t bytes);   // false: the machine has no RAM for them, whatever else gave way
-    bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
+    bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err, bool taken = false);
     bool slide(Record& r, int64_t need, std::string& err);
     // a fixed part's bytes at position `pos` out of its region / back into it (a ring: its live rows only)
     bool fixed_out(size_t i, const model::PartRegion& reg, int64_t pos, std::vector<uint8_t>& out) const;
@@ -489,9 +489,13 @@ private:
     // the point that stands for the checkpoint in a growing file, close before it (QFN's files hold the deepest one alone); or null
     const Point* file_ckpt(const Record& r) const;
     bool plan_log(const Record& r, Save& s, std::string& err) const;
+    // `direct` (chat-restore-direct-145): the record's places, taken by the loop thread before the read - every
+    // part's file bytes are read straight into them, piece by piece (fill_piece), and `bytes` stays empty.
     bool read_commit(const LogFile& f, const LogCommit& c, const std::string& path, Record& r, bool index_only,
-                     std::vector<std::vector<uint8_t>>* bytes, std::string& err) const;
-    bool read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes, std::string& err) const;
+                     std::vector<std::vector<uint8_t>>* bytes, std::string& err,
+                     const std::vector<model::PartView>* direct = nullptr) const;
+    bool read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes, std::string& err,
+                  const std::vector<model::PartView>* direct = nullptr) const;
     bool dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFreed* freed = nullptr);   // `replaces`: the file this save takes the place of   // QFN's make_room_locked
     void leave(Record& r);      // its memory goes: to its file, or for good
     void to_file(Record& r);
@@ -511,8 +515,16 @@ private:
     int64_t cap() const { return cap_cells_; }   // what a region is grown to at most: the context, and the units past it
     // index_only: what load_dir / adopt ask - the header, every length and the trailer's form, no part read; else all of
     // it, and its hash over the bytes as they are read.
+    // chat-restore-direct-145 (SAGUARO_RESTORE_DIRECT): a saved chat is read back straight into its places -
+    // the loop thread takes them (memory first: take_places), the reader fills them piece by piece (fill_piece,
+    // at most 64 MiB of staging) - so the chat never exists twice in RAM while it comes back.  A shortage
+    // before the read leaves the record on its file; a read that fails gives the place back.
+    bool take_places(Record& r, std::string& err);   // the loop thread: every region taken, the windowed host tiers with them
+    void begin_direct_read(Record& r);               // the read queued: the file straight into the places
+    bool fill_piece(std::span<const model::PartView> views, size_t i, int64_t pos, uint64_t bytes, uint64_t lo,
+                    uint64_t hi, const void* src) const;   // a part's file image's [lo, hi) into its region(s)
     bool read_file(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes,
-                   std::string& err) const;
+                   std::string& err, const std::vector<model::PartView>* direct = nullptr) const;
     void forget(Record& r);
 
     model::ModelSpec spec_;

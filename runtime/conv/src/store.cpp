@@ -48,6 +48,7 @@ constexpr int64_t kRootHint = -1;     // a root's file: the hint no conversation
 constexpr char kMagic[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '1'};
 constexpr char kMagicPoints[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '2'};   // ... with a mark and earlier restore points
 constexpr uint64_t kMaxPoints = 256;
+constexpr uint64_t kStage = 64ull << 20;   // chat-restore-direct-145: the most a read stages of a part at once
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -642,19 +643,20 @@ void Store::recount(Record& r) {
 }
 
 // A windowed part's host region able to hold `cells` positions: host_step_cells, doubling, capped at the context
-// (kv_host_growth.hpp's start + steps); the runs re-strided into the larger region.
-bool Store::host_reserve(Record& r, size_t i, int64_t cells, std::string& err) {
+// (kv_host_growth.hpp's start + steps); the runs re-strided into the larger region.  `taken` (chat-restore-direct-145):
+// the region is only taken - the read fills it, there is nothing to copy from.
+bool Store::host_reserve(Record& r, size_t i, int64_t cells, std::string& err, bool taken) {
     model::PartRegion& h = r.views[i].host;
     if (cells <= h.cells) return true;
     const model::StatePart& p = spec_.state[i];
-    int64_t nc = std::max<int64_t>(h.cells, std::max<int64_t>(1, cfg_.host_step_cells));
+    int64_t nc = std::max(h.cells, std::max<int64_t>(1, cfg_.host_step_cells));
     while (nc < cells) nc *= 2;
     nc = std::max(std::min(nc, cap()), cells);   // (never less than asked)
     const size_t bytes = (size_t) nc * p.bytes_per_cell;
     void* b = host_room(bytes) ? mem_.alloc_pinned(bytes) : nullptr;
     model::PartRegion fresh{b, bytes, nc, -1};
     short_ = !b;
-    if (!b || !copy_cells(mem_, p, fresh, 0, h, 0, r.views[i].split)) {
+    if (!b || (!taken && !copy_cells(mem_, p, fresh, 0, h, 0, r.views[i].split))) {
         if (b) mem_.release_pinned(b);
         err = "conv: no host memory for part " + p.name + "'s host tier (" + std::to_string(bytes) + " bytes)";
         return false;
@@ -1382,6 +1384,96 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
     return true;
 }
 
+// chat-restore-direct-145: part i's file image's bytes [lo, hi) (part-local; a per-cell part's image is run-major -
+// run b's live cells at b x cells x rb - a fixed part's are its spans' bytes in order) into its region(s): a
+// windowed part's cells below its split into its host region, the rest into its VRAM region; `src` points at the
+// image's `lo` byte (the staged piece).  False: the copy failed, or the image is larger than the region.
+bool Store::fill_piece(std::span<const model::PartView> views, size_t i, int64_t pos, uint64_t bytes, uint64_t lo,
+                       uint64_t hi, const void* src) const {
+    const model::StatePart& p = spec_.state[i];
+    const model::PartView& v = views[i];
+    const model::PartRegion& reg = primary(p, v);
+    if (!reg.base || lo >= hi) return false;
+    const uint8_t* const from = static_cast<const uint8_t*>(src);
+    if (!per_cell(p)) {
+        uint64_t at = 0;
+        for (const auto& [off, n] : fixed_spans(p, pos, bytes)) {
+            const uint64_t a = std::max(lo, at), b = std::min(hi, at + n);
+            if (a < b && !mem_.copy(static_cast<uint8_t*>(reg.base) + off + (a - at), reg.dev, from + (a - lo), -1, b - a))
+                return false;
+            at += n;
+        }
+        return true;
+    }
+    const size_t rb = run_bytes(p);
+    const uint64_t per_run = (uint64_t) (bytes / p.bytes_per_cell) * rb;   // the image's cells per run
+    if (!rb || !per_run) return false;
+    const bool win = windowed(i);
+    for (uint64_t run = lo / per_run; run * per_run < hi; ++run) {
+        const uint64_t a = std::max(lo, run * per_run), b = std::min(hi, (run + 1) * per_run);
+        if (a >= b) continue;
+        int64_t c = (int64_t) ((a - run * per_run) / rb);
+        const int64_t e = c + (int64_t) ((b - a) / rb);
+        const uint8_t* s = from + (a - lo);
+        while (c < e) {
+            const bool hs = win && c < v.split;
+            const model::PartRegion& dst = hs ? v.host : reg;
+            const int64_t at = hs ? c : (win ? c - v.split : c);
+            int64_t n = e - c;
+            if (!hs) n = std::min(n, reg.cells - at);
+            if (!dst.base || n <= 0 || at + n > dst.cells) return false;
+            if (!mem_.copy(static_cast<uint8_t*>(dst.base) + (size_t) (run * dst.stride() + at) * rb, dst.dev, s, -1,
+                           (size_t) n * rb))
+                return false;
+            s += (size_t) n * rb;
+            c += n;
+        }
+    }
+    return true;
+}
+
+// chat-restore-direct-145 step 2: the loop thread takes the places - every part's region is allocated here
+// (memory first: the shortage is judged before a byte is read) and the windowed parts' host tiers with them
+// (the read fills them - there is nothing to copy from).  False with `err`: the record stays on its file.
+bool Store::take_places(Record& r, std::string& err) {
+    const int64_t cells = cells_for((int64_t) r.fed.size() + std::max<int64_t>(1, pad_));
+    if (!alloc_views(r, cells, err)) {
+        r.tier = Tier::file;
+        return false;
+    }
+    const int64_t used = (int64_t) r.fed.size();
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        if (!windowed(i) || !r.views[i].vram.base) continue;
+        if (used + std::max<int64_t>(1, pad_) <= r.views[i].vram.cells) continue;
+        const int64_t ns = down(spec_.state[i], std::max<int64_t>(0, used + 1 - r.views[i].vram.cells / 2));
+        if (!host_reserve(r, i, ns, err, true)) {
+            free_views(r);
+            r.tier = Tier::file;
+            return false;
+        }
+    }
+    recount(r);
+    r.tier = Tier::file;   // (the record is not resident until its file has read into the places)
+    return true;
+}
+
+// chat-restore-direct-145: the read queued - the file straight into the places the loop thread took.  The
+// record's tier stays file until service() takes the read over: nothing else may use the place meanwhile.
+void Store::begin_direct_read(Record& r) {
+    auto f = std::make_shared<Fetch>();
+    auto got = std::make_shared<std::pair<Record, std::vector<std::vector<uint8_t>>>>();
+    std::error_code ec;
+    f->bytes = fs::file_size(r.file, ec);
+    if (ec) f->bytes = 0;
+    f->direct = true;
+    f->read = [this, got, rec = &r, path = r.file](std::string& err) {
+        return read_file(path, got->first, false, &got->second, err, &rec->views);
+    };
+    r.fetched = got;
+    r.fetch = f;
+    io_->fetch(f);
+}
+
 // `copy` over the fixed parts, the cards at once (a first token waits for a restore): the first part that failed, or -1.
 int Store::each_fixed(Record& r, const std::function<bool(size_t, const model::PartRegion&)>& copy) const {
     std::map<int, std::vector<size_t>> of;   // [card] its parts
@@ -1760,6 +1852,43 @@ bool Store::make_resident(Record& r, std::string& err) {
     if (r.tier == Tier::device) return true;
     short_ = false;
     if (r.tier == Tier::file) {
+        if (cfg_.restore_direct) {
+            // chat-restore-direct-145: the places are taken first (memory first), then the file is read
+            // straight into them - the chat never exists twice in RAM while it comes back.  A shortage
+            // before the read leaves the record on its file; a read that fails gives the place back.
+            if (!r.fetch) {
+                if (!r.fetch_err.empty()) {
+                    err = r.fetch_err;
+                    drop(r);   // a file that does not read is gone for good (D-013)
+                    return false;
+                }
+                if (!take_places(r, err)) return false;   // (short_ says it; the record stays on its file)
+                begin_direct_read(r);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            while (r.fetch && r.tier == Tier::file) {
+                io_->wait_change(0.01);
+                service(0);
+            }
+            if (r.tier == Tier::file) {
+                err = r.fetch_err.empty() ? "conv: the file did not read" : r.fetch_err;
+                return false;   // (service gave the place back; the record stays on its file)
+            }
+            if (r.older) {   // (whoever asked matched other tokens)
+                err = "conv: only an older save of it reads";
+                return false;
+            }
+            uint64_t n = 0;
+            for (size_t i = 0; i < spec_.state.size(); ++i) n += part_bytes(i, (int64_t) r.fed.size());
+            const double ms = ms_since(t0);
+            ++stats_.restores;
+            stats_.restore_bytes += n;
+            stats_.restore_ms += ms;
+            if (ms >= 100)
+                std::fprintf(stderr, "[host] conv: a chat of %zu tokens back onto the cards (%.0f MB, %.0f ms)\n", r.fed.size(),
+                             (double) n / 1e6, ms);
+            return true;
+        }
         while (fetch(r) != IoState::failed && r.tier == Tier::file) {
             io_->wait_change(0.01);
             service(0);
@@ -1847,6 +1976,14 @@ IoState Store::fetch(Record& r) {
     if (r.tier != Tier::file) return IoState::stopped;
     if (!r.fetch) {
         if (!r.fetch_err.empty()) return IoState::failed;
+        if (cfg_.restore_direct) {
+            // chat-restore-direct-145: the places are taken first (memory first); a shortage leaves the
+            // record on its file - asked again (the row holds), never a read into a place that is not there.
+            std::string why;
+            if (!take_places(r, why)) return IoState::queued;
+            begin_direct_read(r);
+            return IoState::running;
+        }
         auto f = std::make_shared<Fetch>();
         auto got = std::make_shared<std::pair<Record, std::vector<std::vector<uint8_t>>>>();
         std::error_code ec;
@@ -2127,6 +2264,7 @@ bool Store::service(size_t budget) {
             saved(*r), moved = true;
         } else if (r->fetch && (r->fetch->state == IoState::done || r->fetch->state == IoState::failed)) {
             const auto got = std::move(r->fetched);
+            const bool direct = r->fetch->direct;   // chat-restore-direct-145: the read filled the places
             if (r->fetch->state == IoState::done && got->first.older) {
                 std::fprintf(stderr, "[host] conv: %s: its last save is damaged - the one before, %zu tokens instead of %zu\n",
                              r->file.c_str(), got->first.fed.size(), r->fed.size());
@@ -2136,13 +2274,18 @@ bool Store::service(size_t budget) {
             }
             if (r->fetch->state == IoState::done && got->first.fed != r->fed) {   // (its cells are not this chat's)
                 r->fetch_err = "conv: " + r->file + " holds another save by now";
+                if (direct) {
+                    free_views(*r);   // (the place goes back; the file stays for the save that owns it)
+                    r->tier = Tier::file;
+                }
             } else if (r->fetch->state == IoState::done) {
-                r->parked = std::move(got->second);
+                if (direct) r->parked.clear();   // (the places hold the state - no second copy in RAM)
+                else r->parked = std::move(got->second);
                 r->ckpt_tokens = std::move(got->first.ckpt_tokens);   // the file's checkpoint comes back with it
                 r->ckpt_fixed = std::move(got->first.ckpt_fixed);
                 r->points = std::move(got->first.points);
                 r->img_keys = std::move(got->first.img_keys);   // (load_dir reads the header only)
-                r->tier = Tier::host;
+                r->tier = direct ? Tier::device : Tier::host;
                 r->dirty = false;   // (the file stays until a save replaces it)
                 r->commit = got->first.commit;
                 r->file_end = got->first.file_end;
@@ -2154,6 +2297,10 @@ bool Store::service(size_t budget) {
                              (double) r->fetch->bytes / 1e6, r->fetch->ms);
             } else {
                 r->fetch_err = r->fetch->err.empty() ? "conv: the file did not read" : r->fetch->err;
+                if (direct) {
+                    free_views(*r);   // a read that failed gives the place back
+                    r->tier = Tier::file;
+                }
             }
             r->fetch = nullptr;
             r->fetched = nullptr;
@@ -2238,7 +2385,7 @@ struct FileIn {
 }  // namespace
 
 bool Store::read_file(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes,
-                      std::string& err) const {
+                      std::string& err, const std::vector<model::PartView>* direct) const {
     std::error_code ec;
     FileIn in;
     in.size = fs::file_size(path, ec);
@@ -2247,7 +2394,7 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
     char magic[8] = {};
     uint64_t n = 0;
     const bool named = in.read(magic, 8);
-    if (named && std::memcmp(magic, kLogMagic, 8) == 0) return read_log(path, r, index_only, bytes, err);   // (a hash a chunk of its own)
+    if (named && std::memcmp(magic, kLogMagic, 8) == 0) return read_log(path, r, index_only, bytes, err, direct);   // (a hash a chunk of its own)
     if (!named || (std::memcmp(magic, kMagic, 8) != 0 && std::memcmp(magic, kMagicPoints, 8) != 0) || !in.u64(n) ||
         n > (1u << 20)) {
         err = "conv: " + path + " is not a saved conversation of this version";
@@ -2301,7 +2448,28 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
             const model::StatePart& p = spec_.state[i];
             const uint64_t want = ckpt ? (per_cell(p) ? 0 : (uint64_t) part_bytes(i, pos)) : part_bytes(i, (int64_t) r.fed.size());
             uint64_t m = 0;
-            if (!in.u64(m) || m != want || m > in.left() || !(v ? in.later((*v)[i], m) : in.skip(m))) return false;
+            if (!in.u64(m) || m != want || m > in.left()) return false;
+            // (a part's image is run-major when its arrays are its runs; a host-only part's runs lie in one
+            // array over the region's stride - that one stages as before, fill_piece would misread it)
+            const bool dimg = !per_cell(p) || file_runs(i) == (int64_t) runs(p);
+            if (direct && !ckpt && m && dimg) {
+                // chat-restore-direct-145: straight into its place, piece by piece (at most 64 MiB staged).
+                // The parts' blobs come before any span, so FileIn hashes the piece as it is read - the
+                // file's order holds.  A fixed part's image is its spans' bytes in order; the position is
+                // the file's own (the ring's rows).
+                std::vector<uint8_t> stage((size_t) std::min<uint64_t>(m, kStage));
+                for (uint64_t at = 0; at < m;) {
+                    const uint64_t n = std::min(m - at, kStage);
+                    if (!in.read(stage.data(), n)) return false;
+                    if (!fill_piece(*direct, i, (int64_t) r.fed.size(), m, at, at + n, stage.data())) {
+                        err = "conv: " + path + " does not match the model's state parts";
+                        return false;
+                    }
+                    at += n;
+                }
+                continue;
+            }
+            if (!(v ? in.later((*v)[i], m) : in.skip(m))) return false;
         }
         return true;
     };
@@ -2352,7 +2520,7 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
 }
 
 bool Store::read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes,
-                     std::string& err) const {
+                     std::string& err, const std::vector<model::PartView>* direct) const {
     LogFile f;
     LogCommit c, last;
     std::string why = "does not open";
@@ -2360,16 +2528,17 @@ bool Store::read_log(const std::string& path, Record& r, bool index_only, std::v
         err = "conv: " + path + " " + why;
         return false;
     }
-    if (read_commit(f, c, path, r, index_only, bytes, err)) return true;
+    if (read_commit(f, c, path, r, index_only, bytes, err, direct)) return true;
     if (!log_open(f, last, why, c.seq)) return false;   // (damaged: the save before it may read)
     r = Record{};
     if (bytes) bytes->clear();
     r.older = true;
-    return read_commit(f, last, path, r, index_only, bytes, why);
+    return read_commit(f, last, path, r, index_only, bytes, why, direct);
 }
 
 bool Store::read_commit(const LogFile& f, const LogCommit& c, const std::string& path, Record& r, bool index_only,
-                        std::vector<std::vector<uint8_t>>* bytes, std::string& err) const {
+                        std::vector<std::vector<uint8_t>>* bytes, std::string& err,
+                        const std::vector<model::PartView>* direct) const {
     const std::vector<uint8_t>& m = c.record;
     size_t at = 0;
     bool ok = true;
@@ -2420,24 +2589,46 @@ bool Store::read_commit(const LogFile& f, const LogCommit& c, const std::string&
     std::vector<std::pair<uint8_t*, LogChunk>> bits;   // every chunk and where it goes
     std::vector<uint64_t> lens;
     size_t next = 0;
-    std::vector<std::pair<std::vector<uint8_t>*, uint64_t>> fresh;
+    struct Fresh {   // a part's (or a checkpoint's / a point's) bytes: where they go, which arrays fill them
+        std::vector<uint8_t>* to;
+        uint64_t n;
+        uint64_t first;   // the first array's place in the table
+    };
+    std::vector<Fresh> fresh;
+    // chat-restore-direct-145: the direct parts' chunks - read straight into their places (fill_piece),
+    // staged a chunk at a time, never a whole part.  (part, array, chunk in it, image offset)
+    struct Job {
+        size_t i;
+        uint64_t a, j, off;
+    };
+    std::vector<Job> jobs;
     auto want = [&](uint64_t a, uint64_t b, uint64_t size) {
         ok = ok && next < arrays.size() && arrays[next].a == a && arrays[next].b == b && arrays[next].size == size;
         ++next;
     };
     if (ok) {
         bytes->resize(np);
+        uint64_t base = 0;   // the arrays before this part's
         for (size_t i = 0; i < np; ++i) {
             const uint64_t n = part_bytes(i, (int64_t) r.fed.size()), k = (uint64_t) file_runs(i);
             for (uint64_t x = 0; n && x < k; ++x) want(array_of(kLive, i), x, n / k);
-            fresh.emplace_back(&(*bytes)[i], n);
+            // (a part's image is run-major when its arrays are its runs; a host-only part's runs lie in one
+            // array over the region's stride - that one stages as before, fill_piece would misread it)
+            const bool dimg = !per_cell(spec_.state[i]) || file_runs(i) == (int64_t) runs(spec_.state[i]);
+            if (direct && n && dimg) {
+                const uint64_t per = n / k, cj = log_chunks(per);
+                for (uint64_t x = 0; x < k; ++x)
+                    for (uint64_t j = 0; j < cj; ++j) jobs.push_back({i, base + x, j, x * per + j * kLogChunk});
+            } else
+                fresh.push_back({&(*bytes)[i], n, base});
+            base += n ? k : 0;
         }
         auto fixed = [&](uint64_t kind, uint64_t pos, std::vector<std::vector<uint8_t>>& v) {
             v.resize(np);
             for (size_t i = 0; i < np; ++i)
                 if (const uint64_t n = per_cell(spec_.state[i]) ? 0 : part_bytes(i, kind == kCkpt ? (int64_t) r.ckpt_tokens.size() : (int64_t) pos)) {
                     want(array_of(kind, i), pos, n);
-                    fresh.emplace_back(&v[i], n);
+                    fresh.push_back({&v[i], n, next - 1});
                 }
         };
         if (ckpt) fixed(kCkpt, 0, r.ckpt_fixed);
@@ -2445,17 +2636,35 @@ bool Store::read_commit(const LogFile& f, const LogCommit& c, const std::string&
         ok = ok && next == arrays.size();
     }
     // several threads: one spends longer on the fresh memory than on the file, and a first token waits for it
-    ok = ok && on_threads(fresh.size(), [&](size_t i) { return fresh[i].first->resize((size_t) fresh[i].second), true; });
+    ok = ok && on_threads(fresh.size(), [&](size_t i) { return fresh[i].to->resize((size_t) fresh[i].n), true; });
     if (ok) {
-        size_t x = 0;
-        for (auto& [v, n] : fresh)   // (a part's arrays fill it one after another)
-            for (uint64_t to = 0; to < n; to += arrays[x++].size)
-                for (size_t i = 0; i < arrays[x].chunks.size(); ++i) {
-                    bits.emplace_back(v->data() + to + i * kLogChunk, arrays[x].chunks[i]);
-                    lens.push_back(log_chunk_len(arrays[x].size, i));
+        for (const Fresh& fr : fresh) {   // (a part's arrays fill it one after another)
+            uint64_t to = 0;
+            for (uint64_t ax = fr.first; to < fr.n; ++ax) {
+                const LogArray& a = arrays[ax];
+                for (size_t i = 0; i < a.chunks.size(); ++i) {
+                    bits.emplace_back(fr.to->data() + to + i * kLogChunk, a.chunks[i]);
+                    lens.push_back(log_chunk_len(a.size, i));
                 }
+                to += a.size;
+            }
+        }
         ok = on_threads(bits.size(), [&](size_t i) {
             return f.read(bits[i].first, (size_t) lens[i], bits[i].second.off) && log_hash(bits[i].first, (size_t) lens[i]) == bits[i].second.hash;
+        });
+    }
+    // chat-restore-direct-145: the direct parts' chunks into their places - each reads its chunk into a
+    // staging buffer of its own, checks its hash, and copies it in; the places are this read's alone.
+    if (ok && !jobs.empty()) {
+        ok = on_threads(jobs.size(), [&](size_t t) {
+            const Job& job = jobs[t];
+            const LogArray& a = arrays[job.a];
+            const size_t len = (size_t) log_chunk_len(a.size, job.j);
+            thread_local std::vector<uint8_t> stage;
+            stage.resize(len);
+            if (!f.read(stage.data(), len, a.chunks[job.j].off) || log_hash(stage.data(), len) != a.chunks[job.j].hash) return false;
+            return fill_piece(*direct, job.i, (int64_t) r.fed.size(), part_bytes(job.i, (int64_t) r.fed.size()), job.off,
+                              job.off + len, stage.data());
         });
     }
     if (!ok) {

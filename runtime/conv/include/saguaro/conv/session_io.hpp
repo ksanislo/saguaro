@@ -68,6 +68,9 @@ struct Fetch {
     std::function<bool(std::string& err)> read;   // on a reader thread; touches only what it owns
     uint64_t bytes = 0;
     double ms = 0;                                // the read's own time (without the queue)
+    // chat-restore-direct-145: the read fills the record's places straight from the file (the loop thread took
+    // them before the read); `bytes` then counts what the places hold, and a failed read gives them back.
+    bool direct = false;
     std::atomic<IoState> state{IoState::queued};
     std::string err;
 };
