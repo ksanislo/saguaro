@@ -2,7 +2,7 @@
 // ref/DESIGN-metal-unify.md 4 + 6's MU-5 row): what Linux takes from /proc (meminfo, self/status, self/stat,
 // self/io) - the host's RAM, VM page counts, swap and pressure state, the raised wired limit, the file-cache floor,
 // and this process's footprint, I/O and region walks.  Every caller reads these: the Metal engine (window.cpp,
-// stream.cpp, mtl_ledger.hpp), the engine's host code (generate.cpp, conversation_memory.cpp, expert_source.cpp,
+// stream.cpp, mtl_ledger.hpp), the engine's host code (generate.cpp, conversation_memory.hpp, expert_source.cpp,
 // host_telemetry.cpp), PressureMonitor's Mac adapter (mac_pressure.cpp), the MEM-3 reconcile's host figure
 // (platform_use.cpp) and the platform lock's wired-limit check (lock.cpp).  Moved here from the engine's
 // saguaro_qfn/platform/mac_memory.hpp, which is gone; mac_pressure.cpp's and platform_use.cpp's own copies are deleted.

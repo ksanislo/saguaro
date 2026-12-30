@@ -64,7 +64,6 @@ set(SAGUARO_QFN_SRC_ENGINE
   src/core/mtp_pass.cpp
   src/core/conversation_snapshot.cpp
   src/core/conversation_state.cpp
-  src/core/conversation_memory.cpp
   src/core/peer_experts.cpp
   src/core/arch_defaults.cpp
   src/core/vmm.cpp

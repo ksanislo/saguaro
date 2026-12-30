@@ -76,11 +76,8 @@ SessionError errno_kind(int e) {
     }
 }
 
-constexpr uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full, P3 = 0x165667B19E3779F9ull,
-                   P4 = 0x85EBCA77C2B2AE63ull, P5 = 0x27D4EB2F165667C5ull;
-uint64_t rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
-uint64_t round1(uint64_t acc, uint64_t w) { return rotl(acc + w * P2, 31) * P1; }
-uint64_t load64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
+// (qfn-saves-145 step 1: the identity hash's constants and rounds - P1..P5, rotl, round1, load64 - moved to
+// conversation_file.hpp with SessionHasher / SessionIdentityBuilder, whose bodies are header-only now.)
 
 // ---- file I/O in aligned 16 MiB blocks.  Linux: O_DIRECT when the filesystem takes it (no page cache, so a
 // 1.2 GB session neither evicts other files nor is charged to the engine's memory cgroup), buffered I/O otherwise
@@ -1020,63 +1017,14 @@ void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload, u
 }
 } // namespace
 
-SessionHasher::SessionHasher(uint64_t seed)
-    : lane_{seed + P1 + P2, seed + P2, seed, seed - P1}, pending_{} {}
-
-void SessionHasher::block(const uint8_t* p) {
-    for (int i = 0; i < 4; ++i) lane_[i] = round1(lane_[i], load64(p + 8 * i));
-}
-
-void SessionHasher::update(const void* data, size_t n) {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    total_ += n;
-    if (npending_) {
-        const size_t take = std::min(n, sizeof pending_ - npending_);
-        std::memcpy(pending_ + npending_, p, take);
-        npending_ += take; p += take; n -= take;
-        if (npending_ < sizeof pending_) return;
-        block(pending_);
-        npending_ = 0;
-    }
-    for (; n >= 32; p += 32, n -= 32) block(p);
-    if (n) std::memcpy(pending_, p, n);
-    npending_ = n;
-}
-
-uint64_t SessionHasher::digest() const {
-    uint64_t h = rotl(lane_[0], 1) + rotl(lane_[1], 7) + rotl(lane_[2], 12) + rotl(lane_[3], 18);
-    for (uint64_t l : lane_) { h ^= round1(0, l); h = h * P1 + P4; }
-    h += total_;
-    size_t i = 0;
-    for (; i + 8 <= npending_; i += 8) { h ^= round1(0, load64(pending_ + i)); h = rotl(h, 27) * P1 + P4; }
-    for (; i < npending_; ++i) { h ^= pending_[i] * P5; h = rotl(h, 11) * P1; }
-    h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32;
-    return h;
-}
+// (qfn-saves-145 step 1: SessionHasher's and SessionIdentityBuilder's method bodies moved to conversation_file.hpp
+// - header-only now, so the control-vector loader's TU - on the host's build - reads them without this file.)
 
 uint64_t session_hash64(const void* data, size_t n, uint64_t seed) {
     SessionHasher h(seed);
     h.update(data, n);
     return h.digest();
 }
-
-void SessionIdentityBuilder::field(const std::string& tag, uint8_t type, const void* data, uint64_t n) {
-    const uint64_t tn = tag.size();
-    hash_.update(&tn, 8);
-    hash_.update(tag.data(), tag.size());
-    hash_.update(&type, 1);
-    hash_.update(&n, 8);
-    if (n) hash_.update(data, (size_t) n);
-}
-void SessionIdentityBuilder::str(const std::string& tag, const std::string& v) { field(tag, 's', v.data(), v.size()); }
-void SessionIdentityBuilder::i64(const std::string& tag, int64_t v) { field(tag, 'i', &v, 8); }
-void SessionIdentityBuilder::u64(const std::string& tag, uint64_t v) { field(tag, 'u', &v, 8); }
-void SessionIdentityBuilder::f64(const std::string& tag, double v) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, &v, 8);
-    field(tag, 'f', &bits, 8);
-}
-void SessionIdentityBuilder::bytes(const std::string& tag, const void* data, size_t n) { field(tag, 'b', data, n); }
 
 uint64_t session_config_fingerprint(const SessionConfig& c) {
     SessionIdentityBuilder b(0x434f4e4649473031ull);   // "CONFIG01"

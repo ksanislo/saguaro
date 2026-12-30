@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <string>
@@ -32,6 +33,15 @@ struct SessionFileIdentity {
     uint64_t retired = 0;
 };
 
+// The identity hash's constants and rounds (qfn-saves-145 step 1: out of conversation_file.cpp's anonymous
+// namespace with the hasher - the identity digest is read by the control-vector loader too, and that TU is on the
+// host's build, which no longer compiles conversation_file.cpp).
+constexpr uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full, P3 = 0x165667B19E3779F9ull,
+                   P4 = 0x85EBCA77C2B2AE63ull, P5 = 0x27D4EB2F165667C5ull;
+inline uint64_t rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+inline uint64_t round1(uint64_t acc, uint64_t w) { return rotl(acc + w * P2, 31) * P1; }
+inline uint64_t load64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
+
 // Non-cryptographic 64-bit hash with xxHash64-style rounds (NOT the standard XXH64 stream): corruption and identity
 // checks, not adversarial input.  Streaming and one-shot agree.
 class SessionHasher {
@@ -46,6 +56,36 @@ private:
     size_t npending_ = 0;
     uint64_t total_ = 0;
 };
+inline SessionHasher::SessionHasher(uint64_t seed)
+    : lane_{seed + P1 + P2, seed + P2, seed, seed - P1}, pending_{} {}
+inline void SessionHasher::block(const uint8_t* p) {
+    for (int i = 0; i < 4; ++i) lane_[i] = round1(lane_[i], load64(p + 8 * i));
+}
+inline void SessionHasher::update(const void* data, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    total_ += n;
+    if (npending_) {
+        const size_t take = std::min(n, sizeof pending_ - npending_);
+        std::memcpy(pending_ + npending_, p, take);
+        npending_ += take; p += take; n -= take;
+        if (npending_ < sizeof pending_) return;
+        block(pending_);
+        npending_ = 0;
+    }
+    for (; n >= 32; p += 32, n -= 32) block(p);
+    if (n) std::memcpy(pending_, p, n);
+    npending_ = n;
+}
+inline uint64_t SessionHasher::digest() const {
+    uint64_t h = rotl(lane_[0], 1) + rotl(lane_[1], 7) + rotl(lane_[2], 12) + rotl(lane_[3], 18);
+    for (uint64_t l : lane_) { h ^= round1(0, l); h = h * P1 + P4; }
+    h += total_;
+    size_t i = 0;
+    for (; i + 8 <= npending_; i += 8) { h ^= round1(0, load64(pending_ + i)); h = rotl(h, 27) * P1 + P4; }
+    for (; i < npending_; ++i) { h ^= pending_[i] * P5; h = rotl(h, 11) * P1; }
+    h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32;
+    return h;
+}
 uint64_t session_hash64(const void* data, size_t n, uint64_t seed);
 
 // Typed, length-delimited fields for an identity hash: each field is (tag, type, length, bytes), so two different
@@ -63,6 +103,23 @@ private:
     void field(const std::string& tag, uint8_t type, const void* data, uint64_t n);
     SessionHasher hash_;
 };
+inline void SessionIdentityBuilder::field(const std::string& tag, uint8_t type, const void* data, uint64_t n) {
+    const uint64_t tn = tag.size();
+    hash_.update(&tn, 8);
+    hash_.update(tag.data(), tag.size());
+    hash_.update(&type, 1);
+    hash_.update(&n, 8);
+    if (n) hash_.update(data, (size_t) n);
+}
+inline void SessionIdentityBuilder::str(const std::string& tag, const std::string& v) { field(tag, 's', v.data(), v.size()); }
+inline void SessionIdentityBuilder::i64(const std::string& tag, int64_t v) { field(tag, 'i', &v, 8); }
+inline void SessionIdentityBuilder::u64(const std::string& tag, uint64_t v) { field(tag, 'u', &v, 8); }
+inline void SessionIdentityBuilder::f64(const std::string& tag, double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, 8);
+    field(tag, 'f', &bits, 8);
+}
+inline void SessionIdentityBuilder::bytes(const std::string& tag, const void* data, size_t n) { field(tag, 'b', data, n); }
 
 // The RESOLVED rope configuration (rope_scaling.hpp, after the CLI flags and the model file's keys met).  The cached
 // K is post-RoPE, so a different rotation makes the saved K mean something else.

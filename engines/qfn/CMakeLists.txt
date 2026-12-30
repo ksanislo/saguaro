@@ -314,7 +314,7 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_include_directories(park_numa_test PRIVATE include)
   target_link_libraries(park_numa_test PRIVATE Threads::Threads)
   add_test(NAME park_numa_test COMMAND park_numa_test)
-  add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
+  add_executable(conversation_memory_test src/core/conversation_memory_test.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
@@ -1306,9 +1306,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   endif()
 
   # available_host_bytes(): MemAvailable, cgroup limits and the operator's --memory-limit-mib cap on fixture directories
-  # - no GPU, no CUDA
+  # - no GPU, no CUDA.  (qfn-saves-145 step 1: the sampler is header-only - conversation_memory.hpp carries the
+  # bodies, the .cpp left every build's inputs - so the test compiles the header's own code.)
   if(SAGUARO_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/memory_guard_test.cpp")
-    add_executable(memory_guard_test tests/core/memory_guard_test.cpp src/core/conversation_memory.cpp)
+    add_executable(memory_guard_test tests/core/memory_guard_test.cpp)
     target_include_directories(memory_guard_test PRIVATE include)
     add_test(NAME memory_guard_test COMMAND memory_guard_test)
     set_tests_properties(memory_guard_test PROPERTIES TIMEOUT 60)
@@ -2561,9 +2562,9 @@ endif()
 # P4 item 1's eighth unit (PLAN-p4-unit-8; the map's M2 remainders, R18 + R19): the host-memory telemetry + the
 # disk/IO probes moved out of generate.cpp's anonymous namespace (include/saguaro_qfn/platform/host_telemetry.hpp).
 # CPU only: no model, no GPU - the /proc and sysfs reads, the two env reads and the stdio are the whole of it.
-# ram_note reaches strata::core::memory_source_name (conversation_memory.cpp, compiled into the GPU-gated
-# strata_engine), so this is a static archive the CPU build compiles but never links into an executable - only the
-# GPU-gated strata target links it, ahead of strata_engine so that symbol resolves there.
+# ram_note reaches strata::core::memory_source_name - header-only since qfn-saves-145 step 1 (the sampler's bodies
+# are conversation_memory.hpp's; the old conversation_memory.cpp TU left every build's inputs) - so this is a static
+# archive the CPU build compiles but never links into an executable.
 add_library(strata_platform STATIC ${SAGUARO_QFN_SRC_PLATFORM})
 target_include_directories(strata_platform PUBLIC include)
 # launch_blocking keeps generate.cpp's `#if defined(SAGUARO_USE_HIP)` line verbatim, so the library must see the
