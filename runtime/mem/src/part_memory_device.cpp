@@ -129,6 +129,7 @@ public:
             if (r.va == MAP_FAILED) return nullptr;
             r.base = (void*) (((uintptr_t) r.va + gran - 1) / gran * gran);
             if (!same_address(r.base, gran)) {
+                drop_refused_in(r.va, r.va_bytes);   // (before the unmap: the last unregister needs the pointer alive - review F2)
                 munmap(r.va, r.va_bytes);
                 return nullptr;
             }
@@ -176,6 +177,7 @@ public:
         if (it == ranges_.end()) return;
         (void) range_fit(p, 0);
         Range& r = it->second;
+        drop_refused_in(r.va, r.va_bytes);   // (before the unmap: the registration dies with the pages - review F2)
         if (r.dev >= 0) (void) be_->vmm_addr_free(r.va, r.va_bytes);
 #if defined(__linux__)
         else munmap(r.va, r.va_bytes);
@@ -401,6 +403,27 @@ private:
             }
             refused_giveback_bytes().fetch_sub(q.bytes, std::memory_order_relaxed);
             it = refused_.erase(it);
+        }
+    }
+
+    // A range's unmap drops every refused give-back kept inside its span (hip_chat_ram-145 review F2): on a
+    // real driver the kernel drops the registration with the pages, so a retry against the dead pointer
+    // would fail forever - the figure inflated for the process's life, every seat call retrying a doomed
+    // unregister, and a reused address unregistering a later occupant's registration.  The pages go with
+    // the unmap: the bytes are not held, so the entry and the figure go with it.  One last unregister
+    // while the pointer is still alive gives the refusal of the moment one more chance to land.
+    void drop_refused_in(void* va, size_t bytes) {
+        const uintptr_t lo = (uintptr_t) va;
+        const uintptr_t hi = lo + bytes;
+        for (auto it = refused_.begin(); it != refused_.end();) {
+            const uintptr_t at = (uintptr_t) it->p;
+            if (at >= lo && at < hi) {
+                if (it->unreg) (void) be_->unregister_host(it->p);
+                refused_giveback_bytes().fetch_sub(it->bytes, std::memory_order_relaxed);
+                it = refused_.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
