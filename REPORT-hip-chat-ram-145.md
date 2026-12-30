@@ -26,10 +26,19 @@ clears it. On NVIDIA it does not happen (mangonel 137 drops, other stays 2-3.7 G
 chat's RAM parts from park to leave - who allocates, who frees, on which thread - and states what is shown by
 code against what is only possible:
 
-- On mortar `same_address()` reads 0 (`part_memory_device.cpp`'s probe): a registered page's device pointer is a
-  different address, so the seat's in-place host range is dead there and a part "moves as it grows" (the old copy
-  freed, a new one taken). A chat's host RAM is therefore `hipHostMalloc` buffers (`alloc_pinned` ->
-  `cudaHostAlloc`, `backend_cuda.cpp:437`) plus malloc'd parked vectors.
+- (Corrected by the manager's measurement of 12-30 ~04:12 PST, `ref/mortar-mappings.txt` - the plan's
+  MEASURED ON MORTAR section; this report's first round had it backwards, and so did step 1's analysis until
+  the correction - `ANALYSIS.md` is corrected in place.) On mortar `same_address()` is TRUE: the seat's
+  in-place host range IS alive there - the engine's pagemap shows 14 anonymous rw mappings of 11,272 /
+  11,596 MiB, fused multiples holding ~40 GiB resident against 26.6 GiB of live chats, the held ranges
+  still showing the regular K/V layout of whole chats (a run of resident pages every 512 MiB, untouched
+  gaps), VmLck 0, VmPin 0. A chat's host RAM on mortar is therefore mostly the seat's in-place ranges
+  (`range_open` -> `mmap` + per-piece `cudaHostRegister`), not `hipHostMalloc` buffers (`alloc_pinned` ->
+  `cudaHostAlloc`, `backend_cuda.cpp:437`) plus malloc'd parked vectors - those remain the rest. The
+  consequence: the seat's `range_fit`/`unback` give-back paths DO run on mortar, so the plan's explanations
+  (a) and (b) are the live questions on the card - the fix's refusal/retry and the mincore proof that the
+  pages really went (review MA) are live code there, and the probe samples the residency at 0 s and 2 s to
+  name which explanation it is (review MB).
 - `unback()` and the `same_address()` probe both dropped the results of `unregister_host` and
   `madvise(MADV_DONTNEED)`: a give-back the driver or the OS refused was silent, its bytes held until a restart,
   and nothing retried it.

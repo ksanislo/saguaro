@@ -26,14 +26,24 @@ app/model_host/main.cpp:82; runtime/conv/include/saguaro/conv/store.hpp:514), an
 | A parked chat's bytes | `Store::park` -> `part_to_host` -> `std::vector<uint8_t>` resize (store.cpp:1728-1747, 1053-1078) | `malloc` (glibc) | sched thread (park) or the fetch's up-to-8 transient threads (`read_spans`/`on_threads`, store.cpp:90-145) |
 | The file write's copies of a card part's bytes | `SessionIo::feed` (session_io.cpp:130-172): card bytes copied into <= 16 MiB blocks (kBlock), at most kAhead = 128 MiB held | `malloc` + the seat's copy | SessionIo's writer thread |
 
-**On mortar the in-place range path is dead**: `same_address()` (part_memory_device.cpp:295-307) pins one
-piece, asks `cudaHostGetDevicePointer` and compares - on the RX 9070 XT the answer is 0 ("pinned memory
-cannot grow in place on this card: a chat's part in RAM moves as it grows", :304), so `range_open` for
-dev < 0 munmaps and returns nullptr (:93-96), `place_part` marks `moves_[own] = 1` (store.cpp:595-597) and
-every fixed part takes the moving path for the life of the store. A chat's host RAM on mortar is therefore
-exactly two things: **`hipHostMalloc` buffers** (windowed/pinned host tiers, moved - new alloc + copy +
-free - at every growth step, `host_reserve` store.cpp:646-665 doubling, `ensure_cells` :1029-1042) and
-**`malloc`'d parked vectors**.
+**(Corrected 12-30 by the manager's measurement of the live engine, ref/mortar-mappings.txt - the plan's
+MEASURED ON MORTAR section; this section's first answer had it backwards.)** **On mortar the in-place range
+path is ALIVE**: `same_address()` (part_memory_device.cpp:295-307) pins one piece, asks
+`cudaHostGetDevicePointer` and compares - on the RX 9070 XT the answer is 1 (the measurement: the engine's
+`/proc/PID/pagemap` shows 14 anonymous rw mappings of 11,272 / 11,596 MiB - the seat's in-place ranges,
+fused multiples holding ~40 GiB resident against 26.6 GiB of live chats - and the held ranges still show
+the regular K/V layout of whole chats: a run of resident pages every 512 MiB, untouched gaps; VmLck 0,
+VmPin 0). So `range_open` for dev < 0 keeps its range, `place_part` places the fixed parts in place, and a
+chat's host RAM on mortar is **mostly the seat's in-place ranges** (`range_open` -> `mmap(MAP_NORESERVE)` +
+per-2 MiB `cudaHostRegister` in `back()`->`pin()`, table above) - not mostly `hipHostMalloc` buffers
+(windowed/pinned host tiers - `host_reserve` store.cpp:646-665 doubling, `ensure_cells` :1029-1042 - and
+`malloc`'d parked vectors, which remain the rest). The consequence for the fix: the seat's
+`range_fit`/`unback` give-back paths **do run on mortar** - a chat leaving RAM gives its pieces back through
+`unback()`'s unregister + `MADV_DONTNEED` there - so the two explanations the plan names are the live
+questions on the card: (a) the unregister is refused (or answered success) and the driver still owns the
+userptr and faults the discarded pages in again (KFD's userptr restore - QFN's address_range.hpp:23-28),
+and (b) the unregister answers success while the registration lives on (deferred, or a neighbour piece's),
+so the seat must prove the pages gone by `mincore`, not by the calls' answers (the fix does: review MA).
 
 ## 2. Park -> leave: who frees, on which thread
 
@@ -56,8 +66,10 @@ free - at every growth step, `host_reserve` store.cpp:646-665 doubling, `ensure_
 - The give-back of a registered piece - `DevicePartMemory::unback` (part_memory_device.cpp:276-288):
   `(void) be_->unregister_host(at); (void) madvise(at, bytes, MADV_DONTNEED);` - **both results dropped**
   (the plan's "check both": checked - see 3.1). Same for the probe's own unregister in `same_address()`
-  (:302). On mortar these run only for the one probe piece (the range path is dead, section 1) - but they
-  are the seat's only give-backs of registered RAM and the step-3 test exercises them on a fake card.
+  (:302). On mortar these are the LIVE give-back path, not a corner: the in-place ranges are alive there
+  (section 1, as corrected by the measurement), so every chat piece a leaving chat gives back runs through
+  `unback()` on the card - which is why the fix's refusal/retry and the plan's mincore proof matter there
+  and not only in the step-3 test.
 
 ## 3. What the ledger sees, and what the code shows
 
@@ -91,9 +103,11 @@ the process still holds the pages, they land in `other` unnamed. That is the mor
   pages in again some ms later (RX 9070 XT, ROCm 7.1; tools/card_tests/host_lock_probe.cpp). So a range
   given back is also locked, and commit_range opens it again before the next registration."
   (address_range.hpp:23-28, SAGUARO_RANGE_LOCK). QFN locks the range (mprotect PROT_NONE) on discard and
-  reopens it before registering. The model host's seat has no such lock. On mortar this path is dead anyway
-  (section 1), so it cannot be mortar's holder today - but it is the reason a fix here must not assume
-  "unregister returned success => the pages are the process's".
+  reopens it before registering. The model host's seat has no such lock. This is not a dead path on mortar
+  (section 1, as corrected): the in-place ranges are the card's live host RAM, so QFN's warning is exactly
+  mortar's situation - a fix here must not assume "unregister returned success => the pages are the
+  process's" (the plan's explanation (b); the seat now proves the pages gone by mincore after the
+  give-back, review MA, and the probe samples the residency at 0 s and 2 s, review MB).
 - **The driver's pinned pool**: `hipHostMalloc`/`hipFreeHost` churn is what a chat's host tier runs through
   (every growth step moves the region; every park/leave cycle frees and re-takes). Whether `hipFreeHost`
   returns the pages to the OS or keeps them in ROCm's own pool is **only possible to show on the card** -
