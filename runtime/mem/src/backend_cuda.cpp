@@ -113,6 +113,19 @@ inline BackendError vmm_op_granularity(int dev, size_t* gran) {
     *gran = g;
     return BackendError::ok;
 }
+inline BackendError vmm_op_granularity_recommended(int dev, size_t* rec) {
+    if (rec == nullptr) return BackendError::invalid_argument;
+    *rec = 0;
+    bool sup = false;
+    const BackendError e = vmm_op_supported(dev, &sup);
+    if (e != BackendError::ok || !sup) return e;   // 0: this device does not manage virtual memory
+    const CUmemAllocationProp p = vmm_prop(dev);
+    size_t r = 0;
+    const CUresult rc = vmm_api().granularity(&r, &p, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
+    if (rc != CUDA_SUCCESS) return from_cu(rc);
+    *rec = r;
+    return BackendError::ok;
+}
 inline BackendError vmm_op_reserve(int dev, size_t bytes, size_t alignment, void** ptr) {
     if (ptr == nullptr) return BackendError::invalid_argument;
     *ptr = nullptr;
@@ -318,6 +331,24 @@ inline BackendError vmm_op_granularity(int dev, size_t* gran) {
     *gran = hip_granule(dev);   // 0: this device does not manage virtual memory
     return BackendError::ok;
 }
+inline BackendError vmm_op_granularity_recommended(int dev, size_t* rec) {
+    if (rec == nullptr) return BackendError::invalid_argument;
+    *rec = 0;
+    bool sup = false;
+    if (vmm_op_supported(dev, &sup) != BackendError::ok || !sup)
+        return BackendError::ok;   // 0: this device does not manage virtual memory
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned;
+    p.location.type = hipMemLocationTypeDevice;
+    p.location.id = dev;
+    size_t r = 0;
+    if (hipMemGetAllocationGranularity(&r, &p, hipMemAllocationGranularityRecommended) != hipSuccess) {
+        hipGetLastError();
+        return BackendError::ok;   // not reported: the sizing falls back to the granule (0 stays 0)
+    }
+    *rec = r;
+    return BackendError::ok;
+}
 inline BackendError vmm_op_reserve(int dev, size_t bytes, size_t alignment, void** ptr) {
     if (ptr == nullptr) return BackendError::invalid_argument;
     *ptr = nullptr;
@@ -377,6 +408,11 @@ inline BackendError vmm_op_supported(int dev, bool* supported) {
 inline BackendError vmm_op_granularity(int dev, size_t* gran) {
     (void) dev;
     if (gran != nullptr) *gran = 0;
+    return BackendError::unsupported;
+}
+inline BackendError vmm_op_granularity_recommended(int dev, size_t* rec) {
+    (void) dev;
+    if (rec != nullptr) *rec = 0;
     return BackendError::unsupported;
 }
 inline BackendError vmm_op_reserve(int dev, size_t bytes, size_t alignment, void** ptr) {
@@ -490,6 +526,9 @@ public:
     // ---- the VMM family: the branch helpers above, behind the interface (MANAGER RULING 12-21 Q3) ----
     BackendError vmm_supported(int dev, bool* supported) override { return vmm_op_supported(dev, supported); }
     BackendError vmm_granularity(int dev, size_t* gran) override { return vmm_op_granularity(dev, gran); }
+    BackendError vmm_granularity_recommended(int dev, size_t* rec) override {
+        return vmm_op_granularity_recommended(dev, rec);
+    }
     BackendError vmm_reserve(int dev, size_t bytes, size_t alignment, void** ptr) override {
         return vmm_op_reserve(dev, bytes, alignment, ptr);
     }

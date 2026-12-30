@@ -408,10 +408,11 @@ size_t vmm_granule(int dev) {
 
 #if defined(MAYA_USE_HIP) && defined(SAGUARO_HY4_HIP_VMM)
 // (G12) ROCm's own virtual memory API, where this ROCm ships it (SAGUARO_HY4_HIP_VMM, checked at configure, the same
-// check saguaro-ik2's growing K / V asks - CMakeLists.txt's HIP branch and src/ik2/ik2_vmm.hpp).  0: this GPU cannot
+// check saguaro-ik2's growing K / V asks - CMakeLists.txt's HIP branch and runtime/mem's VmmRange,
+// saguaro/mem/vmm_range.hpp - ik2-vmm-145 moved ik2's ik2_vmm.hpp to the runtime once).  0: this GPU cannot
 // do it (the driver refuses the attribute or the granule), so the rows stay one whole-context allocation; else the
-// granule the reservation and each grow's bytes round to - ik2's granule_rounding (src/ik2/ik2_vmm.hpp:358-380):
-// the MINIMUM is the support test, the RECOMMENDED one joins only when it is a power of two and not below the
+// granule the reservation and each grow's bytes round to - ik2's granule_rounding (now runtime/mem's vmm_sizing,
+// saguaro/mem/vmm_range.hpp): the MINIMUM is the support test, the RECOMMENDED one joins only when it is a power of two and not below the
 // minimum, since a recommended under the minimum would pass here and then refuse every grow's hipMemCreate /
 // hipMemMap instead of starting eager.  Since G15 every answer is floored at el::hip_alloc_step (2 MiB at least,
 // a whole number of the minimum): QFN's proven AMD chunk - the card that reported a 4 KiB minimum refused the
@@ -4734,13 +4735,13 @@ struct Model::Impl {
     }
 #elif defined(SAGUARO_HY4_HIP_VMM)
     // (G12) the same elastic rows on ROCm's own virtual memory API - hipMemAddressReserve / hipMemCreate / hipMemMap /
-    // hipMemSetAccess - in the shape the sibling engines' AMD runs proved (src/ik2/ik2_vmm.hpp's HIP branch over
-    // engines/qfn/src/core/vmm.cpp): ONE allocation per grow, mapped whole at its own offset (one mapping IS one
+    // hipMemSetAccess - in the shape the sibling engines' AMD runs proved (ik2's HIP branch - ik2-vmm-145 moved it
+    // to runtime/mem's VmmRange and backend_cuda.cpp's HIP branch - over engines/qfn/src/core/vmm.cpp): ONE allocation per grow, mapped whole at its own offset (one mapping IS one
     // allocation on ROCm - a hipMemUnmap across two of them is refused whole, so the give-back unmaps exactly what one
     // create mapped), the handle released once the access grant accepted the mapping (the mapping holds the memory),
     // one access grant over the whole backed prefix of the reservation (G16 - see kv_vmm_back), and the reservation
     // taken at alignment 0: a recommended-aligned reservation on this ROCm lands its offset-0 step and nothing past
-    // it (ik2_vmm.hpp's card row says so and its own fallback is alignment 0, which QFN has always asked).  Nothing
+    // it (ik2's card row says so, and runtime/mem's HIP reservation is at alignment 0 whatever it is asked, which QFN has always asked).  Nothing
     // documents a fresh page as zero, here any more than on CUDA, so a grow zeroes the
     // span it mapped before anything names it: the pooled keys' whole-context cudaMemset (which `caches()` skips for
     // exactly the elastic path, `l.poolv == nullptr`) becomes a memset of what a conversation reached, and the rows
@@ -4755,8 +4756,8 @@ struct Model::Impl {
         std::mutex mu;
     };
     std::vector<std::unique_ptr<KvVmm>> kv_vmms;
-    // (G15) what the driver's last answer was, in its own words - ik2's card-row rule (src/ik2/ik2_vmm.hpp: the
-    // driver codes ride every err): the 12-01 sweep's "cannot back 0 MiB" said nothing a log could name, since
+    // (G15) what the driver's last answer was, in its own words - ik2's card-row rule (the driver codes ride every
+    // err - now runtime/mem's backend_cuda.cpp's hip_why, which prints them): the 12-01 sweep's "cannot back 0 MiB" said nothing a log could name, since
     // a VMM-API refusal leaves the runtime's last error clean and the grown message was all the engine said.
     // why names the call, hipGetErrorString names the answer (ik2's err_str does the same cast).
     static void hip_why(std::string& why, const char* what, int rc, uint64_t bytes, uint64_t off) {

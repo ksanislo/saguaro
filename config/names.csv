@@ -118,7 +118,7 @@ SAGUARO_DBG_NAN,engines/qfn/src/core/verify.cpp:4290;engines/qfn/src/prefill/gem
 SAGUARO_DBG_ROUTE_OVERRIDE,engines/qfn/src/prefill/prefill.cpp:4993;engines/qfn/src/prefill/prefill.cpp:5008,unset,"RESEARCH HOOK (141-research, opt-in, never on by default): SAGUARO_DBG_FEAT=<file> dumps, per MoE layer and chunk, the routed ids + weights (and for the layers in SAGUARO_DBG_FEAT_LAYERS the router-input hidden state, bf16) ...",TUNING
 SAGUARO_DEBUG,runtime/conv/src/store.cpp:32;serve/mcp.py:129;serve/server.py:8885;serve/server.py:8949;serve/test_server.py:264,off,"echo the MCP servers' stderr to the console, and keep every generated id of a request (the raw model text a parse problem ate)",DEBUG
 SAGUARO_DEBUG_SLOT_GUARD,engines/qfn/include/saguaro_qfn/core/slot_give_guard.hpp:60,off,"debug (P124e round 10): every handout of an expert-cache slot or chunk - the elastic K/V's give, the elastic-slots give and its relief / free-to-driver, the trims, and the prompt loan's relayout - is checked against the ACTIVE loan ...",DEBUG
-SAGUARO_DEBUG_VA,engines/qfn/include/saguaro_qfn/core/va_debug.hpp:20;src/ik2/ik2_main.cu:2494,off,"debug (P124e round 12): one stderr line for every address-space op - every VMM `reserve` / `map` / `unmap` / `release` (cuMemAddressReserve/hipMemAddressReserve, cuMemMap/hipMemMap and their unmap/free) and every pinned host `pin` / ...",DEBUG
+SAGUARO_DEBUG_VA,engines/qfn/include/saguaro_qfn/core/va_debug.hpp:20;src/ik2/ik2_main.cu:2511,off,"debug (P124e round 12): one stderr line for every address-space op - every VMM `reserve` / `map` / `unmap` / `release` (cuMemAddressReserve/hipMemAddressReserve, cuMemMap/hipMemMap and their unmap/free) and every pinned host `pin` / ...",DEBUG
 SAGUARO_DECODE_TIMING,engines/qfn/src/program/generate.cpp:17811;serve/qfn_host.py:361,unset,SAGUARO_DECODE_TIMING=1: where a request's decode time goes (one line per request),TUNING
 SAGUARO_DEC_BATCH,engines/qfn/src/core/expert_source.cpp:5725;engines/qfn/src/core/verify.cpp:1476;engines/qfn/src/kernels/cuda/shared_expert.cu:275;models/qfn/qfn_engine.cpp:2926,unset,"SAGUARO_ROUTE_WIN, route_window.hpp): ACTIVE when the verify window's routing takes moe_route_window's batched path. The predicate is route_window.hpp's route_window_status_of - the function route_window_test pins - fed with THIS RUN's ...",TUNING
 SAGUARO_DEFERRED_REGISTER,engines/qfn/src/core/expert_source.cpp:6761,unset,"285: on Windows the per-layer registration runs on a thread ahead of the readers, which wait for their layer's slice (the whole arena registered before the load cost ~2.5 s at 33 GiB of 4 KB pages, not hidden). Only where the whole arena ...",TUNING
@@ -1182,49 +1182,49 @@ SAGUARO_HOST_GROW_RESERVE_MIB,engines/qfn/src/core/layer.cpp:1350,10240,undocume
 SAGUARO_HOST_POINTS,models/glimmer/glm_spec.hpp:185;models/nemochonk/model/nc_spec.hpp:243,unset,"SAGUARO_HOST_POINTS (gl-edit-reuse-144; OFF until measured, the host's switch - the load's line says it",TUNING
 SAGUARO_HOT_FLAG,tools/maya_bench.py:727,unset,undocumented,DEBUG
 SAGUARO_HTTP_BACKLOG,serve/httpserver.py:40,256,"the listen backlog (socketserver's own 5 reset early clients in a 30-40 client burst; the requests wait in the server, not the kernel)",TUNING
-SAGUARO_HY4_APU_DEDICATED_GB,src/hy4/hy4_model.cu:2626,unset,"endif if defined(_WIN32) && defined(MAYA_USE_HIP) AMD under Windows (experimental), an APU's GPU (Strix Halo / Gorgon Halo): HIP counts its carve-out plus shared system memory, and what fills into the shared part pages under Windows (GLM's ...",TUNING
-SAGUARO_HY4_ATTN_FLASH,src/hy4/hy4_kernels.cu:3591;src/hy4/hy4_model.cu:6967,unset,"(attn_flash on the prompt path: NVIDIA, HY4_ATTN_FLASH=0 off)",TUNING
-SAGUARO_HY4_ATTN_FORK,src/hy4/hy4_model.cu:10310,unset,"(the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)",TUNING
+SAGUARO_HY4_APU_DEDICATED_GB,src/hy4/hy4_model.cu:2627,unset,"endif if defined(_WIN32) && defined(MAYA_USE_HIP) AMD under Windows (experimental), an APU's GPU (Strix Halo / Gorgon Halo): HIP counts its carve-out plus shared system memory, and what fills into the shared part pages under Windows (GLM's ...",TUNING
+SAGUARO_HY4_ATTN_FLASH,src/hy4/hy4_kernels.cu:3591;src/hy4/hy4_model.cu:6968,unset,"(attn_flash on the prompt path: NVIDIA, HY4_ATTN_FLASH=0 off)",TUNING
+SAGUARO_HY4_ATTN_FORK,src/hy4/hy4_model.cu:10311,unset,"(the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)",TUNING
 SAGUARO_HY4_ATTN_HB,src/hy4/hy4_kernels.cu:3507,32,"attn_kernel's heads a block: 8 on NVIDIA, 32 on AMD (HY4_ATTN_HB=8 / 16 / 32 sets it there - the same sums)",TUNING
 SAGUARO_HY4_ATTN_OLD,src/hy4/hy4_kernels.cu:3558,unset,"(8 heads a block - NVIDIA, or HY4_ATTN_HB=8 on AMD: attn2_kernel, attn_kernel's sums in fewer loads; HY4_ATTN_OLD:",TUNING
-SAGUARO_HY4_ATTN_PAD8,src/hy4/hy4_model.cu:6973,unset,(attn_prompt / attn_sparse: the keys padded to a multiple of 8 - HY4_ATTN_PAD8=0: as before),TUNING
-SAGUARO_HY4_ATTN_SUB,models/hy4/hy4_spec.hpp:380;src/hy4/hy4_model.cu:12637,unset,"(HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)",TUNING
+SAGUARO_HY4_ATTN_PAD8,src/hy4/hy4_model.cu:6974,unset,(attn_prompt / attn_sparse: the keys padded to a multiple of 8 - HY4_ATTN_PAD8=0: as before),TUNING
+SAGUARO_HY4_ATTN_SUB,models/hy4/hy4_spec.hpp:380;src/hy4/hy4_model.cu:12638,unset,"(HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)",TUNING
 SAGUARO_HY4_ATTN_TC,src/hy4/hy4_kernels.cu:3522,unset,attn_tc_kernel for the token windows: NVIDIA from Volta on (HY4_ATTN_TC=0: attn2_kernel); its shared memory past,TUNING
 SAGUARO_HY4_ATTN_WMMA,src/hy4/hy4_kernels.cu:3622,unset,"if defined(MAYA_USE_HIP) (the device's arch once a device: gfx11 - RDNA 3 / 3.5 - by default; gfx12 only with HY4_ATTN_WMMA=1, not measured there; HY4_ATTN_WMMA=0 off everywhere)",TUNING
 SAGUARO_HY4_ATTN_WMMA_G,src/hy4/hy4_kernels.cu:3644,unset,G: the groups of 16 heads a block sharing a staged tile - 2 where the heads come in 32s (HY4_ATTN_WMMA_G=1: one),TUNING
 SAGUARO_HY4_BENCH_GAP_US,src/hy4/hy4_main.cpp:1762,unset,(a pause before each call),DEBUG
 SAGUARO_HY4_BENCH_Q4X,src/hy4/hy4_main.cpp:1743,unset,(every expert's 4-bit copy),DEBUG
 SAGUARO_HY4_BENCH_THREADS,src/hy4/hy4_main.cpp:1767,unset,"(these thread counts only: ""1,6"")",DEBUG
-SAGUARO_HY4_CREW_PIN,src/hy4/hy4_model.cu:12371,unset,(HY4_CREW_PIN: a member's thread on its GPU's NUMA node's cores - 1; or one core of them - 2. Off: wherever),TUNING
+SAGUARO_HY4_CREW_PIN,src/hy4/hy4_model.cu:12372,unset,(HY4_CREW_PIN: a member's thread on its GPU's NUMA node's cores - 1; or one core of them - 2. Off: wherever),TUNING
 SAGUARO_HY4_CREW_SPIN_MS,src/hy4/hy4_tp.cpp:40;src/ling/ling_model.cu:2838,unset,undocumented,TUNING
-SAGUARO_HY4_DENSE_MAX,models/hy4/hy4_spec.hpp:383;src/hy4/hy4_model.cu:5888,unset,"The card's buffers beside the weights: the engine's own sum for the step's (hy4_scratch.hpp), what the first request still allocates, and a prompt's staging slots for the experts that are not on the card. The dense prompt span at its base ...",TUNING
+SAGUARO_HY4_DENSE_MAX,models/hy4/hy4_spec.hpp:383;src/hy4/hy4_model.cu:5889,unset,"The card's buffers beside the weights: the engine's own sum for the step's (hy4_scratch.hpp), what the first request still allocates, and a prompt's staging slots for the experts that are not on the card. The dense prompt span at its base ...",TUNING
 SAGUARO_HY4_DEV_LOGITS,models/hy4/hy4_spec.hpp:432,unset,"(unit 2, SAGUARO_HY4_DEV_LOGITS=1) The logits window stays on the card: the placement says so and the host puts",TUNING
-SAGUARO_HY4_DFLY_DUMP,src/hy4/hy4_model.cu:886,unset,"(tests: one draft round's inputs and states, dfly_draft)",DEBUG
-SAGUARO_HY4_DFLY_DUMP_ROUND,src/hy4/hy4_model.cu:10808,unset,undocumented,DEBUG
-SAGUARO_HY4_DRAFT_FILE,src/hy4/hy4_model.cu:14097,unset,undocumented,KEEP-SETTING
-SAGUARO_HY4_DRAFT_HEAD,src/hy4/hy4_model.cu:6309;src/hy4/hy4_model.cu:10723,unset,the drafts' head: as the MTP block's (the model's BF16 head rounded to Q4_K; HY4_DRAFT_HEAD=q8: Q8_0),TUNING
+SAGUARO_HY4_DFLY_DUMP,src/hy4/hy4_model.cu:887,unset,"(tests: one draft round's inputs and states, dfly_draft)",DEBUG
+SAGUARO_HY4_DFLY_DUMP_ROUND,src/hy4/hy4_model.cu:10809,unset,undocumented,DEBUG
+SAGUARO_HY4_DRAFT_FILE,src/hy4/hy4_model.cu:14098,unset,undocumented,KEEP-SETTING
+SAGUARO_HY4_DRAFT_HEAD,src/hy4/hy4_model.cu:6310;src/hy4/hy4_model.cu:10724,unset,the drafts' head: as the MTP block's (the model's BF16 head rounded to Q4_K; HY4_DRAFT_HEAD=q8: Q8_0),TUNING
 SAGUARO_HY4_DRAFT_IDS,src/hy4/hy4_main.cpp:2024,unset,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
 SAGUARO_HY4_DRAFT_MEASURE,src/hy4/hy4_main.cpp:2185,unset,undocumented,TUNING
-SAGUARO_HY4_DRAFT_PROF,src/hy4/hy4_model.cu:10334,unset,undocumented,DEBUG
+SAGUARO_HY4_DRAFT_PROF,src/hy4/hy4_model.cu:10335,unset,undocumented,DEBUG
 SAGUARO_HY4_DRAFT_PROMPT,src/hy4/hy4_main.cpp:2038,512,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
 SAGUARO_HY4_DRAFT_ROUNDS,src/hy4/hy4_main.cpp:2038,3,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
 SAGUARO_HY4_DRAFT_TIE,src/hy4/hy4_main.cpp:2157,0.02,undocumented,TUNING
 SAGUARO_HY4_DRAFT_TOKENS,src/hy4/hy4_main.cpp:2032;src/hy4/hy4_main.cpp:2039,192,"(HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the",TUNING
-SAGUARO_HY4_DUMP,src/hy4/hy4_model.cu:3377;src/hy4/hy4_model.cu:6615,unset,"------------------------------------------------------------ the forward HY4_DUMP=1: the sums of the steps the reference graph names (its eval callback's), for the comparison - rows of",DEBUG
-SAGUARO_HY4_EG_ASYNC,src/hy4/hy4_model.cu:10178,unset,"A token window's Engram rows with tensor parallel: looked up on a thread of their own while the members queue their layers - a row is a random page of the table, a page fault at its first touch (the table is not mapped in ahead: ...",TUNING
-SAGUARO_HY4_EG_DUMP,src/hy4/hy4_model.cu:6201,unset,undocumented,DEBUG
-SAGUARO_HY4_EG_EARLY,src/hy4/hy4_model.cu:3888,unset,"An Engram layer of a tensor-parallel member's token window: its lookup rows, their norm and their GEMV (25 MB of weights every member reads, and nothing of the layer's state) go on the side stream behind the layer before's FFN partial - ...",TUNING
-SAGUARO_HY4_EG_POPULATE,src/hy4/hy4_model.cu:6207,unset,"its pages mapped into this process in the background (mm3::os::populate_mapped: Linux MADV_POPULATE_READ, Windows PrefetchVirtualMemory, else a read a page - on every platform, #1069): a window's lookups land on random pages of tens of GB ...",TUNING
-SAGUARO_HY4_EG_RANDOM,src/hy4/hy4_model.cu:6171,unset,"if !defined(_WIN32) a lookup reads one 96-byte row of tens of GB: without this, each page fault reads the kernel's read-around (128 KB by default) into the page cache - ~30x the pages the rows need, pushing the CPU lane's experts out of ...",TUNING
-SAGUARO_HY4_EG_SERIAL,src/hy4/hy4_model.cu:11183,unset,undocumented,TUNING
-SAGUARO_HY4_EG_WILLNEED,src/hy4/hy4_model.cu:10131,unset,"A token window's Engram rows' pages asked for first, all of them (MADV_WILLNEED: the kernel starts their reads side by side and returns), then looked up: a row whose page is not in the page cache was one read from the disk after another - ...",TUNING
-SAGUARO_HY4_ENGRAM_EPS,src/hy4/hy4_model.cu:6177,unset,undocumented,TUNING
-SAGUARO_HY4_ENGRAM_SCALES,src/hy4/hy4_model.cu:6182,unset,undocumented,TUNING
+SAGUARO_HY4_DUMP,src/hy4/hy4_model.cu:3378;src/hy4/hy4_model.cu:6616,unset,"------------------------------------------------------------ the forward HY4_DUMP=1: the sums of the steps the reference graph names (its eval callback's), for the comparison - rows of",DEBUG
+SAGUARO_HY4_EG_ASYNC,src/hy4/hy4_model.cu:10179,unset,"A token window's Engram rows with tensor parallel: looked up on a thread of their own while the members queue their layers - a row is a random page of the table, a page fault at its first touch (the table is not mapped in ahead: ...",TUNING
+SAGUARO_HY4_EG_DUMP,src/hy4/hy4_model.cu:6202,unset,undocumented,DEBUG
+SAGUARO_HY4_EG_EARLY,src/hy4/hy4_model.cu:3889,unset,"An Engram layer of a tensor-parallel member's token window: its lookup rows, their norm and their GEMV (25 MB of weights every member reads, and nothing of the layer's state) go on the side stream behind the layer before's FFN partial - ...",TUNING
+SAGUARO_HY4_EG_POPULATE,src/hy4/hy4_model.cu:6208,unset,"its pages mapped into this process in the background (mm3::os::populate_mapped: Linux MADV_POPULATE_READ, Windows PrefetchVirtualMemory, else a read a page - on every platform, #1069): a window's lookups land on random pages of tens of GB ...",TUNING
+SAGUARO_HY4_EG_RANDOM,src/hy4/hy4_model.cu:6172,unset,"if !defined(_WIN32) a lookup reads one 96-byte row of tens of GB: without this, each page fault reads the kernel's read-around (128 KB by default) into the page cache - ~30x the pages the rows need, pushing the CPU lane's experts out of ...",TUNING
+SAGUARO_HY4_EG_SERIAL,src/hy4/hy4_model.cu:11184,unset,undocumented,TUNING
+SAGUARO_HY4_EG_WILLNEED,src/hy4/hy4_model.cu:10132,unset,"A token window's Engram rows' pages asked for first, all of them (MADV_WILLNEED: the kernel starts their reads side by side and returns), then looked up: a row whose page is not in the page cache was one read from the disk after another - ...",TUNING
+SAGUARO_HY4_ENGRAM_EPS,src/hy4/hy4_model.cu:6178,unset,undocumented,TUNING
+SAGUARO_HY4_ENGRAM_SCALES,src/hy4/hy4_model.cu:6183,unset,undocumented,TUNING
 SAGUARO_HY4_EV_POLL_US,src/hy4/hy4_lane.cpp:271,unset,undocumented,TUNING
 SAGUARO_HY4_EXPERTS_K,tests/hy4_experts_test.cu:765,unset,"HY4_EXPERTS_K=N: the K-quants' forms alone, N draws (two builds' bits side by side: the minimum term's rounding)",DEBUG
-SAGUARO_HY4_FAT_ROWS,src/hy4/hy4_model.cu:9493,unset,undocumented,TUNING
-SAGUARO_HY4_FFN_FORK,src/hy4/hy4_model.cu:4005,unset,"A tensor-parallel member's token window, the FFN in two chains side by side: the routed down's and the shared expert's GEMVs, lat's int8 rows and the shared expert to its end on the side stream, the router, its picks and the experts' ...",TUNING
-SAGUARO_HY4_FUSE,src/hy4/hy4_model.cu:12030,unset,HY4_FUSE=1: the q_b / wo / shared-down GEMVs' int8 rows made in the step before them (k::rms_q8 and the like),TUNING
+SAGUARO_HY4_FAT_ROWS,src/hy4/hy4_model.cu:9494,unset,undocumented,TUNING
+SAGUARO_HY4_FFN_FORK,src/hy4/hy4_model.cu:4006,unset,"A tensor-parallel member's token window, the FFN in two chains side by side: the routed down's and the shared expert's GEMVs, lat's int8 rows and the shared expert to its end on the side stream, the router, its picks and the experts' ...",TUNING
+SAGUARO_HY4_FUSE,src/hy4/hy4_model.cu:12031,unset,HY4_FUSE=1: the q_b / wo / shared-down GEMVs' int8 rows made in the step before them (k::rms_q8 and the like),TUNING
 SAGUARO_HY4_GEMV56,src/hy4/hy4_kernels.cu:440,unset,(5 and 6 columns: their own instances - a window of 5 tokens paid for the 8-column one's code; a column's sums are the same lanes' in the same order whatever the instance. HY4_GEMV56=0: as before),TUNING
 SAGUARO_HY4_GEMV_AHEAD,src/hy4/hy4_kernels.cu:443,unset,"if !defined(MAYA_USE_HIP) (gemv4a_kernel: 4 steps' loads together up to 4 columns, 3 with more - the registers; HY4_GEMV_AHEAD=0: as before)",TUNING
 SAGUARO_HY4_GEMV_OLD,src/hy4/hy4_kernels.cu:422,unset,undocumented,TUNING
@@ -1232,36 +1232,36 @@ SAGUARO_HY4_GIVE_WAY,models/hy4/hy4_spec.hpp:461,unset,"(unit 4, SAGUARO_HY4_GIV
 SAGUARO_HY4_GROUP_PAR2,src/hy4/hy4_kernels.cu:3703;tests/hy4_kernels_test.cu:1076,unset,(=0: group_par_kernel),TUNING
 SAGUARO_HY4_GROUP_SERIAL,src/hy4/hy4_kernels.cu:3702;tests/hy4_kernels_test.cu:1075,unset,(the earlier one-thread sort),TUNING
 SAGUARO_HY4_HC_ONE,src/hy4/hy4_kernels.cu:3407,unset,"(HY4_HC_ONE=1: one launch, the last block of a token finishing it - measured no faster: the launches queue ahead)",TUNING
-SAGUARO_HY4_HC_ROWS,src/hy4/hy4_model.cu:1636,unset,undocumented,TUNING
+SAGUARO_HY4_HC_ROWS,src/hy4/hy4_model.cu:1637,unset,undocumented,TUNING
 SAGUARO_HY4_HC_SPLIT,src/hy4/hy4_kernels.cu:3415,on,"Hy4-Flash: the hyper-connection's finish runs over more of the GPU instead of one SM per token - a token's 512-thread block was one SM's work: its sums are made in the kernel's own order over four blocks of four warps (pass one), then the ...",TUNING
 SAGUARO_HY4_HOST,models/hy4/hy4_family.cpp:76,unset,undocumented,TUNING
 SAGUARO_HY4_HOST_JOIN,models/hy4/hy4_spec.hpp:451,unset,"(hy4-joined-144) The host family's joined pass: a step's rows - several chats' - run in ONE window over the conversations' memory each (the engine's forward_rows, unit 3), as the other host families run a step's rows (ik2's joined pass ...",TUNING
-SAGUARO_HY4_HOST_STAGE,src/hy4/hy4_model.cu:10975,unset,"The layer split's hand-offs between GPUs (a layer's GPU to the next layer's, the last to the head's): a peer copy only where the driver offers peer access, the IOMMU translates neither GPU's DMA (iommu_translates - #1100) and a test copy ...",TUNING
-SAGUARO_HY4_HOT,src/hy4/hy4_model.cu:8366;src/hy4/hy4_model.cu:14142;tools/test_setup_hy4.py:296,on,"Hy4-Flash: in a layer whose routed experts a GPU holds only some of, the hot ones the CPU lane would run are swapped into VRAM from a learned profile (`SAGUARO_HY4_HOT_LEARN=1` learns it again); `0` off; under tensor parallel only when set ...",KEEP-SETTING
-SAGUARO_HY4_HOT_FILE,src/hy4/hy4_model.cu:8379,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",KEEP-SETTING
-SAGUARO_HY4_HOT_HORIZON,src/hy4/hy4_model.cu:8376,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
-SAGUARO_HY4_HOT_LEARN,src/hy4/hy4_model.cu:8407,unset,"(HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a",TUNING
-SAGUARO_HY4_HOT_LOG,src/hy4/hy4_model.cu:8378,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",DEBUG
-SAGUARO_HY4_HOT_MARGIN,src/hy4/hy4_model.cu:8377,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
-SAGUARO_HY4_HOT_SEED,src/hy4/hy4_model.cu:8403,unset,"(HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a",TUNING
-SAGUARO_HY4_HOT_SWAPS,src/hy4/hy4_model.cu:8375,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
-SAGUARO_HY4_INJECT,src/hy4/hy4_model.cu:3377;src/hy4/hy4_model.cu:6633,unset,"HY4_INJECT=<dir> (tests): the reference's own tensors (a dump's files: int32 4, int64 ne[4], F32 data) as each layer's input, and its outputs measured against them - every layer's error alone A file holds the whole prompt's rows (a dump in ...",TUNING
-SAGUARO_HY4_INJECT_FROM,src/hy4/hy4_model.cu:6716,unset,undocumented,TUNING
-SAGUARO_HY4_IX_CHECK,src/hy4/hy4_model.cu:2356,unset,undocumented,DEBUG
-SAGUARO_HY4_IX_FORK,src/hy4/hy4_model.cu:10309,unset,"(the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)",TUNING
-SAGUARO_HY4_IX_GEMM,src/hy4/hy4_model.cu:5908,unset,undocumented,TUNING
-SAGUARO_HY4_IX_GEMM_FROM,src/hy4/hy4_model.cu:5912,unset,undocumented,TUNING
-SAGUARO_HY4_IX_SPLIT,src/hy4/hy4_model.cu:5922,unset,undocumented,TUNING
-SAGUARO_HY4_IX_SPLIT_FROM,src/hy4/hy4_model.cu:5923,unset,undocumented,TUNING
+SAGUARO_HY4_HOST_STAGE,src/hy4/hy4_model.cu:10976,unset,"The layer split's hand-offs between GPUs (a layer's GPU to the next layer's, the last to the head's): a peer copy only where the driver offers peer access, the IOMMU translates neither GPU's DMA (iommu_translates - #1100) and a test copy ...",TUNING
+SAGUARO_HY4_HOT,src/hy4/hy4_model.cu:8367;src/hy4/hy4_model.cu:14143;tools/test_setup_hy4.py:296,on,"Hy4-Flash: in a layer whose routed experts a GPU holds only some of, the hot ones the CPU lane would run are swapped into VRAM from a learned profile (`SAGUARO_HY4_HOT_LEARN=1` learns it again); `0` off; under tensor parallel only when set ...",KEEP-SETTING
+SAGUARO_HY4_HOT_FILE,src/hy4/hy4_model.cu:8380,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",KEEP-SETTING
+SAGUARO_HY4_HOT_HORIZON,src/hy4/hy4_model.cu:8377,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
+SAGUARO_HY4_HOT_LEARN,src/hy4/hy4_model.cu:8408,unset,"(HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a",TUNING
+SAGUARO_HY4_HOT_LOG,src/hy4/hy4_model.cu:8379,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",DEBUG
+SAGUARO_HY4_HOT_MARGIN,src/hy4/hy4_model.cu:8378,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
+SAGUARO_HY4_HOT_SEED,src/hy4/hy4_model.cu:8404,unset,"(HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a",TUNING
+SAGUARO_HY4_HOT_SWAPS,src/hy4/hy4_model.cu:8376,unset,"HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts as 256 tokens of history, else none. On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)",TUNING
+SAGUARO_HY4_INJECT,src/hy4/hy4_model.cu:3378;src/hy4/hy4_model.cu:6634,unset,"HY4_INJECT=<dir> (tests): the reference's own tensors (a dump's files: int32 4, int64 ne[4], F32 data) as each layer's input, and its outputs measured against them - every layer's error alone A file holds the whole prompt's rows (a dump in ...",TUNING
+SAGUARO_HY4_INJECT_FROM,src/hy4/hy4_model.cu:6717,unset,undocumented,TUNING
+SAGUARO_HY4_IX_CHECK,src/hy4/hy4_model.cu:2357,unset,undocumented,DEBUG
+SAGUARO_HY4_IX_FORK,src/hy4/hy4_model.cu:10310,unset,"(the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)",TUNING
+SAGUARO_HY4_IX_GEMM,src/hy4/hy4_model.cu:5909,unset,undocumented,TUNING
+SAGUARO_HY4_IX_GEMM_FROM,src/hy4/hy4_model.cu:5913,unset,undocumented,TUNING
+SAGUARO_HY4_IX_SPLIT,src/hy4/hy4_model.cu:5923,unset,undocumented,TUNING
+SAGUARO_HY4_IX_SPLIT_FROM,src/hy4/hy4_model.cu:5924,unset,undocumented,TUNING
 SAGUARO_HY4_IX_WMMA,src/hy4/hy4_kernels.cu:3930,unset,(HY4_IX_WMMA=0: ix_score's own kernel; the device as attention_wmma's),TUNING
-SAGUARO_HY4_KV_GROW,src/hy4/hy4_model.cu:8277,unset,"HY4_KV_GROW (opt-in, HY4_KV_GROW=1; one GPU, the latent cache in VRAM - no KV streaming -): an",TUNING
-SAGUARO_HY4_KV_HOST_ELASTIC,src/hy4/hy4_model.cu:4279,unset,(G3) whether this run pins the streamed rows granule by granule as they are written (HY4_KV_HOST_ELASTIC,TUNING
-SAGUARO_HY4_KV_HOST_STEP,src/hy4/hy4_model.cu:2204;src/hy4/hy4_model.cu:2213;src/hy4/hy4_model.cu:4328,0,"endif (G4) the positions a start charges rows for: the elastic step (the same HY4_KV_HOST_STEP that sizes the host granules), capped at the context - a larger --max-context changes nothing at the load (kv_grow_rows and kv_host_grow back / ...",TUNING
-SAGUARO_HY4_KV_MORE,src/hy4/hy4_model.cu:2230,unset,"(--kv-streaming auto: streaming for more routed experts in VRAM too - opt-in, HY4_KV_MORE=1: on one V100 with",TUNING
-SAGUARO_HY4_KV_SPILL_MIN_MBS,src/hy4/hy4_model.cu:1998,unset,undocumented,TUNING
-SAGUARO_HY4_KV_SPILL_RES,src/hy4/hy4_model.cu:1900,unset,the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS),TUNING
-SAGUARO_HY4_KV_SPILL_SLOTS,src/hy4/hy4_model.cu:1890,unset,the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS),TUNING
-SAGUARO_HY4_KV_VRAM_ELASTIC,src/hy4/hy4_model.cu:2165,unset,HY4_KV_VRAM_ELASTIC: on by default (=0 pins the rows whole at the load). AMD was off for 1.2.5; g15/g16's,TUNING
+SAGUARO_HY4_KV_GROW,src/hy4/hy4_model.cu:8278,unset,"HY4_KV_GROW (opt-in, HY4_KV_GROW=1; one GPU, the latent cache in VRAM - no KV streaming -): an",TUNING
+SAGUARO_HY4_KV_HOST_ELASTIC,src/hy4/hy4_model.cu:4280,unset,(G3) whether this run pins the streamed rows granule by granule as they are written (HY4_KV_HOST_ELASTIC,TUNING
+SAGUARO_HY4_KV_HOST_STEP,src/hy4/hy4_model.cu:2205;src/hy4/hy4_model.cu:2214;src/hy4/hy4_model.cu:4329,0,"endif (G4) the positions a start charges rows for: the elastic step (the same HY4_KV_HOST_STEP that sizes the host granules), capped at the context - a larger --max-context changes nothing at the load (kv_grow_rows and kv_host_grow back / ...",TUNING
+SAGUARO_HY4_KV_MORE,src/hy4/hy4_model.cu:2231,unset,"(--kv-streaming auto: streaming for more routed experts in VRAM too - opt-in, HY4_KV_MORE=1: on one V100 with",TUNING
+SAGUARO_HY4_KV_SPILL_MIN_MBS,src/hy4/hy4_model.cu:1999,unset,undocumented,TUNING
+SAGUARO_HY4_KV_SPILL_RES,src/hy4/hy4_model.cu:1901,unset,the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS),TUNING
+SAGUARO_HY4_KV_SPILL_SLOTS,src/hy4/hy4_model.cu:1891,unset,the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS),TUNING
+SAGUARO_HY4_KV_VRAM_ELASTIC,src/hy4/hy4_model.cu:2166,unset,HY4_KV_VRAM_ELASTIC: on by default (=0 pins the rows whole at the load). AMD was off for 1.2.5; g15/g16's,TUNING
 SAGUARO_HY4_LANE_NT,src/hy4/hy4_lane.cpp:574,32,undocumented,TUNING
 SAGUARO_HY4_LANE_PIN_CALLER,src/hy4/hy4_lane.cpp:272,unset,undocumented,TUNING
 SAGUARO_HY4_LANE_RESERVE,src/hy4/hy4_lane.cpp:289,unset,undocumented,TUNING
@@ -1269,232 +1269,232 @@ SAGUARO_HY4_LANE_RESERVE_CORES,src/hy4/hy4_lane.cpp:294,unset,undocumented,TUNIN
 SAGUARO_HY4_LANE_RESERVE_LOG,src/hy4/hy4_lane.cpp:295,unset,undocumented,DEBUG
 SAGUARO_HY4_LANE_SPIN_US,src/hy4/hy4_lane.cpp:267,unset,undocumented,TUNING
 SAGUARO_HY4_LANE_WAITS,src/hy4/hy4_lane.cpp:261,unset,undocumented,TUNING
-SAGUARO_HY4_LANE_WARM,src/hy4/hy4_model.cu:6493,unset,"one node: the lane's experts read into this process in the background when the RAM holds them all (file cache included) - a decode's first touch of an expert then pays no page fault a page, nor the disk after a cold start. Asked for ...",TUNING
+SAGUARO_HY4_LANE_WARM,src/hy4/hy4_model.cu:6494,unset,"one node: the lane's experts read into this process in the background when the RAM holds them all (file cache included) - a decode's first touch of an expert then pays no page fault a page, nor the disk after a cold start. Asked for ...",TUNING
 SAGUARO_HY4_LAST_ALONE,src/hy4/hy4_main.cpp:1440,unset,"(the prompt's last token read alone, on the token path, after the rest: a repeat of this request finds every token before it in the caches and reads that one alone too - the same row, the same first logits, so the same answer as the first ...",TUNING
-SAGUARO_HY4_LAT16,models/hy4/hy4_spec.hpp:384;src/hy4/hy4_model.cu:2353,unset,HY4_LAT16=1: a prompt chunk's latent rows rounded to F16 once a layer for the routed experts' gate / up sets,TUNING
-SAGUARO_HY4_LATE_FILE,src/hy4/hy4_model.cu:2681,unset,undocumented,KEEP-SETTING
-SAGUARO_HY4_LATE_MB,src/hy4/hy4_model.cu:2681,unset,undocumented,TUNING
-SAGUARO_HY4_LEND,src/hy4/hy4_model.cu:8728,0,"a PC whose GPU holds only some of a layer's routed experts: between prompts a GPU's prompt buffers (the one block a prompt chunk works in, about 1.2 GB per 1,024 tokens of `--chunk`) sit idle but for a token window's few. With `1` the rest ...",TUNING
-SAGUARO_HY4_LEND_ASYNC,src/hy4/hy4_model.cu:8745,1,"`SAGUARO_HY4_LEND=1`: `0` copies the freed room's experts back before the prompt's call returns, so its answer runs on them (a longer wait for the first token); on: in the background during the answer, the rest at the request's end, and ...",TUNING
-SAGUARO_HY4_LEND_FAULT,src/hy4/hy4_model.cu:8686;src/hy4/hy4_model.cu:9313,0,"a test knob for `SAGUARO_HY4_LEND`: `once` makes the first copy a background copier thread issues fail, once a run (its expert is copied again in line between requests, as after any failed copy); `always` makes every refill copy after the ...",TUNING
-SAGUARO_HY4_LEND_LOG,src/hy4/hy4_model.cu:8744,0,"`SAGUARO_HY4_LEND=1`: `1` logs the records at the start, and each prompt's and each picture's carve (what it kept and freed), each refill and when it was published",DEBUG
-SAGUARO_HY4_LEND_MTP,src/hy4/hy4_model.cu:8731,0,"with `SAGUARO_HY4_LEND=1` and the MTP block loaded: `1` lends beside it - the block's passes between prompts go in pieces of the token window's 16 rows, the room its buffers have then. Unset, the MTP block keeps lending off (its INFO line ...",TUNING
-SAGUARO_HY4_LEND_NOSTAGE,src/hy4/hy4_model.cu:8747,512,"`SAGUARO_HY4_LEND=1`: a prompt of up to this many tokens (and under a full `--chunk`) is read without the staging slots - its experts outside VRAM run on the CPU lane, none streamed - so a short turn frees little more than the token ...",TUNING
-SAGUARO_HY4_LEND_THREADS,src/hy4/hy4_model.cu:8746,2,`SAGUARO_HY4_LEND=1`: the background threads a GPU that copy the freed room's experts back from the model's file during the answer,TUNING
-SAGUARO_HY4_LOGIT_HASH,src/hy4/hy4_model.cu:4010,unset,"A token window's kernels write the next GEMV's int8 rows themselves (k::Q8Out: the hyper-connections' mix, the norms, the attention's combine, the gate's product, the SwiGLU, the experts' sum - q8_rows' arithmetic on the values they ...",DEBUG
-SAGUARO_HY4_LT,src/hy4/hy4_model.cu:6655,unset,"AMD: the prompt path's FP16 GEMMs on hipBLASLt, each shape's fastest kernel measured on this GPU (ds4_lt, as maya-ds4's and maya-mm3's prompt GEMMs) - hipBLAS's FP16 GEMM is several times slower on a Radeon. HY4_LT=0:",TUNING
-SAGUARO_HY4_LT_STORE,src/hy4/hy4_model.cu:5774,unset,undocumented,TUNING
-SAGUARO_HY4_MEASURE,src/hy4/hy4_model.cu:12665,unset,"docs in the model's tokens). First the copies: a prompt chunk and 64 tokens one at a time give the routing counts they are made by, the lane is left idle until the builder has been through them (and the placer is done), then the text goes ...",TUNING
-SAGUARO_HY4_MEASURE_IDS,src/hy4/hy4_main.cpp:2014;src/hy4/hy4_model.cu:12666,unset,(its '#' lines: a comment),TUNING
-SAGUARO_HY4_MEASURE_S,src/hy4/hy4_model.cu:12706,300.0,undocumented,TUNING
-SAGUARO_HY4_MTP_EAGER,src/hy4/hy4_model.cu:10303,unset,"Up to n drafts after `tok` at position pos (the caches hold every position before it): each MTP step's top token and its probability, the first from the trunk's state at pos - 1 (the ring's), the next from the step before's state; stops ...",TUNING
-SAGUARO_HY4_MTP_FULL,src/hy4/hy4_model.cu:10329;src/hy4/hy4_model.cu:13929,unset,undocumented,TUNING
+SAGUARO_HY4_LAT16,models/hy4/hy4_spec.hpp:384;src/hy4/hy4_model.cu:2354,unset,HY4_LAT16=1: a prompt chunk's latent rows rounded to F16 once a layer for the routed experts' gate / up sets,TUNING
+SAGUARO_HY4_LATE_FILE,src/hy4/hy4_model.cu:2682,unset,undocumented,KEEP-SETTING
+SAGUARO_HY4_LATE_MB,src/hy4/hy4_model.cu:2682,unset,undocumented,TUNING
+SAGUARO_HY4_LEND,src/hy4/hy4_model.cu:8729,0,"a PC whose GPU holds only some of a layer's routed experts: between prompts a GPU's prompt buffers (the one block a prompt chunk works in, about 1.2 GB per 1,024 tokens of `--chunk`) sit idle but for a token window's few. With `1` the rest ...",TUNING
+SAGUARO_HY4_LEND_ASYNC,src/hy4/hy4_model.cu:8746,1,"`SAGUARO_HY4_LEND=1`: `0` copies the freed room's experts back before the prompt's call returns, so its answer runs on them (a longer wait for the first token); on: in the background during the answer, the rest at the request's end, and ...",TUNING
+SAGUARO_HY4_LEND_FAULT,src/hy4/hy4_model.cu:8687;src/hy4/hy4_model.cu:9314,0,"a test knob for `SAGUARO_HY4_LEND`: `once` makes the first copy a background copier thread issues fail, once a run (its expert is copied again in line between requests, as after any failed copy); `always` makes every refill copy after the ...",TUNING
+SAGUARO_HY4_LEND_LOG,src/hy4/hy4_model.cu:8745,0,"`SAGUARO_HY4_LEND=1`: `1` logs the records at the start, and each prompt's and each picture's carve (what it kept and freed), each refill and when it was published",DEBUG
+SAGUARO_HY4_LEND_MTP,src/hy4/hy4_model.cu:8732,0,"with `SAGUARO_HY4_LEND=1` and the MTP block loaded: `1` lends beside it - the block's passes between prompts go in pieces of the token window's 16 rows, the room its buffers have then. Unset, the MTP block keeps lending off (its INFO line ...",TUNING
+SAGUARO_HY4_LEND_NOSTAGE,src/hy4/hy4_model.cu:8748,512,"`SAGUARO_HY4_LEND=1`: a prompt of up to this many tokens (and under a full `--chunk`) is read without the staging slots - its experts outside VRAM run on the CPU lane, none streamed - so a short turn frees little more than the token ...",TUNING
+SAGUARO_HY4_LEND_THREADS,src/hy4/hy4_model.cu:8747,2,`SAGUARO_HY4_LEND=1`: the background threads a GPU that copy the freed room's experts back from the model's file during the answer,TUNING
+SAGUARO_HY4_LOGIT_HASH,src/hy4/hy4_model.cu:4011,unset,"A token window's kernels write the next GEMV's int8 rows themselves (k::Q8Out: the hyper-connections' mix, the norms, the attention's combine, the gate's product, the SwiGLU, the experts' sum - q8_rows' arithmetic on the values they ...",DEBUG
+SAGUARO_HY4_LT,src/hy4/hy4_model.cu:6656,unset,"AMD: the prompt path's FP16 GEMMs on hipBLASLt, each shape's fastest kernel measured on this GPU (ds4_lt, as maya-ds4's and maya-mm3's prompt GEMMs) - hipBLAS's FP16 GEMM is several times slower on a Radeon. HY4_LT=0:",TUNING
+SAGUARO_HY4_LT_STORE,src/hy4/hy4_model.cu:5775,unset,undocumented,TUNING
+SAGUARO_HY4_MEASURE,src/hy4/hy4_model.cu:12666,unset,"docs in the model's tokens). First the copies: a prompt chunk and 64 tokens one at a time give the routing counts they are made by, the lane is left idle until the builder has been through them (and the placer is done), then the text goes ...",TUNING
+SAGUARO_HY4_MEASURE_IDS,src/hy4/hy4_main.cpp:2014;src/hy4/hy4_model.cu:12667,unset,(its '#' lines: a comment),TUNING
+SAGUARO_HY4_MEASURE_S,src/hy4/hy4_model.cu:12707,300.0,undocumented,TUNING
+SAGUARO_HY4_MTP_EAGER,src/hy4/hy4_model.cu:10304,unset,"Up to n drafts after `tok` at position pos (the caches hold every position before it): each MTP step's top token and its probability, the first from the trunk's state at pos - 1 (the ring's), the next from the step before's state; stops ...",TUNING
+SAGUARO_HY4_MTP_FULL,src/hy4/hy4_model.cu:10330;src/hy4/hy4_model.cu:13930,unset,undocumented,TUNING
 SAGUARO_HY4_MTP_Q4K,src/hy4/hy4_model.cu:286,unset,ggml's quantize_row_q4_K_ref over rows of k BF16 values (k % 256 == 0): the MTP block's routed experts in the type the model's own are. HY4_MTP_Q4K=1 (off by default: the rounding is slow - 512 experts some 10 to 18 s more of a,TUNING
-SAGUARO_HY4_MTP_SYNC,src/hy4/hy4_model.cu:2785,unset,undocumented,TUNING
+SAGUARO_HY4_MTP_SYNC,src/hy4/hy4_model.cu:2786,unset,undocumented,TUNING
 SAGUARO_HY4_MV_BENCH,tests/hy4_experts_test.cu:758,unset,undocumented,DEBUG
 SAGUARO_HY4_MV_BENCH_SHAPES,tests/hy4_experts_test.cu:602,unset,"HY4_MV_BENCH=1: mv_heads's time a launch, rows packed (SAGUARO_IQ_MV_RW) vs one a warp, in turns, at Hy4's attention head shapes (k_b: k = nope, n = kv_lora; v_b: k = kv_lora, n = v_mla; a tensor-parallel member's heads), with the two ...",DEBUG
-SAGUARO_HY4_MV_HEADS,src/hy4/hy4_model.cu:6916,-1,undocumented,TUNING
-SAGUARO_HY4_NARROW,src/hy4/hy4_model.cu:1697,unset,Whether an F32 tensor's values are all BF16's (their low 16 bits zero: a checkpoint's BF16 weights written as F32) - looked at once a tensor (HY4_NARROW=0: never),TUNING
-SAGUARO_HY4_NO_WARMUP,src/hy4/hy4_model.cu:12851,unset,undocumented,TUNING
-SAGUARO_HY4_PEER,src/hy4/hy4_model.cu:10976,unset,"The layer split's hand-offs between GPUs (a layer's GPU to the next layer's, the last to the head's): a peer copy only where the driver offers peer access, the IOMMU translates neither GPU's DMA (iommu_translates - #1100) and a test copy ...",TUNING
-SAGUARO_HY4_PF_ATTN_EARLY,src/hy4/hy4_model.cu:3803,unset,undocumented,TUNING
-SAGUARO_HY4_PF_BLOCKS,src/hy4/hy4_model.cu:3802,unset,"range read twice - the second pass faster where the cache held it), a call's matrices are cut to what it holds, and a GPU whose cache holds less than 8 MB reads nothing ahead (an RTX 5060 Ti: about 24 MB of the 14 to 23 MB a layer's ...",TUNING
-SAGUARO_HY4_PF_SMALL,src/hy4/hy4_model.cu:3822,unset,"(queued on the member's prefetch stream, started when what its main stream holds so far is done; the matrices in their order as far as the cache holds them) (after: started when that event is done instead) (first: a few small arrays of ...",TUNING
-SAGUARO_HY4_PP,src/hy4/hy4_model.cu:11437,unset,"(HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO line. HY4_PP unset: nothing (no line), the serial loop",TUNING
-SAGUARO_HY4_PP_KEEP_MB,src/hy4/hy4_model.cu:11484,256,"hx: its own allocation on the head GPU, from the VRAM the plan left free (never from the decode placement), keeping HY4_PP_KEEP_MB (256 MB default) free",TUNING
-SAGUARO_HY4_PREFETCH,src/hy4/hy4_model.cu:3795;src/hy4/hy4_model.cu:3797,unset,"more, whose experts would push them out of the cache again); behind the FFN's: the next layer's attention matrices, in the order its kernels read them. Those GEMVs then read the cache, where the memory was idle for the sum's round trip. ...",TUNING
-SAGUARO_HY4_PROF,src/hy4/hy4_model.cu:6635,unset,undocumented,DEBUG
+SAGUARO_HY4_MV_HEADS,src/hy4/hy4_model.cu:6917,-1,undocumented,TUNING
+SAGUARO_HY4_NARROW,src/hy4/hy4_model.cu:1698,unset,Whether an F32 tensor's values are all BF16's (their low 16 bits zero: a checkpoint's BF16 weights written as F32) - looked at once a tensor (HY4_NARROW=0: never),TUNING
+SAGUARO_HY4_NO_WARMUP,src/hy4/hy4_model.cu:12852,unset,undocumented,TUNING
+SAGUARO_HY4_PEER,src/hy4/hy4_model.cu:10977,unset,"The layer split's hand-offs between GPUs (a layer's GPU to the next layer's, the last to the head's): a peer copy only where the driver offers peer access, the IOMMU translates neither GPU's DMA (iommu_translates - #1100) and a test copy ...",TUNING
+SAGUARO_HY4_PF_ATTN_EARLY,src/hy4/hy4_model.cu:3804,unset,undocumented,TUNING
+SAGUARO_HY4_PF_BLOCKS,src/hy4/hy4_model.cu:3803,unset,"range read twice - the second pass faster where the cache held it), a call's matrices are cut to what it holds, and a GPU whose cache holds less than 8 MB reads nothing ahead (an RTX 5060 Ti: about 24 MB of the 14 to 23 MB a layer's ...",TUNING
+SAGUARO_HY4_PF_SMALL,src/hy4/hy4_model.cu:3823,unset,"(queued on the member's prefetch stream, started when what its main stream holds so far is done; the matrices in their order as far as the cache holds them) (after: started when that event is done instead) (first: a few small arrays of ...",TUNING
+SAGUARO_HY4_PP,src/hy4/hy4_model.cu:11438,unset,"(HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO line. HY4_PP unset: nothing (no line), the serial loop",TUNING
+SAGUARO_HY4_PP_KEEP_MB,src/hy4/hy4_model.cu:11485,256,"hx: its own allocation on the head GPU, from the VRAM the plan left free (never from the decode placement), keeping HY4_PP_KEEP_MB (256 MB default) free",TUNING
+SAGUARO_HY4_PREFETCH,src/hy4/hy4_model.cu:3796;src/hy4/hy4_model.cu:3798,unset,"more, whose experts would push them out of the cache again); behind the FFN's: the next layer's attention matrices, in the order its kernels read them. Those GEMVs then read the cache, where the memory was idle for the sum's round trip. ...",TUNING
+SAGUARO_HY4_PROF,src/hy4/hy4_model.cu:6636,unset,undocumented,DEBUG
 SAGUARO_HY4_PUB_BLOCKS,src/hy4/hy4_kernels.cu:4338,unset,"(3 blocks at most, as the read-back's: a window's partial went out on up to 16 - measured equal or about 1% slower on eight RTX 5060 Ti. HY4_PUB_BLOCKS: another count)",TUNING
 SAGUARO_HY4_PULL_BLOCKS,src/hy4/hy4_kernels.cu:4312,unset,"(the read-back kernel's blocks at most: 3 - 768 threads, a token's 768 loads of 16 bytes one each, a window of four's four each. More blocks read a window's sum more slowly: 8 blocks about 1% slower over four prompts on eight RTX 5060 Ti ...",TUNING
-SAGUARO_HY4_Q4X,models/hy4/hy4_spec.hpp:410;src/hy4/hy4_model.cu:7740,unset,"The RAM the CPU lane may take for copies of its experts re-coded at 4 bits (hy4_model.cu q4x_start: the IQ2_XXS form only, nine quarters of its bytes at most, a quarter of the machine's RAM, SAGUARO_HY4_Q4X=0 none, SAGUARO_HY4_Q4X_GB at ...",KEEP-SETTING
-SAGUARO_HY4_Q4X_FILE,src/hy4/hy4_model.cu:7772;src/hy4/hy4_model.cu:8151;src/hy4/hy4_model.cu:14102,unset,"the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)",KEEP-SETTING
-SAGUARO_HY4_Q4X_GB,models/hy4/hy4_spec.hpp:418;src/hy4/hy4_model.cu:7757,unset,"The RAM the CPU lane may take for copies of its experts re-coded at 4 bits (hy4_model.cu q4x_start: the IQ2_XXS form only, nine quarters of its bytes at most, a quarter of the machine's RAM, SAGUARO_HY4_Q4X=0 none, SAGUARO_HY4_Q4X_GB at ...",TUNING
-SAGUARO_HY4_Q4X_MEASURE,src/hy4/hy4_model.cu:7782,unset,"the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)",TUNING
-SAGUARO_HY4_Q4X_PROBE,src/hy4/hy4_model.cu:7809,unset,"(0: the timed turns decide, whatever the probe says)",TUNING
-SAGUARO_HY4_Q8_FUSE,src/hy4/hy4_model.cu:3994,unset,"A token window's kernels write the next GEMV's int8 rows themselves (k::Q8Out: the hyper-connections' mix, the norms, the attention's combine, the gate's product, the SwiGLU, the experts' sum - q8_rows' arithmetic on the values they ...",TUNING
-SAGUARO_HY4_RAM_HEADROOM_GB,src/hy4/hy4_model.cu:2222;src/hy4/hy4_model.cu:2591;src/hy4/hy4_model.cu:2639,unset,(--kv-streaming auto) whether the RAM holds `host` bytes of rows beside the system's headroom (the larger of 8 GB and a tenth of the RAM; HY4_RAM_HEADROOM_GB sets it) - left: what it has for them,TUNING
-SAGUARO_HY4_RING_SLACK,models/hy4/hy4_spec.hpp:395;src/hy4/hy4_model.cu:5789,unset,"(HY4_RING_SLACK=N: a ring's positions beyond its window - tests: a small ring, rewinds past it at small sizes)",TUNING
+SAGUARO_HY4_Q4X,models/hy4/hy4_spec.hpp:410;src/hy4/hy4_model.cu:7741,unset,"The RAM the CPU lane may take for copies of its experts re-coded at 4 bits (hy4_model.cu q4x_start: the IQ2_XXS form only, nine quarters of its bytes at most, a quarter of the machine's RAM, SAGUARO_HY4_Q4X=0 none, SAGUARO_HY4_Q4X_GB at ...",KEEP-SETTING
+SAGUARO_HY4_Q4X_FILE,src/hy4/hy4_model.cu:7773;src/hy4/hy4_model.cu:8152;src/hy4/hy4_model.cu:14103,unset,"the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)",KEEP-SETTING
+SAGUARO_HY4_Q4X_GB,models/hy4/hy4_spec.hpp:418;src/hy4/hy4_model.cu:7758,unset,"The RAM the CPU lane may take for copies of its experts re-coded at 4 bits (hy4_model.cu q4x_start: the IQ2_XXS form only, nine quarters of its bytes at most, a quarter of the machine's RAM, SAGUARO_HY4_Q4X=0 none, SAGUARO_HY4_Q4X_GB at ...",TUNING
+SAGUARO_HY4_Q4X_MEASURE,src/hy4/hy4_model.cu:7783,unset,"the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)",TUNING
+SAGUARO_HY4_Q4X_PROBE,src/hy4/hy4_model.cu:7810,unset,"(0: the timed turns decide, whatever the probe says)",TUNING
+SAGUARO_HY4_Q8_FUSE,src/hy4/hy4_model.cu:3995,unset,"A token window's kernels write the next GEMV's int8 rows themselves (k::Q8Out: the hyper-connections' mix, the norms, the attention's combine, the gate's product, the SwiGLU, the experts' sum - q8_rows' arithmetic on the values they ...",TUNING
+SAGUARO_HY4_RAM_HEADROOM_GB,src/hy4/hy4_model.cu:2223;src/hy4/hy4_model.cu:2592;src/hy4/hy4_model.cu:2640,unset,(--kv-streaming auto) whether the RAM holds `host` bytes of rows beside the system's headroom (the larger of 8 GB and a tenth of the RAM; HY4_RAM_HEADROOM_GB sets it) - left: what it has for them,TUNING
+SAGUARO_HY4_RING_SLACK,models/hy4/hy4_spec.hpp:395;src/hy4/hy4_model.cu:5790,unset,"(HY4_RING_SLACK=N: a ring's positions beyond its window - tests: a small ring, rewinds past it at small sizes)",TUNING
 SAGUARO_HY4_RMS_AHEAD,src/hy4/hy4_kernels.cu:3372,unset,(=0: as before),TUNING
 SAGUARO_HY4_RMS_SPLIT,src/hy4/hy4_kernels.cu:3373,on,"Hy4-Flash: the RMS norm of a few rows (32 or fewer - a decode's window) runs over more of the GPU instead of one SM per row - a row's squares are summed in the kernel's own order over eight warps (pass one), then the row is scaled and ...",TUNING
-SAGUARO_HY4_ROUTE,src/hy4/hy4_model.cu:8140,unset,undocumented,TUNING
+SAGUARO_HY4_ROUTE,src/hy4/hy4_model.cu:8141,unset,undocumented,TUNING
 SAGUARO_HY4_ROUTER_SORT,src/hy4/hy4_kernels.cu:3686,unset,(the block-wide sort: the earlier kernel),TUNING
 SAGUARO_HY4_ROUTER_WARP,src/hy4/hy4_kernels.cu:3687,unset,(the one-warp picks),TUNING
-SAGUARO_HY4_ROUTE_FILE,src/hy4/hy4_model.cu:8150,unset,"(the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)",KEEP-SETTING
-SAGUARO_HY4_ROUTE_MEASURE,src/hy4/hy4_model.cu:8158,unset,"(the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)",TUNING
+SAGUARO_HY4_ROUTE_FILE,src/hy4/hy4_model.cu:8151,unset,"(the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)",KEEP-SETTING
+SAGUARO_HY4_ROUTE_MEASURE,src/hy4/hy4_model.cu:8159,unset,"(the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)",TUNING
 SAGUARO_HY4_ROWS,models/hy4/hy4_spec.hpp:439,unset,"(unit 3, SAGUARO_HY4_ROWS=1) The decode step's rows run in one window over the conversations' memory each (the",TUNING
-SAGUARO_HY4_ROW_TOP_HOST,src/hy4/hy4_model.cu:3591,unset,(HY4_ROW_TOP_HOST: every row's top found by the caller),TUNING
-SAGUARO_HY4_SAVE,src/hy4/hy4_model.cu:6705,unset,undocumented,TUNING
+SAGUARO_HY4_ROW_TOP_HOST,src/hy4/hy4_model.cu:3592,unset,(HY4_ROW_TOP_HOST: every row's top found by the caller),TUNING
+SAGUARO_HY4_SAVE,src/hy4/hy4_model.cu:6706,unset,undocumented,TUNING
 SAGUARO_HY4_SLOT_BG_GB,src/hy4/hy4_main.cpp:846,8,"Hy4-Flash's saved conversations (the folder `SAGUARO_HY4_SLOT_DIR` keeps aside, [HY4-FLASH.md](HY4-FLASH.md)): a conversation set aside by another request, or at the engine's end, is written to the folder on a writer thread - captured to ...",TUNING
 SAGUARO_HY4_SLOT_DAYS,src/hy4/hy4_main.cpp:850,unset,undocumented,TUNING
 SAGUARO_HY4_SLOT_DIR,src/hy4/hy4_main.cpp:1271,unset,undocumented,KEEP-SETTING
 SAGUARO_HY4_SLOT_GB,src/hy4/hy4_main.cpp:845,unset,"(auto: the disk decides, a number caps, 0: none)",KEEP-SETTING
 SAGUARO_HY4_SLOT_MIN,src/hy4/hy4_main.cpp:844,unset,undocumented,TUNING
 SAGUARO_HY4_SOFTMAX_WARP,src/hy4/hy4_kernels.cu:3977,unset,undocumented,TUNING
-SAGUARO_HY4_SPARSE,src/hy4/hy4_model.cu:5914,unset,undocumented,TUNING
-SAGUARO_HY4_SPARSE_FRAC,src/hy4/hy4_model.cu:5916,unset,undocumented,TUNING
-SAGUARO_HY4_SPARSE_STAT,src/hy4/hy4_model.cu:2347,unset,"(inside the dense span, past kDenseBase: the gathered rows taken where they are under this share of the span's - the GEMMs' time goes with the rows; HY4_SPARSE_FRAC, percent; 0: the span's own dense path there)",TUNING
-SAGUARO_HY4_SPARSE_SUB,src/hy4/hy4_model.cu:5915,unset,undocumented,TUNING
-SAGUARO_HY4_STAGE_MB,src/hy4/hy4_model.cu:11066,8,undocumented,TUNING
-SAGUARO_HY4_STREAM,src/hy4/hy4_model.cu:8141,unset,undocumented,TUNING
-SAGUARO_HY4_STREAM_PIPE,src/hy4/hy4_model.cu:9612,unset,"experts_streamed in two halves of kStage / 2 slots, in flight together (HY4_STREAM_PIPE=1; off by default: one pass at a time,",TUNING
+SAGUARO_HY4_SPARSE,src/hy4/hy4_model.cu:5915,unset,undocumented,TUNING
+SAGUARO_HY4_SPARSE_FRAC,src/hy4/hy4_model.cu:5917,unset,undocumented,TUNING
+SAGUARO_HY4_SPARSE_STAT,src/hy4/hy4_model.cu:2348,unset,"(inside the dense span, past kDenseBase: the gathered rows taken where they are under this share of the span's - the GEMMs' time goes with the rows; HY4_SPARSE_FRAC, percent; 0: the span's own dense path there)",TUNING
+SAGUARO_HY4_SPARSE_SUB,src/hy4/hy4_model.cu:5916,unset,undocumented,TUNING
+SAGUARO_HY4_STAGE_MB,src/hy4/hy4_model.cu:11067,8,undocumented,TUNING
+SAGUARO_HY4_STREAM,src/hy4/hy4_model.cu:8142,unset,undocumented,TUNING
+SAGUARO_HY4_STREAM_PIPE,src/hy4/hy4_model.cu:9613,unset,"experts_streamed in two halves of kStage / 2 slots, in flight together (HY4_STREAM_PIPE=1; off by default: one pass at a time,",TUNING
 SAGUARO_HY4_SUM_PER,src/hy4/hy4_tp.cpp:109,unset,undocumented,TUNING
 SAGUARO_HY4_TOP1_ONE,src/hy4/hy4_kernels.cu:4464,unset,(the earlier one-block kernel),TUNING
-SAGUARO_HY4_TP_CHECK,src/hy4/hy4_model.cu:12031,unset,undocumented,DEBUG
-SAGUARO_HY4_TP_DOWN,src/hy4/hy4_model.cu:2806,unset,"(--tp auto: where the group of N does not hold the model, one GPU fewer - the one left out holds the head, the drafts and a helper's share of the experts - before the layer split. HY4_TP_DOWN=0: N only)",TUNING
-SAGUARO_HY4_TP_DRAFT_HEAD,src/hy4/hy4_model.cu:2455,unset,undocumented,TUNING
-SAGUARO_HY4_TP_EV,src/hy4/hy4_model.cu:3695;src/hy4/hy4_model.cu:3702,unset,"HY4_TP_EV: member 0's GPU time by part of each layer (events on its stream: the attention, its sum's wait, the",TUNING
-SAGUARO_HY4_TP_EV_M,src/hy4/hy4_model.cu:12038,unset,(HY4_TP_EV's member),TUNING
-SAGUARO_HY4_TP_EXPERTS,src/hy4/hy4_model.cu:1097;src/hy4/hy4_model.cu:3405,unset,undocumented,TUNING
-SAGUARO_HY4_TP_F32,src/hy4/hy4_model.cu:1052,unset,"... in F16 (half the bytes over PCIe and through the host's memory): each part's rows [part][Tc][E] and their factors [part][Tc], the sum's and its factors (HY4_TP_F32: the F32 sums)",TUNING
-SAGUARO_HY4_TP_HAND0,src/hy4/hy4_model.cu:12037,unset,(HY4_TP_HAND0: member 0 hands every layer's),TUNING
-SAGUARO_HY4_TP_HAND_INLINE,src/hy4/hy4_model.cu:12036,unset,(a window's routing copy on its stream),TUNING
-SAGUARO_HY4_TP_HEAD,src/hy4/hy4_model.cu:3369,unset,undocumented,TUNING
-SAGUARO_HY4_TP_HEAD_MEMBER,src/hy4/hy4_model.cu:3374,unset,"(HY4_TP_HEAD_MEMBER=1: also where the head's GPU is member 0 and whatever the head's type - every member its quarter of the rows, member 0 the few left over as the head GPU's part; the same logits)",TUNING
-SAGUARO_HY4_TP_HEAD_UNITS,src/hy4/hy4_model.cu:3381,1,"(the head's GPU: a member's share of the rows - its memory may be faster, but the final state reaches it two copies after the members have theirs, and the window ends when the last part is in. HY4_TP_HEAD_UNITS: its share in members' ...",TUNING
-SAGUARO_HY4_TP_HELPER,src/hy4/hy4_model.cu:3304,unset,"the helpers: every other GPU, its units its memory's speed against the slowest member's (HY4_TP_HELPER=0: none,",TUNING
-SAGUARO_HY4_TP_LANE,src/hy4/hy4_model.cu:2877,unset,"The group does not hold every routed expert: each member takes as many of every layer's as its VRAM holds (unsplit, the most routed first) and the others are the CPU lane's, as on the layer split: the cache in 8-bit rows where --kv auto ...",TUNING
-SAGUARO_HY4_TP_LATENT_SUM,src/hy4/hy4_model.cu:12028,unset,"the FFN's partials summed in the model's space - each member's (and helper's) routed sum projected up by ffn_routed_up first: a third less to send than [the latent sum | the shared expert's], the same projections (HY4_TP_LATENT_SUM=1: the ...",TUNING
-SAGUARO_HY4_TP_MIXED,src/hy4/hy4_model.cu:3251;src/hy4/hy4_model.cu:3272,unset,undocumented,TUNING
-SAGUARO_HY4_TP_NO_STAGGER,src/hy4/hy4_model.cu:12052,unset,"------------------------------------------------------------ a prompt chunk in two staggered halves A chunk's rows split in two (A, B): each layer's attention and FFN of one half computed while the other half's sum goes through the host - ...",TUNING
-SAGUARO_HY4_TP_ONE_BLOCK,src/hy4/hy4_model.cu:1054,unset,(HY4_TP_ONE_BLOCK: a chunk's sum in one piece),TUNING
-SAGUARO_HY4_TP_PART_NODES,src/hy4/hy4_model.cu:3554,unset,undocumented,TUNING
-SAGUARO_HY4_TP_PROF,src/hy4/hy4_model.cu:4013,unset,undocumented,DEBUG
-SAGUARO_HY4_TP_PULL_MAIN,src/hy4/hy4_model.cu:12053,unset,(the read-backs on the main stream: before),TUNING
-SAGUARO_HY4_TP_SKIP_COPY,src/hy4/hy4_model.cu:12035,unset,"(debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY",TUNING
-SAGUARO_HY4_TP_SKIP_SUM,src/hy4/hy4_model.cu:12034,unset,"(debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY",TUNING
-SAGUARO_HY4_TP_SUM_EACH,src/hy4/hy4_model.cu:12041,unset,"(HY4_TP_SUM_EACH: each part added as it comes - measured slower on a window of 4: the team's one sum over every part reads each once, the adds read the sum again each time)",TUNING
-SAGUARO_HY4_TP_SUM_STREAM,src/hy4/hy4_model.cu:12045,unset,"(a token window's sum: every summing thread waits for the members' parts in their order and adds each over its own values as it comes - when the last member's part comes, its addition alone is left, where the team's sum of all the parts ...",TUNING
+SAGUARO_HY4_TP_CHECK,src/hy4/hy4_model.cu:12032,unset,undocumented,DEBUG
+SAGUARO_HY4_TP_DOWN,src/hy4/hy4_model.cu:2807,unset,"(--tp auto: where the group of N does not hold the model, one GPU fewer - the one left out holds the head, the drafts and a helper's share of the experts - before the layer split. HY4_TP_DOWN=0: N only)",TUNING
+SAGUARO_HY4_TP_DRAFT_HEAD,src/hy4/hy4_model.cu:2456,unset,undocumented,TUNING
+SAGUARO_HY4_TP_EV,src/hy4/hy4_model.cu:3696;src/hy4/hy4_model.cu:3703,unset,"HY4_TP_EV: member 0's GPU time by part of each layer (events on its stream: the attention, its sum's wait, the",TUNING
+SAGUARO_HY4_TP_EV_M,src/hy4/hy4_model.cu:12039,unset,(HY4_TP_EV's member),TUNING
+SAGUARO_HY4_TP_EXPERTS,src/hy4/hy4_model.cu:1098;src/hy4/hy4_model.cu:3406,unset,undocumented,TUNING
+SAGUARO_HY4_TP_F32,src/hy4/hy4_model.cu:1053,unset,"... in F16 (half the bytes over PCIe and through the host's memory): each part's rows [part][Tc][E] and their factors [part][Tc], the sum's and its factors (HY4_TP_F32: the F32 sums)",TUNING
+SAGUARO_HY4_TP_HAND0,src/hy4/hy4_model.cu:12038,unset,(HY4_TP_HAND0: member 0 hands every layer's),TUNING
+SAGUARO_HY4_TP_HAND_INLINE,src/hy4/hy4_model.cu:12037,unset,(a window's routing copy on its stream),TUNING
+SAGUARO_HY4_TP_HEAD,src/hy4/hy4_model.cu:3370,unset,undocumented,TUNING
+SAGUARO_HY4_TP_HEAD_MEMBER,src/hy4/hy4_model.cu:3375,unset,"(HY4_TP_HEAD_MEMBER=1: also where the head's GPU is member 0 and whatever the head's type - every member its quarter of the rows, member 0 the few left over as the head GPU's part; the same logits)",TUNING
+SAGUARO_HY4_TP_HEAD_UNITS,src/hy4/hy4_model.cu:3382,1,"(the head's GPU: a member's share of the rows - its memory may be faster, but the final state reaches it two copies after the members have theirs, and the window ends when the last part is in. HY4_TP_HEAD_UNITS: its share in members' ...",TUNING
+SAGUARO_HY4_TP_HELPER,src/hy4/hy4_model.cu:3305,unset,"the helpers: every other GPU, its units its memory's speed against the slowest member's (HY4_TP_HELPER=0: none,",TUNING
+SAGUARO_HY4_TP_LANE,src/hy4/hy4_model.cu:2878,unset,"The group does not hold every routed expert: each member takes as many of every layer's as its VRAM holds (unsplit, the most routed first) and the others are the CPU lane's, as on the layer split: the cache in 8-bit rows where --kv auto ...",TUNING
+SAGUARO_HY4_TP_LATENT_SUM,src/hy4/hy4_model.cu:12029,unset,"the FFN's partials summed in the model's space - each member's (and helper's) routed sum projected up by ffn_routed_up first: a third less to send than [the latent sum | the shared expert's], the same projections (HY4_TP_LATENT_SUM=1: the ...",TUNING
+SAGUARO_HY4_TP_MIXED,src/hy4/hy4_model.cu:3252;src/hy4/hy4_model.cu:3273,unset,undocumented,TUNING
+SAGUARO_HY4_TP_NO_STAGGER,src/hy4/hy4_model.cu:12053,unset,"------------------------------------------------------------ a prompt chunk in two staggered halves A chunk's rows split in two (A, B): each layer's attention and FFN of one half computed while the other half's sum goes through the host - ...",TUNING
+SAGUARO_HY4_TP_ONE_BLOCK,src/hy4/hy4_model.cu:1055,unset,(HY4_TP_ONE_BLOCK: a chunk's sum in one piece),TUNING
+SAGUARO_HY4_TP_PART_NODES,src/hy4/hy4_model.cu:3555,unset,undocumented,TUNING
+SAGUARO_HY4_TP_PROF,src/hy4/hy4_model.cu:4014,unset,undocumented,DEBUG
+SAGUARO_HY4_TP_PULL_MAIN,src/hy4/hy4_model.cu:12054,unset,(the read-backs on the main stream: before),TUNING
+SAGUARO_HY4_TP_SKIP_COPY,src/hy4/hy4_model.cu:12036,unset,"(debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY",TUNING
+SAGUARO_HY4_TP_SKIP_SUM,src/hy4/hy4_model.cu:12035,unset,"(debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY",TUNING
+SAGUARO_HY4_TP_SUM_EACH,src/hy4/hy4_model.cu:12042,unset,"(HY4_TP_SUM_EACH: each part added as it comes - measured slower on a window of 4: the team's one sum over every part reads each once, the adds read the sum again each time)",TUNING
+SAGUARO_HY4_TP_SUM_STREAM,src/hy4/hy4_model.cu:12046,unset,"(a token window's sum: every summing thread waits for the members' parts in their order and adds each over its own values as it comes - when the last member's part comes, its addition alone is left, where the team's sum of all the parts ...",TUNING
 SAGUARO_HY4_VISION_F16,src/hy4/hy4_vision.cu:445,unset,undocumented,KEEP-SETTING
 SAGUARO_HY4_VISION_F32,src/hy4/hy4_vision.cu:343;src/hy4/hy4_vision.cu:466,unset,(attention's products in TF32; =1: plain F32),TUNING
 SAGUARO_HY4_VISION_FP16,src/hy4/hy4_vision.cu:455,unset,undocumented,TUNING
-SAGUARO_HY4_VISION_LEND,src/hy4/hy4_model.cu:2731,unset,undocumented,TUNING
-SAGUARO_HY4_WCACHE,src/hy4/hy4_model.cu:2381,unset,"HY4_ATTN_SUB: a layer's attention matrices (Hy4-flash: ~70 M values a layer) decoded to F16 once for all its sub-chunks - the sub-chunks of a chunk run a layer at a time, so each sub-chunk's GEMMs would decode them again (a V100, a 16K ...",TUNING
+SAGUARO_HY4_VISION_LEND,src/hy4/hy4_model.cu:2732,unset,undocumented,TUNING
+SAGUARO_HY4_WCACHE,src/hy4/hy4_model.cu:2382,unset,"HY4_ATTN_SUB: a layer's attention matrices (Hy4-flash: ~70 M values a layer) decoded to F16 once for all its sub-chunks - the sub-chunks of a chunk run a layer at a time, so each sub-chunk's GEMMs would decode them again (a V100, a 16K ...",TUNING
 SAGUARO_HY4_WIN_SUBMIT,src/hy4/hy4_kernels.cu:4293,unset,undocumented,TUNING
 SAGUARO_IDLE_GATE_TEST_UNSET_VARIABLE,tests/idle_gate_test.cpp:95,60,undocumented,DEBUG
 SAGUARO_IDX_FP16,models/qfn/qfn_engine.cpp:1920;serve/qfn_host.py:265,unset,"SAGUARO_IDX_FP16=1 (opt-in): the QSA indexer's pooled keys as fp16, half their VRAM (qsa.hpp; HIP builds only)",TUNING
 SAGUARO_IDX_FP16_CHECK,engines/qfn/src/prefill/prefill.cpp:4859,unset,SAGUARO_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming design's last question). Every query is selected again from the pooled keys and `dead` rounded to fp16 (the SAGUARO_IDX_FP16 store keeps `dead` ...,DEBUG
 SAGUARO_IGPU_DEFAULTS,engines/qfn/src/core/arch_defaults.cpp:49,unset,undocumented,TUNING
 SAGUARO_IGPU_PROMPT_SET,engines/qfn/src/core/arch_defaults.cpp:51,unset,undocumented,TUNING
-SAGUARO_IK2_AHEAD,src/ik2/ik2_main.cu:6647,unset,undocumented,TUNING
-SAGUARO_IK2_AHEAD_HOST,src/ik2/ik2_main.cu:6663,unset,"(SAGUARO_IK2_PART: the same predictor, each GPU's parts copied on its part stream after its own - part_ahead)",TUNING
-SAGUARO_IK2_ALLOC,src/ik2/ik2_main.cu:13852;src/ik2/ik2_main.cu:13863;src/ik2/ik2_main.cu:13986,unset,"Pinned host memory: anonymous mappings read into and then registered with CUDA, a layer as soon as its reads are done (323 GiB in ~60 s from VAST); SAGUARO_IK2_ALLOC=hostalloc: cudaHostAlloc instead, which pins at",TUNING
-SAGUARO_IK2_ALLOC_THREADS,src/ik2/ik2_main.cu:14028,unset,"endif (pinned: the allocations and the reads overlap - a layer's reads start as soon as its buffer exists; SAGUARO_IK2_ALLOC_THREADS threads allocate, default 1)",TUNING
+SAGUARO_IK2_AHEAD,src/ik2/ik2_main.cu:6664,unset,undocumented,TUNING
+SAGUARO_IK2_AHEAD_HOST,src/ik2/ik2_main.cu:6680,unset,"(SAGUARO_IK2_PART: the same predictor, each GPU's parts copied on its part stream after its own - part_ahead)",TUNING
+SAGUARO_IK2_ALLOC,src/ik2/ik2_main.cu:13869;src/ik2/ik2_main.cu:13880;src/ik2/ik2_main.cu:14003,unset,"Pinned host memory: anonymous mappings read into and then registered with CUDA, a layer as soon as its reads are done (323 GiB in ~60 s from VAST); SAGUARO_IK2_ALLOC=hostalloc: cudaHostAlloc instead, which pins at",TUNING
+SAGUARO_IK2_ALLOC_THREADS,src/ik2/ik2_main.cu:14045,unset,"endif (pinned: the allocations and the reads overlap - a layer's reads start as soon as its buffer exists; SAGUARO_IK2_ALLOC_THREADS threads allocate, default 1)",TUNING
 SAGUARO_IK2_ARCH,src/ik2/ik2_kernels.cu:7906,unset,(tests: an older class's kernels on a newer GPU),TUNING
-SAGUARO_IK2_ATTN_MMA,src/ik2/ik2_main.cu:12832,unset,undocumented,TUNING
+SAGUARO_IK2_ATTN_MMA,src/ik2/ik2_main.cu:12849,unset,undocumented,TUNING
 SAGUARO_IK2_ATTN_ROWS,src/ik2/ik2_pascal.cu:892,unset,SAGUARO_IK2_ATTN_ROWS=1: the verify window's rows' attention in one pass (attn_gqa_rows_kernel) - off by default,TUNING
 SAGUARO_IK2_ATTN_SHARE,src/ik2/ik2_kernels.cu:9661,unset,"A layer without a sliding window: the tokens' queries on a key's rows read once, where their warps have the same steps (decided on the device from the position: a replayed graph) - and the tokens' own blocks where not, which do nothing ...",TUNING
-SAGUARO_IK2_ATTN_TOKS,src/ik2/ik2_main.cu:8384,unset,"(the tensor cores' kernels: every token's clips in one launch, then its attention's blocks and its combine as one launch each - a grid z a token, each block the one-token launch's, the tokens' K and V all in the cache first (a token's ...",TUNING
-SAGUARO_IK2_BLOCK,src/ik2/ik2_main.cu:12822,unset,Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB card)? Then they all stay there: the dense weights are kept as the GGUF's blocks unless SAGUARO_IK2_DENSE says otherwise,TUNING
-SAGUARO_IK2_BLOCK_CHECK,src/ik2/ik2_main.cu:17938,unset,undocumented,DEBUG
-SAGUARO_IK2_BLOCK_EXACT,src/ik2/ik2_main.cu:12823;src/ik2/ik2_main.cu:13273,unset,Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB card)? Then they all stay there: the dense weights are kept as the GGUF's blocks unless SAGUARO_IK2_DENSE says otherwise,TUNING
-SAGUARO_IK2_BLOCK_FUSE,src/ik2/ik2_main.cu:7979,unset,(SAGUARO_IK2_BLOCK_FUSE=0: the window's small kernels a launch each - k's and v's convs and the looped inputs' three norms,TUNING
-SAGUARO_IK2_BLOCK_SPLIT,src/ik2/ik2_main.cu:12825;src/ik2/ik2_main.cu:13274,unset,Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB card)? Then they all stay there: the dense weights are kept as the GGUF's blocks unless SAGUARO_IK2_DENSE says otherwise,TUNING
-SAGUARO_IK2_BLOCK_WARM,src/ik2/ik2_main.cu:17910,unset,(SAGUARO_IK2_BLOCK_WARM=1: the windows' CUDA graphs recorded before the generation is timed - a width's first window,TUNING
-SAGUARO_IK2_BORROW,src/ik2/ik2_main.cu:11200,unset,undocumented,TUNING
-SAGUARO_IK2_CALIB,src/ik2/ik2_main.cu:7219;src/ik2/ik2_main.cu:7231,unset,"The per-PC calibration's file (SAGUARO_IK2_CALIB: its file, default ~/.saguaro/ik2-offload-calib.txt - the dot-dir",DEBUG
-SAGUARO_IK2_CAND,src/ik2/ik2_main.cu:17557,unset,SAGUARO_IK2_CAND=0: sampling takes the whole vocabulary's logits from the device every token,TUNING
+SAGUARO_IK2_ATTN_TOKS,src/ik2/ik2_main.cu:8401,unset,"(the tensor cores' kernels: every token's clips in one launch, then its attention's blocks and its combine as one launch each - a grid z a token, each block the one-token launch's, the tokens' K and V all in the cache first (a token's ...",TUNING
+SAGUARO_IK2_BLOCK,src/ik2/ik2_main.cu:12839,unset,Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB card)? Then they all stay there: the dense weights are kept as the GGUF's blocks unless SAGUARO_IK2_DENSE says otherwise,TUNING
+SAGUARO_IK2_BLOCK_CHECK,src/ik2/ik2_main.cu:17955,unset,undocumented,DEBUG
+SAGUARO_IK2_BLOCK_EXACT,src/ik2/ik2_main.cu:12840;src/ik2/ik2_main.cu:13290,unset,Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB card)? Then they all stay there: the dense weights are kept as the GGUF's blocks unless SAGUARO_IK2_DENSE says otherwise,TUNING
+SAGUARO_IK2_BLOCK_FUSE,src/ik2/ik2_main.cu:7996,unset,(SAGUARO_IK2_BLOCK_FUSE=0: the window's small kernels a launch each - k's and v's convs and the looped inputs' three norms,TUNING
+SAGUARO_IK2_BLOCK_SPLIT,src/ik2/ik2_main.cu:12842;src/ik2/ik2_main.cu:13291,unset,Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB card)? Then they all stay there: the dense weights are kept as the GGUF's blocks unless SAGUARO_IK2_DENSE says otherwise,TUNING
+SAGUARO_IK2_BLOCK_WARM,src/ik2/ik2_main.cu:17927,unset,(SAGUARO_IK2_BLOCK_WARM=1: the windows' CUDA graphs recorded before the generation is timed - a width's first window,TUNING
+SAGUARO_IK2_BORROW,src/ik2/ik2_main.cu:11217,unset,undocumented,TUNING
+SAGUARO_IK2_CALIB,src/ik2/ik2_main.cu:7236;src/ik2/ik2_main.cu:7248,unset,"The per-PC calibration's file (SAGUARO_IK2_CALIB: its file, default ~/.saguaro/ik2-offload-calib.txt - the dot-dir",DEBUG
+SAGUARO_IK2_CAND,src/ik2/ik2_main.cu:17574,unset,SAGUARO_IK2_CAND=0: sampling takes the whole vocabulary's logits from the device every token,TUNING
 SAGUARO_IK2_COLS_AHEAD,src/ik2/ik2_kernels.cu:10007;src/ik2/ik2_kernels.cu:10028,unset,"ifndef MAYA_USE_HIP (K of 18 or 24 steps of 128 - Inkling 2's widths - and 2 .. 8 tokens: the straight-line kernel, loads ahead; SAGUARO_IK2_COLS_AHEAD=0: the kernel below)",TUNING
 SAGUARO_IK2_COLS_R,src/ik2/ik2_kernels.cu:10046,unset,undef IK2_COLSX,TUNING
-SAGUARO_IK2_COMPACT_WORK,src/ik2/ik2_main.cu:14241,unset,undocumented,TUNING
-SAGUARO_IK2_CPU,src/ik2/ik2_main.cu:12518;src/ik2/ik2_main.cu:12790,SAGUARO_IK2_TP,"(off by default: on an RTX PRO 6000 node's Xeon 6737P an NVFP4 expert takes 0.73 ms on 7 threads against 0.33 ms over PCIe, and the lane measured 16.4 against 16.8 tok/s - SAGUARO_IK2_CPU=1 to try it)",TUNING
-SAGUARO_IK2_CPU_LAZY,src/ik2/ik2_main.cu:12795,unset,"(off by default: on an RTX PRO 6000 node's Xeon 6737P an NVFP4 expert takes 0.73 ms on 7 threads against 0.33 ms over PCIe, and the lane measured 16.4 against 16.8 tok/s - SAGUARO_IK2_CPU=1 to try it)",TUNING
-SAGUARO_IK2_DENSE,src/ik2/ik2_main.cu:12482;src/ik2/ik2_main.cu:12518;src/ik2/ik2_main.cu:12796;src/ik2/ik2_main.cu:12996;src/ik2/ik2_main.cu:13070;src/ik2/ik2_main.cu:13118;src/ik2/ik2_main.cu:13120,unset,"n_res: the full visits in VRAM for the tokens, the swing visit (the prompts' staging pair) one of them A token reads the WHOLE cache but only the ~8 experts a layer it picks: where the model and the cache do not fit together, the experts ...",TUNING
-SAGUARO_IK2_DEPTH,src/ik2/ik2_main.cu:12453,unset,(tests: a long context's speed without its prompt),TUNING
-SAGUARO_IK2_DRAFT_ADAPT,serve/families/ik2.py:320;src/ik2/ik2_main.cu:16999;src/ik2/ik2_main.cu:17985,unset,"speculative decoding (--draft, the resident path): the controller decides each step; SAGUARO_IK2_DRAFT_WIDTH the widest window, SAGUARO_IK2_DRAFT_ADAPT=0 always that wide",TUNING
+SAGUARO_IK2_COMPACT_WORK,src/ik2/ik2_main.cu:14258,unset,undocumented,TUNING
+SAGUARO_IK2_CPU,src/ik2/ik2_main.cu:12535;src/ik2/ik2_main.cu:12807,SAGUARO_IK2_TP,"(off by default: on an RTX PRO 6000 node's Xeon 6737P an NVFP4 expert takes 0.73 ms on 7 threads against 0.33 ms over PCIe, and the lane measured 16.4 against 16.8 tok/s - SAGUARO_IK2_CPU=1 to try it)",TUNING
+SAGUARO_IK2_CPU_LAZY,src/ik2/ik2_main.cu:12812,unset,"(off by default: on an RTX PRO 6000 node's Xeon 6737P an NVFP4 expert takes 0.73 ms on 7 threads against 0.33 ms over PCIe, and the lane measured 16.4 against 16.8 tok/s - SAGUARO_IK2_CPU=1 to try it)",TUNING
+SAGUARO_IK2_DENSE,src/ik2/ik2_main.cu:12499;src/ik2/ik2_main.cu:12535;src/ik2/ik2_main.cu:12813;src/ik2/ik2_main.cu:13013;src/ik2/ik2_main.cu:13087;src/ik2/ik2_main.cu:13135;src/ik2/ik2_main.cu:13137,unset,"n_res: the full visits in VRAM for the tokens, the swing visit (the prompts' staging pair) one of them A token reads the WHOLE cache but only the ~8 experts a layer it picks: where the model and the cache do not fit together, the experts ...",TUNING
+SAGUARO_IK2_DEPTH,src/ik2/ik2_main.cu:12470,unset,(tests: a long context's speed without its prompt),TUNING
+SAGUARO_IK2_DRAFT_ADAPT,serve/families/ik2.py:320;src/ik2/ik2_main.cu:17016;src/ik2/ik2_main.cu:18002,unset,"speculative decoding (--draft, the resident path): the controller decides each step; SAGUARO_IK2_DRAFT_WIDTH the widest window, SAGUARO_IK2_DRAFT_ADAPT=0 always that wide",TUNING
 SAGUARO_IK2_DRAFT_ATTN,serve/families/ik2.py:320;src/ik2/ik2_kernels.cu:8631;src/ik2/ik2_kernels.cu:8739,unset,the drafter's attention on the tensor cores (FP8 / FP16 context rows; SAGUARO_IK2_DRAFT_ATTN=scalar: the kernels before);,TUNING
-SAGUARO_IK2_DRAFT_BACKOFF,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9336,unset,SAGUARO_IK2_DRAFT_BACKOFF=1: a look that leaves drafting still a loss doubles the plain run before the next,TUNING
+SAGUARO_IK2_DRAFT_BACKOFF,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9353,unset,SAGUARO_IK2_DRAFT_BACKOFF=1: a look that leaves drafting still a loss doubles the plain run before the next,TUNING
 SAGUARO_IK2_DRAFT_BF16_COLS,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:763,unset,undocumented,TUNING
-SAGUARO_IK2_DRAFT_CONF,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:881;src/ik2/ik2_main.cu:9568,unset,"(the old program turns drafting off with --parallel - a drafter's state is one conversation's; the host drafts across its rows instead, so the note says which of the two answers this config gets)",TUNING
-SAGUARO_IK2_DRAFT_COUPLE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9740,unset,"(SAGUARO_IK2_DRAFT_COUPLE=0: a sampled window's drafts the drafter's best tokens, kept with the model's probability of them)",TUNING
-SAGUARO_IK2_DRAFT_COUPLE_T,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9772,unset,"(the drafter is less sure than the model where the model is sure: its logits over a share of the temperature, SAGUARO_IK2_DRAFT_COUPLE_T, so that its draws stay on the model's token there - any draft leaves the model's draw exact)",TUNING
+SAGUARO_IK2_DRAFT_CONF,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:881;src/ik2/ik2_main.cu:9585,unset,"(the old program turns drafting off with --parallel - a drafter's state is one conversation's; the host drafts across its rows instead, so the note says which of the two answers this config gets)",TUNING
+SAGUARO_IK2_DRAFT_COUPLE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9757,unset,"(SAGUARO_IK2_DRAFT_COUPLE=0: a sampled window's drafts the drafter's best tokens, kept with the model's probability of them)",TUNING
+SAGUARO_IK2_DRAFT_COUPLE_T,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9789,unset,"(the drafter is less sure than the model where the model is sure: its logits over a share of the temperature, SAGUARO_IK2_DRAFT_COUPLE_T, so that its draws stay on the model's token there - any draft leaves the model's draw exact)",TUNING
 SAGUARO_IK2_DRAFT_CTX,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:747;src/ik2/metal/ik2_metal_draft.hpp:54,unset,"(SAGUARO_IK2_DRAFT_CTX: the positions the layer without a window sees, the last ones; default the whole context)",TUNING
-SAGUARO_IK2_DRAFT_DECAY,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9339,unset,SAGUARO_IK2_DRAFT_BACKOFF=1: a look that leaves drafting still a loss doubles the plain run before the next,TUNING
-SAGUARO_IK2_DRAFT_FILE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:11560;src/ik2/ik2_main.cu:11578,unset,undocumented,KEEP-SETTING
+SAGUARO_IK2_DRAFT_DECAY,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9356,unset,SAGUARO_IK2_DRAFT_BACKOFF=1: a look that leaves drafting still a loss doubles the plain run before the next,TUNING
+SAGUARO_IK2_DRAFT_FILE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:11577;src/ik2/ik2_main.cu:11595,unset,undocumented,KEEP-SETTING
 SAGUARO_IK2_DRAFT_FOLD,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:947,unset,undocumented,TUNING
-SAGUARO_IK2_DRAFT_FORCE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:12871,unset,undocumented,TUNING
-SAGUARO_IK2_DRAFT_GATE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9445,unset,Drafting by its measured speed where the answer is (SAGUARO_IK2_DRAFT_GATE=0: without): deep in a long context a,TUNING
-SAGUARO_IK2_DRAFT_GPU,serve/families/ik2.py:320;src/ik2/ik2_main.cu:14457,unset,"(SAGUARO_IK2_DRAFT_GPU=N: the drafter on GPU N, in the two-GPU split with the target's head as planar Q8 - the drafter's VRAM is then N's, the expert tier of GPU 0 keeps it; see DraftRemote)",TUNING
+SAGUARO_IK2_DRAFT_FORCE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:12888,unset,undocumented,TUNING
+SAGUARO_IK2_DRAFT_GATE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9462,unset,Drafting by its measured speed where the answer is (SAGUARO_IK2_DRAFT_GATE=0: without): deep in a long context a,TUNING
+SAGUARO_IK2_DRAFT_GPU,serve/families/ik2.py:320;src/ik2/ik2_main.cu:14474,unset,"(SAGUARO_IK2_DRAFT_GPU=N: the drafter on GPU N, in the two-GPU split with the target's head as planar Q8 - the drafter's VRAM is then N's, the expert tier of GPU 0 keeps it; see DraftRemote)",TUNING
 SAGUARO_IK2_DRAFT_GRAPH,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:1111,unset,(SAGUARO_IK2_DRAFT_GRAPH=0: its launches one by one. A drafter of ~75 short launches a step: queueing them took the,TUNING
 SAGUARO_IK2_DRAFT_HEAD_TILES,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:1184,unset,SAGUARO_IK2_DRAFT_HEAD_TILES=1: Turing too (q8_tile runs there as two m16n8k8; the drafts need no exact sums),TUNING
-SAGUARO_IK2_DRAFT_IDS,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15991,unset,"--drafting auto, not measured on this PC yet: each source that loaded - none, the prompt lookup, the drafter, both - times greedy answers to SAGUARO_IK2_DRAFT_IDS's requests (SAGUARO_IK2_DRAFT_TOKENS each, 128), the fastest kept (within ...",TUNING
-SAGUARO_IK2_DRAFT_KV,serve/families/ik2.py:320;src/ik2/ik2_main.cu:13298;src/ik2/ik2_main.cu:14449,unset,"(the drafter: its context rows in FP16, else in FP8 - SAGUARO_IK2_DRAFT_KV takes one; the load below measures)",TUNING
-SAGUARO_IK2_DRAFT_LEARN,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9578,unset,"decision: ik2_conf_window.hpp, tested on the CPU). The window then ends where the next draft's expected token no longer pays its slot's time at the rate the answer runs at (choose_conf). The start (SAGUARO_IK2_DRAFT_START: 1 the start ...",TUNING
-SAGUARO_IK2_DRAFT_MEASURE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:11561,unset,undocumented,TUNING
-SAGUARO_IK2_DRAFT_POLICY,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:879;src/ik2/ik2_main.cu:9366,unset,"(SAGUARO_IK2_DRAFT_CONF, the int8 fold: the drafter's probability of each draft - conf on the device, conf_h pinned. Only the rule by probability reads them (SAGUARO_IK2_DRAFT_POLICY=prob): off otherwise, the drafts'",TUNING
-SAGUARO_IK2_DRAFT_POS_DECAY,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9370,unset,"The drafter's drafts are kept in runs: a draft whose predecessors were kept is kept far more often than the first one (code: 0.78 the first, 0.8 .. 0.9 each one after), which one acceptance for every position (a geometric window) ...",TUNING
-SAGUARO_IK2_DRAFT_PROBE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9332;src/ik2/metal/ik2_metal_spec.hpp:84,unset,plain tokens before a look,TUNING
-SAGUARO_IK2_DRAFT_PROBE_W,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9333,unset,the look's width,TUNING
+SAGUARO_IK2_DRAFT_IDS,serve/families/ik2.py:320;src/ik2/ik2_main.cu:16008,unset,"--drafting auto, not measured on this PC yet: each source that loaded - none, the prompt lookup, the drafter, both - times greedy answers to SAGUARO_IK2_DRAFT_IDS's requests (SAGUARO_IK2_DRAFT_TOKENS each, 128), the fastest kept (within ...",TUNING
+SAGUARO_IK2_DRAFT_KV,serve/families/ik2.py:320;src/ik2/ik2_main.cu:13315;src/ik2/ik2_main.cu:14466,unset,"(the drafter: its context rows in FP16, else in FP8 - SAGUARO_IK2_DRAFT_KV takes one; the load below measures)",TUNING
+SAGUARO_IK2_DRAFT_LEARN,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9595,unset,"decision: ik2_conf_window.hpp, tested on the CPU). The window then ends where the next draft's expected token no longer pays its slot's time at the rate the answer runs at (choose_conf). The start (SAGUARO_IK2_DRAFT_START: 1 the start ...",TUNING
+SAGUARO_IK2_DRAFT_MEASURE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:11578,unset,undocumented,TUNING
+SAGUARO_IK2_DRAFT_POLICY,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:879;src/ik2/ik2_main.cu:9383,unset,"(SAGUARO_IK2_DRAFT_CONF, the int8 fold: the drafter's probability of each draft - conf on the device, conf_h pinned. Only the rule by probability reads them (SAGUARO_IK2_DRAFT_POLICY=prob): off otherwise, the drafts'",TUNING
+SAGUARO_IK2_DRAFT_POS_DECAY,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9387,unset,"The drafter's drafts are kept in runs: a draft whose predecessors were kept is kept far more often than the first one (code: 0.78 the first, 0.8 .. 0.9 each one after), which one acceptance for every position (a geometric window) ...",TUNING
+SAGUARO_IK2_DRAFT_PROBE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9349;src/ik2/metal/ik2_metal_spec.hpp:84,unset,plain tokens before a look,TUNING
+SAGUARO_IK2_DRAFT_PROBE_W,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9350,unset,the look's width,TUNING
 SAGUARO_IK2_DRAFT_Q8COLS,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:610,unset,"ifdef MAYA_USE_HIP // (AMD: q8_tile's instruction is a stand-in there - a kernel of AMD's own, SAGUARO_IK2_DRAFT_Q8COLS=0: off)",TUNING
-SAGUARO_IK2_DRAFT_REST,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9633,unset,"(the drafter's step is not free - on a PC bound by its memory bus a quarter of a token - so after drafts while the recent drafts lose time on balance it rests after one that lost: 1, 2, 4 .. plain tokens, SAGUARO_IK2_DRAFT_REST the most ...",TUNING
+SAGUARO_IK2_DRAFT_REST,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9650,unset,"(the drafter's step is not free - on a PC bound by its memory bus a quarter of a token - so after drafts while the recent drafts lose time on balance it rests after one that lost: 1, 2, 4 .. plain tokens, SAGUARO_IK2_DRAFT_REST the most ...",TUNING
 SAGUARO_IK2_DRAFT_SHORTLIST,serve/families/ik2.py:320;src/ik2/ik2_draft.cu:894,unset,"(SAGUARO_IK2_DRAFT_CONF, the int8 fold: the drafter's probability of each draft - conf on the device, conf_h pinned. Only the rule by probability reads them (SAGUARO_IK2_DRAFT_POLICY=prob): off otherwise, the drafts'",TUNING
-SAGUARO_IK2_DRAFT_SNAP,serve/families/ik2.py:320;src/ik2/ik2_main.cu:12342,unset,"SAGUARO_IK2_DRAFT_SNAP: a drafter's windowed rings may hold rows of a dropped continuation, so a drafter's run keeps",TUNING
-SAGUARO_IK2_DRAFT_SNAP_RINGS,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15559,unset,SAGUARO_IK2_DRAFT_SNAP_RINGS=1 (with DRAFT_SNAP): a snapshot keeps the drafter's rings too - a turn read from a,TUNING
+SAGUARO_IK2_DRAFT_SNAP,serve/families/ik2.py:320;src/ik2/ik2_main.cu:12359,unset,"SAGUARO_IK2_DRAFT_SNAP: a drafter's windowed rings may hold rows of a dropped continuation, so a drafter's run keeps",TUNING
+SAGUARO_IK2_DRAFT_SNAP_RINGS,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15576,unset,SAGUARO_IK2_DRAFT_SNAP_RINGS=1 (with DRAFT_SNAP): a snapshot keeps the drafter's rings too - a turn read from a,TUNING
 SAGUARO_IK2_DRAFT_SOURCES,src/ik2/metal/ik2_metal_spec.hpp:161,unset,(benchmarks: one source alone),TUNING
-SAGUARO_IK2_DRAFT_START,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9577,unset,"decision: ik2_conf_window.hpp, tested on the CPU). The window then ends where the next draft's expected token no longer pays its slot's time at the rate the answer runs at (choose_conf). The start (SAGUARO_IK2_DRAFT_START: 1 the start ...",TUNING
-SAGUARO_IK2_DRAFT_TIE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:16004,unset,"--drafting auto, not measured on this PC yet: each source that loaded - none, the prompt lookup, the drafter, both - times greedy answers to SAGUARO_IK2_DRAFT_IDS's requests (SAGUARO_IK2_DRAFT_TOKENS each, 128), the fastest kept (within ...",TUNING
+SAGUARO_IK2_DRAFT_START,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9594,unset,"decision: ik2_conf_window.hpp, tested on the CPU). The window then ends where the next draft's expected token no longer pays its slot's time at the rate the answer runs at (choose_conf). The start (SAGUARO_IK2_DRAFT_START: 1 the start ...",TUNING
+SAGUARO_IK2_DRAFT_TIE,serve/families/ik2.py:320;src/ik2/ik2_main.cu:16021,unset,"--drafting auto, not measured on this PC yet: each source that loaded - none, the prompt lookup, the drafter, both - times greedy answers to SAGUARO_IK2_DRAFT_IDS's requests (SAGUARO_IK2_DRAFT_TOKENS each, 128), the fastest kept (within ...",TUNING
 SAGUARO_IK2_DRAFT_TILES,src/ik2/metal/mtl_ops.hpp:421,unset,undocumented,TUNING
-SAGUARO_IK2_DRAFT_TOKENS,serve/families/ik2.py:320;src/ik2/ik2_main.cu:16003,unset,"--drafting auto, not measured on this PC yet: each source that loaded - none, the prompt lookup, the drafter, both - times greedy answers to SAGUARO_IK2_DRAFT_IDS's requests (SAGUARO_IK2_DRAFT_TOKENS each, 128), the fastest kept (within ...",TUNING
-SAGUARO_IK2_DRAFT_TRUST,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9656,unset,"(SAGUARO_IK2_DRAFT_TRUST=1, off by default: the drafting judged by what the answer really ran at - every step, the drafter's steps that gave no window included - against plain tokens: over a stretch of kTrustN tokens and over the request's ...",TUNING
-SAGUARO_IK2_DRAFT_WIDTH,serve/families/ik2.py:320;src/ik2/ik2_main.cu:16042;src/ik2/ik2_main.cu:16998;src/ik2/ik2_main.cu:17984;src/ik2/ik2_main.cu:18036;src/ik2/metal/ik2_metal_spec.hpp:83,unset,"speculative decoding (--draft, the resident path): the controller decides each step; SAGUARO_IK2_DRAFT_WIDTH the widest window, SAGUARO_IK2_DRAFT_ADAPT=0 always that wide",TUNING
+SAGUARO_IK2_DRAFT_TOKENS,serve/families/ik2.py:320;src/ik2/ik2_main.cu:16020,unset,"--drafting auto, not measured on this PC yet: each source that loaded - none, the prompt lookup, the drafter, both - times greedy answers to SAGUARO_IK2_DRAFT_IDS's requests (SAGUARO_IK2_DRAFT_TOKENS each, 128), the fastest kept (within ...",TUNING
+SAGUARO_IK2_DRAFT_TRUST,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9673,unset,"(SAGUARO_IK2_DRAFT_TRUST=1, off by default: the drafting judged by what the answer really ran at - every step, the drafter's steps that gave no window included - against plain tokens: over a stretch of kTrustN tokens and over the request's ...",TUNING
+SAGUARO_IK2_DRAFT_WIDTH,serve/families/ik2.py:320;src/ik2/ik2_main.cu:16059;src/ik2/ik2_main.cu:17015;src/ik2/ik2_main.cu:18001;src/ik2/ik2_main.cu:18053;src/ik2/metal/ik2_metal_spec.hpp:83,unset,"speculative decoding (--draft, the resident path): the controller decides each step; SAGUARO_IK2_DRAFT_WIDTH the widest window, SAGUARO_IK2_DRAFT_ADAPT=0 always that wide",TUNING
 SAGUARO_IK2_DRIVE_SLOTS,models/ik2/ik2_spec.hpp:66,0,"The drive's read cache: whole slots of the largest expert's size (SAGUARO_IK2_DRIVE_SLOTS of them, 8 by default).",TUNING
-SAGUARO_IK2_EP,src/ik2/ik2_main.cu:11722;src/ik2/ik2_main.cu:12518;src/ik2/ik2_main.cu:12538;src/ik2/ik2_main.cu:12667;src/ik2/ik2_main.cu:12716,unset,"--gpus 2: the split (TwoGpu) - the engine runs as on one GPU (GPU 0), GPU 1 added to the token path at load; SAGUARO_IK2_EP=1 / SAGUARO_IK2_TP=1: the older two-GPU modes on the cache path instead (SAGUARO_IK2_UNSUPPORTED)",TUNING
-SAGUARO_IK2_EP_SPLIT,src/ik2/ik2_main.cu:12668,unset,undocumented,TUNING
-SAGUARO_IK2_EVENTS,src/ik2/ik2_main.cu:12778,unset,undocumented,TUNING
-SAGUARO_IK2_EXPERT_MMA,src/ik2/ik2_main.cu:5606;src/ik2/ik2_main.cu:5608;src/ik2/ik2_main.cu:6321;src/ik2/ik2_main.cu:6323;src/ik2/ik2_main.cu:8572;src/ik2/ik2_main.cu:8574;src/ik2/ik2_main.cu:8927;src/ik2/ik2_main.cu:8929;src/ik2/ik2_main.cu:10169;src/ik2/ik2_main.cu:10171,unset,"g_pfetch (two_setup, the peers' experts placed): each peer's staging and lists, every GPU's fetch time measured with all of them copying at once (the bus, host memory and the sockets between as this PC has them), and each layer's experts ...",TUNING
+SAGUARO_IK2_EP,src/ik2/ik2_main.cu:11739;src/ik2/ik2_main.cu:12535;src/ik2/ik2_main.cu:12555;src/ik2/ik2_main.cu:12684;src/ik2/ik2_main.cu:12733,unset,"--gpus 2: the split (TwoGpu) - the engine runs as on one GPU (GPU 0), GPU 1 added to the token path at load; SAGUARO_IK2_EP=1 / SAGUARO_IK2_TP=1: the older two-GPU modes on the cache path instead (SAGUARO_IK2_UNSUPPORTED)",TUNING
+SAGUARO_IK2_EP_SPLIT,src/ik2/ik2_main.cu:12685,unset,undocumented,TUNING
+SAGUARO_IK2_EVENTS,src/ik2/ik2_main.cu:12795,unset,undocumented,TUNING
+SAGUARO_IK2_EXPERT_MMA,src/ik2/ik2_main.cu:5623;src/ik2/ik2_main.cu:5625;src/ik2/ik2_main.cu:6338;src/ik2/ik2_main.cu:6340;src/ik2/ik2_main.cu:8589;src/ik2/ik2_main.cu:8591;src/ik2/ik2_main.cu:8944;src/ik2/ik2_main.cu:8946;src/ik2/ik2_main.cu:10186;src/ik2/ik2_main.cu:10188,unset,"g_pfetch (two_setup, the peers' experts placed): each peer's staging and lists, every GPU's fetch time measured with all of them copying at once (the bus, host memory and the sockets between as this PC has them), and each layer's experts ...",TUNING
 SAGUARO_IK2_EXPERT_MMA_SPLIT,src/ik2/ik2_kernels.cu:8923,unset,undocumented,TUNING
 SAGUARO_IK2_EXPERT_MMA_SPLIT_DOWN,src/ik2/ik2_kernels.cu:8924,unset,undocumented,TUNING
-SAGUARO_IK2_FAST,src/ik2/ik2_main.cu:12525;src/ik2/ik2_main.cu:13071;src/ik2/ik2_main.cu:13119,unset,undocumented,TUNING
-SAGUARO_IK2_FLASH,src/ik2/ik2_main.cu:12466,unset,undocumented,TUNING
+SAGUARO_IK2_FAST,src/ik2/ik2_main.cu:12542;src/ik2/ik2_main.cu:13088;src/ik2/ik2_main.cu:13136,unset,undocumented,TUNING
+SAGUARO_IK2_FLASH,src/ik2/ik2_main.cu:12483,unset,undocumented,TUNING
 SAGUARO_IK2_FLASH_TURING,src/ik2/ik2_kernels.cu:8159,unset,(upstream PR #1233's Turing layouts; our own sm_75 one-tile form stays the default),TUNING
 SAGUARO_IK2_FLASH_TV,src/ik2/ik2_kernels.cu:8160,unset,(TV: 32-key tiles; =0: the 64-key one),TUNING
-SAGUARO_IK2_FORCE,src/ik2/ik2_main.cu:17946;src/ik2/ik2_main.cu:17947,unset,"SAGUARO_IK2_FORCE=FILE (comma-separated ids): the tokens fed are these instead of the model's own picks, and how often",TUNING
+SAGUARO_IK2_FORCE,src/ik2/ik2_main.cu:17963;src/ik2/ik2_main.cu:17964,unset,"SAGUARO_IK2_FORCE=FILE (comma-separated ids): the tokens fed are these instead of the model's own picks, and how often",TUNING
 SAGUARO_IK2_GATE_TOKS,src/ik2/ik2_kernels.cu:8534,unset,undocumented,TUNING
-SAGUARO_IK2_GHOST_MULT,src/ik2/ik2_main.cu:15249,unset,undocumented,TUNING
-SAGUARO_IK2_GRAPH,src/ik2/ik2_main.cu:12820,unset,Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB card)? Then they all stay there: the dense weights are kept as the GGUF's blocks unless SAGUARO_IK2_DENSE says otherwise ...,TUNING
-SAGUARO_IK2_GROUP,src/ik2/ik2_main.cu:12471;src/ik2/ik2_main.cu:12472;src/ik2/ik2_main.cu:12473,unset,undocumented,TUNING
-SAGUARO_IK2_GRP,src/ik2/ik2_main.cu:12478;src/ik2/ik2_main.cu:12480;src/ik2/ik2_main.cu:12854,unset,"(the grouped batch prefill experts: measured faster on an RTX 3070 by PR #1118, 2.8x / 3.5x slower prompt reads on a Tesla T4 / an RX 9070 XT - on by default from sm_80 on NVIDIA only, below; SAGUARO_IK2_GRP=0/1 decides)",TUNING
-SAGUARO_IK2_HEADROOM_MB,src/ik2/ik2_main.cu:6922,unset (off),for tests (giving the memory back to other programs is not proven yet): `N` = MiB of the card's memory always left free; what is free above N at a request's first token goes to a block of its own that holds more experts (through prompts ...,TUNING
-SAGUARO_IK2_HFETCH,src/ik2/ik2_main.cu:4402,"on by default on Intel GPUs on Windows (the offload path, one GPU, mode A); off on Intel GPUs on Linux; not a setting ...","`0`: off (the copy kernel, as before); `1`: on, on Linux too. Intel GPUs: a token's experts that are fetched from RAM are copied by the host while the experts the card already holds run, the fetched ones right after - the same answers. ...",TUNING
-SAGUARO_IK2_HOST,serve/families/ik2.py:23;src/ik2/ik2_main.cu:12361,unset,SAGUARO_IK2_HOST=mmap / pinned: where the experts' host copy lies. 0 and 1 are the server's word under the same,TUNING
-SAGUARO_IK2_HOST_DRIVE,models/ik2/ik2_spec.hpp:49;src/ik2/ik2_main.cu:13132,unset,"(ik2-drive: SAGUARO_IK2_HOST_DRIVE, OFF until measured - the family and the engine read it alike: the experts the",TUNING
-SAGUARO_IK2_HOST_GIVE,models/ik2/ik2_spec.hpp:59;src/ik2/ik2_main.cu:13181,unset,"(ik2-room-144: SAGUARO_IK2_HOST_GIVE, on by default since 078611112f - the engine reads it at its load (ik2_main.cu:13263, =0 the only off) and sizes the offload cache with the state at the load's cells. The family reads it the same way ...",TUNING
-SAGUARO_IK2_HOST_JOIN,src/ik2/ik2_main.cu:13192,unset,"endif ifdef SAGUARO_IK2_HOSTED (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE, hosted only - the offload tier's pools stand on reclaimable",TUNING
-SAGUARO_IK2_HOST_STAGE,src/ik2/ik2_main.cu:6283,unset,undocumented,TUNING
-SAGUARO_IK2_HOT,src/ik2/ik2_main.cu:12217,unset,undocumented,TUNING
-SAGUARO_IK2_HOT_FILE,src/ik2/ik2_main.cu:12265,unset,undocumented,KEEP-SETTING
-SAGUARO_IK2_HOT_HORIZON,src/ik2/ik2_main.cu:12261,unset,undocumented,TUNING
-SAGUARO_IK2_HOT_LOG,src/ik2/ik2_main.cu:12264,unset,undocumented,DEBUG
-SAGUARO_IK2_HOT_MIN_MS,src/ik2/ik2_main.cu:12263,unset,undocumented,TUNING
-SAGUARO_IK2_HOT_POOL,src/ik2/ik2_main.cu:12227,`0`,"`1` with `SAGUARO_IK2_HOT=1` (one GPU, the bus-fetch decode mode): the learned placement deals a slot size's places over all its layers (a looped layer's expert counts every visit; `SAGUARO_IK2_HOT_PRIOR` tokens, 2048, of an even prior) ...",TUNING
-SAGUARO_IK2_HOT_PRIOR,src/ik2/ik2_main.cu:11924,unset,"(the bus-fetch decode mode on one GPU: the GPU fetches every miss itself, so a miss costs its bytes whichever layer it is in - a slot size's places go to the most picked experts of all its layers, a looped layer's expert counting its picks ...",TUNING
-SAGUARO_IK2_HOT_SWAPS,src/ik2/ik2_main.cu:12262,unset,undocumented,TUNING
+SAGUARO_IK2_GHOST_MULT,src/ik2/ik2_main.cu:15266,unset,undocumented,TUNING
+SAGUARO_IK2_GRAPH,src/ik2/ik2_main.cu:12837,unset,Do the experts all fit in VRAM beside the dense weights and the K / V cache (Inkling-2-Mini's 14.7 GiB on a 24 GB card)? Then they all stay there: the dense weights are kept as the GGUF's blocks unless SAGUARO_IK2_DENSE says otherwise ...,TUNING
+SAGUARO_IK2_GROUP,src/ik2/ik2_main.cu:12488;src/ik2/ik2_main.cu:12489;src/ik2/ik2_main.cu:12490,unset,undocumented,TUNING
+SAGUARO_IK2_GRP,src/ik2/ik2_main.cu:12495;src/ik2/ik2_main.cu:12497;src/ik2/ik2_main.cu:12871,unset,"(the grouped batch prefill experts: measured faster on an RTX 3070 by PR #1118, 2.8x / 3.5x slower prompt reads on a Tesla T4 / an RX 9070 XT - on by default from sm_80 on NVIDIA only, below; SAGUARO_IK2_GRP=0/1 decides)",TUNING
+SAGUARO_IK2_HEADROOM_MB,src/ik2/ik2_main.cu:6939,unset (off),for tests (giving the memory back to other programs is not proven yet): `N` = MiB of the card's memory always left free; what is free above N at a request's first token goes to a block of its own that holds more experts (through prompts ...,TUNING
+SAGUARO_IK2_HFETCH,src/ik2/ik2_main.cu:4419,"on by default on Intel GPUs on Windows (the offload path, one GPU, mode A); off on Intel GPUs on Linux; not a setting ...","`0`: off (the copy kernel, as before); `1`: on, on Linux too. Intel GPUs: a token's experts that are fetched from RAM are copied by the host while the experts the card already holds run, the fetched ones right after - the same answers. ...",TUNING
+SAGUARO_IK2_HOST,serve/families/ik2.py:23;src/ik2/ik2_main.cu:12378,unset,SAGUARO_IK2_HOST=mmap / pinned: where the experts' host copy lies. 0 and 1 are the server's word under the same,TUNING
+SAGUARO_IK2_HOST_DRIVE,models/ik2/ik2_spec.hpp:49;src/ik2/ik2_main.cu:13149,unset,"(ik2-drive: SAGUARO_IK2_HOST_DRIVE, OFF until measured - the family and the engine read it alike: the experts the",TUNING
+SAGUARO_IK2_HOST_GIVE,models/ik2/ik2_spec.hpp:59;src/ik2/ik2_main.cu:13198,unset,"(ik2-room-144: SAGUARO_IK2_HOST_GIVE, on by default since 078611112f - the engine reads it at its load (ik2_main.cu:13263, =0 the only off) and sizes the offload cache with the state at the load's cells. The family reads it the same way ...",TUNING
+SAGUARO_IK2_HOST_JOIN,src/ik2/ik2_main.cu:13209,unset,"endif ifdef SAGUARO_IK2_HOSTED (ik2-give, unit 3: SAGUARO_IK2_HOST_GIVE, hosted only - the offload tier's pools stand on reclaimable",TUNING
+SAGUARO_IK2_HOST_STAGE,src/ik2/ik2_main.cu:6300,unset,undocumented,TUNING
+SAGUARO_IK2_HOT,src/ik2/ik2_main.cu:12234,unset,undocumented,TUNING
+SAGUARO_IK2_HOT_FILE,src/ik2/ik2_main.cu:12282,unset,undocumented,KEEP-SETTING
+SAGUARO_IK2_HOT_HORIZON,src/ik2/ik2_main.cu:12278,unset,undocumented,TUNING
+SAGUARO_IK2_HOT_LOG,src/ik2/ik2_main.cu:12281,unset,undocumented,DEBUG
+SAGUARO_IK2_HOT_MIN_MS,src/ik2/ik2_main.cu:12280,unset,undocumented,TUNING
+SAGUARO_IK2_HOT_POOL,src/ik2/ik2_main.cu:12244,`0`,"`1` with `SAGUARO_IK2_HOT=1` (one GPU, the bus-fetch decode mode): the learned placement deals a slot size's places over all its layers (a looped layer's expert counts every visit; `SAGUARO_IK2_HOT_PRIOR` tokens, 2048, of an even prior) ...",TUNING
+SAGUARO_IK2_HOT_PRIOR,src/ik2/ik2_main.cu:11941,unset,"(the bus-fetch decode mode on one GPU: the GPU fetches every miss itself, so a miss costs its bytes whichever layer it is in - a slot size's places go to the most picked experts of all its layers, a looped layer's expert counting its picks ...",TUNING
+SAGUARO_IK2_HOT_SWAPS,src/ik2/ik2_main.cu:12279,unset,undocumented,TUNING
 SAGUARO_IK2_IQ_FAST,src/ik2/ik2_kernels.cu:8856,unset,if !defined(MAYA_USE_HIP) the IQ experts' one-token kernels (experts_iq_gu_kernel / experts_iq_down_kernel: the generic kernels' bits) where they fit; SAGUARO_IK2_IQ_FAST=0: the generic row dots,TUNING
-SAGUARO_IK2_KEEP,src/ik2/ik2_main.cu:15670,unset,undocumented,TUNING
-SAGUARO_IK2_KEEP_EST,src/ik2/ik2_main.cu:15321,-1,"`0`: the decode mode's estimate as before. On: the bus-fetch side counts only the misses the recent experts and the lent rows leave - this PC's own measured share (kept in the calibration file + `.keep` after a bus-fetch run), two thirds ...",TUNING
-SAGUARO_IK2_KEEP_GB,src/ik2/ik2_main.cu:15671,unset,undocumented,TUNING
-SAGUARO_IK2_KEEP_READ,serve/test_priority.py:1682;src/ik2/ik2_main.cu:12354,unset,"keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line where its keep stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) and on the --parallel line with its read keep on (SAGUARO_IK2_KEEP_READ ...",TUNING
-SAGUARO_IK2_KV,models/ik2/ik2_spec.hpp:157;saguaro.py:17449;serve/families/ik2.py:196;serve/models.py:467;serve/models.py:528;serve/models.py:807;src/ik2/ik2_main.cu:12483;src/ik2/ik2_main.cu:12484;src/ik2/ik2_main.cu:18917;src/ik2/metal/ik2_metal_engine.hpp:478,f16,Inkling 2's KV cache format: `f16` or `fp8` (half the cache; a few top-1 tokens can differ) - see [INKLING2.md](INKLING2.md),TUNING
-SAGUARO_IK2_KV_START,serve/families/ik2.py:320;src/ik2/ik2_main.cu:12454,unset,undocumented,TUNING
-SAGUARO_IK2_KV_STREAM,src/ik2/ik2_main.cu:12490,unset,undocumented,TUNING
-SAGUARO_IK2_KV_VRAM_MB,src/ik2/ik2_main.cu:12491,unset,undocumented,TUNING
-SAGUARO_IK2_LANE,src/ik2/ik2_main.cu:4211;src/ik2/ik2_main.cu:4219;src/ik2/ik2_main.cu:15286,unset,"Lane parity on the split (with --gpus 2 or more): every GPU's rows in ik2_exact.h's sums (the exact kernels, also for the experts the other GPUs hold), GPU 0's share of the misses fetched or on the CPU lane as on one GPU - the answers of ...",TUNING
+SAGUARO_IK2_KEEP,src/ik2/ik2_main.cu:15687,unset,undocumented,TUNING
+SAGUARO_IK2_KEEP_EST,src/ik2/ik2_main.cu:15338,-1,"`0`: the decode mode's estimate as before. On: the bus-fetch side counts only the misses the recent experts and the lent rows leave - this PC's own measured share (kept in the calibration file + `.keep` after a bus-fetch run), two thirds ...",TUNING
+SAGUARO_IK2_KEEP_GB,src/ik2/ik2_main.cu:15688,unset,undocumented,TUNING
+SAGUARO_IK2_KEEP_READ,serve/test_priority.py:1682;src/ik2/ik2_main.cu:12371,unset,"keepread on both READY shapes / their one, and saguaro-ik2 says it on the SOLO line where its keep stands (keep_n > 0, and with a drafter SAGUARO_IK2_DRAFT_SNAP) and on the --parallel line with its read keep on (SAGUARO_IK2_KEEP_READ ...",TUNING
+SAGUARO_IK2_KV,models/ik2/ik2_spec.hpp:157;saguaro.py:17449;serve/families/ik2.py:196;serve/models.py:467;serve/models.py:528;serve/models.py:807;src/ik2/ik2_main.cu:12500;src/ik2/ik2_main.cu:12501;src/ik2/ik2_main.cu:18934;src/ik2/metal/ik2_metal_engine.hpp:478,f16,Inkling 2's KV cache format: `f16` or `fp8` (half the cache; a few top-1 tokens can differ) - see [INKLING2.md](INKLING2.md),TUNING
+SAGUARO_IK2_KV_START,serve/families/ik2.py:320;src/ik2/ik2_main.cu:12471,unset,undocumented,TUNING
+SAGUARO_IK2_KV_STREAM,src/ik2/ik2_main.cu:12507,unset,undocumented,TUNING
+SAGUARO_IK2_KV_VRAM_MB,src/ik2/ik2_main.cu:12508,unset,undocumented,TUNING
+SAGUARO_IK2_LANE,src/ik2/ik2_main.cu:4228;src/ik2/ik2_main.cu:4236;src/ik2/ik2_main.cu:15303,unset,"Lane parity on the split (with --gpus 2 or more): every GPU's rows in ik2_exact.h's sums (the exact kernels, also for the experts the other GPUs hold), GPU 0's share of the misses fetched or on the CPU lane as on one GPU - the answers of ...",TUNING
 SAGUARO_IK2_LANE_LOG,src/ik2/ik2_lane.cpp:772,unset,undocumented,DEBUG
-SAGUARO_IK2_LANE_NUMA,src/ik2/ik2_lane.cpp:643;src/ik2/ik2_main.cu:7270,unset,the lane's NUMA placement (ik2::lane::place): every model whose experts the lane has rows for (SAGUARO_IK2_LANE_NUMA=0: none). It runs only where the PC has two or more nodes with CPUs; NVFP4's rows are bound,TUNING
-SAGUARO_IK2_LANE_ROWS,src/ik2/ik2_cpu.cpp:50;src/ik2/ik2_main.cu:7279,1,"tests: the CPU lane's rows in a form below the CPU's best (`avx2`, `scalar`) - the same answers, the speed of a CPU without the better form; its own calibration",TUNING
-SAGUARO_IK2_LANE_THREADS,src/ik2/ik2_main.cu:15307;src/ik2/ik2_main.cu:15323,unset,"(ik2-lane-145: the host's lane - the experts-in-RAM load (g_off_dynamic) initialises the lane too, off by default until a card run shows the gain: SAGUARO_IK2_LANE naming it (any value but 0) asks for it, and on",TUNING
-SAGUARO_IK2_LANE_TUNE,src/ik2/ik2_main.cu:7381;src/ik2/ik2_main.cu:7393,"on (lane parity, the lane's size left to the engine)","the CPU lane's size chosen while it decodes: the lane is made at its largest (every logical CPU of the process but one, left to the thread that waits for the GPU) with the threads past the size in use asleep, and a trial measures the ...",TUNING
-SAGUARO_IK2_LANE_TUNE_LOG,src/ik2/ik2_main.cu:7405,unset,undocumented,DEBUG
-SAGUARO_IK2_LEND,src/ik2/ik2_main.cu:6717,unset,undocumented,TUNING
-SAGUARO_IK2_LEND_LOG,src/ik2/ik2_main.cu:6804;src/ik2/ik2_main.cu:6864,unset,undocumented,DEBUG
-SAGUARO_IK2_LEND_ROOM,src/ik2/ik2_main.cu:6718,unset,undocumented,TUNING
-SAGUARO_IK2_LEND_WAIT,src/ik2/ik2_main.cu:17882,unset,(tests: the steady speed),TUNING
-SAGUARO_IK2_LOGITS_OUT,src/ik2/ik2_main.cu:17955,unset,SAGUARO_IK2_LOGITS_OUT=FILE: every generated token's logits [n_vocab] F32 appended there (with SAGUARO_IK2_FORCE: two builds',TUNING
-SAGUARO_IK2_LOOKUP,serve/families/ik2.py:320;src/ik2/ik2_main.cu:12460,unset,undocumented,TUNING
-SAGUARO_IK2_LOOKUP_MATCH,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9492,unset,"SAGUARO_IK2_LOOKUP_MATCH=1: the lookup judged by the match behind its proposal - its acceptance kept per match length (3-4, 5-7, 8-15, 16+ tokens; long matches are copies: a high prior), its windows' cost by the verify alone (cv: a drafter ...",TUNING
-SAGUARO_IK2_LOOKUP_WIDTH,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9493,unset,"SAGUARO_IK2_LOOKUP_MATCH=1: the lookup judged by the match behind its proposal - its acceptance kept per match length (3-4, 5-7, 8-15, 16+ tokens; long matches are copies: a high prior), its windows' cost by the verify alone (cv: a drafter ...",TUNING
-SAGUARO_IK2_LT_STORE,src/ik2/ik2_main.cu:12546,unset,undocumented,TUNING
-SAGUARO_IK2_MARGIN,src/ik2/ik2_main.cu:18038,unset,undocumented,TUNING
-SAGUARO_IK2_MAX_FREQ,src/ik2/ik2_main.cu:15248,unset,undocumented,TUNING
+SAGUARO_IK2_LANE_NUMA,src/ik2/ik2_lane.cpp:643;src/ik2/ik2_main.cu:7287,unset,the lane's NUMA placement (ik2::lane::place): every model whose experts the lane has rows for (SAGUARO_IK2_LANE_NUMA=0: none). It runs only where the PC has two or more nodes with CPUs; NVFP4's rows are bound,TUNING
+SAGUARO_IK2_LANE_ROWS,src/ik2/ik2_cpu.cpp:50;src/ik2/ik2_main.cu:7296,1,"tests: the CPU lane's rows in a form below the CPU's best (`avx2`, `scalar`) - the same answers, the speed of a CPU without the better form; its own calibration",TUNING
+SAGUARO_IK2_LANE_THREADS,src/ik2/ik2_main.cu:15324;src/ik2/ik2_main.cu:15340,unset,"(ik2-lane-145: the host's lane - the experts-in-RAM load (g_off_dynamic) initialises the lane too, off by default until a card run shows the gain: SAGUARO_IK2_LANE naming it (any value but 0) asks for it, and on",TUNING
+SAGUARO_IK2_LANE_TUNE,src/ik2/ik2_main.cu:7398;src/ik2/ik2_main.cu:7410,"on (lane parity, the lane's size left to the engine)","the CPU lane's size chosen while it decodes: the lane is made at its largest (every logical CPU of the process but one, left to the thread that waits for the GPU) with the threads past the size in use asleep, and a trial measures the ...",TUNING
+SAGUARO_IK2_LANE_TUNE_LOG,src/ik2/ik2_main.cu:7422,unset,undocumented,DEBUG
+SAGUARO_IK2_LEND,src/ik2/ik2_main.cu:6734,unset,undocumented,TUNING
+SAGUARO_IK2_LEND_LOG,src/ik2/ik2_main.cu:6821;src/ik2/ik2_main.cu:6881,unset,undocumented,DEBUG
+SAGUARO_IK2_LEND_ROOM,src/ik2/ik2_main.cu:6735,unset,undocumented,TUNING
+SAGUARO_IK2_LEND_WAIT,src/ik2/ik2_main.cu:17899,unset,(tests: the steady speed),TUNING
+SAGUARO_IK2_LOGITS_OUT,src/ik2/ik2_main.cu:17972,unset,SAGUARO_IK2_LOGITS_OUT=FILE: every generated token's logits [n_vocab] F32 appended there (with SAGUARO_IK2_FORCE: two builds',TUNING
+SAGUARO_IK2_LOOKUP,serve/families/ik2.py:320;src/ik2/ik2_main.cu:12477,unset,undocumented,TUNING
+SAGUARO_IK2_LOOKUP_MATCH,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9509,unset,"SAGUARO_IK2_LOOKUP_MATCH=1: the lookup judged by the match behind its proposal - its acceptance kept per match length (3-4, 5-7, 8-15, 16+ tokens; long matches are copies: a high prior), its windows' cost by the verify alone (cv: a drafter ...",TUNING
+SAGUARO_IK2_LOOKUP_WIDTH,serve/families/ik2.py:320;src/ik2/ik2_main.cu:9510,unset,"SAGUARO_IK2_LOOKUP_MATCH=1: the lookup judged by the match behind its proposal - its acceptance kept per match length (3-4, 5-7, 8-15, 16+ tokens; long matches are copies: a high prior), its windows' cost by the verify alone (cv: a drafter ...",TUNING
+SAGUARO_IK2_LT_STORE,src/ik2/ik2_main.cu:12563,unset,undocumented,TUNING
+SAGUARO_IK2_MARGIN,src/ik2/ik2_main.cu:18055,unset,undocumented,TUNING
+SAGUARO_IK2_MAX_FREQ,src/ik2/ik2_main.cu:15265,unset,undocumented,TUNING
 SAGUARO_IK2_METAL_FEW_ROWS,src/ik2/metal/mtl_ops.hpp:420,unset,(SAGUARO_IK2_METAL_FEW_ROWS=1: a window's dense rows read once for its tokens - not the one-token sums' bits),TUNING
 SAGUARO_IK2_METAL_KERNELS,src/ik2/metal/mtl_ops.hpp:68,unset,"where kernels/ik2.metal is: SAGUARO_IK2_METAL_KERNELS, <exe dir>/metal/ik2.metal (an install), the source tree",TUNING
 SAGUARO_IK2_METAL_NO_TILES,src/ik2/metal/mtl_ops.hpp:46,unset,undocumented,TUNING
@@ -1502,17 +1502,17 @@ SAGUARO_IK2_METAL_PROF,src/ik2/metal/mtl_ops.hpp:435,unset,(SAGUARO_IK2_METAL_FE
 SAGUARO_IK2_METAL_ROWS1,src/ik2/metal/mtl_ops.hpp:418,unset,undocumented,TUNING
 SAGUARO_IK2_METAL_SERIAL,src/ik2/metal/mtl_ops.hpp:422,unset,(debug: every dispatch in order),TUNING
 SAGUARO_IK2_MODEL,tools/ik2/t4_check.py:28,unset,undocumented,DEBUG
-SAGUARO_IK2_MV,src/ik2/ik2_main.cu:12470,unset,undocumented,TUNING
-SAGUARO_IK2_NUMA,src/ik2/ik2_main.cu:14036,unset,"if defined(__linux__) (the offload path on a PC of several NUMA nodes: the pinned experts spread over all of them, page by page, so the CPU lane's threads on every node stream them at the sum of the nodes' bandwidth - Jupiter's two Xeons: ...",TUNING
-SAGUARO_IK2_OFF,src/ik2/ik2_main.cu:12518;src/ik2/ik2_main.cu:12996;src/ik2/ik2_main.cu:13059,SAGUARO_IK2_TP,"n_res: the full visits in VRAM for the tokens, the swing visit (the prompts' staging pair) one of them A token reads the WHOLE cache but only the ~8 experts a layer it picks: where the model and the cache do not fit together, the experts ...",TUNING
-SAGUARO_IK2_OFF_DYNAMIC,src/ik2/ik2_main.cu:13149,unset,"(the dynamic GPU cache: the same bits as the fixed tier (KL 0 over 2000 tokens, T4 and RX 9070 XT), faster answers - on by default on one GPU; SAGUARO_IK2_OFF_DYNAMIC=0: the fixed tier, =1 on two GPUs too)",TUNING
-SAGUARO_IK2_OVERLAP,src/ik2/ik2_main.cu:12777,unset,undocumented,TUNING
-SAGUARO_IK2_PA70,src/ik2/ik2_main.cu:12856,unset,undocumented,TUNING
-SAGUARO_IK2_PA70_MIN,src/ik2/ik2_main.cu:12858,unset,undocumented,TUNING
-SAGUARO_IK2_PA70_TURING,src/ik2/ik2_main.cu:12855,unset,undocumented,TUNING
-SAGUARO_IK2_PART,src/ik2/ik2_main.cu:6314,unset,"g_pfetch (two_setup, the peers' experts placed): each peer's staging and lists, every GPU's fetch time measured with all of them copying at once (the bus, host memory and the sockets between as this PC has them), and each layer's experts ...",TUNING
-SAGUARO_IK2_PART_BLOCKS,src/ik2/ik2_main.cu:6370,unset,undocumented,TUNING
-SAGUARO_IK2_PART_WIN,src/ik2/ik2_main.cu:6419,unset,"every GPU's part slots of the pool, the rest of a window's misses whole on GPU 0)",TUNING
+SAGUARO_IK2_MV,src/ik2/ik2_main.cu:12487,unset,undocumented,TUNING
+SAGUARO_IK2_NUMA,src/ik2/ik2_main.cu:14053,unset,"if defined(__linux__) (the offload path on a PC of several NUMA nodes: the pinned experts spread over all of them, page by page, so the CPU lane's threads on every node stream them at the sum of the nodes' bandwidth - Jupiter's two Xeons: ...",TUNING
+SAGUARO_IK2_OFF,src/ik2/ik2_main.cu:12535;src/ik2/ik2_main.cu:13013;src/ik2/ik2_main.cu:13076,SAGUARO_IK2_TP,"n_res: the full visits in VRAM for the tokens, the swing visit (the prompts' staging pair) one of them A token reads the WHOLE cache but only the ~8 experts a layer it picks: where the model and the cache do not fit together, the experts ...",TUNING
+SAGUARO_IK2_OFF_DYNAMIC,src/ik2/ik2_main.cu:13166,unset,"(the dynamic GPU cache: the same bits as the fixed tier (KL 0 over 2000 tokens, T4 and RX 9070 XT), faster answers - on by default on one GPU; SAGUARO_IK2_OFF_DYNAMIC=0: the fixed tier, =1 on two GPUs too)",TUNING
+SAGUARO_IK2_OVERLAP,src/ik2/ik2_main.cu:12794,unset,undocumented,TUNING
+SAGUARO_IK2_PA70,src/ik2/ik2_main.cu:12873,unset,undocumented,TUNING
+SAGUARO_IK2_PA70_MIN,src/ik2/ik2_main.cu:12875,unset,undocumented,TUNING
+SAGUARO_IK2_PA70_TURING,src/ik2/ik2_main.cu:12872,unset,undocumented,TUNING
+SAGUARO_IK2_PART,src/ik2/ik2_main.cu:6331,unset,"g_pfetch (two_setup, the peers' experts placed): each peer's staging and lists, every GPU's fetch time measured with all of them copying at once (the bus, host memory and the sockets between as this PC has them), and each layer's experts ...",TUNING
+SAGUARO_IK2_PART_BLOCKS,src/ik2/ik2_main.cu:6387,unset,undocumented,TUNING
+SAGUARO_IK2_PART_WIN,src/ik2/ik2_main.cu:6436,unset,"every GPU's part slots of the pool, the rest of a window's misses whole on GPU 0)",TUNING
 SAGUARO_IK2_PASCAL_ATTN,src/ik2/ik2_pascal.cu:885;src/ik2/ik2_pascal.cu:893,unset,SAGUARO_IK2_ATTN_ROWS=1: the verify window's rows' attention in one pass (attn_gqa_rows_kernel) - off by default until the card batch has checked it; a real Pascal GPU and the Pascal attention path's switch as attn_on()'s,TUNING
 SAGUARO_IK2_PASCAL_BLOCK,src/ik2/ik2_pascal.cu:906,on (Pascal; nothing on newer cards),"`0`: drafting off on Pascal, as before the verify window's kernels. On a machine of real Pascal GPUs only (Tesla P40 / GTX 10, compute capability 6.x) the engine's verify window runs on its own kernels - each of a group's rows the ...",TUNING
 SAGUARO_IK2_PASCAL_EXPERTS,src/ik2/ik2_pascal.cu:898,unset,undocumented,TUNING
@@ -1520,28 +1520,28 @@ SAGUARO_IK2_PASCAL_PROMPT,src/ik2/ik2_pascal.cu:911,unset,undocumented,TUNING
 SAGUARO_IK2_PASCAL_Q8,src/ik2/ik2_pascal.cu:902,unset,undocumented,TUNING
 SAGUARO_IK2_PASCAL_Q8_EXPERTS,src/ik2/ik2_pascal.cu:864,unset,undocumented,TUNING
 SAGUARO_IK2_PASCAL_Q8_SPLIT,src/ik2/ik2_pascal.cu:859;tests/ik2_pascal_bench.cu:323,unset,undocumented,TUNING
-SAGUARO_IK2_PEER,src/ik2/ik2_main.cu:6284;src/ik2/ik2_main.cu:12729,unset,undocumented,TUNING
-SAGUARO_IK2_PFX,src/ik2/ik2_main.cu:4925;src/ik2/ik2_main.cu:6104,unset,undocumented,TUNING
-SAGUARO_IK2_PFX_LOG,src/ik2/ik2_main.cu:5105;src/ik2/ik2_main.cu:11385,unset,undocumented,DEBUG
-SAGUARO_IK2_PFX_SHORT,src/ik2/ik2_main.cu:10559,unset,(the split: a prompt's pass here - more tokens than a verify window - gives its layers' experts to every GPU as forward_prefill_sup's do (pfx_plan): a short prompt no longer streams the other GPUs' experts and the ones in,TUNING
-SAGUARO_IK2_PFX_STAGE,src/ik2/ik2_main.cu:4932,unset,undocumented,TUNING
-SAGUARO_IK2_PFX_WIN,src/ik2/ik2_main.cu:10481,`0`,"`1`: a prompt of 2 .. 96 tokens runs through the verify windows, 8 tokens a window - a window's rows are the one-token path's to the bit, its dense weights read once for its tokens (the exact window's own check). On a PC bound by its ...",TUNING
-SAGUARO_IK2_PF_GPU1,src/ik2/ik2_main.cu:4680;src/ik2/ik2_main.cu:4927;src/ik2/ik2_main.cu:6106,unset,(that way instead),TUNING
-SAGUARO_IK2_PF_HOST,src/ik2/ik2_main.cu:4634,unset,(GPU 0 <-> GPU 1 directly when the engine's link test passed peer copies between them (NVLink); SAGUARO_IK2_PF_HOST=1: through the host),TUNING
-SAGUARO_IK2_PF_P,src/ik2/ik2_main.cu:3386,unset,"Only the experts this pass will likely use: P(used) = 1 - (1 - p_e)^(T K) from the prefills so far (p_e the expert's share of the layer's tokens); with little history yet, all of them (SAGUARO_IK2_PF_P: the threshold)",TUNING
-SAGUARO_IK2_PF_PEER,src/ik2/ik2_main.cu:4637,unset,(GPU 0 <-> GPU 1 directly when the engine's link test passed peer copies between them (NVLink); SAGUARO_IK2_PF_HOST=1: through the host),TUNING
-SAGUARO_IK2_PIN_ALL,src/ik2/ik2_main.cu:13850;src/ik2/ik2_main.cu:13861,unset,"endif The offload path pins only the experts the VRAM tier does not hold (owner, v1.1.73): the layers' blocks only reserved here (no RAM), the tier planned on the real free VRAM (EC.init), copied in from where the files are mapped, then ...",TUNING
-SAGUARO_IK2_PIN_CAP_GB,src/ik2/ik2_main.cu:15019,unset,"endif (a run pinned whole, as ever; where the system refuses that - Windows locks only part of the RAM for the GPU, #1378 - in pieces of whole experts, SAGUARO_IK2_PIN_CHUNK_MB (256) at most, until a piece is refused or ...",TUNING
-SAGUARO_IK2_PIN_CHUNK_MB,src/ik2/ik2_main.cu:15020,256.0,"endif (a run pinned whole, as ever; where the system refuses that - Windows locks only part of the RAM for the GPU, #1378 - in pieces of whole experts, SAGUARO_IK2_PIN_CHUNK_MB (256) at most, until a piece is refused or ...",TUNING
-SAGUARO_IK2_PIN_ROOM_MB,src/ik2/ik2_main.cu:15176,1024.0,"The system would not lock them all (#1378: Windows locks only part of the RAM for the GPU; or SAGUARO_IK2_PIN_CAP_GB): the GPU cannot fetch an expert from plain RAM, so the load goes on on the cache path - every expert the tier does not ...",TUNING
-SAGUARO_IK2_POOL_MODE,src/ik2/ik2_main.cu:1674,unset,undocumented,TUNING
-SAGUARO_IK2_POP_OUT,src/ik2/ik2_main.cu:487;src/ik2/ik2_main.cu:12519;src/ik2/ik2_main.cu:12665,unset,"How often each expert is picked by a token (prefill and decode), [n_layer * E]: SAGUARO_IK2_POP_OUT=FILE writes it at",TUNING
-SAGUARO_IK2_PREFETCH,src/ik2/ik2_main.cu:3373,unset,(offload: the ring),TUNING
-SAGUARO_IK2_PROF,src/ik2/ik2_main.cu:12465,unset,undocumented,DEBUG
+SAGUARO_IK2_PEER,src/ik2/ik2_main.cu:6301;src/ik2/ik2_main.cu:12746,unset,undocumented,TUNING
+SAGUARO_IK2_PFX,src/ik2/ik2_main.cu:4942;src/ik2/ik2_main.cu:6121,unset,undocumented,TUNING
+SAGUARO_IK2_PFX_LOG,src/ik2/ik2_main.cu:5122;src/ik2/ik2_main.cu:11402,unset,undocumented,DEBUG
+SAGUARO_IK2_PFX_SHORT,src/ik2/ik2_main.cu:10576,unset,(the split: a prompt's pass here - more tokens than a verify window - gives its layers' experts to every GPU as forward_prefill_sup's do (pfx_plan): a short prompt no longer streams the other GPUs' experts and the ones in,TUNING
+SAGUARO_IK2_PFX_STAGE,src/ik2/ik2_main.cu:4949,unset,undocumented,TUNING
+SAGUARO_IK2_PFX_WIN,src/ik2/ik2_main.cu:10498,`0`,"`1`: a prompt of 2 .. 96 tokens runs through the verify windows, 8 tokens a window - a window's rows are the one-token path's to the bit, its dense weights read once for its tokens (the exact window's own check). On a PC bound by its ...",TUNING
+SAGUARO_IK2_PF_GPU1,src/ik2/ik2_main.cu:4697;src/ik2/ik2_main.cu:4944;src/ik2/ik2_main.cu:6123,unset,(that way instead),TUNING
+SAGUARO_IK2_PF_HOST,src/ik2/ik2_main.cu:4651,unset,(GPU 0 <-> GPU 1 directly when the engine's link test passed peer copies between them (NVLink); SAGUARO_IK2_PF_HOST=1: through the host),TUNING
+SAGUARO_IK2_PF_P,src/ik2/ik2_main.cu:3403,unset,"Only the experts this pass will likely use: P(used) = 1 - (1 - p_e)^(T K) from the prefills so far (p_e the expert's share of the layer's tokens); with little history yet, all of them (SAGUARO_IK2_PF_P: the threshold)",TUNING
+SAGUARO_IK2_PF_PEER,src/ik2/ik2_main.cu:4654,unset,(GPU 0 <-> GPU 1 directly when the engine's link test passed peer copies between them (NVLink); SAGUARO_IK2_PF_HOST=1: through the host),TUNING
+SAGUARO_IK2_PIN_ALL,src/ik2/ik2_main.cu:13867;src/ik2/ik2_main.cu:13878,unset,"endif The offload path pins only the experts the VRAM tier does not hold (owner, v1.1.73): the layers' blocks only reserved here (no RAM), the tier planned on the real free VRAM (EC.init), copied in from where the files are mapped, then ...",TUNING
+SAGUARO_IK2_PIN_CAP_GB,src/ik2/ik2_main.cu:15036,unset,"endif (a run pinned whole, as ever; where the system refuses that - Windows locks only part of the RAM for the GPU, #1378 - in pieces of whole experts, SAGUARO_IK2_PIN_CHUNK_MB (256) at most, until a piece is refused or ...",TUNING
+SAGUARO_IK2_PIN_CHUNK_MB,src/ik2/ik2_main.cu:15037,256.0,"endif (a run pinned whole, as ever; where the system refuses that - Windows locks only part of the RAM for the GPU, #1378 - in pieces of whole experts, SAGUARO_IK2_PIN_CHUNK_MB (256) at most, until a piece is refused or ...",TUNING
+SAGUARO_IK2_PIN_ROOM_MB,src/ik2/ik2_main.cu:15193,1024.0,"The system would not lock them all (#1378: Windows locks only part of the RAM for the GPU; or SAGUARO_IK2_PIN_CAP_GB): the GPU cannot fetch an expert from plain RAM, so the load goes on on the cache path - every expert the tier does not ...",TUNING
+SAGUARO_IK2_POOL_MODE,src/ik2/ik2_main.cu:1689,unset,undocumented,TUNING
+SAGUARO_IK2_POP_OUT,src/ik2/ik2_main.cu:490;src/ik2/ik2_main.cu:12536;src/ik2/ik2_main.cu:12682,unset,"How often each expert is picked by a token (prefill and decode), [n_layer * E]: SAGUARO_IK2_POP_OUT=FILE writes it at",TUNING
+SAGUARO_IK2_PREFETCH,src/ik2/ik2_main.cu:3390,unset,(offload: the ring),TUNING
+SAGUARO_IK2_PROF,src/ik2/ik2_main.cu:12482,unset,undocumented,DEBUG
 SAGUARO_IK2_Q6_COLS,src/ik2/ik2_kernels.cu:9355,unset,SAGUARO_IK2_Q6_COLS=0: Q6_K through the row dots (mv_blocks_kernel / mv_blocks_rows_kernel),TUNING
 SAGUARO_IK2_Q6_ONE,src/ik2/ik2_kernels.cu:9365,unset,(=0: the cols kernel),TUNING
 SAGUARO_IK2_Q8COLS_R,src/ik2/ik2_rdna.inc:624,unset,"(a warp's rows: 2 - measured on a Radeon 8065S, a layer's gate + up and down products of 8 tokens take a quarter longer with 4 rows and a tenth longer with 8; the long rows of down lose with more. SAGUARO_IK2_Q8COLS_R: 4 or 8)",TUNING
-SAGUARO_IK2_RAM_GB,src/ik2/ik2_main.cu:6151;src/ik2/ik2_main.cu:6152;src/ik2/ik2_main.cu:6155,unset (no cap),"the most RAM in GiB the experts no GPU holds take (NVIDIA on Linux; the setup's RAM question writes it): the most-picked kept, the rest read from the files when picked (the page cache, which the system takes back first) on the cache path. ...",TUNING
+SAGUARO_IK2_RAM_GB,src/ik2/ik2_main.cu:6168;src/ik2/ik2_main.cu:6169;src/ik2/ik2_main.cu:6172,unset (no cap),"the most RAM in GiB the experts no GPU holds take (NVIDIA on Linux; the setup's RAM question writes it): the most-picked kept, the rest read from the files when picked (the page cache, which the system takes back first) on the cache path. ...",TUNING
 SAGUARO_IK2_RA_TIME,tests/ik2_rdna_at_test.cu:123,unset,undocumented,DEBUG
 SAGUARO_IK2_RDNA_AT,src/ik2/ik2_rdna_at.inc:199,on (`1`) on AMD builds (HIP only; an NVIDIA build compiles none of it),"the prompt's fused attention on AMD's matrix cores (ik2_rdna_at.inc), the one-head kernel's partials to the bit: `1` (the default): a tile's relative bias read before its products, `0`: attn_flash_rdna_kernel again, `12` / `13` / `16`: 2 / ...",TUNING
 SAGUARO_IK2_RDNA_FLASH,src/ik2/ik2_kernels.cu:8110,unset,ifdef MAYA_USE_HIP (AMD: the matrix-core kernel of ik2_rdna.inc on RDNA 3 / 3.5 / 4 - the CUDA kernel's 86 KB of shared memory is past RDNA's 64 KB; SAGUARO_IK2_RDNA_FLASH=0: off),TUNING
@@ -1551,61 +1551,61 @@ SAGUARO_IK2_RDNA_NV,src/ik2/ik2_rdna_iq.inc:519,unset,undocumented,TUNING
 SAGUARO_IK2_RDNA_PF,src/ik2/ik2_rdna_pf.inc:252,2,"the prompt's routed experts on AMD's matrix cores (ik2_rdna_pf.inc), the old kernel's sums to the bit: `2` (the default): tiles of up to 64 rows for a layer whose experts mostly hold well over 32 of the chunk's rows (the rule in ...",TUNING
 SAGUARO_IK2_RDNA_PF_Q,src/ik2/ik2_rdna_pf.inc:278,9,the `SAGUARO_IK2_RDNA_PF=2` rule in twelfths (a measurement): 64-row tiles when they are at most q/12 as many as the layer's 32-row tiles would be,TUNING
 SAGUARO_IK2_RDNA_RG,src/ik2/ik2_rdna_rg.inc:225,on on AMD builds (HIP only; an NVIDIA build compiles none of it),"a short prompt's IQ1_S / IQ2_XXS expert groups on ik2_rdna_rg.inc's kernels, the generic group kernels' sums to the bit; `0` (or `SAGUARO_IK2_RDNA_IQ=0`): the generic group kernels",TUNING
-SAGUARO_IK2_RECENT,src/ik2/ik2_main.cu:14702,-1,"`0`: off, `1`: on wherever it can run. The recent experts (one GPU's offload path, the decode mode that fetches every missing expert over the bus; not on a split, not with the dynamic GPU cache, no KV streaming or drafting on the offload ...",TUNING
-SAGUARO_IK2_RECENT_PCT,src/ik2/ik2_main.cu:14713,`25`,"the recent experts' share of the tier's room in percent (at most the bytes of the experts the room does not hold), dealt over the slot sizes by a token's layer visits (tests)",TUNING
-SAGUARO_IK2_RELB,src/ik2/ik2_main.cu:14249,unset,undocumented,TUNING
-SAGUARO_IK2_RELB_ROWS,src/ik2/ik2_main.cu:14251,unset,(64: prompt reads -18 % on an RX 9070 XT),TUNING
-SAGUARO_IK2_RELEASE_HOST,src/ik2/ik2_main.cu:13839,unset,"if defined(SAGUARO_IK2_PASCAL) && !defined(_WIN32) (Pascal's PCs - a P40 beside 32 GB of RAM: the experts' pages of the mapped files read ahead a layer at a time as the resident path copies it to VRAM, then dropped from this process and ...",TUNING
-SAGUARO_IK2_RESERVE_MB,src/ik2/ik2_main.cu:12954,unset,endif (the work buffers and a quarter of a GiB of room: 1.5 GiB; SAGUARO_IK2_RESERVE_MB: less where a file's experts,TUNING
-SAGUARO_IK2_RG_SLOTS,src/ik2/ik2_main.cu:14328,unset,undocumented,TUNING
-SAGUARO_IK2_ROOM1_MB,src/ik2/ik2_main.cu:6081,unset,the current GPU's room for the split's experts: what is free less a quarter of a GiB (SAGUARO_IK2_ROOM1_MB) and its token,TUNING
-SAGUARO_IK2_ROOM_MB,models/ik2/ik2_spec.hpp:375;src/ik2/ik2_main.cu:14614,unset,"What a card short of its experts holds beside its cache: the fetch stage (an expert a pick, for every slot size: the looped core's and a larger one of the other layers, else each size there is), the cache's tables, and the room the engine ...",KEEP-SETTING
+SAGUARO_IK2_RECENT,src/ik2/ik2_main.cu:14719,-1,"`0`: off, `1`: on wherever it can run. The recent experts (one GPU's offload path, the decode mode that fetches every missing expert over the bus; not on a split, not with the dynamic GPU cache, no KV streaming or drafting on the offload ...",TUNING
+SAGUARO_IK2_RECENT_PCT,src/ik2/ik2_main.cu:14730,`25`,"the recent experts' share of the tier's room in percent (at most the bytes of the experts the room does not hold), dealt over the slot sizes by a token's layer visits (tests)",TUNING
+SAGUARO_IK2_RELB,src/ik2/ik2_main.cu:14266,unset,undocumented,TUNING
+SAGUARO_IK2_RELB_ROWS,src/ik2/ik2_main.cu:14268,unset,(64: prompt reads -18 % on an RX 9070 XT),TUNING
+SAGUARO_IK2_RELEASE_HOST,src/ik2/ik2_main.cu:13856,unset,"if defined(SAGUARO_IK2_PASCAL) && !defined(_WIN32) (Pascal's PCs - a P40 beside 32 GB of RAM: the experts' pages of the mapped files read ahead a layer at a time as the resident path copies it to VRAM, then dropped from this process and ...",TUNING
+SAGUARO_IK2_RESERVE_MB,src/ik2/ik2_main.cu:12971,unset,endif (the work buffers and a quarter of a GiB of room: 1.5 GiB; SAGUARO_IK2_RESERVE_MB: less where a file's experts,TUNING
+SAGUARO_IK2_RG_SLOTS,src/ik2/ik2_main.cu:14345,unset,undocumented,TUNING
+SAGUARO_IK2_ROOM1_MB,src/ik2/ik2_main.cu:6098,unset,the current GPU's room for the split's experts: what is free less a quarter of a GiB (SAGUARO_IK2_ROOM1_MB) and its token,TUNING
+SAGUARO_IK2_ROOM_MB,models/ik2/ik2_spec.hpp:375;src/ik2/ik2_main.cu:14631,unset,"What a card short of its experts holds beside its cache: the fetch stage (an expert a pick, for every slot size: the looped core's and a larger one of the other layers, else each size there is), the cache's tables, and the room the engine ...",KEEP-SETTING
 SAGUARO_IK2_ROWS_R,src/ik2/ik2_kernels.cu:9393,unset,undocumented,TUNING
 SAGUARO_IK2_RP_DENSE,tests/ik2_rdna_pf_test.cu:269,unset,(a plain token's dense products: the weights read against the memory bus),DEBUG
 SAGUARO_IK2_RP_SHAPE,tests/ik2_rdna_pf_test.cu:203,unset,"SAGUARO_IK2_RP_SHAPE=1: Inkling 2 Mini's layer (NVFP4, 128 experts); SAGUARO_IK2_RP_T: the chunk's tokens (a list, a,b,c)",DEBUG
 SAGUARO_IK2_RP_T,tests/ik2_rdna_pf_test.cu:206,unset,"SAGUARO_IK2_RP_SHAPE=1: Inkling 2 Mini's layer (NVFP4, 128 experts); SAGUARO_IK2_RP_T: the chunk's tokens (a list, a,b,c)",DEBUG
 SAGUARO_IK2_RP_TIME,tests/ik2_rdna_pf_test.cu:124,unset,undocumented,DEBUG
-SAGUARO_IK2_SCAN,src/ik2/ik2_main.cu:10526;src/ik2/ik2_main.cu:11316,unset,"define W (*Wp) define EC (*ECp) (the offload path: a prompt streams its experts through the cache without pushing the tier out - the slot it takes is the one it took last, evict_scan; SAGUARO_IK2_SCAN=0: the usual order)",TUNING
-SAGUARO_IK2_SLOT_BG,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15676,`1` (on),"the serve loop's kept conversations leave host memory on a writer's queue, never on the serve thread (the shared `BgWriter`, bl10): a trim that would write a conversation to `SAGUARO_IK2_SLOT_DIR` submits it and moves on - the entry is ...",TUNING
-SAGUARO_IK2_SLOT_DAYS,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15696,unset,undocumented,TUNING
-SAGUARO_IK2_SLOT_DIR,serve/families/ik2.py:314;src/ik2/ik2_main.cu:15672;tools/gate/small_ram.py:680,unset,"the conversation. Only such a conversation is a kept read a different one arrived for; a re-sent prompt of a conversation that ran (a timeout retry, a regenerate, a prompt diverging inside the last answer) finds this false and rolls back ...",KEEP-SETTING
-SAGUARO_IK2_SLOT_GB,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15674,unset,(auto: the disk decides),TUNING
-SAGUARO_IK2_SLOT_MIN,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15673,unset,"the conversation. Only such a conversation is a kept read a different one arrived for; a re-sent prompt of a conversation that ran (a timeout retry, a regenerate, a prompt diverging inside the last answer) finds this false and rolls back ...",TUNING
+SAGUARO_IK2_SCAN,src/ik2/ik2_main.cu:10543;src/ik2/ik2_main.cu:11333,unset,"define W (*Wp) define EC (*ECp) (the offload path: a prompt streams its experts through the cache without pushing the tier out - the slot it takes is the one it took last, evict_scan; SAGUARO_IK2_SCAN=0: the usual order)",TUNING
+SAGUARO_IK2_SLOT_BG,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15693,`1` (on),"the serve loop's kept conversations leave host memory on a writer's queue, never on the serve thread (the shared `BgWriter`, bl10): a trim that would write a conversation to `SAGUARO_IK2_SLOT_DIR` submits it and moves on - the entry is ...",TUNING
+SAGUARO_IK2_SLOT_DAYS,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15713,unset,undocumented,TUNING
+SAGUARO_IK2_SLOT_DIR,serve/families/ik2.py:314;src/ik2/ik2_main.cu:15689;tools/gate/small_ram.py:680,unset,"the conversation. Only such a conversation is a kept read a different one arrived for; a re-sent prompt of a conversation that ran (a timeout retry, a regenerate, a prompt diverging inside the last answer) finds this false and rolls back ...",KEEP-SETTING
+SAGUARO_IK2_SLOT_GB,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15691,unset,(auto: the disk decides),TUNING
+SAGUARO_IK2_SLOT_MIN,serve/families/ik2.py:320;src/ik2/ik2_main.cu:15690,unset,"the conversation. Only such a conversation is a kept read a different one arrived for; a re-sent prompt of a conversation that ran (a timeout retry, a regenerate, a prompt diverging inside the last answer) finds this false and rolls back ...",TUNING
 SAGUARO_IK2_SNAP,serve/families/ik2.py:320,unset,undocumented,TUNING
-SAGUARO_IK2_SNAPS,src/ik2/ik2_main.cu:15565,unset,"(SAGUARO_IK2_SNAPS: the points a conversation can go back to without reading again, 8)",TUNING
+SAGUARO_IK2_SNAPS,src/ik2/ik2_main.cu:15582,unset,"(SAGUARO_IK2_SNAPS: the points a conversation can go back to without reading again, 8)",TUNING
 SAGUARO_IK2_SNAPSHOT_COPY_THREADS,serve/families/ik2.py:320,unset,undocumented,TUNING
-SAGUARO_IK2_SNAP_MSG,serve/families/ik2.py:320;src/ik2/ik2_main.cu:17331,unset,"where the prompt's last message starts (past what is kept, with a turn before it): a snapshot there, so that message edited or asked again reads only itself (SAGUARO_IK2_SNAP_MSG=0: none)",TUNING
-SAGUARO_IK2_SPEC_PROF,src/ik2/ik2_main.cu:9881,unset,undocumented,DEBUG
-SAGUARO_IK2_SPLIT,src/ik2/ik2_main.cu:12821,unset,undocumented,TUNING
-SAGUARO_IK2_SPLIT_FETCH,src/ik2/ik2_main.cu:4305;src/ik2/ik2_main.cu:6017;src/ik2/ik2_main.cu:6552,unset,"(the misses on every GPU's link - g_pfetch: GPUs of one kind, the pinned experts at the same address on every GPU (not Windows' table), SAGUARO_IK2_SPLIT_FETCH=0: GPU 0 fetches them all, as before; only where the split leaves",TUNING
-SAGUARO_IK2_SPLIT_PIN,src/ik2/ik2_main.cu:6103,unset,"The split's share kept out of RAM (Linux, a model without looped layers - Inkling 2 Small - whose prompts run each GPU's experts on that GPU, pfx_plan; a short prompt's or an outsize expert's bytes from where the files are mapped ...",TUNING
-SAGUARO_IK2_STAGE,models/ik2/ik2_spec.hpp:374;src/ik2/ik2_main.cu:14407,unset,undocumented,TUNING
-SAGUARO_IK2_STATS,src/ik2/ik2_main.cu:17503;src/ik2/ik2_main.cu:17510;src/ik2/ik2_main.cu:17694;src/ik2/ik2_main.cu:17700;src/ik2/metal/ik2_metal_main.cpp:277,unset,undocumented,KEEP-SETTING
-SAGUARO_IK2_SUP,src/ik2/ik2_main.cu:14223;src/ik2/ik2_main.cu:14227,unset,endif SAGUARO_IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once),TUNING
-SAGUARO_IK2_TAIL_SLOTS,src/ik2/ik2_main.cu:1762,unset,"(the tail layers' pool: a fifth of the budget by default - on a Tesla T4 256 slots, decode +12 % / +16 % at ~50 / 8K tokens deep against upstream's 96, 384 no better; SAGUARO_IK2_TAIL_SLOTS: a count)",TUNING
+SAGUARO_IK2_SNAP_MSG,serve/families/ik2.py:320;src/ik2/ik2_main.cu:17348,unset,"where the prompt's last message starts (past what is kept, with a turn before it): a snapshot there, so that message edited or asked again reads only itself (SAGUARO_IK2_SNAP_MSG=0: none)",TUNING
+SAGUARO_IK2_SPEC_PROF,src/ik2/ik2_main.cu:9898,unset,undocumented,DEBUG
+SAGUARO_IK2_SPLIT,src/ik2/ik2_main.cu:12838,unset,undocumented,TUNING
+SAGUARO_IK2_SPLIT_FETCH,src/ik2/ik2_main.cu:4322;src/ik2/ik2_main.cu:6034;src/ik2/ik2_main.cu:6569,unset,"(the misses on every GPU's link - g_pfetch: GPUs of one kind, the pinned experts at the same address on every GPU (not Windows' table), SAGUARO_IK2_SPLIT_FETCH=0: GPU 0 fetches them all, as before; only where the split leaves",TUNING
+SAGUARO_IK2_SPLIT_PIN,src/ik2/ik2_main.cu:6120,unset,"The split's share kept out of RAM (Linux, a model without looped layers - Inkling 2 Small - whose prompts run each GPU's experts on that GPU, pfx_plan; a short prompt's or an outsize expert's bytes from where the files are mapped ...",TUNING
+SAGUARO_IK2_STAGE,models/ik2/ik2_spec.hpp:374;src/ik2/ik2_main.cu:14424,unset,undocumented,TUNING
+SAGUARO_IK2_STATS,src/ik2/ik2_main.cu:17520;src/ik2/ik2_main.cu:17527;src/ik2/ik2_main.cu:17711;src/ik2/ik2_main.cu:17717;src/ik2/metal/ik2_metal_main.cpp:277,unset,undocumented,KEEP-SETTING
+SAGUARO_IK2_SUP,src/ik2/ik2_main.cu:14240;src/ik2/ik2_main.cu:14244,unset,endif SAGUARO_IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once),TUNING
+SAGUARO_IK2_TAIL_SLOTS,src/ik2/ik2_main.cu:1777,unset,"(the tail layers' pool: a fifth of the budget by default - on a Tesla T4 256 slots, decode +12 % / +16 % at ~50 / 8K tokens deep against upstream's 96, 384 no better; SAGUARO_IK2_TAIL_SLOTS: a count)",TUNING
 SAGUARO_IK2_TEST_WINDOW_ONLY,tests/ik2_kernels_test.cu:3843,unset,(the exact window's checks alone: a GPU without the tensor-core kernels),DEBUG
 SAGUARO_IK2_TEST_WINDOW_TIME,tests/ik2_kernels_test.cu:2852;tests/ik2_kernels_test.cu:3052,unset,(the window's dense product against T one-token ones: a 2304 x 2304 matrix),DEBUG
-SAGUARO_IK2_TIER_CACHE_MIN,src/ik2/ik2_main.cu:14658,on (Windows with one NVIDIA card only; nothing elsewhere),"`0`: the offload path's VRAM tier plan as before. On Windows the experts the tier does not hold are pinned in RAM for the GPU and Windows locks only part of the RAM: where they pass the process's pinning budget (read through DXGI, no pin ...",TUNING
-SAGUARO_IK2_TIER_MIN,src/ik2/ik2_main.cu:13851;src/ik2/ik2_main.cu:13862;src/ik2/ik2_main.cu:14648,unset,undocumented,TUNING
-SAGUARO_IK2_TP,src/ik2/ik2_main.cu:11722;src/ik2/ik2_main.cu:12518;src/ik2/ik2_main.cu:12539;src/ik2/ik2_main.cu:12717,unset,"--gpus 2: the split (TwoGpu) - the engine runs as on one GPU (GPU 0), GPU 1 added to the token path at load; SAGUARO_IK2_EP=1 / SAGUARO_IK2_TP=1: the older two-GPU modes on the cache path instead (SAGUARO_IK2_UNSUPPORTED)",TUNING
-SAGUARO_IK2_TRACE,src/ik2/ik2_main.cu:12495;src/ik2/ik2_main.cu:12496;src/ik2/ik2_main.cu:12497;src/ik2/ik2_main.cu:12519,unset,undocumented,DEBUG
+SAGUARO_IK2_TIER_CACHE_MIN,src/ik2/ik2_main.cu:14675,on (Windows with one NVIDIA card only; nothing elsewhere),"`0`: the offload path's VRAM tier plan as before. On Windows the experts the tier does not hold are pinned in RAM for the GPU and Windows locks only part of the RAM: where they pass the process's pinning budget (read through DXGI, no pin ...",TUNING
+SAGUARO_IK2_TIER_MIN,src/ik2/ik2_main.cu:13868;src/ik2/ik2_main.cu:13879;src/ik2/ik2_main.cu:14665,unset,undocumented,TUNING
+SAGUARO_IK2_TP,src/ik2/ik2_main.cu:11739;src/ik2/ik2_main.cu:12535;src/ik2/ik2_main.cu:12556;src/ik2/ik2_main.cu:12734,unset,"--gpus 2: the split (TwoGpu) - the engine runs as on one GPU (GPU 0), GPU 1 added to the token path at load; SAGUARO_IK2_EP=1 / SAGUARO_IK2_TP=1: the older two-GPU modes on the cache path instead (SAGUARO_IK2_UNSUPPORTED)",TUNING
+SAGUARO_IK2_TRACE,src/ik2/ik2_main.cu:12512;src/ik2/ik2_main.cu:12513;src/ik2/ik2_main.cu:12514;src/ik2/ik2_main.cu:12536,unset,undocumented,DEBUG
 SAGUARO_IK2_TRIM,src/ik2/metal/ik2_metal_main.cpp:191,unset,undocumented,TUNING
-SAGUARO_IK2_TWO,src/ik2/ik2_main.cu:13108,unset,"Two GPUs: where GPU 0 holds every expert, the resident path there alone (one GPU's speed, v1.1.73's path; SAGUARO_IK2_TWO=1: the split anyway), else the split - GPU 0 on the offload path, GPU 1 with the next experts",TUNING
-SAGUARO_IK2_TWO_GRAPH,src/ik2/ik2_main.cu:15377,unset,(SAGUARO_IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x,TUNING
-SAGUARO_IK2_UNSUPPORTED,src/ik2/ik2_main.cu:11694;src/ik2/ik2_main.cu:12056,unset,"The RAM for experts about to be pinned (Linux; need: bytes): more than the PC has at all (MemTotal less 1 GiB for the system) - a refusal in one line, before the pinning fills the RAM and the system ends the engine; more than is free now - ...",TUNING
-SAGUARO_IK2_UP_MS,src/ik2/ik2_main.cu:12794,unset,undocumented,TUNING
-SAGUARO_IK2_VERIFY_CHECK,src/ik2/ik2_main.cu:17937,unset,undocumented,DEBUG
+SAGUARO_IK2_TWO,src/ik2/ik2_main.cu:13125,unset,"Two GPUs: where GPU 0 holds every expert, the resident path there alone (one GPU's speed, v1.1.73's path; SAGUARO_IK2_TWO=1: the split anyway), else the split - GPU 0 on the offload path, GPU 1 with the next experts",TUNING
+SAGUARO_IK2_TWO_GRAPH,src/ik2/ik2_main.cu:15394,unset,(SAGUARO_IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x,TUNING
+SAGUARO_IK2_UNSUPPORTED,src/ik2/ik2_main.cu:11711;src/ik2/ik2_main.cu:12073,unset,"The RAM for experts about to be pinned (Linux; need: bytes): more than the PC has at all (MemTotal less 1 GiB for the system) - a refusal in one line, before the pinning fills the RAM and the system ends the engine; more than is free now - ...",TUNING
+SAGUARO_IK2_UP_MS,src/ik2/ik2_main.cu:12811,unset,undocumented,TUNING
+SAGUARO_IK2_VERIFY_CHECK,src/ik2/ik2_main.cu:17954,unset,undocumented,DEBUG
 SAGUARO_IK2_VISION_TREE,tools/ik2/serve_check.py:168,unset,undocumented,DEBUG
-SAGUARO_IK2_VRAM_GB,src/ik2/ik2_main.cu:12556;src/ik2/ik2_main.cu:12557;src/ik2/ik2_main.cu:12933,unset,"endif SAGUARO_IK2_VRAM_GB=N (tests): the first GPU as a card of N GiB - the rest of its memory taken now and kept, so every figure the engine reads (cudaMemGetInfo) is a smaller card's (two GPUs: each of them; SAGUARO_IK2_VRAM_GB1: GPU 1's ...",TUNING
-SAGUARO_IK2_VRAM_TRACE,src/ik2/ik2_main.cu:600,off,"`1`: every VRAM allocation of 1 MiB or more with its source line and the card's free memory after it, as the load makes them; `2`: every allocation (tests)",DEBUG
-SAGUARO_IK2_WARM,src/ik2/ik2_main.cu:12267;src/ik2/ik2_main.cu:12672;src/ik2/ik2_main.cu:14678;src/ik2/ik2_main.cu:14851,unset,undocumented,KEEP-SETTING
-SAGUARO_IK2_WATCHDOG_S,src/ik2/ik2_main.cu:8808;src/ik2/ik2_main.cu:16113,600,undocumented,TUNING
+SAGUARO_IK2_VRAM_GB,src/ik2/ik2_main.cu:12573;src/ik2/ik2_main.cu:12574;src/ik2/ik2_main.cu:12950,unset,"endif SAGUARO_IK2_VRAM_GB=N (tests): the first GPU as a card of N GiB - the rest of its memory taken now and kept, so every figure the engine reads (cudaMemGetInfo) is a smaller card's (two GPUs: each of them; SAGUARO_IK2_VRAM_GB1: GPU 1's ...",TUNING
+SAGUARO_IK2_VRAM_TRACE,src/ik2/ik2_main.cu:603,off,"`1`: every VRAM allocation of 1 MiB or more with its source line and the card's free memory after it, as the load makes them; `2`: every allocation (tests)",DEBUG
+SAGUARO_IK2_WARM,src/ik2/ik2_main.cu:12284;src/ik2/ik2_main.cu:12689;src/ik2/ik2_main.cu:14695;src/ik2/ik2_main.cu:14868,unset,undocumented,KEEP-SETTING
+SAGUARO_IK2_WATCHDOG_S,src/ik2/ik2_main.cu:8825;src/ik2/ik2_main.cu:16130,600,undocumented,TUNING
 SAGUARO_IK2_WGMMA,src/ik2/ik2_kernels.cu:8079,unset,The Hopper kernel (wgmma) on a 9.x GPU whose loaded image was built for sm_90a; SAGUARO_IK2_WGMMA=0: the mma.sync one everywhere. wgmma.mma_async is the sm_90a feature - an image without it carries the trap body (the ...,TUNING
-SAGUARO_IK2_WINDOW_CHECK,src/ik2/ik2_main.cu:12824,unset,undocumented,DEBUG
-SAGUARO_IK2_WIN_PICKS,src/ik2/ik2_main.cu:7866,unset,"A verify window's experts through the one-token kernels, a pick at a time (SAGUARO_IK2_WIN_PICKS, on where it applies:",TUNING
-SAGUARO_IK2_WIN_PROF,src/ik2/ik2_main.cu:8188,off,"`1`: a verify window runs outside the recorded graph and its parts are timed apart by its width, each waited for (a measurement; the engine waits inside the launches, so what is timed is the launches, not a graph's replay)",DEBUG
-SAGUARO_IK2_WLEND,src/ik2/ik2_main.cu:6921,unset,"(SAGUARO_IK2_WLEND=1: on wherever it can run, =0: off. One GPU, one conversation, no KV streaming, no",TUNING
-SAGUARO_IK2_WLEND_CHECK,src/ik2/ik2_main.cu:6978,unset,undocumented,DEBUG
+SAGUARO_IK2_WINDOW_CHECK,src/ik2/ik2_main.cu:12841,unset,undocumented,DEBUG
+SAGUARO_IK2_WIN_PICKS,src/ik2/ik2_main.cu:7883,unset,"A verify window's experts through the one-token kernels, a pick at a time (SAGUARO_IK2_WIN_PICKS, on where it applies:",TUNING
+SAGUARO_IK2_WIN_PROF,src/ik2/ik2_main.cu:8205,off,"`1`: a verify window runs outside the recorded graph and its parts are timed apart by its width, each waited for (a measurement; the engine waits inside the launches, so what is timed is the launches, not a graph's replay)",DEBUG
+SAGUARO_IK2_WLEND,src/ik2/ik2_main.cu:6938,unset,"(SAGUARO_IK2_WLEND=1: on wherever it can run, =0: off. One GPU, one conversation, no KV streaming, no",TUNING
+SAGUARO_IK2_WLEND_CHECK,src/ik2/ik2_main.cu:6995,unset,undocumented,DEBUG
 SAGUARO_INDEXER_PER_TOKEN,engines/qfn/src/prefill/prefill.cpp:4802,unset,C-2: the chunk's appends in three launches instead of one per token (the same end state: the queries below read it only after the whole chunk is appended). SAGUARO_INDEXER_PER_TOKEN=1: the old,TUNING
 SAGUARO_INSTALL_DIR,engines/qfn/strata_control/private_files.py:418;engines/qfn/strata_control/private_files.py:514;engines/qfn/tools/_paths.py:20,LOCALAPPDATA,undocumented,KEEP-SETTING
 SAGUARO_INSTALL_LOCK,saguaro.py:172,unset,"(update-lock-144 row 3a): two runs in one folder race on the checkout, the build folder and the backups. The lock is held by the process that took it - the OS lets go of it when the process ends, kill -9 included (the fd closes; no stale ...",TUNING
@@ -1988,7 +1988,7 @@ SAGUARO_PCIE_BALANCE,engines/qfn/src/program/generate.cpp:679;serve/qfn_host.py:
 SAGUARO_PCIE_FAST_LINK,engines/qfn/src/platform/pcie_probe.cpp:59;engines/qfn/src/platform/pcie_probe.cpp:63,unset,"Strata PR #8859's port (opt-in SAGUARO_PCIE_FAST_LINK=1, default off until the card A/B): the fast-link rule (saguaro_qfn/core/pcie_fast_link.hpp) - on a discrete card whose measured link is fast (>= 20 GB/s, and >= 0.75 of",TUNING
 SAGUARO_PCIE_FRAC_DEFAULT,engines/qfn/src/platform/pcie_probe.cpp:100;models/qfn/qfn_engine.cpp:2325,unset,"HIP outside gfx12: the same refinement, opt-in with SAGUARO_PCIE_FRAC_DEFAULT=auto (#2224). Its author gate-measured it on an",TUNING
 SAGUARO_PCIE_MIN1,engines/qfn/src/core/expert_source.cpp:5583,unset,"SAGUARO_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical",TUNING
-SAGUARO_PCIE_SAFE,src/hy4/hy4_model.cu:2314,unset,SAGUARO_PCIE_SAFE=1 (a host-safety switch for PCs that reset when all cards stream weights from host memory at,TUNING
+SAGUARO_PCIE_SAFE,src/hy4/hy4_model.cu:2315,unset,SAGUARO_PCIE_SAFE=1 (a host-safety switch for PCs that reset when all cards stream weights from host memory at,TUNING
 SAGUARO_PEER_DIRECT,engines/qfn/src/core/peer_experts.cpp:261,unset,undocumented,TUNING
 SAGUARO_PEER_HOT,models/qfn/qfn_engine.cpp:3676,0.45,"Multi-GPU: SAGUARO_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window). Of the first SAGUARO_PEER_HOT_AT (default 8700, ~ the ...",TUNING
 SAGUARO_PEER_HOT_AT,models/qfn/qfn_engine.cpp:3678,8700,"Multi-GPU: SAGUARO_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window). Of the first SAGUARO_PEER_HOT_AT (default 8700, ~ the ...",TUNING
