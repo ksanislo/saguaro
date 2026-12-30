@@ -119,6 +119,55 @@ static void write_pattern(const sm::StatePart& p, sm::PartView& v, int64_t used,
         fill_pattern((uint8_t*) reg.base + (size_t) (b * reg.stride()) * rb, (size_t) used * rb, part);
 }
 
+// ---- qfn-kv-145: the window cases' position pattern ----------------------------------------------
+// The bytes of one cell of one run: a pure function of the part, the ABSOLUTE position and the byte's index in
+// the cell - so a cell's bytes are its own wherever the store puts them (the host tier, the VRAM window, a region
+// re-strided by a growth), and a case can check every position after a slide, a window move or a reallocation.
+static uint8_t cell_byte(int part, int64_t cell, size_t i) {
+    uint64_t h = (uint64_t) part * 0x9E3779B97F4A7C15ull ^ ((uint64_t) cell + 1u) * 0xC2B2AE3D27D4EB4Full;
+    h = (h + i + 1u) * 0x165667B19E3779F9ull;
+    return (uint8_t) ((h >> 33) ^ h);
+}
+
+// The region holding absolute position `c` (the window rule, model.hpp's PartView: [0, split) in the host
+// region, [split, ...) in the VRAM one; a host-only part's all in its host region).
+static const sm::PartRegion* region_of(const sm::StatePart& p, const sm::PartView& v, int64_t c) {
+    return (p.tiers == sm::Tier::host || c < v.split) ? &v.host : &v.vram;
+}
+
+// Write the position pattern over a per-cell part's positions [from, to): every run's cell at its position
+// (the region's own stride), so the bytes survive a growth that re-strides the runs or a slide that moves the
+// window.  Fixed parts carry no cells; the caller leaves them to write_pattern/live_bytes.
+static void write_positions(const sm::StatePart& p, sm::PartView& v, int64_t from, int64_t to, int part) {
+    if (!per_cell(p)) return;
+    const size_t rb = run_bytes_of(p);
+    for (int64_t b = 0; b < runs_of(p); ++b)
+        for (int64_t c = from; c < to; ++c) {
+            const sm::PartRegion& reg = *region_of(p, v, c);
+            const int64_t at = (p.tiers != sm::Tier::host && c >= v.split) ? c - v.split : c;
+            if (reg.base == nullptr || at >= reg.cells) continue;
+            uint8_t* q = (uint8_t*) reg.base + ((size_t) b * (size_t) reg.stride() + (size_t) at) * rb;
+            for (size_t i = 0; i < rb; ++i) q[i] = cell_byte(part, c, i);
+        }
+}
+
+// The same, compared: false when any of the positions [from, to) of any run differs from the pattern (or has
+// no memory where the layout rule puts it).
+static bool positions_match(const sm::StatePart& p, const sm::PartView& v, int64_t from, int64_t to, int part) {
+    if (!per_cell(p)) return true;
+    const size_t rb = run_bytes_of(p);
+    for (int64_t b = 0; b < runs_of(p); ++b)
+        for (int64_t c = from; c < to; ++c) {
+            const sm::PartRegion& reg = *region_of(p, v, c);
+            const int64_t at = (p.tiers != sm::Tier::host && c >= v.split) ? c - v.split : c;
+            if (reg.base == nullptr || at >= reg.cells) return false;
+            const uint8_t* q = (const uint8_t*) reg.base + ((size_t) b * (size_t) reg.stride() + (size_t) at) * rb;
+            for (size_t i = 0; i < rb; ++i)
+                if (q[i] != cell_byte(part, c, i)) return false;
+        }
+    return true;
+}
+
 // A file's first `n` bytes (the save formats' magic: qfn-saves-145's old-format cases).
 static std::string head_bytes(const std::string& path, size_t n) {
     std::ifstream f(path, std::ios::binary);
@@ -174,9 +223,13 @@ struct Rig {
     // `fresh`: make the dir empty first (a new session folder), and remove it at the end.  `dir`: reopen an
     // existing one (the restart's second store over the first's saves) - empty names a fresh unique one.
     // `set`: the store config's extras (chat-restore-direct-145: keep_bytes / host_free / restore_direct).
+    // `flip`: the spec's extras before the store is built (qfn-kv-145: the family's K/V pair as the Store's
+    // windowed Tier::both parts - qfn_spec.hpp:110's shape for the window).
     explicit Rig(bool in_place = false, bool streamed = false, int64_t max_cells = 4096, int64_t initial_cells = 16, bool fresh = true,
-                 std::string dir = "", std::function<void(saguaro::conv::StoreConfig&)> set = {})
+                 std::string dir = "", std::function<void(saguaro::conv::StoreConfig&)> set = {},
+                 std::function<void(sm::ModelSpec&)> flip = {})
         : mem(in_place ? std::make_unique<InPlace>() : saguaro::mem::make_host_part_memory()), spec(qfn_spec(streamed)), fresh_(fresh) {
+        if (flip) flip(spec);
         if (dir.empty())
             dir = (fs::temp_directory_path() /
                    ("qfn_store_test_" + std::to_string((long) ::getpid()) + "_" + std::to_string(seq_++)))
@@ -1197,6 +1250,166 @@ int main() {
             for (size_t i = 0; i < b.spec.state.size(); ++i)
                 check(live_bytes(b.spec.state[i], loaded.views[i], used) == want[i], "old files: every part whole - the disk management touched nothing of the chat's");
         }
+    }
+
+    // ---- qfn-kv-145: the engine's K/V growth driver is gone from the host; the Store's window carries the chat ----
+    // The wire cut (step 2): models/qfn/qfn_kv_room.cpp - KvRoom, --kv-grow's driver, the engine's own K/V
+    // growth (the K/V pools hold physical memory only for the cells the requests reach, the expert cache's
+    // slots giving the room) - left saguaro-model's inputs: its only caller was generate.cpp's main()
+    // (generate.cpp:997), which the host does not compile.  The host's K/V is runtime/conv's Store's, and these
+    // cases pin the same behaviour through it on the family's own parts: a chat grows past the window and its
+    // older cells stream to the host tier (a chat that does not fit on the card), growth crosses the regions'
+    // segment borders byte-whole, the window moves and holds every position, and a context not in use costs
+    // nothing.  The parts the window slides are the family's K/V pair in the shape qfn_spec.hpp:110 names for
+    // it (Tier::both); the family's bind() declares them Tier::host today (describe_config: "ours is the
+    // streaming one, not the store's") - the flip makes the shape the design names; the store's window is
+    // seat-independent (store.cpp's window rule over whatever per-cell Tier::both parts it is given).
+    {
+        const auto flip = [](sm::ModelSpec& s) {
+            for (sm::StatePart& p : s.state)
+                if (p.name == "kv_q8" || p.name == "kv_scale") p.tiers = sm::Tier::both;
+        };
+        constexpr int64_t kWindow = 64;
+        Rig r(false, true, 4096, 16, true, "",
+              [&](saguaro::conv::StoreConfig& sc) {
+                  sc.window_cells = kWindow;
+                  sc.host_step_cells = 32;
+              },
+              flip);
+        std::string err;
+        saguaro::conv::Record* rec = r.store->create(0, err);
+        check(rec != nullptr, "window: the conversation is created");
+        if (!rec) return 1;
+        // the fixed parts are written once (they never grow); the per-cell ones grow cell by cell below
+        std::vector<std::pair<size_t, std::vector<uint8_t>>> want_fixed;
+        for (size_t i = 0; i < r.spec.state.size(); ++i) {
+            if (per_cell(r.spec.state[i])) continue;
+            write_pattern(r.spec.state[i], rec->views[i], 0, (int) i);
+            want_fixed.emplace_back(i, live_bytes(r.spec.state[i], rec->views[i], 0));
+        }
+        int64_t written = 0;
+        const int64_t sizes[] = {20, 40, 100, 200, 500, 1000};
+        for (const int64_t n : sizes) {
+            err.clear();
+            const bool grew = r.store->ensure_cells(*rec, n, err);
+            g_err = err;
+            check(grew, "window: the parts grow");
+            g_err.clear();
+            // the new cells only: the ones already written must have survived the growth's reallocations
+            // (the host seat moves regions when they grow - part_memory.hpp's range rule: null, so every
+            // growth is a fresh region and a copy - a segment border)
+            for (size_t i = 0; i < r.spec.state.size(); ++i)
+                write_positions(r.spec.state[i], rec->views[i], written, n, (int) i);
+            for (size_t i = 0; i < r.spec.state.size(); ++i) {
+                const bool whole = positions_match(r.spec.state[i], rec->views[i], 0, n, (int) i);
+                check(whole, "window: every position whole after the growth");
+                if (!per_cell(r.spec.state[i])) {
+                    for (const auto& [fi, wb] : want_fixed)
+                        if (fi == i) check(live_bytes(r.spec.state[i], rec->views[i], 0) == wb, "window: the fixed parts never moved");
+                }
+                if (r.spec.state[i].tiers == sm::Tier::both)
+                    check(rec->views[i].vram.cells <= kWindow, "window: the K/V's VRAM region stays at the window");
+            }
+            written = n;
+        }
+        check(rec->cells >= 1000, "window: the chat grew to the context's cells");
+        // the older cells streamed to the host tier: the chat that does not fit on the card
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            if (r.spec.state[i].tiers == sm::Tier::both)
+                check(rec->views[i].split > 0 && rec->views[i].host.cells > 0, "window: the K/V's older cells left the card for RAM");
+    }
+
+    // ---- qfn-kv-145: the window moves - up and down at the quiet point, and back to a rewind ----------------
+    {
+        const auto flip = [](sm::ModelSpec& s) {
+            for (sm::StatePart& p : s.state)
+                if (p.name == "kv_q8" || p.name == "kv_scale") p.tiers = sm::Tier::both;
+        };
+        Rig r(false, true, 4096, 16, true, "",
+              [&](saguaro::conv::StoreConfig& sc) {
+                  sc.window_cells = 64;
+                  sc.host_step_cells = 32;
+              },
+              flip);
+        std::string err;
+        saguaro::conv::Record* rec = r.store->create(0, err);
+        check(rec != nullptr, "moving window: the conversation is created");
+        if (!rec) return 1;
+        size_t kv = 0;
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            if (r.spec.state[i].name == "kv_q8") kv = i;
+        err.clear();
+        check(r.store->ensure_cells(*rec, 500, err), "moving window: the chat grows past the window");
+        g_err = err;
+        g_err.clear();
+        rec->fed.assign(500, 7);
+        for (size_t i = 0; i < r.spec.state.size(); ++i) {
+            write_positions(r.spec.state[i], rec->views[i], 0, 500, (int) i);
+            check(positions_match(r.spec.state[i], rec->views[i], 0, 500, (int) i), "moving window: every position whole at 500");
+        }
+        const int64_t split0 = rec->views[kv].split, cells0 = rec->views[kv].vram.cells;
+        check(split0 > 0, "moving window: the K/V's older cells left the card for RAM");
+        // the window grows (the host's quiet point, SAGUARO_HOST_WINDOW_GROWS): cells come back from the host
+        // tier into the larger VRAM region, the record's held positions conserved
+        err.clear();
+        check(r.store->resize_window(256, err), "moving window: the window grows");
+        g_err = err;
+        g_err.clear();
+        check(rec->views[kv].split < split0 && rec->views[kv].vram.cells > cells0, "moving window: the split came down and the VRAM region up");
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            check(positions_match(r.spec.state[i], rec->views[i], 0, 500, (int) i), "moving window: every position held through the grow");
+        // the window shrinks: the oldest cells go back to the host tier, the VRAM given back
+        const int64_t split1 = rec->views[kv].split, cells1 = rec->views[kv].vram.cells;
+        err.clear();
+        check(r.store->resize_window(32, err), "moving window: the window shrinks");
+        g_err = err;
+        g_err.clear();
+        check(rec->views[kv].split > split1 && rec->views[kv].vram.cells < cells1, "moving window: the split went up and the VRAM region down");
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            check(positions_match(r.spec.state[i], rec->views[i], 0, 500, (int) i), "moving window: every position held through the shrink");
+        // a rewind (a shorter match or a checkpoint restore): the next write at `pos` lands in VRAM again -
+        // the window's cells before it come back from the host tier; the cells at or past `pos` are stale
+        // (the chat goes on from there), as unslide's rule says
+        const int64_t split2 = rec->views[kv].split;
+        err.clear();
+        check(r.store->unslide(*rec, 300, err), "moving window: the unslide to the rewind");
+        g_err = err;
+        g_err.clear();
+        check(rec->views[kv].split < split2, "moving window: the window came back down to the rewind");
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            check(positions_match(r.spec.state[i], rec->views[i], 0, 300, (int) i), "moving window: every position whole to the rewind");
+    }
+
+    // ---- qfn-kv-145: a context not in use costs nothing ------------------------------------------------------
+    {
+        Rig r(false, false, 4096, 16, true, "", [](saguaro::conv::StoreConfig& sc) { sc.resident = 1; });
+        std::string err;
+        saguaro::conv::Record* a = r.store->create(0, err);
+        saguaro::conv::Record* b = r.store->create(0, err);
+        check(a != nullptr && b != nullptr, "idle: two conversations");
+        if (!a || !b) return 1;
+        for (saguaro::conv::Record* x : {a, b}) {
+            err.clear();
+            check(r.store->ensure_cells(*x, 200, err), "idle: the parts grow");
+            g_err = err;
+            g_err.clear();
+            x->fed.assign(200, 7);
+            for (size_t i = 0; i < r.spec.state.size(); ++i) write_positions(r.spec.state[i], x->views[i], 0, 200, (int) i);
+        }
+        std::vector<std::vector<uint8_t>> want_b;
+        for (size_t i = 0; i < r.spec.state.size(); ++i) want_b.push_back(live_bytes(r.spec.state[i], b->views[i], 200));
+        r.store->touch(*a);   // a is the recent one; b is the least recently used
+        r.store->settle();
+        check(b->tier == saguaro::conv::Tier::host, "idle: the one not in use leaves the card");
+        check_eq(r.store->device_bytes(*b), 0, "idle: a context not in use costs nothing");
+        check(a->tier == saguaro::conv::Tier::device, "idle: the one in use stays on the card");
+        // its bytes stay in RAM: it comes back whole
+        err.clear();
+        check(r.store->make_resident(*b, err), "idle: it comes back");
+        g_err = err;
+        g_err.clear();
+        for (size_t i = 0; i < r.spec.state.size(); ++i)
+            check(live_bytes(r.spec.state[i], b->views[i], 200) == want_b[i], "idle: every part whole after the park");
     }
 
     if (failures != 0) {
