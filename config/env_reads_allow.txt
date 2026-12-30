@@ -2307,6 +2307,7 @@ tools/check_tests_leave_nothing.py	SAGUARO_TEST_BUILD_TOP
 tools/ds4/concurrent_check.py	SAGUARO_API_KEY
 tools/gate/g0.py	SAGUARO_G0_KERNEL_CMD
 tools/gate/run.py	SAGUARO_CLOCK_CMD
+tools/gate/small_ram.py	SAGUARO_IK2_SLOT_DIR
 tools/gate/test_gate_run.py	SAGUARO_TEST_EXE
 tools/gen_env_switch_table.py	SAGUARO_X
 tools/hip/bench_prefill.py	SAGUARO_API_KEY
