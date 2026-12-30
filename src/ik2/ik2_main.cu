@@ -41,6 +41,7 @@
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "saguaro/program/prompt_chunks.hpp"   // (PF1: a read's equal chunks)
 #include "saguaro/artifact/gguf_reader.hpp"
+#include "saguaro/experts/s3fifo.hpp"   // (PLAN-ik2-policy-145: the cache's eviction decisions - the shared pure policy the pools below run on)
 #include "saguaro/program/restore.hpp"   // (a saved conversation's disk read off the serve thread)
 #include "sf_codecs.h"
 #include "strata_inkling.hpp"
@@ -1528,11 +1529,9 @@ inline uintptr_t hot_page() {   // (the host's page: SAGUARO_IK2_HOT's own pinne
 #endif
 }
 struct ExpertCache {
-    static constexpr uint8_t kMaxFreq = 7;
     struct Pool {
         size_t slot_bytes = 0;
-        int n_slots = 0, prob_cap = 0, n_layers = 0;
-        int n_active = 0;               // slots in use as cache; [n_active, n_slots) lent out (lend)
+        int n_layers = 0;
         int n_load = 0;                 // (b4, merge review 11-29 MEDIUM: the slot count at the load - kv_take's
                                         //  keep floor comes from this, not from the shrinking n_slots, so one
                                         //  kv_take call can never demote past the documented quarter)
@@ -1548,16 +1547,11 @@ struct ExpertCache {
         size_t first_mapped = 0;
         int n_first = 0;
         std::vector<uint8_t*> hruns;
-        std::vector<int> owner;         // slot -> expert idx (l * E + e), -1 if free
-        std::vector<uint64_t> used;     // slot -> last tick
-        std::vector<uint64_t> sseq;     // slot -> lazy batch seq (0: none)
-        std::vector<uint8_t> qid;       // 0=free, 1=prob, 2=main
-        std::vector<uint8_t> freq;      // saturating access counter [0..kMaxFreq]
-        std::vector<int> prev, next;
-        int prob_head = -1, prob_tail = -1, prob_sz = 0;
-        int main_head = -1, main_tail = -1, main_sz = 0;
-        int free_head = -1;
-        uint64_t ghost_seq = 1;
+        // (PLAN-ik2-policy-145: the eviction decisions are the shared pure policy - the S3-FIFO queues,
+        //  the ghost window, the access counters, the free list, the lend / give-back books, the resize /
+        //  reset / requeue the give-way and compaction paths drive; the slot count and the lent count
+        //  (n_active, [n_active, n_slots) lent out) are its, the device fields above stay this pool's)
+        saguaro::experts::S3Fifo fifo;
     };
 
     int n_layers = 0, E = 0;
@@ -1587,9 +1581,8 @@ struct ExpertCache {
     uint8_t* ram_at(int l, int e) const {
         return host_at.empty() ? nullptr : host_at[(size_t) l * E + e];
     }
-    std::vector<uint64_t> ghost_at;    // l * E + e -> ghost_seq when evicted in decode (0: none)
     int last_handle = -1;
-    bool scan = false;   // a long prefill's pass (evict_scan; SAGUARO_IK2_SCAN=0: off)
+    bool scan = false;   // a long prefill's pass (the shared policy's scan rule; SAGUARO_IK2_SCAN=0: off)
     // the offload path's tier (set before init): the pools are only what the profile is worth a byte - no minimum
     // of a layer's experts (prompts take their misses through the staging ring, run_prefill_moe), none merged
     bool tier_only = false;
@@ -1598,135 +1591,20 @@ struct ExpertCache {
     uint64_t tick = 0, hits = 0, misses = 0, bytes_up = 0;
     double t_up = 0;
 
-    static void push_back(Pool& P, int q, int s) {
-        P.qid[s] = (uint8_t) q;
-        P.prev[s] = -1;
-        P.next[s] = -1;
-        int& hd = q == 1 ? P.prob_head : P.main_head;
-        int& tl = q == 1 ? P.prob_tail : P.main_tail;
-        int& sz = q == 1 ? P.prob_sz : P.main_sz;
-        if (tl < 0) hd = tl = s;
-        else P.next[tl] = s, P.prev[s] = tl, tl = s;
-        ++sz;
+    // (PLAN-ik2-policy-145: the shared policy's two hooks.  The lazy-copy ring is the device's, so the
+    //  engine answers "is this slot's copy still in flight" from its own sequence marks - the cheap
+    //  check first, the poll only when it says maybe - and settles the ring when every candidate was
+    //  in flight: the stream synchronised, the landed mark brought up to the last queued batch.  What
+    //  the old alloc_slot did between its two attempts, and nothing more.)
+    static bool cache_in_flight(void* v, int s) {
+        Pool& P = *static_cast<Pool*>(v);
+        if (P.fifo.sseq_ref(s) <= g_seq_done) return false;
+        lazy_poll();
+        return P.fifo.sseq_ref(s) > g_seq_done;
     }
-    static int pop_front(Pool& P, int q) {
-        int& hd = q == 1 ? P.prob_head : P.main_head;
-        int& tl = q == 1 ? P.prob_tail : P.main_tail;
-        int& sz = q == 1 ? P.prob_sz : P.main_sz;
-        const int s = hd;
-        if (s < 0) return -1;
-        hd = P.next[s];
-        if (hd >= 0) P.prev[hd] = -1;
-        else tl = -1;
-        P.prev[s] = P.next[s] = -1;
-        P.qid[s] = 0;
-        --sz;
-        return s;
-    }
-    static int evict_from_prob(Pool& P, uint64_t t, bool& saw_busy_lazy) {
-        const int n = P.prob_sz;
-        for (int i = 0; i < n; ++i) {
-            const int s = pop_front(P, 1);
-            if (P.used[s] >= t) {
-                push_back(P, 1, s);
-                continue;
-            }
-            if (P.sseq[s] > g_seq_done) {
-                lazy_poll();
-                if (P.sseq[s] > g_seq_done) {
-                    saw_busy_lazy = true;
-                    push_back(P, 1, s);
-                    continue;
-                }
-            }
-            if (P.freq[s] > 0) {
-                P.freq[s] = std::min<uint8_t>(P.freq[s] - 1, 1);
-                push_back(P, 2, s);
-                continue;
-            }
-            return s;
-        }
-        return -1;
-    }
-    static int evict_from_main(Pool& P, uint64_t t, bool& saw_busy_lazy) {
-        int pinned_run = 0;
-        while (P.main_sz > 0 && pinned_run < P.main_sz) {
-            const int s = pop_front(P, 2);
-            if (P.used[s] >= t) {
-                ++pinned_run;
-                push_back(P, 2, s);
-                continue;
-            }
-            if (P.sseq[s] > g_seq_done) {
-                lazy_poll();
-                if (P.sseq[s] > g_seq_done) {
-                    saw_busy_lazy = true;
-                    ++pinned_run;
-                    push_back(P, 2, s);
-                    continue;
-                }
-            }
-            pinned_run = 0;
-            if (P.freq[s] > 0) {
-                --P.freq[s];
-                push_back(P, 2, s);
-                continue;
-            }
-            return s;
-        }
-        return -1;
-    }
-    // A pass that streams nearly every expert of every layer in order (a long prefill), once the cache is full:
-    // the victim is the most recently taken probation slot that is free to go (in practice an expert of the layer
-    // just computed), not the oldest. Under the usual order such a pass, larger than the cache, evicts the experts of
-    // the layers it is about to reach, and the next pass finds none of them (32k after other prompts: 9% hits);
-    // like this, the streamed experts take turns in a few slots and the rest of the cache stays for the next pass.
-    static int evict_scan(Pool& P, uint64_t t) {
-        for (int s = P.prob_tail; s >= 0; s = P.prev[s]) {
-            if (P.used[s] >= t) continue;
-            if (P.sseq[s] > g_seq_done) {
-                lazy_poll();
-                if (P.sseq[s] > g_seq_done) continue;
-            }
-            unlink(P, s);
-            return s;
-        }
-        return -1;
-    }
-    static int alloc_slot(Pool& P, uint64_t t, bool scan = false) {
-        if (P.free_head >= 0) {
-            const int s = P.free_head;
-            P.free_head = P.next[s];
-            P.next[s] = P.prev[s] = -1;
-            return s;
-        }
-        if (scan) {
-            const int s = evict_scan(P, t);
-            if (s >= 0) return s;
-        }
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            bool saw_busy_lazy = false;
-            int s = -1;
-            if (P.prob_sz > P.prob_cap || P.main_sz == 0) {
-                s = evict_from_prob(P, t, saw_busy_lazy);
-                if (s < 0) s = evict_from_main(P, t, saw_busy_lazy);
-            } else {
-                s = evict_from_main(P, t, saw_busy_lazy);
-                if (s < 0) {
-                    const int prev_main = P.main_sz;
-                    s = evict_from_prob(P, t, saw_busy_lazy);
-                    if (s < 0 && P.main_sz > prev_main) s = evict_from_main(P, t, saw_busy_lazy);
-                }
-            }
-            if (s >= 0) return s;
-            if (attempt == 0 && saw_busy_lazy) {
-                CU(cudaStreamSynchronize(g_cs));
-                g_seq_done = g_seq_next - 1;
-                continue;
-            }
-            break;
-        }
-        die("expert cache: no slot free");
+    static void cache_settle(void*) {
+        CU(cudaStreamSynchronize(g_cs));
+        g_seq_done = g_seq_next - 1;
     }
 
     // Every expert resident, each in a pool of its own size (a Strata pack's packed kMIX experts: an expert's bytes
@@ -1744,21 +1622,20 @@ struct ExpertCache {
         if (need > budget) return false;
         layer_pool.assign(n_layers, -1);
         loc.assign((size_t) n_layers * E, -1);
-        ghost_at.assign((size_t) n_layers * E, 0);
         host_at.assign((size_t) n_layers * E, nullptr);
         xpool.assign((size_t) n_layers * E, -1);
         for (auto& kv : by_sb) {
             Pool P;
             P.slot_bytes = kv.first;
-            P.n_slots = (int) kv.second.size();
-            P.n_layers = P.n_slots / E;   // (whole layers: every expert has its slot - the resident check)
+            const int ns = (int) kv.second.size();
+            P.n_layers = ns / E;   // (whole layers: every expert has its slot - the resident check)
+            P.fifo.init(ns);
             for (int idx : kv.second) xpool[idx] = (int) pools.size();
             pools.push_back(std::move(P));
         }
         for (int l = 0; l < n_layers; ++l) layer_pool[l] = xpool[(size_t) l * E];
         for (auto& P : pools) {
-            P.prob_cap = std::max(1, P.n_slots / 5);
-            P.n_load = P.n_slots;   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
+            P.n_load = P.fifo.n_slots();   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
             if (pools_vmm) {   // (b4: on an elastic VMM start the pool is a growable range, not a cudaMalloc.
                                //  The batch 6's step 5 / root cause A: ONE failed open used to clear pools_vmm
                                //  for every pool and drop verr unheard - now only THAT pool falls back (its
@@ -1768,7 +1645,7 @@ struct ExpertCache {
                 int pd = 0;
                 cudaGetDevice(&pd);
                 const size_t pi = (size_t) (&P - pools.data());
-                if (pool_vmm_open(pd, (size_t) P.n_slots * P.slot_bytes, P.resv, verr)) {
+                if (pool_vmm_open(pd, (size_t) P.fifo.n_slots() * P.slot_bytes, P.resv, verr)) {
                     P.data = P.resv.ptr();
                     std::fprintf(stderr, "saguaro ik2: expert pool %zu on VMM: %zu MiB in %zu units of %zu MiB"
                                          " (reclaimable)\n",
@@ -1777,19 +1654,9 @@ struct ExpertCache {
                     std::fprintf(stderr, "saguaro ik2: expert pool %zu not reclaimable (%s): plain allocation\n",
                                  pi, verr.c_str());
             }
-            if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
-            P.n_first = P.n_slots;   // (ik2-give, unit 3: the load's size - a take commits back to it)
+            if (!P.data) P.data = dalloc<uint8_t>((size_t) P.fifo.n_slots() * P.slot_bytes);
+            P.n_first = P.fifo.n_slots();   // (ik2-give, unit 3: the load's size - a take commits back to it)
             P.first_mapped = P.resv.base ? P.resv.mapped : 0;
-            P.owner.assign(P.n_slots, -1);
-            P.used.assign(P.n_slots, 0);
-            P.sseq.assign(P.n_slots, 0);
-            P.qid.assign(P.n_slots, 0);
-            P.freq.assign(P.n_slots, 0);
-            P.prev.assign(P.n_slots, -1);
-            P.next.assign(P.n_slots, -1);
-            for (int s = 0; s < P.n_slots - 1; ++s) P.next[s] = s + 1;
-            P.free_head = P.n_slots > 0 ? 0 : -1;
-            P.n_active = P.n_slots;
         }
         return true;
     }
@@ -1799,7 +1666,6 @@ struct ExpertCache {
         E = E_in;
         layer_pool.assign(n_layers, -1);
         loc.assign((size_t) n_layers * E, -1);
-        ghost_at.assign((size_t) n_layers * E, 0);
         host_at.assign((size_t) n_layers * E, nullptr);
         struct Group {
             size_t sb;
@@ -1861,7 +1727,9 @@ struct ExpertCache {
         const int min_base = no_min ? 0 : soft_min <= budget ? E + 16 : E;
 
         pools.resize(grps.size());
-        std::vector<int> pmin(grps.size()), pmax(grps.size());
+        std::vector<int> pmin(grps.size()), pmax(grps.size()), ns(grps.size(), 0);   // (the sizing arithmetic's
+                                                                                      //  slot counts - the policy's
+                                                                                      //  books take them at the end)
         for (size_t p = 0; p < grps.size(); ++p) {
             pools[p].slot_bytes = grps[p].sb;
             pools[p].n_layers = (int) grps[p].layers.size();
@@ -1885,8 +1753,8 @@ struct ExpertCache {
         }
         size_t used = 0;
         for (size_t p = 0; p < pools.size(); ++p) {
-            pools[p].n_slots = std::clamp((int) std::floor(pools[p].n_layers * lo), pmin[p], pmax[p]);
-            used += (size_t) pools[p].n_slots * pools[p].slot_bytes;
+            ns[p] = std::clamp((int) std::floor(pools[p].n_layers * lo), pmin[p], pmax[p]);
+            used += (size_t) ns[p] * pools[p].slot_bytes;
         }
         if (smart_mode && g_off_dynamic && grps.size() == 2) {
             // (the tail layers' pool: a fifth of the budget by default - on a Tesla T4 256 slots, decode +12 % / +16 % at
@@ -1894,11 +1762,11 @@ struct ExpertCache {
             const int tail_want = getenv("SAGUARO_IK2_TAIL_SLOTS") ? std::atoi(getenv("SAGUARO_IK2_TAIL_SLOTS"))
                                                                  : (int) (budget / 5 / std::max<size_t>(1, pools[1].slot_bytes));
             const int t_slots = std::clamp(tail_want, std::min(16, pmax[1]), pmax[1]);
-            pools[1].n_slots = t_slots;
+            ns[1] = t_slots;
             const size_t tb = (size_t) t_slots * pools[1].slot_bytes;
             const size_t p0b = budget > tb ? budget - tb : 0;
-            pools[0].n_slots = std::clamp((int) (p0b / pools[0].slot_bytes), std::min(16, pmax[0]), pmax[0]);
-            used = (size_t) pools[0].n_slots * pools[0].slot_bytes + tb;
+            ns[0] = std::clamp((int) (p0b / pools[0].slot_bytes), std::min(16, pmax[0]), pmax[0]);
+            used = (size_t) ns[0] * pools[0].slot_bytes + tb;
         } else if (value && value->size() == (size_t) n_layers * E) {
             // (the offload path's tier: the pools sized by what their experts are worth a byte - a profile's picks
             //  over the slot's bytes, the most first - each pool at least its minimum, the prompt path's)
@@ -1910,7 +1778,7 @@ struct ExpertCache {
             size_t left = budget;
             for (size_t p = 0; p < pools.size(); ++p) {
                 std::sort(by_pool[p].begin(), by_pool[p].end(), std::greater<double>());
-                pools[p].n_slots = pmin[p];
+                ns[p] = pmin[p];
                 left -= std::min(left, (size_t) pmin[p] * pools[p].slot_bytes);
                 for (size_t i = (size_t) pmin[p]; i < by_pool[p].size(); ++i)
                     ord.push_back({by_pool[p][i] / (double) pools[p].slot_bytes, (int) p});
@@ -1918,7 +1786,8 @@ struct ExpertCache {
             std::stable_sort(ord.begin(), ord.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (const auto& o : ord) {
                 Pool& P = pools[(size_t) o.second];
-                if (P.n_slots < pmax[(size_t) o.second] && P.slot_bytes <= left) ++P.n_slots, left -= P.slot_bytes;
+                if (ns[(size_t) o.second] < pmax[(size_t) o.second] && P.slot_bytes <= left)
+                    ++ns[(size_t) o.second], left -= P.slot_bytes;
             }
             used = budget - left;
         }
@@ -1927,8 +1796,8 @@ struct ExpertCache {
         while (grew) {
             grew = false;
             for (size_t p = 0; p < pools.size(); ++p) {
-                if (pools[p].n_slots < pmax[p] && pools[p].slot_bytes <= rem) {
-                    ++pools[p].n_slots;
+                if (ns[p] < pmax[p] && pools[p].slot_bytes <= rem) {
+                    ++ns[p];
                     rem -= pools[p].slot_bytes;
                     grew = true;
                 }
@@ -1936,15 +1805,15 @@ struct ExpertCache {
         }
         for (size_t p = 0; p < pools.size(); ++p) {
             Pool& P = pools[p];
-            P.prob_cap = std::max(1, P.n_slots / 5);
-            P.n_load = P.n_slots;   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
+            P.n_load = ns[p];   // (b4: the quarter the tier keeps is a quarter of this, not of the shrinking n_slots)
+            P.fifo.init(ns[p]);
             if (pools_vmm) {   // (b4 / the batch 6's step 5: as in init_packed - a failed open falls back this
                                //  pool alone (resv.base stays 0), says so with the driver's verr, and leaves the
                                //  rest of the tier reclaimable)
                 std::string verr;
                 int pd = 0;
                 cudaGetDevice(&pd);
-                if (pool_vmm_open(pd, (size_t) P.n_slots * P.slot_bytes, P.resv, verr)) {
+                if (pool_vmm_open(pd, (size_t) P.fifo.n_slots() * P.slot_bytes, P.resv, verr)) {
                     P.data = P.resv.ptr();
                     std::fprintf(stderr, "saguaro ik2: expert pool %zu on VMM: %zu MiB in %zu units of %zu MiB"
                                          " (reclaimable)\n",
@@ -1953,32 +1822,22 @@ struct ExpertCache {
                     std::fprintf(stderr, "saguaro ik2: expert pool %zu not reclaimable (%s): plain allocation\n",
                                  p, verr.c_str());
             }
-            if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
-            P.n_first = P.n_slots;   // (ik2-give, unit 3: the load's size - a take commits back to it)
+            if (!P.data) P.data = dalloc<uint8_t>((size_t) P.fifo.n_slots() * P.slot_bytes);
+            P.n_first = P.fifo.n_slots();   // (ik2-give, unit 3: the load's size - a take commits back to it)
             P.first_mapped = P.resv.base ? P.resv.mapped : 0;
-            P.owner.assign(P.n_slots, -1);
-            P.used.assign(P.n_slots, 0);
-            P.sseq.assign(P.n_slots, 0);
-            P.qid.assign(P.n_slots, 0);
-            P.freq.assign(P.n_slots, 0);
-            P.prev.assign(P.n_slots, -1);
-            P.next.assign(P.n_slots, -1);
-            for (int s = 0; s < P.n_slots - 1; ++s) P.next[s] = s + 1;
-            P.free_head = P.n_slots > 0 ? 0 : -1;
-            P.n_active = P.n_slots;
         }
     }
     int total_slots() const {
         int s = 0;
-        for (const auto& P : pools) s += P.n_slots;
+        for (const auto& P : pools) s += P.fifo.n_slots();
         return s;
     }
     size_t total_bytes() const {
         size_t b = 0;
-        for (const auto& P : pools) b += (size_t) P.n_slots * P.slot_bytes;
+        for (const auto& P : pools) b += (size_t) P.fifo.n_slots() * P.slot_bytes;
         return b;
     }
-    uint64_t& slot_sseq(int handle) { return pools[handle >> 20].sseq[handle & 0xfffff]; }
+    uint64_t& slot_sseq(int handle) { return pools[handle >> 20].fifo.sseq_ref(handle & 0xfffff); }
     // the slot of expert e of layer l, its blocks copied in if missing; pinned for this tick (not evicted in it)
     // st: the stream the copy is queued on; *missed (given): whether it was copied in now
     // copy false: the slot is taken but its blocks are the caller's to copy in (copy_in)
@@ -1992,8 +1851,7 @@ struct ExpertCache {
         if (loc[idx] >= 0) {
             const int s = loc[idx];
             ++hits;
-            P.used[s] = t;
-            if (P.freq[s] < kMaxFreq) ++P.freq[s];
+            P.fifo.note_hit(s, t);
             last_handle = (p << 20) | s;
             return P.data + (size_t) s * P.slot_bytes;
         }
@@ -2004,74 +1862,42 @@ struct ExpertCache {
         //  expert's bytes stand in the tier's pinned RAM run and the layer's device table already points at
         //  them (kv_take step 6), so its pick reads them through the bus and takes NO slot: after a demotion
         //  the queues stand reset and the free list holds no more than it held before it (the compaction moved
-        //  the survivors into the victims' place), so alloc_slot found neither a free slot nor a victim. And
-        //  pulling the expert back into a slot was never the answer: it would evict a survivor whose address
-        //  stands in every layer's table blob - the CUDA graphs read those per token and nothing after a
-        //  kv_take rewrites them - b4's one-way rule, this time with its WHY. The same rule at the callers
-        //  that batch their misses: prefetch_layer and the prefill's exec skip demoted experts so no copy_in
-        //  is ever queued onto these bytes (they are written exactly once, by kv_take, before its stream wait))
+        //  the survivors into the victims' place), so the policy's acquire found neither a free slot nor a
+        //  victim. And pulling the expert back into a slot was never the answer: it would evict a survivor
+        //  whose address stands in every layer's table blob - the CUDA graphs read those per token and nothing
+        //  after a kv_take rewrites them - b4's one-way rule, this time with its WHY. The same rule at the
+        //  callers that batch their misses: prefetch_layer and the prefill's exec skip demoted experts so no
+        //  copy_in is ever queued onto these bytes (they are written exactly once, by kv_take, before its
+        //  stream wait))
         if (!host_at.empty() && host_at[idx]) {
             last_handle = -1;
             return host_at[idx];
         }
-        const int best = alloc_slot(P, t, scan);
-        if (P.owner[best] >= 0) {
-            const int old_idx = P.owner[best];
-            loc[old_idx] = -1;
-            if (!is_prefill) ghost_at[old_idx] = P.ghost_seq;
-        }
-        if (!is_prefill) ++P.ghost_seq;
-        const bool is_ghost = !is_prefill && ghost_at[idx] != 0 && (P.ghost_seq - ghost_at[idx]) <= (uint64_t) P.n_slots;
-        P.owner[best] = idx;
-        P.used[best] = t;
-        P.sseq[best] = 0;
-        P.freq[best] = is_ghost ? 1 : 0;
-        push_back(P, is_ghost ? 2 : 1, best);
+        // (PLAN-ik2-policy-145: the decision is the shared policy's - the slot, the victim and its ghost
+        //  record are the S3Fifo's; the engine keeps the victim's un-placing (loc) and the copy)
+        const saguaro::experts::S3Fifo::Hooks hooks{&cache_in_flight, &cache_settle, &P};
+        int best = -1, victim = -1;
+        if (!P.fifo.acquire(idx, t, is_prefill, scan, hooks, best, victim))
+            die("expert cache: no slot free");
+        if (victim >= 0) loc[victim] = -1;
         loc[idx] = best;
         last_handle = (p << 20) | best;
         uint8_t* dst = P.data + (size_t) best * P.slot_bytes;
         if (copy) copy_in(Ly, e, dst, st);
         return dst;
     }
-    static void unlink(Pool& P, int s) {
-        const int q = P.qid[s];
-        if (!q) return;
-        int& hd = q == 1 ? P.prob_head : P.main_head;
-        int& tl = q == 1 ? P.prob_tail : P.main_tail;
-        int& sz = q == 1 ? P.prob_sz : P.main_sz;
-        if (P.prev[s] >= 0) P.next[P.prev[s]] = P.next[s];
-        else hd = P.next[s];
-        if (P.next[s] >= 0) P.prev[P.next[s]] = P.prev[s];
-        else tl = P.prev[s];
-        P.prev[s] = P.next[s] = -1;
-        P.qid[s] = 0;
-        --sz;
-    }
-    static void rebuild_free(Pool& P) {
-        P.free_head = -1;
-        for (int s = P.n_active - 1; s >= 0; --s)
-            if (P.owner[s] < 0 && P.qid[s] == 0) P.next[s] = P.free_head, P.prev[s] = -1, P.free_head = s;
-    }
     // Lends the last k cache slots of pool p as one block of scratch (the experts in them are dropped), for a long
     // prefill whose passes stream the experts anyway; give_back() makes them cache slots again. Nothing may be in
     // flight on those slots (the caller synchronizes first).
     uint8_t* lend(int p, int k) {
         Pool& P = pools[p];
-        if (k <= 0 || k > P.n_active) return nullptr;
-        const int s0 = P.n_active - k;
-        for (int s = s0; s < P.n_active; ++s) {
-            unlink(P, s);
-            if (P.owner[s] >= 0) loc[P.owner[s]] = -1, P.owner[s] = -1;
-            P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
-        }
-        P.n_active = s0;
-        rebuild_free(P);
+        if (k <= 0 || k > P.fifo.n_active()) return nullptr;
+        const int s0 = P.fifo.n_active() - k;
+        for (const int dropped : P.fifo.detach_last(k)) loc[(size_t) dropped] = -1;
         return P.data + (size_t) s0 * P.slot_bytes;
     }
     void give_back(int p) {
-        Pool& P = pools[p];
-        P.n_active = P.n_slots;
-        rebuild_free(P);
+        pools[p].fifo.give_back();
     }
     bool has(int l, int e) const { return loc[l * E + e] >= 0; }
     void copy_in(const Layer& Ly, int e, uint8_t* dst, cudaStream_t st) {
@@ -2655,13 +2481,13 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
             //  nothing: plan.freed counts whole units only, and the shrink below (which rounds its target up to
             //  the same unit) returns exactly that many)
             const ik2plan::TakePlan plan = ik2plan::take_plan(
-                P.freq, P.used, P.owner, P.sseq, g_seq_done, P.slot_bytes, P.resv.unit, bytes - freed,
-                std::max(P.n_load / 4, 1));
+                P.fifo.freq(), P.fifo.used(), P.fifo.owner(), P.fifo.sseq(), g_seq_done, P.slot_bytes, P.resv.unit,
+                bytes - freed, std::max(P.n_load / 4, 1));
             if (plan.slots.empty()) continue;   // (at the floor, or too small to have one: init_packed's one-slot
                                                 //  packs keep their single slot - take_plan's floor is never below
                                                 //  one - so such a pool simply never gives way; the grow's error
                                                 //  then says the tier has nothing, which is the graceful case)
-            const int n0 = P.n_slots, n1 = n0 - (int) plan.slots.size();
+            const int n0 = P.fifo.n_slots(), n1 = n0 - (int) plan.slots.size();
             // (the card batch 12's ask: with SAGUARO_DEBUG_VA set, every copy this pool queues prints its two
             //  spans and the extent they must sit inside - range base, cap and current mapped figure - so a
             //  faulting row says WHERE, not only that the GPU faulted)
@@ -2685,7 +2511,7 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
             P.hruns.push_back(hr);
             for (size_t i = 0; i < plan.slots.size(); ++i) {
                 const int s = plan.slots[i];
-                EC.host_at[P.owner[s]] = hr + i * P.slot_bytes;
+                EC.host_at[P.fifo.owner_at(s)] = hr + i * P.slot_bytes;
                 // (the mortar card 11-29 batch 8's SIGSEGV: a cudaMemcpyDeviceToHost with the pool's VMM address
                 //  as its source is taken for a host-memory copy by this ROCm's runtime - a memmove over a
                 //  device-only VA, signal 11 on the first demotion.  The GPU moves the slot instead: reading a
@@ -2704,28 +2530,29 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
             //    true survivors only, below.size() >= above.size() hold (their difference is the pool's free-slot
             //    count), and the demoted experts' EC.loc stay -1 so the step-6 table can never point one back at
             //    a slot that shrink is about to unmap.
-            for (int s : plan.slots)
-                ExpertCache::unlink(P, s), EC.loc[P.owner[s]] = -1, P.owner[s] = -1,
-                P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
+            for (int s : plan.slots) {
+                const int v = P.fifo.detach(s);
+                if (v >= 0) EC.loc[v] = -1;
+                P.fifo.clear_marks(s);
+            }
             // 3. compact: the survivors above the keep line move down into the freed slots (destinations and
             //    sources are disjoint: destinations are below n1, sources at or above it)
             std::vector<int> below, above;
             for (int s = 0; s < n1; ++s)
-                if (plan.slots.end() != std::find(plan.slots.begin(), plan.slots.end(), s) || P.owner[s] < 0)
+                if (plan.slots.end() != std::find(plan.slots.begin(), plan.slots.end(), s) || P.fifo.owner_at(s) < 0)
                     below.push_back(s);
             for (int s = n1; s < n0; ++s)
-                if (P.owner[s] >= 0) above.push_back(s);
+                if (P.fifo.owner_at(s) >= 0) above.push_back(s);
             for (size_t i = 0; i < above.size(); ++i) {
                 const int d = below[i], s = above[i];
-                const int idx = P.owner[s];
+                const int idx = P.fifo.owner_at(s);
                 // (the batch 8's same rule on this copy: both ends are the range's VA - the device moves the
                 //  slot, never the runtime's host-side copy path)
                 dbg_op("move", P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes);
                 k::copy_span(P.data + (size_t) d * P.slot_bytes, P.data + (size_t) s * P.slot_bytes,
                              P.slot_bytes, g_s);
                 EC.loc[idx] = d;
-                P.owner[d] = idx, P.used[d] = P.used[s], P.sseq[d] = P.sseq[s], P.freq[d] = P.freq[s];
-                P.owner[s] = -1, P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
+                P.fifo.move_marks(s, d);
             }
             // 4. the pool is the kept slots now: the queues were the eviction machinery of a tier that could
             //    refill - on this start nothing refills, so they reset with the free list (b4's demotion is one
@@ -2735,15 +2562,9 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
             //    one outside a kv_take would leave a table entry on the wrong expert, and nothing on this
             //    start needs eviction - get() hands a demoted expert's pick its host RAM copy (step 1's run,
             //    which step 6 pointed the table at), so after a demotion no caller asks a pool for a slot.
-            //    The die at alloc_slot stayed reachable for the state that always meant a bug: a miss on a
-            //    resident-start expert with neither a free slot nor an evictable one.
-            for (int s = 0; s < n0; ++s) P.prev[s] = P.next[s] = -1, P.qid[s] = 0;
-            P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
-            P.prob_sz = P.main_sz = 0;
-            P.n_slots = P.n_active = n1;
-            P.owner.resize(n1, -1), P.used.resize(n1, 0), P.sseq.resize(n1, 0), P.qid.resize(n1, 0);
-            P.freq.resize(n1, 0), P.prev.resize(n1, -1), P.next.resize(n1, -1);   // (take_plan reads owner.size())
-            ExpertCache::rebuild_free(P);
+            //    The die at the policy's acquire stayed reachable for the state that always meant a bug: a
+            //    miss on a resident-start expert with neither a free slot nor an evictable one.
+            P.fifo.reset_and_resize(n1);
             // (the merge review 11-29's CRITICAL: the step-3 copies are queued on g_s and read the survivors' old
             //  slots at or above the keep line - the very tail this shrink unmaps.  The all-streams sync at the top
             //  waited for what existed before kv_take, not for copies kv_take itself queued: wait this pool's stream
@@ -3547,7 +3368,7 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     if (!g_overlap || g_prof || l >= M.c.n_layer || (!dual() && M.L[l].dev != g_cur)) return;
     const Work& U = Wpop ? *Wpop : W;   // (whose picks so far: under EP, GPU 0's)
     const int E = M.c.E, pi = EC.layer_pool[l];
-    if (pi < 0 || EC.pools[pi].n_active < (ahead + 1) * E + 64) return;
+    if (pi < 0 || EC.pools[pi].fifo.n_active() < (ahead + 1) * E + 64) return;
     Layer& Ly = M.L[l];
     const uint64_t t = EC.tick + (uint64_t) ahead;   // (the tick its layer will run in: kept till then)
     W.pf_bs[pr].assign(E, -1);
@@ -6067,24 +5888,14 @@ void cache_to_host() {
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         ExpertCache::Pool& P = EC.pools[p];
         const k::OffCache& dc = g_offs.dcache[p];
-        const size_t n = (size_t) P.n_slots;
+        const size_t n = (size_t) P.fifo.n_slots();
         int hand = 0;
         if (n) {
-            CU(cudaMemcpy(P.owner.data(), dc.owner, n * sizeof(int), cudaMemcpyDeviceToHost));
-            CU(cudaMemcpy(P.freq.data(), dc.freq, n, cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(P.fifo.owner().data(), dc.owner, n * sizeof(int), cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(P.fifo.freq().data(), dc.freq, n, cudaMemcpyDeviceToHost));
             CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
         }
-        P.prob_head = P.prob_tail = P.main_head = P.main_tail = -1;
-        P.prob_sz = P.main_sz = 0;
-        for (size_t s = 0; s < n; ++s) {
-            P.used[s] = 0, P.sseq[s] = 0, P.qid[s] = 0, P.prev[s] = P.next[s] = -1;
-            P.freq[s] = std::min<uint8_t>(P.freq[s], ExpertCache::kMaxFreq);
-        }
-        for (size_t i = 0; i < n; ++i) {   // (from the clock's hand on: the card's next victims go first here too)
-            const int s = (int) (((size_t) hand + i) % n);
-            if (P.owner[(size_t) s] >= 0) ExpertCache::push_back(P, P.freq[(size_t) s] ? 2 : 1, s);
-        }
-        ExpertCache::rebuild_free(P);
+        P.fifo.requeue(hand);   // (the queues rebuild from the card's books: the card's next victims go first here too)
     }
     g_offs.host_books = true;
 }
@@ -6098,9 +5909,9 @@ void cache_to_card() {
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const ExpertCache::Pool& P = EC.pools[p];
         const k::OffCache& dc = g_offs.dcache[p];
-        if (!P.n_slots) continue;
-        CU(cudaMemcpy(dc.owner, P.owner.data(), (size_t) P.n_slots * sizeof(int), cudaMemcpyHostToDevice));
-        CU(cudaMemcpy(dc.freq, P.freq.data(), (size_t) P.n_slots, cudaMemcpyHostToDevice));
+        if (!P.fifo.n_slots()) continue;
+        CU(cudaMemcpy(dc.owner, P.fifo.owner().data(), (size_t) P.fifo.n_slots() * sizeof(int), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dc.freq, P.fifo.freq().data(), (size_t) P.fifo.n_slots(), cudaMemcpyHostToDevice));
     }
 }
 
@@ -6114,7 +5925,7 @@ void off_tables(Model& M) {
         const auto& P = EC.pools[EC.layer_pool[l]];
         for (int e = 0; e < c.E; ++e) {
             const int s = EC.loc[(size_t) l * c.E + e];
-            tab[(size_t) l * c.E + e] = s >= 0 && s < P.n_active ? P.data + (size_t) s * P.slot_bytes
+            tab[(size_t) l * c.E + e] = s >= 0 && s < P.fifo.n_active() ? P.data + (size_t) s * P.slot_bytes
                                         : g_two.on && g_held[(size_t) l * c.E + e] ? (const uint8_t*) k::kHeldElsewhere
                                                                                       : nullptr;
             if (!tab[(size_t) l * c.E + e] && g_lend.on)   // (never on two GPUs: lend_init)
@@ -6163,7 +5974,7 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value, bool
         const auto& P = EC.pools[EC.layer_pool[l]];
         for (int e = 0; e < E; ++e) {
             const int s = EC.loc[(size_t) l * E + e];
-            tier[(size_t) l * E + e] = s >= 0 && s < P.n_active;
+            tier[(size_t) l * E + e] = s >= 0 && s < P.fifo.n_active();
         }
     }
     std::vector<int> cand;
@@ -11391,12 +11202,12 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     int p = -1;
     size_t most = 0;
     for (size_t i = 0; i < EC.pools.size(); ++i) {
-        const size_t b = (size_t) EC.pools[i].n_active * EC.pools[i].slot_bytes;
+        const size_t b = (size_t) EC.pools[i].fifo.n_active() * EC.pools[i].slot_bytes;
         if (b > most) most = b, p = (int) i;
     }
     if (p < 0) return W.T_sup;
     const auto& P = EC.pools[p];
-    const int k_max = P.n_active - (2 * c.E + 80);   // (prefetch_layer still needs two layers' slots)
+    const int k_max = P.fifo.n_active() - (2 * c.E + 80);   // (prefetch_layer still needs two layers' slots)
     if (k_max <= 0) return W.T_sup;
     const size_t avail = (size_t) k_max * P.slot_bytes;
     const size_t lg_bytes = long_ctx ? (lg_want * 4 + 255) / 256 * 256 + lg_want * 2 + 256 : 0;
@@ -12346,7 +12157,7 @@ size_t hot_do(Model& M, size_t n) {
             }
             CU(cudaSetDevice(0));
             EC.copy_in(Ly, h % E, dst, g_s);
-            EC.loc[(size_t) h] = s, EC.loc[(size_t) cd] = -1, P.owner[(size_t) s] = h;
+            EC.loc[(size_t) h] = s, EC.loc[(size_t) cd] = -1, P.fifo.set_owner(s, h);
         } else {
             TwoGpu& T = g_peer[w - 1];
             auto& pt = g_hot.ptab[(size_t) w - 1];
@@ -12414,7 +12225,7 @@ void hot_init(Model& M, const std::string& model, const std::vector<double>& pro
     g_hot.where.assign((size_t) nE, -1);
     for (int i = 0; i < nE; ++i) {
         const int l = i / E, s = EC.loc[(size_t) i];
-        if (s >= 0 && s < EC.pools[(size_t) EC.layer_pool[(size_t) l]].n_active) g_hot.where[(size_t) i] = 0;
+        if (s >= 0 && s < EC.pools[(size_t) EC.layer_pool[(size_t) l]].fifo.n_active()) g_hot.where[(size_t) i] = 0;
         else if (g_two.on && g_held[(size_t) i]) g_hot.where[(size_t) i] = (int8_t) g_held[(size_t) i];
     }
     bool any = false;   // (a layer with experts both in VRAM and in RAM)
@@ -14988,9 +14799,9 @@ int main(int argc, char** argv) {
     maya::platform::protocol_printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
                 EC.pools.size(), EC.total_bytes() / 1073741824.0, now() - t_start);
     for (size_t p = 0; p < EC.pools.size(); ++p)
-        maya::platform::protocol_printf("  pool %zu: %d slots of %.1f MiB (%.1f GiB, %d layers)\n", p, EC.pools[p].n_slots,
+        maya::platform::protocol_printf("  pool %zu: %d slots of %.1f MiB (%.1f GiB, %d layers)\n", p, EC.pools[p].fifo.n_slots(),
                     EC.pools[p].slot_bytes / 1048576.0,
-                    (double) EC.pools[p].n_slots * EC.pools[p].slot_bytes / 1073741824.0, EC.pools[p].n_layers);
+                    (double) EC.pools[p].fifo.n_slots() * EC.pools[p].slot_bytes / 1073741824.0, EC.pools[p].n_layers);
     load_mem("expert cache");
     // (P125e b1, preload the offload tier): a card that takes the offload path with NO picks profile copied nothing
     // into its VRAM tier at the load - "offload: 0 of 3072 experts" (ref/REPORT-p125b-ik2-vram.md 2.2) - and every
@@ -15006,7 +14817,7 @@ int main(int argc, char** argv) {
             std::vector<int> ls;
             for (int l = 0; l < c.n_layer; ++l)
                 if (EC.layer_pool[l] == (int) p) ls.push_back(l);
-            int left = EC.pools[p].n_active;
+            int left = EC.pools[p].fifo.n_active();
             for (int e = 0; e < c.E && left > 0; ++e)
                 for (const int l : ls) {
                     if (left <= 0) break;
@@ -15048,7 +14859,7 @@ int main(int argc, char** argv) {
                 // the most picked first; the chosen ones then go in least picked first, so that the evictions that
                 // start from the oldest take the least picked
                 std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
-                const int k = std::min((int) idx.size(), EC.pools[p].n_active);
+                const int k = std::min((int) idx.size(), EC.pools[p].fifo.n_active());
                 for (int i = k - 1; i >= 0; --i) {
                     const int l = idx[i] / c.E, e = idx[i] % c.E;
                     EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, true, true);
@@ -15356,7 +15167,7 @@ int main(int argc, char** argv) {
                 }
                 for (const auto& r : pin.runs) kept += r.second;
                 for (const auto& P : EC.pools)   // (the cache path's least: a layer's every expert in its pool at once)
-                    if (P.n_active < std::min(c.E, P.n_layers * c.E))
+                    if (P.fifo.n_active() < std::min(c.E, P.n_layers * c.E))
                         die(ram_capped ? "SAGUARO_IK2_RAM_GB: the VRAM tier is too small for the cache path the cap needs "
                                          "(a larger cap, or a smaller --max-context)"
                                        : "the offload path: the system would not lock the experts in RAM for the GPU, and the VRAM "
@@ -15427,22 +15238,22 @@ int main(int argc, char** argv) {
                 k::OffCache dc;
                 dc.data = P.data;
                 dc.sb = P.slot_bytes;
-                dc.n = P.n_slots;
+                dc.n = P.fifo.n_slots();
                 dc.loc = g_offs.dcache_loc;
                 dc.ghost = g_offs.dcache_ghost;
-                dc.owner = dalloc<int>(P.n_slots);
-                dc.used = dalloc<uint32_t>(P.n_slots);
-                dc.freq = dalloc<uint8_t>(P.n_slots);
+                dc.owner = dalloc<int>(P.fifo.n_slots());
+                dc.used = dalloc<uint32_t>(P.fifo.n_slots());
+                dc.freq = dalloc<uint8_t>(P.fifo.n_slots());
                 dc.evict_seq = dalloc<uint32_t>(1);
                 dc.hand = dalloc<int>(1);
                 dc.max_freq = mf;
-                dc.ghost_win = P.n_slots * gmult;
-                CU(cudaMemcpy(dc.owner, P.owner.data(), (size_t) P.n_slots * sizeof(int), cudaMemcpyHostToDevice));
-                CU(cudaMemset(dc.used, 0, (size_t) P.n_slots * sizeof(uint32_t)));
-                std::vector<uint8_t> init_freq(P.n_slots, 0);
-                for (int s = 0; s < P.n_slots; ++s)
-                    if (P.owner[s] >= 0) init_freq[s] = 1;
-                CU(cudaMemcpy(dc.freq, init_freq.data(), (size_t) P.n_slots, cudaMemcpyHostToDevice));
+                dc.ghost_win = P.fifo.n_slots() * gmult;
+                CU(cudaMemcpy(dc.owner, P.fifo.owner().data(), (size_t) P.fifo.n_slots() * sizeof(int), cudaMemcpyHostToDevice));
+                CU(cudaMemset(dc.used, 0, (size_t) P.fifo.n_slots() * sizeof(uint32_t)));
+                std::vector<uint8_t> init_freq((size_t) P.fifo.n_slots(), 0);
+                for (int s = 0; s < P.fifo.n_slots(); ++s)
+                    if (P.fifo.owner_at(s) >= 0) init_freq[(size_t) s] = 1;
+                CU(cudaMemcpy(dc.freq, init_freq.data(), (size_t) P.fifo.n_slots(), cudaMemcpyHostToDevice));
                 CU(cudaMemset(dc.evict_seq, 0, sizeof(uint32_t)));
                 CU(cudaMemset(dc.hand, 0, sizeof(int)));
                 g_offs.dcache[p] = dc;
@@ -15618,7 +15429,7 @@ int main(int argc, char** argv) {
     if (g_fast_want && (d == 0 || tpN > 1)) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8 || !m.seg.empty(); };   // (kept as the GGUF's blocks, whole or planar)
         bool all = !EC.pools.empty(), raw = d > 0 || blocks(M.out_w);
-        for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
+        for (const auto& P : EC.pools) all = all && P.fifo.n_active() >= P.n_layers * c.E;
         for (const auto& Ly : M.L)
             raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
         if (all && raw) {
@@ -18540,7 +18351,7 @@ void hosted_give(Model& M, HostedCall& c) {
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const auto& P = EC.pools[p];
         // (the floor: the plan's cache_min_slots - a layer's experts; a pool that loaded with fewer keeps those)
-        pins[p] = {P.n_slots, P.slot_bytes, P.resv.unit, P.resv.mapped, P.first_mapped, P.n_first,
+        pins[p] = {P.fifo.n_slots(), P.slot_bytes, P.resv.unit, P.resv.mapped, P.first_mapped, P.n_first,
                    std::min(EC.E, P.n_load)};
     }
     const auto steps = ik2plan::tier_give_plan(pins, c.bytes);
@@ -18548,7 +18359,7 @@ void hosted_give(Model& M, HostedCall& c) {
     for (const auto& st : steps) {
         ExpertCache::Pool& P = EC.pools[(size_t) st.pool];
         k::OffCache& dc = g_offs.dcache[(size_t) st.pool];
-        const int n0 = P.n_slots;
+        const int n0 = P.fifo.n_slots();
         const size_t before = P.resv.mapped;
         int code = 0;
         const bool shrunk = P.resv.shrink(st.mapped_new, &code);
@@ -18561,9 +18372,8 @@ void hosted_give(Model& M, HostedCall& c) {
         // (the slots past the new end give their experts up; no copy goes back - the RAM store holds every one)
         const int n1 = (int) std::min<size_t>((size_t) n0, after / P.slot_bytes);
         for (int s = n1; s < n0; ++s) {
-            ExpertCache::unlink(P, s);
-            if (P.owner[(size_t) s] >= 0) EC.loc[(size_t) P.owner[(size_t) s]] = -1;
-            P.owner[(size_t) s] = -1;
+            const int v = P.fifo.detach(s);
+            if (v >= 0) EC.loc[(size_t) v] = -1;
         }
         dc.n = n1;
         dc.ghost_win = (uint32_t) ((size_t) n1 * (size_t) g_dc_gmult);
@@ -18571,11 +18381,7 @@ void hosted_give(Model& M, HostedCall& c) {
         CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
         hand = n1 > 0 ? hand % n1 : 0;
         CU(cudaMemcpy(dc.hand, &hand, sizeof(int), cudaMemcpyHostToDevice));
-        P.n_slots = P.n_active = n1;
-        P.owner.resize((size_t) n1, -1), P.used.resize((size_t) n1, 0), P.sseq.resize((size_t) n1, 0);
-        P.qid.resize((size_t) n1, 0), P.freq.resize((size_t) n1, 0);
-        P.prev.resize((size_t) n1, -1), P.next.resize((size_t) n1, -1);
-        ExpertCache::rebuild_free(P);
+        P.fifo.resize_to(n1);
         given += before - after;
         std::fprintf(stderr, "saguaro ik2 give: pool %d gave %d experts, unmapped %zu of %zu units (%.2f GiB)\n",
                      st.pool, n0 - n1, (before - after) / P.resv.unit, before / P.resv.unit,
@@ -18624,7 +18430,7 @@ void hosted_take(Model& M, HostedCall& c) {
     std::vector<ik2plan::GivePool> pins(EC.pools.size());
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const auto& P = EC.pools[p];
-        pins[p] = {P.n_slots, P.slot_bytes, P.resv.unit, P.resv.mapped, P.first_mapped, P.n_first,
+        pins[p] = {P.fifo.n_slots(), P.slot_bytes, P.resv.unit, P.resv.mapped, P.first_mapped, P.n_first,
                    std::min(EC.E, P.n_load)};
     }
     const auto steps = ik2plan::tier_take_plan(pins, c.bytes);
@@ -18632,7 +18438,7 @@ void hosted_take(Model& M, HostedCall& c) {
     for (const auto& st : steps) {
         ExpertCache::Pool& P = EC.pools[(size_t) st.pool];
         k::OffCache& dc = g_offs.dcache[(size_t) st.pool];
-        const int n0 = P.n_slots;
+        const int n0 = P.fifo.n_slots();
         const size_t before = P.resv.mapped;
         std::string cerr;
         if (!P.resv.commit(st.mapped_new, cerr)) {
@@ -18654,11 +18460,7 @@ void hosted_take(Model& M, HostedCall& c) {
         CU(cudaMemcpy(&hand, dc.hand, sizeof(int), cudaMemcpyDeviceToHost));
         hand = n1 > 0 ? hand % n1 : 0;
         CU(cudaMemcpy(dc.hand, &hand, sizeof(int), cudaMemcpyHostToDevice));
-        P.n_slots = P.n_active = n1;
-        P.owner.resize((size_t) n1, -1), P.used.resize((size_t) n1, 0), P.sseq.resize((size_t) n1, 0);
-        P.qid.resize((size_t) n1, 0), P.freq.resize((size_t) n1, 0);
-        P.prev.resize((size_t) n1, -1), P.next.resize((size_t) n1, -1);
-        ExpertCache::rebuild_free(P);
+        P.fifo.resize_to(n1);
         taken += after - before;
         std::fprintf(stderr, "saguaro ik2 give: pool %d took %d slots back, committed %zu of %zu units (%.2f GiB)\n",
                      st.pool, n1 - n0, (after - before) / P.resv.unit, after / P.resv.unit,
