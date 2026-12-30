@@ -60,6 +60,7 @@
 #include "mm3_wscan.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "saguaro/experts/residency.hpp"
+#include "saguaro/mem/backend.hpp"
 #include "saguaro/program/read_layers.hpp"
 
 namespace mm3 {
@@ -1243,6 +1244,10 @@ struct Model::Impl {
     std::vector<int> moe_lis;        // policy layer -> real layer index
     std::vector<int> moe_of;         // real layer -> policy layer (-1: not a routed layer)
     std::unique_ptr<ex::Residency> res_;
+    // (mm3-experts-145 step 2: the runtime's device backend - the elastic ranges (Layer::resv, Context::icv,
+    //  Dev::kgr's) hold a pointer to it and call its virtual-memory family, the shape src/ds4's elastic pool
+    //  rides; seated once at the load, as src/ds4's engine seats make_cuda_backend() at el_open)
+    std::unique_ptr<saguaro::mem::Backend> be;
     std::vector<uint32_t> cpu_seen;  // (MM3_MISS_STATS: the CPU lane's computations [layer][expert] this run)
     // the promotions' scores: an expert not in VRAM, each use (on the CPU lane, or from a slot) adds 1, decayed by
     // kDecay a forward; at kPromote it is copied into the slot whose expert scores least
@@ -2300,6 +2305,13 @@ struct Model::Impl {
     bool load(const Options& opt, std::string& err) {
         const double t0 = now();
         o = opt;
+        // (mm3-experts-145 step 2: the elastic ranges' virtual memory rides the runtime's family - one backend
+        //  for the load's ranges, seated here)
+        if (!be) be.reset(saguaro::mem::make_cuda_backend());
+        if (!be) {
+            err = "no device backend for the virtual-memory ranges";
+            return false;
+        }
         o.seqs = std::max(1, std::min(o.seqs, 8));
         turbo_on.assign((size_t) o.seqs, 0);   // PLAN-turbo-live: every conversation starts exact (set_turbo moves it)
         if (o.seqs > 1) {   // (--parallel: one conversation's machinery left out, each with a NOTE)
@@ -2403,7 +2415,9 @@ struct Model::Impl {
             const bool off = o.host_kv || (ev != nullptr && std::atoi(ev) <= 0);
             const int want = ask ? std::atoi(ev) : 32768;
             if (!off) {
-                const size_t gr = vmm::granule(D[0].id), rb = (size_t) g.ix_dim * 2;
+                size_t gr = 0;
+                be->vmm_granularity(D[0].id, &gr);   // (0: no virtual memory API here - the elastic index stays off)
+                const size_t rb = (size_t) g.ix_dim * 2;
                 const int step = gr > 0 && gr % rb == 0 ? (int) (gr / rb) : 0;
                 if (step == 0 || ::mm3::env("MM3_IC_STREAM") || o.tp > 0) {
                     if (ask)
@@ -2588,7 +2602,7 @@ struct Model::Impl {
                     k::kv_carve(kvb, kvrows, o.kv_k, o.kv_v, o.kv_rot ? 3 : 0, c.kc, c.vc, c.kvq);
                     if (el_pos > 0) {
                         const size_t rb = (size_t) g.ix_dim * 2;
-                        if (!c.icv.open(dv, (size_t) o.max_ctx * rb, err) || !c.icv.grow((size_t) el_pos * rb, err))
+                        if (!c.icv.open(*be, dv, (size_t) o.max_ctx * rb, err) || !c.icv.grow((size_t) el_pos * rb, err))
                             return false;
                         c.ic = (uint16_t*) c.icv.ptr();
                         acct[dv][kAKV] += c.icv.mapped;
@@ -2743,7 +2757,7 @@ struct Model::Impl {
                     const size_t rows = (size_t) d.nblk * g.blk * g.n_kv;
                     const size_t by[4] = {rows * 128, rows * 128, rows * 4, rows * 4};
                     for (int a = 0; a < 4; ++a)
-                        if (!d.kgr[a].open(d.id, by[a], err)) return false;
+                        if (!d.kgr[a].open(*be, d.id, by[a], err)) return false;
                     if (!dalloc(d.id, d.kg_map, d.nblk, err) || !dalloc(d.id, d.kg_cnt, 1, err)) return false;
                 }
             st.kv_host_gb = (double) total / (1u << 30);
@@ -2935,7 +2949,9 @@ struct Model::Impl {
             size_t budget = fr > reserve ? fr - reserve : 0;
             const size_t hdi = (size_t) (&d - D.data());
             const bool counted = o.host_kv && hdi < o.host_slots.size() && o.host_slots[hdi] >= 0;
-            const bool ranged = el_pos > 0 || (counted && vmm::granule(d.id) > 0);   // (regions that can shrink)
+            size_t dgr = 0;
+            be->vmm_granularity(d.id, &dgr);   // (0: this device's driver does not manage virtual memory)
+            const bool ranged = el_pos > 0 || (counted && dgr > 0);   // (regions that can shrink)
             if (o.host_kv) {   // (the host's count, each slot the largest expert's bytes; else all of them)
                 size_t all = 0, big = 0;
                 for (int li : moe_layers) {
@@ -2944,7 +2960,7 @@ struct Model::Impl {
                 }
                 budget = counted ? std::min(all, (size_t) o.host_slots[hdi] * big) : all;
             }
-            if (el_pos > 0) budget -= std::min(budget, moe_layers.size() * vmm::granule(d.id));   // (each range's last granule)
+            if (el_pos > 0) budget -= std::min(budget, moe_layers.size() * dgr);   // (each range's last granule)
             std::vector<int> nres(moe_layers.size(), 0);
             const int cap = o.resident_cap < 0 ? g.n_exp : std::min(o.resident_cap, g.n_exp);
             std::vector<std::vector<int>> chosen(moe_layers.size());
@@ -2984,7 +3000,7 @@ struct Model::Impl {
                 l.res_slot.assign((size_t) g.n_exp, -1);
                 l.res_ids.clear();
                 if (nres[i] > 0 && ranged) {   // (elastic: a range, its tail given away and mapped back)
-                    if (!l.resv.open(d.id, (size_t) nres[i] * l.blob, err) || !l.resv.grow((size_t) nres[i] * l.blob, err))
+                    if (!l.resv.open(*be, d.id, (size_t) nres[i] * l.blob, err) || !l.resv.grow((size_t) nres[i] * l.blob, err))
                         return false;
                     l.res_base = l.resv.ptr();
                     l.res_cap = nres[i];

@@ -1921,7 +1921,15 @@ int main() {
     set(_mm3_nv_sources src/mm3/mm3_exl3.cu src/mm3/mm3_dspark.cu src/mm3/mm3_vision.cu src/mm3/mm3_tp.cu)
     # (the engine as a library: saguaro-mm3's program and the model host's family - models/mm3 - link the same objects)
     add_library(mm3_engine STATIC src/mm3/mm3_model.cu src/mm3/mm3_kernels.cu src/mm3/mm3_cpu.cpp
-                            src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources})
+                            src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources}
+                            # (mm3-experts-145 step 2: the elastic ranges' virtual-memory calls are the runtime's -
+                            # mm3_vmm.hpp's Range holds a saguaro::mem::Backend* and calls the family, the shape
+                            # src/ds4/ds4_elastic.hpp's pool rides (MANAGER RULING 12-21 Q3); CudaBackend's
+                            # implementation (the one source of the CUDA driver-entry and the HIP hipMem* forms)
+                            # compiles with the engine, so every program that links it resolves make_cuda_backend
+                            # from this archive - maya-ds4's engine carries its own copy, and saguaro-model's own
+                            # object (below) answers first there, so no two copies ever land in one program)
+                            runtime/mem/src/backend_cuda.cpp)
     add_executable(maya-mm3 src/mm3/mm3_main.cpp)
     set_target_properties(maya-mm3 PROPERTIES OUTPUT_NAME saguaro-mm3)   # the program's name (the target keeps its old one)
     target_include_directories(mm3_engine PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
@@ -1932,6 +1940,15 @@ int main() {
     target_link_libraries(mm3_engine PUBLIC maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                                             ${_maya_gpu_blas_target} saguaro_experts_residency saguaro_experts_tier)
     target_link_libraries(maya-mm3 PRIVATE mm3_engine)
+    if(MAYA_ENABLE_HIP)
+      # (mm3-experts-145 step 2: the engine's HIP half of backend_cuda.cpp follows maya-ds4's configure-time
+      #  probe's verdict (DS4_HIP_HAS_VMM, above in this file - the probe runs in maya-ds4's block, which every
+      #  HIP build enters before this one): where this ROCm ships the hipMem* family the ranges grow on virtual
+      #  memory; where it does not the stub branch refuses and the ranges stay off, as they always were on AMD)
+      if(DS4_HIP_HAS_VMM)
+        target_compile_definitions(mm3_engine PRIVATE SAGUARO_MEM_HIP_VMM=1)
+      endif()
+    endif()
     # (ds4_iq.cu without the rest of maya-ds4: its dependent launch (src/ds4/ds4_pdl.cuh) and its AMD prompt experts'
     #  MMQ (MAYA_DS4_EXPERT_MMQ) left out - MiniMax's kernels launch as before)
     target_compile_definitions(mm3_engine PRIVATE MAYA_DS4_IQ_ONLY)
