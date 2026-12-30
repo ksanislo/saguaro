@@ -23,6 +23,11 @@
 // Model::reads_yield and Model::reads_together 4, and a shared read (read_begin(span<ReadPart>)) that ends
 // at its next part when a cancel or a new request arrived (the host's stop flag / ReadCtx::yield), as QFN's
 // ReadPath does - a prompt that arrived while another is read gets its rows in that read's next call.
+// The "hold" pack (cancel-test-145) is the cancel test's known point: a row that decodes past kHoldAt tokens
+// holds (Model's wait, the host's memory-hold path) instead of answering, so the answer cannot run to the
+// context's end on its own - the test's cancel is the only thing that ends it (bdone "cancel"). It lets
+// test_greedy_drafting_two_cancel_continue land the cancel at a point the host has provably not passed, with
+// no sleep and no longer answer; kHoldAt sits above every other request's token count in that test.
 #pragma once
 
 #include "saguaro/model/model.hpp"
@@ -42,6 +47,10 @@ namespace toy {
 inline constexpr int kVocab = 256;   // a byte vocabulary: the server's ByteIdTokenizer serves a chat over it
 inline constexpr int kMaxWin = 8;
 inline constexpr int64_t kContext = 1024;
+// (cancel-test-145) the "hold" pack's known point: a row holding once its state reaches this position, so the
+// answer cannot run to kContext on its own and the test's cancel is the only end. Above every other request's
+// token count in test_greedy_drafting_two_cancel_continue (its two chats reach ~91), below kContext.
+inline constexpr int64_t kHoldAt = 200;
 
 uint64_t mix(uint64_t h, int32_t tok);
 int32_t next_token(uint64_t h);
