@@ -73,4 +73,49 @@ void glm_kda_recurrence(const float* q, const float* k, const float* v, const fl
 void glm_kda_out_gate(const float* o, const float* norm_w, const float* g2, int head_dim, int n_head, int T,
                       float eps, float* gated, void* stream);
 
+// (ling-kernels-145 step 2) Ling's FUSED decode KDA, moved verbatim from src/ling/ling_kernels.cu -
+// the same launches and the same bits the engine has always run.  These are the fused forms the
+// glm5-next one-token pieces above are NOT: prep folds the causal conv1d + SiLU + L2 norm + the
+// full-width decay gate into ONE launch, and the recurrence folds the head RMSNorm * norm_w *
+// sigmoid(g2) + the Q8 output in.  The window / rollback / exact-commit trio is what a draft
+// verification runs (W <= 4).  No family that did not call these gets them by default.
+
+/// Fused decode prep (1 token): causal conv1d + SiLU + history slide on q/k/v, ggml L2 norm on q/k per
+/// head, and the full-width decay gate g1 = lb * sigmoid(f * ssm_a[h]).  conv_state updated in place.
+/// grid (n_head, 4), block 128.
+void kda_prep_full(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* conv_q,
+                   const float* conv_k, const float* conv_v, float* conv_state, const float* ssm_a, float lb, float eps,
+                   int n_head, int head_dim, int d_conv, float* q_out, float* k_out, float* v_out, float* g1_out,
+                   void* stream);
+
+/// Fused decode recurrence (1 token, head_dim == 128) + head RMSNorm * norm_w * sigmoid(g2) + Q8
+/// quantization; beta_raw is pre-sigmoid, raw_o_opt is the optional pre-norm output for parity dumps.
+/// grid (n_head), block 256.
+void kda_rec_q8(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
+                const float* g2, const float* norm_w, float eps, int n_head, int head_dim, int8_t* xq_out,
+                float* xd_out, float* raw_o_opt, void* stream);
+
+/// Windowed prep (W <= 4): snapshots conv_state into conv_bak (if non-null) and processes W sequential
+/// tokens.  No-op when W <= 0.
+void kda_prep_window(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* conv_q,
+                     const float* conv_k, const float* conv_v, float* conv_state, float* conv_bak, const float* ssm_a,
+                     float lb, float eps, int W, int n_head, int head_dim, int d_conv, float* q_out, float* k_out,
+                     float* v_out, float* g1_out, void* stream);
+
+/// Roll back KDA conv_state from conv_bak to the exact post-step-a state (1 <= a < W).
+void kda_conv_rollback(const float* conv_bak, const float* q_in, const float* k_in, const float* v_in, int a,
+                       int n_head, int head_dim, int d_conv, float* conv_state, void* stream);
+
+/// Windowed register-resident recurrence (W <= 4): reads state once, writes the final W-step state to
+/// state_tmp (leaving state untouched for exact rollback), writes W rows of quantized gated outputs.
+/// No-op when W <= 0.
+void kda_rec_window_q8(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw,
+                       const float* state, float* state_tmp, const float* g2, const float* norm_w, float eps, int W,
+                       int n_head, int head_dim, int8_t* xq_out, float* xd_out, void* stream);
+
+/// Commit the recurrent state for `a` accepted tokens (1 <= a <= W): D2D copy state_tmp->state if a==W,
+/// else exact in-register replay of steps 0..a-1 from the untouched state.
+void kda_commit_window(const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
+                       const float* state_tmp, int a, int W, int n_head, int head_dim, void* stream);
+
 }  // namespace maya::kernels

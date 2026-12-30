@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include "hy4_kernels.cuh"
 #include "saguaro/kernels/router_sigmoid.hpp"
+#include "saguaro/kernels/glm_kda.hpp"
 
 namespace ling::k {
 
@@ -23,20 +24,12 @@ struct RopeLevel {
     double mscale = 1.0; // ggml's rope_yarn magnitude correction (1 with the default knobs)
 };
 
-/// Fused KDA decode prep (1 token): causal conv1d + SiLU + history slide on q/k/v (conv_state [3][d_inner][d_conv-1],
-/// matching glmb::kda_conv), ggml L2 norm on q/k per head, and full-width decay gate
-/// g1 = lb * sigmoid(f * ssm_a[h]) where ssm_a holds positive exp(A_log) and f already includes dt_bias.
-void kda_prep_full(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* conv_q,
-                   const float* conv_k, const float* conv_v, float* conv_state, const float* ssm_a, float lb, float eps,
-                   int n_head, int head_dim, int d_conv, float* q_out, float* k_out, float* v_out, float* g1_out,
-                   cudaStream_t s);
-
-/// Fused KDA decode recurrence (1 token, head_dim == 128) + head RMSNorm * norm_w * sigmoid(g2) + Q8 quantization
-/// matching hy4::k::q8_rows (xq_out [d_inner], xd_out [d_inner/32]).  beta_raw is pre-sigmoid.
-/// raw_o_opt (optional): pre-norm recurrence output [d_inner] for parity seam dumps.
-void kda_rec_q8(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
-                const float* g2, const float* norm_w, float eps, int n_head, int head_dim, int8_t* xq_out,
-                float* xd_out, float* raw_o_opt, cudaStream_t s);
+// (ling-kernels-145 step 2) The fused decode KDA prep + recurrence now live in the shared
+// src/kernels/cuda/glm_kda.cu (declared in saguaro/kernels/glm_kda.hpp); the names stay bound here so
+// the engine's call sites are unchanged and call the shared kernel - the same launches, the same bits.
+// Ling's own copies are deleted.
+using maya::kernels::kda_prep_full;
+using maya::kernels::kda_rec_q8;
 
 // (ling-kernels-145 step 1) The grouped router's implementation now lives in the shared
 // src/kernels/cuda/router_sigmoid.cu (declared in saguaro/kernels/router_sigmoid.hpp); the name stays
@@ -148,26 +141,14 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
                   int qk_rope, float scale, float* part, float* ctx, cudaStream_t s);
 
 
-/// Windowed KDA prep (W <= 4): snapshots conv_state into conv_bak (if non-null) and processes W sequential tokens.
-void kda_prep_window(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* conv_q,
-                     const float* conv_k, const float* conv_v, float* conv_state, float* conv_bak, const float* ssm_a,
-                     float lb, float eps, int W, int n_head, int head_dim, int d_conv, float* q_out, float* k_out,
-                     float* v_out, float* g1_out, cudaStream_t s);
-
-/// Roll back KDA conv_state from conv_bak to exact post-step-a state (1 <= a < W).
-void kda_conv_rollback(const float* conv_bak, const float* q_in, const float* k_in, const float* v_in, int a,
-                       int n_head, int head_dim, int d_conv, float* conv_state, cudaStream_t s);
-
-/// Windowed register-resident KDA recurrence (W <= 4): reads state once, writes final W-step state to state_tmp
-/// (leaving state untouched for exact rollback), writes W rows of quantized gated outputs to (xq_out, xd_out).
-void kda_rec_window_q8(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw,
-                       const float* state, float* state_tmp, const float* g2, const float* norm_w, float eps, int W,
-                       int n_head, int head_dim, int8_t* xq_out, float* xd_out, cudaStream_t s);
-
-/// Commit KDA recurrent state for `a` accepted tokens (1 <= a <= W): D2D copy state_tmp->state if a==W,
-/// else exact in-register replay of steps 0..a-1 from untouched state.
-void kda_commit_window(const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
-                       const float* state_tmp, int a, int W, int n_head, int head_dim, cudaStream_t s);
+// (ling-kernels-145 step 2) The windowed KDA prep / rollback / recurrence / exact-commit moved to the
+// shared src/kernels/cuda/glm_kda.cu (declared in saguaro/kernels/glm_kda.hpp); the names stay bound
+// here so the engine's call sites are unchanged and call the shared kernel - the same launches, the
+// same bits.  Ling's own copies are deleted.
+using maya::kernels::kda_prep_window;
+using maya::kernels::kda_conv_rollback;
+using maya::kernels::kda_rec_window_q8;
+using maya::kernels::kda_commit_window;
 
 /// Pack routing outputs for a window W <= 4 into one contiguous device struct for single D2H transfer in kCpu mode.
 struct RoutePackWin {
