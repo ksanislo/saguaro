@@ -286,12 +286,15 @@ const bool g_doorbell_store = env_on("SAGUARO_DOORBELL_STORE");
 const bool g_trace = env_on("SAGUARO_VERIFY_TRACE");
 const bool g_no_multi_gr = env_on("SAGUARO_NO_MULTI_GR");   // #783 PR-g: per-token GR reads/writes and generic-T kernels again
 const bool g_no_batch_kv = env_on("SAGUARO_NO_BATCH_KV_STEP");   // #783 PR-d: per-token K/V and indexer appends again
-// SAGUARO_BATCH_SELF_COMMIT=1 (opt-in): a batch window whose rows are each another slot's one token keeps them itself,
+// SAGUARO_BATCH_SELF_COMMIT: a batch window whose rows are each another slot's one token keeps them itself,
 // as a one-token window does (record_window): the GDN conv histories and states advance inside the window graph, and
 // no commit graph runs after it.  Such a window's commit is unconditional (each slot keeps its one row), and the rest
 // of the commit graph only repeats what the window wrote: the indexer tails are put back and appended again from the
 // same rows, the PLE histories are put back to the window's own snapshot.
-const bool g_batch_self_commit = env_on("SAGUARO_BATCH_SELF_COMMIT");
+// selfcommit-default-145 (D-069): unset = on when the engine runs on ONE card, off on a layer split.  0 and 1 set by
+// hand win.  The place where the layout is known decides, not a static read before it.
+class Verifier;
+bool batch_self_commit_on(const Verifier* v);
 // SAGUARO_QSA_SLOTS=1 (opt-in): in a batch window, a QSA layer's block scores, top-k and attention run as one launch
 // each over the window's rows (up to 8 per launch, each row reading its own slot's indexer keys and K/V) instead of
 // one call per row; every row is computed by the same kernel with the same arithmetic as its own call.  Not with a
@@ -305,13 +308,20 @@ bool one_row_per_slot(const int* rows, int S) {
             if (rows[i] == rows[j]) return false;
     return S >= 1;
 }
-bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && one_row_per_slot(rows, S); }
+// selfcommit-default-145: SAGUARO_BATCH_SELF_COMMIT's default is decided by the layout (number of cards), not a static read.
+bool batch_self_commit_on(const Verifier* v) {
+    if (const char* e = std::getenv("SAGUARO_BATCH_SELF_COMMIT")) return e[0] != 0 && e[0] != '0';
+    // unset: on when the engine runs on ONE card, off on a layer split (D-069)
+    if (v == nullptr || v->g_ == nullptr) return false;   // before init: off
+    return v->lb_ == 0 && (v->le_ < 0 || v->le_ == v->g_->n_layers);
+}
+bool batch_self_commits(const Verifier* v, const int* rows, int S) { return batch_self_commit_on(v) && one_row_per_slot(rows, S); }
 // Every row of a batch window is one slot's (a conversation decoding alone): the window and its commit take the solo
 // window's launches - one selection, K/V resolve, attention and append for all its rows - on that slot's session.
-bool lone_rows(const int* rows, int S) {
+bool lone_rows(const Verifier* v, const int* rows, int S) {
     for (int i = 1; i < S; ++i)
         if (rows[i] != rows[0]) return false;
-    return S >= 1 && !batch_self_commits(rows, S);
+    return S >= 1 && !batch_self_commits(v, rows, S);
 }
 
 // The shared expert runs on its own stream, forked off and joined back per layer (`sh_fork` in record_window).  The
@@ -1525,8 +1535,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
     // SAGUARO_BATCH_SELF_COMMIT: the window keeps its rows (no commit graph, nothing to snapshot for one)
-    const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
-    const bool lone = batch_rec_ && lone_rows(brow_, T);
+    const bool keep_rows = batch_rec_ && batch_self_commits(this, brow_, T);
+    const bool lone = batch_rec_ && lone_rows(this, brow_, T);
     const bool rowwise = batch_rec_ && !lone;         // the rows may be several slots'
     // sm61_batch_gdn: rows [tb, te) as one group per slot, for the launches that take them all.  Not where the window keeps
     // its own rows (SAGUARO_BATCH_SELF_COMMIT): those launches only read the states
@@ -4711,7 +4721,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     for (size_t i = 0; i < std::min(kept_sp.size(), slots.size()); ++i)
         slot_sp_[i] = kept_sp[i];
     std::fprintf(stderr, "saguaro verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
-                 (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
+                 (long long) lb_, (long long) le_, batch_self_commit_on(this) ? ", one-row windows keep their rows" : "");
     return true;
 }
 
@@ -4788,7 +4798,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 }
 
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
-    if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
+    if (batch_self_commits(this, rows, S)) return true;   // the window keeps its rows: no commit graph
     cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
     if (cex != nullptr) return true;
     host_epoch_stamp();   // P125z2: the batch commit graph writes host rows through the captured bases
@@ -4817,7 +4827,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         // one slot's rows: every layer's commit in capture_commit's batched launches, on that slot's session
         bool gdn_batched = false, qsa_batched = false;
         static const bool commit_batch = [] { const char* e = std::getenv("SAGUARO_COMMIT_BATCH"); return !e || e[0] != '0'; }();
-        if (commit_batch && lone_rows(rows, S)) {
+        if (commit_batch && lone_rows(this, rows, S)) {
             SessionState& sx = *slots_[(size_t) rows[0]];
             const int32_t* keep = commitb_ + (size_t) rows[0] * CB;
             QsaIndexerLayers il;
@@ -5559,7 +5569,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, hbase, tokens, pos, err)) return false;
     if (!deferred_save_live(err)) return false;   // (this window overwrites the arena rows a pending commit reads)
-    if (defer && batch_self_commits(rows, S)) defer = false;
+    if (defer && batch_self_commits(this, rows, S)) defer = false;
     // P125z2: window + commit graph enqueue, inside the rows' slots' pool gates (the graphs write host rows).
     cudaError_t le;
     b_mark_.begin(device_);   // (before the gates: a thread that holds one has had its wait)
@@ -5571,7 +5581,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
         HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: refuse a graph a give-back moved since stage_batch
         if (host_epoch_stale()) { err = "verify: the batch window found the host copies re-registered since capture"; return false; }
         le = cudaGraphLaunch(exec_bm_[bkey(rows, S, hbase)], cs_);
-        if (le == cudaSuccess && !defer && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
+        if (le == cudaSuccess && !defer && !batch_self_commits(this, rows, S))   // (else the window has kept its rows itself)
             le = cudaGraphLaunch(commit_bm_[bkey(rows, S, hbase)], cs_);   // right behind it: every row is kept
     }
     if (le != cudaSuccess) {
