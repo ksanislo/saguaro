@@ -5,7 +5,7 @@
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
-#include "ds4_pool.hpp"
+#include "saguaro/experts/worker_pool.hpp"   // (ds4-tiers-145 step 2: the CPU workers - the shared tier's pool)
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -37,6 +37,10 @@
 #endif
 
 namespace maya::ds4 {
+
+// (ds4-tiers-145 step 2: the CPU workers are the shared tier's now - runtime/experts, saguaro_experts_tier)
+using saguaro::experts::cpu_relax;
+using saguaro::experts::Pool;
 
 // ---------------------------------------------------------------- SAGUARO_DS4_GRAPHS: the launch journal
 // (ds4_pdl.cuh tells the story; this is the hooks' storage - the entries and journals the model reads are declared

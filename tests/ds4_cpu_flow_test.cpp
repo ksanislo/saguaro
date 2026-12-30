@@ -1,5 +1,5 @@
-// tests/ds4_cpu_flow_test.cpp - the CPU lane's EXL3 experts (src/ds4/ds4_cpu_exl3.hpp): flow against steps, bit for
-// bit, then the time of a call of each (no GPU, no model).
+// tests/ds4_cpu_flow_test.cpp - the CPU lane's EXL3 experts (saguaro/experts/exl3_lane.hpp - the shared tier's
+// since ds4-tiers-145 step 2): flow against steps, bit for bit, then the time of a call of each (no GPU, no model).
 //
 //   ds4_cpu_flow_test [--threads N] [--experts N] [--cases N] [--iters N]
 //
@@ -8,7 +8,7 @@
 // --threads a node pinned to its physical cores (CPU i on node i % 2 here, CPUs 0..43 the physical cores), the caller
 // on CPU 0 helping node 0's pool as the engine's service thread does.  Random windows (1-12 entries of 1-6 tokens)
 // for the parity; decode-like ones for the time, the two ways taking turns.
-#include "../src/ds4/ds4_cpu_exl3.hpp"
+#include "saguaro/experts/exl3_lane.hpp"
 
 #include <sched.h>
 #include <sys/mman.h>
@@ -26,9 +26,10 @@
 #include <vector>
 
 namespace kc = maya::kernels::cpu;
-using maya::ds4::Exl3Lane;
-using maya::ds4::LaneEnt;
-using maya::ds4::Pool;
+using saguaro::experts::exl3_experts;
+using saguaro::experts::Exl3Lane;
+using saguaro::experts::LaneEnt;
+using saguaro::experts::Pool;
 
 static void* node_alloc(size_t bytes, int node) {
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -159,10 +160,10 @@ int main(int argc, char** argv) {
     for (int k = 0; k < cases; ++k) {
         const int rows = window(1 + (int) (rs() % 12), 1 + (int) (rs() % 6), ents);
         std::fill(yd.begin(), yd.end(), -1.0f);
-        maya::ds4::exl3_experts(c, x.data(), E, ents.data(), (int) ents.size(), part, nodes, nophase, false);
+        exl3_experts(c, x.data(), E, ents.data(), (int) ents.size(), part, nodes, nophase, false);
         std::vector<float> a(yd.begin(), yd.begin() + (size_t) rows * E);
         std::fill(yd.begin(), yd.end(), -2.0f);
-        maya::ds4::exl3_experts(c, x.data(), E, ents.data(), (int) ents.size(), part, nodes, nophase, true);
+        exl3_experts(c, x.data(), E, ents.data(), (int) ents.size(), part, nodes, nophase, true);
         if (std::memcmp(a.data(), yd.data(), a.size() * 4) != 0) {
             ++bad;
             size_t i = 0;
@@ -196,7 +197,7 @@ int main(int argc, char** argv) {
                     ents.push_back(en);
                 }
                 const auto t0 = std::chrono::steady_clock::now();
-                maya::ds4::exl3_experts(c, x.data(), E, ents.data(), cf.ne, part, nodes, nophase, way == 1);
+                exl3_experts(c, x.data(), E, ents.data(), cf.ne, part, nodes, nophase, way == 1);
                 ms[way] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
         std::printf("%2d experts x %d tokens: steps %.3f ms, flow %.3f ms a call (%+.1f%%)\n", cf.ne, cf.n, ms[0] / iters,

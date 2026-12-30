@@ -11,7 +11,8 @@
 // (T tokens a call: each row read once for up to 8 of them), the int8 tiers' agreement with the scalar tier, and the
 // cost of the activation quant and of madvise(WILLNEED) on cached pages.
 #include "../src/ds4/ds4_gguf_cpu.hpp"
-#include "../src/ds4/ds4_pool.hpp"
+#include "../src/ds4/ds4_os.hpp"   // (os::'s open_ro / file_size / fd_t - the shared worker_pool.hpp no longer pulls it in)
+#include "saguaro/experts/worker_pool.hpp"
 
 #if defined(MAYA_NATIVE_EXPERTS)
 #include "ggml-cpu.h"
@@ -30,7 +31,7 @@
 
 namespace gg = maya::ds4::gguf;
 namespace os = maya::ds4::os;
-using maya::ds4::Pool;
+using saguaro::experts::Pool;
 
 namespace {
 

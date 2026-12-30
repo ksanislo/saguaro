@@ -840,11 +840,12 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_win_shared_test COMMAND ds4_win_shared_test)
   add_executable(ds4_prefill_stats_test tests/ds4_prefill_stats_test.cpp)
   add_test(NAME ds4_prefill_stats_test COMMAND ds4_prefill_stats_test)
-  # saguaro-ds4's CPU worker pool + IoQueue (src/ds4/ds4_pool.hpp; no GPU): run() with one caller and two at once (#1421)
+  # saguaro-ds4's CPU worker pool + IoQueue (saguaro/experts/worker_pool.hpp - the shared tier's since
+  # ds4-tiers-145 step 2; no GPU): run() with one caller and two at once (#1421)
   find_package(Threads REQUIRED)
   if(NOT APPLE)   # (ds4_os.hpp reads with O_DIRECT and posix_fadvise: no Mac build of that engine)
     add_executable(ds4_pool_test tests/ds4_pool_test.cpp)
-    target_include_directories(ds4_pool_test PRIVATE src/ds4)
+    target_include_directories(ds4_pool_test PRIVATE src/ds4 ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_pool_test PRIVATE Threads::Threads)
     add_test(NAME ds4_pool_test COMMAND ds4_pool_test 5000)
   endif()
@@ -1689,7 +1690,10 @@ int main() {
     add_dependencies(maya-ds4 maya_build_id)
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
-                          ${_maya_gpu_blas_target})
+                          ${_maya_gpu_blas_target}
+                          # (ds4-tiers-145 step 2: the experts' store / worker pool / CPU lane flow are the shared
+                          # tier's now - runtime/experts, saguaro_experts_tier, as ling's engine links it)
+                          saguaro_experts_tier)
     # the DS4 family's Model on the model host (models/ds4/ds4_runtime.cpp), built with the engine it wraps; this
     # program's own path never calls it (SAGUARO_HOST_DS4=ON links these objects into saguaro-model).  The seat
     # adapter over the engine's vision tower (models/ds4/ds4_tower.cpp, ds4-pictures-144 unit 6) is pure CPU - the
@@ -1704,7 +1708,8 @@ int main() {
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       add_executable(ds4_peer_allreduce_test EXCLUDE_FROM_ALL tests/ds4_peer_allreduce_test.cu
                      src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
-      target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+      target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
       target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     endif()
     if(MAYA_ENABLE_HIP)
@@ -1759,13 +1764,16 @@ int main() {
     endif()
     if(NOT WIN32)   # mmap / mbind (NUMA)
       add_executable(ds4_cpu_bench tests/ds4_cpu_bench.cpp)
+      target_include_directories(ds4_cpu_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
       target_link_libraries(ds4_cpu_bench PRIVATE maya_kernels_cpu)
       # the CPU lane's EXL3 experts: flow against steps bit for bit, and their time (no GPU, no model)
       add_executable(ds4_cpu_flow_test tests/ds4_cpu_flow_test.cpp)
+      target_include_directories(ds4_cpu_flow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
       target_link_libraries(ds4_cpu_flow_test PRIVATE maya_kernels_cpu)
     endif()
     # the CPU lane's MXFP4 rows: every tier this CPU runs (and ggml-cpu's dot) at the experts' real size (no GPU)
     add_executable(ds4_mx_bench tests/ds4_mx_bench.cpp src/ds4/ds4_gguf_cpu.cpp)
+    target_include_directories(ds4_mx_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_mx_bench PRIVATE maya_kernels_cpu)
     # the CPU lane's int8 MXFP4 rows: every vector tier this CPU runs against the scalar tier, bit for bit (no GPU)
     add_executable(ds4_mx_rows_test tests/ds4_mx_rows_test.cpp src/ds4/ds4_gguf_cpu.cpp)
@@ -1774,11 +1782,11 @@ int main() {
     set_tests_properties(ds4_mx_rows PROPERTIES TIMEOUT 300)
     # the CPU lane's time an expert by format, as the PCIe lane's calibration times it (no GPU), and the split it plans
     add_executable(ds4_lane_bench tests/ds4_lane_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_lane_bench PRIVATE third_party/ggml)
+    target_include_directories(ds4_lane_bench PRIVATE third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_lane_bench PRIVATE maya_kernels_cpu)
     # a GGUF layer's real experts on the CPU lane: us an expert at 1-8 tokens (glm_cpu_bench for ds4, no GPU)
     add_executable(ds4_gguf_expert_bench tests/ds4_gguf_expert_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_gguf_expert_bench PRIVATE third_party/ggml)
+    target_include_directories(ds4_gguf_expert_bench PRIVATE third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_gguf_expert_bench PRIVATE maya_kernels_cpu)
     # the CPU lane's exact AVX-512 rows without VBMI (src/ds4/ds4_iq512_kern.inc: IQ2_XS, IQ3_XXS, IQ1_M) bit for bit
     # against ggml-cpu's dot, one thread, no GPU: forced on (any CPU with AVX-512 F/BW/VL/DQ and BMI2), and this CPU's
@@ -1833,7 +1841,8 @@ int main() {
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
                                  src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_kernels.cu
                                  src/ds4/ds4_host_ar.cpp)
-    target_include_directories(ds4_gguf_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    target_include_directories(ds4_gguf_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml
+                               ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_gguf_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE maya_mmq)
@@ -1855,13 +1864,15 @@ int main() {
     # blocks (needs a GPU, no model; built by name)
     add_executable(ds4_multi_attn_test EXCLUDE_FROM_ALL tests/ds4_multi_attn_test.cu src/ds4/ds4_kernels.cu
                                        src/ds4/ds4_host_ar.cpp)
-    target_include_directories(ds4_multi_attn_test PRIVATE ${_maya_gpu_include_directories} include)
+    target_include_directories(ds4_multi_attn_test PRIVATE ${_maya_gpu_include_directories} include
+                               ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_multi_attn_test PRIVATE ${_maya_gpu_runtime_target})
     # the indexer's tensor-core scores against the CUDA cores' (DS4_INDEX_TC / DS4_INDEX_TC_SM75) and the prompt's
     # router rows (DS4_ROUTER_T / RW) bit for bit (need a GPU, no model; built by name - the project's CPU flags)
     foreach(_t ds4_index_score_tc ds4_router_rows_test)
       add_executable(${_t} EXCLUDE_FROM_ALL tests/${_t}.cu src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp)
-      target_include_directories(${_t} PRIVATE ${_maya_gpu_include_directories} include src/ds4)
+      target_include_directories(${_t} PRIVATE ${_maya_gpu_include_directories} include src/ds4
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
       target_link_libraries(${_t} PRIVATE ${_maya_gpu_runtime_target})
     endforeach()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_packinfo_test.cpp")
@@ -2589,7 +2600,8 @@ int main() {
     target_link_libraries(hip_ds4_exl3_helper PRIVATE maya_kernels maya_hip_runtime)
     add_executable(ds4_peer_allreduce_test EXCLUDE_FROM_ALL tests/ds4_peer_allreduce_test.cu
                        src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_peer_calibrate.cu)
-    target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    target_include_directories(ds4_peer_allreduce_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml
+                               ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_peer_allreduce_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     add_executable(hip_expert_kernel_bench tests/hip/expert_kernel_bench.cpp)
     target_include_directories(hip_expert_kernel_bench PRIVATE third_party/ggml)
@@ -2608,7 +2620,8 @@ int main() {
     add_test(NAME glm_attn_parity COMMAND glm_attn_bench --parity-only)
     set_tests_properties(glm_attn_parity PROPERTIES TIMEOUT 120)
     add_executable(ds4_attention_layout_bench EXCLUDE_FROM_ALL tests/ds4_attention_layout_bench.cu src/ds4/ds4_kernels.cu)
-    target_include_directories(ds4_attention_layout_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+    target_include_directories(ds4_attention_layout_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml
+                               ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_attention_layout_bench PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     add_executable(mm3_attn_bench EXCLUDE_FROM_ALL tests/hip/mm3_attn_bench.cu src/mm3/mm3_kernels.cu)
     target_include_directories(mm3_attn_bench PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
@@ -3831,12 +3844,13 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
-  # maya-ds4's RAM expert store (--ssd-cache, src/ds4/ds4_store.hpp) over files of fake experts written in the build
+  # maya-ds4's RAM expert store (--ssd-cache, runtime/experts/include/saguaro/experts/ram_cache.hpp) over files of fake experts written in the build
   # directory (~2 MB, removed): reads, where they land, eviction, the read queue, giving RAM back, preload, the miss
   # split's order, put, slots of each layer's own size - host code only, no GPU
   if(NOT APPLE)   # (ds4_os.hpp reads with O_DIRECT and posix_fadvise: no Mac build of that engine)
     add_executable(ds4_store_test tests/ds4_store_test.cpp)
-    target_include_directories(ds4_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
+    target_include_directories(ds4_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4
+                             ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(ds4_store_test PRIVATE maya_warnings Threads::Threads)
     add_test(NAME ds4_store_test COMMAND ds4_store_test ${CMAKE_CURRENT_BINARY_DIR})
     set_tests_properties(ds4_store_test PROPERTIES TIMEOUT 120)

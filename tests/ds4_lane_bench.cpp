@@ -10,7 +10,7 @@
 //   ds4_lane_bench [--threads N] [--formats mxfp4,iq2_xxs,iq2_s] (also iq3_xxs, iq3_s, iq1_s, iq1_m, iq2_xs) [--experts 24] [--link 12] [--gpu-ms 0.03]
 #include "../src/ds4/ds4_gguf_cpu.hpp"
 #include "../src/ds4/ds4_pcie.hpp"
-#include "../src/ds4/ds4_pool.hpp"
+#include "saguaro/experts/worker_pool.hpp"
 #include "saguaro/kernels/cpu/native_expert.hpp"   // (--check: whether the exact rows passed their ggml check)
 
 #include "ggml.h"   // (--check: ggml's dequantize_row_* for the reference)
@@ -29,7 +29,7 @@
 
 namespace gg = maya::ds4::gguf;
 namespace pcie = maya::ds4::pcie;
-using maya::ds4::Pool;
+using saguaro::experts::Pool;
 
 namespace {
 
