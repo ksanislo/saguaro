@@ -1543,8 +1543,12 @@ def write_csv(occs, path: Path):
         where = ";".join(f"{o.file}:{o.line}" for o in sites)
         documented = doc.get(name)
         # A generated arch-row entry is a table row, not a call: its "second argument" is the
-        # name itself, so never extract a default from one - use the documented one.
-        dflt = ((None if sites[0].shape == "arch-row-off-switch" else extract_default(sites[0], cache))
+        # name itself, so never extract a default from one - use the documented one.  A settings
+        # helper's call (R11) takes the config key as its second argument, not a default
+        # (ds4_setting(cfg, "mmap_experts", "SAGUARO_DS4_MMAP_EXPERTS")): same - use the documented
+        # one, else unset (the does text carries the unset behaviour).
+        dflt = ((None if sites[0].shape in ("arch-row-off-switch", "settings-helper")
+                 else extract_default(sites[0], cache))
                 or (documented[0] if documented else None) or "unset")
         does = extract_does(name, sites, doc, cache)
         cls = classify(name, sites, cfgs)
