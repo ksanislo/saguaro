@@ -1,6 +1,8 @@
-// src/turbo/registry.cpp - the turbo registry (P4 item 1's second unit, PLAN-p4-unit-2; the map's M4): generate.cpp's
-// file scope R12 moved here verbatim (include/saguaro_qfn/turbo/registry.hpp).  CPU only: no model, no GPU, no device.
-// The bodies diffed against the pre-move generate.cpp are byte-identical; the test pins the moved behaviour.
+// models/qfn/qfn_turbo_registry.cpp - the turbo registry (P4 item 1's second unit, PLAN-p4-unit-2; the map's M4):
+// generate.cpp's file scope R12 moved here verbatim (include/saguaro_qfn/turbo/registry.hpp).  CPU only: no model, no
+// GPU, no device.  The bodies diffed against the pre-move generate.cpp are byte-identical; the test pins the moved
+// behaviour.  qfn-probes-145 (S5): the TU left engines/qfn's strata_turbo archive for the family seat - the host's wire
+// carries the per-request Turbo the family's own turbo seat routes; the header stays engines/qfn's (generate.cpp too).
 
 #include "saguaro_qfn/turbo/registry.hpp"
 

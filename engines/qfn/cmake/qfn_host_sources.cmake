@@ -32,15 +32,10 @@ set(SAGUARO_QFN_SRC_CORE
   src/core/weights.cpp
   src/core/layout.cpp)
 
-# P4 split's M1 (PLAN-p4-qfn-host-api step 1; the map's config/ leaf): the Options struct (R85) +
-# apply_repeatable (R09) + parse_i64_list (R13) + the read-once env helpers (R05), moved out of generate.cpp
-# (include/saguaro_qfn/config/options.hpp + env.hpp).  CPU only: no model, no GPU.  The GPU builds seat it in the
-# strata_config archive (the strata target links it); the Metal backend compiles the same two under metal_compat
-# in strata_metal_host (the host_telemetry seat's shape - the Metal strata target compiles generate.cpp, which
-# calls them, and env.cpp's SAGUARO_GPU_METAL arm reads the define strata_gpu_metal's PUBLIC export carries).
-set(SAGUARO_QFN_SRC_CONFIG
-  src/config/options.cpp
-  src/config/env.cpp)
+# qfn-probes-145 (S5): the config/ leaf (P4 split's M1; the map's R85/R09/R13/R05) left engines/qfn's strata_config
+# archive for the family seat - the two TUs are now models/qfn/qfn_options.cpp + qfn_env.cpp and ride
+# SAGUARO_QFN_SRC_PROGRAM below (both backends compile them); the headers stay engines/qfn's (generate.cpp and the
+# engine include them too).  SAGUARO_QFN_SRC_CONFIG is gone with the archive.
 
 # The engine's composed host sources - the seat both backends share.  (The comments of the old lists ride the
 # files' history; the units' PLAN tags stay in engines/qfn/CMakeLists.txt at the targets that link them.)
@@ -105,28 +100,27 @@ set(SAGUARO_QFN_SRC_NGRAM
   src/ngram/ple_reader.cpp
   src/platform/direct_file.cpp)
 
-# P4 item 1's units, one variable each - the strata_spec / _turbo / _sched / _platform / _obs / _model / _mem /
-# _serve / _conv / _exec libraries on CUDA / HIP, the Metal host archive's entries on Metal.
+# P4 item 1's units, one variable each - the strata_spec / _sched / _platform / _model / _mem / _serve libraries on
+# CUDA / HIP, the Metal host archive's entries on Metal.  qfn-probes-145 (S5): _turbo / _obs / _conv / _exec left with
+# their archives - registry.cpp, batch_stall.cpp and session_identity.cpp are now models/qfn TUs riding
+# SAGUARO_QFN_SRC_PROGRAM below, and stage_serve.cpp (the 9-line include-only seat of the header-only StageServe /
+# StagePools templates) is gone: generate.cpp instantiates those templates itself, so no TU needed them.
 set(SAGUARO_QFN_SRC_SPEC
   src/spec/suffix_drafter.cpp
   src/spec/controller.cpp
   src/spec/draft_policy.cpp
   src/spec/draft_source.cpp
   src/spec/draft_glue.cpp)      # P4 item 1: the drafting glue moved out of generate.cpp
-set(SAGUARO_QFN_SRC_TURBO src/turbo/registry.cpp)
 set(SAGUARO_QFN_SRC_SCHED src/sched/group_policy.cpp)
 # P4 item 1's nineteenth unit: the ReadPipeline's read/run - not CPU-only (it compiles under the GPU gate on
 # CUDA / HIP and under metal_compat on Metal); both backends compile it.
 set(SAGUARO_QFN_SRC_SCHED_GPU src/sched/read_run.cpp)
 set(SAGUARO_QFN_SRC_PLATFORM src/platform/host_telemetry.cpp)
-set(SAGUARO_QFN_SRC_OBS src/obs/batch_stall.cpp)
 set(SAGUARO_QFN_SRC_MODEL src/model/control_vectors.cpp)
 set(SAGUARO_QFN_SRC_MEM src/mem/chunk_plan.cpp)
 set(SAGUARO_QFN_SRC_SERVE
   src/serve/admission_parse.cpp
   src/serve/read_beat.cpp)
-set(SAGUARO_QFN_SRC_CONV src/conv/session_identity.cpp)
-set(SAGUARO_QFN_SRC_EXEC src/exec/stage_serve.cpp)
 
 # The strata program (OUTPUT_NAME saguaro-qfn on every backend): generate.cpp and the evictables' glue, the
 # layer split's search and the platform lock library's one source.
@@ -150,6 +144,12 @@ set(SAGUARO_QFN_SRC_PROGRAM
   src/program/evict_conversations.cpp
   src/program/evict_ple_cache.cpp   # p3-grow-path: the glue's Broker walks evict_registry()'s two evictables
   src/exec/split_search.cpp         # P4 item 1's thirteenth unit
+  ../../models/qfn/qfn_options.cpp        # qfn-probes-145 (S5): the config/ leaf's two TUs, from strata_config
+  ../../models/qfn/qfn_env.cpp            #   (the host's load reads the Options the family's own load fills)
+  ../../models/qfn/qfn_turbo_registry.cpp # qfn-probes-145 (S5): the turbo registry, from strata_turbo (the wire's
+  ../../models/qfn/qfn_batch_stall.cpp    #   per-request Turbo; runtime/sched's host loop owns the read order)
+  ../../models/qfn/qfn_session_identity.cpp # qfn-probes-145 (S5): the session identity + park preflight, from
+                                             #   strata_conv (runtime/conv's Store owns the conversations, S1)
   ../../runtime/platform/src/lock.cpp)   # p3-memory-modes (MEM-11): the platform lock library's one source
 
 # The Metal backend's own sources - no CUDA / HIP seat:

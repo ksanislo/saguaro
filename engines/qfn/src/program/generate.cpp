@@ -272,7 +272,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include <cuda_runtime.h>
 #include "saguaro_qfn/serve/read_beat.hpp"   // (P4 item 1's sixteenth unit: the fast-lane read + the decode-turn gate - the map's R72 - moved to saguaro_qfn/serve/; the header reaches ../conv/checkpoint.hpp, so this include sits with it - the Windows order above is unchanged)
 #include "saguaro_qfn/config/options.hpp"   // (P4 split's M1, PLAN-p4-qfn-host-api step 1: the map's config/ leaf - R85's Options struct + R09's apply_repeatable + R13's parse_i64_list - moved to include/saguaro_qfn/config/; the fill points stay and the re-exports stand where the blocks stood.  CPU-safe, so it sits after the read_beat seat and the Windows order above is unchanged)
-#include "saguaro_qfn/config/env.hpp"       // (R05's read-once env helpers, the same move; the env reads ride src/config/env.cpp - the map's C5)
+#include "saguaro_qfn/config/env.hpp"       // (R05's read-once env helpers, the same move; the env reads ride models/qfn/qfn_env.cpp - the map's C5)
 #include "../../../../models/qfn/qfn_kv_room.hpp"   // the elastic K/V, the same
 #include "../../../../models/qfn/qfn_tier.hpp"      // the adaptive expert tier the serve loop and the model host share
 #include "../../../../models/qfn/qfn_resident.hpp"  // the resident RAM copy, the same
@@ -338,7 +338,8 @@ using strata::program::load::backend_mem_word;
 using strata::program::load::backend_device_name;
 
 // P4 split's M1 (PLAN-p4-qfn-host-api step 1; the map's config/ leaf, R05): the read-once env helpers moved verbatim
-// to saguaro_qfn/config/ (include/saguaro_qfn/config/env.hpp + src/config/env.cpp - the env reads ride the .cpp, the map's C5).
+// to saguaro_qfn/config/ (include/saguaro_qfn/config/env.hpp + the .cpp - src/config/env.cpp then, models/qfn/qfn_env.cpp
+// since the qfn-probes-145 step - the env reads ride the .cpp, the map's C5).
 // The call sites below did not move, so each helper's first call - the point its read-once static reads its env - is
 // the same point as before the move; the re-export stands where the block stood.
 using strata::config::host_vram_main_env;
@@ -407,7 +408,8 @@ using saguaro::model::qfn::resident_stage_swaps;
 
 // P4 split's M1 (PLAN-p4-qfn-host-api step 1; the map's config/ leaf, R85 + R09): the Options struct - the file's
 // central shared state (the map's 4.1) - and apply_repeatable moved verbatim to saguaro_qfn/config/
-// (include/saguaro_qfn/config/options.hpp + src/config/options.cpp).  The fill points did not move: main()'s parse loop,
+// (include/saguaro_qfn/config/options.hpp + the .cpp - src/config/options.cpp then, models/qfn/qfn_options.cpp since
+// the qfn-probes-145 step).  The fill points did not move: main()'s parse loop,
 // the settings resolution and the load's refinements still write o.<field> where they did, and the re-exports stand
 // where the blocks stood.
 using strata::config::Options;
@@ -418,7 +420,8 @@ using strata::config::apply_repeatable;
 // in another translation unit.  The body is the moved one, verbatim; the re-export stands below the namespace.
 
 // P4 split's M1 (the map's config/ leaf, R13): parse_i64_list moved verbatim to saguaro_qfn/config/
-// (include/saguaro_qfn/config/options.hpp + src/config/options.cpp); the call sites below did not move.
+// (include/saguaro_qfn/config/options.hpp + the .cpp - src/config/options.cpp then, models/qfn/qfn_options.cpp since
+// the qfn-probes-145 step); the call sites below did not move.
 using strata::config::parse_i64_list;
 
 using saguaro::model::qfn::Drive;   // (moved to models/qfn/qfn_engine.hpp with the load, unit 1e)
@@ -1866,7 +1869,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // P4 item 1's fourteenth unit (PLAN-p4-unit-14; the map's R41 - conv/'s second slice, M7's): the session
         // identity, the ckpt-usage counters and the park/spill preflight - session_identity, the CkptUsage counters
         // + ckpt_use, ParkFrom/park_ss/park_draft, disk_checks_of (with its nested state_of and admit lambdas) and
-        // the CK_* kinds - moved to saguaro_qfn/conv/ (engines/qfn/src/conv/session_identity.cpp), with the explicit
+        // the CK_* kinds - moved to saguaro_qfn/conv/ (the .cpp - engines/qfn/src/conv/session_identity.cpp then,
+        // models/qfn/qfn_session_identity.cpp since the qfn-probes-145 step), with the explicit
         // SessionIdentityState struct the region's [&] captures became (the unit-5/6/7/12/13 pattern): every
         // reference binds the same main() local the capture had, seeing every later write, as the capture did; the
         // GpuStage barrier's two reads ride as the stage_ss callable + the n_stages value (the unit-13 pattern -

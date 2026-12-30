@@ -165,24 +165,22 @@ endif()
 # saguaro::mem::binding_probe unconditionally and this is the one TU that defines it; it compiles under
 # metal_compat like the other shared host sources and joins THIS archive beside ${SAGUARO_ROOT}/src/core/vmm.cpp,
 # whose no-VMM stubs it calls).
+# qfn-probes-145 (S5): the _CONFIG / _TURBO / _OBS / _CONV / _EXEC entries are gone with their archives - the five TUs
+# are models/qfn's now and ride SAGUARO_QFN_SRC_PROGRAM, which the strata target and the model host below compile
+# (under metal_compat like the rest of this archive, via strata_gpu_metal's PUBLIC include seat).
 add_library(strata_metal_host STATIC
   ${SAGUARO_QFN_SRC_CORE}
-  ${SAGUARO_QFN_SRC_CONFIG}
   ${SAGUARO_QFN_SRC_ENGINE}
   ${SAGUARO_QFN_SRC_ENGINE_METAL}
   ${SAGUARO_QFN_SRC_PREFILL_HOST}
   ${SAGUARO_QFN_SRC_NGRAM}
   ${SAGUARO_QFN_SRC_SPEC}
-  ${SAGUARO_QFN_SRC_TURBO}
   ${SAGUARO_QFN_SRC_SCHED}
   ${SAGUARO_QFN_SRC_SCHED_GPU}
   ${SAGUARO_QFN_SRC_PLATFORM}
-  ${SAGUARO_QFN_SRC_OBS}
   ${SAGUARO_QFN_SRC_MODEL}
   ${SAGUARO_QFN_SRC_MEM}
   ${SAGUARO_QFN_SRC_SERVE}
-  ${SAGUARO_QFN_SRC_CONV}
-  ${SAGUARO_QFN_SRC_EXEC}
   ${SAGUARO_QFN_SRC_METAL_EXTRA})
 # ${SAGUARO_ROOT}/../../include: the repo root's include/, for the generated per-arch rows header
 # (saguaro/config/arch_rows_generated.hpp) that core/arch_defaults.cpp reads (PLAN-p6-arch-rows, P6 item 6).
@@ -198,9 +196,10 @@ target_include_directories(strata_metal_host PUBLIC ${SAGUARO_ROOT}/include ${SA
                            ${SAGUARO_GGML_DIR}/ggml/src/ggml-cpu)
 # P4 split's M1 (PLAN-p4-qfn-host-api step 1; the merge with qfn-mu8-one-cmake - metal/'s CMakeLists is gone, the
 # path rides here): src/config/options.hpp reaches saguaro_qfn/core/settings_file.hpp, whose JSON reader
-# (strata_fmt/sf_json.h) lives in the top tree's src/ - the same crossing strata_config's PUBLIC path carries on
-# the CUDA / HIP side - and the host list's config/options.cpp is compiled here, so the host archive takes the
-# path too
+# (strata_fmt/sf_json.h) lives in the top tree's src/ - the same crossing the strata target takes on the CUDA /
+# HIP side with its PRIVATE ../../src path (qfn-probes-145 deleted strata_config's PUBLIC block) - and this
+# archive's platform TUs include numa_placement.hpp, which carries options.hpp (config/options.cpp itself left
+# this list with strata_config at qfn-probes-145), so the host archive takes the path too
 target_include_directories(strata_metal_host PRIVATE "${SAGUARO_ROOT}/../../src")
 target_compile_definitions(strata_metal_host PUBLIC SAGUARO_NATIVE_EXPERTS=1)
 target_compile_options(strata_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
