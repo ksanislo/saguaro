@@ -1304,46 +1304,28 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
   # kernels link `maya_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
   # reference is the whole point - a kernel checked against another copy of itself proves nothing.
-  # P7 GLM kernels merge (A9 2.1): the source list below is filtered through the ONE compile-time list in
-  # cmake/glm_kernel_merge.cmake - the GLM-side per-model copies whose ops the shared set already carries
-  # leave the build there, and a G3 per-file fallback (R5) is deleting one entry from that list, not an
-  # edit here.  The files stay on disk until the card batch confirms the merge.
-  include(cmake/glm_kernel_merge.cmake)
+  # glm-dead-145 A1: the GLM-side per-model copies the P7 merge had already taken off this build (the
+  # 15 in the old cmake/glm_kernel_merge.cmake) are deleted from the tree, as are the four compiled-dead
+  # files (kv_q4, kv_q8, router_top10 and src/prefill/kernels.cu, the last with maya_prefill below); what
+  # the family still runs stays here.
   set(_maya_kernel_sources
-                          src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
-                          src/kernels/cuda/s_gemv.cu
-                          src/kernels/cuda/s2_gemv_quads.cu
-                          src/kernels/cuda/s2_gemv_fast.cu
-                          src/kernels/cuda/router_top10.cu
                           src/kernels/cuda/router_sigmoid.cu
                           src/kernels/cuda/quantize_act.cu
-                          src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
-                          src/kernels/cuda/s2_gemv_q8.cu
     src/kernels/cuda/s2_expert_grouped.cu
-                          src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/glm_hc.cu
                           src/kernels/cuda/glm_kda.cu
                           src/kernels/cuda/glm_ffn.cu
                           src/kernels/cuda/glm_dsa.cu
                           src/kernels/cuda/glimmer_linear.cu
                           src/kernels/cuda/elementwise.cu
-                          src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
                           src/kernels/cuda/mmvq_tc.cu
-                          src/kernels/cuda/native_bf16.cu
-                          src/kernels/cuda/native_moe.cu
-                          src/kernels/cuda/native_router.cu
-                          src/kernels/cuda/native_rope.cu
-                          src/kernels/cuda/native_flash_attn.cu
                           src/kernels/cuda/glimmer_attn.cu
                           src/kernels/cuda/glimmer_prefill.cu
-                          src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
-                          src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/dequant_bf16.cu
-                          src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/glm_fast.cu
                           src/kernels/cuda/glm_batch.cu
@@ -1351,9 +1333,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/exl3_legacy.cu
                           src/kernels/cuda/glm_kv_stream.cu
                           src/platform/direct_file.cpp)
-  foreach(_glm_merge_kernel IN LISTS MAYA_GLM_MERGE_EXCLUDED_KERNELS)
-    list(FILTER _maya_kernel_sources EXCLUDE REGEX "src/kernels/cuda/${_glm_merge_kernel}\\.cu$")
-  endforeach()
   add_library(maya_kernels STATIC ${_maya_kernel_sources})
   # kernel-names-143: the GPU backend's explicit choice - glimmer_* headers declare
   # maya::kernels::* directly here, and a TU linking both this and maya_kernels_cpu
@@ -1441,11 +1420,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_include_directories(maya_kernels PRIVATE third_party/ggml)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(MAYA_ENABLE_CUDA)
-    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/mmvq_tc.cu src/kernels/cuda/native_bf16.cu
-      src/kernels/cuda/native_moe.cu
-      src/kernels/cuda/native_router.cu
-      src/kernels/cuda/native_rope.cu
-      src/kernels/cuda/native_flash_attn.cu
+    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/mmvq_tc.cu
       PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   elseif(MAYA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
@@ -1612,7 +1587,7 @@ int main() {
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(maya_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu)
+  add_library(maya_prefill STATIC src/prefill/gemm.cu)
   target_include_directories(maya_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_maya_gpu_include_directories})
   target_link_libraries(maya_prefill PUBLIC maya_engine ${_maya_gpu_blas_target} ${_maya_gpu_runtime_target})
   if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
@@ -2660,25 +2635,10 @@ int main() {
     endif()
   endif()
 
-  # (the eight harnesses below exist only for the merge-excluded kernels - cmake/glm_kernel_merge.cmake -
-  #  and are gated with them: a harness for an unbuilt kernel cannot link)
-  if(NOT dequant_s2_parity IN_LIST MAYA_GLM_MERGE_EXCLUDED_PARITY)
-  add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
-  # The tests are HOST C++ files that call cudaMalloc/cudaMemcpy themselves, so they need the toolkit headers
-  # and cudart explicitly: enabling the CUDA language gives those to .cu sources automatically, but a .cpp
-  # target is just a C++ target and gets neither.
-  target_include_directories(dequant_s2_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(dequant_s2_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME dequant_s2_parity COMMAND dequant_s2_parity --selftest)
-  endif()
-
-  if(NOT s2_gemv_parity IN_LIST MAYA_GLM_MERGE_EXCLUDED_PARITY)
-  add_executable(s2_gemv_parity src/kernels/s2_gemv_parity.cpp)
-  target_include_directories(s2_gemv_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(s2_gemv_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME s2_gemv_parity COMMAND s2_gemv_parity --selftest)
-  endif()
-
+  # glm-dead-145 A1: the harnesses of the merge-excluded kernels (dequant_s2, s2_gemv, shared_expert,
+  # s2_gemv_q8, rope, s_gemv, bf16_gemv, s_gemv_q8k) and of the compiled-dead kv_q4 / router_top10 went
+  # with their kernels; a harness for a deleted kernel cannot link.  The host-C++-against-cudart note that
+  # lived here still holds for the harnesses that stay.
   add_executable(iq_parity src/kernels/iq_parity.cpp)
   target_include_directories(iq_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(iq_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
@@ -2690,12 +2650,6 @@ int main() {
   add_executable(peer_probe src/kernels/peer_probe.cu)
   target_include_directories(peer_probe PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(peer_probe PRIVATE ${_maya_gpu_runtime_target})
-  if(NOT shared_expert_parity IN_LIST MAYA_GLM_MERGE_EXCLUDED_PARITY)
-  add_executable(shared_expert_parity src/kernels/shared_expert_parity.cpp)
-  target_include_directories(shared_expert_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(shared_expert_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftest)
-  endif()
 
   add_executable(glm_hc_parity src/kernels/glm_hc_parity.cpp)
   target_include_directories(glm_hc_parity PRIVATE ${_maya_gpu_include_directories})
@@ -2793,68 +2747,24 @@ int main() {
                          FIXTURES_REQUIRED glm5_big_gguf)
   endif()
 
-  if(NOT s2_gemv_q8_parity IN_LIST MAYA_GLM_MERGE_EXCLUDED_PARITY)
-  add_executable(s2_gemv_q8_parity src/kernels/s2_gemv_q8_parity.cpp)
-  target_include_directories(s2_gemv_q8_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(s2_gemv_q8_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME s2_gemv_q8_parity COMMAND s2_gemv_q8_parity --selftest)
-  endif()
-
   add_executable(sampler_parity src/kernels/sampler_parity.cpp)
   target_include_directories(sampler_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(sampler_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME sampler_parity COMMAND sampler_parity --selftest)
-
-  if(NOT rope_parity IN_LIST MAYA_GLM_MERGE_EXCLUDED_PARITY)
-  add_executable(rope_parity src/kernels/rope_parity.cpp)
-  target_include_directories(rope_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(rope_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME rope_parity COMMAND rope_parity --selftest)
-  endif()
 
   add_executable(quantize_act_parity src/kernels/quantize_act_parity.cpp)
   target_include_directories(quantize_act_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(quantize_act_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
-  add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
-  target_include_directories(router_top10_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(router_top10_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME router_top10_parity COMMAND router_top10_parity --selftest)
-
-  if(NOT s_gemv_parity IN_LIST MAYA_GLM_MERGE_EXCLUDED_PARITY)
-  add_executable(s_gemv_parity src/kernels/s_gemv_parity.cpp)
-  target_include_directories(s_gemv_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(s_gemv_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME s_gemv_parity COMMAND s_gemv_parity --selftest)
-  endif()
-
   add_executable(elementwise_parity src/kernels/elementwise_parity.cpp)
   target_include_directories(elementwise_parity PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(elementwise_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
   add_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
 
-  if(NOT bf16_gemv_parity IN_LIST MAYA_GLM_MERGE_EXCLUDED_PARITY)
-  add_executable(bf16_gemv_parity src/kernels/bf16_gemv_parity.cpp)
-  target_include_directories(bf16_gemv_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(bf16_gemv_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME bf16_gemv_parity COMMAND bf16_gemv_parity --selftest)
-  endif()
-
-  if(NOT s_gemv_q8k_parity IN_LIST MAYA_GLM_MERGE_EXCLUDED_PARITY)
-  add_executable(s_gemv_q8k_parity src/kernels/s_gemv_q8k_parity.cpp)
-  target_include_directories(s_gemv_q8k_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(s_gemv_q8k_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME s_gemv_q8k_parity COMMAND s_gemv_q8k_parity --selftest)
-  endif()
-
-  # PR #21: Q4_0 KV with Walsh-Hadamard rotation vs a host reference (GPU, synthetic, no model).
-  add_executable(kv_q4_parity src/kernels/kv_q4_parity.cpp)
-  target_include_directories(kv_q4_parity PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(kv_q4_parity PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-  add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
-
-  # Plan v0.3 P3: native MMVQ for 1..8 tokens (bitwise selftest + --bench timing); synthetic data, no model.
+  # glm-dead-145 A1: kv_q4's Q4_0 KV harness went with the kernel (the qsa_decode_attn chain's headers
+  # stay until B3; the ring's own glm_kv_stream_parity above stays).  Plan v0.3 P3: native MMVQ for 1..8
+  # tokens (bitwise selftest + --bench timing); synthetic data, no model.
   if(MAYA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/native_mmvq_multi.cpp")
   add_executable(native_mmvq_multi bench/micro/native_mmvq_multi.cpp)
   target_include_directories(native_mmvq_multi PRIVATE ${_maya_gpu_include_directories})
