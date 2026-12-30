@@ -1,10 +1,19 @@
 // models/qfn/qfn_lookup.hpp - drafts copied from the conversation's own text (--suffix-draft), as saguaro-qfn's batch loop
 // has them (generate.cpp plan_slot / plan_round / learn_round, window_plan.hpp): for a chat that decodes alone, where the
 // draft policy expects more of them than of the MTP's.
+//
+// qfn-drafts-145 (S6): the index and the policy are the runtime's shared ones (saguaro/spec/suffix_drafter.hpp,
+// saguaro/spec/draft_policy.hpp - the ik2_lookup.hpp shape), not the engine's copies: one copied-text drafter for
+// all families, and the engine's spec/* stays compiled for the old program only until S10.  The pick/learn logic and
+// the follow logic are the engine's (window_plan.hpp's SlotText over strata::spec::SuffixDrafter), unchanged; what
+// changed is the drafter under them - the shared index's LONG_ORDER table may find an older source of a quoted
+// stretch the engine's trigram-only index misses (suffix_drafter_test + qfn_draft_parity_test measure what it offers;
+// verification keeps the greedy output either way, so it moves speed only).
 #pragma once
 
-#include "saguaro_qfn/program/window_plan.hpp"
-#include "saguaro_qfn/spec/draft_policy.hpp"
+#include "saguaro/spec/draft_policy.hpp"
+#include "saguaro/spec/suffix_drafter.hpp"
+#include "saguaro_qfn/kernels/verify_kernels.hpp"   // strata::kernels::kVerifyMaxT (the header-only constant, as before)
 
 #include <algorithm>
 #include <cstdint>
@@ -15,9 +24,11 @@ namespace saguaro::model::qfn {
 
 class TextDrafts {
 public:
-    // `widest`: the tokens a window may hold.
-    TextDrafts(int seats, int min_match, int widest)
-        : policy_(widest), copy_(widest - 1), text_((size_t) seats, strata::program::window_plan::SlotText(min_match)) {}
+    // `widest`: the tokens a window may hold.  `capacity`: the tokens one conversation's index may hold - the load's
+    // max context (the conversation's text cannot pass it; the engine's SlotText ran the index at capacity 0 with
+    // append() reserving as it went, the shared index grows to this ceiling instead, PLAN-ds4-elastic's shape).
+    TextDrafts(int seats, int min_match, int widest, size_t capacity)
+        : policy_(widest), copy_(widest - 1), text_((size_t) seats, SlotText(min_match, std::max<size_t>(capacity, 1u << 10))) {}
 
     int most() const { return copy_; }
 
@@ -26,7 +37,7 @@ public:
         now_ = {};
         int w = std::min(sure, room);
         if (n > 0) {
-            strata::program::window_plan::SlotText& t = text_[(size_t) seat];
+            SlotText& t = text_[(size_t) seat];
             t.follow(text, next, (int64_t) request);
             int32_t copied[strata::kernels::kVerifyMaxT] = {};
             const int k = t.drafter().propose(copy_, copied);
@@ -56,10 +67,36 @@ public:
     int64_t offered() const { return offered_; }
 
 private:
+    // window_plan.hpp's SlotText over the runtime's drafter (the follow logic verbatim; the engine's copy stays for
+    // the old program until S10).
+    class SlotText {
+    public:
+        explicit SlotText(int min_match, size_t capacity) : drafter_(min_match, 64, capacity) {}
+
+        /// Brought up to `ids` and `next`.  `request` names the answer: within one the text only grows; a new one keeps the
+        /// index when it continues the text it was made from.
+        void follow(std::span<const int32_t> ids, int32_t next, int64_t request) {
+            const std::vector<int32_t>& h = drafter_.history();
+            const bool grows = request == request_ ? h.size() <= ids.size() + 1
+                                                   : h.size() <= ids.size() && std::equal(h.begin(), h.end(), ids.begin());
+            if (!grows) drafter_.reset();
+            request_ = request;
+            const size_t have = drafter_.size();
+            if (have > ids.size()) return;
+            drafter_.append(ids.data() + have, ids.size() - have);
+            drafter_.append(next);
+        }
+        maya::spec::SuffixDrafter& drafter() { return drafter_; }
+
+    private:
+        maya::spec::SuffixDrafter drafter_;
+        int64_t request_ = -1;
+    };
+
     struct Round { int rows = 0, match = 0; bool copy = false; } now_;
-    strata::spec::DraftPolicy policy_;
+    maya::spec::DraftPolicy policy_;
     int copy_;
-    std::vector<strata::program::window_plan::SlotText> text_;
+    std::vector<SlotText> text_;
     int64_t windows_ = 0, taken_ = 0, offered_ = 0;
 };
 

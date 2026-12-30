@@ -1080,34 +1080,36 @@ int main() {
         r.store->wait_io();
         check(head_bytes(rec->file, 6) == "SGCV00", "whole: the save is a whole file of the earlier format");
         // a new store - the appending format's setting - reads it once: the chat comes back whole
-        Rig r2(true, true, 4096, 16, false, r.dir);
-        check_eq(r2.loaded_, 1, "whole: the restart loads the one saved conversation");
         std::vector<std::vector<uint8_t>> want2;
-        if (r2.loaded_ == 1) {
-            saguaro::conv::Record& loaded = *r2.store->records()[0];
-            loaded.busy = true;
-            err.clear();
-            check(r2.store->make_resident(loaded, err), "whole: the chat is read once and comes back");
-            g_err = err;
-            g_err.clear();
-            loaded.busy = false;
-            check_eq(loaded.fed.size(), (uint64_t) used, "whole: it holds its tokens");
-            for (size_t i = 0; i < r2.spec.state.size(); ++i)
-                check(live_bytes(r2.spec.state[i], loaded.views[i], used) == want[i], "whole: every part is whole (G4)");
-            // ... and the next save writes the current format: the chat is carried over
-            loaded.fed.assign((size_t) used + 8, 7);
-            check(r2.store->ensure_cells(loaded, used + 8, err), "whole: the chat grows");
-            for (size_t i = 0; i < r2.spec.state.size(); ++i) {
-                write_pattern(r2.spec.state[i], loaded.views[i], used + 8, 4);
-                want2.push_back(live_bytes(r2.spec.state[i], loaded.views[i], used + 8));
+        {   // (ended before the next start: the replaced file goes only when the new one is on the disk)
+            Rig r2(true, true, 4096, 16, false, r.dir);
+            check_eq(r2.loaded_, 1, "whole: the restart loads the one saved conversation");
+            if (r2.loaded_ == 1) {
+                saguaro::conv::Record& loaded = *r2.store->records()[0];
+                loaded.busy = true;
+                err.clear();
+                check(r2.store->make_resident(loaded, err), "whole: the chat is read once and comes back");
+                g_err = err;
+                g_err.clear();
+                loaded.busy = false;
+                check_eq(loaded.fed.size(), (uint64_t) used, "whole: it holds its tokens");
+                for (size_t i = 0; i < r2.spec.state.size(); ++i)
+                    check(live_bytes(r2.spec.state[i], loaded.views[i], used) == want[i], "whole: every part is whole (G4)");
+                // ... and the next save writes the current format: the chat is carried over
+                loaded.fed.assign((size_t) used + 8, 7);
+                check(r2.store->ensure_cells(loaded, used + 8, err), "whole: the chat grows");
+                for (size_t i = 0; i < r2.spec.state.size(); ++i) {
+                    write_pattern(r2.spec.state[i], loaded.views[i], used + 8, 4);
+                    want2.push_back(live_bytes(r2.spec.state[i], loaded.views[i], used + 8));
+                }
+                loaded.dirty = true;
+                err.clear();
+                check(r2.store->save(loaded, err), "whole: it saves again");
+                g_err = err;
+                g_err.clear();
+                r2.store->wait_io();
+                check(head_bytes(loaded.file, 8) == "SGCVLOG1", "whole: the new save is the appending format - carried over");
             }
-            loaded.dirty = true;
-            err.clear();
-            check(r2.store->save(loaded, err), "whole: it saves again");
-            g_err = err;
-            g_err.clear();
-            r2.store->wait_io();
-            check(head_bytes(loaded.file, 8) == "SGCVLOG1", "whole: the new save is the appending format - carried over");
         }
         // and the carried-over chat reads back whole from the new format
         Rig r3(true, true, 4096, 16, false, r.dir);

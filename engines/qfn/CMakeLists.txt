@@ -374,7 +374,7 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   # oldest-on-disk drop, the PLE row cache's shrink (the reader against a synthetic table, CPU and a temp
   # file).  The expert tier's stage-4 relief needs a pinned complement (cudaHostAlloc, a device sync): that
   # half is the manager's card test, not this module.
-  add_executable(host_pressure_test src/core/host_pressure_test.cpp src/ngram/ple_reader.cpp
+  add_executable(host_pressure_test src/core/host_pressure_test.cpp ../../models/qfn/qfn_ple_reader.cpp
                  src/platform/direct_file.cpp)
   target_include_directories(host_pressure_test PRIVATE include)
   target_link_libraries(host_pressure_test PRIVATE Threads::Threads)
@@ -1664,7 +1664,12 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     get_target_property(_qfn_program_dirs strata INCLUDE_DIRECTORIES)
     target_include_directories(saguaro_qfn_host PRIVATE ${_qfn_program_dirs})
     get_target_property(_qfn_program_libs strata LINK_LIBRARIES)
-    target_link_libraries(saguaro_qfn_host PUBLIC ${_qfn_program_libs} ${_strata_gpu_runtime_target} saguaro_experts_tier)
+    # qfn-drafts-145 (S6): strata_spec left the host's link - the host's copied-text drafter is the runtime's shared
+    # SuffixDrafter / DraftPolicy now (maya_spec, models/qfn/qfn_lookup.hpp), and the engine's spec/* is the old
+    # program's until S10.  ngram.cpp / draft_glue.cpp's implementations left strata_kernels / strata_spec for the
+    # family seat through SAGUARO_QFN_SRC_PROGRAM (the sources above), so nothing here is owed a replacement.
+    list(REMOVE_ITEM _qfn_program_libs strata_spec)
+    target_link_libraries(saguaro_qfn_host PUBLIC ${_qfn_program_libs} ${_strata_gpu_runtime_target} saguaro_experts_tier maya_spec)
   endif()
   if(WIN32 AND SAGUARO_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
@@ -2314,14 +2319,19 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   set_tests_properties(qsa_topk_parity_reg_always PROPERTIES ENVIRONMENT "SAGUARO_TOPK_REG_MIN_BLOCKS=0")
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
-  # `ngram.cpp` is host-only but lives in `strata_kernels` because `ple.cu` shares its geometry constants, and
-  # splitting them across two libraries would only add a layer.
+  # `ngram.cpp` was host-only in `strata_kernels` because `ple.cu` shares its geometry constants (the constants are
+  # the header's; ple.cu never called a symbol from it).  qfn-drafts-145 (S6) moved the TU to the family seat
+  # (models/qfn/qfn_ngram.cpp - the host's PLE layer is the family's); the tests that read through it compile the
+  # moved TU directly, as ple_reader_test has always compiled ple_reader.cpp.  (Review fix F1: PleTable's methods
+  # call into PleReader, which no linked library carries after the move, so ple_parity compiles qfn_ple_reader.cpp
+  # too - the ple_reader_test shape.)
   #
   # The pack, the original GGUF and the ggml capture are all REQUIRED inputs: this test's oracles are real
   # artifacts, so the working directory is pinned to the source tree and a missing input is a hard error
   # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
   # re-learning.
-  add_executable(ple_parity src/kernels/ple_parity.cpp)
+  add_executable(ple_parity src/kernels/ple_parity.cpp ../../models/qfn/qfn_ngram.cpp
+                 ../../models/qfn/qfn_ple_reader.cpp)
   target_include_directories(ple_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   set(SAGUARO_PLE_FIXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro" CACHE PATH
@@ -2445,14 +2455,19 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   endif()
 
   # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
-  add_executable(ple_reader_test src/ngram/ple_reader_test.cpp)
+  # (qfn-drafts-145 S6: the reader is models/qfn/qfn_ple_reader.cpp's now and the table itself is models/qfn/
+  #  qfn_ngram.cpp's - step 2 moved both out of strata_kernels, so the tests compile the two moved TUs directly;
+  #  without qfn_ngram.cpp this target lost PleTable/ngram_rows at step 2 and only linked by luck of the archive)
+  add_executable(ple_reader_test src/ngram/ple_reader_test.cpp ../../models/qfn/qfn_ple_reader.cpp
+                 ../../models/qfn/qfn_ngram.cpp)
   target_include_directories(ple_reader_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_reader_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
   # #3602: the same reader under load - several clients, a tiny row cache, one in-flight slot, injected delays, rows on
   # every page phase, late-writer checks, the reader after a failed read. CPU and a temp file only; 77 = no direct reads here.
-  add_executable(ple_reader_stress_test src/ngram/ple_reader_stress_test.cpp)
+  add_executable(ple_reader_stress_test src/ngram/ple_reader_stress_test.cpp ../../models/qfn/qfn_ple_reader.cpp
+                 ../../models/qfn/qfn_ngram.cpp)
   target_include_directories(ple_reader_stress_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_reader_stress_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_stress COMMAND ple_reader_stress_test)
@@ -2627,7 +2642,9 @@ if(SAGUARO_BUILD_TESTS)
   endif()
   # P4 item 1's first unit (PLAN-p4-unit-1; the map's M8 slice): the drafting glue moved out of generate.cpp's file
   # scope (R04's df2_vram_note, R11's chain_tail / extra_sources_*).  CPU only: no model, no GPU.
-  add_executable(draft_glue_test src/spec/draft_glue_test.cpp)
+  # qfn-drafts-145 (S6): df2_vram_note's implementation is models/qfn/qfn_draft_glue.cpp's now (the family seat);
+  # the test compiles the moved TU directly, as the ple tests compile ple_reader.cpp.
+  add_executable(draft_glue_test src/spec/draft_glue_test.cpp ../../models/qfn/qfn_draft_glue.cpp)
   target_link_libraries(draft_glue_test PRIVATE strata_spec)
   add_test(NAME draft_glue_test COMMAND draft_glue_test)
   # P4 item 1's second unit (PLAN-p4-unit-2; the map's M4): the turbo registry moved out of generate.cpp's file
@@ -2651,8 +2668,19 @@ if(SAGUARO_BUILD_TESTS)
   target_link_libraries(window_plan_test PRIVATE strata_spec)
   add_test(NAME window_plan_test COMMAND window_plan_test)
   add_executable(qfn_lookup_test ../../models/qfn/tests/qfn_lookup_test.cpp)   # the model host's copied drafts
-  target_link_libraries(qfn_lookup_test PRIVATE strata_spec)
+  # qfn-drafts-145 (S6): the drafter under TextDrafts is the runtime's shared one now - the test compiles the two
+  # shared TUs directly (the registry_test pattern: self-contained in this tree's own build, where the top project's
+  # maya_spec is not a target), rather than linking strata_spec as before
+  target_sources(qfn_lookup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spec/suffix_drafter.cpp
+                                          ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spec/draft_policy.cpp)
   add_test(NAME qfn_lookup_test COMMAND qfn_lookup_test)
+  add_executable(qfn_draft_parity_test ../../models/qfn/tests/qfn_draft_parity_test.cpp)   # ... and the move offers the same drafts
+  # qfn-drafts-145 (S6 step 5): same-drafts parity - the engine's drafter (strata::spec, the host's seat before this
+  # job) against the shared one that took it (maya::spec); both suffix-drafter TUs compiled directly (the
+  # qfn_lookup_test pattern), measuring the shared one's second LONG_ORDER table on the plan's four streams.
+  target_sources(qfn_draft_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/spec/suffix_drafter.cpp
+                                               ${CMAKE_CURRENT_SOURCE_DIR}/../../src/spec/suffix_drafter.cpp)
+  add_test(NAME qfn_draft_parity_test COMMAND qfn_draft_parity_test)
   add_executable(qfn_faults_test ../../models/qfn/tests/qfn_faults_test.cpp)   # ... and who pays for a failure
   target_link_libraries(qfn_faults_test PRIVATE strata_spec)
   add_test(NAME qfn_faults_test COMMAND qfn_faults_test)
@@ -3823,7 +3851,10 @@ if(SAGUARO_NATIVE_EXPERTS)
   endif()
   if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     if(NOT TARGET native_expert_parity)   # (the top project defines this name too - one target per name in one CMake)
-      add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
+      # (Review fix F1: check_gguf_ple/check_load read through PleTable, whose methods call into PleReader - after
+      #  the S6 move neither is in any library this target links, so both moved TUs are compiled directly)
+      add_executable(native_expert_parity src/kernels/native_expert_parity.cpp ../../models/qfn/qfn_ngram.cpp
+                     ../../models/qfn/qfn_ple_reader.cpp)
       target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
       # strata_engine: the --load-check mode runs the engine's start-up checks (NativeDense, check_experts_gguf)
       target_link_libraries(native_expert_parity PRIVATE strata_engine strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
@@ -3897,13 +3928,17 @@ if(SAGUARO_NATIVE_EXPERTS)
   endif()
   # #296's real-weight checks (OrcaRouter Q4_K_S files; docs/ORCA_Q4_K_S.md) - test programs, not part of a release
   if(SAGUARO_ENABLE_CUDA AND SAGUARO_BUILD_TESTS)
-    add_executable(ple_q5_parity src/kernels/ple_q5_parity.cpp)
+    # (qfn-drafts-145 S6: the PLE table's TU is models/qfn/qfn_ngram.cpp's and the reader's is models/qfn/
+    #  qfn_ple_reader.cpp's now; the tests compile both directly - review fix F1, the reader half was missing)
+    add_executable(ple_q5_parity src/kernels/ple_q5_parity.cpp ../../models/qfn/qfn_ngram.cpp
+                   ../../models/qfn/qfn_ple_reader.cpp)
     target_link_libraries(ple_q5_parity PRIVATE strata_kernels strata_artifact ggml-base ${_strata_gpu_runtime_target})
     add_executable(q5_projection_parity src/kernels/q5_projection_parity.cpp)
     target_include_directories(q5_projection_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(q5_projection_parity PRIVATE strata_kernels strata_artifact ggml-base ${_strata_gpu_runtime_target})
     # #291: the FP8 PLE table (tools/ple_fp8_pack.py) through PleTable vs the checkpoint's own values
-    add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp)
+    add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp ../../models/qfn/qfn_ngram.cpp
+                   ../../models/qfn/qfn_ple_reader.cpp)
     target_link_libraries(ple_fp8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
 endif()

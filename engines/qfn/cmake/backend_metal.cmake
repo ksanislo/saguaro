@@ -266,5 +266,10 @@ if(SAGUARO_QFN_HOST AND SAGUARO_QFN_IN_PARENT)
   target_compile_definitions(saguaro_qfn_host PRIVATE SAGUARO_QFN_HOST_ENGINE=1)
   get_target_property(_qfn_program_dirs strata INCLUDE_DIRECTORIES)
   target_include_directories(saguaro_qfn_host PRIVATE ${_qfn_program_dirs})
-  target_link_libraries(saguaro_qfn_host PUBLIC strata_metal_kernels strata_metal_host saguaro_experts_tier)
+  # qfn-drafts-145 (S6): maya_spec joins the host's link - the host's copied-text drafter is the runtime's shared
+  # SuffixDrafter / DraftPolicy now (models/qfn/qfn_lookup.hpp); the engine's spec/* (strata_metal_host's list above)
+  # stays for the strata program until S10, and ngram.cpp / draft_glue.cpp's implementations left those archives for
+  # the family seat through SAGUARO_QFN_SRC_PROGRAM (the sources above).  (Mac CI is the referee: no Apple toolchain
+  # here, as qfn-probes-145's F6 disclosed.)
+  target_link_libraries(saguaro_qfn_host PUBLIC strata_metal_kernels strata_metal_host saguaro_experts_tier maya_spec)
 endif()
