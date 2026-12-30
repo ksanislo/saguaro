@@ -321,11 +321,14 @@ private:
             return;
         }
         // (hip_chat_ram-145 step 2: the answers are checked - a refusal is said with its size, kept for the
-        // retry and counted for the ledger; the discard waits for the unregister: the pages are pinned until
-        // it lands, and a madvise over them would answer nothing true)
+        // retry and counted for the ledger.  Review F1: the entry carries the discard too - the retry
+        // madvises only once the unregister lands (the pages are pinned until it lands, and a madvise over
+        // them would answer nothing true), but the discard must not be lost when the unregister does land:
+        // on the keep-open range paths the address stays for the record's next owner, and a give-back whose
+        // pages stay resident while the figure drops is this branch's own silent retention re-introduced)
         if (be_->unregister_host(at) != BackendError::ok) {
             refusal_said(kSiteUnregister, "the unregister of a chat's RAM piece", bytes, 0);
-            refuse(at, bytes, true, false);
+            refuse(at, bytes, true, true);
             return;
         }
 #if defined(__linux__)
