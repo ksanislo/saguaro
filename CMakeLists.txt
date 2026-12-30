@@ -1219,6 +1219,15 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(experts_ring_lane_test PRIVATE saguaro_experts_tier)
   add_test(NAME experts_ring_lane_test COMMAND experts_ring_lane_test)
   set_tests_properties(experts_ring_lane_test PROPERTIES TIMEOUT 60)
+  # PLAN-ik2-policy-145 step 3: the eviction decisions' replay - 100,000 lookups (50,000 uniform and
+  # 50,000 skewed) over three size classes, with a give and a take back inside both, through the old
+  # engine's code (kept in the test alone, as the reference) and through experts::S3Fifo: same hits,
+  # same victims, same order, same books.  No GPU, no engine, no file I/O; the lazy-copy ring stands
+  # in for the device's (batches land on a fixed schedule both sides read).
+  add_executable(experts_s3fifo_test runtime/experts/tests/s3fifo_test.cpp)
+  target_link_libraries(experts_s3fifo_test PRIVATE saguaro_experts_s3fifo)
+  add_test(NAME experts_s3fifo_test COMMAND experts_s3fifo_test)
+  set_tests_properties(experts_s3fifo_test PROPERTIES TIMEOUT 60)
 endif()
 # maya-ds4's Engram reader: a batch read ahead (a prompt's next part's rows) waits behind the others, every read the
 # file's bytes (src/ds4/ds4_engram_io.hpp; a file in the temp folder, host code only)
