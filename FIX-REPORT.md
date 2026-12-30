@@ -1,144 +1,171 @@
-# FIX-REPORT-qfn-drafts-145 - the review's findings (REVIEW-RESULT.md, eff5c06eb0, FIX-FIRST) and what each fix changed
+# FIX-REPORT - selfcommit-default-145 (the fix pass over REVIEW-RESULT.md's FIX-FIRST verdict)
 
-One commit per fix, in the review's finding order. Every gate below ran in this worktree, CPU-only, no GPU of any
-kind (no CUDA/HIP test binary, no engine, no nvidia-smi/rocm-smi load); the card runs are the manager's (last
-section). Logs under scratch/fix/. Relative paths only; scratch/ for every log; `git add` per fix, never
-`git add -A`; no sub-agents; nothing pushed. This file replaces the previous round's FIX-REPORT (qfn-probes-145,
-commits 9566991039 / 08a7a60376), which stands as history in the log.
+Role: fix. Read REVIEW-RESULT.md against PLAN-selfcommit-default-145.md, fixed every FIX-FIRST finding and the
+cheap nits, committed each fix, then re-ran every gate the plan names - all CPU-only, no GPU of any kind.
+Commits on top of the review (ffb9a5ffa5): 31d5809f2e (F1), c4efae08e8 (N2), 4508117ebf (N1), a345a1eb16 (F2),
+4fdec888b3 (allowlist regeneration), ac5af3b396 (VERSION / server-test gate), plus this report.
 
-| Finding | Verdict here | Commit |
+## Findings -> what changed or why not
+
+### F1 HIGH - the build break (FIXED - 31d5809f2e)
+
+verify.cpp's `class Verifier;` forward declaration sat inside `namespace strata::core`'s anonymous namespace, so it
+declared an incomplete `strata::core::{anonymous}::Verifier` that shadowed the real `strata::core::Verifier` for the
+rest of the TU (the review's CUDA build: 2206 error lines, the only failed edge of 452; the HIP entry failed
+identically). And even without the shadowing, `batch_self_commit_on` read Verifier's private `g_`/`lb_`/`le_` with no
+friend declaration - it could not compile as written either.
+
+Changed, the review's own suggested shape ("a member function or plain-argument decision helper; the :296 forward
+declaration goes away either way"):
+
+- New header `engines/qfn/include/saguaro_qfn/core/self_commit_default.hpp`: the decision as one plain-argument
+  function `strata::core::self_commit_default_on(lb, le, n_layers)` - a hand value wins (`e[0] != 0 && e[0] != '0'`,
+  byte-equal to the old `env_on`), unset = on on one card (`lb == 0 && (le < 0 || le == n_layers)`), off on a layer
+  split, off before init (`n_layers <= 0`, as the old static read's false). Putting it in a header (rather than
+  inside verify.cpp) is what lets F2's test exercise the SAME function the engine reads - one decision, two readers,
+  no duplicated logic.
+- `verify.hpp`: the new private `Verifier::self_commit_on() const` passes the stage's own `lb_`, `le_` and
+  `g_->n_layers` (0 when `g_` is null - the pre-init case) to the header.
+- `verify.cpp`: the forward declaration, the private-reading free function and the `const Verifier*` parameters are
+  gone; the anonymous namespace's `batch_self_commits`/`lone_rows` take the decided bool; all six call sites (every
+  one a Verifier member - record_window, the init_slots log, capture_commit_batch x2, batch_launch_rows x2) pass
+  `self_commit_on()`. Semantics unchanged; the review's measured invariances (env=0 byte-equal, unset+split false,
+  post-init call sites) all hold by construction.
+
+Verified: HIP -fsyntax-only through the tool's own `entry_command` on the once-configured database (reused -
+`scratch/rv/hip/configure`, same flags, no CMake file of the branch changed): verify.cpp 1/1 OK (the review's FAIL),
+qfn_draft.cpp 1/1 and qfn_engine.cpp 2/2 still OK (scratch/fix/hip-changed.log). CUDA build of the plan's targets -
+`ninja -C scratch/rv/build-cuda saguaro-model saguaro-qfn -j6` (nvcc 13.1, arch 75, SAGUARO_QFN/QFN_HOST ON, the
+review's fresh configure against the pinned ggml): 247/247 tasks, 0 errors, both binaries linked
+(scratch/fix/cuda-build.log; scratch/rv/build-cuda/saguaro-model, qfn/saguaro-qfn). The review's 2206-line failure
+is gone. The build's 43 warnings are pre-existing (the three verify.cpp ones are unused variables at :1484/:1491/
+:4356 - `side_proj`, `sidem`, `raise_flag`'s `f` - code the branch never touches).
+
+### F2 HIGH - the plan's required tests did not exist (FIXED - a345a1eb16)
+
+`models/qfn/tests/qfn_spec_test.cpp` - the plan's first-named home - gains `test_selfcommit_defaults()`: the plan's
+matrix, unset / 0 / 1 on one card and on a layer split, for BOTH settings:
+
+- SAGUARO_BATCH_SELF_COMMIT through `self_commit_default_on` (the engine's own function via `Verifier::
+  self_commit_on`): one-card layouts (0,-1,48) and (0,48,48), a two-way 24/24 layer split's BOTH stages, and the
+  pre-init case (n_layers 0). unset -> on one card / off split / off pre-init; "0" -> off everywhere; "1" -> on
+  everywhere.
+- SAGUARO_PIPED_MTP_MAX through `piped_mtp_max_default` (both read sites' function, with each site's non-positive
+  fallback): unset -> 4 one card / 2 split; "1" -> 1 everywhere; "0" -> the per-site fallback (N2's behaviour);
+  "" -> no value (the default stands). The process env is saved and restored around the test (the test writes no
+  files).
+
+No CMake change needed: qfn_spec_test's target already carries both include roots (`models`, `engines/qfn/include`)
+and the ctest registration. Verified: built standalone with the file's house g++ pattern and run rc 0
+(scratch/fix/qfn_spec_test); inside the full ctest run below, Test #272 qfn_spec_test Passed (scratch/fix/ctest.log).
+
+### N1 MEDIUM - the start line claimed the defaults under a hand value (FIXED - 4508117ebf)
+
+qfn_engine.cpp's `--batch-mtp` line now builds its note from the two envs' ACTUAL values: both unset keeps the old
+"(defaults: selfcommit on, MTP_MAX 4)"; each hand value is named as set by hand (the MTP_MAX value in force is
+already printed by the line's own "at most %d decode (SAGUARO_PIPED_MTP_MAX)", so the two agree by construction).
+The four cases: both default / selfcommit default + MTP_MAX hand / MTP_MAX default + selfcommit hand / both hand.
+Plan item 3's "which defaults are in force" is now true under an override. No behaviour beyond the printed note
+changes; the selfcommit half still mirrors verify.cpp's init_slots line, which reflects the real decision.
+
+### N2 MEDIUM - the helper changed hand-set non-positive behaviour (FIXED - c4efae08e8, the review's option 1)
+
+`piped_mtp_max_default` keeps ONE function (the plan's requirement) and gains the site's own non-positive fallback
+as a second argument: a positive hand value wins everywhere; a non-positive one falls back per site AS IT IS TODAY -
+the drafter passes 1 (its `std::max(1, atoi)` clamp), the engine passes 0 (its plain `atoi` pass-through). Both call
+sites updated (qfn_draft.cpp `(..., 1)`, qfn_engine.cpp `(..., 0)`); the header's trailing newline added; the new
+docs/SETTINGS.md row now says what happens for a non-positive hand value instead of claiming "0 ... win" (the review
+offered either keeping today's clamps or rewording the row - this does both, so code and doc agree and the plan's
+"what it is today otherwise" is kept for the degenerate values too). `tools/gen_settings_doc.py --check` rc 0 after
+the edit (scratch/fix/gen_settings.log).
+
+### N3 LOW - "one card" read as layer coverage, not card count (NOT changed - the manager's glance, per the review)
+
+The review itself calls this "not a defect against the plan's letter" and asks for "a glance from the manager since
+the measurements (one card vs four T4s) did not cover split_same". The decision matches the plan's "off on a layer
+split" wording literally, both new call sites are consistent, and D-069 is clean (the layout is read, never a card's
+name). Changing it (a card-COUNT decision would need a card count the layout figures do not carry) is a scope
+decision, not a fix - left to the manager (also the review's "Card runs owed" item 4).
+
+### N4 LOW - the batch notes stay silent for now-default selfcommit windows (NOT changed - pre-existing, out of scope)
+
+generate.cpp:7917-7922/:7937-7942 gate the sm61_batch_gdn / sm61_batch_attn notes on the env being explicitly set -
+pre-existing code, observability only (the review's own words); the decision and the kSelfCommit counts are
+unaffected. generate.cpp is not in the branch's diff; changing note gating is outside this plan's scope.
+
+### S1 (new - found by running the plan's gates) - the server-test gate's VERSION failure (FIXED - ac5af3b396)
+
+The plan's server tests ran here for the first time (CI's recipe, `unittest discover -s serve -p "test_*.py" -t .`,
+on the house .venv python): 3235 tests, 106 skipped, 2 failures (scratch/fix/server-tests.log).
+
+- `serve.test_update.Pieces.test_version_file_is_the_changelog_s_release` - THE BRANCH'S: the test pins VERSION's
+  release against the CHANGELOG's newest "### Saguaro X.Y.Z" heading; the branch's step 3 added the 1.4.5 (draft)
+  section and left VERSION at 1.4.4-beta.1. It passes at the base 63563bcf70 (verified in a scratch/ worktree, since
+  removed). Fixed: VERSION -> 1.4.5-beta.1 - the suffix keeps saying the release is not out yet, the 1.4.4-beta.1
+  pattern. Re-ran after the bump: the test OK; the two modules that read VERSION (tools.test_bench 99 tests,
+  tools.test_maya_hip 68 tests) both OK.
+- `serve.test_heap_trim.HeapTrimmerTest.test_switch_on_starts_one_thread_and_logs_one_line` - NOT fixed, proven
+  PRE-EXISTING and unrelated: `start_heap_trim()`'s process-global singleton (`_heap_trimmer`, serve/server.py:
+  11801-11808) is set by ANY earlier module that starts the server in-process, so the test's `assertIsNotNone` sees
+  None in a full run. Reproduced on base content alone: `unittest serve.test_damaged_chats_ui serve.test_heap_trim`
+  and `serve.test_glimmer_encoding serve.test_heap_trim` each fail (either module in either order sets the
+  singleton); test_heap_trim alone passes at HEAD AND at the base. The branch's entire diff under serve/ is the
+  generated serve/env_switches.py (a frozenset of names); serve/server.py and all three test modules are
+  byte-identical to base, so a full-suite run fails the same way at base. Fixing it means editing unrelated test
+  infrastructure (singleton save/restore in test_heap_trim or its callers) - a scope decision for the manager, not a
+  fix this plan owes.
+
+## Gates (all CPU-only: no GPU test binary, no engine, no nvidia-smi/rocm-smi load; ctest ran with CUDA_VISIBLE_DEVICES= and HIP_VISIBLE_DEVICES= emptied, CI's recipe)
+
+| Gate | Result | Log |
 |---|---|---|
-| F1 - HIGH, the blocker (four targets unlinkable after the ngram/ple_reader move) | fixed, all four link | 433a323afa |
-| N1 - DraftPolicy swap unmeasured by the step-5 test | not changed - the review rules it a manager awareness item, not a defect | - |
-| N2 - per-seat copied-draft index pre-allocated floor | not changed - the review rules it not a defect; the shared drafter's existing design | - |
+| CUDA build, the plan's targets (saguaro-model + saguaro-qfn, nvcc 13.1, arch 75, SAGUARO_QFN/QFN_HOST ON, -j6, the review's configured scratch/rv/build-cuda) | 247/247 tasks, 0 errors, both linked; the review's verify.cpp.o failure gone | scratch/fix/cuda-build.log |
+| HIP -fsyntax-only, ONLY the branch's changed files, through the tool's own entry_command on the once-configured database (reused: scratch/rv/hip/configure - the tool's own prepare+run_configure the review ran once; the 668-file sweep left to integration per the brief) | verify.cpp 1/1 OK, qfn_draft.cpp 1/1 OK, qfn_engine.cpp 2/2 OK. piped_mtp_default.hpp and self_commit_default.hpp are headers - no direct entries; both are reached through qfn_draft.cpp's / qfn_engine.cpp's / verify.cpp's includes, all clean. CHANGELOG.md, docs/SETTINGS.md, VERSION, config/env_reads_allow.txt, serve/env_switches.py are not C-family - no HIP part needed, said per the brief | scratch/fix/hip-changed.log |
+| tools/check_env_ban.py | --write regenerated config/env_reads_allow.txt (the SAGUARO_BATCH_SELF_COMMIT read moved verify.cpp -> self_commit_default.hpp; qfn_engine.cpp reads both settings again - N1; the test's env save/restore pairs too), committed (4fdec888b3); --check rc 0: 3211 reads, all in the allowlist (2357 pairs) | scratch/fix/check_env_ban.log |
+| tools/gen_env_switch_table.py --check | rc 0 (serve/env_switches.py unchanged by the fix - the name set is the same) | scratch/fix/gen_env_switches.log |
+| tools/gen_settings_doc.py --check | rc 0 (after the N2 row edit) | scratch/fix/gen_settings.log |
+| tools/names_check.py --check | rc 1 with the SAME 63 problems as at base and in the review - the problem LINES are identical (only the site count moved 3884 -> 3888: the fix's five new reads minus the one removed); none names a file the fix changed | scratch/fix/names_check.log |
+| qfn_spec_test standalone (the file's house g++ pattern) | rc 0 | scratch/fix/qfn_spec_test |
+| ctest (the plan's gate): CPU build scratch/fix/build-cpu, CI's cpu-ctest recipe - Ninja, Release, MAYA_BUILD_TESTS=ON, no CUDA/HIP, MAYA_GGML_DIR the pinned llama.cpp-3cf03257, plus CI's 11 named EXCLUDE_FROM_ALL targets; run with the GPU hidden | 291 registered, 290 passed, 0 logic failures; the 1 "Not Run" is granule_arena_lock_test - an EXCLUDE_FROM_ALL binary CI's own recipe does not build (the base report's same class of "Not Run"; pre-existing repo config, top-level CMakeLists untouched). qfn_spec_test #272 Passed | scratch/fix/ctest.log |
+| server tests (the plan's gate): CI's recipe on the house .venv python | 3235 ran, 106 skipped, 2 failures: the VERSION one fixed (S1 above, ac5af3b396, re-run OK); the heap-trim one proven pre-existing (S1 above, not fixed - manager's) | scratch/fix/server-tests.log |
 
-No BLOCKED.md: the one FIX-FIRST ground was coder-fixable here and is fixed; nothing was deferred.
+## Corrections to REPORT-selfcommit-default-145.md (the review's F2 evidence, restated as fixed)
 
-## F1 - fixed in 433a323afa (engines/qfn/CMakeLists.txt, the only file touched)
+The old report's three "Could not run" claims are each superseded: the CUDA build did not merely "take long" - it
+FAILED at F1 (the review proved it; here it now builds clean); "hipcc not available" was wrong - the brief's HIP
+syntax toolchain is here and was used (twice: after F1, and again on the final tree); and the tests "never written"
+now exist, pass standalone and inside ctest. The old report is left as committed history; this report is the record.
 
-The review's finding: step 2 moved `engines/qfn/src/kernels/ngram.cpp` and `engines/qfn/src/ngram/ple_reader.cpp`
-out of `strata_kernels` to `models/qfn/qfn_ngram.cpp` / `models/qfn/qfn_ple_reader.cpp`, taking `PleTable` AND
-`PleReader` out of the library that provided both at the base; `PleTable`'s methods call into `PleReader`
-(`models/qfn/qfn_ngram.cpp:359` `impl_->reader.open(...)`, plus issue/collect/is_open/close/cache_*/set_keepalive/
-set_injected_delay_us/~PleReader), and `PleReader` is defined only in `models/qfn/qfn_ple_reader.cpp`. Four targets
-that read through `PleTable` were left unlinkable: the three parity targets were re-pointed with `qfn_ngram.cpp` but
-missing `qfn_ple_reader.cpp`, and `native_expert_parity` was not re-pointed at all.
+## Card runs owed (the manager's - none run here, per the brief)
 
-The fix, exactly the review's verified direction (the `ple_reader_test` shape, `engines/qfn/CMakeLists.txt:2456`
-and `:2464`), one `add_executable` per target plus the comment at each site updated to say why both moved TUs are
-compiled:
+1. The plan's measurement re-confirmed with the DEFAULTS in force (not hand-set env): one card 4/1 against the old
+   default (the +3 to +17 % from 4 chats up, level at 1-2) and the layer split MAX=4 stays / MAX=8 loses. The
+   plan's ref/*-run*.out figures were taken on 1.4.4 with the settings set by hand; the quality check (KL, 48
+   questions) is recorded PASSED in the plan and needs no re-run.
+2. The full 668-file HIP sweep at integration (this pass ran the changed files' entries only, per the brief; the
+   once-configured database is at scratch/rv/hip/configure).
+3. The GPU parity tests and engine gates on the maintainers' cards (CONTRIBUTING.md: "Before merging we also build
+   every target and run the GPU tests on our own cards") - the engine-linked GPU tests the CPU ctest registrations
+   exclude (e.g. ple_parity, whose fixtures are external/absent here).
+4. The N3 split_same glance if the manager wants the D-069 "number of cards" wording honoured literally (the review's
+   item 4).
+5. (Optional, unrelated) the heap-trim test isolation of S1's second failure - test-infrastructure debt, not this
+   plan's.
 
-- `ple_parity` (`engines/qfn/CMakeLists.txt:2328`): added `../../models/qfn/qfn_ple_reader.cpp` next to the
-  existing `../../models/qfn/qfn_ngram.cpp`. It calls `table.open` / `table.read_row` / `table.gather`
-  (`src/kernels/ple_parity.cpp:283/457/486/555`), all of which need `PleReader`.
-- `ple_q5_parity` (`:3925`): same addition (`src/kernels/ple_q5_parity.cpp:26/36` call `table.open`/`table.read_row`).
-- `ple_fp8_parity` (`:3932`): same addition (`src/kernels/ple_fp8_parity.cpp:42/44/48` call `t.open`/`t.read_row`/
-  `t.gather_batch`).
-- `native_expert_parity` (`:3848`): added **both** `../../models/qfn/qfn_ngram.cpp` and
-  `../../models/qfn/qfn_ple_reader.cpp` (it was not re-pointed at all; `check_gguf_ple` `src/kernels/
-  native_expert_parity.cpp:799`/`ple.open :820` and `check_load :840`/`ple.open :889`, called from `main :925/:929`,
-  reference `PleTable` unconditionally). This is the target the top-level build shadows with its own same-named
-  target, so the fix is exercised by the standalone `engines/qfn` build - `tools/qfn/build_hip.sh:15-20`'s recipe
-  and the manual `qfn-hip-compile` CI job.
+## Process
 
-Each target still links `strata_kernels`, which carries `direct_file.cpp`'s `DirectFile` - the reader's other
-dependency (`engines/qfn/cmake/qfn_host_sources.cmake:102`).
-
-Verification - all four now link, CPU-only compiles, no GPU of any kind:
-
-- **Top-level CUDA build** (`scratch/build-cuda`, reconfigured rc 0, `scratch/fix/cuda-reconfigure.log`; nvcc
-  13.1, arch 75, `-j6`): `ninja ple_parity ple_q5_parity ple_fp8_parity ple_reader_test ple_reader_stress_test`
-  **rc 0** (`scratch/fix/build-ple-targets-fixed.log`) - each parity target compiled its new
-  `qfn_ple_reader.cpp` object and linked; zero warnings; the two reader tests' graphs are untouched by the fix
-  ("no work to do"). `nm -C` on the fresh `qfn/ple_parity`: `strata::ngram::PleReader::open` and
-  `strata::kernels::PleTable::open` are defined `T` symbols. This closes the two link failures the review
-  reproduced (`scratch/rv/build-ple-targets.log`, `build-ple-q5-fp8.log`).
-- **Standalone `engines/qfn` CUDA build** (`scratch/build-ep-cuda` - the only build that defines this
-  `native_expert_parity`; the configure is the CUDA analogue of `tools/qfn/build_hip.sh`'s standalone recipe:
-  nvcc 13.1, `CMAKE_CUDA_ARCHITECTURES=75`, `SAGUARO_ENABLE_CUDA=ON`, `SAGUARO_BUILD_TESTS=ON`,
-  `SAGUARO_GGML_DIR` = the pinned llama.cpp-3cf03257 checkout the top build uses): configure **rc 0**
-  (`scratch/fix/ep-configure.log`); the target carries all three TUs (`scratch/fix/ep-targets.txt`:
-  `native_expert_parity.cpp` + `qfn_ngram.cpp` + `qfn_ple_reader.cpp`); `ninja native_expert_parity -j6`
-  **rc 0**, 170 steps, binary linked (`scratch/fix/build-native-expert-parity.log`; a re-run says "no work to
-  do", rc 0). Zero warnings in the target's three sources - every warning line is in an unchanged file
-  (`dflash2.cu`, `gdn.cu`, `conversation_file.cpp`, ... pre-existing). `nm -C`: `PleReader::open` and
-  `PleTable::open` defined `T`. This closes the review's symbol-analysis finding on the target the documented
-  HIP-engine build and the `qfn-hip-compile` CI job would have failed to link.
-- The fix adds no compiled code anywhere - it points four targets at TUs that already compile identically in
-  `ple_reader_test` / `SAGUARO_QFN_SRC_PROGRAM` - so it adds no behaviour and no card run of its own.
-- REPORT-qfn-drafts-145.md section 8's "ple_parity builds" claim was false when written (the review's reproduced
-  link failure); it is **true now** - the build is verified above. The old report is left as written; this report
-  supersedes the claim's status. `ple_parity`'s **run** is still owed (its fixtures `engines/qfn/bench/micro/
-  ple_in.bin` / `ple_out.bin` are external artifacts absent here) - and its link precondition is now fixed.
-
-## N1 - not changed: the review rules it an awareness item for the manager, not a defect
-
-The `TextDrafts` swap to `maya::spec::DraftPolicy` (`models/qfn/qfn_lookup.hpp:14,97`) carries the cost-aware
-window (`trust()`/`observe_cost()`/`set_context()`, `kMaxT = 16`) instead of the engine's `chain()`/
-`observe_chain()` (`kMaxT = 64`), and `qfn_draft_parity_test` compares the two `SuffixDrafter`s only, so the
-policy's window-selection change on the `--suffix-draft` path is unmeasured in the branch. The review's own
-grounds for no action: speed-only by the verify invariant (both headers: "It only chooses which drafts to verify:
-the output is unchanged"), the signatures `TextDrafts` uses are identical in both headers, and `qfn_lookup_test`
-exercises `pick()` through the maya policy and passes. The owed host G1 / acceptance / tok-s card runs cover it.
-A code change here now would itself be an unmeasured behaviour change on the shared policy - the one thing the
-review did not ask for.
-
-## N2 - not changed: the review rules it not a defect; it is the shared drafter's existing design
-
-Each seat's copied-draft index now has a pre-allocated floor (`models/qfn/qfn_draft.cpp:216` sizes the index to
-the load's `max_context`; the shared `maya::spec::SuffixDrafter` ctor pre-allocates `min(cap_, 1<<16)` slots x
-**two** tables - ~512 KB at 4K context, ~4 MB at >=32K per seat - vs the engine `SlotText`'s single 1024-slot
-~32 KB table that grew on demand, `engines/qfn/include/saguaro_qfn/program/window_plan.hpp:114`), so
-`seats x` the floor of host RAM when `--suffix-draft` is ON. The review's grounds: it is the shared drafter's
-existing design (mm3/ds4/ik2/glm each pay it), the OFF path is unchanged, and the ask is "a glance against the
-host's RAM budget at the owed card runs" - a manager check, not a code fix. Changing the shared ctor's allocation
-would change four other families' behaviour on a branch whose ground is a link fix.
-
-## Gates run for this delta (all CPU-only, no GPU of any kind)
-
-- **CUDA - the targets the change touches, all four, never deferred** (nvcc 13.1, arch 75, `-j6`): the two builds
-  above, both rc 0 with zero warnings in any source of a touched target.
-- **HIP**: the fix's delta is CMake-only - `engines/qfn/CMakeLists.txt` is not a C-family file and has **no HIP
-  part** (per the brief: a file with no HIP part needs no HIP check; said here). The branch's changed C++ files
-  were re-verified regardless: `-fsyntax-only` gfx1201 through the review's helper (which reproduces
-  `tools/hip_syntax_check.py`'s `entry_command`) on the review's once-configured database
-  (`scratch/rv/hip-cfg/configure/compile_commands.json`, 771 entries - the configure was already run once in this
-  worktree with `--rocm` rocm-7.1-syntax, `--ggml` llama.cpp-3cf03257, `--arch` gfx1201; this CMake-only delta
-  changes no database entry's compile command): **16/16 clean, 0 failed** (`scratch/fix/hip-changed-rerun.log`) -
-  `draft_glue.cpp` 1, `qfn_draft.cpp` 1, `qfn_draft_glue.cpp` 2, `qfn_engine.cpp` 2, `qfn_ngram.cpp` 5,
-  `qfn_ple_reader.cpp` 4, `suffix_drafter.cpp` 1, matching the review exactly. The three changed test files have
-  0 entries (tests off in that configure, as disclosed); the 668-file full sweep is left to integration, which
-  runs it once.
-- **CPU**: top-level reconfigure rc 0 with `MAYA_ENABLE_CUDA=OFF` (`scratch/build-cpu`, `scratch/fix/
-  cpu-reconfigure.log`; that build has `SAGUARO_QFN=OFF`, so `engines/qfn` is not in its graph - the edit adds
-  nothing to the CPU build, whose ctest target set is unchanged). **No test binary was run**: the delta compiles
-  no new code anywhere, and the four touched targets are not in the CPU ctest's target set (three are CUDA test
-  programs needing the GPU runtime plus, for `ple_parity`, external fixtures; `native_expert_parity`'s own tests
-  need a GPU). The review's module runs at HEAD-1 - `qfn_draft_parity_test`, `suffix_drafter_test`,
-  `qfn_lookup_test`, `draft_glue_test`, `ple_reader_test --selftest`, `ple_reader_stress_test`,
-  `host_pressure_test` (92 checks), all rc 0 - stand over a diff with no compiled-code change.
-- **check_env_ban / docs gates**: not re-run - the delta reads no env, moves no file, and changes no settings or
-  region-map data (a CMake source-list edit only); the review's results (rc 1 only the pre-existing base site at
-  `tools/gate/small_ram.py:677`; `gen_settings_doc`/`gen_env_switch_table`/`gen_region_map --check` all rc 0)
-  stand.
-
-## Card runs owed (the manager's - none run here, no GPU of any kind)
-
-Unchanged from the review's last section; the F1 fix adds no behaviour, so it adds no card run of its own:
-
-1. The host's **G1** (greedy text correctness) on the RULES targets.
-2. **Acceptance rate and tok/s, host (`saguaro-model`) against the old program (`saguaro-qfn`)** - the measured
-   payoff of the shared drafter's `LONG_ORDER` table and of the N1 policy swap.
-3. The old program's **G1 + the engine's parity gates**.
-4. The **668-file HIP sweep** at integration (only the changed entries were run here).
-5. The **Mac build via Mac CI** (step 2's Metal host link gained `maya_spec`).
-6. **`ple_parity`'s run** - its fixtures `engines/qfn/bench/micro/ple_in.bin`/`ple_out.bin` are external artifacts
-   absent here; its link precondition (F1) is now fixed, so the run no longer presupposes a further build fix.
-
----
-FIX-REPORT.md written and committed over the previous round's (the fix commit 433a323afa precedes it); scratch/fix/
-for every log (`cuda-reconfigure.log`, `build-ple-targets-fixed.log`, `ep-configure.log`, `ep-targets.txt`,
-`build-native-expert-parity.log`, `hip-changed-rerun.log`, `cpu-reconfigure.log`); the review's HIP database and
-helper (`scratch/rv/`) reused, not modified; relative paths only; no `cd` out, no `git stash`, no `pkill -f`/
-`pgrep -f`; no sub-agents; no GPU test binary, no engine, no nvidia-smi/rocm-smi load; no Co-Authored-By/
-Claude-Session/Assisted-by lines; no `git add -A`; nothing pushed (the manager's job).
+- One commit per fix (six above + this report); `git add` named paths only, never `git add -A`; no Co-Authored-By /
+  Claude-Session / Assisted-by lines; nothing pushed (the manager's job).
+- No GPU used anywhere: no CUDA/HIP test binary, no engine run, no nvidia-smi/rocm-smi load; GPU code was only
+  BUILT (the CUDA targets, the HIP -fsyntax-only entries).
+- Paths: relative only, plus the brief's own exceptions - /opt/llm/saguaro/.venv/bin/python for the server-test run,
+  and the pinned toolchain /data/llm/toolchains/llama.cpp-3cf03257 as MAYA_GGML_DIR (the same pin the review's CUDA
+  configure and the HIP tool use; third_party/llama.cpp is absent from this worktree, the CI job checks the same pin
+  out). No path outside the worktree was read, listed or written otherwise; no cd out; no git stash; no pkill -f /
+  pgrep -f; no sub-agents.
+- Test modules run one at a time, in the plan's order: the new-default tests (standalone, then inside ctest), ctest,
+  server tests. Every log and helper under scratch/fix/ (hip_check_changed.py - the changed-files HIP runner reusing
+  the review's database; the base worktree for the two server-test provenance checks was created under scratch/fix/
+  and removed after; qfn_engine.final.cpp / n2-engine.patch were the N1/N2 commit-split aids - the patch unused).
+- serve/qfn_engine.py untouched (not in the diff, per the brief). The branch's generated files stayed generator-only
+  (env_reads_allow.txt via check_env_ban --write - the tool's own output, committed; the other two --check clean).
