@@ -1,263 +1,180 @@
-# REVIEW-RESULT: int-145-prep (the six 1.4.5 branches together)
+# REVIEW-RESULT: pause-logprobs-145 (a paused answer keeps every token's logprobs entry)
 
-MERGE-WITH-NITS
+FIX-FIRST
 
-`git diff fb32929e75be034c3349ce9786f3cea731717831..HEAD` (40 files, +2031/-138: six `--no-ff` merges, two
-integration fixes, the report) read against `PLAN-int-145-prep.md` and `REPORT-int-145-prep.md`, and re-run here
-CPU-only with no GPU of any kind. No correctness bug found. Every off path is byte-identical term for term, the
-two merge conflicts keep both sides' meaning, no lock is nested, no test assertion was weakened, and every gate
-the plan names was re-executed in this worktree green - including the CUDA build of the changed targets and the
-HIP syntax check of the changed files, which I ran myself rather than take on the report's word. The nits are
-one undisclosed tools-suite red that the plan's own paper rule causes, the report's flake list not matching this
-box, and four carried cosmetics.
+`git diff a13b49abf21a212ceab3eb2979c13bb91e326247..HEAD` (3 commits: the fix `6ccd544b6a`, the tests
+`e87868826b`, the report `7934be8476`; 3 files: `serve/model_host.py` +21/-2, `serve/test_model_host.py`
++179/-0, `REPORT-pause-logprobs-145.md`) read against `PLAN-pause-logprobs-145.md` and
+`REPORT-pause-logprobs-145.md`, and the plan's test module re-run here CPU-only with no GPU of any kind.
+The fix itself is correct - I found no correctness bug in it, the off paths are byte-identical, and the
+tests that exist really exercise the change - but plan step 3 is not fully delivered: its
+"the joined entries equal the text" assertion is deferred to the card (`REPORT:63-70`) and its
+"streaming and not" dimension is half tested (no paused answer answered whole). The brief rules a required
+item missing or deferred FIX-FIRST whatever the reason given, so the verdict is FIX-FIRST. The join
+deferral rests on a ground the coder cannot fix (no GPU here, no real-tokenizer toy exists, card runs are
+the manager's), so `BLOCKED.md` accompanies this review and names it.
 
 ## What I re-ran here (no card; every log under `scratch/`)
 
-- **CUDA build of the changed targets** (`scratch/build-cuda`, the cache verified against the brief's flags:
-  nvcc `/usr/local/cuda-13.1/bin/nvcc`, `CMAKE_CUDA_ARCHITECTURES=75`, `MAYA_GGML_DIR` the toolchain pin,
-  `MAYA_BUILD_TESTS=OFF`). I deleted the six objects of the branch's own C/CUDA sources first, so this is a
-  fresh compile of the change and not a relink: `ds4_model.cu`, `ling_kernels.cu`, `ling_model.cu`,
-  `ds4_runtime.cpp`, `store.cpp`, `host_loop.cpp`. `nice -n 10 ninja -j 6 saguaro-model ling_model maya-ds4`:
-  **rc 0**, 12 steps, `libling_model.a` and `saguaro-ds4` linked. **One warning, `runtime/conv/src/store.cpp:1441`
-  unused parameter `r` in `points_fit`** - a function the diff does not touch (`git diff` over that file carries
-  no `points_fit` line), so pre-existing. `scratch/review_cuda_build.log`.
-- **HIP syntax check of the changed files** (`scratch/review_hip.log`, script `scratch/hip_check.py`). Through
-  the one-time configure's 758-entry `compile_commands.json` (`scratch/hip-syntax/configure`, cache verified:
-  `CMAKE_HIP_COMPILER` `/data/llm/toolchains/rocm-7.1-syntax/llvm/bin/clang++`, `MAYA_GGML_DIR`
-  `llama.cpp-3cf03257`, `MAYA_BUILD_TESTS=OFF`), each entry's own recorded command with `-fsyntax-only` in place
-  of its `-c`/`-o`. I resolved the include graph myself over the database's entries and the configure's own
-  `-I`/`-isystem` roots, so a changed header is checked through every TU that reaches it: **50 TUs, 50 rc 0,
-  0 errors**. All 19 changed C-family files are covered - the 6 with their own database entry, and the 13 headers
-  (every one reached by some TU; the log names none unreached). The 8 changed test programs have no HIP part
-  (`MAYA_BUILD_TESTS=OFF`, they are not in the database) - said so. The 668-file sweep was **not** run; the
-  manager runs it once. The warnings in the log are all pre-existing and outside the diff (`device_api.hpp`,
-  `pinned_ring.hpp`, `on_device.hpp`, the ROCm headers, and the `nodiscard`/unused set in `ds4_model.cu`,
-  `ling_model.cu`, `ling_kernels.cu`, `ling_main.cu`); I checked each against the diff's line ranges - the new
-  `route_db_publish_kernel` (`src/ling/ling_kernels.cu:2718-2743`) and the new doorbell blocks in
-  `ling_model.cu` produced none.
-- **Top-level CPU `ctest -j 6`** (`scratch/review_ctest.log`): **291/291 passed**, rc 0.
-- **engines/qfn CPU `ctest -j 6`** (`scratch/review_ctest_qfn*.log`), three runs: 215/216 each time, the one
-  failure `async_log_test` ("a stalled log reader costs the engine no waiting step") - which **passes alone in
-  0.43 s** and whose whole tree (`engines/`) is **untouched base..HEAD** (0 files), so it cannot be a regression
-  from this branch. Nit N2 below.
-- **The branch's own test modules, one at a time**, all green: `ds4_read_yield_test` ok; `ds4_pack_test` 3392/0;
-  `mm3_spec_test` 418/0 (the failing case A 1 / B 5, the paper chain valid, dev0 must 372124100 < dev1
-  411755140); `qfn_spec_test` OK (the cut 5, not 24); `glimmer_place_test` 63/0 (A 5 / B 47);
-  `nemochonk_place_test` 205/0 (A 5 / B 35); `glimmer_spec_test` 54/0; `nemochonk_model_place_fake_test` 1132/0;
-  `store_test` ok; `store_stress_test` ok (5 seeds, **2 forks of a parked history** - the new path is exercised);
-  `host_place_test` 376/0.
-- **The Python modules the plan and report name**, one at a time, `TMPDIR` short inside the worktree:
-  `serve.test_log_rotation` 14 OK; `serve.test_qfn_logctx` 11 OK; `serve.test_disk_stall_writes` 11 OK;
-  `serve.test_restart_recovery` 7 OK (the integration fix's two `DeletedLogFolderRestart` cases);
-  `tools.test_settings_doc` 5 OK; `tools.test_cfg7_completeness` 15 OK (the integration fix's pin);
-  `tools.test_page_check` 13 OK alone; `tools.test_check_env_ban` 1 failure, the base's (below).
-- **The serve suite, one module per process** (177 modules, `scratch/serve_results.txt`): **177/177 rc 0**.
-  (Run as one process with `unittest discover` it shows a single failure,
-  `serve.test_heap_trim.test_switch_on_starts_one_thread_and_logs_one_line` - a pre-existing test-isolation
-  artifact, not this branch's: `start_heap_trim` is a process-wide singleton (`serve/server.py:11798-11812`),
-  so any earlier module in the same process that calls `serve()`/`main()` sets it and the later assertion gets
-  `None`. I reproduced it deterministically with two modules, `serve.test_card_hold serve.test_heap_trim`, and
-  neither `serve/test_heap_trim.py` nor `start_heap_trim` is in the diff.)
-- **The tools suite** (`tools/run_tests.py -j 4`, `scratch/review_tools.log`): 5529 run / 5430 ok / 96 skipped /
-  **3 failed** - `test_page_check`, `test_check_env_ban`, `test_repo_tidy`. The report says 2; the third is N1.
-- **`tools/check_env_ban.py`**: **rc 1**, one site, `tools/gate/small_ram.py:677` reading
-  `SAGUARO_IK2_SLOT_DIR`. **Verified pre-existing at the base, as the report claims**: the read is present at
-  `fb32929e75` (`git show fb32929e75:tools/gate/small_ram.py`), the pair is absent from the base's allowlist
-  (0 `small_ram.py` lines), and `tools/gate/small_ram.py`, `tools/check_env_ban.py` and
-  `tools/test_check_env_ban.py` are all unchanged base..HEAD while the only allowlist change is the doorbell line.
-  Its companion `tools.test_check_env_ban.test_the_tree_passes_today` fails for the same one site.
-- **`tools/gen_env_switch_table.py --check`**: **rc 0** (`scratch/review_switch_table.log`) - the generated
-  `serve/env_switches.py` carries `SAGUARO_LING_DOORBELL` and is current.
-- **`tools/gen_settings_doc.py --check`**: **rc 0**. The new `"log_max_mb"` row (`docs/SETTINGS.md:2725`) sits
-  outside the generated table's markers (`docs/SETTINGS.md:2980-3099`), so it is a hand-written row, not a
-  generated-file edit.
+- **The plan's test module, one at a time**: `serve.test_model_host` with
+  `MODEL_HOST_TEST_TOY=scratch/build-toy/saguaro-model-toy` (the coder's build; the branch changes no C++,
+  so that binary matches HEAD's sources - verified against the diff's file list): **Ran 79 tests, OK,
+  24 skipped** (`scratch/review_test_model_host.log`) - exactly the report's claim. The three new tests ran
+  and passed: `test_a_cut_answer_hands_over_its_logprob_rows` (`serve/test_model_host.py:437`),
+  `test_an_early_pause_keeps_every_entry` (`:2066`), `test_a_second_pause_keeps_every_entry` (`:2074`).
+  The 24 skipped are card tests: 14 `HostFakeCardsTest`, 3 `HostGlimmerCardsTest`, 5
+  `HostGlimmerConfigTest`, 2 `HostNemoChonkTest` (the report calls all 24 "NemoChonk" - nit N2).
+- **CUDA build / HIP check: none owed, said so.** The branch changes no C++ - `git diff --stat` over
+  `a13b49abf2..HEAD` carries `serve/model_host.py`, `serve/test_model_host.py` and the report only - so
+  there is no changed CUDA target to build and no changed file with a HIP part to syntax-check. The report
+  says the same (`REPORT:74-77`); I verified the file list myself rather than take its word.
+- **The held-tail bound simulation** (`scratch/review_tail_sim.py`, 20000 trials per length): the e2e
+  tests' `ct - len(entries) <= 3` bound is empirically flaky - nit N1 below.
+- I did **not** re-run the tests against the pre-fix driver (a read-only review cannot swap the driver);
+  the report's regression claim (`REPORT:50-51`) is sound from the diff - see "Correctness" below.
 
-## Correctness, read term for term
+## Correctness, read term for term (no bug found in the fix)
 
-- **The off paths are unchanged.** `app/model_host/host_plan.hpp:178` - `if (!p.grows)` is a no-op while
-  `grows` is false, and `include/saguaro/model/model.hpp:134` defaults it false, so `device_kv_bytes_per_token`
-  takes the old statement and `full`/`device_must_bytes` are untouched. `models/mm3/mm3_spec.hpp:170-179` - the
-  off branch is `par * (double) ctx * (double) kv_layer_bytes(g)`, the old expression with `par` hoisted out of
-  the loop; `kv_layer_bytes` (`models/mm3/mm3_spec.hpp:117-119`) is `kv_bytes + ix_dim*2`, and the on branch's
-  index term `ix_dim*2*min(ctx, kIndexElasticCells)` is the same shape the old engine's `el_pos` split used.
-  `models/ds4/ds4_pack.hpp:395-412` - `taken_at(ctx)` reproduces the old sum addend for addend in the same order
-  (all `uint64_t`, so no association difference), `pick_of` is the old `files && BORROW && FLOW && vram > taken`
-  condition verbatim, and with `give` false the new `if (give && !pick.lends)` never fires.
-  `src/ling/ling_model.cu` - every new statement sits behind `doorbell_` (0 by default,
-  `src/ling/ling_model.hpp:726`), and each `doorbell_ == 0` arm is the old code verbatim; both `ffn_moe_decode`
-  and `ffn_moe_decode_win` return before the doorbell block when `!use_lane` (`src/ling/ling_model.cu:4275`,
-  `:6743`), so `doorbell_wait` is never called where no publish ran. `runtime/sched/src/host_loop.cpp:784-799` -
-  the lambda's guard is the exact De Morgan negation of the old inline `if` (I checked all five terms, including
-  `fed.size() <= mt.reuse` for `!(fed.size() > mt.reuse)`). `runtime/conv/src/store.cpp:1476-1478` - `parked` is
-  false for every record the old code accepted (tier device), so `a = r.views[i]` as before.
-- **The read's give-way cannot report a cancel.** `src/ds4/ds4_read_yield.hpp:22` `takes()` holds a yield until
-  `started >= 0` and never holds a Stop; `halt_at` (`:25`) is `min(started+1, chunks)` and `halt_seen` is bounded
-  by the run's chunk count (it is only raised to a `k` that `chunk_go` accepted, `src/ds4/ds4_model.cu:1390-1394`,
-  and `chunk_go` refuses `k >= halt_k`), so `started + 1` cannot overflow `INT_MAX`; `tokens_read` (`:29`) returns
-  `n` when `k` is out of range, matching the old `halt_k < (int) run.T.size() ? ... : n` at
-  `src/ds4/ds4_model.cu:25864`. `halt_seen` is now read under `halt_mu` (`:25759`), the mutex `chunk_go` writes
-  it under. The wiring is race-free by construction: `p.read_yield` is set and cleared inside `prefill`'s
-  `engine_mu` section (`models/ds4/ds4_runtime.cpp:357,367,371`) on the thread that also runs the engine's wait
-  loop, so the pointer is never read across threads.
-- **The two conflicts keep both sides.** `models/ds4/ds4_runtime.hpp:43-48`: HEAD's "left out on purpose" comment
-  is replaced by the branch's wiring note - the omission note described the state the branch removes, so the two
-  rules do not contradict. `runtime/sched/src/host_loop.cpp:781-804`: HEAD's return-save2-144 rule is folded into
-  the branch's `copied()` lambda with HEAD's guard verbatim and HEAD's comment moved inside, HEAD's inline block
-  folded away, and **both call sites kept** (`:804` for a parked host-tier record, `:824` after
-  `take_over`/`create`). I checked the double call: after a successful fork `mt.from_ckpt = false`, so the second
-  call's guard returns at once and no record is forked twice; after a failed fork the record goes through
-  `make_resident` and the second call forks from the device views, the old path.
-- **Locks: no nested acquire of a non-reentrant lock.** `serve/logctx.py`'s `RotatingLog` uses one
-  `threading.Lock`. `write` (`:231`) holds it and calls `_rotate`/`_open`, neither of which takes it; `reopen`
-  (`:253`) takes it and calls `_open`. `open_log` (`:287`) holds `_REGISTRY_LOCK` across `cur.reopen()` - the
-  reverse order never happens (no `RotatingLog` method calls `open_log`), so there is no cycle. `StampedLog.write`
-  (`:119`) holds its own lock across `RotatingLog.write` - one direction only. `copy_lines`/`copy_bytes` call
-  `write` then `flush` as two acquisitions, not nested.
-- **Threads and stdout.** Every pump (`serve/qfn_engine.py:1599`, `serve/server.py:2025,3431`,
-  `serve/model_host.py:356`) writes through the one shared handle under its lock, so a move happens between whole
-  writes and no line is torn or lost; `serve/server.py:12696-12700` puts the tee's per-line flush back (the
-  handle is no longer `buffering=1`). The engine's and the encoder's stderr go through a pipe into that handle
-  rather than an inherited descriptor of the moved file, which is the only way the check mode's byte-identity
-  gate and the `.log.1` replacement can mean anything.
-- **A generated file changed only through its source.** `serve/env_switches.py` is generated by
-  `tools/gen_env_switch_table.py` and `--check` is rc 0. `serve/qfn_engine.py` is edited directly (its generator
-  is gone). `docs/SETTINGS.md`'s new row is outside the generated markers and `gen_settings_doc.py --check` is
-  rc 0.
-- **The tests really exercise the change, and none was weakened.** Every branch adds its own: the new
-  `serve/test_log_rotation.py` (14, including a real `Popen` vision encoder across two moves),
-  `models/mm3/tests/mm3_spec_test.cpp:925` (`test_index_grows`, the figures pinned at 16/24 GiB x 1/2 chats
-  x 131072/65536/1048576, the growth past the load's cells, and the give-way's bounds),
-  `models/qfn/tests/qfn_spec_test.cpp:60,84`, `models/glimmer/tests/glm_place_test.cpp:316,352`,
-  `models/nemochonk/tests/place_test.cpp:442,525`, `runtime/conv/tests/store_test.cpp:1072` (`parked_fork`:
-  the allocation-refusal loop, the failed copy, the slid and the pinned refusals),
-  `runtime/conv/tests/store_stress_test.cpp:493-499` and `tests/ds4_read_yield_test.cpp` (the property loop over
-  every chunk count and every `started`). I grepped every removed line of every test file in the diff for a
-  `CHECK`/`assert`/`check(`: **none** - the test changes are additive.
-- **No paths outside the repo, no secrets.** No absolute path appears in any added line of the diff.
-- **D-069 clean.** "Tesla T4" appears only as a test fixture's card label
-  (`models/glimmer/tests/glm_place_test.cpp:316,627`, `models/nemochonk/tests/place_test.cpp:439,1168-1169`);
-  every decision reads `vram_bytes`/`vram_free_bytes` through `exec::plan_room_bytes`
-  (`runtime/exec/include/saguaro/exec/facts.hpp:42`). `src/ling/ling_kernels.cu:2727`'s second fence is
-  keyed on `__HIPCC__`, the compiler, not on a product.
+- **The drain pairs the row the way the main loop does, and the pairing is sound at every cut point.**
+  `serve/model_host.py:835-853`: `lp_wait` is ONE local shared by the main loop (`:768`) and the drain
+  (`:836`), so a cut that lands between a `blp` and its `batch_token` still pairs - the row is held in
+  `lp_wait` across the `finally` boundary - and the queue keeps `blp`-before-`batch_token` order because
+  `HostLoop::emit()` writes `token_lp` before every token's `token`, written-ahead tokens included
+  (`runtime/sched/src/host_loop.cpp:1830-1834`) - the report's "host_loop.cpp needs no change" claim
+  (`REPORT:22-24`), verified at the source. One per token, in order, never twice: the driver test asserts
+  exactly that against the toy oracle (`serve/test_model_host.py:455-467`).
+- **A token without its row is refused with the loop's sentence**: `serve/model_host.py:849-850` mirrors
+  the main loop's `:783-784` verbatim.
+- **The off paths are byte-identical.** `n_top is None` -> `spill.append(int(t))` (`serve/model_host.py:844-846`)
+  is the old comprehension's list, element for element; a `blp` with `n_top is None` sets an unused local
+  (the old code ignored the item outright - no observable difference); the main loop is untouched; with no
+  cut the drain never runs (`done` returns at `:816`). The `elif` chain is equivalent to the old independent
+  `if` (`blp` != `batch_token`).
+- **`usage.completion_tokens` matches**: `run()` counts every yielded token, spill included
+  (`serve/server.py:8442` `n += 1`, `:8900` the done line); the drain books the bdone's `produced`
+  (`serve/model_host.py:854-857`); the tests assert `ct == 2000` / `ct == 6000`
+  (`serve/test_model_host.py:2070,2080`).
+- **`LpToken` (an int subclass, `serve/logprobs.py:49-53`) flows through the server unchanged**: the spill
+  loop (`serve/server.py:7870-7885`) appends, guards and stop-checks it as an int; `logprob_entry` reads
+  `.lp` (`serve/server.py:1462-1464`) so the spill's tokens now carry entries - this is the fix's whole
+  point; the entries ride the text events (`with_lp`, `serve/server.py:8162-8176`) and both HTTP modes
+  carry them (`serve/server.py:9199-9208`).
+- **Locks: no nested acquire of a non-reentrant lock.** The drain runs on the request thread inside
+  `generate()`'s `finally`; `_tls.spill` is set (`serve/model_host.py:860`) and taken
+  (`serve/server.py:7863`) on that same thread; no new lock is introduced anywhere in the diff.
+- **Threads and stdout**: the test's `_Cap` locks every write (`serve/test_model_host.py:2009-2021`) and
+  each server line is one `write` call, so the watched markers ("a low answer paused at", "the low answer
+  continues") cannot be torn between the answering threads.
+- **A generated file**: `serve/qfn_engine.py` (edited directly, its generator gone) is not in the diff; no
+  other generated file is.
+- **The tests really exercise the change, and none was weakened.** The test diff is additive (+179/-0); I
+  checked every removed line of `serve/model_host.py`: the two removed lines are the old spill
+  comprehension, replaced by the pairing loop. Against the pre-fix driver the spill comes back plain ints
+  (`a13b49abf2`'s drain), so the driver test's `all(isinstance(t, LpToken))` (`serve/test_model_host.py:455`)
+  fails, and the e2e tests lose the spill's entries - hundreds per cut, the report measured 652 of 2000 -
+  and fail `ct - len(entries) <= 3` (`:2063`).
+- **No paths outside the repo, no secrets**: no absolute path or secret-shaped string in any added line of
+  the diff (grepped).
+- **D-069 clean**: the diff makes no card decision of any kind.
+- **One out-of-scope observation for the manager** (nothing owed by this branch): the QFN engine's own
+  spill path carries no logprob handling at all - `serve/qfn_engine.py:2856-2862,3607`, and the file has no
+  `LpToken`/`lp_attach` use - so a QFN answer asked for logprobs and cut under `SAGUARO_BATCH_WRAP_SPILL` /
+  `collect_tail` may carry the same class of gap. This branch is the model host's (the plan names
+  `serve/model_host.py` and `host_loop.cpp`; the 12-29 bug was measured on the model host).
 
 ## Plan conformance
 
-Every numbered item `PLAN-int-145-prep.md` requires (the plan is one paragraph; its items are numbered below as
-the report's own table numbers them), each marked done with the commit that carries it:
-
 | # | Plan item | Status |
 |---|-----------|--------|
-| 1 | Base `saguaro/q1-int-144`, no card, becomes 1.4.5's base, nothing into 1.4.4 | done - base `fb32929e75` is the first merge's first parent; no card of any kind used (no GPU test binary, no engine, no `nvidia-smi`/`rocm-smi` load in this review or the report's) |
-| 2 | Merge one after the other, `git merge --no-ff`, plain words + `Merges <job>.` | done - `23f2b0adb1`, `4d1d798906`, `d94749abb2`, `1f533fcedd`, `55db78db21`, `c30be35f32`; I checked each has two parents and a message ending `Merges saguaro/q1-<job>.`, in the plan's order |
-| 3 | The six named branches, NOT `ling-residency-144` | done - `git merge-base --is-ancestor` says all six are ancestors of HEAD and `saguaro/q1-ling-residency-144` is not |
-| 4 | `REPORT-`/`REVIEW-RESULT`/`BLOCKED`/`FIX-REPORT` files do not go in | done for the merged branches' papers - `git ls-files` carries no `REVIEW-RESULT*`, `FIX-REPORT*` or branch `REPORT-*`; the one task file tracked is this integration's own report, which the plan's last line requires (nit N1) |
-| 5 | Conflict: keep both sides' meaning; rules contradict -> abort, say so, go on | done - two conflicts (`models/ds4/ds4_runtime.hpp`, `runtime/sched/src/host_loop.cpp`), both settled keeping both sides, no contradiction, no abort; I re-read both resolutions above |
-| 6 | After each merge: the CPU build and the tests of what it touches | done - the report lists them per merge (`REPORT:71-75`); I cannot re-run a past tree state without moving the worktree, but the final tree is green on every one of those modules (above) |
-| 7 | At the end: all CPU tests | done - top `ctest` 291/291, engines/qfn 215/216 (the one failure untouched by the diff and green alone), the tools suite, the serve suite 177/177 one module per process |
-| 8 | At the end: a CUDA build of `saguaro-model` | done - re-run here, rc 0, the changed targets' objects rebuilt fresh, the one warning pre-existing outside the diff |
-| 9 | At the end: the HIP syntax check of the changed files | done - re-run here, 50/50 rc 0 for gfx1201 through the database's own commands, every changed header reached; the full sweep left to the manager |
-| 10 | At the end: `tools/check_env_ban.py` | done - run; rc 1 on one site, verified pre-existing at the base with the evidence above |
-| 11 | At the end: `tools/gen_env_switch_table.py --check` | done - rc 0 |
-| 12 | New switches stay off | done - `SAGUARO_LING_DOORBELL` defaults 0 (`src/ling/ling_model.hpp:726`, `src/ling/ling_model.cu:1238-1239`), `SAGUARO_MM3_INDEX_GROWS` defaults off (`models/mm3/mm3_spec.hpp:158-161`), `SAGUARO_DS4_HOST_GIVE_WAY` defaults off (`models/ds4/ds4_pack.hpp:343-346`) |
-| 13 | `REPORT-int-145-prep.md`: a line per branch and the card runs each still owes | done - `REPORT:20-30` (the table), `REPORT:129-162` (the six branches' card runs) |
-
-Nothing missing, nothing deferred by the coder.
+| 1 | Reproduce with the toy model, no GPU: pause a logprobs request, join the entries, compare with the text; say where the entries go (written ahead, or replayed after) | done - the reproduction ran as the plan words it (`scratch/repro_pause_lp.py:129-136` joins the entries and compares with the text; outputs in `scratch/repro_out*.txt`) and the answer is committed: the entries go for the tokens written AHEAD of the pause (the spill) - the drain took the queued `batch_token`s as plain ints and dropped the `blp` row before each (`REPORT:18-24`, carried by fix commit `6ccd544b6a`'s message). No dedicated commit for step 1 (nit N3). |
+| 2 | Fix it at that place; the entries stay one per token, in order, none twice; `usage.completion_tokens` must match too: check it | done - `6ccd544b6a` (`serve/model_host.py:835-853`); one-per-token / in-order / none-twice asserted exactly against the toy oracle (`serve/test_model_host.py:455-467`); `completion_tokens` checked (`serve/test_model_host.py:2070,2080`; `serve/server.py:8442,8900`). |
+| 3 | Test: pause early, late, twice; streaming and not; the joined entries equal the text | missing - early pause done (e2e `:2066` + driver early cut `:443`); twice done (e2e `:2074`); late: the driver's late cut (`:443`, read=50) but no controlled end-to-end late pause (the twice test's second cut is a real pause but its timing is incidental); streaming done (the event interface, `:1994-2007`); NOT STREAMING: no paused answer is answered whole - the new tests never go through HTTP (finding F2); "the joined entries equal the text" DEFERRED to the card (`REPORT:63-70`) - the toy cannot assert it (the byte vocabulary is fixed at 256, `app/model_host/tests/toy_family.hpp:42`; each high byte renders U+FFFD in an entry while the detokenizer combines them, and the held tail drops the last few - the repro's own joined-vs-text comparison fails on the toy even after the fix, `scratch/repro_out_1.txt`) (finding F1). |
+| - | One commit per step (`PLAN:7`) | partial - step 2 (`6ccd544b6a`) and step 3 (`e87868826b`) each have a commit; step 1 is folded into the fix commit (nit N3); the report is its own commit (`7934be8476`). |
+| - | `REPORT-pause-logprobs-145.md` (`PLAN:7`) | done - `7934be8476`, committed `-f` past the shared git-dir exclude (the standing pattern; nit N4 on repo_tidy). |
 
 Rules checked: none touched (`plans/arch-next/SPEC-saguaro.md` absent, verified - `ls` fails); `ref/RULES.md`
-checked instead: its 12-28 addition (a new `SAGUARO_*` read allowlisted, the switch table regenerated, a
-`docs/SETTINGS.md` row where `serve/` reads it) - the doorbell pair is at
-`config/env_reads_allow.txt:2222`, `gen_env_switch_table.py --check` rc 0, and `serve/` reads no new setting
-(`log_max_mb` is a config key with a hand-written `docs/SETTINGS.md:2725` row, `tools.test_settings_doc` 5 OK);
-the 12-28 addition that a test removes every folder and file it makes - `serve/test_log_rotation.py:25,143,220,259`
-register `shutil.rmtree` cleanups; and the brief's D-069 (no decision by a card's product name), clean above.
-`tools/review_lint.py` run on this file: OK.
+checked instead: the 12-28 rule that task papers never go in the branch's tree (the report is committed `-f`
+because the plan itself requires it - the standing pattern the manager's merge drops, nit N4), the 12-29 rule
+that a system-dependent test patches or skips where it cannot run (the new tests skip without
+`MODEL_HOST_TEST_TOY` / jinja2, `serve/test_model_host.py:1943-1944` - sound on any platform), and the
+brief's D-069 (clean above). `tools/review_lint.py` run on this file: OK.
+
+## FIX-FIRST findings (severity order)
+
+- **F1 - the plan's step-3 assertion "the joined entries equal the text" is tested nowhere on the branch;
+  it is deferred to the card run** (`REPORT:63-70`: "'Joined entries equal the text' is the Qwen4
+  measurement, on the card"; `REPORT:57-60` lists it as a card-run requirement). The brief: any required
+  item missing or deferred by the coder is FIX-FIRST, whatever the reason given. The reason is sound as
+  far as it goes - I verified the toy cannot express the assertion (fixed 256-byte vocabulary,
+  `app/model_host/tests/toy_family.hpp:42`; `ByteIdTokenizer`, `serve/model_host.py:195-228`; the re-decode
+  `Detokenizer` combines valid UTF-8 and holds a trailing run, `serve/server.py:4196-4204`; the repro's own
+  joined-vs-text comparison fails on the toy even after the fix) - but the deferral is the manager's to
+  accept, not the coder's, and the ground (a real model on a card) is one the coder cannot fix: no GPU here,
+  no real-tokenizer toy in the repo. **`BLOCKED.md` written and committed alongside this review**, naming
+  it, with what would unblock it. The proxy coverage the branch does carry is real and strong (driver-exact
+  rows against the oracle, e2e count within the held tail, `completion_tokens` matching) - the manager may
+  well accept it and amend the plan; that is a scope decision, which is exactly what BLOCKED is for.
+- **F2 - "streaming and not": no paused answer is answered whole.** The new tests drive `Service.run()`
+  (the event interface, `serve/test_model_host.py:1994-2007`) only; neither `HostPauseLogprobsTest` case
+  nor the driver test goes through HTTP, so a paused answer with `"stream": false` is untested. Risk is
+  low - the entry attachment is mode-independent (`serve/server.py:8162-8176` runs inside `run()`, and both
+  modes' chunk assembly is shared, `serve/server.py:9199-9208`) and the existing `test_logprobs_over_a_real_host`
+  (`:1891`, green in my run) covers both HTTP modes for an unpaused answer - but the plan names the
+  dimension and the brief does not read dimensions down. The coder can fix this: the module already has the
+  HTTP harness (`HostServerTest`, `:1718`), as the streamed/non-streamed twins at `:1812,1850` show.
 
 ## Nits (none blocking)
 
-- **N1 - `tools/test_repo_tidy.py` is red at the tip, and the report does not say so.** The test's regex
-  (`tools/test_repo_tidy.py:12`) matches any tracked `REPORT-*.md`, and `REPORT-int-145-prep.md` is tracked
-  (commit `00e54a3b20`, named-path `-f` past the shared exclude). `ref/RULES.md`'s 12-28 addition says task
-  papers are "never committed into the branch's tree", while the plan's last line requires this report - the two
-  collide, and the house answer is the manager's product merge dropping it, which restores the test. Every prior
-  integration disclosed exactly this (int-141d `73644d33b5`, int-141f `32d372ba8f`, int-141h `9cff08c4e2`); this
-  report says only "the standing pattern" (`REPORT:10-11`) and its tools-suite line counts 2 failed
-  (`REPORT:83-85`) where the tip has 3. **Not FIX-FIRST**: the plan requires the report, nothing is missing or
-  deferred, and the red is the plan's own paper rule meeting `repo_tidy` - the manager's call at the merge, but
-  it should have been named.
-- **N2 - the report's qfn flake list does not match this box.** `REPORT:81-82` names `pool_tasks_test` and
-  `platform_numa_test`. My three full `-j 6` runs failed `async_log_test` instead (each time; it passes alone in
-  0.43 s) and `pool_tasks_test` passed in 207 s. `engines/` is untouched base..HEAD, so it is not a regression
-  from this branch, and int-141a's report already names it as a known timing flake - but the list the manager
-  was told to expect is not the one this box shows.
-- **N3 - `test_page_check`'s stated cause is not what I reproduced.** `REPORT:125-127` blames the deep worktree
-  `TMPDIR` against chromium's 107-char `sun_path`. I ran the whole tools suite with the report's own short
-  `TMPDIR=scratch/t` and it still failed under `-j 4`; it passes 13/13 alone. Environmental either way (a
-  load/timing abort, `chromium exited -6`), but the diagnosis in the report is not the one this box gives.
-- **N4 - two new files end without a trailing newline**: `src/ds4/ds4_read_yield.hpp` (the report discloses it)
-  and `serve/test_log_rotation.py`. (`runtime/conv/tests/store_stress_test.cpp`'s missing newline is pre-existing
-  at the base, not new.)
-- **N5 - `models/glimmer/glm_place.hpp:326`** still says "a row's fixed cut still wins" where `GlmLayoutRow`
-  carries no cut - the split-free-room review's own nit, carried unchanged through the merge.
-- **N6 - `runtime/sched/src/host_loop.cpp:804`** calls `store_.settle()` for a host-tier record and, when
-  `copied()` did not fork, the block at `:805-806` calls `store_.settle()` again. Harmless (settle parks idle
-  conversations and is idempotent in effect) but it is a second room-making pass over the same record.
-- **N7 - `models/ds4/ds4_runtime.cpp:367-371`**: `p.read_yield` is not cleared if `engine.feed()` throws, leaving
-  a dangling pointer in `Impl`. The only reader is `src/ds4/ds4_model.cu:25752`'s wait loop inside `feed()`, and
-  every `prefill()` sets the pointer before feeding, so the stale value is never read - a `try`/`finally` would
-  close it.
-- **N8 - the report's "Rules checked" line overstates ref/RULES.md 7** (`REPORT:65-67`, "every change behind an
-  OFF switch"). Three of the six merged branches land with no OFF switch: log-size-145's cap defaults to 100 MiB
-  (the report discloses the tension and the plan's default at `REPORT:168-170`), and split-free-room-145's
-  `exec::plan_room_bytes` and mac-parked-fork-145's parked fork have none at all. Each branch's own scope was
-  ruled on by its own review and the plan names these six to merge, so this is not the integrator's to fix -
-  recorded so the manager sees the claim is not literally true of the merged set.
+- **N1 - the e2e held-tail bound is empirically flaky, and the report's rationale for it is wrong.**
+  `assert_entries_kept` asserts `ct - len(entries) <= 3` (`serve/test_model_host.py:2063`) on the stated
+  ground "a partial 4-byte sequence at most 3" (`:2060`, `REPORT:65-68`). That bound holds only for an
+  incomplete VALID sequence: the re-decode `Detokenizer` (`serve/server.py:4196-4204`) also holds back
+  trailing INVALID bytes - each a U+FFFD - so the held run is unbounded in principle. Measured
+  (`scratch/review_tail_sim.py`, 20000 trials per length, the toy's greedy tokens are uniform bytes):
+  2.90% of 2000-token answers and 2.62% of 6000-token ones end with a held run of 4 or more (max seen 12).
+  Each e2e test has one answer, so a whole-module run has roughly a 5.5% chance of one spurious red - the
+  bug this test guards loses hundreds, so the bound's purpose stands, but it will cry wolf. Fix: raise the
+  bound to a safe empirical figure, or compute the held tail exactly - the `watched` wrapper
+  (`serve/test_model_host.py:1980-1987`) sees every token the engine writes, so the test can replay the
+  `Detokenizer` over them.
+- **N2 - the report's skip attribution is off**: "the 24 skipped NemoChonk tests" (`REPORT:53-54,61`) -
+  only 2 of the 24 are `HostNemoChonkTest`; 14 are `HostFakeCardsTest` (need `MODEL_HOST_TEST_FAKE` /
+  `_FAKE_PACK` / `_NC_RUN`), 3 `HostGlimmerCardsTest` and 5 `HostGlimmerConfigTest` (need
+  `MODEL_HOST_TEST_GLM_*`). The card list below names them correctly.
+- **N3 - step 1 has no commit of its own** ("One commit per step", `PLAN:7`): the reproduction's artifact
+  is a scratch script (untracked, as scratch files stay) and its finding is carried by the fix commit's
+  message and the report. Substance done; the commit shape is not literally one-per-step.
+- **N4 - `tools/test_repo_tidy.py` is red at the tip**: its regex (`tools/test_repo_tidy.py:12`) matches
+  the tracked `REPORT-pause-logprobs-145.md`, the base's `REPORT-int-145-prep.md` and `REVIEW-RESULT.md`.
+  The standing pattern - the plan requires the report, `ref/RULES.md` 12-28 says task papers never go in
+  the tree, the manager's merge drops them; disclosed in the report (`REPORT:78-79`). Same treatment as
+  int-145-prep's review N1; the manager's call at the merge.
+- **N5 - the twice test's second cut is a race**: C starts 0.05 s after the resume
+  (`serve/test_model_host.py:2048-2049`) and the test requires A still writing when it lands (`:2078`). At
+  the toy's ~10k tok/s the window is ample (~0.5 s of writing left when C starts), but it is timing, and a
+  loaded box could turn it red without anything being wrong.
 
-## The card runs the manager still owes (none run here)
+## The card runs the manager still owes (none run here - no GPU of any kind)
 
-Restated from `REPORT:129-162`, unrun in this review - no GPU test binary, no engine start, no `nvidia-smi` or
-`rocm-smi` load:
-
-1. **log-size-145** - a busy host holds the log at or near 100 MB plus one line; `<name>.log.1` appears on a move
-   and holds whole lines; the engine is never restarted by a move; the Monitor's figures and `/health`'s load
-   progress keep moving across a move; `"log_max_mb": 0` leaves the log unlimited. Plus the manager's soak.
-2. **split-free-room-145** - (a) the failing case on a real multi-card box with a desktop riding one card, per
-   family (`mm3`/`qfn`/`glimmer`/`nemochonk`): `--plan` over the real topology gives A the smaller, free-priced
-   share and the load the totals' 50/50 refused now loads; (b) a homogeneous box: the split unchanged and decode
-   bit-identical; (c) the per-card check passes where the totals' split said SHORT, per family.
-3. **mm3-index-elastic-145** - (1) `SAGUARO_MM3_INDEX_GROWS=1` against the switch off: the load line and placement
-   note say it, `--plan` shows the card figure lower by the index's whole-context share (1.875 GiB at 1 chat /
-   131072) and the experts' room higher by it, a grown chat never meets a full card, its greedy tokens match the
-   reference within its spread, no CUDA error; (2) the full context beside the experts at the floor with a second
-   chat: the plan is valid with the index out of the guarantee, both chats answer as they grow, and where the card
-   cannot hold it the growth fails by name. The manager grades whether the 1.875 GiB a chat frees keeps the experts
-   the room the old elastic index (`el_pos`) would have.
-4. **ds4-read-yield-145** - five card tests under `SAGUARO_DS4_HOST_GIVE_WAY`: the yield inside a read
-   (`--chunk 16384` against an 8192 engine chunk - the precondition that makes 1-2 bite), several cards, the
-   give-way's chunk at 1M with 2 chats, the grown chats beside a lent chunk, and the switch off byte-identical.
-5. **mac-parked-fork-145** - the branch carries no report and states no card runs; smoke-test that a parked chat
-   restored onto a card comes back whole and first as before (the history stays parked, one copy less in RAM),
-   with a kept host tier, windowed or pinned.
-6. **ling-doorbell-144** - the three ordered runs: (a) base with `SAGUARO_LING_STEP_PROFILE=1`, (b)
-   `SAGUARO_LING_DOORBELL=1` with the profile, (c) `SAGUARO_LING_DOORBELL=2` with the profile - (c) clean is the
-   byte-identity gate, (b) vs (a) the `wait` measurement. Plus the family's eight GPU test modules, unset and
-   with `SAGUARO_LING_DOORBELL=1`: `ling_unit_test`, `ling_capture_test`, `ling_kernels_test`,
-   `ling_mixed_gu_test`, `ling_mv_heads_parity_test`, `ling_mv_heads_test`, `ling_yarn_test`,
-   `ling_gu_clamp_test`.
-7. **The full HIP sweep** - the 668-file `tools/hip_syntax_check.py` run, which the plan leaves to the integration
-   and which this review deliberately did not run (only the branch's changed files and the TUs reaching them).
+1. **Qwen4 on the card - the plan's step-3 join property on a paused answer** (this is F1, the only place
+   it can be measured): a low-priority answer a normal request pauses returns its full text with
+   `logprobs.content` holding an entry for every token - the joined entries equal the text, as an unpaused
+   answer's do (the 12-29 "6. Strawberry" gap filled, 5 of 5 paused answers), and `usage.completion_tokens`
+   matches.
+2. **The 24 skipped card tests of `serve.test_model_host.py` green on a card**: `HostNemoChonkTest` (2,
+   `MODEL_HOST_TEST_BIN` / `_NC_PACK` / `_NC_RUN`), `HostFakeCardsTest` (14, `MODEL_HOST_TEST_FAKE` /
+   `_FAKE_PACK` / `_NC_RUN`), `HostGlimmerCardsTest` + `HostGlimmerConfigTest` (8, `MODEL_HOST_TEST_GLM_*`).
 
 ## Disclosures
 
-- I wrote and committed `REVIEW-RESULT.md` only (named-path `-f` past the shared git-dir exclude, the standing
-  pattern); no code, no test and no plan/report file was edited. `scratch/` holds every log and the two scripts
-  I wrote (`scratch/hip_check.py`, `scratch/run_serve.sh`).
-- Relative paths only throughout; the only absolute paths are the ones the brief names (the ROCm and llama.cpp
-  toolchains, as the configure's own arguments) and the sanctioned `/opt/llm/saguaro/.venv/bin/python`. No `cd`
-  out of the worktree, no `git stash`, no `pkill -f`/`pgrep -f`, no sub-agents, no questions asked.
-- Test modules run one at a time, as instructed. The two suite-wide runs (`ctest -j 6`, `tools/run_tests.py -j 4`)
-  are the plan's own "all CPU tests" gate; the serve suite I ran one module per process rather than as one
-  `unittest discover`, because one process turns the pre-existing `test_heap_trim` singleton artifact into a
-  false red (shown above).
-- I deleted six object files under `scratch/build-cuda` before rebuilding, so the CUDA result is a fresh compile
-  of the branch's own sources and not a relink of the coder's objects.
-- No GPU of any kind was used at any point.
+- I wrote `REVIEW-RESULT.md` and `BLOCKED.md` only (named paths, committed `-f` past the shared git-dir
+  exclude, the standing pattern); no code, no test, no plan or report file was edited, and nothing else is
+  committed. `scratch/` holds every log and the one script I wrote (`scratch/review_tail_sim.py`; the test
+  log is `scratch/review_test_model_host.log`).
+- No GPU of any kind at any point: no CUDA/HIP build (the branch changes no C++ - said so above), no GPU
+  test binary, no engine start, no `nvidia-smi`/`rocm-smi` load. The plan's test module ran CPU-only on
+  the toy host, one module, as instructed.
+- Relative paths only (the sanctioned `/opt/llm/saguaro/.venv/bin/python` for Python); no `cd` out of the
+  worktree, no `git stash`, no `pkill -f`/`pgrep -f`, no sub-agents, no questions asked; test modules one
+  at a time; no `Co-Authored-By` / `Claude-Session` / `Assisted-by` lines; nothing pushed (the manager's
+  job).
