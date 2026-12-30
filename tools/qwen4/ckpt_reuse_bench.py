@@ -661,7 +661,8 @@ def check_shape(a) -> str | None:
 def print_plan(a, gaps: list, model: str | None) -> None:
     print("the plan (dry run - nothing sent):")
     print(f"  server:      {a.url or '(not set)'}  ->  {completions_url(a.url) if a.url else '?'}")
-    print(f"  model:       {model or '(the server\'s first, fetched at run time)'}")
+    first = "(the server's first, fetched at run time)"
+    print(f"  model:       {model or first}")
     print(f"  traffic:     {a.convs} conversations x {a.turns} turns, one thread each, seed {a.seed}")
     print(f"  system:      ~{a.sys_tokens} tokens (the shared root); each turn's tool-result message "
           f"~{a.turn_tokens} tokens; each answer capped at {a.max_tokens} tokens, temperature 0, streamed")

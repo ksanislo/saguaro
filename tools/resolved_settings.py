@@ -173,7 +173,10 @@ def _load_settings_toml(tree: Path) -> dict | None:
     if not toml_path.is_file():
         return None
     try:
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:   # (Python 3.10: pip's own copy)
+            from pip._vendor import tomli as tomllib
         with open(toml_path, "rb") as f:
             data = tomllib.load(f)
     except Exception as e:  # a tree whose tomllib parse fails gets the regex fallback

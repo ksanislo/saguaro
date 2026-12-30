@@ -19,6 +19,7 @@ Pascal cards - these off by default, the fixes on:
 
 What changes for whom:
 
+- **Setup and the server start with Python 3.10 again** (Ubuntu 22.04's own): they needed a module that came with 3.11.
 - **Ling-3.2-air runs on the model host** on one or two NVIDIA cards under Linux; your config starts without a change.
   It drafts with its MTP layer on the host. On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to
   27, and two chats are answered at once. AMD cards, three and more cards and Windows stay on `saguaro-ling`;

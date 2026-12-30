@@ -86,7 +86,10 @@ class TheTuningTable(unittest.TestCase):
     def test_the_off_switches_are_not_row_values(self):
         # (a row's off_switch turns the table off; it is not a value the table gives - a config carrying
         #  one is unknown to the migration, kept and reported)
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:   # (Python 3.10)
+            from pip._vendor import tomli as tomllib
         offs = set()
         for path in sorted((ROOT / "tuning").glob("*.toml")):
             for row in tomllib.loads(path.read_text(encoding="utf-8")).get("row") or []:
