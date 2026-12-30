@@ -287,11 +287,12 @@ MOVED: dict[str, str] = {
     "R35": "engines/qfn/src/mem/chunk_plan.cpp",         # slots_from_bytes (P4 mem/ move)
     "R67": "engines/qfn/include/saguaro_qfn/serve/admission_parse.hpp",   # adm_parse (P4 serve/ move; the unit's functions are header-inline templates - BSlot/PfPart are generate.cpp's main()-local types)
     "R08": "engines/qfn/include/saguaro_qfn/obs/batch_stall.hpp",   # BatchStallWatch (P4 obs/ move; SwapHome stays - device type)
-    "R21": "engines/qfn/src/obs/batch_stall.cpp",              # stall_report (P4 obs/ move).  R20 (g_req_vram_free_mib/
-                                                               # kVramSafeMib) co-located with stall_report in the same cpp,
-                                                               # but its #2065 call sites keep the lit anchor resolving in
+    "R21": "models/qfn/qfn_batch_stall.cpp",              # stall_report (P4 obs/ move; qfn-probes-145 moved it to the
+                                                               # family seat).  R20 (g_req_vram_free_mib/kVramSafeMib)
+                                                               # co-located with stall_report in the same cpp, but its
+                                                               # #2065 call sites keep the lit anchor resolving in
                                                                # generate.cpp, so no MOVED entry is needed for R20.
-    "R41": "engines/qfn/src/conv/session_identity.cpp",        # session_identity (P4 conv/ move)
+    "R41": "models/qfn/qfn_session_identity.cpp",          # session_identity (P4 conv/ move; qfn-probes-145 seat)
     "R16": "engines/qfn/include/saguaro_qfn/exec/stage_serve.hpp",  # StageServe (P4 exec/ move; the type is a template over
                                                                # generate.cpp's file-local Drive - the anchor resolves in
                                                                # the header, strata::exec)
@@ -299,13 +300,13 @@ MOVED: dict[str, str] = {
                                                                # its nested run), deeper and the region's five read-beat
                                                                # statics joined it, the statics as the file's accessors)
     # P4 split's M1 (PLAN-p4-qfn-host-api step 1; the map's config/ leaf): the Options struct + its helpers moved out
-    # of generate.cpp's anonymous namespace into saguaro_qfn/config/ (include/saguaro_qfn/config/ + src/config/).  The struct
-    # rides the header; the three functions' definitions are in the two .cpp seats.
+    # of generate.cpp's anonymous namespace into saguaro_qfn/config/ (include/saguaro_qfn/config/ + src/config/);
+    # qfn-probes-145 moved the two .cpp seats to models/qfn.  The struct rides the header.
     "R85": "engines/qfn/include/saguaro_qfn/config/options.hpp",  # Options (M1; the struct's seat)
-    "R09": "engines/qfn/src/config/options.cpp",             # apply_repeatable (M1)
-    "R13": "engines/qfn/src/config/options.cpp",             # parse_i64_list (M1)
-    "R05": "engines/qfn/src/config/env.cpp",                 # elastic_slots_mode + the read-once env helpers (M1; the
-                                                               # env reads ride the .cpp - the map's C5)
+    "R09": "models/qfn/qfn_options.cpp",             # apply_repeatable (M1; qfn-probes-145 seat)
+    "R13": "models/qfn/qfn_options.cpp",             # parse_i64_list (M1; qfn-probes-145 seat)
+    "R05": "models/qfn/qfn_env.cpp",                 # elastic_slots_mode + the read-once env helpers (M1; qfn-probes-145
+                                                               # seat - the env reads ride the .cpp, the map's C5)
     # P4 split's M2 (PLAN-p4-qfn-host-api step 2; the map's platform/): R25's probes + the warm-thread globals moved
     # out of generate.cpp's anonymous namespace into saguaro_qfn/platform/ (PcieAuto rides the header).  R86's placement
     # half moved with it, but R86's lit anchor (THE STAGES' WEIGHTS...) sits in the trim half, which stays - so, as
