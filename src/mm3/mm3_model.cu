@@ -725,11 +725,25 @@ struct Model::Impl {
         res_->place_at_load(seed);
     }
     // The card's own refills reach the policy before it decides (ctx_give's take-backs, read_end's): the table is
-    // rebuilt from what stands and re-seeded - the usage's live counts carry over.
+    // rebuilt from what stands and re-seeded - the usage's live counts carry over, and so does the promotion
+    // policy's state (mm3-promote-145 step 1: the heats and the forwards are the run's, not the placement's).
     void residency_from_experts() {
         if (res_ == nullptr) return;
+        const ex::Residency::PromotionState promo = res_->promotion_state();
         res_ = std::make_unique<ex::Residency>(res_->facts(), res_->usage());
+        res_->restore_promotion(promo);
+        seat_promotion();
         seed_residency();
+    }
+    // (mm3-promote-145 step 1: the promotion policy's options - the old rule's kDecay / kPromote / kMaxPending
+    //  and Options::promote_lag, now the shared residency's.  Seated at the load and after every rebuild from
+    //  what stands; the slot tables, the copies and their events stay the engine's)
+    void seat_promotion() {
+        if (res_ == nullptr) return;
+        res_->decay = 0.95;
+        res_->promote_gain = 1.8;
+        res_->max_pending = 4;
+        res_->promote_lag = o.promote_lag;
     }
     // One expert's bytes into its layer's region's next slot, keeping the room the region's tail needs free: the
     // range grown, the streams idled, the blob copied from the pinned pool or the assembled pieces, the slot taken,
@@ -1168,12 +1182,9 @@ struct Model::Impl {
     //  rides; seated once at the load, as src/ds4's engine seats make_cuda_backend() at el_open)
     std::unique_ptr<saguaro::mem::Backend> be;
     std::vector<uint32_t> cpu_seen;  // (MM3_MISS_STATS: the CPU lane's computations [layer][expert] this run)
-    // the promotions' scores: an expert not in VRAM, each use (on the CPU lane, or from a slot) adds 1, decayed by
-    // kDecay a forward; at kPromote it is copied into the slot whose expert scores least
-    std::vector<float> use_score;
-    std::vector<long long> use_last;
-    static constexpr float kDecay = 0.95f, kPromote = 1.8f;
-    static constexpr int kMaxPending = 4;
+    // (mm3-promote-145 step 1: the promotions' scores are the shared residency's promotion policy now -
+    //  the decayed heat, the gain, the pending cap and the lag are its options (seat_promotion); the
+    //  slot tables and the copies stay the engine's)
     uint8_t* pool = nullptr;         // the pinned pool
     std::vector<uint8_t*> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node - the shared HostMem's blocks)
     std::unique_ptr<ex::OsHostMem> hmem;   // (the pools' host memory - host_mem.hpp, the shape the other families'
@@ -3309,6 +3320,7 @@ struct Model::Impl {
             for (size_t i = 0; i < moe_lis.size(); ++i)
                 for (int e = 0; e < g.n_exp; ++e) u.saved[i * g.n_exp + e] = (double) prof[moe_lis[i] * g.n_exp + e];
             res_ = std::make_unique<ex::Residency>(f, std::move(u));
+            seat_promotion();   // (mm3-promote-145 step 1: the promotion policy's options - the old rule's constants)
             seed_residency();
             size_t slots = 0;
             for (const auto& co : f.cards) slots += co.slots();
@@ -3394,7 +3406,12 @@ struct Model::Impl {
         int at = -1;
         for (int s = 0; s < d.n_slots; ++s)
             if (d.slot_owner[(size_t) s] == key) at = s;
-        if (at >= 0) score(key, true);   // (a promoted expert's use keeps it)
+        // (mm3-promote-145 step 1: a promoted expert's use keeps it - the residency's promotion heat, the old
+        //  score(key, true)'s place and frame)
+        if (at >= 0 && res_ != nullptr) {
+            const int pl = moe_of[(size_t) (&l - L.data())];
+            if (pl >= 0) res_->note_promotion(pl, e);
+        }
         if (at < 0) {
             for (int s = 0; s < d.n_slots; ++s)
                 if (!busy[(size_t) s] && d.slot_pend[(size_t) s] < 0 &&
@@ -3732,19 +3749,6 @@ struct Model::Impl {
         return true;
     }
 
-    // a non-resident expert's use: its decayed score, now
-    float score(long long key, bool add) {
-        if (use_score.empty()) {
-            use_score.assign((size_t) g.n_layers * 1024, 0.0f);
-            use_last.assign(use_score.size(), 0);
-        }
-        float& sc = use_score[(size_t) key];
-        sc *= std::pow(kDecay, (float) (fwd - use_last[(size_t) key]));
-        use_last[(size_t) key] = fwd;
-        if (add) sc += 1.0f;
-        return sc;
-    }
-
     // the promotions' copies on the copy stream - at a forward's end: during it, each 20+ MB copy would hold up the
     // forward's own small copies behind it on the GPU's one host -> device engine (its plans, the CPU lane's parts)
     void issue_promotions(Dev& d) {
@@ -3814,7 +3818,8 @@ struct Model::Impl {
         if (d.n_pending == 0) return;
         const double tw = now();
         for (int s = 0; s < d.n_slots; ++s)
-            if (d.slot_pend[(size_t) s] >= 0 && fwd - d.slot_iss[(size_t) s] >= o.promote_lag &&
+            if (d.slot_pend[(size_t) s] >= 0 && res_ != nullptr &&
+                res_->promotion_mature(fwd, d.slot_iss[(size_t) s]) &&
                 cudaEventSynchronize(d.slot_ev[(size_t) s]) == cudaSuccess) {
                 d.slot_owner[(size_t) s] = d.slot_pend[(size_t) s];
                 d.slot_pend[(size_t) s] = -1;
@@ -3824,20 +3829,34 @@ struct Model::Impl {
         st.t_promo += now() - tw;
     }
 
+    // (mm3-promote-145 step 1: the promotion policy is the shared residency's - the decayed heat, the gain,
+    //  the pending cap and the lag are its options (seat_promotion), the same routing trace gives the same
+    //  promotions as the old rule did (residency_test's parity section).  The slot tables, the copies and
+    //  their events stay the engine's: the policy decides, it never moves a byte)
+    // a staging slot's owner's promotion heat (the residency's; the old rule's score(ok, false))
+    float slot_owner_heat(long long ok) {
+        const int pl = moe_of[(size_t) (ok / 1024)];
+        if (pl < 0) return -1.0f;   // (unreachable: a slot's owner is always a routed layer's expert)
+        return (float) res_->promotion_heat(pl, ok % 1024);
+    }
+
     // expert e of layer l ran on the CPU lane: when it keeps coming back, copied into a staging slot meanwhile (the
     // slot whose expert scores least, not used in this forward nor pending)
     void consider_promotion(const Layer& l, Dev& d, int e) {
+        if (res_ == nullptr) return;
+        const int pl = moe_of[(size_t) (&l - L.data())];
+        if (pl < 0) return;   // (unreachable: only a routed layer's experts reach here)
+        res_->note_promotion(pl, e);   // (the old score(key, true): this use counts, decayed - before any refusal)
+        if (!o.promote || l.host_blob.empty() || l.host_blob[(size_t) e] == nullptr || d.n_slots == 0) return;
+        if (!res_->want_promotion(pl, e, d.n_pending)) return;
         const long long key = (long long) (&l - L.data()) * 1024 + e;
-        const float sc = score(key, true);
-        if (!o.promote || l.host_blob.empty() || l.host_blob[(size_t) e] == nullptr || sc < kPromote ||
-            d.n_pending >= kMaxPending || d.n_slots == 0)
-            return;
+        const float sc = (float) res_->promotion_heat(pl, e);
         int best = -1;
         float bs = sc;
         for (int s = 0; s < d.n_slots; ++s) {
             if (d.slot_pend[(size_t) s] >= 0 || d.slot_used[(size_t) s] == fwd) continue;
             const long long ok = d.slot_owner[(size_t) s];
-            const float os = ok < 0 ? -1.0f : score(ok, false);
+            const float os = ok < 0 ? -1.0f : slot_owner_heat(ok);
             if (os < bs) {
                 bs = os;
                 best = s;
@@ -4744,6 +4763,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(d0.h, d0.emb_h, (size_t) R * g.dim * 4, cudaMemcpyHostToDevice, d0.s));
         }
         ++fwd;
+        if (res_ != nullptr) res_->note_forward();   // (mm3-promote-145: the promotion heat's frame - the old score's fwd)
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
             refresh_slots(d);
@@ -4847,6 +4867,7 @@ struct Model::Impl {
 
     bool chunk_(const int* ids, int T, int pos0, int want, float* logits, bool logits_dev, std::string& err) {
         ++fwd;
+        if (res_ != nullptr) res_->note_forward();   // (mm3-promote-145: the promotion heat's frame - the old score's fwd)
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
             refresh_slots(d);
