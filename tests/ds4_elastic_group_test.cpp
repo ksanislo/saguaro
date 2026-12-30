@@ -1,9 +1,10 @@
 // tests/ds4_elastic_group_test.cpp - CPU-only checks for the elastic take's tensor-parallel group arithmetic (bl20,
-// src/ds4/ds4_elastic_group.hpp): the even-split check (a group's members' tails lay out identically, so one granule
-// index covers the same slots on each) and the group granule count (the least any member can give, capped at what was
-// asked).  No GPU, no engine.
+// src/ds4/ds4_tp_group.hpp - PLAN-ds4-elastic-arena-145 step 2 moved it out of the pool's deleted
+// ds4_elastic_group.hpp; the pool's mechanics are runtime/mem's ConvArena now): the even-split check (a group's
+// members' tails lay out identically, so one granule index covers the same slots on each) and the group granule
+// count (the least any member can give, capped at what was asked).  No GPU, no engine.
 // Build: g++ -std=c++17 -O2 tests/ds4_elastic_group_test.cpp
-#include "../src/ds4/ds4_elastic_group.hpp"
+#include "../src/ds4/ds4_tp_group.hpp"
 
 #include <cstdio>
 #include <vector>

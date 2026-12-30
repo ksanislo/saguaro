@@ -3,7 +3,8 @@
 // sources (the elastic pool's conversations and expert tails) become the compiled table's Evictables,
 // one ClaimBook carries each conversation's claim, and the Broker - the one give-way mechanism
 // (runtime/mem) - answers the engine's growth asks through the table's ranks instead of the pool's
-// own el_room loop.  ds4_elastic.hpp stays the default (SAGUARO_DS4_BROKER, off unless set); this
+// own el_room loop.  The elastic pool - runtime/mem's ConvArena now (PLAN-ds4-elastic-arena-145 step 2) -
+// stays the default (SAGUARO_DS4_BROKER, off unless set); this
 // header is the driver the switch seats in the serve loop's scheduling thread.
 //
 // Threading (broker.hpp:13-14's contract, ARCH 2.1): ONE thread calls the driver - the serve loop's
@@ -175,7 +176,7 @@ private:
 
 // The driver: one per engine, owned by the serve loop's thread.  It holds the Broker, the ClaimBook
 // and the table's Evictables (one per conversation slot + one for the expert tails), and turns the
-// engine's asks into the governance path's decisions.  The engine's pool (ds4_elastic.hpp) stays
+// engine's asks into the governance path's decisions.  The engine's pool (runtime/mem's ConvArena) stays
 // under it - the driver governs, the pool backs.
 class BrokerDriver {
 public:
@@ -362,7 +363,7 @@ private:
         bool saw_vision = false;
         for (const GovTarget& t : targets) {
             if (t.bytes == 0) continue;
-            // The Broker's ConvId is the slot + 1 (the pool's kv_tag mapping, ds4_elastic.hpp: slot 0
+            // The Broker's ConvId is the slot + 1 (the pool's kv_tag mapping, conv_arena.hpp: slot 0
             // is a real conversation and kNoConv is 0 - the log line would otherwise name the
             // slot-level give's "none").  The claim book's key is the slot itself.
             const saguaro::mem::GrowResult g = broker_.grow(

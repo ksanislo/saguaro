@@ -1,11 +1,14 @@
-// ds4_elastic_test: the elastic pool's HIP port arithmetic (src/ds4/ds4_elastic_hip.hpp; no GPU, no CUDA): the
-// 2 MiB allocation step a HIP grow asks the driver for (hy4's G15 card fix - the 12-01 sweep's refusal) and the
+// ds4_elastic_test: the elastic pool's HIP port arithmetic (runtime/mem's saguaro/mem/vmm_step.hpp; no GPU, no CUDA):
+// the 2 MiB allocation step a HIP grow asks the driver for (hy4's G15 card fix - the 12-01 sweep's refusal) and the
 // whole-backed-prefix grant range (hy4's G16 - the 12-02 card check's refused abutting grant), against the shapes
 // the pool's own grow / release / tail take / tail take-back produce: the prefix the G16 grant names is mapped
 // whole at every step (grow maps a granule at a time from 0, release gives from the top, the tail is given from
 // its top and taken back from its bottom), and it never reaches past a reservation.  Checked against the rules
 // the header states, as tests/hy4_elastic_test.cpp pins hy4's el::hip_alloc_step and el::vram_grant_bytes.
-#include "../src/ds4/ds4_elastic_hip.hpp"
+// (PLAN-ds4-elastic-arena-145 step 2: the pool's mechanics are runtime/mem's ConvArena now, and these two helpers
+// were reached through the forwarding header src/ds4/ds4_elastic_hip.hpp until that was deleted with the pool's
+// engine-side copy - the arithmetic and its pin are mem/'s, one source.)
+#include "saguaro/mem/vmm_step.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -16,7 +19,7 @@
 namespace {
 
 int run() {
-    using namespace maya::ds4::elastic;
+    using namespace saguaro::mem;
 
     // the allocation step: no reported minimum takes the step itself; gfx1201's 4 KiB minimum (and every minimum
     // under the step) rounds up to the 2 MiB floor; a minimum above the step is the step's master

@@ -823,7 +823,8 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_tp_kind_test COMMAND ds4_tp_kind_test)
   # (bl20) the elastic take's tensor-parallel group arithmetic: the even-split check (the members' tails lay out
   # identically, one granule index covering the same slots on each) and the group granule count - the header
-  # ds4_elastic_group.hpp uses, no GPU, no CUDA
+  # ds4_tp_group.hpp uses (PLAN-ds4-elastic-arena-145 step 2: the pool's mechanics are runtime/mem's ConvArena
+  # now; this arithmetic is the engine's policy over its per-device tails), no GPU, no CUDA
   add_executable(ds4_elastic_group_test tests/ds4_elastic_group_test.cpp)
   add_test(NAME ds4_elastic_group_test COMMAND ds4_elastic_group_test)
   add_executable(ds4_draft_placement_test tests/ds4_draft_placement_test.cpp)
@@ -952,8 +953,9 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_take_fmt_test COMMAND ds4_take_fmt_test)
   # saguaro-ds4's elastic pool's HIP port arithmetic: the 2 MiB allocation step a grow asks the driver for (hy4's
   # G15) and the whole-backed-prefix grant range (hy4's G16), against the shapes grow / release / tail take /
-  # tail take-back produce (src/ds4/ds4_elastic_hip.hpp forwards runtime/mem's saguaro/mem/vmm_step.hpp -
-  # MANAGER RULING 12-21 Q3 moved the two helpers beside the Backend VMM family; no GPU, no CUDA - as the line above)
+  # tail take-back produce - runtime/mem's saguaro/mem/vmm_step.hpp itself now (PLAN-ds4-elastic-arena-145
+  # step 2 deleted the forwarding header src/ds4/ds4_elastic_hip.hpp with the engine's own pool; MANAGER
+  # RULING 12-21 Q3 moved the two helpers beside the Backend VMM family; no GPU, no CUDA - as the line above)
   add_executable(ds4_elastic_test tests/ds4_elastic_test.cpp)
   target_include_directories(ds4_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include)
   target_link_libraries(ds4_elastic_test PRIVATE maya_warnings)
@@ -1649,8 +1651,12 @@ int main() {
                               # the pool holds a saguaro::mem::Backend* and calls the family (MANAGER RULING 12-21
                               # Q3); CudaBackend's implementation (the one source of the CUDA driver-entry and the
                               # HIP hipMem* forms) compiles into the engine, its HIP half behind the probe's
-                              # SAGUARO_MEM_HIP_VMM below)
-                              runtime/mem/src/backend_cuda.cpp)
+                              # SAGUARO_MEM_HIP_VMM below.  PLAN-ds4-elastic-arena-145 step 2: the pool itself is
+                              # runtime/mem's ConvArena now - the engine's own copy (src/ds4/ds4_elastic*.hpp) is
+                              # deleted - and conv_arena.cpp, the pool's own driver-calling half, compiles into the
+                              # engine beside the backend's)
+                              runtime/mem/src/backend_cuda.cpp
+                              runtime/mem/src/conv_arena.cpp)
     set_target_properties(maya-ds4 PROPERTIES OUTPUT_NAME saguaro-ds4)   # the program's name (the target keeps its old one)
     # `include`: ds4_arch_defaults.cpp reads the generated per-arch rows
     # (include/saguaro/config/arch_rows_generated.hpp; PLAN-p6-arch-rows, P6 item 6)
@@ -1717,7 +1723,8 @@ int main() {
       target_link_libraries(maya-ds4 PRIVATE maya_mmq)
     endif()
     if(MAYA_ENABLE_HIP)   # (fix pass 3, the review's item 5 / MANAGER RULING 12-21 Q3: the elastic pool
-                           #  (src/ds4/ds4_elastic.hpp) is one source now - it calls the runtime's VMM family
+                           #  (runtime/mem's ConvArena - runtime/mem/src/conv_arena.cpp, compiled into the engine
+                           #  above with the backend's) is one source now - it calls the runtime's VMM family
                            #  through a Backend* - and CudaBackend (runtime/mem/src/backend_cuda.cpp, compiled
                            #  into the engine above) carries the two implementations: the CUDA driver-entry form
                            #  and, on HIP, ROCm's own hipMemAddressReserve / hipMemCreate / hipMemMap /
@@ -2991,22 +2998,10 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(gpu_fake_unified_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
   add_test(NAME gpu_fake_unified_test COMMAND gpu_fake_unified_test)
   set_tests_properties(gpu_fake_unified_test PROPERTIES TIMEOUT 120)
-  # (fix pass 3, the review's item 5 / MANAGER RULING 12-21 Q3: the rewired elastic pool - src/ds4/ds4_elastic.hpp
-  #  calls the runtime's VMM family through a saguaro::mem::Backend* (CudaBackend, runtime/mem/src/backend_cuda.cpp,
-  #  the one source of the CUDA driver-entry and the HIP hipMem* forms) over gpu::fake's driver surface, the
-  #  gpu_fake_unified_test pattern above - so the pool's whole path runs on CPU: init's granularity and refusals,
-  #  add/fill/grow/release, grow's all-or-nothing rollback against a failing map / grant (a FlakyBackend wrapper),
-  #  the tail's give / take-back with the bytes kept, audit, the destructor.  No GPU, no CUDA toolkit.)
-  add_executable(ds4_elastic_pool_test
-    tests/ds4_elastic_pool_test.cpp runtime/mem/src/backend_cuda.cpp)
-  target_include_directories(ds4_elastic_pool_test PRIVATE
-    src/gpu/fake/compat src/gpu/fake runtime/mem/include src/ds4)
-  target_link_libraries(ds4_elastic_pool_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
-  add_test(NAME ds4_elastic_pool_test COMMAND ds4_elastic_pool_test)
-  set_tests_properties(ds4_elastic_pool_test PROPERTIES TIMEOUT 120)
   # (PLAN-ds4-elastic-arena-145 step 1: the arena's conversation pool - runtime/mem's ConvArena, the engine's
-  #  elastic pool's mechanics moved here once (its step 2 deletes src/ds4/ds4_elastic*.hpp and the engine's own
-  #  copy) - over gpu::fake's driver surface, the ds4_elastic_pool_test pattern above: the same VMM family
+  #  elastic pool's mechanics moved here once (step 2 pointed the engine here and deleted the engine's own copy,
+  #  src/ds4/ds4_elastic*.hpp, with the ds4_elastic_pool_test that ran its scenarios) - over gpu::fake's driver
+  #  surface, the gpu_fake_unified_test pattern above: the same VMM family
   #  through a saguaro::mem::Backend* (CudaBackend, runtime/mem/src/backend_cuda.cpp) and the pool's own
   #  runtime/mem/src/conv_arena.cpp, both against the fake's compat shim - so the pool's whole path runs on
   #  CPU: init's granularity and refusals, add's reservations, fill's granules, grow's map + grant + zero and

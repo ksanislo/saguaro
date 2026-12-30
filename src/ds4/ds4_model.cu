@@ -15,7 +15,7 @@
 #include "saguaro/mem/load_overheads.hpp"   // (fix pass 3, the review's item 8: the named overheads at load - MEM-3)
 #include "saguaro/core/pack_model_dir.hpp"   // (PLAN-ds4-pack-path-144 step 1: the shards beside the pack when ds4.txt's model_dir is stale)
 #include "ds4_borrow.hpp"
-#include "ds4_elastic_group.hpp"
+#include "ds4_tp_group.hpp"   // (PLAN-ds4-elastic-arena-145 step 2: the take's TP group arithmetic, out of the deleted ds4_elastic_group.hpp)
 #include "ds4_ep.hpp"
 #include "saguaro/experts/exl3_lane.hpp"   // (ds4-tiers-145 step 2: the CPU lane's EXL3 flow - the shared tier's four steps and their flow)
 #include "ds4_ablate.hpp"
@@ -25,7 +25,7 @@
 #include "ds4_draft_placement.hpp"
 #include "ds4_win_shared.hpp"
 #include "ds4_work_mem.hpp"   // (expert_room: the experts' room on a card, within the model host's plan)
-#include "ds4_elastic.hpp"
+#include "saguaro/mem/conv_arena.hpp"   // (PLAN-ds4-elastic-arena-145 step 2: the elastic pool's mechanics are runtime/mem's ConvArena now - the engine's own copy, ds4_elastic.hpp, deleted)
 #include "ds4_take_fmt.hpp"   // (PLAN-bl21: which expert formats the elastic take may move out of VRAM)
 
 #include "ds4_gguf.cuh"
@@ -2071,10 +2071,10 @@ struct Model::Impl {
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     // elastic KV (on by default where a conversation can be backed as it grows, DS4_ELASTIC_CONV forces either way):
-    // every conversation's ckv / ik a reservation of its context, backed as it grows (ds4_elastic.hpp); null: allocated whole
-    std::unique_ptr<elastic::Pool> el;
+    // every conversation's ckv / ik a reservation of its context, backed as it grows (saguaro/mem/conv_arena.hpp); null: allocated whole
+    std::unique_ptr<saguaro::mem::ConvArena> el;
     bool el_tried = false;
-    std::mutex el_add_mu;   // (the MLA reservations are made from the per-device load_dense threads; Pool::add is not)
+    std::mutex el_add_mu;   // (the MLA reservations are made from the per-device load_dense threads; ConvArena::add is not)
     std::vector<double> el_whole_dev, el_pool_dev;   // [device] every conversation's whole context; the pool made
     // DS4_ELASTIC_CONV: 1 asks for the elastic caches by name, 0 refuses them; said nothing (-1): on where the run
     // can keep a conversation backed past the pool - the layers of a kind the cards can give the pool slots from
@@ -2086,7 +2086,7 @@ struct Model::Impl {
     // (bl20) a tensor-parallel group's members lay their tails out identically - every group layer's aligned part
     // of a slot the same bytes on each member (the even split; DS4_TP_GGUF_UNEVEN's differing parts do not): the
     // take gives one granule index on every member at once, and it covers the same experts everywhere.  The
-    // members' unit bytes in layer order, as tp_group_even_split compares them (ds4_elastic_group.hpp).
+    // members' unit bytes in layer order, as tp_group_even_split compares them (ds4_tp_group.hpp).
     bool el_group_even(int gi) const {
         if (gi < 0 || gi >= (int) groups.size()) return false;
         const Group& G = groups[(size_t) gi];
@@ -2131,7 +2131,7 @@ struct Model::Impl {
     }
     // the pool, made once for the conversations (null: refused, a default the machine cannot support, or no virtual
     // memory - every conversation's KV allocated whole, as without it)
-    elastic::Pool* el_open() {
+    saguaro::mem::ConvArena* el_open() {
         if (el_tried) return el.get();
         el_tried = true;
         const int asked = el_env();
@@ -2162,7 +2162,7 @@ struct Model::Impl {
         }
         std::vector<int> ids;
         for (const Dev& d : devs) ids.push_back(d.id);
-        el = std::make_unique<elastic::Pool>();
+        el = std::make_unique<saguaro::mem::ConvArena>();
         // (fix pass 3, item 9: the conversations' K/V is charged to the Ledger under each conversation's kv
         // tag - conversation-owned K/V, DESIGN piece 2.  The route's Ledger, observe-only: the pool makes the
         // VMM calls through the backend and records them here, nothing is admitted on the Ledger)
@@ -2175,7 +2175,7 @@ struct Model::Impl {
             // (DS4_HOST_GIVE_WAY unit 2 step 3: no conversation buffers - the host's regions are its own
             // allocations - and every sequence stands at the context, so seq_backed, el_cover and seq_reserve are
             // no-ops and the engine grows nothing of its own; the pool carries the tail's granules only)
-            for (elastic::Pool::Seq& q : el->seqs) q.tokens = o.max_context;
+            for (saguaro::mem::ConvArena::Seq& q : el->seqs) q.tokens = o.max_context;
             host_take_on = true;
         }
         return el.get();
@@ -11640,7 +11640,7 @@ struct Model::Impl {
     std::vector<ElTake> elt;      // [device]
     std::vector<size_t> el_rmax;  // [device] the take room asked for
     // (DS4_HOST_GIVE_WAY, unit 2: the model host's give-way - the experts give their tail's granules to the
-    // growing conversations through the driver (elastic::Pool's give_out) and take them back at a quiet point
+    // growing conversations through the driver (ConvArena's give_out) and take them back at a quiet point
     // (refill + el_give_back).  The switch is the env's, off until measured; the mode stands where the host asked
     // for take room (Options::host_take_bytes) under host_state - el_open sets host_take_on, el_fill's host
     // branch reads it, place_experts clears it where a tail cannot give, and one load line says the bytes that
@@ -11711,7 +11711,7 @@ struct Model::Impl {
     // (bl20) why a tensor-parallel group cannot give the pool granules (empty: it can): every member a tp_lend
     // lender of the group, none an EXL3 one, the group's layers GGUF MXFP4 with no mixed class, and the members
     // splitting evenly - their tails laying out identically, so one granule index given on each covers the same
-    // experts everywhere (ds4_elastic_group.hpp)
+    // experts everywhere (ds4_tp_group.hpp)
     std::string el_group_take_refusal(size_t di, bool require_room = true) const {
         if (el == nullptr) return "no take room asked";
         int gi = -1;
@@ -28260,7 +28260,7 @@ struct Model::Impl {
     // the ERNIE path runs --parallel 1 (ernie_supported), so there are no others to point the layers' rows at.
     bool mla_cache_alloc(Dev& d, Layer& l, std::string& err, bool whole = false) {
         const size_t cap = (size_t) o.max_context + 64;
-        elastic::Pool* pool = whole ? nullptr : el_open();
+        saguaro::mem::ConvArena* pool = whole ? nullptr : el_open();
         if (pool != nullptr) {
             const int di = (int) (&d - devs.data());
             std::lock_guard<std::mutex> lk(el_add_mu);   // (the other devices' threads add their layers' rows too)

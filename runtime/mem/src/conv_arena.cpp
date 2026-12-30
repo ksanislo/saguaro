@@ -1,6 +1,6 @@
 // runtime/mem/src/conv_arena.cpp - ConvArena's driver-calling half (PLAN-ds4-elastic-arena-145 step 1;
-// the pool's mechanics, src/ds4/ds4_elastic.hpp's Pool, moved here once - its home for this plan's step
-// 2).  MEM-1's boundary as the arena family keeps it: the raw calls live in runtime/mem (the ledger's
+// the pool's mechanics, src/ds4/ds4_elastic.hpp's Pool, moved here once - step 2 pointed the engine here
+// and deleted the engine's copy).  MEM-1's boundary as the arena family keeps it: the raw calls live in runtime/mem (the ledger's
 // own home, tools/lint/raw_alloc.py's boundary - the same file the Backend's VMM family and the
 // DeviceArena's ops live in), and every allocation goes through the saguaro::mem::Backend VMM family
 // (MANAGER RULING 12-21 Q3; runtime/mem/src/backend_cuda.cpp is its one source of the CUDA driver-
