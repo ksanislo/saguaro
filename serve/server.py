@@ -9569,11 +9569,15 @@ def key_entries(value) -> list[dict]:
     requests run at when it names none, `max_priority` a ceiling it cannot be asked past, `name` what the logs
     and the Monitor call it (never the key).  Since P5 item 4 an entry may also carry `max_rank`: the key's
     principal ceiling - the highest rank (0-9) its requests may run at (D-035), the run config's "rank_ceiling"
-    when it names none.  Every entry comes back as {"key", "priority", "max_priority", "max_rank", "name"}: the
-    two priorities are queue LEVELS (priority_level) or None, the rank ceiling a rank (parse_rank) or None, the
-    name a label or None.  A plain key (a string, or one half of a "k1,k2") carries none of them - it behaves
-    exactly as it always did.  A bad "priority" / "max_priority" / "max_rank" is a ValueError naming the entry by its
-    place in the list and its "name", never the key: the caller prints it as a startup error, which logs keep."""
+    when it names none.  Since PLAN-serve-key-rights-145 an entry may also carry `manage`: the key's rights for
+    managing models - "none" (reads and chats only), "load" (load, unload, switch) or "all" (everything, as a key
+    without the field has today).  Every entry comes back as {"key", "priority", "max_priority", "max_rank",
+    "manage", "name"}: the two priorities are queue LEVELS (priority_level) or None, the rank ceiling a rank
+    (parse_rank) or None, `manage` one of the three or None (no field - today's rights), the name a label or
+    None.  A plain key (a string, or one half of a "k1,k2") carries none of them - it behaves exactly as it
+    always did.  A bad "priority" / "max_priority" / "max_rank" / "manage" is a ValueError naming the entry by
+    its place in the list and its "name", never the key: the caller prints it as a startup error, which logs
+    keep."""
     if not value:
         return []
     items = [value] if isinstance(value, dict) else (value if isinstance(value, (list, tuple))
@@ -9587,7 +9591,8 @@ def key_entries(value) -> list[dict]:
             nm = item.get("name")
             nm = nm.strip() if isinstance(nm, str) else ""
             which = f"api_key entry {n}" + (f" ({nm!r})" if nm and k not in nm else "")
-            ent = {"key": k, "priority": None, "max_priority": None, "max_rank": None, "name": None}
+            ent = {"key": k, "priority": None, "max_priority": None, "max_rank": None, "manage": None,
+                   "name": None}
             for field in ("priority", "max_priority"):
                 v = item.get(field)
                 if v is not None:
@@ -9601,11 +9606,16 @@ def key_entries(value) -> list[dict]:
                     ent["max_rank"] = ranks.parse_rank(mr, "max_rank")
                 except ValueError as e:
                     raise ValueError(f"{which}: {e}") from None
+            mg = item.get("manage")
+            if mg is not None:
+                if not isinstance(mg, str) or mg.strip().lower() not in auth.MANAGE_LEVELS:
+                    raise ValueError(f'{which}: "manage": "none", "load" or "all"')
+                ent["manage"] = mg.strip().lower()
             ent["name"] = nm or None
             entries.append(ent)
         elif str(item).strip():
             entries.append({"key": str(item).strip(), "priority": None, "max_priority": None,
-                            "max_rank": None, "name": None})
+                            "max_rank": None, "manage": None, "name": None})
     return entries
 
 
@@ -9855,6 +9865,8 @@ def make_handler(svc: Service):
                 self._err(errors.NOT_FOUND, "model management is off (remove \"model_management\": false, or "
                                             "SAGUARO_MODEL_MANAGEMENT=1, turns it on)")
                 return
+            if not self._manage_need("load"):        # (PLAN-serve-key-rights-145: a load and an unload are both
+                return                               #  load-class actions - the key needs "manage": "load" or "all")
             try:
                 body = json.loads(self._body().decode() or "{}")
             except Exception:  # noqa: BLE001 - no body: the running model
@@ -9907,17 +9919,46 @@ def make_handler(svc: Service):
             self._json(200, {"model": name, "status": {"value": "loaded"}})
 
         # ------------------------------------------------------------ the model API (serve/model_api.py)
-        def _mapi_gate(self, manage: bool = False) -> bool:
-            """Model management on, the API key given when one is set; `manage` (pull, delete, swap): without a key only
-            from this PC - nobody else on the network may download or delete models."""
+        def _manage_need(self, need: str) -> bool:
+            """The key's rights for managing models (PLAN-serve-key-rights-145 part 1): True when the key that
+            authenticated this request may do a management action of level `need` - "load" (load, unload, switch)
+            or "all" (download, delete, settings too).  A key entry with no "manage" field keeps today's rights
+            (allowed), and with no key set the check says nothing (as today - the door's _authorized already let
+            the request in).  A refusal: a 403 naming the right that is missing, and one log line with the key's
+            name or hash - never the key."""
+            e = getattr(self, "_auth_key", None)
+            if e is None or auth.manage_allows(e, need):
+                return True
+            lvl = auth.manage_level(e)
+            label = e.get("name") or logctx.key_print(e["key"])
+            if need == "load":
+                what = "load, unload or switch models"
+                msg = (f'this API key may not {what}: its "manage" right is "{lvl}" '
+                       '(these need "manage": "load" or "all")')
+            else:
+                what = "download, delete or change settings"
+                msg = (f'this API key may not {what}: its "manage" right is "{lvl}" '
+                       '(these need "manage": "all")')
+            print(f'[saguaro] manage refusal: {self.path.split("?")[0]} needs "manage": "{need}", '
+                  f'key {label!r} has "{lvl}" ({self._who()})', flush=True)
+            self._err(errors.PERMISSION, msg)
+            return False
+
+        def _mapi_gate(self, manage=None) -> bool:
+            """Model management on, the API key given when one is set; `manage` (pull, delete, swap - the level the
+            route needs, "load" or "all"): without a key only from this PC - nobody else on the network may download
+            or delete models; with a key set, the key's "manage" right (_manage_need) must cover the level."""
             if not getattr(svc, "model_management", False):
                 self._err(errors.NOT_FOUND, "model management is off (remove \"model_management\": false, or "
                                             "SAGUARO_MODEL_MANAGEMENT=1, turns it on)")
                 return False
-            if manage and not svc.api_key:
-                ip = self.client_address[0] if self.client_address else ""
-                if not auth.manage_local_only(ip):
-                    self._err(errors.PERMISSION, "set an API key to download, delete or switch models over the network")
+            if manage:
+                if not svc.api_key:
+                    ip = self.client_address[0] if self.client_address else ""
+                    if not auth.manage_local_only(ip):
+                        self._err(errors.PERMISSION, "set an API key to download, delete or switch models over the network")
+                        return False
+                elif not self._manage_need(manage):
                     return False
             return True
 
@@ -9977,13 +10018,13 @@ def make_handler(svc: Service):
                     plan = models.delete_plan(svc.models_root(), p) if req.get("verbose") else None
                     self._json(200, model_api.show_entry(d, plan))
                 elif path == "/api/pull":
-                    if self._mapi_gate(manage=True):
+                    if self._mapi_gate(manage="all"):
                         self._pull(req)
                 elif path == "/api/pull/cancel":
-                    if self._mapi_gate(manage=True):
+                    if self._mapi_gate(manage="all"):
                         self._json(200, {"cancelled": svc.pull_slot().cancel()})
                 elif path == "/api/delete":
-                    if self._mapi_gate(manage=True):
+                    if self._mapi_gate(manage="all"):
                         self._mapi_delete(req)
                 elif path in ("/api/chat", "/api/generate"):
                     note_asker(svc, self.headers, self.client_address[0] if self.client_address else None,
@@ -10119,6 +10160,8 @@ def make_handler(svc: Service):
                     f"(loaded)")
             # another installed model: the switch, or the 409 that says why this server cannot - every one naming
             # the loaded model (F11), and every refusal one log line
+            if not self._manage_need("load"):          # (PLAN-serve-key-rights-145: a switch is a load-class action -
+                return False                           #  a key without the right is told so first, whatever this server's state)
             loaded = run["file"] if run else svc.model
             if getattr(svc, "pin_model", False):
                 return self._refuse_model(path, name, 409,
@@ -10138,8 +10181,8 @@ def make_handler(svc: Service):
                                           f"request (load-by-name is off): it runs {svc.model} (loaded) and "
                                           'answers requests for it alone - turn "load_by_name": true on to switch '
                                           "by name")
-            if not self._mapi_gate(manage=True):
-                return False
+            if not self._mapi_gate(manage="load"):          # (PLAN-serve-key-rights-145: the switch is a load-class
+                return False                                #  action - the key needs "manage": "load" or "all")
             if not getattr(svc, "model_restart", None):
                 if not os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
                     return self._refuse_model(path, name, 409,
@@ -10185,6 +10228,8 @@ def make_handler(svc: Service):
             name = model_api.public_name(Path(svc.config_path)) + ":latest" if svc.config_path else svc.model
             empty = not (req.get("messages") if kind == "chat" else (req.get("prompt") or req.get("images")))
             if empty:                                          # the preload (load) and its unload (keep_alive 0)
+                if not self._manage_need("load"):              # (PLAN-serve-key-rights-145: an empty /api/chat is a
+                    return                                     #  preload or an unload - load-class, not a chat)
                 if ka == 0:
                     state = svc.unload()
                     if state == "busy":
@@ -10820,6 +10865,8 @@ def make_handler(svc: Service):
                     #  conversation above the level it may not be asked past; the answer carries the level it
                     #  was allowed, so the control shows the truth and can say why
                     cid = path[len("/api/conversations/"):-len("/priority")]
+                    if not self._manage_need("all"):   # (PLAN-serve-key-rights-145: a control-panel change)
+                        return
                     try:
                         req = json.loads(self._body() or b"{}")
                         ceiling, label = self._key_prio_cap()
@@ -10842,6 +10889,8 @@ def make_handler(svc: Service):
                 if path == "/api/thinking-budget":
                     body = self._body()
                     if not self._own_page("the thinking budget can be changed"):
+                        return
+                    if not self._manage_need("all"):    # (PLAN-serve-key-rights-145: a settings change)
                         return
                     try:
                         req = json.loads(body or b"{}")
@@ -10868,6 +10917,8 @@ def make_handler(svc: Service):
                     self._body()
                     if not self._own_page("the savings can be reset"):
                         return
+                    if not self._manage_need("all"):    # (PLAN-serve-key-rights-145: a settings change)
+                        return
                     if svc.savings is None:
                         self._err(errors.INVALID_REQUEST, "nothing is counted here")
                         return
@@ -10879,6 +10930,8 @@ def make_handler(svc: Service):
                     # the built-in ones}); every total is counted again with them - the app's own page only
                     body = self._body()
                     if not self._own_page("the prices can be changed"):
+                        return
+                    if not self._manage_need("all"):    # (PLAN-serve-key-rights-145: a settings change)
                         return
                     try:
                         req = json.loads(body or b"{}")
@@ -10899,6 +10952,8 @@ def make_handler(svc: Service):
                     # the app's own page only
                     body = self._body()
                     if not self._own_page("live prices can be turned on"):
+                        return
+                    if not self._manage_need("all"):    # (PLAN-serve-key-rights-145: a settings change)
                         return
                     try:
                         req = json.loads(body or b"{}")
@@ -11204,6 +11259,8 @@ def make_handler(svc: Service):
             body = self._body()
             if not self._own_page("the context size can be changed"):
                 return
+            if not self._manage_need("all"):        # (PLAN-serve-key-rights-145: a settings change)
+                return
             try:
                 req = json.loads(body or b"{}")
                 n = int(req.get("max_context")) if isinstance(req, dict) else 0
@@ -11221,6 +11278,8 @@ def make_handler(svc: Service):
             body = self._body()
             if not self._own_page("the port can be changed"):
                 return
+            if not self._manage_need("all"):        # (PLAN-serve-key-rights-145: a settings change)
+                return
             try:
                 req = json.loads(body or b"{}")
                 n = int(req.get("port")) if isinstance(req, dict) else 0
@@ -11234,6 +11293,8 @@ def make_handler(svc: Service):
             # It changes which clients the server answers, for everyone: only the app's own page
             body = self._body()
             if not self._own_page("the network settings can be changed"):
+                return
+            if not self._manage_need("all"):        # (PLAN-serve-key-rights-145: a settings change)
                 return
             try:
                 req = json.loads(body or b"{}")
@@ -11257,6 +11318,8 @@ def make_handler(svc: Service):
             body = self._body()
             if not self._own_page("models can be changed"):
                 return
+            if not self._manage_need("load" if what == "switch" else "all"):   # (PLAN-serve-key-rights-145:
+                return                                    #  switch is load-class; delete/leftovers/settings are all)
             try:
                 req = json.loads(body or b"{}")
                 if not isinstance(req, dict):
@@ -11287,6 +11350,8 @@ def make_handler(svc: Service):
             body = self._body()
             if not self._own_page("Turbo can be switched"):
                 return
+            if not self._manage_need("all"):        # (PLAN-serve-key-rights-145: a settings change)
+                return
             try:
                 req = json.loads(body or b"{}")
                 if not isinstance(req, dict) or not isinstance(req.get("on"), bool):
@@ -11308,6 +11373,8 @@ def make_handler(svc: Service):
             body = self._body()
             if not self._own_page("Turbo's options can be changed"):
                 return
+            if not self._manage_need("all"):        # (PLAN-serve-key-rights-145: a settings change)
+                return
             try:
                 req = json.loads(body or b"{}")
                 if not isinstance(req, dict) or "turbo" not in req:
@@ -11326,6 +11393,8 @@ def make_handler(svc: Service):
             self._body()
             if not self._own_page("an update can be started"):
                 return
+            if not self._manage_need("all"):        # (PLAN-serve-key-rights-145: a settings change)
+                return
             try:
                 state = svc.updater.start(svc)
             except ValueError as e:
@@ -11337,6 +11406,8 @@ def make_handler(svc: Service):
             # They change what every client gets, so only the app's own page may set them
             body = self._body()
             if not self._own_page("settings can be changed"):
+                return
+            if not self._manage_need("all"):        # (PLAN-serve-key-rights-145: a settings change)
                 return
             try:
                 req = json.loads(body or b"{}")
@@ -13842,9 +13913,16 @@ def main() -> int:
               flush=True)
     svc.api_key = api_key
     try:
-        key_entries(api_key)          # (1.2.5: validate the key objects now - a bad priority is a clear startup error)
-    except ValueError as e:
+        entries = key_entries(api_key)   # (1.2.5: validate the key objects now - a bad priority/manage is a clear
+    except ValueError as e:              #  startup error; PLAN-serve-key-rights-145: the same for a bad "manage")
         raise SystemExit(f"[saguaro] config: {e}")
+    for n, ent in enumerate(entries, 1):     # (PLAN-serve-key-rights-145: one warning line per key with no
+        if ent.get("manage") is None:        #  "manage" field - it keeps today's rights, and may delete models;
+            nm = ent.get("name")             #  named by its name or place, never the key)
+            place = f"api_key entry {n}" + (f" ({nm!r})" if nm else "")
+            print(f'[saguaro] warning: {place} has no "manage" right: it may load, unload, switch, download and '
+                  f'delete models and change settings (set "manage": "none", "load" or "all" to restrict it)',
+                  flush=True)
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:

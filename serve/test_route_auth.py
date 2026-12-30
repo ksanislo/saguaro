@@ -33,7 +33,7 @@ from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# The route table: (method, path, requirement, body, status_with_key, run_without_key).
+# The route table: (method, path, requirement, body, status_with_key, run_without_key, right).
 #   requirement: "key" - the API key's door (401 without one while a key is set);
 #                "open" - no key: answered to anyone.
 #   body: the JSON body for POST/DELETE (None for GET/OPTIONS).
@@ -43,86 +43,93 @@ ROOT = Path(__file__).resolve().parents[1]
 #   run_without_key: False where the request must not run on the no-key server (it would start a
 #       pull, reach the network, or run a full answer's pipeline twice over) - on that server the
 #       rule walked is "no route answers 401".
-# The rows mirror serve/server.py's do_GET / do_POST / do_DELETE / do_OPTIONS blocks (and the API
+#   right (PLAN-serve-key-rights-145 part 1): the key's "manage" level a route needs - "none" (a
+#       read, a chat, or a request's own lifecycle: any valid key, even "manage": "none"), "load"
+#       (load, unload, switch), or "all" (download, delete, settings too).  None for an open route
+#       (no key, so no manage right).  Every keyed route declares one; test_every_keyed_route_has_a
+#       _right and test_the_table_covers_the_server_routes keep the table complete, so a new managing
+#       route without a row - or a row without a right - fails.
+# The rows mirror serve/server.py's do_GET / do_POST / do_DELETE blocks (and the API
 # table of docs/USING.md, which tools/test_api_doc.py matches against the code).
 KEY = "route-table-key"
 ROUTES = (
     # ---- GET -----------------------------------------------------------------------------
-    ("GET", "/", "open", None, 200, True),
-    ("GET", "/health", "open", None, 200, True),
-    ("GET", "/fonts/outfit-latin-wght.woff2", "open", None, 200, True),
-    ("GET", "/web", "open", None, None, True),                 # a 302 up to the page (urllib follows it)
-    ("GET", "/web/app.css", "open", None, 200, True),
-    ("OPTIONS", "/v1/chat/completions", "open", None, 403, True),   # the CORS preflight: no key; 403 with no cors_origins
-    ("GET", "/models/sse", "key", None, None, False),          # an SSE stream: the keyless 401 only
-    ("GET", "/api/tags", "key", None, None, True),             # a listing of this folder's configs
-    ("GET", "/api/ps", "key", None, 200, True),
-    ("GET", "/api/version", "key", None, 200, True),
-    ("GET", "/api/catalog", "key", None, None, False),        # it reads the PC's cards: the keyless 401 only
-    ("GET", "/api/pull/status", "key", None, 200, True),
-    ("GET", "/v1/responses/no-such-response", "key", None, 404, True),
-    ("GET", "/metrics", "key", None, 200, True),
-    ("GET", "/metrics/turns", "key", None, 200, True),
-    ("GET", "/metrics/prometheus", "key", None, 200, True),
-    ("GET", "/settings", "key", None, 200, True),
-    ("GET", "/mcp", "key", None, 200, True),
-    ("GET", "/api/context", "key", None, 200, True),
-    ("GET", "/api/thinking-budget", "key", None, 200, True),
-    ("GET", "/api/port", "key", None, 200, True),
-    ("GET", "/api/network", "key", None, 200, True),
-    ("GET", "/api/turbo", "key", None, 200, True),
-    ("GET", "/api/turbo/options", "key", None, 200, True),
-    ("GET", "/api/models", "key", None, None, True),           # a listing of this folder's configs
-    ("GET", "/api/savings", "key", None, 200, True),
-    ("GET", "/api/update", "key", None, None, False),          # the network (GitHub): the keyless 401 only
-    ("GET", "/api/report", "key", None, 200, True),
-    ("GET", "/status", "key", None, 200, True),
-    ("GET", "/v1/models", "key", None, 200, True),
-    ("GET", "/models", "key", None, 200, True),
-    ("GET", "/props", "key", None, 200, True),
-    ("GET", "/slots", "key", None, 200, True),
-    ("GET", "/v1/status", "key", None, 200, True),
-    ("GET", "/v1/strata/stream", "key", None, 404, True),      # no ?id=: no such answer
+    ("GET", "/", "open", None, 200, True, None),
+    ("GET", "/health", "open", None, 200, True, None),
+    ("GET", "/fonts/outfit-latin-wght.woff2", "open", None, 200, True, None),
+    ("GET", "/web", "open", None, None, True, None),                 # a 302 up to the page (urllib follows it)
+    ("GET", "/web/app.css", "open", None, 200, True, None),
+    ("OPTIONS", "/v1/chat/completions", "open", None, 403, True, None),   # the CORS preflight: no key; 403 with no cors_origins
+    ("GET", "/models/sse", "key", None, None, False, "none"),         # an SSE stream: the keyless 401 only
+    ("GET", "/api/tags", "key", None, None, True, "none"),            # a listing of this folder's configs
+    ("GET", "/api/ps", "key", None, 200, True, "none"),
+    ("GET", "/api/version", "key", None, 200, True, "none"),
+    ("GET", "/api/catalog", "key", None, None, False, "none"),        # it reads the PC's cards: the keyless 401 only
+    ("GET", "/api/pull/status", "key", None, 200, True, "none"),
+    ("GET", "/v1/responses/no-such-response", "key", None, 404, True, "none"),
+    ("GET", "/metrics", "key", None, 200, True, "none"),
+    ("GET", "/metrics/turns", "key", None, 200, True, "none"),
+    ("GET", "/metrics/prometheus", "key", None, 200, True, "none"),
+    ("GET", "/settings", "key", None, 200, True, "none"),             # the read of the settings (the POST sets them)
+    ("GET", "/mcp", "key", None, 200, True, "none"),
+    ("GET", "/api/context", "key", None, 200, True, "none"),
+    ("GET", "/api/thinking-budget", "key", None, 200, True, "none"),
+    ("GET", "/api/port", "key", None, 200, True, "none"),
+    ("GET", "/api/network", "key", None, 200, True, "none"),
+    ("GET", "/api/turbo", "key", None, 200, True, "none"),
+    ("GET", "/api/turbo/options", "key", None, 200, True, "none"),
+    ("GET", "/api/quality", "key", None, 200, True, "none"),          # the Speed and accuracy page: read-only
+    ("GET", "/api/models", "key", None, None, True, "none"),          # a listing of this folder's configs
+    ("GET", "/api/savings", "key", None, 200, True, "none"),
+    ("GET", "/api/update", "key", None, None, False, "none"),         # the network (GitHub): the keyless 401 only
+    ("GET", "/api/report", "key", None, 200, True, "none"),
+    ("GET", "/status", "key", None, 200, True, "none"),
+    ("GET", "/v1/models", "key", None, 200, True, "none"),
+    ("GET", "/models", "key", None, 200, True, "none"),
+    ("GET", "/props", "key", None, 200, True, "none"),
+    ("GET", "/slots", "key", None, 200, True, "none"),
+    ("GET", "/v1/status", "key", None, 200, True, "none"),
+    ("GET", "/v1/strata/stream", "key", None, 404, True, "none"),     # no ?id=: no such answer
     # ---- POST (the door: the key, then no foreign Origin) ----------------------------------
-    ("POST", "/models/load", "key", {}, 200, True),            # the mock engine: "loaded"
-    ("POST", "/models/unload", "key", {}, 400, True),          # the mock engine cannot unload
-    ("POST", "/v1/responses/no-such-response/cancel", "key", {}, 404, True),
-    ("POST", "/api/show", "key", {"model": "no-such-model-xyz"}, 404, True),
-    ("POST", "/api/pull", "key", {"model": "no-such-model-xyz"}, None, False),   # it would pull: the keyless 401 only
-    ("POST", "/api/pull/cancel", "key", {}, 200, True),        # nothing running: cancelled false
-    ("POST", "/api/delete", "key", {"model": "no-such-model-xyz"}, 404, True),
-    ("POST", "/api/chat", "key", {"model": "x", "messages": []}, None, False),   # the NDJSON stream: keyless 401 only
-    ("POST", "/api/generate", "key", {"model": "x", "prompt": ""}, None, False),
-    ("POST", "/settings", "key", {"defaults": {}}, None, False),   # it sets the shared defaults: keyless 401 only
-    ("POST", "/v1/strata/cancel", "key", {"id": ""}, 200, True),
-    ("POST", "/v1/cache/clear", "key", {}, 501, True),         # off without SAGUARO_CACHE_CLEAR_API=1
-    ("POST", "/slots/auto?action=save", "key", {}, 501, True), # off without --slot-save-path
-    ("POST", "/api/context", "key", {}, 400, True),            # no max_context: the 400 before any reload
-    ("POST", "/api/conversations/no-such-conv/priority", "key", {"priority": "high"}, 404, True),
-    ("POST", "/api/port", "key", {}, 400, True),               # no port: the 400 before any move
-    ("POST", "/api/network", "key", {}, 400, True),            # neither allow nor priority_idle_s
-    ("POST", "/api/thinking-budget", "key", {}, 400, True),    # no budget
-    ("POST", "/api/update", "key", {}, None, False),           # the network: the keyless 401 only
-    ("POST", "/api/turbo", "key", {"on": True}, None, False),  # it flips the button: keyless 401 only
-    ("POST", "/api/turbo/options", "key", {}, None, False),    # it sets the live Turbo: keyless 401 only
-    ("POST", "/api/models/settings", "key", {}, None, False),  # a config rewrite: keyless 401 only
-    ("POST", "/api/models/switch", "key", {}, None, False),
-    ("POST", "/api/models/delete", "key", {}, None, False),
-    ("POST", "/api/models/leftovers", "key", {}, None, False),
-    ("POST", "/api/savings/reset", "key", {}, 400, True),      # nothing is counted here
-    ("POST", "/api/savings/prices", "key", {}, 400, True),
-    ("POST", "/api/savings/live", "key", {}, 400, True),
-    ("POST", "/api/tokens", "key", {"messages": [{"role": "user", "content": "hi"}]}, 200, True),
-    ("POST", "/tokenize", "key", {"content": "hi"}, 200, True),
-    ("POST", "/detokenize", "key", {"tokens": [1, 2]}, 200, True),
+    ("POST", "/models/load", "key", {}, 200, True, "load"),           # the mock engine: "loaded"
+    ("POST", "/models/unload", "key", {}, 400, True, "load"),         # the mock engine cannot unload
+    ("POST", "/v1/responses/no-such-response/cancel", "key", {}, 404, True, "none"),
+    ("POST", "/api/show", "key", {"model": "no-such-model-xyz"}, 404, True, "none"),
+    ("POST", "/api/pull", "key", {"model": "no-such-model-xyz"}, None, False, "all"),   # it would pull: the keyless 401 only
+    ("POST", "/api/pull/cancel", "key", {}, 200, True, "all"),        # nothing running: cancelled false
+    ("POST", "/api/delete", "key", {"model": "no-such-model-xyz"}, 404, True, "all"),
+    ("POST", "/api/chat", "key", {"model": "x", "messages": []}, None, False, "none"),   # the NDJSON stream: keyless 401 only
+    ("POST", "/api/generate", "key", {"model": "x", "prompt": ""}, None, False, "none"),
+    ("POST", "/settings", "key", {"defaults": {}}, None, False, "all"),   # it sets the shared defaults: keyless 401 only
+    ("POST", "/v1/strata/cancel", "key", {"id": ""}, 200, True, "none"),
+    ("POST", "/v1/cache/clear", "key", {}, 501, True, "none"),         # off without SAGUARO_CACHE_CLEAR_API=1
+    ("POST", "/slots/auto?action=save", "key", {}, 501, True, "none"), # off without --slot-save-path
+    ("POST", "/api/context", "key", {}, 400, True, "all"),            # no max_context: the 400 before any reload
+    ("POST", "/api/conversations/no-such-conv/priority", "key", {"priority": "high"}, 404, True, "all"),
+    ("POST", "/api/port", "key", {}, 400, True, "all"),               # no port: the 400 before any move
+    ("POST", "/api/network", "key", {}, 400, True, "all"),            # neither allow nor priority_idle_s
+    ("POST", "/api/thinking-budget", "key", {}, 400, True, "all"),    # no budget
+    ("POST", "/api/update", "key", {}, None, False, "all"),           # the network: the keyless 401 only
+    ("POST", "/api/turbo", "key", {"on": True}, None, False, "all"),  # it flips the button: keyless 401 only
+    ("POST", "/api/turbo/options", "key", {}, None, False, "all"),    # it sets the live Turbo: keyless 401 only
+    ("POST", "/api/models/settings", "key", {}, None, False, "all"),  # a config rewrite: keyless 401 only
+    ("POST", "/api/models/switch", "key", {}, None, False, "load"),
+    ("POST", "/api/models/delete", "key", {}, None, False, "all"),
+    ("POST", "/api/models/leftovers", "key", {}, None, False, "all"),
+    ("POST", "/api/savings/reset", "key", {}, 400, True, "all"),      # nothing is counted here
+    ("POST", "/api/savings/prices", "key", {}, 400, True, "all"),
+    ("POST", "/api/savings/live", "key", {}, 400, True, "all"),
+    ("POST", "/api/tokens", "key", {"messages": [{"role": "user", "content": "hi"}]}, 200, True, "none"),
+    ("POST", "/tokenize", "key", {"content": "hi"}, 200, True, "none"),
+    ("POST", "/detokenize", "key", {"tokens": [1, 2]}, 200, True, "none"),
     ("POST", "/v1/chat/completions", "key", {"messages": [{"role": "user", "content": "hi"}], "stream": False},
-     200, True),
-    ("POST", "/v1/responses", "key", {"model": "x", "input": "hi"}, None, False),   # the full pipeline: keyless 401 only
-    ("POST", "/v1/messages", "key", {"model": "x", "messages": []}, None, False),
+     200, True, "none"),
+    ("POST", "/v1/responses", "key", {"model": "x", "input": "hi"}, None, False, "none"),   # the full pipeline: keyless 401 only
+    ("POST", "/v1/messages", "key", {"model": "x", "messages": []}, None, False, "none"),
     # ---- DELETE (the door: no foreign Origin first, then the key) --------------------------
-    ("DELETE", "/v1/responses/no-such-response", "key", {}, 404, True),
-    ("DELETE", "/api/delete", "key", {"model": "no-such-model-xyz"}, 404, True),
-    ("DELETE", "/no-such-route", "key", {}, 404, True),        # the door, then the 404
+    ("DELETE", "/v1/responses/no-such-response", "key", {}, 404, True, "none"),
+    ("DELETE", "/api/delete", "key", {"model": "no-such-model-xyz"}, 404, True, "all"),
+    ("DELETE", "/no-such-route", "key", {}, 404, True, "none"),       # the door, then the 404
 )
 
 
@@ -182,7 +189,7 @@ class RouteAuthWithKeySet(_ServerCase):
     api_key = KEY
 
     def test_every_keyed_route_refuses_a_keyless_request(self):
-        for method, path, requirement, body, _with_key, _without in ROUTES:
+        for method, path, requirement, body, _with_key, _without, _right in ROUTES:
             if requirement != "key":
                 continue
             status, err = self.request(method, path, body)
@@ -191,7 +198,7 @@ class RouteAuthWithKeySet(_ServerCase):
             self.assertEqual(err["error"]["saguaro_code"], "ERR-3", f"{method} {path}: {err}")
 
     def test_every_open_route_answers_without_a_key(self):
-        for method, path, requirement, body, with_key, _without in ROUTES:
+        for method, path, requirement, body, with_key, _without, _right in ROUTES:
             if requirement != "open":
                 continue
             status, _err = self.request(method, path, body)
@@ -211,7 +218,7 @@ class RouteAuthWithKeySet(_ServerCase):
         self.assertEqual(status, 401)
 
     def test_the_keyed_routes_pass_with_the_key(self):
-        for method, path, requirement, body, with_key, _without in ROUTES:
+        for method, path, requirement, body, with_key, _without, _right in ROUTES:
             if requirement != "key" or with_key is None:
                 continue
             status, _err = self.request(method, path, body, key=KEY)
@@ -246,7 +253,7 @@ class RouteAuthNoKeySet(_ServerCase):
     api_key = ""
 
     def test_no_route_answers_401_without_a_key_set(self):
-        for method, path, _requirement, body, _with_key, without in ROUTES:
+        for method, path, _requirement, body, _with_key, without, _right in ROUTES:
             if not without:
                 continue
             status, _err = self.request(method, path, body)
@@ -257,6 +264,137 @@ class RouteAuthNoKeySet(_ServerCase):
         # client here gets past the gate (a name nothing matches: the 404, not a refusal)
         status, _err = self.request("POST", "/api/delete", {"model": "no-such-model-xyz"})
         self.assertEqual(status, 404)
+
+
+# -------------------------------------------------------------------------------------------- PLAN-serve-key-rights-145
+# The concrete example paths the table uses -> the canonical templates tools/test_api_doc.py's
+# extract_routes() reports for the same routes (the parameterised ones).  A new parameterised route
+# family needs an entry here and a PREFIX_ROUTES entry in tools/test_api_doc.py - the same maintenance
+# the docs map already asks for.
+_CANON = {
+    "/v1/responses/no-such-response": "/v1/responses/{id}",
+    "/v1/responses/no-such-response/cancel": "/v1/responses/{id}/cancel",
+    "/api/conversations/no-such-conv/priority": "/api/conversations/{id}/priority",
+    "/slots/auto": "/slots/{id}",
+    "/fonts/outfit-latin-wght.woff2": "/fonts/{name}",
+    "/web/app.css": "/web/{name}",
+}
+
+# the loading handler's own routes (serve/server.py's LoadingHandler): while a model loads they answer
+# 503-loading, and the running handler's table does not walk them - so they need no right here.
+_LOADING_ONLY = {("POST", "/api/last-good/start"), ("POST", "/api/load-again")}
+
+
+def _canon(path):
+    p = path.split("?")[0].rstrip("/") or "/"
+    return _CANON.get(p, p)
+
+
+class RouteRightsTable(unittest.TestCase):
+    """The table's completeness (PLAN-serve-key-rights-145 part 1): every keyed route declares the manage
+    right it needs, and every route serve/server.py answers has a row - so a new managing route without one
+    (or a row without a right) fails here."""
+
+    def test_every_keyed_route_has_a_right(self):
+        for method, path, requirement, _body, _wk, _wout, right in ROUTES:
+            if requirement == "key":
+                self.assertIn(right, ("none", "load", "all"), f"{method} {path}: a keyed route needs a right")
+            else:
+                self.assertIsNone(right, f"{method} {path}: an open route has no manage right")
+
+    def test_the_table_covers_the_server_routes(self):
+        from tools.test_api_doc import extract_routes       # (the same extraction the docs check uses)
+        routes, unmapped = extract_routes()
+        self.assertFalse(unmapped, f"unmapped route families (add a PREFIX_ROUTES entry): {unmapped}")
+        table = {(m, _canon(p)) for m, p, _req, _b, _wk, _wout, _right in ROUTES}
+        missing = [(m, p) for m, p, _n in routes if (m, p) not in table and (m, p) not in _LOADING_ONLY]
+        self.assertFalse(
+            missing,
+            "routes serve/server.py answers with no row in this table (add one with its manage right): "
+            + "; ".join(f"{m} {p}" for m, p in sorted(missing)))
+
+
+class KeyManageParsing(unittest.TestCase):
+    """key_entries' "manage" parsing (PLAN-serve-key-rights-145 part 1)."""
+
+    def test_the_three_levels_parse_and_a_plain_entry_has_none(self):
+        from serve.server import key_entries
+        entries = key_entries([{"key": "a", "manage": "none"}, {"key": "b", "manage": "load"},
+                               {"key": "c", "manage": "all"}, {"key": "d"}])
+        self.assertEqual([e["manage"] for e in entries], ["none", "load", "all", None])
+
+    def test_a_bad_manage_is_a_value_error_naming_the_entry_not_the_key(self):
+        from serve.server import key_entries
+        with self.assertRaises(ValueError) as cm:
+            key_entries([{"key": "secret-key-value", "manage": "sometimes"}])
+        msg = str(cm.exception)
+        self.assertIn("api_key entry 1", msg)               # its place in the list
+        self.assertNotIn("secret-key-value", msg)           # never the key
+
+
+class ManageRights(_ServerCase):
+    """The manage rights on the wire (PLAN-serve-key-rights-145 part 1): a key's "manage" level gates the
+    managing routes - "none" reads and chats but may not manage, "load" may load/unload/switch but not
+    download/delete/settings, "all" may do everything, and a key with no "manage" field keeps today's
+    rights.  The mock engine answers on 127.0.0.1, port 0; no network, no card."""
+
+    api_key = [
+        {"key": "k-none", "manage": "none", "name": "reader"},
+        {"key": "k-load", "manage": "load", "name": "loader"},
+        {"key": "k-all", "manage": "all", "name": "admin"},
+        {"key": "k-plain"},                                   # no "manage": today's rights
+    ]
+
+    # (method, path, body) - managing routes a "none"/"load" key is refused on before any side effect or
+    # network call, so the refusal is all the test exercises.
+    MANAGING = (
+        ("POST", "/models/load", {}),
+        ("POST", "/models/unload", {}),
+        ("POST", "/settings", {"defaults": {}}),
+        ("POST", "/api/context", {}),
+        ("POST", "/api/turbo", {"on": True}),
+        ("POST", "/api/pull", {"model": "no-such-model-xyz"}),
+        ("POST", "/api/delete", {"model": "no-such-model-xyz"}),
+        ("DELETE", "/api/delete", {"model": "no-such-model-xyz"}),
+    )
+    NEED = {("POST", "/models/load"): "load", ("POST", "/models/unload"): "load",
+            ("POST", "/settings"): "all", ("POST", "/api/context"): "all", ("POST", "/api/turbo"): "all",
+            ("POST", "/api/pull"): "all", ("POST", "/api/delete"): "all", ("DELETE", "/api/delete"): "all"}
+    # the subset an "all"/plain key may reach without restarting the engine or touching the network
+    ALL_SAFE = (("POST", "/models/load", {}), ("POST", "/models/unload", {}),
+                ("POST", "/settings", {"defaults": {}}), ("POST", "/api/context", {}),
+                ("POST", "/api/delete", {"model": "no-such-model-xyz"}))
+
+    def test_a_none_key_is_refused_every_managing_route(self):
+        for method, path, body in self.MANAGING:
+            status, err = self.request(method, path, body, key="k-none")
+            self.assertEqual(status, 403, f"{method} {path} with a none key: {status} {err}")
+            self.assertEqual(err["error"]["type"], "permission_error", f"{method} {path}: {err}")
+            self.assertEqual(err["error"]["saguaro_code"], "ERR-4", f"{method} {path}: {err}")
+
+    def test_a_load_key_may_load_but_not_manage(self):
+        for method, path, body in self.MANAGING:
+            status, _err = self.request(method, path, body, key="k-load")
+            if self.NEED[(method, path)] == "load":
+                self.assertNotEqual(status, 403, f"{method} {path} with a load key should pass the gate: {status}")
+            else:
+                self.assertEqual(status, 403, f"{method} {path} needs all, a load key: {status}")
+
+    def test_an_all_key_and_a_plain_key_may_manage(self):
+        for key in ("k-all", "k-plain"):
+            for method, path, body in self.ALL_SAFE:
+                status, _err = self.request(method, path, body, key=key)
+                self.assertNotEqual(status, 403, f"{method} {path} with {key}: {status}")
+
+    def test_a_none_key_still_reads_and_chats(self):
+        for method, path, body, want in (
+                ("GET", "/v1/models", None, 200), ("GET", "/metrics", None, 200),
+                ("GET", "/status", None, 200), ("GET", "/slots", None, 200),
+                ("POST", "/tokenize", {"content": "hi"}, 200),
+                ("POST", "/v1/chat/completions",
+                 {"messages": [{"role": "user", "content": "hi"}], "stream": False}, 200)):
+            status, _err = self.request(method, path, body, key="k-none")
+            self.assertEqual(status, want, f"{method} {path} with a none key: {status} {_err}")
 
 
 if __name__ == "__main__":
