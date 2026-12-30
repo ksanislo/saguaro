@@ -2236,9 +2236,10 @@ int main() {
       set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     endif()
     add_executable(saguaro-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_lane_sources})
-    target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/ds4 src/mm3 third_party/ggml)
+    target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/ds4 src/mm3 third_party/ggml
+                          ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}
-                          Threads::Threads maya_spec strata_fmt)
+                          Threads::Threads maya_spec strata_fmt saguaro_experts_s3fifo)
     target_compile_definitions(saguaro-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
     # (--drafting auto's remembered choice is this build's: maya-ds4's maya_build_id.h, written at every build)
     if(TARGET maya_build_id)
