@@ -8,8 +8,9 @@ to_host() gives the model-host config that serve/model_host.py starts, from the 
 from: every engine option the config makes is either the host's (a key of the model-host config), the engine's
 own (an environment variable the DS4 engine reads wherever it runs), the host's own way (a note beside it), or
 refused by name - never dropped in silence.  The DeepSeek family's host side is models/ds4 over src/ds4's engine
-(docs/design/DS4-ON-HOST.md, units 1b, 6 and 7 done): one card - tensor parallel, several cards and ERNIE's MLA
-caches are refused by name until their units land; the drafters are done (ds4-joined item 4: --dspark is
+(docs/design/DS4-ON-HOST.md, units 1b, 5's layer split, 6 and 7 done): several cards run a layer split
+(ds4-layer-split-145: the host's plan cuts the family's per-layer costs over the named cards, --devices names
+them) - tensor parallel and ERNIE's MLA caches are refused by name until their units land; the drafters are done (ds4-joined item 4: --dspark is
 translated, not refused), the pictures are done (ds4-pictures-144 unit 6: the pack's own vision tower behind the
 host's seat, --vision translated, not refused) and the experts' RAM/SSD store is (ds4-tiers-145 step 1:
 --mmap-experts / --ssd-cache / --ssd-policy are family settings, translated with the engine's own meaning).
@@ -94,8 +95,8 @@ IGNORED_ENV = frozenset({"SAGUARO_DS4_SLOT_DIR", "SAGUARO_DS4_SLOT_KEEP", "SAGUA
 
 
 class Ds4Port(host_port.Port):
-    """DeepSeek's reading of the shared shape (host_port.Port): one card (the host's DeepSeek runs on one until
-    its several-cards unit), its drafters and its pictures (translated), no ERNIE."""
+    """DeepSeek's reading of the shared shape (host_port.Port): its cards run a layer split (ds4-layer-split-145),
+    its drafters and its pictures (translated), no tensor parallel, no ERNIE."""
 
     def translate(self, cfg: dict, opts: dict, env: dict, var, way: list) -> tuple[dict, list]:
         inst = cfg.get("installer") or {}
@@ -116,7 +117,8 @@ class Ds4Port(host_port.Port):
         tp = self.take(opts, "--tp")
         if tp is not None:
             if str(tp) == "1":
-                way.append("--tp 1: the model host runs DeepSeek on one card")
+                way.append("--tp 1: the model host runs DeepSeek without tensor parallelism - the named cards run "
+                           "a layer split (ds4-layer-split-145)")
             else:
                 self.refuse(f"--tp {tp} is not served by the model host: tensor parallelism is a later unit "
                             f"(ds4: bind() refuses tp > 1)")
@@ -142,8 +144,8 @@ class Ds4Port(host_port.Port):
             way.append(f"--ssd-policy {sp}: the family's setting - which expert of the RAM store gives way "
                        f"(lru: the least recently asked for, lfu: the lowest heat), as the engine's flag took it")
         updates = self.base(cfg, opts, way)
-        if len(updates["devices"]) > 1:
-            self.refuse("the model host runs DeepSeek on one card yet; several cards are a later unit")
+        # (ds4-layer-split-145 step 4: several cards are a layer split now, not a refusal - base() names them as
+        # the host's devices and the family's describe_host cuts the split over them through exec's cost rule.)
         # (ds4-joined-144 item 4: drafting - the host does it, so it is translated, not refused.  The old program's
         # --dspark has three values (src/ds4/ds4_main.cpp:5406-5411): none (o.dspark false - not even loaded), off
         # (loaded, spec off - nothing drafts it), on (loaded and drafting).  The host loads its drafter with the

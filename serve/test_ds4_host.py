@@ -99,14 +99,16 @@ class Ds4HostTranslation(WithFolder):
                      "--expert-profile", "--tp 1"):
             self.assertIn(flag, notes, flag)
 
-    def test_tensor_parallel_and_several_cards_are_refused_by_name(self):
+    def test_tensor_parallel_is_refused_but_several_cards_split(self):
         with self.assertRaises(ValueError) as cm:
             self.convert(config(self), ARGS[:5] + ["--tp", "2"] + ARGS[7:])
         self.assertIn("--tp", str(cm.exception))
-        cfg = config(self, gpu=[0, 1])
-        with self.assertRaises(ValueError) as cm:
-            self.convert(cfg)
-        self.assertIn("one card", str(cm.exception))
+        # (ds4-layer-split-145 step 4: several cards are a layer split now, not a refusal - the host's plan cuts
+        #  the family's per-layer costs over the named cards, and --devices names them to the host)
+        out = self.convert(config(self, gpu=[0, 1]))
+        self.assertEqual(out["devices"], [0, 1])
+        line = model_host.host_args(out)
+        self.assertEqual(line[line.index("--devices") + 1], "0,1")
 
     def test_ernie_is_refused_by_name(self):
         cfg = config(self, installer={"family": "deepseek", "ds4_quant": "ernie-s"})

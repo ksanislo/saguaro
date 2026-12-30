@@ -258,6 +258,49 @@ int main() {
         check(conv_bytes(ledger.table(), sm::Owner::kv, 2, 0) == 0, "B's row stays empty");
     }
 
+    // ---- (ds4-layer-split-145 step 4) the layer split's two cards: a chat that grows on one card while the
+    // other has room - the grow takes the first card's free granules, the second's stand untouched.  Two
+    // 64 MiB cards, the fake's 2 MiB granule (32 granules a card).
+    {
+        gf::Config two;
+        two.vram_bytes = 64 * M;
+        two.device_count = 2;
+        gf::configure(two);
+        sm::Ledger ledger(*real);
+        sm::ConvArena pool;
+        check(pool.init({0, 1}, 2, real.get(), &ledger), "init: two cards, two conversation slots");
+        check(pool.fill(0, 8 * M) && pool.fill(1, 8 * M), "fill: 4 granules a card");
+        // a chat whose buffer is on card 0 grows whole out of card 0's free list; card 1's granules stand as room
+        uint8_t* a = pool.add(0, 0, 4096, 1, 2048);
+        check(a != nullptr, "the chat reserves on card 0");
+        size_t added = 0;
+        check(pool.grow(0, 2048, added) && added == 8 * M, "the chat grows whole on card 0");
+        check(pool.idle[0].empty(), "card 0's free list is the chat's");
+        check(pool.idle[1].size() == 4, "card 1's room stands untouched");
+        check(conv_bytes(ledger.table(), sm::Owner::kv, 1, 0) == 8 * M, "the chat's row holds its 8 MiB on card 0");
+        check(pool.audit().empty(), "the books agree across the two cards");
+    }
+
+    // ---- (ds4-layer-split-145 step 4) the give-way on one card of the layer split: card 1 gives way some of
+    // its free granules to the driver (DS4_HOST_GIVE_WAY's give_out / refill), card 0's free list stands.  The
+    // same two 64 MiB cards, no conversation holding either card's granules.
+    {
+        gf::Config two;
+        two.vram_bytes = 64 * M;
+        two.device_count = 2;
+        gf::configure(two);
+        sm::ConvArena pool;
+        check(pool.init({0, 1}, 2, real.get()), "init: two cards");
+        check(pool.fill(0, 8 * M) && pool.fill(1, 8 * M), "fill: 4 granules a card");
+        check(pool.give_out(1, 2) == 2, "card 1 gives 2 granules to the driver");
+        check(pool.out[1] == 2 && pool.out[0] == 0, "the give is card 1's alone");
+        check(pool.idle[1].size() == 2 && pool.idle[0].size() == 4, "card 1's free list is 2, card 0's whole");
+        check(pool.audit().empty(), "the books agree with the give");
+        check(pool.refill(1, 2) == 2, "card 1 makes its 2 granules again");
+        check(pool.out[1] == 0 && pool.idle[1].size() == 4, "card 1's free list is whole again");
+        check(pool.audit().empty(), "the books agree after the refill");
+    }
+
     // ---- a full card (the plan's step 4's full card): the pool takes the card's every granule, the next is
     // refused, and the refusal leaves the books whole - the conversation then grows into the whole card.
     {
