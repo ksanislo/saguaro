@@ -4601,12 +4601,25 @@ int QfnEngine::load_sessions() {
         std::fprintf(stderr, "saguaro generate: SAGUARO_RANK_SHARE: the decode windows' draft depth follows the rank "
                              "weight (w(r) = 2^((r-5)/2)) while answers share the card; a slot never sits out past "
                              "8 steps\n");
-    if (batch_mtp && o.batch > 0)
+    if (batch_mtp && o.batch > 0) {
+        // selfcommit-default-145 (N1): name the two settings' values ACTUALLY in force - a hand value wins, and then
+        // it is not a default (the line's own "at most %d decode" already prints the MTP_MAX value in force).
+        std::string defaults_note;
+        if (stages.size() <= 1) {
+            const char* sc = std::getenv("SAGUARO_BATCH_SELF_COMMIT");
+            const char* mm = std::getenv("SAGUARO_PIPED_MTP_MAX");
+            const bool sc_hand = sc != nullptr && sc[0] != '\0';
+            const bool mm_hand = mm != nullptr && mm[0] != '\0';
+            if (!sc_hand && !mm_hand) defaults_note = " (defaults: selfcommit on, MTP_MAX 4)";
+            else if (!sc_hand) defaults_note = " (default: selfcommit on; SAGUARO_PIPED_MTP_MAX set by hand)";
+            else if (!mm_hand) defaults_note = std::string(" (default: MTP_MAX 4; selfcommit ") + (sc[0] == '0' ? "off" : "on") + " by hand)";
+            else defaults_note = std::string(" (selfcommit ") + (sc[0] == '0' ? "off" : "on") + ", SAGUARO_PIPED_MTP_MAX by hand)";
+        }
         std::fprintf(stderr, "saguaro generate: --batch-mtp: %d group%s of %d slots: up to %d drafts for a conversation alone, %d each "
                              "beside others (SAGUARO_PIPED_MTP_DRAFTS) while at most %d decode (SAGUARO_PIPED_MTP_MAX), windows of "
                              "up to %d rows%s\n", n_groups, n_groups == 1 ? "" : "s", o.batch / n_groups, plan_limits.mtp_alone,
-                     pm_drafts, piped_mtp_max, pm_group_rows,
-                     stages.size() <= 1 ? " (defaults: selfcommit on, MTP_MAX 4)" : "");
+                     pm_drafts, piped_mtp_max, pm_group_rows, defaults_note.c_str());
+    }
     if (fast_lane_max > 0)
         std::fprintf(stderr, "saguaro generate: SAGUARO_FAST_LANE: a read of at most %lld tokens goes through "
                              "its group's windows, %d rows a window (SAGUARO_FAST_LANE_MAX)\n", (long long) fast_lane_max,
