@@ -109,6 +109,19 @@ class LogprobsJudge(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(any("near tie" in x for x in lines), lines)
 
+    def test_a_close_call_after_agreeing_reads_passes_and_after_drifting_ones_fails(self):
+        def run(own, first, fork):   # 20 tokens both runs pick, at `own`; then the fork
+            same = [{"token": "a", "logprob": own, "top_logprobs": [{"token": "a", "logprob": own},
+                                                                    {"token": "b", "logprob": first}]}] * 20
+            return same + lp_run(*fork)
+        plain = resp(PLAIN, lp=run(-0.10, -2.35, (" some", " a", -0.856, -0.661)))     # (mortar 12-29's own fork)
+        near = resp(CUT, lp=run(-0.11, -2.30, (" a", " some", -0.907, -0.691)))
+        far = resp(CUT, lp=run(-0.70, -0.69, (" a", " some", -0.907, -0.691)))         # (a damaged cache: every token moved)
+        rc, lines, _ = V.judge_round(near, plain)
+        self.assertEqual(rc, V.TIE, lines)
+        rc, lines, _ = V.judge_round(far, plain)
+        self.assertEqual(rc, V.BIG_GAP, lines)
+
     def test_a_large_gap_fails_at_once(self):
         cut = resp(CUT, lp=lp_run("enormous", "massive", -0.14, -0.10))
         plain = resp(PLAIN, lp=lp_run("massive", "enormous", -4.0, -0.20))   # this run sees them far apart
