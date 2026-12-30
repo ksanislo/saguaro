@@ -196,9 +196,10 @@ target_include_directories(strata_metal_host PUBLIC ${SAGUARO_ROOT}/include ${SA
                            ${SAGUARO_GGML_DIR}/ggml/src/ggml-cpu)
 # P4 split's M1 (PLAN-p4-qfn-host-api step 1; the merge with qfn-mu8-one-cmake - metal/'s CMakeLists is gone, the
 # path rides here): src/config/options.hpp reaches saguaro_qfn/core/settings_file.hpp, whose JSON reader
-# (strata_fmt/sf_json.h) lives in the top tree's src/ - the same crossing strata_config's PUBLIC path carries on
-# the CUDA / HIP side - and the host list's config/options.cpp is compiled here, so the host archive takes the
-# path too
+# (strata_fmt/sf_json.h) lives in the top tree's src/ - the same crossing the strata target takes on the CUDA /
+# HIP side with its PRIVATE ../../src path (qfn-probes-145 deleted strata_config's PUBLIC block) - and this
+# archive's platform TUs include numa_placement.hpp, which carries options.hpp (config/options.cpp itself left
+# this list with strata_config at qfn-probes-145), so the host archive takes the path too
 target_include_directories(strata_metal_host PRIVATE "${SAGUARO_ROOT}/../../src")
 target_compile_definitions(strata_metal_host PUBLIC SAGUARO_NATIVE_EXPERTS=1)
 target_compile_options(strata_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)

@@ -959,14 +959,16 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # generate.cpp (include/saguaro_qfn/platform/pcie_probe.hpp + numa_placement.hpp).  Not CPU-only: the probe times real
   # host->device copies and the placement asks the card's NUMA node - so they ride strata_core's PUBLIC GPU runtime
   # link exactly like graph.cpp's host translation unit does, and the `#if defined(SAGUARO_USE_HIP)` lines stay
-  # verbatim (the definition rides the runtime target, as the comments beside strata_platform / strata_obs note).
+  # verbatim (the definition rides the runtime target, as the comment beside strata_platform notes).
   # MU-8 (the merge with qfn-mu8-one-cmake): the sources are the one list's SAGUARO_QFN_SRC_CORE
   # (cmake/qfn_host_sources.cmake), which carries the two platform seats since P4 split's M2.
   add_library(strata_core STATIC ${SAGUARO_QFN_SRC_CORE})
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # numa_placement.hpp carries strata/config/options.hpp, whose settings_file.hpp reads the top tree's JSON reader
-  # (strata_fmt/sf_json.h under src/) - the same crossing strata_config takes above, so the archive takes the path
-  # too (PUBLIC: the header is public, and the strata target's own copy of the path already covers generate.cpp).
+  # (strata_fmt/sf_json.h under src/) - the same crossing the strata target takes with its own PRIVATE ../../src
+  # path (the settings reader's crossing, at the strata target below; qfn-probes-145 deleted the strata_config
+  # block that used to take the path here), so the archive takes the path too (PUBLIC: the header is public, and
+  # the strata target's own copy of the path already covers generate.cpp).
   target_include_directories(strata_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
   # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
   target_compile_definitions(strata_core PUBLIC SAGUARO_HAVE_DFLASH2=1)
