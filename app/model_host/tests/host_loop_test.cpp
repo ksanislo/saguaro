@@ -46,6 +46,7 @@
 #include <unistd.h>   // the temp names' getpid; the draft-line case's stderr capture (pipe / dup2) is
                       // POSIX-only and guarded below - the Windows build does not compile the tests
 #include <csignal>    // kill: the stale-folder sweep's pid answer
+#include <fcntl.h>    // O_NONBLOCK: chat-restore-direct-145 step 5's D-060 line is read between steps
 #include <cctype>     // isdigit: the sweep's pid parse
 #define TEST_GETPID() ::getpid()
 #endif
@@ -1968,6 +1969,73 @@ void cases(bool device) {
         CHECK(r.store->stats().loads == 1);
         std::filesystem::remove_all(dir);
     }
+#if !defined(_WIN32)   // (chat-restore-direct-145 step 5's D-060 line is read from a pipe between steps -
+    // POSIX-only, as the draft-line case's capture; the Windows build does not compile the tests)
+    {   // chat-restore-direct-145 step 5 (D-060): a chat whose conversation never comes back - no room for
+        // its places, nothing left to give, no other answer running - is read again from its prompt instead
+        // of ending with an error: the save is a cache.  Its file stays; the new chat answers whole.
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                 ("host_loop_test-direct-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        std::vector<int32_t> next;
+        {
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.submit(0, p1, 8);
+            r.run();
+            next = cat(cat(p1, r.ev.s[0].toks), prompt_of(9, 4));
+            r.store->save_all();
+        }
+        {   // (the control, over the same folder: without the switch the row ends with the reason)
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.mem->alloc_budget = 0;   // (no room for the conversation's places - and for nothing else either)
+            r.submit(0, next, 10);
+            r.run();
+            CHECK(!r.ev.s[0].error.empty());
+            CHECK(r.loop->stats().memory_ends == 1);
+        }
+        {
+            Rig r(device, 1, 0, 4, 4, dir, 7, -1, toy::kContext, nullptr, 2048,
+                  [](conv::StoreConfig& sc, sched::HostConfig&) { sc.restore_direct = true; });
+            r.mem->alloc_budget = 0;
+            r.submit(0, next, 10);
+            // (the D-060 line is the signal: it is printed inside the step where the stuck clock ends the
+            //  wait - the room is found for a NEW chat right after it, never for the restore)
+            std::string text;
+            bool seen = false;
+            std::fflush(stderr);
+            int fds[2] = {-1, -1};
+            const int saved = dup(STDERR_FILENO);
+            if (pipe(fds) == 0 && saved >= 0) {
+                dup2(fds[1], STDERR_FILENO);
+                close(fds[1]);
+                fcntl(fds[0], F_SETFL, O_NONBLOCK);
+                for (int i = 0; i < 3000 && !seen && !r.loop->idle(); ++i) {
+                    r.loop->step();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    char buf[4096];
+                    ssize_t got;
+                    while ((got = ::read(fds[0], buf, sizeof(buf))) > 0) text.append(buf, (size_t) got);
+                    seen = text.find("the save is a cache") != std::string::npos;
+                }
+                std::fflush(stderr);
+                dup2(saved, STDERR_FILENO);
+            }
+            if (saved >= 0) close(saved);
+            if (fds[0] >= 0) close(fds[0]);
+            CHECK(seen);   // (the line said it: the chat is read again from its prompt)
+            r.mem->alloc_budget = -1;   // (room for a new chat - found after the re-read, never for the restore)
+            r.run();
+            CHECK(r.ev.s[0].error.empty());
+            CHECK(r.ev.s[0].reused == 0);   // (a new chat: the prompt is read from the start)
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
+            int files = 0;
+            for (const conv::Record* x : r.store->records())
+                if (x->tier == conv::Tier::file) ++files;
+            CHECK(files >= 1);   // (the save is a cache: its file stays)
+        }
+        std::filesystem::remove_all(dir);
+    }
+#endif
     {   // a device lost in a later turn: the chat's last save stays, and it comes back from it after the restart; a failed
         // read on a device that answers takes the save along, as ever
         for (const bool sticky : {false, true})
@@ -3158,6 +3226,55 @@ void window_points_case(bool device) {
         CHECK(r.ev.s[1].reused > 0 && r.ev.s[1].reused <= 225);
         std::filesystem::remove_all(dir);
     }
+}
+
+// (chat-restore-direct-145, review Finding 1) A WINDOWED conversation - a Tier::both part, the chat longer than
+// its window - comes back with the switch on.  take_places takes the windowed part's host tier with the places
+// and sets the split the read routes by (fill_piece: the cells below the split to the host region, the rest to
+// the card); without the split every cell is routed to the card, the read fails past its cells, and the next
+// ask drops the record - file and all (D-013) - so the chat is read from 0 instead.  The save is made with the
+// window running (the file image holds the whole chat either way); the control proves the save reads windowed
+// with the switch off, as window_points_case's filed chat does.
+void windowed_direct_case(bool device) {
+    g_seat = device ? "device seat, windowed direct restore" : "host seat, windowed direct restore";
+    const std::string dir = temp_dir("wdirect", device);
+    // (the chat (900) runs past the window: its cells part slides)
+    const auto window = [](conv::StoreConfig& sc, sched::HostConfig&) { sc.window_cells = 256; };
+    std::vector<int32_t> next;
+    {
+        Rig r(device, 1, 0, 4, 4, dir, 64, -1, toy::kContext, nullptr, 2048, window);
+        r.submit(0, prompt_of(1, 900), 8);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(prompt_of(1, 900), 8));
+        next = cat(cat(prompt_of(1, 900), r.ev.s[0].toks), prompt_of(9, 4));
+        r.store->save_all();
+    }
+    {   // (the control, over the same folder: the switch off comes back the parked way, windowed)
+        Rig r(device, 1, 0, 4, 4, dir, 64, -1, toy::kContext, nullptr, 2048, window);
+        r.submit(0, next, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
+        CHECK(r.ev.s[0].reused > 0);
+    }
+    {   // with it on: the same chat comes back straight into its windowed places - and its save is not lost
+        Rig r(device, 1, 0, 4, 4, dir, 64, -1, toy::kContext, nullptr, 2048, [](conv::StoreConfig& sc, sched::HostConfig&) {
+            sc.window_cells = 256;
+            sc.restore_direct = true;
+        });
+        r.submit(0, next, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
+        CHECK(r.ev.s[0].reused > 0);   // (the windowed state came back whole: nothing read from 0, nothing dropped)
+        CHECK(r.store->records().size() == 1);
+        std::error_code ec;
+        int files = 0;
+        for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+            if (e.path().extension() == ".sgcv") ++files;
+        CHECK(files == 1);   // (the save is the chat's: it was not refused and deleted)
+    }
+    std::filesystem::remove_all(dir);
 }
 
 // An answer ends beside another: the hook runs once, never while a chat opens or is read.
@@ -4901,6 +5018,8 @@ int main() {
     lone_points_case();
     window_points_case(false);
     window_points_case(true);
+    windowed_direct_case(false);
+    windowed_direct_case(true);
     thinking_stop_cases(false);
     thinking_stop_cases(true);
     lone_read_case(true);

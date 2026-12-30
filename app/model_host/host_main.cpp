@@ -1246,6 +1246,15 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::fprintf(stderr, "[host] SAGUARO_HOST_RECENT_S is on: a chat idle longer than %.0f s parks before "
                              "one used within it (least recently used first in each group)\n", sc.recent_s);
     }
+    // SAGUARO_RESTORE_DIRECT (PLAN-chat-restore-direct-145; OFF until measured): a saved chat is read back
+    // straight into its places - the places are taken first (memory first), the reader fills them piece by
+    // piece - so the chat never exists twice in RAM while it comes back; with no room and no other answer
+    // running its save is a cache (D-060) and the chat is read again from its prompt.
+    if (const char* v = std::getenv("SAGUARO_RESTORE_DIRECT"); v && v[0] == '1') {
+        sc.restore_direct = true;
+        std::fprintf(stderr, "[host] SAGUARO_RESTORE_DIRECT is on: a saved chat is read back straight into its "
+                             "places, piece by piece - it never exists twice in RAM while it comes back\n");
+    }
     // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past
     // its must and the cache at load; a growth past it makes the family's cache give way (the budget grows by what
     // it gave), and at a quiet point a budget the conversations no longer fill is taken back (HostConfig::on_quiet).
