@@ -5345,6 +5345,10 @@ struct Model::Impl {
             // the pinned host ring otherwise - make_comm's one sentence).  The 0-byte probe asks the Comm it
             // stands (a ring that would not pin answers false even for nothing); a pair the layers cross
             // without one refuses at the load, as the bounce's own allocation does.
+            // (ds4-layer-split-145 F2) Enable peer access before creating the PeerComm: the Comm's contract
+            // says peer access is the load's job (comm_impl.hpp:7-9), and cudaMemcpyPeerAsync without it
+            // either fails or rides untested driver staging (#2666).  Test both directions with a small copy
+            // (peer_experts.cpp's shape); fall back to HostBounceComm where enabling refuses or the test fails.
             {
                 handoff_comms.clear();
                 const size_t n = devs.size();
@@ -5352,16 +5356,89 @@ struct Model::Impl {
                 for (int il = 0; il + 1 < g.nl; ++il) {
                     const int a = L[(size_t) il].dev, b = L[(size_t) il + 1].dev;
                     if (a == b || handoff_at[(size_t) a * n + (size_t) b] != nullptr) continue;
+                    const int dev_a = devs[(size_t) a].id, dev_b = devs[(size_t) b].id;
+                    // Enable peer access both ways and test that data can be copied (peer_experts.cpp:154-169)
+                    bool peer_ok = false;
+                    {
+                        int can_a = 0, can_b = 0;
+                        cudaDeviceCanAccessPeer(&can_a, dev_a, dev_b);
+                        cudaDeviceCanAccessPeer(&can_b, dev_b, dev_a);
+                        if (can_a && can_b) {
+                            cudaError_t e0 = cudaSuccess, e1 = cudaSuccess;
+                            {
+                                cudaSetDevice(dev_a);
+                                e0 = cudaDeviceEnablePeerAccess(dev_b, 0);
+                                if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
+                            }
+                            {
+                                cudaSetDevice(dev_b);
+                                e1 = cudaDeviceEnablePeerAccess(dev_a, 0);
+                                if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
+                            }
+                            if (e0 == cudaSuccess && e1 == cudaSuccess) {
+                                // Test both directions with a small copy (#2666: cudaMemcpyPeerAsync can
+                                // return success having moved nothing on a host-bridge pair)
+                                constexpr size_t kTestBytes = 16384;
+                                std::vector<uint8_t> h(kTestBytes, 42);
+                                uint8_t *d_a = nullptr, *d_b = nullptr;
+                                bool test_ok = true;
+                                cudaSetDevice(dev_a);
+                                if (cudaMalloc(&d_a, kTestBytes) != cudaSuccess) { cudaGetLastError(); test_ok = false; }
+                                cudaSetDevice(dev_b);
+                                if (cudaMalloc(&d_b, kTestBytes) != cudaSuccess) { cudaGetLastError(); test_ok = false; }
+                                if (test_ok) {
+                                    // dev_a -> dev_b
+                                    cudaSetDevice(dev_a);
+                                    cudaMemcpy(d_a, h.data(), kTestBytes, cudaMemcpyHostToDevice);
+                                    cudaSetDevice(dev_b);
+                                    cudaMemset(d_b, 0, kTestBytes);
+                                    if (cudaMemcpyPeer(d_b, dev_b, d_a, dev_a, kTestBytes) != cudaSuccess) {
+                                        cudaGetLastError();
+                                        test_ok = false;
+                                    } else {
+                                        std::vector<uint8_t> back(kTestBytes);
+                                        cudaMemcpy(back.data(), d_b, kTestBytes, cudaMemcpyDeviceToHost);
+                                        test_ok = std::memcmp(back.data(), h.data(), kTestBytes) == 0;
+                                    }
+                                }
+                                if (test_ok) {
+                                    // dev_b -> dev_a
+                                    cudaSetDevice(dev_b);
+                                    cudaMemcpy(d_b, h.data(), kTestBytes, cudaMemcpyHostToDevice);
+                                    cudaSetDevice(dev_a);
+                                    cudaMemset(d_a, 0, kTestBytes);
+                                    if (cudaMemcpyPeer(d_a, dev_a, d_b, dev_b, kTestBytes) != cudaSuccess) {
+                                        cudaGetLastError();
+                                        test_ok = false;
+                                    } else {
+                                        std::vector<uint8_t> back(kTestBytes);
+                                        cudaMemcpy(back.data(), d_a, kTestBytes, cudaMemcpyDeviceToHost);
+                                        test_ok = std::memcmp(back.data(), h.data(), kTestBytes) == 0;
+                                    }
+                                }
+                                cudaSetDevice(dev_a); if (d_a) cudaFree(d_a);
+                                cudaSetDevice(dev_b); if (d_b) cudaFree(d_b);
+                                peer_ok = test_ok;
+                                if (!peer_ok) {
+                                    // Disable peer access if the test failed (peer_experts.cpp:167-168)
+                                    cudaSetDevice(dev_a); cudaDeviceDisablePeerAccess(dev_b); cudaGetLastError();
+                                    cudaSetDevice(dev_b); cudaDeviceDisablePeerAccess(dev_a); cudaGetLastError();
+                                }
+                            }
+                        }
+                    }
+                    // Use PeerComm if peer access works, otherwise HostBounceComm
+                    saguaro::exec::CommKind kind = peer_ok ? saguaro::exec::CommKind::Peer : saguaro::exec::CommKind::HostBounce;
                     saguaro::exec::CommConfig cfg;
                     cfg.devices = saguaro::exec::device_api();
                     cfg.bounce_chunk_bytes = bounce_bytes();
                     cfg.bounce_ring_slots = 2;
                     std::unique_ptr<saguaro::exec::Comm> cm = saguaro::exec::make_comm(
-                        saguaro::exec::CommKind::Peer, devs[(size_t) a].id, devs[(size_t) b].id, cfg);
+                        kind, dev_a, dev_b, cfg);
                     if (cm == nullptr ||
-                        !cm->move(nullptr, nullptr, devs[(size_t) a].id, nullptr, devs[(size_t) b].id, 0)) {
-                        err = "the hand-off between CUDA" + std::to_string(devs[(size_t) a].id) + " and CUDA" +
-                              std::to_string(devs[(size_t) b].id) + " has no link";
+                        !cm->move(nullptr, nullptr, dev_a, nullptr, dev_b, 0)) {
+                        err = "the hand-off between CUDA" + std::to_string(dev_a) + " and CUDA" +
+                              std::to_string(dev_b) + " has no link";
                         return false;
                     }
                     handoff_at[(size_t) a * n + (size_t) b] = cm.get();
