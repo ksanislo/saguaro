@@ -30,6 +30,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -159,8 +161,9 @@ struct Rig {
 
     // `fresh`: make the dir empty first (a new session folder), and remove it at the end.  `dir`: reopen an
     // existing one (the restart's second store over the first's saves) - empty names a fresh unique one.
+    // `set`: the store config's extras (chat-restore-direct-145: keep_bytes / host_free / restore_direct).
     explicit Rig(bool in_place = false, bool streamed = false, int64_t max_cells = 4096, int64_t initial_cells = 16, bool fresh = true,
-                 std::string dir = "")
+                 std::string dir = "", std::function<void(saguaro::conv::StoreConfig&)> set = {})
         : mem(in_place ? std::make_unique<InPlace>() : saguaro::mem::make_host_part_memory()), spec(qfn_spec(streamed)), fresh_(fresh) {
         if (dir.empty())
             dir = (fs::temp_directory_path() /
@@ -179,6 +182,7 @@ struct Rig {
         sc.resident = 2;
         sc.take_over = true;
         sc.identity = identity;
+        if (set) set(sc);
         store = std::make_unique<saguaro::conv::Store>(spec, *mem, sc);
         loaded_ = store->load_dir();
     }
@@ -385,6 +389,288 @@ int main() {
         b->fed.assign(1000, 7);
         a->busy = true;
         check(r.store->take_over(1) == nullptr, "a long one keeps its memory");
+    }
+
+    // ---- chat-restore-direct-145: a saved chat comes back without existing twice in RAM -------------------
+    // The measured failure (1.4.4-rc1 gate, Paul's P40, 32 GB): a 330K-token chat after a restart - read_file
+    // puts the whole file (5.0 GB) into Record::parked, then alloc_views wants the pinned part's place
+    // (kv_q8, 3.39 GB) beside it: 8.4 GB where the chats' room is 7.8 GB - "no memory for part kv_q8", and
+    // every next try the same.  Here the same shape at a test's size: a store whose keep_bytes / host_free
+    // let one copy of the chat fit and two not.  With the switch off the restart's make_resident fails (the
+    // chat would exist twice); with it on the chat is read straight into its places and comes back whole.
+    {
+        // a saved chat in a folder of its own (the rig keeps it: the restart's store reads the same folder)
+        struct Saved {
+            std::string dir, file;
+            int64_t used = 0;
+            int64_t hint = 0;
+            std::vector<std::vector<uint8_t>> want;
+        };
+        struct DirGuard {
+            std::string dir;
+            ~DirGuard() {
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        };
+        static int seq2 = 0;
+        auto save_chat = [](int64_t used, int seed, int64_t hint, Saved& s) {
+            s.used = used, s.hint = hint;
+            s.dir = (fs::temp_directory_path() /
+                     ("qfn_store_test_direct_" + std::to_string((long) ::getpid()) + "_" + std::to_string(seq2++)))
+                        .string();
+            std::error_code ec;
+            fs::remove_all(s.dir, ec);
+            fs::create_directories(s.dir, ec);
+            Rig r(true, true, 4096, 16, false, s.dir);   // in place, streamed: the K/V parts are pinned host parts
+            std::string err;
+            saguaro::conv::Record* rec = r.store->create(hint, err);
+            if (!rec) return;
+            r.store->ensure_cells(*rec, used, err);
+            rec->fed.assign((size_t) used, (int32_t) seed);
+            s.want.resize(r.spec.state.size());
+            for (size_t i = 0; i < r.spec.state.size(); ++i) {
+                write_pattern(r.spec.state[i], rec->views[i], used, (int) (i + seed));
+                s.want[i] = live_bytes(r.spec.state[i], rec->views[i], used);
+            }
+            const std::vector<int32_t> prompt((size_t) used, (int32_t) seed);
+            r.store->checkpoint(*rec, prompt, err);
+            r.store->save(*rec, err);
+            s.file = rec->file;
+        };
+        auto direct_rig = [](const Saved& s, bool direct, uint64_t limit) {
+            // (limit 0: no bound; host_free is the RAM that is really there - what the store holds comes off
+            // it, as on the machine.  The rig is returned whole: its folder is the caller's to remove.)
+            struct Rig2 {
+                std::unique_ptr<saguaro::mem::PartMemory> mem;
+                std::unique_ptr<saguaro::conv::Store> store;
+                uint64_t limit = 0;
+            };
+            auto r2 = std::make_unique<Rig2>();
+            r2->mem = saguaro::mem::make_host_part_memory();
+            r2->limit = limit;
+            const sm::ModelSpec spec = qfn_spec(true);
+            saguaro::conv::StoreConfig sc;
+            sc.initial_cells = 16;
+            sc.max_cells = 4096;
+            sc.dir = s.dir;
+            sc.resident = 2;
+            sc.take_over = true;
+            sc.identity = saguaro::conv::spec_identity(spec, "pack/" + spec.info.name);
+            sc.restore_direct = direct;
+            if (limit) {
+                sc.keep_bytes = limit;
+                sc.host_free = [r2 = r2.get()] {
+                    return r2->store && r2->store->host_bytes() < r2->limit ? r2->limit - r2->store->host_bytes() : 0;
+                };
+            }
+            r2->store = std::make_unique<saguaro::conv::Store>(spec, *r2->mem, sc);
+            return r2;
+        };
+        const sm::ModelSpec kspec = qfn_spec(true);
+        auto g4 = [&](const Saved& s, const saguaro::conv::Record& loaded, const char* what) {
+            check(loaded.tier == saguaro::conv::Tier::device, what);
+            check_eq(loaded.fed.size(), (uint64_t) s.used, "the loaded record holds its tokens");
+            for (size_t i = 0; i < s.want.size() && i < loaded.views.size(); ++i)
+                check(live_bytes(kspec.state[i], loaded.views[i], s.used) == s.want[i], what);
+        };
+
+        // the bound: one copy of the chat fits and two do not.  First, without any bound, what it holds.
+        uint64_t held = 0, one = 0;
+        {
+            Saved s;
+            save_chat(512, 7, 0, s);
+            DirGuard g{s.dir};
+            for (const auto& w : s.want) one += w.size();
+            auto r = direct_rig(s, true, 0);
+            check_eq(r->store->load_dir(), 1, "direct: the restart loads the one saved conversation");
+            saguaro::conv::Record& loaded = *r->store->records()[0];
+            loaded.busy = true;   // (a row holds it, as in the loop)
+            std::string err;
+            err.clear();
+            const bool back = r->store->make_resident(loaded, err);
+            g_err = err;
+            check(back, "direct: the chat comes back");
+            g_err.clear();
+            loaded.busy = false;
+            g4(s, loaded, "direct: every part round-trips straight into its place (G4)");
+            held = r->store->host_bytes();
+            check(held > 0 && held <= one + one, "direct: the chat holds about one copy of itself");
+            // (step 4) a rollback below the end: the checkpoint restores the fixed parts after the direct read
+            for (size_t i = 0; i < kspec.state.size(); ++i)
+                if (!per_cell(kspec.state[i])) write_pattern(kspec.state[i], loaded.views[i], s.used, (int) i + 100);
+            err.clear();
+            check(r->store->restore_checkpoint(loaded, err), "direct: the checkpoint rolls the fixed parts back");
+            for (size_t i = 0; i < kspec.state.size(); ++i)
+                if (!per_cell(kspec.state[i]))
+                    check(live_bytes(kspec.state[i], loaded.views[i], s.used) == s.want[i],
+                          "direct: the fixed parts roll back to the checkpoint");
+        }
+        const uint64_t limit = held + held / 4;
+        check(limit >= held && 2 * held > limit, "direct: the bound lets one copy fit and two not");
+
+        // with the switch off the same tight store fails: the whole file would be parked first and the
+        // pinned part's place asked beside it - the chat would exist twice (the measured failure)
+        {
+            Saved s;
+            save_chat(512, 7, 0, s);
+            DirGuard g{s.dir};
+            auto r = direct_rig(s, false, limit);
+            check_eq(r->store->load_dir(), 1, "off: the restart loads the one saved conversation");
+            saguaro::conv::Record& loaded = *r->store->records()[0];
+            loaded.busy = true;   // (a row holds it: its own clean copy is no give-way)
+            std::string err;
+            err.clear();
+            const bool back = r->store->make_resident(loaded, err);
+            g_err = err;
+            check(!back, "off: the chat would exist twice - no memory for its pinned part");
+            check(r->store->short_of_memory(), "off: the refusal is the memory's");
+            loaded.busy = false;
+        }
+
+        // with it on the same tight store comes back whole, holding no more than the bound
+        {
+            Saved s;
+            save_chat(512, 7, 0, s);
+            DirGuard g{s.dir};
+            auto r = direct_rig(s, true, limit);
+            check_eq(r->store->load_dir(), 1, "direct: the restart loads the one saved conversation");
+            saguaro::conv::Record& loaded = *r->store->records()[0];
+            loaded.busy = true;
+            std::string err;
+            err.clear();
+            const bool back = r->store->make_resident(loaded, err);
+            g_err = err;
+            check(back, "direct: the chat comes back within the bound");
+            g_err.clear();
+            loaded.busy = false;
+            g4(s, loaded, "direct: every part round-trips within the bound (G4)");
+            check(r->store->host_bytes() <= limit, "direct: the chat holds no more than the bound");
+        }
+
+        // (step 2) the same on a seat whose regions grow in place: the places are the record's own addresses
+        {
+            Saved s;
+            save_chat(512, 7, 0, s);
+            DirGuard g{s.dir};
+            Rig r(true, true, 4096, 16, false, s.dir, [&](saguaro::conv::StoreConfig& sc) {
+                sc.restore_direct = true;
+                sc.keep_bytes = limit;
+                sc.host_free = [&r, limit] { return r.store && r.store->host_bytes() < limit ? limit - r.store->host_bytes() : 0; };
+            });
+            check_eq(r.loaded_, 1, "in place: the restart loads the one saved conversation");
+            saguaro::conv::Record& loaded = *r.store->records()[0];
+            loaded.busy = true;
+            std::string err;
+            err.clear();
+            check(r.store->make_resident(loaded, err), "in place: the chat comes back within the bound");
+            g_err = err;
+            g_err.clear();
+            loaded.busy = false;
+            g4(s, loaded, "in place: every part round-trips straight into its place (G4)");
+            check(r.store->host_bytes() <= limit, "in place: the chat holds no more than the bound");
+        }
+        std::printf("chat-restore-direct: one copy %llu B, the chat holds %llu B, the bound %llu B\n",
+                    (unsigned long long) one, (unsigned long long) held, (unsigned long long) limit);
+
+        // (step 4) two chats coming back at once: both read at the same time, both whole
+        {
+            Saved a, b;
+            save_chat(300, 1, 1, a);
+            save_chat(500, 2, 2, b);
+            // one folder, two files: the second chat's folder is the first's, added to
+            std::error_code ec;
+            for (const auto& e : fs::directory_iterator(b.dir, ec))
+                if (e.path().extension() == ".sgcv") fs::copy(e.path(), fs::path(a.dir) / e.path().filename(), ec);
+            fs::remove_all(b.dir, ec);
+            DirGuard g{a.dir};
+            auto r = direct_rig(a, true, 0);
+            check_eq(r->store->load_dir(), 2, "two: the restart loads both saved conversations");
+            for (saguaro::conv::Record* rec : r->store->records()) {
+                rec->busy = true;
+                check(r->store->fetch(*rec) == saguaro::conv::IoState::running, "two: the read is under way");
+            }
+            r->store->wait_io();
+            for (saguaro::conv::Record* rec : r->store->records()) {
+                std::string err;
+                err.clear();
+                check(r->store->make_resident(*rec, err), "two: both come back");
+                g_err = err;
+                g_err.clear();
+                rec->busy = false;
+                if (rec->hint == 1)
+                    g4(a, *rec, "two: the first chat comes back whole");
+                else
+                    g4(b, *rec, "two: the second chat comes back whole");
+            }
+        }
+
+        // (step 4) a cancelled request while the read runs: the read goes on into its place and the chat
+        // comes back whole afterwards
+        {
+            Saved s;
+            save_chat(400, 3, 0, s);
+            DirGuard g{s.dir};
+            auto r = direct_rig(s, true, 0);
+            check_eq(r->store->load_dir(), 1, "cancel: the restart loads the one saved conversation");
+            saguaro::conv::Record& loaded = *r->store->records()[0];
+            loaded.busy = true;
+            check(r->store->fetch(loaded) == saguaro::conv::IoState::running, "cancel: the read is under way");
+            loaded.busy = false;   // (the request is cancelled while the read runs)
+            r->store->wait_io();
+            loaded.busy = true;
+            std::string err;
+            err.clear();
+            check(r->store->make_resident(loaded, err), "cancel: the chat comes back whole");
+            g_err = err;
+            g_err.clear();
+            loaded.busy = false;
+            g4(s, loaded, "cancel: every part is whole");
+        }
+
+        // (step 4) a damaged file: the read fails, the place goes back, the record stays on its file - and
+        // the next ask drops it (D-013), as without the switch
+        {
+            Saved s;
+            save_chat(400, 4, 0, s);
+            DirGuard g{s.dir};
+            {   // (a byte of the first data chunk flipped)
+                std::fstream f(s.file, std::ios::in | std::ios::out | std::ios::binary);
+                char c = 0;
+                f.seekp((std::streamoff) saguaro::conv::kLogData);
+                f.read(&c, 1);
+                f.seekp((std::streamoff) saguaro::conv::kLogData);
+                f.put((char) (c ^ 1));
+            }
+            auto r = direct_rig(s, true, 0);
+            check_eq(r->store->load_dir(), 1, "checksum: the restart loads the one saved conversation");
+            saguaro::conv::Record& loaded = *r->store->records()[0];
+            loaded.busy = true;
+            std::string err;
+            err.clear();
+            check(!r->store->make_resident(loaded, err), "checksum: the damaged file does not come back");
+            check(!err.empty(), "checksum: the refusal says why");
+            check(loaded.tier == saguaro::conv::Tier::file && loaded.views.empty() && !loaded.fetch_err.empty(),
+                  "checksum: the read failed and the place went back");
+            loaded.busy = false;
+            err.clear();
+            check(!r->store->make_resident(loaded, err), "checksum: the next ask refuses it too");
+            check(r->store->records().empty(), "checksum: a file that does not read is gone for good (D-013)");
+        }
+
+        // (step 4) the file's identity: a file of another layout is not this store's - the index reads the
+        // header, and the check stands where it stood
+        {
+            Saved s;
+            save_chat(300, 5, 0, s);
+            DirGuard g{s.dir};
+            const std::string other = s.dir + "-other";
+            std::error_code ec;
+            fs::copy(fs::path(s.dir), fs::path(other), fs::copy_options::recursive, ec);
+            Rig r2(true, false, 4096, 16, false, other);   // not streamed: another identity
+            check_eq(r2.loaded_, 0, "identity: a file of another layout is not indexed");
+            fs::remove_all(other, ec);
+        }
     }
 
     if (failures != 0) {

@@ -114,6 +114,11 @@ struct StoreConfig {
     // copies): with a keep_bytes the conversations then never grow past the RAM that is really there.
     std::function<uint64_t()> host_free;
     std::function<uint64_t(uint64_t bytes)> host_give;
+    // SAGUARO_RESTORE_DIRECT (app/model_host/host_main.cpp reads it; OFF until measured; PLAN-chat-restore-direct-145):
+    // a saved chat is read back straight into its places - the loop thread takes them (memory first), the reader
+    // fills them piece by piece (at most 64 MiB of staging) - so the chat never exists twice in RAM while it
+    // comes back.  A shortage before the read leaves the record on its file; a read that fails gives the place back.
+    bool restore_direct = false;
     uint64_t write_budget = 0;     // a day's file writes past this end the turn saves until midnight (SAGUARO_WRITE_BUDGET_GIB); 0: none
     bool take_over = false;        // Store::take_over, for a state that grows in place
     // A chat's file grows by what is new since its last save (session_log.hpp; QFN's SAGUARO_SESSION_APPEND) and is written
