@@ -2963,6 +2963,23 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(conv_arena_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
   add_test(NAME conv_arena_test COMMAND conv_arena_test)
   set_tests_properties(conv_arena_test PROPERTIES TIMEOUT 120)
+  # (ik2-vmm-145 step 2: the elastic ranges themselves - runtime/mem's VmmRange, src/ik2/ik2_vmm.hpp's
+  #  Range moved here once (the engine's copy is deleted in the step's engine commit) - over gpu::fake's
+  #  driver surface, the conv_arena_test pattern above: the same VMM family through a saguaro::mem::Backend*
+  #  (CudaBackend, runtime/mem/src/backend_cuda.cpp) and the range's own runtime/mem/src/vmm_range.cpp, both
+  #  against the fake's compat shim - so the ranges' whole path runs on CPU: open's sizing and refusals,
+  #  commit's unit lines and its rollback (a FlakyBackend wrapper), shrink's whole-unit give-back and its
+  #  refusal honesty, close, the sizing helper's rec-if-usable rule, the units-return count - and the two
+  #  engine shapes the ranges serve: the K / V lockstep (kv_grow's commit_all, kv_give_back's give-back and
+  #  its repair) and the expert pool's whole-cap open with its tail's give / take-back.  No GPU, no CUDA
+  #  toolkit.)
+  add_executable(vmm_range_test
+    runtime/mem/tests/vmm_range_test.cpp runtime/mem/src/vmm_range.cpp runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(vmm_range_test PRIVATE
+    src/gpu/fake/compat src/gpu/fake runtime/mem/include)
+  target_link_libraries(vmm_range_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
+  add_test(NAME vmm_range_test COMMAND vmm_range_test)
+  set_tests_properties(vmm_range_test PROPERTIES TIMEOUT 120)
   # (PLAN-p7-ds4-port-3 step 2: the DS4 engine's Broker driver - src/ds4/ds4_broker.hpp - over fake
   #  engine hooks: the claim book + the Broker's table walk + the settle give-back + the growth
   #  queue, on the compiled give-way table.  CPU only: no GPU, no CUDA, no engine - the driver is

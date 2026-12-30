@@ -61,10 +61,13 @@ public:
     // value; 0 = none); a reservation or mapping is a void* (a CUdeviceptr / hipDeviceptr_t value).
     // Every call is synchronous; the out-parameter is written only on success.  vmm_granularity returns
     // the backend's chosen granule (0 = this device's driver does not manage virtual memory): CUDA the
-    // driver's MINIMUM, HIP hy4's G15 2 MiB floor over it.  vmm_set_access grants read-write over the
-    // run [base + off, base + off + bytes); the HIP implementation carries hy4's G16 ordering (the
-    // whole backed prefix from the reservation's base first, the run's own span as the retry, the form
-    // the driver takes remembered per process) - the CUDA implementation grants the run's own span.
+    // driver's MINIMUM, HIP hy4's G15 2 MiB floor over it.  vmm_granularity_recommended answers the
+    // driver's RECOMMENDED granularity (0: not reported) - the VMM range's sizing takes it where it is
+    // at least the granule and a power of two, else the granule (vmm_range.hpp).  vmm_set_access grants
+    // read-write over the run [base + off, base + off + bytes); the HIP implementation carries hy4's G16
+    // ordering (the whole backed prefix from the reservation's base first, the run's own span as the
+    // retry, the form the driver takes remembered per process) - the CUDA implementation grants the run's
+    // own span.
     // vmm_map / vmm_unmap take the device for the refusal log the HIP implementation writes; CUDA
     // ignores it (the pointer already names the mapping).
     virtual BackendError vmm_supported(int dev, bool* supported) {
@@ -75,6 +78,18 @@ public:
     virtual BackendError vmm_granularity(int dev, size_t* gran) {
         (void) dev;
         if (gran != nullptr) *gran = 0;
+        return BackendError::unsupported;
+    }
+    // The driver's RECOMMENDED allocation granularity (0: not reported - a caller that sizes to
+    // `gran` falls back to it).  CUDA the CU_MEM_ALLOC_GRANULARITY_RECOMMENDED query, HIP
+    // hipMemAllocationGranularityRecommended (backend_cuda.cpp's two branches; the refusing stub
+    // and the default answer as the rest of the family does).  Who calls it: the VMM range's
+    // sizing (vmm_range.hpp's vmm_sizing - the granularity a unit rounds to and the reservation
+    // asks as its alignment on CUDA, the ik2 engine's chunk sizing's figure too; the rule the
+    // merge review 11-29's NIT put on both branches)
+    virtual BackendError vmm_granularity_recommended(int dev, size_t* rec) {
+        (void) dev;
+        if (rec != nullptr) *rec = 0;
         return BackendError::unsupported;
     }
     virtual BackendError vmm_reserve(int, size_t, size_t, void**) { return BackendError::unsupported; }
