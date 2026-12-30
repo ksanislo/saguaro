@@ -257,12 +257,9 @@ Run in order; each expects the previous to have passed.
        --kv-window 8192 --cells 131072 --serve
    ```
 
-   A conversation whose context passes the 8192-cell window. Expect: the window slides and the chat is served up to the
-   window - but an attention read of a position below split is **expected to be wrong here**: the indexer's whole-context
-   pool can select one and no kernel reads `dsa_lat_host` yet, so the read lands before the card's window (the open half
-   of unit 5, "What the host lacks" item 2). This test documents the gap; it passes once the mla / rows / window / token
-   paths read the host tier. With `--kv-window 0` (all in VRAM) the same context is served correctly - the no-window path
-   is byte-identical to before the window.
+   A conversation whose context passes the 8192-cell window. Expect: the window slides, a position below the split is read
+   from the host's pinned copy (`dsa_lat_host`), and the answer agrees with the same context under `--kv-window 0` (all in
+   VRAM) to rounding - compare by KL, also for an answer whose fact lies far below the split.
 
 7. **Unit 6 - pictures.** REPORT-glm-pictures-144.md's "Exact card test commands": build `<vision-glm>`, measure the loan
    (`vision-glm --measure`), describe/plan book it on the first card's line, serve's first encode starts the program with
