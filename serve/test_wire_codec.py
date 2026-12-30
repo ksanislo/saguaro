@@ -170,7 +170,10 @@ class Generator(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_schema_rules_are_enforced(self):
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:   # (Python 3.10)
+            from pip._vendor import tomli as tomllib
         raw = (ROOT / "wire" / "schema.toml").read_bytes()
         good = tomllib.loads(raw.decode("utf-8"))
         gen.Schema(good, raw)                       # the tree's schema is valid

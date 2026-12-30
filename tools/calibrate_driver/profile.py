@@ -40,7 +40,10 @@ import re
 import statistics
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:   # (Python 3.10: pip's own copy)
+    from pip._vendor import tomli as tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]

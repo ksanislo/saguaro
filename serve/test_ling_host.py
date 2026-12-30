@@ -14,6 +14,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -366,6 +367,33 @@ class LingHostSwitch(unittest.TestCase):
         with self.assertRaises(ValueError):
             ling.served(cfg, cfg["args"])
 
+    def test_the_asked_host_without_the_family_is_refused_before_anything_launches(self):
+        """(small-fixes2-144 item 5's rule, Ling's own served(): SAGUARO_LING_HOST=1 where the installed
+        saguaro-model does not carry the family - a 1.4.3 host, or one built without -DSAGUARO_HOST_LING=ON - is
+        refused here in plain words, with the way back beside it (serve/server.py's ap.error), rather than started
+        to fail inside the engine ("no family 'ling' is registered").  update-from-143-144 step 2: a failed update
+        build leaves the host from before in place, and this is the line that install then gets.)"""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        (d / "saguaro-ling").write_bytes(b"x")
+        (d / "saguaro-model").write_bytes(b"ELF not carrying the family")
+        cfg = {"exe": str(d / "saguaro-ling"), "backend": "cuda", "gpu": [0], "args": list(ARGS),
+               "installer": {"family": "ling"}, "env": {ling.SWITCH: "1"}}
+        with mock.patch.object(sys, "platform", "linux"):
+            with self.assertRaises(ValueError) as cm:
+                ling.served(cfg, cfg["args"])
+        self.assertIn(ling.SWITCH, str(cm.exception))
+        self.assertIn("not built with the ling family", str(cm.exception))
+        self.assertIn(str(d / "saguaro-model"), str(cm.exception))
+        # (and the way back the server's ap.error puts beside it)
+        self.assertIn(ling.SWITCH + "=0", ling.WAY_BACK)
+        # (no host at all: host_exe's own plain ValueError, the switch named and the way to repair)
+        (d / "saguaro-model").unlink()
+        with mock.patch.object(sys, "platform", "linux"):
+            with self.assertRaises(ValueError) as cm2:
+                ling.served(cfg, cfg["args"])
+        self.assertIn(ling.SWITCH, str(cm2.exception))
+
     def test_served_says_why_when_the_host_cannot(self):
         cfg = config(args=list(ARGS) + ["--tp", "2"])   # (DEFAULT_HOST below: wanted where carried)
         with mock.patch.object(ling, "DEFAULT_HOST", True):
@@ -382,6 +410,65 @@ class LingHostSwitch(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             ling.host_exe({"exe": str(d / "saguaro-ling")})
         self.assertIn(ling.SWITCH, str(cm.exception))
+
+
+class LingHostSavedChats(unittest.TestCase):
+    """(update-from-143-144 step 3: saguaro-ling's saved chats on the model host.  The host IGNORES the old
+    .lingrp restore points - never reads them, never fails on them, and says so in one plain line at the start
+    (D-060: saves are a cache) - and keeps its own conversation store in a folder beside them, under the host's
+    own size cap (the session cap: the disk's figures less what is kept free, --session-gib /
+    --session-keep-free-gb; the old engine's --restore-dir-max-mb is named in the line, never applied)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "saguaro-ling").write_bytes(b"x")
+        (self.tmp / "saguaro-model").write_bytes(b"x " + ling.CARRIES)
+        self.restore = self.tmp / "restore-points"
+        self.restore.mkdir()
+        (self.restore / "chat-1.lingrp").write_bytes(b"old saved conversation")
+        (self.restore / "chat-2.lingrp").write_bytes(b"another one")
+
+    def cfg(self, **more):
+        return {"exe": str(self.tmp / "saguaro-ling"), "backend": "cuda", "gpu": [0],
+                "args": ["--serve", "--gguf", str(self.tmp / "L.gguf"), "--restore-dir", str(self.restore),
+                         "--restore-dir-max-mb", "2048"],
+                "installer": {"family": "ling"}, **more}
+
+    def test_the_old_saved_chats_are_ignored_not_read_nor_failed(self):
+        cfg = self.cfg()
+        before = {p.name: p.read_bytes() for p in sorted(self.restore.iterdir())}
+        out = ling.to_host(cfg, cfg["args"])
+        # (the host's command line carries no --restore-dir: the old folder is never handed to it, so nothing
+        #  there is read and nothing there can fail the start)
+        line = model_host.host_args(out)
+        self.assertNotIn("--restore-dir", line)
+        # (the conversion reads nothing and changes nothing there: the chats are as they were - a rollback to
+        #  saguaro-ling finds them untouched)
+        self.assertEqual({p.name: p.read_bytes() for p in sorted(self.restore.iterdir())}, before)
+        # (and the start says so, in one plain line: ignored, not lost - D-060)
+        notes = "; ".join(out["host_notes"])
+        self.assertIn("not read on the model host", notes)
+        self.assertIn("D-060", notes)
+        self.assertIn(str(self.restore), notes)
+        self.assertIn("--restore-dir-max-mb 2048", notes)   # (the old engine's cap is named, not applied)
+
+    def test_the_hosts_own_store_is_a_folder_beside_and_its_cap_the_hosts(self):
+        cfg = self.cfg()
+        out = ling.to_host(cfg, cfg["args"])
+        # (the host's session folder: <model folder>/saguaro-ling/host, a sibling of the old restore-points)
+        store = str(self.tmp / "saguaro-ling" / "host")
+        self.assertEqual(out["session_dir"], store)
+        line = model_host.host_args(out)
+        self.assertEqual(line[line.index("--session-dir") + 1], store)
+        # (a config's own session_dir wins, and the cap keys ride as the host's flags: the host's cap is its
+        #  session cap - the disk's free space less what is kept free, app/model_host/host_main.cpp's defaults -
+        #  never the old engine's --restore-dir-max-mb)
+        out2 = ling.to_host(self.cfg(session_dir="/s/elsewhere", session_gib=8, session_keep_free_gb=20), cfg["args"])
+        line2 = model_host.host_args(out2)
+        self.assertEqual(line2[line2.index("--session-dir") + 1], "/s/elsewhere")
+        self.assertEqual(line2[line2.index("--session-gib") + 1], "8")
+        self.assertEqual(line2[line2.index("--session-keep-free-gb") + 1], "20")
 
 
 class LingHostServerParity(unittest.TestCase):
@@ -471,14 +558,18 @@ class LingHostSamplingParity(unittest.TestCase):
 class LingHostWiring(unittest.TestCase):
     def test_the_server_moves_a_ling_config_onto_the_host(self):
         """SAGUARO_LING_HOST=1: the server translates the saguaro-ling config and starts the model host with it.
-        The toy host stands in for saguaro-model: it refuses the Ling family by name - and that refusal, in the
+        The toy host with the Ling marker appended stands in for saguaro-model: it refuses the Ling family by name - and that refusal, in the
         load's own words, is the proof the host (not saguaro-ling) was asked to serve.  Without serve/server.py's
         wiring this start would reach for the config's saguaro-ling instead and never say the host's line."""
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        host = d / "saguaro-model"
+        host.write_bytes(Path(TOY).read_bytes() + b" " + ling.CARRIES)   # (an ELF keeps running with bytes after it)
+        os.chmod(host, 0o755)
         cfg = {"exe": str(d / "saguaro-ling"), "backend": "cuda", "gpu": [0],
                "args": ["--serve", "--gguf", str(d / "ling.gguf"), "--max-context", "4096", "--kv", "fp16"],
                "installer": {"family": "ling"}, "tokenizer": "bytes", "model_name": "ling-tiny",
-               "log": str(d / "engine.log"), "host_exe": TOY}
+               "log": str(d / "engine.log"), "host_exe": str(host)}
         (d / "cfg.json").write_text(json.dumps(cfg))
         port = free_port()
         with open(d / "server.log", "wb") as lf:

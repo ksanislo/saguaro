@@ -322,6 +322,9 @@ phase_L() {
     detect_slot_reads
     REUSED_M=
     PAUSE_SEEN=0
+    HOST=0
+    # (the model host stops a read at a chunk end and says "continued" once the read is over: one cut a read, no layer pause)
+    if grep -qE '^\[host\] ' "$ELOG"; then HOST=1; CUTS=1; REQUIRE_LAYER=0; fi
     # (bash 3.2 - the Mac's /bin/bash - has no mapfile/readarray: the lines go into the array by index;
     # re-drawn each round - a different cut moment of the read, the same prompt)
     TARGETS=()
@@ -386,7 +389,13 @@ if [ "$(ecount "$MARK_EL" 'on a thread of its own')" -gt 0 ]; then
     echo "   batch lane: the read ran on its own thread (SAGUARO_PIPED_CONCURRENT) and the cuts paused it"
     echo "   there - the leg that silently ran reads to their end until P125m captured the pause on it"
 fi
-if [ "$SLOT_READS" = 1 ]; then
+if [ "$HOST" = 1 ]; then
+    P=$(serve_lines "$MARK_L" | grep -oE "prompt read paused at [0-9,]+ of" | tail -1 | tr -dc '0-9')
+    ADM=$(serve_lines "$MARK_L" | grep -oE "prompt read continued: [0-9,]+ of" | tail -1 | tr -dc '0-9')
+    echo "   model host: the read paused at ${P:-none}, continued with ${ADM:-none} of $NTOK tokens kept"
+    [ "${P:-0}" -gt 0 ] && [ "${ADM:-0}" -ge "$P" ] || fail "the continued read kept ${ADM:-none} tokens, the pause was at ${P:-none}"
+    SUM_K=$NTOK; LAST_N=$NTOK
+elif [ "$SLOT_READS" = 1 ]; then
     # the engine's own figures (the server's continue line can name a figure before the slot's BRA: see the header)
     STOPS=()
     _n=0
@@ -464,7 +473,7 @@ fi
 # the verdict's M (PLAN-layer-pause-test-142): the slot path's answering read reused figure, else the
 # legacy path's last resume's - the script's own checks above have already failed on 0 reused or a
 # wrong read count; the verdict module re-checks what it is given
-if [ "$SLOT_READS" = 1 ]; then
+if [ "$HOST" = 1 ] || [ "$SLOT_READS" = 1 ]; then
     REUSED_M=${ADM:-}
 else
     REUSED_M=${REUSED[$((${#REUSED[@]}-1))]:-}

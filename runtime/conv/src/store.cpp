@@ -607,7 +607,7 @@ void* Store::place_part(Record& r, size_t i, int64_t cells, bool& none) {
         if (dev >= 0) got = dev_alloc(dev, more, &r, !per_cell(p), fit);
         else if (!host_room(more)) got = nullptr;
         else if (got = fit(); got == nullptr && give_saved_copies(more) > 0) got = fit();
-    }
+    } else got = fit();   // (all of it there: a place let go beside a step is claimed, or the quiet moment takes it from under the chat)
     return got != nullptr ? static_cast<char*>(got) + off : nullptr;
 }
 

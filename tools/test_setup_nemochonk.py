@@ -525,6 +525,90 @@ def nc_args(**kw):
     return SimpleNamespace(**base)
 
 
+class TestHeaderCheck(unittest.TestCase):
+    """PLAN-setup-start-144 step 4: after a download the setup reads the file's header with the family's own
+    check before it writes the config - the loader's refusals mirrored (models/nemochonk/loader/gguf_loader.hpp:
+    load()'s split.count at :1004, geometry_from_meta's architecture at :220).  Fake GGUF files only: no download,
+    no card, no engine."""
+
+    def setUp(self):
+        self.refusals = []
+        for name in ("say", "ok", "step", "warn"):
+            p = patch.object(maya, name, lambda *a, **kw: None)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(maya, "fail", lambda msg, hint=None, **kw: (self.refusals.append(msg), sys.exit(1)))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake_gguf(self, path, arch="nemochonk", split=None, no=0):
+        from tools.nemochonk import gguf as NG
+        w = NG.Writer()
+        if arch is not None:
+            w.add("general.architecture", arch, "string")
+        if split is not None:
+            w.add("split.count", split, "u64")
+            w.add("split.no", no, "u64")
+        w.write(path)
+        return path
+
+    def test_a_whole_single_file_passes(self):
+        with tempfile.TemporaryDirectory() as t:
+            maya.nemochonk_header_check([self.fake_gguf(Path(t) / "m.gguf")], ["m.gguf"])
+        self.assertEqual(self.refusals, [])
+
+    def test_another_architecture_is_refused_in_words(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = self.fake_gguf(Path(t) / "m.gguf", arch="llama")
+            with self.assertRaises(SystemExit):
+                maya.nemochonk_header_check([f], ["m.gguf"])
+        self.assertIn("requires 'nemochonk'", self.refusals[0])
+
+    def test_a_split_set_passes_in_order(self):
+        # (issue #67's file: two parts, the second without an architecture, as gguf-split writes them)
+        names = ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"]
+        with tempfile.TemporaryDirectory() as t:
+            a = self.fake_gguf(Path(t) / names[0], split=2)
+            b = self.fake_gguf(Path(t) / names[1], arch=None, split=2, no=1)
+            maya.nemochonk_header_check([a, b], names)
+            with self.assertRaises(SystemExit):   # (a part in another's place)
+                maya.nemochonk_header_check([self.fake_gguf(Path(t) / names[1], arch=None, split=2, no=0)], names)
+        self.assertIn("part 1 of 2, the engine expects part 2 of 2", self.refusals[0])
+
+    def test_a_cut_file_is_refused_in_words(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "m.gguf"
+            f.write_bytes(b"this is not a GGUF file at all")
+            with self.assertRaises(SystemExit):
+                maya.nemochonk_header_check([f], ["m.gguf"])
+        self.assertIn("not a whole GGUF file", self.refusals[0])
+
+    def test_the_mtp_head_is_read_for_the_split_alone(self):
+        # (the MTP head carries no geometry: the arch check is the model files'; the split check is load_mtp()'s too)
+        with tempfile.TemporaryDirectory() as t:
+            maya.nemochonk_header_check([self.fake_gguf(Path(t) / "mtp.gguf", arch=None)], [])
+            f = self.fake_gguf(Path(t) / "mtp2.gguf", arch=None, split=2)
+            with self.assertRaises(SystemExit):
+                maya.nemochonk_header_check([f], [])
+        self.assertEqual(len(self.refusals), 1)
+        self.assertIn("part 1 of 2, the engine expects part 1 of 1", self.refusals[0])
+
+    def test_the_model_step_refuses_before_the_config(self):
+        # (the wiring: nemochonk_model_step reads the headers after the sha256s and before the config - a file
+        #  that cannot start stops the setup here, in words)
+        m = maya.nemochonk_entry("nano", "q2_k")
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / "models"
+            d.mkdir()
+            for n in m["files"]:
+                self.fake_gguf(d / n, arch="llama" if n.startswith("NemoChonk-Nano") else "nemochonk")
+            with patch.object(maya, "file_incomplete", lambda mm, f: None), \
+                    patch.object(maya, "sha256_checked", lambda f, want: True):
+                with self.assertRaises(SystemExit):
+                    maya.nemochonk_model_step(SimpleNamespace(), d, "nano", "q2_k")
+        self.assertIn("requires 'nemochonk'", self.refusals[0])
+
+
 class TestSetupWiring(unittest.TestCase):
     """saguaro.py's side of NemoChonk (setup-nc-gl-offer part 3): the model question's entry, the catalog's gate
     through nemochonk_entry, the config write_config_nemochonk writes (NC.host_config() with the setup's envelope

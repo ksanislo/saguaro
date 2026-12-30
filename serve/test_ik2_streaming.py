@@ -14,10 +14,13 @@ copy of tools/ik2/chat_template.jinja.
 """
 from __future__ import annotations
 
+import subprocess
+import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve.server import Service, StrataEngine
 from serve.test_inkling2_frontend import InkTok, public
@@ -27,12 +30,22 @@ ENGINE = str(ROOT / "serve" / "fake_ik2_stream_engine.py")
 DELAY = 0.1          # seconds between the fake engine's lines: the decode's own clock the chunks must track
 
 
+def start(args):
+    """StrataEngine over the fake script: Windows will not run a script as a program (WinError 193, #73), so the
+    interpreter this suite runs under starts it - the same argv a shebang start gives it on POSIX.  The engine
+    driver itself does not change for this."""
+    real = subprocess.Popen
+    with mock.patch.object(subprocess, "Popen",
+                           lambda cmd, **k: real([sys.executable, ENGINE, *cmd[1:]], **k)):
+        return StrataEngine(ENGINE, args)
+
+
 class ReadPath(unittest.TestCase):
     """The driver does not buffer the engine's token lines: raw tokens come out of StrataEngine.generate as the engine
     writes them, one per engine step, over the whole decode."""
 
     def setUp(self):
-        self.eng = StrataEngine(ENGINE, ["--delay", str(DELAY)])
+        self.eng = start(["--delay", str(DELAY)])
 
     def tearDown(self):
         self.eng.close()
@@ -50,7 +63,7 @@ class AnswerChunks(unittest.TestCase):
     """The client's content chunks arrive spread over the answer, not all at its end (thinking on: the default)."""
 
     def setUp(self):
-        self.eng = StrataEngine(ENGINE, ["--delay", str(DELAY)])
+        self.eng = start(["--delay", str(DELAY)])
         self.tok = InkTok()
         self.svc = Service(self.eng, self.tok, public(), model_name="inkling-2-mini")
 

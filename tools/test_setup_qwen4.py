@@ -168,8 +168,8 @@ class Fit(unittest.TestCase):
             self.assertTrue(F.fit("next", "q4_k_m", [15.0] * 2, 64)["runs"])
             self.assertTrue(F.fit("next", "q6_k", [24.0], 32)["runs"])       # (a Tesla P40)
             self.assertFalse(F.fit("next", "q8_0", [15.0] * 2, 64)["runs"])
-            self.assertEqual(F.max_cards("next"), F.MAX_GROUP)
-        self.assertEqual(F.max_cards("35b-a3b"), F.MAX_GROUP)          # (the compiled MoE splits too)
+            self.assertEqual(F.max_cards("next"), F.MAX_SPLIT)
+        self.assertEqual(F.max_cards("35b-a3b"), F.MAX_SPLIT)          # (the compiled MoE splits too)
 
     def test_print_path(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1042,7 +1042,9 @@ class Setup(unittest.TestCase):
         """--draft dmtp: one card writes --spec 8 --draft dmtp --draft-model <model>/DMTP beside --mtp; a layer split
         drafts with DMTP too (bl36: every stage captures the taps its layers produce and they are gathered to the
         drafter's card, the last stage's), writing the same --draft dmtp --spec 8 - the engine falls back to the MTP's
-        own window (--spec 3) at start where a stage cannot reach the drafter's card peer to peer."""
+        own window (--spec 3) at start where a stage cannot reach the drafter's card peer to peer.  The writer keeps
+        the path (the engine's code stays); the setup no longer passes a dmtp folder to it (#72: the drafter is not
+        offered any more - the next test pins the setup's side)."""
         for be in ("cuda", "hip"):
             _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, backend=be, drafter=True, dmtp=True)
             a = cfg["args"]
@@ -1057,6 +1059,59 @@ class Setup(unittest.TestCase):
         self.assertEqual(a[a.index("--draft") + 1: a.index("--draft") + 4], ["dmtp", "--draft-model", str(gguf.parent / "DMTP")])
         self.assertEqual(a[a.index("--mtp") + 1], str(gguf))
         self.assertEqual(cfg["installer"]["dmtp"], str(gguf.parent / "DMTP"))
+
+    def test_draft_dmtp_is_said_not_offered_and_not_downloaded(self):
+        """#72: the setup no longer offers the DMTP drafter or its download - --draft dmtp says in one sentence
+        that the server does not use it and that it measured slower (38.9 against 74.6 tokens/s on a Tesla P40,
+        Maro-Valenday), downloads nothing for it, and writes the MTP config (dmtp=None)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            gguf = t / "models" / "Qwen4-35B-A3B" / "Qwen4-35B-A3B-UD-Q4_K_XL.gguf"
+            gguf.parent.mkdir(parents=True)
+            gguf.write_bytes(b"")
+            exe = t / "saguaro-qfn"
+            exe.write_text("")
+            pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}],
+                  "archs": ["61"]}
+            seen = {}
+
+            def write_cfg(a, pc_, meta, m, q, files, pack, ctx, models, d, prev, **kw):
+                seen.update(kw)
+                return t / "cfg.json"
+
+            with contextlib.ExitStack() as st, contextlib.redirect_stdout(io.StringIO()) as out:
+                def mock_(target, name, fn):
+                    st.enter_context(mock.patch.object(target, name, fn))
+                mock_(maya, "check_pc", lambda a, fam: pc)
+                mock_(maya, "windows_being_tested", lambda *x: None)
+                mock_(maya, "keep_config_gpus", lambda a, prev: None)
+                mock_(maya, "mem_gb", lambda: (64.0, 60.0))
+                mock_(maya, "qwen4_choice", lambda *a, **k: ("35b-a3b", "ud-q4_k_xl"))
+                mock_(maya.Q4F, "fit", lambda *a, **k: {"runs": True, "why": "fits", "where": "vram"})
+                mock_(maya.Q4F, "default_context", lambda *a, **k: 65536)
+                mock_(maya.Q4F, "quality_note", lambda *a, **k: None)
+                mock_(maya, "qfn_ram_question", lambda *a, **k: ("4.0",))
+                mock_(maya, "choose_context", lambda *a, **k: 65536)
+                mock_(maya, "models_folder", lambda a, inst: t / "models")
+                mock_(maya, "tools_step", lambda a: t)
+                mock_(maya, "build_step", lambda a, pc_, llama, target: {})
+                mock_(maya, "exe_for_target", lambda target: exe)
+                mock_(maya, "qwen4_files_step", lambda a, d, m, q: [gguf])
+                # (the DMTP drafter's download must not be offered again (#72): a call here fails the test)
+                mock_(maya, "qwen4_part_files",
+                      lambda a, d, ent, what: (_ for _ in ()).throw(
+                          AssertionError("the DMTP drafter's download is offered again (#72)")))
+                mock_(maya, "qwen4_engine_path", lambda *a, **k: {"path": "compiled"})
+                mock_(maya, "qwen4_pack_step", lambda *a, **k: t / "pack")
+                mock_(maya, "qwen4_vision_step", lambda *a, **k: None)
+                mock_(maya, "qwen4_mtp_separate", lambda m, q: False)
+                mock_(maya, "write_config_qwen4", write_cfg)
+                maya.set_up_qwen4(args(draft="dmtp", no_vision=True), {})
+            text = out.getvalue()
+        self.assertEqual(seen.get("dmtp"), None)                  # (no DMTP folder: the MTP config, as always)
+        self.assertIn("the server does not use it", text)
+        self.assertIn("38.9 against 74.6 tokens/s", text)
+        self.assertIn("Maro-Valenday", text)
 
     def test_compiled_engine_path(self):
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \
@@ -1132,8 +1187,8 @@ class Qwen4Gpus(unittest.TestCase):
     or more) alone - "no split over the bus" - which left a 2x Tesla P40 box on GPU 0 under --yes while --gpus 0,1
     split it.  The compiled engine splits its layers across every card it is given (measured on 4x
     Tesla T4: more cards never lost), so choose_qwen4_gpus takes every suitable card up to the split's reach
-    (QF.MAX_GROUP), best first, and offers the best card alone as the other choice.  --yes takes the recommended
-    one - the same the interactive default shows."""
+    (QF.MAX_SPLIT, 16 - more than QF.MAX_GROUP are planned but not measured by us), best first, and offers the best
+    card alone as the other choice.  --yes takes the recommended one - the same the interactive default shows."""
 
     P40 = [{"index": i, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"} for i in range(2)]
     T4 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(4)]
@@ -1151,10 +1206,12 @@ class Qwen4Gpus(unittest.TestCase):
     def test_four_t4s_all_together(self):
         self.assertEqual(self.pick(self.T4), [0, 1, 2, 3])
 
-    def test_more_cards_than_the_split_caps_at_max_group(self):
-        """Six cards: the split's reach is QF.MAX_GROUP (4), the best four by card_rank (ties keep the PC's order)."""
-        self.assertEqual(self.pick(self.T4_6), [0, 1, 2, 3])
-        self.assertEqual(maya.QF.MAX_GROUP, 4)
+    def test_six_cards_all_take_the_split(self):
+        """Six cards (many-cards-145): the split's reach is QF.MAX_SPLIT (16, the engine's - more than MAX_GROUP
+        are planned but not measured by us), so all six are taken, best first (ties keep the PC's order)."""
+        self.assertEqual(self.pick(self.T4_6), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(maya.QF.MAX_GROUP, 4)          # (the measured layout stays four)
+        self.assertEqual(maya.QF.MAX_SPLIT, 16)
 
     def test_mixed_cards_take_every_suitable_one_best_first(self):
         """Mixed cards: the picker proposes all of them, best first (Q4F.card_rank: VRAM, then compute capability);
@@ -1183,11 +1240,14 @@ class Qwen4Gpus(unittest.TestCase):
         self.assertEqual(seen[0]["options"][1][1], None)                   # (the best card alone: not recommended)
 
     def test_named_gpus_still_win(self):
-        """--gpus / --gpu name the cards themselves, past the picker (as before)."""
+        """--gpus / --gpu name the cards themselves, past the picker (as before).  Five cards (past the old cap
+        of four) are now within the split's reach (QF.MAX_SPLIT, 16 - many-cards-145); past 16 still refused."""
         self.assertEqual(self.pick(self.P40, gpus="1,0"), [1, 0])
         self.assertEqual(self.pick(self.P40, gpu=1), [1])
-        with self.assertRaises(SystemExit):                                # (past the split's reach)
-            self.pick(self.T4_6, gpus="0,1,2,3,4")
+        self.assertEqual(self.pick(self.T4_6, gpus="0,1,2,3,4"), [0, 1, 2, 3, 4])
+        t4_17 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(17)]
+        with self.assertRaises(SystemExit):                                # (past the split's reach of 16)
+            self.pick(t4_17, gpus=",".join(str(i) for i in range(17)))
 
     def test_the_rerun_keeps_the_install_gpu_set(self):
         """plan qfn-ram-tier-overcommit part 3: a --yes re-run keeps the install's own GPU set - any size - unless

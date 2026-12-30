@@ -6,7 +6,7 @@ GPU, no engine, no network): the issue's own 2-GPU box (two Tesla P40s, Pascal 6
 What each family's picker (choose_gpus, as check_pc calls it) answers under --yes:
 
   - GLM, DeepSeek, MiniMax, Hy4, Ling and Qwen4 split the model's layers: every suitable card (Qwen4 up to the
-    split's reach, QF.MAX_GROUP), the best first - the recommended option 1, and --yes takes it;
+    split's reach, QF.MAX_SPLIT), the best first - the recommended option 1, and --yes takes it;
   - QFN keeps its own fit (qfn_fit.best_gpus: one card of 20 GB or more alone - "no split over the bus" - else
     equal cards): 2x Tesla P40 -> GPU 0 alone, 4x Tesla T4 -> all four (the reference, unchanged);
   - Inkling 2 Mini keeps ik2_fit.layout's (one where the largest holds every expert, else two): 2x Tesla P40 ->
@@ -63,7 +63,7 @@ MIN_CC = {"glm": maya.MIN_CC, "deepseek": maya.DS4_MIN_CC, "minimax": maya.mm3_m
           "ik2": IK2F.MIN_CC, "ling": LINGF.MIN_CC, "qfn": maya.QF.MIN_CC, "qwen4": maya.QF.MIN_CC}
 
 # The fit's best on each box - what --yes must take and the interactive default must recommend: every suitable card
-# for the families that split (Qwen4 up to QF.MAX_GROUP), QFN's and Inkling's own fits; None: the family's minimum
+# for the families that split (Qwen4 up to QF.MAX_SPLIT), QFN's and Inkling's own fits; None: the family's minimum
 # excludes the box's cards (refused there, as before).
 YES_PICK = {                       # 2x P40 box     4x T4 box
     "glm":      ([0, 1],           [0, 1, 2, 3]),

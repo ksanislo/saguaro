@@ -187,3 +187,9 @@ void df2_widen_bf16_fp16(const uint16_t* src, uint16_t* dst, int64_t n) {
     for (int64_t i = 0; i < n; ++i)
         dst[i] = maya::kernels::f16_from_f32(detail::clamp_fp16(df2::bf16_to_f32(src[i])));
 }
+
+// Q8_0 -> F32 through the linear kernels' own dequant (the body bridges it into detail::), so the
+// widened conv weights are the very bits a gemv would have decoded (issue #65's Q8_0 drafter).
+void df2_widen_q8_0(const uint8_t* src, float* dst, int64_t n) {
+    detail::dequant_row(8, src, dst, n);
+}

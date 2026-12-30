@@ -14149,6 +14149,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     ++cy_served;
                 }
             }
+            // (no slot decodes and nothing is in flight: at rest.  A window whose slot ended before it finished, or a read
+            // of a waiting admission, which has no BusyScope, leaves busy set: the watchdog ended an idle engine, #74)
+            if (!batch_on() && !pipe_inflight()) strata::core::progress().busy.store(false);
             if (batch_on() || pipe_inflight()) {
                 if (!try_next_line(line)) {
                     // save-race-followups (a): an admission waiting for a turn save is checked here too

@@ -2649,12 +2649,23 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::function<uint64_t()> free_ram;
         if (book != nullptr && book->free) free_ram = book->free;
         else if (book == nullptr) free_ram = [] { return hy4::ram_available(); };
+        // (as Qwen on the host, qfn_shared_experts.cpp: what stays on the drive is read through the page cache while the
+        //  machine's free RAM holds it - RAM the system takes back at need, outside the user's cap)
+        uint64_t rest = 0;
+        for (int il = c_.n_dense_lead; il < c_.n_layers; ++il)
+            for (int e = 0; e < c_.n_expert; ++e)
+                if (layers_[(size_t) il].h_slot[(size_t) e] < 0) rest += layout.blob_bytes(il - c_.n_dense_lead);
+        const uint64_t store = std::min(rest, ram_budget_bytes), have = hy4::ram_available(),
+                       take = store + expert_file_bytes(layout.max_blob());
+        const char* pg = std::getenv("SAGUARO_HOST_EXPERT_PAGES");
+        const bool pages = (pg == nullptr || *pg == 0 || std::atoi(pg) != 0) && rest > store && have > take &&
+                           rest - store <= have - take;
         tier_pins_ = std::make_unique<TierPins>();
         tier_ = std::make_unique<HostExpertTier>();
         std::string terr;
         if (!tier_->open(layout, ranked, ram_budget_bytes, expert_file_bytes(layout.max_blob()), layer_node,
                          free_ram, o_.cpu_threads > 0 ? o_.cpu_threads : 8, terr, book ? book->ledger : nullptr,
-                         book ? book->expert_room() : ~uint64_t{0}, tier_pins_.get()))
+                         book ? book->expert_room() : ~uint64_t{0}, tier_pins_.get(), pages))
             throw std::runtime_error("saguaro ling: the experts' tiers: " + terr);
         if (mtp_loaded_) {   // (mtp_prefill_prompt's rows: a card that is full later must not fail a read)
             Gpu& gl = gpus_.back();
@@ -2690,7 +2701,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                      (double) tier_->ram_budget() / (double) (1ULL << 30),
                      tier_->ram_note().empty() ? "" : ("; " + tier_->ram_note()).c_str(),
                      (int) tier_->cache_slots(), (double) tier_->cache_bytes() / (double) (1ULL << 30),
-                     tier_->source().files().direct() ? "on" : "off");
+                     tier_->source().files().direct() ? "on" : pages ? "off (through the page cache; SAGUARO_HOST_EXPERT_PAGES=0: past it)" : "off");
         // (unit 3 step 3: the shared residency policy decides the pool's give-way and take-back on the host
         //  path.  The facts are the load's own - the geometry, each card's pool slots, the layer split - and
         //  the usage the saved profile's counts; place_at_load seeds the policy's table from what stands,
@@ -3796,16 +3807,23 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
     if (o_.host_state && tier_ && l.il >= c_.n_dense_lead && l.il < c_.n_layers) {
         // (unit 3 step 2: the lane reads the experts where the tiers hold them - the store's copies in place,
         //  the drive's through its cache; one Batch holds them for the call, and a give-way waits for it.
-        //  No copy of their own: the old host_blobs path read them in place too.)
+        //  No copy of their own: the old host_blobs path read them in place too.
+        //  PLAN-ling-drive-experts-144 step 1: when more cold experts than the drive cache has slots must come
+        //  from the drive at once, the layer is served in parts (read, compute, release, next part) instead of
+        //  TieredSource::begin refusing it - the old engine read such a layer straight from the drive, so a PC
+        //  whose GPU + RAM do not hold the model must still answer.)
+        const int64_t layer_idx = l.il - c_.n_dense_lead;
+        const int64_t slots = tier_->cache_slots();
         std::vector<int> uniq;
         uniq.reserve(entries.size());
         for (const auto& ce : entries)
             if (std::find(uniq.begin(), uniq.end(), ce.e) == uniq.end()) uniq.push_back(ce.e);
-        std::vector<int32_t> ids(uniq.begin(), uniq.end());
-        experts::Batch batch;
-        std::string err;
-        if (!tier_->acquire(l.il - c_.n_dense_lead, ids.data(), (int64_t) ids.size(), batch, err))
-            throw std::runtime_error("cpu lane: " + err);
+        // The cold experts - the ones not in the RAM store, so begin() must hold them in the cache.  The same
+        // test begin() makes (source.cpp's ram_.find), so the count below is the one begin() would refuse on.
+        auto is_cold = [&](int e) { return tier_->source().ram().find(layer_idx, e) == nullptr; };
+        int64_t cold_count = 0;
+        for (int e : uniq)
+            if (is_cold(e)) ++cold_count;
         const bool parity = o_.lane_parity && par::supported(l.etg) && par::supported(l.etd);
         thread_local std::vector<const uint8_t*> blobp, gpv, upv, dpv;
         blobp.assign((size_t) c_.n_expert, nullptr);
@@ -3814,33 +3832,96 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
             upv.assign((size_t) c_.n_expert, nullptr);
             dpv.assign((size_t) c_.n_expert, nullptr);
         }
-        for (size_t i = 0; i < uniq.size(); ++i) {
-            const uint8_t* p = batch.blobs[i].p;
-            if (p == nullptr) throw std::runtime_error("cpu lane: an expert's bytes never landed");
-            blobp[(size_t) uniq[i]] = p;
-            if (parity) {
-                gpv[(size_t) uniq[i]] = p + l.tr[0];
-                upv[(size_t) uniq[i]] = p + l.tr[1];
-                dpv[(size_t) uniq[i]] = p + l.tr[2];
+        if (cold_count <= slots) {
+            // Every cold expert fits the cache: one Batch holds them for the call (the path before the split).
+            std::vector<int32_t> ids(uniq.begin(), uniq.end());
+            experts::Batch batch;
+            std::string err;
+            if (!tier_->acquire(layer_idx, ids.data(), (int64_t) ids.size(), batch, err))
+                throw std::runtime_error("cpu lane: " + err);
+            for (size_t i = 0; i < uniq.size(); ++i) {
+                const uint8_t* p = batch.blobs[i].p;
+                if (p == nullptr) throw std::runtime_error("cpu lane: an expert's bytes never landed");
+                blobp[(size_t) uniq[i]] = p;
+                if (parity) {
+                    gpv[(size_t) uniq[i]] = p + l.tr[0];
+                    upv[(size_t) uniq[i]] = p + l.tr[1];
+                    dpv[(size_t) uniq[i]] = p + l.tr[2];
+                }
             }
-        }
-        for (const auto& ce : entries) {
-            const int i = (int) (std::find(uniq.begin(), uniq.end(), ce.e) - uniq.begin());
-            if (batch.blobs[(size_t) i].from == experts::Tier::Ram)
-                ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
-            else
-                ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (parity) {
-            par::cpu_experts_parity(*lane_, l.etg, l.etd, E, FE, l.cex.limit, entries, gpv.data(), upv.data(),
-                                    dpv.data(), x, T, out);
+            for (const auto& ce : entries) {
+                const int i = (int) (std::find(uniq.begin(), uniq.end(), ce.e) - uniq.begin());
+                if (batch.blobs[(size_t) i].from == experts::Tier::Ram)
+                    ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+                else
+                    ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (parity) {
+                par::cpu_experts_parity(*lane_, l.etg, l.etd, E, FE, l.cex.limit, entries, gpv.data(), upv.data(),
+                                        dpv.data(), x, T, out);
+            } else {
+                hy4::CpuExperts tmp = l.cex;
+                tmp.blobp = blobp.data();
+                tmp.off_g = l.tr[0];
+                tmp.off_u = l.tr[1];
+                tmp.off_d = l.tr[2];
+                hy4::cpu_experts(*lane_, tmp, entries, x, T, out);
+            }
         } else {
-            hy4::CpuExperts tmp = l.cex;
-            tmp.blobp = blobp.data();
-            tmp.off_g = l.tr[0];
-            tmp.off_u = l.tr[1];
-            tmp.off_d = l.tr[2];
-            hy4::cpu_experts(*lane_, tmp, entries, x, T, out);
+            // More cold experts than the cache holds: serve in parts.  Each part's cold experts fit, a token's
+            // entries stay together (split_cold_parts), so each part's rows are bit-identical to the one call's;
+            // the batch is released at the end of each turn, freeing the slots for the next part's reads.
+            const auto parts = split_cold_parts(entries, is_cold, slots);
+            std::fill(out, out + (size_t) T * E, 0.0f);   // tokens with no missed expert stay zero, as the one call leaves them
+            thread_local std::vector<float> part_out;
+            part_out.resize((size_t) T * E);
+            for (const auto& part : parts) {
+                std::vector<hy4::CpuEntry> part_entries;
+                std::vector<int> part_uniq, part_toks;
+                part_entries.reserve(part.size());
+                for (size_t idx : part) {
+                    const hy4::CpuEntry& ce = entries[idx];
+                    part_entries.push_back(ce);
+                    if (std::find(part_uniq.begin(), part_uniq.end(), ce.e) == part_uniq.end()) part_uniq.push_back(ce.e);
+                    if (std::find(part_toks.begin(), part_toks.end(), ce.t) == part_toks.end()) part_toks.push_back(ce.t);
+                }
+                std::vector<int32_t> ids(part_uniq.begin(), part_uniq.end());
+                experts::Batch batch;
+                std::string err;
+                if (!tier_->acquire(layer_idx, ids.data(), (int64_t) ids.size(), batch, err))
+                    throw std::runtime_error("cpu lane: " + err);
+                for (size_t i = 0; i < part_uniq.size(); ++i) {
+                    const uint8_t* p = batch.blobs[i].p;
+                    if (p == nullptr) throw std::runtime_error("cpu lane: an expert's bytes never landed");
+                    blobp[(size_t) part_uniq[i]] = p;
+                    if (parity) {
+                        gpv[(size_t) part_uniq[i]] = p + l.tr[0];
+                        upv[(size_t) part_uniq[i]] = p + l.tr[1];
+                        dpv[(size_t) part_uniq[i]] = p + l.tr[2];
+                    }
+                }
+                for (const auto& ce : part_entries) {
+                    const int i = (int) (std::find(part_uniq.begin(), part_uniq.end(), ce.e) - part_uniq.begin());
+                    if (batch.blobs[(size_t) i].from == experts::Tier::Ram)
+                        ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+                    else
+                        ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (parity) {
+                    par::cpu_experts_parity(*lane_, l.etg, l.etd, E, FE, l.cex.limit, part_entries, gpv.data(),
+                                            upv.data(), dpv.data(), x, T, part_out.data());
+                } else {
+                    hy4::CpuExperts tmp = l.cex;
+                    tmp.blobp = blobp.data();
+                    tmp.off_g = l.tr[0];
+                    tmp.off_u = l.tr[1];
+                    tmp.off_d = l.tr[2];
+                    hy4::cpu_experts(*lane_, tmp, part_entries, x, T, part_out.data());
+                }
+                for (int t : part_toks)   // this part's token rows into the output (the rest were zeroed above)
+                    std::copy(part_out.data() + (size_t) t * E, part_out.data() + (size_t) (t + 1) * E,
+                              out + (size_t) t * E);
+            }
         }
     } else if (l.host_blobs != nullptr) {
         ram_fetch_picks_.fetch_add((unsigned long long) entries.size(), std::memory_order_relaxed);
@@ -5296,20 +5377,47 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                                    cudaMemcpyHostToDevice, g.s_copy));
             }
         } else if (l.tier_pinned && il < c.n_layers) {   // (the model host's store: pinned copies go up from where they lie)
-            bool waited = false;
-            for (int b = 0; b < Bn; ++b) {
-                const int e = blist[(size_t) b];
-                const uint8_t* src = tier_->pinned(il - c.n_dense_lead, e);
-                if (src != nullptr) {
-                    ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
-                } else {   // (one the store does not hold: read into the staging buffer, once that is free)
-                    if (!waited) CK(cudaEventSynchronize(g.ev_copy[buf]));
-                    waited = true;
-                    uint8_t* const via = g.h_pf_stage[buf] + (size_t) b * l.blob;
-                    if (!read_expert_blob(l, e, via)) throw std::runtime_error("prefill SSD expert read failed");
-                    src = via;
-                }
+            const auto up = [&](int b, const uint8_t* src) {
                 CK(cudaMemcpyAsync(g.pf_stage[buf] + (size_t) b * l.blob, src, l.blob, cudaMemcpyHostToDevice, g.s_copy));
+            };
+            std::vector<int> cold;
+            for (int b = 0; b < Bn; ++b) {
+                const uint8_t* src = tier_->pinned(il - c.n_dense_lead, blist[(size_t) b]);
+                if (src == nullptr) { cold.push_back(b); continue; }
+                ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
+                up(b, src);
+            }
+            if (!cold.empty()) {   // (the ones the store does not hold PINNED: one bulk read into the staging buffer, once that is free)
+                CK(cudaEventSynchronize(g.ev_copy[buf]));
+                std::vector<int32_t> ids;
+                std::vector<uint8_t*> dst;
+                for (int b : cold) {
+                    ids.push_back(blist[(size_t) b]);
+                    dst.push_back(g.h_pf_stage[buf] + (size_t) b * l.blob);
+                }
+                const int64_t li = il - c.n_dense_lead;
+                // (the review's N1: "cold" here is "not pinned" - a store copy that is not pinned is served from
+                //  RAM (copy_many copies it, source.cpp counts it ram_hits_), so each is classified by the store's
+                //  own test - TieredSource::tier, the ram_.find copy_many itself makes - as the kept path counts
+                //  batch.blobs[].from.  Before the read: copy_many's own find runs within it)
+                unsigned long long ssd = 0;
+                for (size_t k = 0; k < ids.size(); ++k)
+                    if (tier_->source().tier(li, ids[k]) != experts::Tier::Ram) ++ssd;
+                if (tier_->source().files().direct() || !lane_) {
+                    std::string err;
+                    if (!tier_->read_many(li, ids.data(), dst.data(), ids.size(), err))
+                        throw std::runtime_error("prefill SSD expert read failed: " + err);
+                } else {   // (through the page cache a bulk read goes one by one: the lane's threads share them)
+                    std::atomic<bool> ok{true};
+                    lane_->parallel_for((int) ids.size(), [&](int k) {
+                        std::string err;
+                        if (!tier_->read_many(li, &ids[(size_t) k], &dst[(size_t) k], 1, err)) ok.store(false);
+                    });
+                    if (!ok.load()) throw std::runtime_error("prefill SSD expert read failed");
+                }
+                ram_fetch_picks_.fetch_add((unsigned long long) ids.size() - ssd, std::memory_order_relaxed);
+                ssd_fetch_picks_.fetch_add(ssd, std::memory_order_relaxed);
+                for (size_t k = 0; k < cold.size(); ++k) up(cold[k], dst[k]);
             }
         } else {
             CK(cudaEventSynchronize(g.ev_copy[buf]));

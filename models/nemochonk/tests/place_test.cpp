@@ -543,6 +543,42 @@ static void free_room_failing_case() {
     }
 }
 
+// A model whose experts do not fit (NemoChonk Flash on four T4s): each card holds about the same part of its experts,
+// though the draft layer and the head stay whole on the last one.
+static void ep_short() {
+    NcCosts c = nano();
+    c.pair_split = c.ep = true;
+    for (NcBlockCost& b : c.blocks) b.expert_bytes *= 3, b.experts *= 3, b.dense *= 3;
+    const ex::TopologyFacts t = mangonel();
+    loader::Geometry g;
+    g.dim = 3072;
+    g.n_stream = 3;
+    g.n_experts = 512;
+    saguaro::model::ModelConfig cfg;
+    cfg.topology = t;
+    for (const ex::DeviceFact& d : t.devices) cfg.devices.push_back(d.id);
+    cfg.layout = "layer-split";
+    std::vector<uint64_t> bal((size_t) c.n_trunk + 1, 50ull << 20);
+    NcPlacement p;
+    CHECK(place_config(cfg, c, g, &p, bal).empty() && p.n() == 4, "place the large model");
+    if (p.n() != 4) return;
+    double low = 1e9, high = 0;
+    for (int s = 0; s < 4; ++s) {
+        const NcStageNeed n = stage_need(p, c, s);
+        const NcStageCache kc = stage_cache(p, c, s);
+        double room = 0;
+        for (const ex::DeviceFact& d : t.devices)
+            if (d.id == p.stages[(size_t) s].dev) room = (double) d.vram_bytes;
+        room -= (double) (n.dense + n.experts - kc.experts);
+        for (int b = p.stages[(size_t) s].b0; b < p.stages[(size_t) s].b1; ++b) room -= (double) bal[(size_t) b];
+        const double part = room / ((double) kc.slots * (double) kc.slot_bytes);
+        low = std::min(low, part), high = std::max(high, part);
+    }
+    printf("a model past the cards: each holds %.3f to %.3f of its experts\n", low, high);
+    CHECK(high < 1, "the experts do not fit: %.2f", high);
+    CHECK(low > 0.85 * high, "every card holds about the same part of its experts: %.3f to %.3f", low, high);
+}
+
 // price()'s split groups as bind cuts them: the tiny pack's block 0 projections retyped Q8_0 split, the other
 // blocks' (BF16: bind keeps them whole) not; the far rows' bytes are each weight's rows past out / 2
 static void split_prices() {
@@ -854,6 +890,7 @@ int main() {
         pair_split();
         split_prices();
         ep_pairs();
+        ep_short();
         free_room_split();
         free_room_failing_case();
         tp_rows();

@@ -3974,6 +3974,12 @@ int QfnEngine::load_sessions() {
     {
         const strata::core::OnDevice on0(primary_device);   // SAGUARO_PRIMARY_DEVICE (upstream: a literal 0)
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+        // the model host's caches give single chunks to the chats and the pictures; segments give nothing (Paul's P40
+        // 12-29: 'no memory to grow part pooled' at 160K), and the host has no VRAM command for them
+        if (o.vram_elastic && state_.host_vmm && strata::core::vmm_available()) {
+            std::fprintf(stderr, "[host] QFN: --vram-elastic has no use here: the expert cache gives the chats and the pictures room itself\n");
+            o.vram_elastic = false;
+        }
         // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
         // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up
         {

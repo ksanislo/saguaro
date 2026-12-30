@@ -7,6 +7,7 @@ SAGUARO_ENGINE_QUIT_S, and still kills an engine that outlives it.
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -52,7 +53,12 @@ class Close(unittest.TestCase):
         self.dir.cleanup()
 
     def run_close(self, env):
-        e = StrataEngine(str(self.exe), [], env={**os.environ, **env})
+        # (#73: Windows will not run the script as a program - the interpreter starts it, the same argv a shebang
+        #  start gives it on POSIX; the engine driver does not change for this)
+        real = subprocess.Popen
+        with mock.patch.object(subprocess, "Popen",
+                               lambda cmd, **k: real([sys.executable, str(self.exe), *cmd[1:]], **k)):
+            e = StrataEngine(str(self.exe), [], env={**os.environ, **env})
         t0 = time.monotonic()
         with mock.patch.dict(os.environ, {"SAGUARO_ENGINE_QUIT_S": "0.5"}), \
                 mock.patch("serve.server.exit_release_s", return_value=0.0):

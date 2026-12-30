@@ -3944,6 +3944,8 @@ gpu_list = CV.gpu_list                               # (the config's "gpu" as a 
 def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
+    CV.check_gpu_cap(cfg)   # (many-cards-145 item 2: a config naming more cards than the engines run is refused
+                            # by name, never mapped to card 0)
     args = list(cfg["args"])
     # (saguaro-ik2 deals its layers itself, --gpus, and so does saguaro-ling: both stop at a flag they do not know)
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and maya_quants.family_of(cfg) not in ("ik2", "ling"):
@@ -9017,12 +9019,17 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         # run too when the parser closed every one of them - a call the limit cut off (cut) means neither runs
         run_them = (calls and not own_calls and not cancel.is_set()
                     and (done["finish"] == "stop" or (done["finish"] == "length" and not cut)))
+        capped = False
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
-            run_them = False
+            run_them, capped = False, True
         if not run_them:
+            # (#71: at the cap the skipped call says why - a call skipped or stopped for another reason keeps
+            #  "not run", so the cap is never blamed for a cut-off or cancelled call)
             for c in calls:                              # announced, never run: close them in the client's view
-                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
+                yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True,
+                              "text": (f"Tool-round limit reached ({max_rounds}). This call did not run." if capped
+                                       else "not run"),
                               "chars": 0, "truncated": False, "ms": 0}
             break
         rounds += 1

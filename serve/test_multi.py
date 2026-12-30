@@ -5,13 +5,16 @@ scripted engine (serve/fake_multi_engine.py), and the service's FIFO with n plac
 """
 from __future__ import annotations
 
+import contextlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.server import FairLock, StrataEngine  # noqa: E402
@@ -19,8 +22,39 @@ from serve.server import FairLock, StrataEngine  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@contextlib.contextmanager
+def interpreter_start(script):
+    """The interpreter start of a script engine, held as long as the context: Windows will not run a .py as a
+    program (WinError 193, #73), so subprocess.Popen is patched to prepend the interpreter this suite runs under -
+    the same argv a shebang start gives on POSIX.  StrataEngine.restart() re-enters __init__ with the spawn stored
+    at construction (serve/server.py), so a test that restarts its engine must hold this for the engine's whole
+    lifetime, not just for the constructor call.  Only the engine's own start is rewritten (cmd[0] is the script):
+    the engine's lifetime sees other starts too - the telemetry reader's (serve/telemetry.py) - and they pass."""
+    real = subprocess.Popen
+
+    def popen(cmd, **k):
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == str(script):
+            cmd = [sys.executable, str(script), *cmd[1:]]
+        return real(cmd, **k)
+
+    with mock.patch.object(subprocess, "Popen", popen):
+        yield
+
+
+def start(script, args, **kw):
+    """StrataEngine over a Python script: Windows will not run a script as a program (WinError 193, #73), so the
+    interpreter this suite runs under starts it - the same argv a shebang start gives it on POSIX.  The engine
+    driver itself does not change for this.  The patch lives for the construction window only; a test that starts
+    the engine again later (restart) holds interpreter_start() for the engine's whole lifetime instead."""
+    with interpreter_start(script):
+        return StrataEngine(str(script), args, **kw)
+
+
 class Engine(unittest.TestCase):
     def setUp(self):
+        self._starts = contextlib.ExitStack()     # (the interpreter start outlives setUp: restart() re-enters
+        self.addCleanup(self._starts.close)       #  __init__ with the stored spawn - #73's start path)
+        self._starts.enter_context(interpreter_start(ROOT / "serve/fake_multi_engine.py"))
         self.engine = StrataEngine(str(ROOT / "serve/fake_multi_engine.py"), ["3"])
 
     def tearDown(self):
@@ -116,7 +150,7 @@ class Interleaved(unittest.TestCase):
         import os
         os.environ["FAKE_MULTI_INTERLEAVE"] = "20"
         try:
-            self.engine = StrataEngine(str(ROOT / "serve/fake_multi_engine.py"), ["3"])
+            self.engine = start(ROOT / "serve/fake_multi_engine.py", ["3"])
         finally:
             del os.environ["FAKE_MULTI_INTERLEAVE"]
 
@@ -271,7 +305,7 @@ class AWedgedRequest(unittest.TestCase):
         self.path = Path(tempfile.mkdtemp()) / "silent-engine.py"
         self.path.write_text(SILENT_ENGINE)
         self.path.chmod(0o755)
-        self.engine = StrataEngine(str(self.path), [])
+        self.engine = start(self.path, [])
 
     def tearDown(self):
         self.srv.REQUEST_QUIET_S, self.srv.DRAIN_S = self.old
@@ -345,7 +379,7 @@ class AStoppedLongPrompt(unittest.TestCase):
         self.path = Path(tempfile.mkdtemp()) / "slow-stop-engine.py"
         self.path.write_text(SLOW_STOP_ENGINE)
         self.path.chmod(0o755)
-        self.engine = StrataEngine(str(self.path), [])
+        self.engine = start(self.path, [])
 
     def tearDown(self):
         self.srv.DRAIN_S = self.old
@@ -368,7 +402,7 @@ class AStoppedLongPrompt(unittest.TestCase):
         self.engine.close()
         self.path.write_text(SLOW_STOP_ENGINE.replace(
             "time.sleep(1.5)", "for _ in range(15):\n        out('PP 1 %d' % len(ids)); time.sleep(0.1)"))
-        self.engine = StrataEngine(str(self.path), [])
+        self.engine = start(self.path, [])
         self.srv.DRAIN_S = 0.3
         said = io.StringIO()
         gen = self.engine.generate([7, 8, 9], 3, {}, threading.Event())

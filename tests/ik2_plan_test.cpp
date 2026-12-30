@@ -267,6 +267,10 @@ int main() {
                "the AMD grouped rows' bytes");
         expect(ik2plan::kv_grow_floor(0, r, 0) == 192 * MiB + r, "rows not yet grown are kept free");
         expect(ik2plan::kv_grow_floor(0, r, r) == 192 * MiB, "rows already grown cost the grow nothing");
+        expect(ik2plan::read_least(0, 0, false) == 96 * MiB, "a first read: the attention's first-use buffers");
+        expect(ik2plan::read_least(0, 0, true) == 0, "a later read has them");
+        expect(ik2plan::read_least(r, 0, true) == r && ik2plan::read_least(r, r, true) == 0, "the rows not yet grown");
+        expect(ik2plan::read_least(r, 0, false) < ik2plan::kv_grow_floor(0, r, 0), "refused only below the floor");
         expect(ik2plan::kv_grow_floor(0, r, 2 * r) == 192 * MiB, "larger rows than the chunk needs: nothing kept");
         expect(ik2plan::rdna_moe_bytes(0, 128, 2304, 1024) == 0, "no rows, no bytes");
         // (the card's 64K run 12-05: 1.10 GiB free after the tier gave way, 0.97 GiB of chunks committed, ~0.1 GiB

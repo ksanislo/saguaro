@@ -391,6 +391,14 @@ struct ModelSpec {
     std::optional<Placement> placement;
 };
 
+// A model that will not load: the family's empty spec with the loader's own words, which the host shows (card_demand).
+inline ModelSpec refused_spec(ModelSpec s, std::string why) {
+    s.placement = Placement{};
+    s.placement->layout = "none";
+    s.placement->notes.push_back(std::move(why));
+    return s;
+}
+
 // THE shared step (ARCH 3; SCHED-1: any number of rows, sched only). `tokens` is [rows x width], row
 // major: row r's cell c is tokens[r * width + c], at position rows[r].pos + c. A row's cells are causal
 // among themselves (cell c sees cells < c of its own row and the row's state below rows[r].pos); rows

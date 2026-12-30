@@ -2671,21 +2671,27 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
 // loop makes - so a short read prices its own small rows and a chat that does not read long loses no experts
 // to a borrow it does not need; g_work_rows (the chunk's worst case) stays the grow's floor figure, a grow
 // protecting any chunk read that follows it.)
+#ifdef MAYA_USE_HIP
+size_t read_work_need(const Model& M, int n_read) {   // (the AMD grouped experts' rows at the read's chunk; none on CUDA)
+    bool rdna = false;
+    for (const Layer& Ly : M.L) rdna = rdna || k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], M.c.C, M.c.F);
+    const size_t W_read = (size_t) std::max<int64_t>(1, maya::program::even_chunk((int64_t) n_read, g_dev[0].W.Tm));
+    return rdna ? ik2plan::rdna_moe_bytes(W_read * (size_t) M.c.K, M.c.E, M.c.C, M.c.F) : 0;
+}
+#else
+size_t read_work_need(const Model&, int) { return 0; }
+#endif
+bool g_read_passed = false;   // a prompt pass has run: its first-use buffers exist
 bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
     err.clear();
     if (!g_kv_vmm) return true;
     if (!dev_cache(0).pools_vmm) return true;
+    const bool read_before = g_read_passed;
 #ifdef MAYA_USE_HIP
     if (maya::ds4::lt::available()) (void) maya::ds4::lt::prepare();   // (idempotent; its own line if refused - as in kv_grow, the workspace is reserved before the free figure is read)
-    bool rdna = false;   // (any layer's experts on the grouped AMD path - the prompt passes take them layer by layer)
-    for (const Layer& Ly : M.L) rdna = rdna || k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], M.c.C, M.c.F);
-    const size_t W_read = (size_t) std::max<int64_t>(1, maya::program::even_chunk((int64_t) n_read, g_dev[0].W.Tm));
-    const size_t work_need =
-        rdna ? ik2plan::rdna_moe_bytes(W_read * (size_t) M.c.K, M.c.E, M.c.C, M.c.F) : 0;
-#else
-    const size_t work_need = 0;
 #endif
-    const size_t floor_b = ik2plan::kv_grow_floor(0, work_need, kv_lazy_work_have(M));
+    const size_t work_need = read_work_need(M, n_read), work_have = kv_lazy_work_have(M);
+    const size_t floor_b = ik2plan::kv_grow_floor(0, work_need, work_have);
     size_t fr = 0, tot = 0;
     if (mem_info(&fr, &tot) != cudaSuccess) return true;   // (the card's figure unreadable: the read runs as before)
     if (fr >= floor_b) return true;
@@ -2695,7 +2701,7 @@ bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
     const bool ok = kv_relief(M, floor_b - fr, terr, false, &gave);
     size_t fr2 = 0;
     mem_info(&fr2, &tot);
-    if (!ok || fr2 < floor_b) {
+    if ((!ok || fr2 < floor_b) && fr2 < ik2plan::read_least(work_need, work_have, read_before)) {
         char b[320];
         std::snprintf(b, sizeof b,
             "the prompt read's work buffers need %.2f GiB free (the BLAS workspaces' slack and the AMD grouped"
@@ -2705,7 +2711,7 @@ bool read_room(Model& M, int n_read, std::string& err, bool note = false) {
         if (!terr.empty()) err += " - " + terr;
         return false;
     }
-    if (note)
+    if (note && gave)
         maya::platform::protocol_printf("NOTE kv: the prompt read's work buffers need %.2f GiB free and the card had"
                     " %.2f - the expert tier gave way: %d experts moved to host RAM, %.2f GiB returned to the card"
                     " (free now %.2f GiB); their picks read through the bus until the cache is reloaded\n",
@@ -14604,9 +14610,19 @@ int main(int argc, char** argv) {
 #else
     constexpr double room_mb = 1024.0;
 #endif
-    const size_t room = g_fast_want ? (size_t) 256 << 20
-                      : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : room_mb) << 20
-                                   : (size_t) 2 << 30;
+    size_t room = g_fast_want ? (size_t) 256 << 20
+                : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : room_mb) << 20
+                             : (size_t) 2 << 30;
+    const size_t rows_b = read_work_need(M, g_dev[0].W.Tm);
+    if (g_fast_want && rows_b && fr > room) {   // (planned for every expert in VRAM, but this card is a little short: the cache then streams,
+                                      //  starts empty and has nothing to give a first prompt - its work buffers' room stays free)
+        size_t all_b = 0;
+        for (int l = 0; l < c.n_layer; ++l)
+            for (int e = 0; e < c.E; ++e)
+                all_b += ((M.L[l].xb.empty() ? M.L[l].eb[0] + M.L[l].eb[1] + M.L[l].eb[2] : M.L[l].xb[e]) + 255) / 256 * 256;
+        if (all_b > fr - room)
+            room = std::max(room, ik2plan::kv_grow_floor(0, rows_b, 0) + ((size_t) 192 << 20));
+    }
 #ifdef SAGUARO_IK2_HOSTED
     // (ik2-give, unit 3 step 1: with SAGUARO_IK2_HOST_GIVE the offload path's cache is sized with the state at
     //  the load's cells (keep_now) instead of the full context's - a load at 1M starts with as many experts on
@@ -16844,6 +16860,7 @@ int main(int argc, char** argv) {
                                 last_c ? OutMode::kLogits : OutMode::kNone, std::string(), lo, nullptr, t_exp);
                     }                                             //  QFN's meaning: the read's own running time, the
                     r.read_ms += (now() - f0) * 1e3;              //  waits between passes and the others' steps out)
+                    g_read_passed = true;
                     std::swap(g_img, r.img);
                     if (last_c) sh[r.slot].last = std::move(lo);
                     r.p0 += n;
@@ -17339,6 +17356,7 @@ int main(int argc, char** argv) {
                                                 last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp, drafter,
                                                 last_c);   // (the drafter's context for these positions: their taps)
                             read_ms += (now() - f0) * 1e3;
+                            g_read_passed = true;
                             if (last_c) last = std::move(lo);
                             if (serve_maya) {   // (read, total, ms, tok/s, reused; new_read= this read's own tokens
                                 const double ms = (now() - t0) * 1e3;   //  from its reused base, read_ms= its own
@@ -17369,6 +17387,7 @@ int main(int argc, char** argv) {
                             forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                     std::string(), lo, nullptr, t_exp);
                             read_ms += (now() - f0) * 1e3;
+                            g_read_passed = true;
                             if (last_c) last = std::move(lo);
                             if (serve_maya) {
                                 const double ms = (now() - t0) * 1e3;

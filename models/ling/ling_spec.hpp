@@ -751,12 +751,13 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     return s;
 }
 
-// ARCH 3's describe(): total - a pack that will not read declares an empty spec, bind() names the error.
+// ARCH 3's describe(): total - a pack that will not read declares an empty spec with the load's words as
+// the placement's note, so the host reports the error and not "reports no placement".
 inline ModelSpec describe_config(const ModelConfig& cfg) {
     try {
         return describe(read_facts(cfg.pack), cfg);
-    } catch (const std::exception&) {
-        return empty_spec();
+    } catch (const std::exception& e) {
+        return refused_spec(empty_spec(), "ling: " + std::string(e.what()));
     }
 }
 

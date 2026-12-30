@@ -416,6 +416,9 @@ struct Rig {
         hc.group_min = group_min;
         hc.check_picks = picker != nullptr;
         hc.stuck_ms = 60, hc.retry_ms = 5;
+        // (PLAN-adopt-room2-144) the start check's hand-over window: the production host waits 60 s (host_main leaves
+        // the default); a test's first turn must not outlast it, so the Rig shortens it.  Only read when start_room.)
+        hc.start_room_wait_s = 0.5;
         if (set) set(sc, hc);
         store = std::make_unique<conv::Store>(spec, *mem, sc);
         store->load_dir();
@@ -2742,8 +2745,10 @@ void adopt_room_cases(bool device) {
                   hc.start_room = true;
               });
         b.loop->take_in(stray.string());
-        // (pre-fix the stray moves in and nothing leaves; the fix: the older chat leaves)
-        first_turn(*b.loop, {fs::path(fbb), stray});
+        // (pre-fix the stray moves in and nothing leaves; the fix: the older chat leaves.  PLAN-adopt-room2-144:
+        // the stray leaves ds/ when the adoption moves it in - before the check, which now waits the hand-over
+        // window - so first_turn waits on fbb, the file the CHECK sheds: that the check ran after the adoption.)
+        first_turn(*b.loop, {fs::path(fbb)});
         CHECK(fs::exists(db / "stray.sgcv"));   // (the stray was taken into the copy's folder)
         CHECK(!fs::exists(ds / "stray.sgcv"));   // (the stray's folder is empty)
         CHECK(!fs::exists(fbb));   // (the older chat left: the folder is under its cap soon after the start)
@@ -2783,6 +2788,45 @@ void adopt_room_cases(bool device) {
         first_turn(*r.loop, {fs::path(fa)});
         CHECK(!fs::exists(fa) && !fs::exists(stray));   // (both left: the taken-in chat has no exception)
         CHECK(r.store->records().empty());   // (the folder is under its cap - empty)
+    }
+
+    // 6. the wire's order (ref/REPORT-int-review5-144 finding S2-3): the server sends its hand-overs
+    // only after it has read the host's ready, so the loop's first turn - whose start_check runs - finds
+    // nothing queued, and the conv_in lands after it.  Cases 1-5 queue the hand-over before the first
+    // turn, an order the wire never makes.  Here the first turn runs with nothing queued and the
+    // hand-over arrives after: the check must wait for the hand-over window, not run before it - else it
+    // sheds the file the hand-over is bringing and the chat a recovery was bringing back is lost.
+    {
+        const fs::path d = base / "real_order";
+        fs::create_directories(d);
+        const std::string fa = saved_chat(device, d, 8, 8);
+        CHECK(!fa.empty() && fs::exists(fa));   // (the first chat saved)
+        const uint64_t one = fs::file_size(fa);
+        const fs::path stray = d / "stray.sgcv";
+        fs::copy_file(fa, stray);
+        Rig r(device, 2, 0, 4, 64, d.string(), 7, -1, toy::kContext, nullptr, 2048,
+              [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                  sc.dir_cap = one + one / 2;   // (over by one file's half: one chat leaves)
+                  hc.start_room = true;
+              });
+        conv::Record* stray_rec = nullptr;
+        for (conv::Record* rec : r.store->records())
+            if (rec->file == stray.string()) stray_rec = rec;
+        CHECK(stray_rec != nullptr && r.store->records().size() == 2);   // (the stray indexed beside the chat)
+        stray_rec->stamp = 0;   // (pinned the oldest: the check sheds it first - the window is about this file)
+        // The loop's first turn runs with nothing queued, as on the wire (the conv_in is in flight):
+        std::thread th([&] { r.loop->run(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));   // (the first turn ran: its check ran - before the fix - or waits for the window)
+        r.loop->take_in(stray.string());   // (the hand-over arrives after the first turn, as on the wire)
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));   // (the window closes; the check runs then, the hand-over taken in first)
+        r.loop->quit();
+        th.join();
+        CHECK(fs::exists(stray));   // (the stray stands: the check waited for the hand-over, never shed it)
+        uint64_t used = 0;
+        int files = 0;
+        for (const auto& e : fs::directory_iterator(d))
+            if (e.path().extension() == ".sgcv") ++files, used += e.file_size();
+        CHECK(files == 1 && used <= one + one / 2);   // (the folder is under its cap: the older chat left)
     }
 
     fs::remove_all(base);

@@ -37,6 +37,8 @@ import park_build                  # noqa: E402
 
 GROW_RE = re.compile(r"grow|granule|back a", re.I)
 REFUSE_RE = re.compile(r"refus", re.I)
+# a full card: the expert cache makes the chat's room, so the card's total may fall across the read
+GIVE_RE = re.compile(r"expert cache gives (\d+) MiB to the slots")
 
 
 def elastic_evidence(engine_log: str) -> dict:
@@ -51,6 +53,7 @@ def elastic_evidence(engine_log: str) -> dict:
     on = [ln for ln in lines if ln not in off]
     return {"lines": lines, "off_lines": off, "said_on": bool(on),
             "grow_lines": [ln for ln in engine_log.splitlines() if GROW_RE.search(ln)],
+            "gave_mib": sum(int(m) for m in GIVE_RE.findall(engine_log)),
             "refuse_lines": [ln for ln in engine_log.splitlines() if REFUSE_RE.search(ln)]}
 
 
@@ -124,7 +127,7 @@ def elastic_verdict(res: dict) -> tuple:
         # load against a whole-card used figure after the read (or the reverse) is not a comparison
         bad.append(f"the before/after figures come from different sources "
                    f"({res['before']['source']} vs {res['after']['source']}) - not comparable")
-    elif res["after"]["used"] <= res["before"]["used"]:
+    elif res["after"]["used"] <= res["before"]["used"] and not ev.get("gave_mib"):
         bad.append(f"the footprint did not grow across the read: {res['before']['used']} -> "
                    f"{res['after']['used']} bytes ({res['before']['source']})")
     g = (f"kv {res['before']['kv']} -> {res['after']['kv']}"
@@ -135,7 +138,7 @@ def elastic_verdict(res: dict) -> tuple:
             f"VRAM after load {res['before'] and res['before']['used']} / after the read "
             f"{res['after'] and res['after']['used']} ({g}, source "
             f"{res['before'] and res['before']['source']}); read {res['prompt_tokens']} tokens answered "
-            f"{res['tail']!r}; grow lines {len(ev['grow_lines'])}, refusals {len(ev['refuse_lines'])}")
+            f"{res['tail']!r}; grow lines {len(ev['grow_lines'])}, the experts gave {ev.get('gave_mib', 0)} MiB, refusals {len(ev['refuse_lines'])}")
     return (not bad, line if not bad else "; ".join(bad) + " | " + line)
 
 

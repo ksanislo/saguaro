@@ -57,7 +57,8 @@ public:
         int node = -1;   // the card's NUMA node
         uint32_t t_up = 0, t_down = 0;
         size_t n = 0, up_e = 0, down_e = 0;
-        uint64_t off_up = 0, off_down = 0;   // the tensors' byte offsets in the pack
+        uint64_t off_up = 0, off_down = 0;   // the tensors' byte offsets in their files
+        int file_up = 0, file_down = 0;      // those files, of build()'s list
         const uint8_t* map_up = nullptr;     // the mapped tensors (the file tier's source when no fd)
         const uint8_t* map_down = nullptr;
         bool cache = true;   // false: never in VRAM (the card has no rows for the type) - the lane only
@@ -79,7 +80,7 @@ public:
 
     int add_layer(const Layer& L);   // the layer's index here
     // the tiers by the options and the profile (or the first experts of each block in turn); `path` the pack
-    void build(const ResidencyOpts& o, const std::string& path);
+    void build(const ResidencyOpts& o, const std::vector<std::string>& files);
     bool all_resident() const { return all_resident_; }
 
     // the step's view: the device pointer tables (n entries each, null = the lane) on the layer's card
@@ -166,6 +167,7 @@ private:
 
     std::vector<Layer> L_;
     std::vector<std::vector<int>> slot_of_;                   // (layer, expert) -> the card pool's slot, -1 none
+    void copy_to_ram(std::vector<std::pair<int, int>> want);   // (layer, expert)
     std::vector<std::vector<std::vector<uint8_t>>> ram_;      // (layer, expert) -> the RAM copy (empty none)
     std::unique_ptr<saguaro::experts::HostMem> tier_mem_;     // SAGUARO_NC_EXPERT_TIER: the shared store, ram_ stays empty
     std::unique_ptr<saguaro::experts::TieredSource> tier_;
@@ -186,8 +188,9 @@ private:
     double ep_part_of(const Layer& L) const { return !ep_share_set_ && L.far_part > 0 ? L.far_part : ep_share_; }
     double ep_share_ = 0.5;   // DS4_EP's share (NEMOCHONK_EP_SHARE, read at the first EP use; the pool pick's cap)
     bool ep_share_read_ = false;
-    std::string path_;
-    int fd_ = -1;
+    std::vector<std::string> files_;
+    std::vector<int> fds_;
+    void close_files();
     bool all_resident_ = true;
     mutable std::mutex mu_;
     ExpertStats st_;

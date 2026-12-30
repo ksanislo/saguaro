@@ -1490,6 +1490,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_test(NAME dp4a_sm60_test COMMAND dp4a_sm60_test)
     set_tests_properties(dp4a_sm60_test PROPERTIES TIMEOUT 60)
   endif()
+  # the float matrices' shared product (wide_gemv.cuh) against a double reference, with times (GPU, no model)
+  if(MAYA_BUILD_TESTS)
+    add_executable(wide_gemv_test tests/wide_gemv_test.cu)
+    target_link_libraries(wide_gemv_test PRIVATE ${_maya_gpu_runtime_target})
+    add_test(NAME wide_gemv_test COMMAND wide_gemv_test)
+    set_tests_properties(wide_gemv_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+  endif()
   # the Volta grouped-WMMA prompt experts (MAYA_PF_WMMA) against a double reference over the same FP16 weights
   # (GPU, synthetic, no model); skips with 77 below sm_70
   if(MAYA_BUILD_TESTS AND MAYA_ENABLE_CUDA)

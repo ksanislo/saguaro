@@ -91,6 +91,19 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 their per-step bound and FAIL only past it; greedy texts are never compared for equality.  The
                 whole within SMALL_RAM_DEADLINE_S (900: the plan's 15 minutes a model on a P40) a model, and the
                 step stops only the server it started itself
+  families      tools/gate/families.py (PLAN-gate-families-145: Ling runs on the model host by default from
+                1.4.4, Inkling and others follow; the faults found by hand on 12-28/12-29 - a first question of
+                24K tokens, two chats beside a long read, a chat back after a restart - would not have failed
+                today's gate): every installed model whose family is on the host by default (DEFAULT_HOST /
+                HOST_DEFAULT True in serve/families/*.py and serve/qfn_host.py) or named with --families, each
+                skipped with a line where the model is not on the host machine, four scenarios per model on
+                fresh starts the step stops again: (shorts) the three short questions; (first-long) a 24K-token
+                FIRST question on a fresh start; (chat-beside) a chat beside that read - first words and pause;
+                (restart) a restart, then the chat goes on with its cached tokens (the engine's own save line
+                before the stop, its restore line after - saves without a restore line FAIL).  PASS rules are
+                about behaviour (answered, cached, no error line, no hang), never about identical text; speeds
+                are written, not judged.  The whole within FAMILIES_DEADLINE_S (360: the plan's 6 minutes a
+                model) a model, and the step stops only the server it started itself
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
   soak          (rc tags by default; --soak forces it on any ref, --no-soak skips it; --soak-min N, 15-30,
                 default 20) the install's own server started like the other steps, then
@@ -102,7 +115,7 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 the report carries TTFT p50/p90 first-turn vs resume and the total answers.  Its own ledger
                 lines are judged by the ram-growth step's two rules too
 
-Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer, long-ctx, ram-growth, small-ram and the load step (1.3.4: its mangonel rc1 and
+Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer, long-ctx, ram-growth, small-ram, families and the load step (1.3.4: its mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine; Paul had to stop his Qwen4
 by hand) - the gate clears production off the cards first, per host: a CLAIM line in the host's /tmp/gpu-status
 (removed after), the host's agents held, production stopped, and ALWAYS restored (a trap EXIT - the script's
@@ -171,7 +184,7 @@ probe PATH, the reserve and the sm_86 arch bugs).  In order:
                 --update --config <the gate's own config> must replace the held engine through the file-in-use rule
                 (the one from before aside as <exe>.update-running) and exit 0 - a ref without the rule fails here
                 (the link cannot write the held file; the update rolls back)
-  served-smoke, monitor, page, restart-saves, long-answer, long-ctx, small-ram, load
+  served-smoke, monitor, page, restart-saves, long-answer, long-ctx, small-ram, families, load
                 the model steps - the same steps the Linux hosts run, with the install's own commands - SKIP
                 (and pass) while nvidia-smi does not answer: they apply once the VM gets a GPU.  Each prints its
                 SKIP line before anything else, so a cardless VM never pays for a model load
@@ -287,10 +300,13 @@ HOSTS = {
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
 MODEL_STEPS = ("stock-start", "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx",
-               "ram-growth", "small-ram", "load", "soak")   # monitor/page/ram-growth/soak start the server when none is up; small-ram starts and stops its own per scenario
+               "ram-growth", "small-ram", "families", "load", "soak")   # monitor/page/ram-growth/soak start the server when none is up; small-ram and families start and stop their own per scenario
 # The small-ram step's deadline per model (PLAN-gate-small-ram-144 item 3: the whole of the new steps within
 # 15 minutes a model on a P40).  The tool FAILs with the figures when a scenario would run past it.
 SMALL_RAM_DEADLINE_S = 900
+# The families step's deadline per model (PLAN-gate-families-145 item 2: at most 6 minutes a model).  The tool
+# FAILs with the figures when a scenario would run past it.
+FAMILIES_DEADLINE_S = 360
 # The soak step's minutes (the plan gate-soak-betas: every RC that looks ready to go gets a 15-30 minute load
 # test): --soak-min N, allowed 15-30, default 20.  The step runs for rc tags by default; --soak forces it on
 # any ref (a beta's run), --no-soak skips it (a beta run, or a quick rc re-check - which then makes the rc
@@ -587,10 +603,10 @@ def derive_longctx_config(cfg_path, log_path, out_path):
 
 # ------------------------------------------------------------------------------------------------ the steps
 _BASE_LINUX_STEPS = ("update", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
-                     "restart-saves", "long-answer", "long-ctx", "ram-growth", "small-ram", "soak")
+                     "restart-saves", "long-answer", "long-ctx", "ram-growth", "small-ram", "families", "soak")
 _BASE_WIN_STEPS = ("update", "check", "setup", "build-log", "probe", "update-running", "served-smoke",
                    "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth", "small-ram",
-                   "soak")
+                   "families", "soak")
 
 
 def _parse_step_names(value, flag: str) -> list | None:
@@ -677,7 +693,8 @@ def steps_for(host: str, ref: str, a) -> list:
              ("long-answer", _step_long_answer(beta, a)),
              ("long-ctx", _step_long_ctx(beta, a)),
              ("ram-growth", _step_ram_growth(beta, a)),
-             ("small-ram", _step_small_ram(beta, a))]
+             ("small-ram", _step_small_ram(beta, a)),
+             ("families", _step_families(beta, a))]
     # --only names a conditional step to run alone (--only soak on a commit, --only load): naming it
     # brings it in even when its default rule would leave it out; --no-soak still vetoes a named soak.
     if a.load or (only and "load" in only):
@@ -1506,13 +1523,15 @@ def _step_stock_start(beta: str, a, host: str) -> str:
     exit 1
   fi
 """
-    chat = f"""\"$BETA/.venv/bin/python\" - \"$PORT\" <<'PY' || rc=1
+    chat = f"""\"$BETA/.venv/bin/python\" - \"$PORT\" \"$CFG\" <<'PY' || rc=1
 import json, sys, urllib.request
+with open(sys.argv[2], encoding="utf-8") as f:
+    key = json.load(f).get("api_key")
 req = urllib.request.Request(
     f"http://127.0.0.1:{{sys.argv[1]}}/v1/chat/completions",
     data=json.dumps({{"model": "stock-start", "messages": [{{"role": "user", "content": "ping"}}],
                       "max_tokens": 4, "stream": False}}).encode(),
-    headers={{"Content-Type": "application/json"}})
+    headers={{"Content-Type": "application/json", **({{"Authorization": "Bearer " + str(key)}} if key else {{}})}})
 with urllib.request.urlopen(req, timeout=300) as resp:
     assert resp.status == 200 and json.load(resp)["choices"], "no choices in the stock start's first chat"
 PY
@@ -1652,6 +1671,46 @@ def _step_load(beta: str, a) -> str:
     return f"""cd {beta} || exit 1
 if [ ! -f tools/parity_load.py ]; then echo "SKIP load: tools/parity_load.py is not in this tree"; exit 0; fi
 .venv/bin/python tools/parity_load.py --steady-s {a.steady_s}
+"""
+
+
+def _families_arg(a) -> str:
+    """The --families flag for the families tool's --list-models (the family selection: the host-default
+    families plus the ones named here), empty when the flag was not given."""
+    fams = str(getattr(a, "families", "") or "").strip()
+    return f" --families {shlex.quote(fams)}" if fams else ""
+
+
+def _families_note(a) -> str:
+    """The empty-selection line's tail: nothing named with --families when the flag was not given."""
+    return "" if str(getattr(a, "families", "") or "").strip() else " and no --families named one"
+
+
+def _step_families(beta: str, a) -> str:
+    """The families step (PLAN-gate-families-145): tools/gate/families.py per model - every installed model
+    whose family is on the host by default (DEFAULT_HOST / HOST_DEFAULT True in serve/families/*.py and
+    serve/qfn_host.py - Ling since 1.4.4) or named with --families (the tool's --list-models), each skipped
+    with a line where the model file is not on the host machine, four scenarios per model on fresh starts the
+    step stops again.  The whole within FAMILIES_DEADLINE_S a model (the plan's 6 minutes); the step stops only
+    the server it started itself.  Nothing selected is not a fail: the step says so and exits 0."""
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+{_out_block(a)}
+PLAN=$("$BETA/.venv/bin/python" tools/gate/families.py --root "$BETA" --list-models{_families_arg(a)}) || exit 1
+if [ -z "$PLAN" ]; then
+  echo "families: nothing to run - no installed model of a host-default family (serve/families/*.py's DEFAULT_HOST / HOST_DEFAULT){_families_note(a)}"
+  exit 0
+fi
+RC=0
+while IFS=$'\\t' read -r NAME CFG MODEL FAMILY; do
+  if [ -n "$MODEL" ] && [ ! -e "$MODEL" ]; then
+    echo "SKIP families [$NAME]: the model $MODEL is not on this host"
+    continue
+  fi
+  echo "families [$NAME] ($FAMILY): $CFG"
+  "$BETA/.venv/bin/python" tools/gate/families.py --config "$CFG" --root "$BETA" --port {a.port} --out "$GATE_OUT" --deadline-s {FAMILIES_DEADLINE_S}{_keep_work_arg(a)} || RC=1
+done <<< "$PLAN"
+exit $RC
 """
 
 
@@ -2011,6 +2070,7 @@ LONGCTX_REFUSAL_RE = re.compile(
     r"|has no room for another conversation's state"
     r"|no expert slots left to give a context"
     r"|gave all it can"
+    r"|\[host\] slot \d+ ends at \d+ tokens: no memory|The answer was stopped here: no memory"
     r"|BADM \d+ 0 (?:ram|solo)\b")
 
 
@@ -2073,7 +2133,8 @@ def longctx_needle_verdict(finish, tokens, max_tokens, answer, needle) -> str | 
 LONGCTX_RESTORE_RE = re.compile(r"ctx_source=(?:disk|ram)\b|sess_event=restored|conversation cache: restored"
                                 r"|back from disk|read back a saved conversation"
                                 r"|took back a \d+-token conversation"
-                                r"|glm slots: fast take \d+ positions(?! from RAM)")
+                                r"|glm slots: fast take \d+ positions(?! from RAM)"
+                                r"|\[host\] conv: a chat of \d+ tokens read back from its file")
 
 
 def longctx_restore_lines(text: str) -> list:
@@ -2358,7 +2419,8 @@ def steps_for_win(ref: str, a) -> list:
              ("long-answer", _step_long_answer_win(beta, a)),
              ("long-ctx", _step_long_ctx_win(beta, a)),
              ("ram-growth", _step_ram_growth_win()),
-             ("small-ram", _step_small_ram_win(beta, a))]
+             ("small-ram", _step_small_ram_win(beta, a)),
+             ("families", _step_families_win(beta, a))]
     if a.load or (only and "load" in only):
         steps.append(("load", _step_load_win(beta, a)))
     if soak_wanted(ref, a) or (only and "soak" in only and not getattr(a, "no_soak", False)):
@@ -2675,6 +2737,34 @@ def _step_small_ram_win(beta: str, a) -> str:
             + "    continue\n"
             + "  }\n"
             + f'  & ".venv\\Scripts\\python.exe" tools\\gate\\small_ram.py --config "$cfg" --root "$BETA" --port {a.port} --out "$GATE_OUT" --deadline-s {SMALL_RAM_DEADLINE_S}{_keep_work_arg(a)}\n'
+            + "  if ($LASTEXITCODE -ne 0) { $rc = 1 }\n"
+            + "}\n"
+            + "exit $rc\n")
+
+
+def _step_families_win(beta: str, a) -> str:
+    """The families step on the Windows VM (PLAN-gate-families-145): the same step as the Linux hosts, in
+    PowerShell - the tool's own family list (the host-default families plus --families-named ones), each model
+    the tool runs its four scenarios on.  SKIPs without a card (the VM has no GPU passthrough yet; a SKIP is a
+    pass, not a failed release)."""
+    fams = str(getattr(a, "families", "") or "").strip()
+    fam_arg = f" --families {_psq(fams)}" if fams else ""
+    return (f"$BETA = {_psq(beta)}\n"
+            + "Set-Location $BETA\n"
+            + _win_gpu_gate("families") + _win_out()
+            + f'$PLAN = & ".venv\\Scripts\\python.exe" tools\\gate\\families.py --root "$BETA" --list-models{fam_arg}\n'
+            + "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+            + 'if (-not $PLAN) { Write-Output "families: nothing to run - no installed model of a host-default family (serve/families/*.py DEFAULT_HOST / HOST_DEFAULT) is selected"; exit 0 }\n'
+            + "$rc = 0\n"
+            + "foreach ($line in @($PLAN)) {\n"
+            + "  if (-not $line) { continue }\n"
+            + '  $parts = $line -split "`t"\n'
+            + "  $name, $cfg, $model = $parts[0], $parts[1], $parts[2]\n"
+            + "  if ($model -and -not (Test-Path $model)) {\n"
+            + '    Write-Output "SKIP families [$name]: the model $model is not on this host"\n'
+            + "    continue\n"
+            + "  }\n"
+            + f'  & ".venv\\Scripts\\python.exe" tools\\gate\\families.py --config "$cfg" --root "$BETA" --port {a.port} --out "$GATE_OUT" --deadline-s {FAMILIES_DEADLINE_S}{_keep_work_arg(a)}\n'
             + "  if ($LASTEXITCODE -ne 0) { $rc = 1 }\n"
             + "}\n"
             + "exit $rc\n")
@@ -3199,6 +3289,10 @@ def main(argv=None) -> int:
     ap.add_argument("--ram-answers", type=int, default=ram_growth.ANSWERS_DEFAULT, metavar="N",
                     help="the ram-growth step's short answers (default %(default)s; at least "
                          f"{ram_growth.MIN_LINES})")
+    ap.add_argument("--families", default="", metavar="A,B",
+                    help="the families step's extra family list: families to run beside the host-default ones "
+                         "(DEFAULT_HOST / HOST_DEFAULT True in serve/families/*.py and serve/qfn_host.py - "
+                         "comma-separated; the tool's --list-models selection)")
     ap.add_argument("--start-timeout", type=int, default=600, help="the monitor step's wait for the install's "
                                                                      "server to come up (seconds)")
     ap.add_argument("--metrics-url", default=None, metavar="URL",

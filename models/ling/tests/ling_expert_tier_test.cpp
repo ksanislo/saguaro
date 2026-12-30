@@ -256,6 +256,16 @@ int main() {
         CHECK(tier.read(L - 2, NE - 1, got.data(), nullptr, err) && std::memcmp(got.data(), want.data(), kBlob) == 0);
         bool ram = true;
         CHECK(tier.read(L - 2, NE - 1, got.data(), &ram, err) && !ram);   // (served from the drive now)
+        {   // (a prompt read's staging: one from the store and one from the drive in one call, each into its place)
+            std::vector<uint8_t> two(2 * kBlob);
+            const int32_t ids[2] = {NE - 1, 0};
+            uint8_t* const dst[2] = {two.data(), two.data() + kBlob};
+            CHECK(tier.read_many(L - 2, ids, dst, 2, err));
+            CHECK(std::memcmp(dst[0], want.data(), kBlob) == 0);
+            expect_expert(c.n_dense_lead + L - 2, 0);
+            CHECK(std::memcmp(dst[1], want.data(), kBlob) == 0);
+            expect_expert(c.n_dense_lead + L - 2, NE - 1);
+        }
         const uint64_t taken = tier.source().take_back(kSpan, err);
         CHECK(taken >= kSpan);
         CHECK(tier.source().ram().find(L - 2, NE - 1) != nullptr);   // (its place is read in again)
@@ -436,6 +446,214 @@ int main() {
         full.h_owner = {0, -1, -1, -1};
         full.n_res = 1;
         CHECK(lg::pool_take_slot(full.h_slot, full.h_owner, full.n_res, 1, 1, 4) == -1);   // (the table is full)
+    }
+
+    // ---- PLAN-ling-drive-experts-144 step 1: split_cold_parts - a layer whose cold experts outnumber the
+    //      drive cache's slots is served in parts, never refused.  Pure: entries (token, expert), which experts
+    //      are cold, the slot count.  Every part's cold experts must fit the slots, every token's entries must
+    //      stay in ONE part (so the per-token weighted sum runs in entry order - bit-identical to one call with
+    //      every expert in memory), and every entry must be covered exactly once.
+    {
+        struct TestEntry {
+            int t, e;
+            float w;
+        };
+        const auto is_cold_all = [](int) { return true; };
+        // (a) the cold fit: one part, every entry.
+        {
+            std::vector<TestEntry> entries = {{0, 0, 1.f}, {0, 1, 1.f}, {1, 2, 1.f}, {1, 3, 1.f}};
+            const auto parts = lg::split_cold_parts(entries, is_cold_all, 16);
+            CHECK(parts.size() == 1 && parts[0].size() == 4);
+        }
+        // (b) the plan's cold counts from a 16-slot cache: 1, 16, 17, 60 and 512.  Each token takes one expert
+        //      here, so a part packs up to 16 tokens; what must hold is no part's cold over the slots, every
+        //      entry covered once, and every token in exactly one part.
+        for (int n_cold : {1, 16, 17, 60, 512}) {
+            std::vector<TestEntry> entries;
+            for (int i = 0; i < n_cold; ++i) entries.push_back({i, i, 1.f});   // (token i, expert i, all cold)
+            const std::vector<char> cold((size_t) n_cold + 1, 1);
+            const auto is_cold = [&cold](int e) { return e >= 0 && e < (int) cold.size() && cold[(size_t) e] != 0; };
+            const auto parts = lg::split_cold_parts(entries, is_cold, 16);
+            std::vector<char> seen(entries.size(), 0);
+            std::unordered_map<int, int> tok_part;   // (token -> the part it landed in; -1 once it spans two)
+            for (size_t pi = 0; pi < parts.size(); ++pi) {
+                CHECK(!parts[pi].empty());
+                std::vector<int> part_cold;
+                for (size_t idx : parts[pi]) {
+                    CHECK(idx < entries.size());
+                    CHECK(seen[idx] == 0);
+                    seen[idx] = 1;
+                    const int e = entries[idx].e;
+                    if (is_cold(e) && std::find(part_cold.begin(), part_cold.end(), e) == part_cold.end())
+                        part_cold.push_back(e);
+                    const auto it = tok_part.find(entries[idx].t);
+                    if (it == tok_part.end()) tok_part[entries[idx].t] = (int) pi;
+                    else if (it->second != (int) pi) it->second = -1;
+                }
+                CHECK((int64_t) part_cold.size() <= 16);
+            }
+            for (size_t i = 0; i < entries.size(); ++i) CHECK(seen[i] == 1);
+            for (const auto& kv : tok_part) CHECK(kv.second != -1);
+            if (n_cold == 1) CHECK(parts.size() == 1);
+            if (n_cold == 16) CHECK(parts.size() == 1);
+            if (n_cold == 17) CHECK(parts.size() == 2);
+        }
+        // (c) a token whose experts straddle the slot boundary stays whole: token 0's {0,1} fills the two-slot
+        //      cache, token 1's {0,2} cannot join (its new expert 2 would make three), so it forms the next part.
+        {
+            std::vector<TestEntry> entries = {{0, 0, 1.f}, {0, 1, 1.f}, {1, 0, 1.f}, {1, 2, 1.f}};
+            const std::vector<char> cold(3, 1);
+            const auto is_cold = [&cold](int e) { return e >= 0 && e < (int) cold.size() && cold[(size_t) e] != 0; };
+            const auto parts = lg::split_cold_parts(entries, is_cold, 2);
+            CHECK(parts.size() == 2);
+            CHECK(parts[0] == std::vector<size_t>({0, 1}) && parts[1] == std::vector<size_t>({2, 3}));
+        }
+        // (d) packing: four tokens, two distinct cold experts each, a two-slot cache -> one token per part.
+        {
+            std::vector<TestEntry> entries;
+            for (int t = 0; t < 4; ++t)
+                for (int j = 0; j < 2; ++j) entries.push_back({t, t * 2 + j, 1.f});
+            const std::vector<char> cold(8, 1);
+            const auto is_cold = [&cold](int e) { return e >= 0 && e < (int) cold.size() && cold[(size_t) e] != 0; };
+            const auto parts = lg::split_cold_parts(entries, is_cold, 2);
+            CHECK(parts.size() == 4);
+            for (const auto& p : parts) CHECK(p.size() == 2);
+        }
+        // (e) no entries: no parts.
+        {
+            std::vector<TestEntry> entries;
+            CHECK(lg::split_cold_parts(entries, is_cold_all, 16).empty());
+        }
+        // (f) experts the RAM store holds are not cold: they never force a split, however many there are.
+        {
+            std::vector<TestEntry> entries;
+            for (int i = 0; i < 40; ++i) entries.push_back({i, i, 1.f});
+            std::vector<char> cold(40, 0);
+            for (int i = 0; i < 5; ++i) cold[(size_t) i] = 1;   // (only five cold)
+            const auto is_cold = [&cold](int e) { return e >= 0 && e < (int) cold.size() && cold[(size_t) e] != 0; };
+            CHECK(lg::split_cold_parts(entries, is_cold, 16).size() == 1);
+        }
+    }
+
+    // ---- PLAN-ling-drive-experts-144 step 1: the same layer served in parts reads every expert's bytes and is
+    //      never refused.  An empty RAM store and a two-slot cache: one acquire of the 8-expert layer is refused
+    //      (the figure the RX 9070 XT hit - "needs 8 ... its cache holds 2"), but split_cold_parts + acquire and
+    //      release per part - what run_cpu_entries now does - reads all eight.
+    {
+        lg::HostExpertTier tier;
+        std::string err;
+        CHECK(tier.open(x, {}, 0, 2 * ex::file_slot_bytes(x), {}, [] { return ~uint64_t{0}; }, 4, err));
+        CHECK(tier.cache_slots() == 2);
+        {   // (the refusal, kept: a single acquire of more cold experts than the cache holds)
+            std::vector<int32_t> all(NE);
+            for (int e = 0; e < NE; ++e) all[e] = e;
+            ex::Batch b;
+            CHECK(!tier.acquire(0, all.data(), NE, b, err));
+            CHECK(err.find("cache") != std::string::npos);
+        }
+        struct TestEntry {
+            int t, e;
+            float w;
+        };
+        std::vector<TestEntry> entries;   // (tokens 0..3, two experts each - the layer's eight, all cold)
+        for (int t = 0; t < 4; ++t)
+            for (int j = 0; j < 2; ++j) entries.push_back({t, t * 2 + j, 1.f});
+        const auto is_cold = [&](int e) { return tier.source().ram().find(0, e) == nullptr; };
+        const auto parts = lg::split_cold_parts(entries, is_cold, tier.cache_slots());
+        CHECK(parts.size() == 4);   // (two cold experts fill the two-slot cache: one token per part)
+        int served = 0;
+        for (const auto& part : parts) {
+            std::vector<int> part_uniq;
+            for (size_t idx : part) {
+                const int e = entries[idx].e;
+                if (std::find(part_uniq.begin(), part_uniq.end(), e) == part_uniq.end()) part_uniq.push_back(e);
+            }
+            std::vector<int32_t> ids(part_uniq.begin(), part_uniq.end());
+            ex::Batch b;
+            CHECK(tier.acquire(0, ids.data(), (int64_t) ids.size(), b, err));   // (never refused)
+            for (size_t i = 0; i < part_uniq.size(); ++i) {
+                expect_expert(c.n_dense_lead, part_uniq[i]);   // (tier layer 0 is the model's first MoE block)
+                CHECK(b.blobs[i].p != nullptr);
+                CHECK(std::memcmp(b.blobs[i].p, want.data(), kBlob) == 0);
+                ++served;
+            }
+            // (b releases here: its slots free for the next part's reads)
+        }
+        CHECK(served == NE);
+    }
+
+    // ---- PLAN-ling-drive-experts-144 step 5: the split is transparent.  A layer served in parts - the cold
+    //      experts read from a 16-slot cache, each part read, computed and released before the next - gives the
+    //      same output, to the bit, as one call with every expert in memory.  Both paths run the compute in
+    //      cpu_experts' own shape (out zeroed, each token's weighted rows added in their entries' order - the
+    //      out[t] += w down(swiglu(gate x, up x)) of hy4_lane.hpp:139), so what must hold is that the parts hand
+    //      it the same expert bytes, the same weights and the same order per token; this mirrors run_cpu_entries'
+    //      split (split_cold_parts, per part a compute into a part buffer, that part's token rows copied out).
+    //      The plan's cold counts from a 16-slot cache: 1, 16, 17, 60 and 512.  (The engine's compute itself is
+    //      not linked here - this test stays no-GPU, no-engine, as its header says - but the parts' output can
+    //      only differ from one call's if a token's entries are split, reordered or dropped, and that is what
+    //      this checks, byte for byte, at every count.)
+    {
+        const int E = 6;   // (the output's width per token)
+        struct TE {
+            int t, e;
+            float w;
+        };
+        // (a deterministic stand-in for an expert's tensor bytes and a token's input row: the kernel reads both,
+        //  so a wrong expert's bytes or a reordered sum changes the output)
+        const auto wbytes = [](int e, int j) { return (float) (((e * 131 + j * 17) % 251) - 125) / 125.0f; };
+        const auto xrow = [](int t, int j) { return (float) ((t * 37 + j * 11) % 23) / 23.0f - 0.5f; };
+        // (cpu_experts' shape: out[t] += w * (the expert's contribution at x[t]), added in the entries' order)
+        const auto compute = [&](const std::vector<TE>& ents, std::vector<float>& out) {
+            std::fill(out.begin(), out.end(), 0.0f);
+            for (const auto& ce : ents)
+                for (int j = 0; j < E; ++j)
+                    out[(size_t) ce.t * E + (size_t) j] += ce.w * wbytes(ce.e, j) * xrow(ce.t, j);
+        };
+        for (int n_cold : {1, 16, 17, 60, 512}) {
+            const int T = n_cold + 5;   // (every cold expert 0..n_cold-1 is routed to at least once)
+            std::vector<TE> entries;
+            for (int t = 0; t < T; ++t) {
+                entries.push_back({t, t % n_cold, 0.7f});          // (a cold expert - read from the cache)
+                entries.push_back({t, n_cold + t % 3, 0.3f});      // (a RAM-resident expert - never cold)
+            }
+            const auto is_cold = [n_cold](int e) { return e < n_cold; };
+            // (a) one call with every expert in memory.
+            std::vector<float> out_all((size_t) T * E, 0.0f);
+            compute(entries, out_all);
+            // (b) served in parts from a 16-slot cache: split, per part compute, that part's token rows copied.
+            const auto parts = lg::split_cold_parts(entries, is_cold, 16);
+            std::vector<float> out_parts((size_t) T * E, 0.0f);
+            std::vector<char> seen(entries.size(), 0);
+            std::unordered_map<int, int> tok_part;   // (token -> the part it landed in; -1 once it spans two)
+            for (size_t pi = 0; pi < parts.size(); ++pi) {
+                std::vector<TE> part_entries;
+                std::vector<int> part_toks, part_cold;
+                for (size_t idx : parts[pi]) {
+                    CHECK(seen[idx] == 0);
+                    seen[idx] = 1;
+                    part_entries.push_back(entries[idx]);
+                    const int e = entries[idx].e;
+                    if (is_cold(e) && std::find(part_cold.begin(), part_cold.end(), e) == part_cold.end())
+                        part_cold.push_back(e);
+                    if (std::find(part_toks.begin(), part_toks.end(), entries[idx].t) == part_toks.end())
+                        part_toks.push_back(entries[idx].t);
+                    const auto tp = tok_part.find(entries[idx].t);
+                    if (tp == tok_part.end()) tok_part[entries[idx].t] = (int) pi;
+                    else if (tp->second != (int) pi) tp->second = -1;
+                }
+                CHECK((int64_t) part_cold.size() <= 16);   // (the part's cold experts fit the cache's slots)
+                std::vector<float> part_out((size_t) T * E, 0.0f);
+                compute(part_entries, part_out);
+                for (int t : part_toks)   // (this part's token rows into the output, the rest still zero)
+                    std::copy(part_out.begin() + (size_t) t * E, part_out.begin() + (size_t) (t + 1) * E,
+                              out_parts.begin() + (size_t) t * E);
+            }
+            for (size_t i = 0; i < entries.size(); ++i) CHECK(seen[i] == 1);   // (every entry served exactly once)
+            for (const auto& kv : tok_part) CHECK(kv.second != -1);            // (every token in one part)
+            if (n_cold > 16) CHECK(parts.size() > 1);   // (the cold outgrew the cache: it really was split)
+            CHECK(out_all == out_parts);                // (the same output, to the bit)
+        }
     }
 
     std::fprintf(stderr, "ling_expert_tier_test: %d checks, %d failed\n", checks, failures);

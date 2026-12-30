@@ -11,18 +11,22 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
-### Saguaro 1.4.4 (draft)
+### Saguaro 1.4.4 (2026-12-30)
 
-Fixes since 1.4.3-rc1, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
+Fixes since 1.4.3, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
 plus Ling-3.2-air on the model host by default on NVIDIA cards, five more models ported to it, and new settings for
 Pascal cards - these off by default, the fixes on:
 
-New:
+What changes for whom:
 
+- **Setup and the server start with Python 3.10 again** (Ubuntu 22.04's own): they needed a module that came with 3.11.
 - **Ling-3.2-air runs on the model host** on one or two NVIDIA cards under Linux; your config starts without a change.
-  On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to 27, and two chats are answered at once.
-  AMD cards, three and more cards and Windows stay on `saguaro-ling`;
+  It drafts with its MTP layer on the host. On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to
+  27, and two chats are answered at once. AMD cards, three and more cards and Windows stay on `saguaro-ling`;
   `SAGUARO_LING_HOST=0` goes back to it, `=1` asks for the host.
+- **Ling reads pictures.** The setup downloaded the vision file and the engine loaded it, but the server refused every
+  picture in all versions so far; on the model host they work - a picture split over two read calls, or a read stopped
+  inside one, keeps the chat's positions.
 - **Two chats at once by default on the model host**, for every model whose config names no number: where the memory
   holds two at the full context, else one; the start says which and why. A lone chat loses no speed, and a
   `--parallel` in the config always wins.
@@ -36,7 +40,6 @@ New:
   carries the host's saved chats and serves several chats at once, and:
   - Inkling 2: drafting, pictures, and K/V that slides past the card; several chats share one step with the experts
     in RAM, on by default. The CPU lane, expert pairs, four cards and Strata packs are refused by name.
-  - Ling-3.2-air: drafting with its MTP layer, and pictures.
   - DeepSeek-V4.1-Flash: one card; drafting with its DSpark layer (off); pictures through the vision tower its pack
     carries. Tensor parallel, several cards and the RAM/SSD expert store are refused by name.
   - GLM-5.3-Flash: drafting and pictures through its own vision tower.
@@ -44,9 +47,12 @@ New:
     refused by name.
   - MiniMax-M3.1-Flash: the CPU lane, pictures through the pack's own vision tower, and on several cards its stages
     run at once, on by default. The drafters, tensor parallel and the measuring modes are refused by name.
-- **Ling reads pictures.** The setup downloaded the vision file and the engine loaded it, but the server refused every
-  picture in all versions so far; on the model host they work - a picture split over two read calls, or a read stopped
-  inside one, keeps the chat's positions.
+
+- **The speeds page has a full 2x Tesla P40 row**, eight models measured on 1.4.2, thanks to Bg983HjPD992 (#66).
+- **More than four cards for the two Qwens.** The setup laid Qwen4 and Qwen3.8-Flash-Next over four NVIDIA cards at
+  most; it now takes up to 16, as the engine does. More than four are planned, not measured by us: reports are welcome.
+  Two work buffers (the Qwens' and NemoChonk's prompt reads) had room for eight cards, and a ninth shared the first
+  card's; they have room for 16, and a card past a limit is refused by name.
 
 Four new settings for Pascal cards (compute capability 6.x; only the Tesla P40 is measured), all off by default
 and bit for bit the same results, thanks to Bg983HjPD992:
@@ -68,18 +74,28 @@ and bit for bit the same results, thanks to Bg983HjPD992:
 Each of these, with `prefill_mmq_skip`, `sm61_dense_mmq` and `sm61_dense_mmq_skip` and `--vram-elastic`, now says at
 the load what it took or why it did not - `ACTIVE` or the reason - when it is on, and is silent when off.
 
-Switches, all off until measured:
+For AMD:
 
-- `SAGUARO_HOST_READ_WAIT_CHUNK`: a long read takes short chunks while another chat waits, not only while one writes.
-- `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
-  as `saguaro-qfn` feeds waiting reads with the running ones.
-- `SAGUARO_HOST_POINTS`: Glimmer and NemoChonk declare a restore point every 16,384 tokens of a read, as Qwen's
-  does, so a long chat's edited turn can go back to its point instead of reading from the start.
-- `SAGUARO_READ_STOP_LAYER`: a cancelled long prompt read stops between two layers of its chunk instead of at the
-  chunk's end - before, the chunk ran to its end first (4.6 s on two and four Tesla T4s, 3.1 s on an RX 9070 XT;
-  `saguaro-qfn` stops in 2.5 s).
-- `SAGUARO_HY4_HOST_JOIN`: Hy4's several chats' rows share one pass over the conversations' memory each, as the other
-  host families run; with its drafter on, the rows run one after the other whichever switch is on.
+- **Ling writes at 75 tokens/s instead of 40 on a Radeon RX 9070 XT** (Ling-3.2-air Maya-S, one chat): the server starts
+  its engine with `GPU_MAX_HW_QUEUES=8` on the RX 9000 cards. Your own value in the config's `"env"` or the shell wins.
+- **Ling on the model host takes the setup's `--ram-cap-gib`.** The setup's Ling RAM question - how much RAM Saguaro
+  may use - writes `--ram-cap-gib` into the config; the model host had no key for it and refused the config, so a
+  config that answered the question on an AMD card could not start there. The host takes the cap now: the plan gives
+  the experts what the room leaves, never more than the cap, and reads the rest from the drive - as `saguaro-ling`
+  does.
+- A HIP build takes `--gpus 0` as `--gpu 0` does.
+
+For Macs:
+
+- Mac: a command buffer macOS ended no longer ends the session: the runtime takes work again, Glimmer drops the
+  read's threads and the steps in its lanes, and its drafter drafts again when the device was what failed it. A
+  drafter that failed stays off until the next load, said once, and a device error fails the step instead of ending
+  the program. A fault in Saguaro itself still ends the session.
+- On a Mac the model host refuses a picture file in plain words.
+
+For contributors:
+
+- The AMD syntax check (`tools/hip_syntax_check.py`) covers the six families the model host can carry.
 
 Faster:
 
@@ -113,9 +129,24 @@ The model host's ported models, measured against their old engines on Tesla T4s:
 
 Fixed:
 
+- Qwen on the model host: a prompt read no longer fails with "a device sync after the read failed" when a very long
+  chat is moved back onto the cards at the same moment. The read waited for the whole card to be idle; it now waits for
+  its own work only, as `saguaro-qfn` does.
+- **A chat on the model host no longer loses its memory to the chat before it.** When a chat left the memory while an
+  answer or a read was running, the next one could take its place and have it taken away at the next pause: the answer
+  ended with "the conversation's K/V in RAM is not pinned for the card", or could go wrong. It was in 1.4.3 too.
+- **Qwen on one NVIDIA card with one chat at a time and pictures: long chats no longer end with "no memory".** For that
+  choice the setup turns on `vram_elastic`, whose expert cache never gave its room to a growing chat on the model host
+  (Linux, since 1.4.3). The host now leaves it off: the experts make room for the chats and the pictures. Your config
+  stays as it is. For 1.4.3, `"vram_elastic": false` in the config does the same.
+- **An idle Qwen engine is no longer stopped a minute after its last answer.** On `saguaro-qfn` the engine could still
+  count itself busy when an answer ended before its last window did, and the watchdog then stopped it for making no
+  progress. (#74, thanks to Maro-Valenday)
 - **A chat that comes back without its last answer's thinking saves only what is new.** The first save after a restart or
   a parked chat's return wrote the whole conversation again (hundreds of MB on a long chat). A chat that only shares
-  the opening with a saved one still gets a file of its own.
+  the opening with a saved one still gets a file of its own; on the model host only while the memory has room for a copy.
+- Ling on a PC whose RAM does not hold the model: no more "needs N experts from the drive at once" errors, and what stays on
+  the drive is read through the system's file cache while free RAM holds it (a 30K prompt 19-20 s, was 40-53 s, with 14 GB on an RX 9070 XT).
 - **Inkling 2 on a 16 GB AMD card no longer runs out of GPU memory when the first question is a long one**: the read asks
   for its work memory first, and the least used experts make room. 1.4.3 has the same fault.
 - A chat a server hands over at the start is no longer removed by the check of the session folder's size.
@@ -132,6 +163,8 @@ Fixed:
 - **Three or more chats that the card had no memory for no longer wait for each other for ever, without an error.**
   A read refused for card memory now parks one idle chat to make room and tries the rest again; before, three or more
   chats could wait for ever.
+- **The model host ends a cancelled chat before the next read's chunk, not a whole chunk after it**; before, the done
+  came a whole chunk late - 21 s in a Tesla P40 log.
 - **Glimmer: after a card fails, the chats go on from their last kept state** - the answer so far included - instead
   of the session ending; a fault before a chat's first token re-reads the chat from the start. The other families
   still end the session, as before.
@@ -159,10 +192,66 @@ Fixed:
 - Qwen on `saguaro-qfn`: a chat read back from its session file now saves only what is new; before, the first save
   after the read copied the whole conversation again on the serve thread - 4 s for 500K tokens, every slot stopped -
   though the file already held it. (#58, thanks to StrikeDeader)
+- **The web chat says why a turn stopped at the MCP tool-round limit.** The ninth call's result said only "not run"
+  and the answer's footer nothing, with the reason only in "About this answer"; the skipped call now says "Tool-round
+  limit reached (N). This call did not run." and the answer's footer "Tool-round limit reached (N). Send a new message
+  to continue." A call skipped or stopped for another reason keeps its text. The cap itself is unchanged. (#71, thanks
+  to Maro-Valenday)
+- The tests that start a fake engine script start it through the Python interpreter instead of as a program, which
+  Windows will not run (#73, thanks to Maro-Valenday; the whole suite has not been run on Windows here).
+- **NemoChonk reads model files that come in several parts.** The engine took one file only, so unsloth's UD-Q8_K_XL
+  (two parts, 58 GB) downloaded whole and then failed to start; it now takes every part of a set, from any part's
+  name, and says which one is missing. (#67, thanks to Bg983HjPD992)
+- NemoChonk's experts in RAM run on the processor's vector instructions for the K-quant and IQ files (Q2_K to Q6_K, the
+  UD packs) too, as MXFP4's did: on two Xeon E5-2660 v2 with every expert in RAM, Q2_K writes 9.9 instead of 4.0
+  tokens/s and reads 26 instead of 7. `NEMOCHONK_LANE_VECTOR=0` goes back.
+- NemoChonk loads faster when its experts live in RAM: the copies are read in file order on eight threads, and a file
+  too big to stay cached beside them no longer pushes them into swap. A model larger than the cards is split by the part
+  of its experts each card can hold, so the draft layer and the head no longer leave the last card short.
+- **NemoChonk's first word is picked from its own prompt.** With normal sampling (or `logprobs`), 1.4.3 could pick an
+  answer's first token from numbers the cards had not finished: a stray token or an empty answer right after a load, and
+  the previous request's choice later on.
+- NemoChonk runs the parts of a file that are BF16 or F32 (UD-Q8_K_XL's dense layers) many times faster on graphics
+  cards. They were computed in double precision before.
+- **Inkling 2's setup checks for zstd before it offers a Strata pack.** A build without `zstd.h` + `libzstd` reads
+  `.strata` packs only by refusing them at load, and the setup built such an engine and recommended SQ-20 anyway;
+  now it checks the same two things CMake does, recommends the unsloth GGUF without them and names the package
+  that fills the gap (`libzstd-dev` on Debian/Ubuntu, `libzstd-devel` on Fedora, `zstd` on Arch), `--check` lists
+  it, and an engine already built without zstd is rebuilt once the headers are there. (#70, thanks to Bg983HjPD992)
+- **Qwen4's DMTP drafter is no longer offered.** The setup and the Models page no longer offer it or its download:
+  the API server does not use it (the engine falls back to the MTP drafts), and it measured slower than the MTP
+  drafts alone on a Tesla P40 - 38.9 against 74.6 tokens/s (Maro-Valenday). `--setup --draft dmtp` says so in one
+  sentence and drafts with the MTP block; existing configs with `--draft dmtp` keep starting with the MTP drafts;
+  the engine's code stays. (#72, thanks to Maro-Valenday)
+- **A downloaded model file is read before the config is written.** The setup reads the file's header with the
+  family's own check - NemoChonk's loader's own refusals (a part missing or out of place, another architecture) and Inkling 2's
+  `.strata` pack header - so a file that cannot start is reported in words, with the setup's exit code not 0,
+  instead of after a 20-60 GB download and a failed start. (#67, #70; thanks to Bg983HjPD992)
+- **Muse Glimmer loads the published files that carry no `vocab_size` key** - unsloth's UD files and ggml-org's
+  conversions: the loader takes the vocabulary from the token list's length, as the drafter's path already did with
+  its selector tensors; a file with neither the key nor a token list is refused by name (#65, thanks to
+  Bg983HjPD992).
+- **Muse Glimmer accepts the `llama4` tokenizer label** that ggml-org's conversions (and the pack's own drafter)
+  carry: it is the same split as `inkling2` - GPT-4o's o200k - which the tree already read, so the files' token
+  ids are the ones they always were (#65, thanks to Bg983HjPD992).
+- **Muse Glimmer runs the unsloth files whose attention weights are not all one type** - their q, k, v, gate and output
+  projections carry different quantisations (the Q4_K + Q5_K + Q6_K mixes): the model binds them now, each projection
+  run by its own type as the other engines do, while a file whose four already share one type keeps the one fused step
+  exactly as it was (#65, thanks to Bg983HjPD992).
+- **Muse Glimmer runs the Q8_0 drafter** - ggml-org's Q8_0 conversion stores the drafter's convolution weights as
+  Q8_0, which the load read as F32 (or BF16) and refused the file on (`blk.0.attn_conv_proj.weight: type 8 where
+  F32 (or BF16) is read`); they are dequantised to F32 at load now, the very bits the kernel would have decoded
+  (#65, thanks to Bg983HjPD992).
+- **The model host names why a model will not load, for every family** - a pack the family will not read (a split
+  GGUF, a missing shard, a header it does not serve) used to leave two cards saying `reports no placement, so it
+  serves one card`; the loader's own words are shown now (#67, thanks to Bg983HjPD992).
+- **Muse Glimmer's catalog lists a file as running only when the loader takes it** - a test builds every published
+  file's own GGUF header, its weight types over the real geometry, and loads the spec through `glimmer_describe`,
+  so the catalog and the loader cannot disagree about which files run (#65, thanks to Bg983HjPD992).
 
 The model host's saved chats:
 
-- **The session folder's size limit holds from the start.** A folder over `--session-dir-gib`, or on a disk under its
+- **The session folder's size limit holds from the start.** A folder over `--session-gib`, or on a disk under its
   reserve, now sheds its old files at the start - the write's own order, one line with the count and the GiB freed -
   instead of staying over until the first save runs the room check.
 - The line that leaves a saved chat no longer says "0 tokens" for one that holds a file: it gives the file's size and
@@ -171,8 +260,6 @@ The model host's saved chats:
   over a limit lowered by hand or by an older setup.
 - Two chats with the same beginning no longer save over one file's name; before, one of them could be gone after a
   restart.
-- After you went back to an earlier message in a chat, or stopped before the next save, a restart could bring back
-  the chat as it was before that. It no longer does.
 - A chat that pauses for memory is settled before it is saved to RAM: it goes on from the state of its answer so
   far, not from before its last step.
 - A chat whose KV window is smaller than two of the engine's K/V pages no longer hangs when its window slides;
@@ -181,30 +268,37 @@ The model host's saved chats:
   and ends once nothing was written for 20 s, says the time still left every 10 s, and its last line names the
   chats saved, already current and left, with why.
 
-For AMD:
+Switches, all off until measured:
 
-- **Ling writes at 75 tokens/s instead of 40 on a Radeon RX 9070 XT** (Ling-3.2-air Maya-S, one chat): the server starts
-  its engine with `GPU_MAX_HW_QUEUES=8` on the RX 9000 cards. Your own value in the config's `"env"` or the shell wins.
-- **Ling on the model host takes the setup's `--ram-cap-gib`.** The setup's Ling RAM question - how much RAM Saguaro
-  may use - writes `--ram-cap-gib` into the config; the model host had no key for it and refused the config, so a
-  config that answered the question on an AMD card could not start there. The host takes the cap now: the plan gives
-  the experts what the room leaves, never more than the cap, and reads the rest from the drive - as `saguaro-ling`
-  does.
-- A HIP build takes `--gpus 0` as `--gpu 0` does.
+- `SAGUARO_HOST_READ_WAIT_CHUNK`: a long read takes short chunks while another chat waits, not only while one writes.
+- `SAGUARO_HOST_READ_JOIN`: a prompt that arrives while another is read joins that read at the next chunk boundary,
+  as `saguaro-qfn` feeds waiting reads with the running ones.
+- `SAGUARO_HOST_POINTS`: Glimmer and NemoChonk declare a restore point every 16,384 tokens of a read, as Qwen's
+  does, so a long chat's edited turn can go back to its point instead of reading from the start.
+- `SAGUARO_READ_STOP_LAYER`: a cancelled long prompt read stops between two layers of its chunk instead of at the
+  chunk's end - before, the chunk ran to its end first (4.6 s on two and four Tesla T4s, 3.1 s on an RX 9070 XT;
+  `saguaro-qfn` stops in 2.5 s).
+- `SAGUARO_HOST_READ_COMPANY`: a read that had company keeps chunks of about 4 s for 20 s after the company left, so a
+  cancelled chat's rest, sent again, does not wait a whole chunk; a read that never had company keeps its whole chunk.
+- `SAGUARO_HY4_HOST_JOIN`: Hy4's several chats' rows share one pass over the conversations' memory each, as the other
+  host families run; with its drafter on, the rows run one after the other whichever switch is on.
+- `SAGUARO_GLM_HOST_DRAFT_BATCH`: one draft call drafts every conversation of a GLM step in groups, instead of one
+  conversation a step; off, the drafts run one row a step as before.
 
-For Macs:
+Known limit, saved chats, as in 1.4.3: on a machine with little free RAM, a very long chat may not come back after a restart ("no
+memory for part kv_q8"), because it needs room twice while it is read from its file. On a PC with 32 GB, a chat of
+330K tokens did not come back, one of 199K did. The file stays. A fix is planned for 1.4.5.
 
-- Mac: a command buffer macOS ended no longer ends the session: the runtime takes work again, Glimmer drops the
-  read's threads and the steps in its lanes, and its drafter drafts again when the device was what failed it. A
-  drafter that failed stays off until the next load, said once, and a device error fails the step instead of ending
-  the program. A fault in Saguaro itself still ends the session.
-- On a Mac the model host refuses a picture file in plain words.
+Known limit, AMD cards on the model host, as in 1.4.3: a chat that leaves the memory may not give all of its RAM back. In our
+use on a Radeon RX 9070 XT with 96 GB, about 39 GB was held after nine hours of constant work, which leaves less room for
+the saved chats; the answers were not affected. Unloading the model (the Models page, `idle_unload_s`, or a restart) frees it. A
+fix is planned for 1.4.5.
 
-For contributors:
+Known limit, NemoChonk: where most of its experts are in RAM (Nano Q2_K on two 16 GB cards), a prompt is read at 14 to
+21 tokens/s, and a second chat may wait minutes for its first words while a long prompt is read. 1.4.3 stopped with an
+error there after a minute.
 
-- The AMD syntax check (`tools/hip_syntax_check.py`) covers the six families the model host can carry.
-
-### Saguaro 1.4.3-rc1 (prerelease)
+### Saguaro 1.4.3 (2026-12-28)
 
 - **Qwen4-35B-A3B and Qwen3.8-Flash-Next now run on Saguaro's model host** (`saguaro-model`), the program that serves
   Muse Glimmer and NemoChonk, on Linux with AMD cards or NVIDIA cards from Pascal on. Your config starts without a
@@ -259,6 +353,13 @@ Models on the model host (Glimmer, NemoChonk, and now Qwen on Linux):
   restore points of each chat that left stayed in RAM and were not counted, so the engine grew over time.
 - Stopping the engine now ends a prompt read at its next piece, keeping what was read, and an answer at its next step.
   Before, a read ran to its end first.
+- After you went back to an earlier message in a chat, a restart could bring back the chat as it was before that. Now it
+  brings back the chat as you left it.
+- In rare cases two chats with the same beginning were saved under one file name, and one of them was gone after a
+  restart. Each now has its own file.
+- A request that sets a temperature but no `top_p`, with a config whose `sampling` names none either, was cut at 0.95; now
+  it is not cut. A `min_p` above 1 and a `penalty_last_n` above 4,096 are limited to those values.
+- A chat hung for ever with a `--kv-window` set by hand to less than two memory units; it now runs.
 - Glimmer and NemoChonk: the Models page lists them as working and can switch to them, and the context slider and the
   engine settings reach the engine. In 1.4.2 the page called both broken and saved settings nobody read.
 - NemoChonk no longer hangs when it cannot start one of its worker threads; the other threads do its work.

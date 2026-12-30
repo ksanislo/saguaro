@@ -128,6 +128,7 @@ MIN_FINAL_FILLER = 256
 # to RAM" - is not a disk save).
 DS4_SAVE_RE = re.compile(r"wrote a conversation to\b")
 GLM_SAVE_RE = re.compile(r"glm slots: (?:fast )?save (\d+) positions(?! to RAM)")
+HOST_SAVE_RE = re.compile(r"\[host\] conv: a chat of (\d+) tokens saved:")   # (the model host, every family)
 # The engine's saved-conversation folder is its own (the plan p0-gm-per-engine item 1): QFN's --session-dir
 # argument; DS4's SAGUARO_DS4_SLOT_DIR and GLM's SAGUARO_GLM_SLOT_DIR environment keys (the setup writes
 # them - saguaro.py's kept_conversations).
@@ -288,6 +289,9 @@ def wait_saved(logs: Logs, mark: tuple, expected: int, timeout: float, poll: flo
             if int(m.group(2)) >= expected - 256:
                 return m.group(0)
         for m in GLM_SAVE_RE.finditer(text):
+            if int(m.group(1)) >= expected - 256:
+                return m.group(0)
+        for m in HOST_SAVE_RE.finditer(text):
             if int(m.group(1)) >= expected - 256:
                 return m.group(0)
         for m in DS4_SAVE_RE.finditer(text):

@@ -4,14 +4,18 @@
 #include "nemochonk/model/nc_ep.hpp"
 #include "nemochonk/model/nc_place.hpp"   // (kExpertChunk)
 #include "saguaro/experts/tier_need.hpp"
+#include "saguaro/platform/host_ram.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -113,7 +117,7 @@ struct NcExperts::Gw {
 
 NcExperts::NcExperts() : gw_(std::make_unique<Gw>(this)) {}
 NcExperts::~NcExperts() {
-    if (fd_ >= 0) close_expert_file(fd_);
+    close_files();
 }
 
 std::vector<mem::Evictable*> NcExperts::evictables() { return {&gw_->ram, &gw_->vram}; }
@@ -244,9 +248,15 @@ void NcExperts::read_ep_share() {
     }
 }
 
-void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
+void NcExperts::close_files() {
+    for (int fd : fds_)
+        if (fd >= 0) close_expert_file(fd);
+    fds_.clear();
+}
+
+void NcExperts::build(const ResidencyOpts& o, const std::vector<std::string>& files) {
     o_ = o;
-    path_ = path;
+    files_ = files;
     // SAGUARO_NC_EP_PER_LAYER (ELASTIC-HOST-PLAN §4, step 5): off/on per layer instead of per pair - a chunk
     // given for one layer's room no longer turns EP off for every layer on both cards. OFF until measured.
     ep_per_layer_ = [&] {
@@ -390,37 +400,35 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
             if (slot_of_[li][e] < 0) rest.push_back({use_[li][e], (int) e, (int) li});
     order(rest);
     const size_t keep = o.ram_experts < 0 ? rest.size() : std::min<size_t>((size_t) o.ram_experts, rest.size());
-    const bool tier = expert_tier_on() && nl > 0 && !path.empty();   // (no file to read: experts made in memory, a test's)
+    const bool tier = expert_tier_on() && nl > 0 && !files.empty();   // (no file to read: experts made in memory, a test's)
     if (tier) {
         std::vector<experts::RamStore::Pair> ranked;
         for (size_t i = 0; i < keep; ++i) ranked.emplace_back(rest[i].li, rest[i].e);
         open_tier(ranked);
     }
-    for (size_t i = 0; i < keep && !tier; ++i) {
-        const Layer& L = L_[(size_t) rest[i].li];
-        auto& r = ram_[(size_t) rest[i].li][(size_t) rest[i].e];
-        r.resize(L.up_e + L.down_e);
-        std::memcpy(r.data(), L.map_up + (size_t) rest[i].e * L.up_e, L.up_e);
-        std::memcpy(r.data() + L.up_e, L.map_down + (size_t) rest[i].e * L.down_e, L.down_e);
+    close_files();
+    for (const std::string& f : files) fds_.push_back(open_expert_file(f));
+    if (!tier) {
+        std::vector<std::pair<int, int>> want;
+        for (size_t i = 0; i < keep; ++i) want.emplace_back(rest[i].li, rest[i].e);
+        copy_to_ram(std::move(want));
     }
     if (!tier && o_.ram_bytes >= 0 && ram_bytes() > (uint64_t) o_.ram_bytes)   // (SAGUARO_NC_EXPERT_TIER keeps to it)
         std::fprintf(stderr, "[nemochonk] the experts' RAM copies take %zu MiB, the plan has %llu MiB for them\n",
                      ram_bytes() >> 20, (unsigned long long) o_.ram_bytes >> 20);
-    if (fd_ >= 0) close_expert_file(fd_);
-    fd_ = path.empty() ? -1 : open_expert_file(path);
     for (size_t li = 0; li < nl; ++li) publish((int) li);
 }
 
 // The shared tiers over the pack: an expert is its up rows and its down rows.
 void NcExperts::open_tier(const std::vector<experts::RamStore::Pair>& ranked) {
     experts::ExpertLayout x;
-    x.files = {path_};
+    x.files = files_;
     x.n_expert = (int64_t) L_[0].n;
     x.align = kExpertAlign;
     experts::RamOptions r;
     for (const Layer& L : L_) {
         if (L.n != L_[0].n) throw std::runtime_error("nemochonk experts: SAGUARO_NC_EXPERT_TIER needs as many experts in every block");
-        x.layers.push_back({{0, L.off_up, L.up_e, L.up_e}, {0, L.off_down, L.down_e, L.down_e}});
+        x.layers.push_back({{L.file_up, L.off_up, L.up_e, L.up_e}, {L.file_down, L.off_down, L.down_e, L.down_e}});
         r.layer_node.push_back(L.node);
     }
     r.budget = o_.ram_bytes < 0 ? x.total_bytes() + (uint64_t) (x.n_layers() * x.n_expert) * experts::kPage : (uint64_t) o_.ram_bytes;
@@ -463,6 +471,53 @@ bool NcExperts::take_ram() {
     return ram_refill_ && ram_refill_->quiet(tier_->ram().bytes(), o_.host ? o_.host->expert_room() : ~uint64_t{0});
 }
 
+// The RAM copies, read in file order on a few threads.  Where the copies and the file's cached pages do not both fit in
+// RAM, each range leaves the page cache once copied: else the kernel swaps the copies out to keep the file's pages.
+void NcExperts::copy_to_ram(std::vector<std::pair<int, int>> want) {
+    std::sort(want.begin(), want.end(), [&](const auto& a, const auto& b) {
+        const Layer &A = L_[(size_t) a.first], &B = L_[(size_t) b.first];
+        return std::make_pair(A.file_up, A.off_up + (uint64_t) a.second * A.up_e) < std::make_pair(B.file_up, B.off_up + (uint64_t) b.second * B.up_e);
+    });
+    uint64_t bytes = 0;
+    for (const auto& [li, e] : want) bytes += L_[(size_t) li].up_e + L_[(size_t) li].down_e;
+    const auto avail = maya::platform::host_ram_available_bytes();
+    const bool drop = avail && 2 * bytes > *avail;
+    const auto part = [&](int f, uint64_t off, const uint8_t* map, uint8_t* dst, size_t n) {
+        const int fd = (size_t) f < fds_.size() ? fds_[(size_t) f] : -1;
+        if (fd < 0 || !pread_all(fd, dst, n, off)) std::memcpy(dst, map, n);   // no file: the mapping (same bytes)
+#if defined(__linux__)
+        else if (drop) (void) ::posix_fadvise(fd, (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
+#endif
+    };
+    std::atomic<size_t> next{0};
+    std::mutex m;
+    std::exception_ptr err;
+    const auto work = [&] {
+        try {
+            for (size_t i; (i = next.fetch_add(1)) < want.size();) {
+                const Layer& L = L_[(size_t) want[i].first];
+                const uint64_t e = (uint64_t) want[i].second;
+                auto& r = ram_[(size_t) want[i].first][(size_t) want[i].second];
+                r.resize(L.up_e + L.down_e);
+                part(L.file_up, L.off_up + e * L.up_e, L.map_up + e * L.up_e, r.data(), L.up_e);
+                part(L.file_down, L.off_down + e * L.down_e, L.map_down + e * L.down_e, r.data() + L.up_e, L.down_e);
+            }
+        } catch (...) {
+            next = want.size();
+            std::lock_guard<std::mutex> g(m);
+            err = std::current_exception();
+        }
+    };
+    std::vector<std::thread> th;
+    try {
+        for (int t = 1; t < 8 && (size_t) t < want.size(); ++t) th.emplace_back(work);
+    } catch (const std::system_error&) {   // fewer threads
+    }
+    work();
+    for (std::thread& t : th) t.join();
+    if (err) std::rethrow_exception(err);
+}
+
 void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down,
                           experts::Batch* hold) {
     const Layer& L = L_[(size_t) li];
@@ -500,8 +555,9 @@ void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint
         ++st_.lane_file;
     }
     stage.resize(L.up_e + L.down_e);
-    if (fd_ >= 0 && pread_all(fd_, stage.data(), L.up_e, L.off_up + (uint64_t) e * L.up_e) &&
-        pread_all(fd_, stage.data() + L.up_e, L.down_e, L.off_down + (uint64_t) e * L.down_e)) {
+    const auto fd = [&](int f) { return (size_t) f < fds_.size() ? fds_[(size_t) f] : -1; };
+    if (fd(L.file_up) >= 0 && fd(L.file_down) >= 0 && pread_all(fd(L.file_up), stage.data(), L.up_e, L.off_up + (uint64_t) e * L.up_e) &&
+        pread_all(fd(L.file_down), stage.data() + L.up_e, L.down_e, L.off_down + (uint64_t) e * L.down_e)) {
         *up = stage.data();
         *down = stage.data() + L.up_e;
         return;

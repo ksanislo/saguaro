@@ -150,7 +150,10 @@ DS4_SLICES = {
 
 def runtime_rows(family: str) -> dict:
     """runtime/tuning/<family>.toml's rows as {(lookup, target): row} (one row per exact target)."""
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:   # (Python 3.10)
+        from pip._vendor import tomli as tomllib
     data = tomllib.loads((ROOT / "runtime" / "tuning" / f"{family}.toml").read_text(encoding="utf-8"))
     out = {}
     for row in data.get("row", []):

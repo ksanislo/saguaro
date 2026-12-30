@@ -733,6 +733,36 @@ int main() {
         }
     }
 
+    // ---- a chat leaves beside a step, the next one takes its place without a byte more, then the quiet moment comes
+    for (const bool streamed : {false, true}) {
+        Rig r(true, streamed);
+        std::string err;
+        bool step = true;
+        r.store->memory().under_way = [&] { return step; };
+        saguaro::conv::Record* a = r.store->create(0, err);
+        if (a == nullptr) return 1;
+        const auto base = [&](const saguaro::conv::Record& x, size_t i) { return r.spec.state[i].tiers == sm::Tier::host ? x.views[i].host.base : x.views[i].vram.base; };
+        std::vector<const void*> at;
+        for (size_t i = 0; i < r.spec.state.size(); ++i) {
+            write_pattern(r.spec.state[i], a->views[i], 8, (int) i);
+            at.push_back(base(*a, i));
+        }
+        r.store->drop(*a);
+        saguaro::conv::Record* b = r.store->create(1, err);
+        if (b == nullptr) return 1;
+        std::vector<std::vector<uint8_t>> want;
+        for (size_t i = 0; i < r.spec.state.size(); ++i) {
+            if (r.spec.state[i].in_place) check(base(*b, i) == at[i], "the next chat has the place");
+            for (const uint8_t x : live_bytes(r.spec.state[i], b->views[i], 8))
+                if (x != 0) { check(false, "... cleared of the one before"); break; }
+            write_pattern(r.spec.state[i], b->views[i], 8, (int) i + 50);
+            want.push_back(live_bytes(r.spec.state[i], b->views[i], 8));
+        }
+        step = false;
+        r.store->memory().let_go();
+        for (size_t i = 0; i < want.size(); ++i) check(live_bytes(r.spec.state[i], b->views[i], 8) == want[i], "... and keeps it at the quiet moment");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "qfn_store_test: %d failure(s)\n", failures);
         return 1;

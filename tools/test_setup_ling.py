@@ -710,6 +710,102 @@ class Steps(unittest.TestCase):
         self.assertEqual(maya.exe_for_target(maya.LING_TARGET), maya.LING_EXE)
         self.assertEqual((meta["backend"], meta["targets"]), ("hip", ["saguaro-ling", "saguaro-model"]))
 
+    def test_a_fresh_nvidia_setup_builds_both_programs(self):
+        """(update-from-143-144 step 4: a fresh Ling setup on NVIDIA builds BOTH programs - saguaro-ling and the
+        model host that carries the family, one cmake call with -DSAGUARO_HOST_LING=ON - so the first start after
+        the setup has the host the config is served on.  The AMD twin is test_the_amd_build_says_the_file_it_built
+        above; the start/refresh path's twin is tools/test_maya_refresh_targets.py's.)"""
+        root = self.root
+        build = root / "build"
+        build.mkdir(exist_ok=True)
+        nvcc = root / "nvcc"
+        nvcc.touch()
+        (root / "llama" / "ggml").mkdir(parents=True, exist_ok=True)
+        (root / "llama" / "ggml" / "CMakeLists.txt").touch()
+        confs = []
+
+        def fake_steps(conf, build_cmd, env, bat, nvcc=None, **kw):
+            i = build_cmd.index("--target")
+            targets = []
+            for x in build_cmd[i + 1:]:
+                if x.startswith("-"):
+                    break
+                targets.append(x)
+            for target in targets:
+                (build / target).write_text("ELF")
+            confs.append((conf, targets))
+            return None
+
+        saved = {n: getattr(maya, n) for n in ("BUILD", "LING_EXE", "MODEL_HOST_EXE", "STAMP")}
+
+        def restore():
+            for n, v in saved.items():
+                setattr(maya, n, v)
+        self.addCleanup(restore)
+        maya.BUILD = build
+        maya.LING_EXE = build / "saguaro-ling"
+        maya.MODEL_HOST_EXE = build / "saguaro-model"
+        maya.STAMP = build / "MAYA-BUILD.json"
+        maya.STAMP.write_text(json.dumps({"src": "old", "archs": ["75"], "nvcc": str(nvcc), "gpu_ids": [0],
+                                          "llama": str(root / "llama"), "targets": []}), encoding="utf-8")
+        with mock.patch.object(maya, "WIN", False), \
+                mock.patch.object(maya, "pick_cmake", return_value="cmake"), \
+                mock.patch.object(maya, "cached_generator", return_value=None), \
+                mock.patch.object(maya, "venv_tool", side_effect=lambda n: "/venv/ninja" if n == "ninja" else None), \
+                mock.patch.object(maya, "toolkit_root_defs", return_value=[]), \
+                mock.patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                mock.patch.object(maya, "mem_gb", return_value=(64.0, 48.0)), \
+                mock.patch.object(maya.S, "ARM", False), \
+                mock.patch.object(maya.S, "source_hash", return_value="new"), \
+                mock.patch.object(maya, "cmake_steps", side_effect=fake_steps):
+            maya.compile_engine(["75"], [0], str(nvcc), None, root / "llama", "src", target=maya.LING_TARGET)
+        self.assertEqual(len(confs), 1, confs)
+        self.assertEqual(confs[0][1], ["saguaro-ling", "saguaro-model"])   # (one call, both programs)
+        self.assertIn("-DSAGUARO_HOST_LING=ON", confs[0][0])               # (the host carries Ling's family)
+        self.assertTrue((build / "saguaro-ling").is_file())
+        self.assertTrue((build / "saguaro-model").is_file())
+
+    def test_a_fresh_setup_s_config_is_the_one_the_host_serves(self):
+        """(update-from-143-144 step 4, the check at the end of a fresh setup: the config write_config_ling wrote
+        is the one the model host serves - every flag the setup writes translates (serve/families/ling.py's
+        contract: the host's keys, its own way, or refused by name), the session folder is the host's own beside
+        the model's old restore folder, and the fit check the setup ran in step 2 (families/ling.py's verdict)
+        is the family's own planner the setup and the Models page share.  So the first start after a fresh setup
+        on one or two NVIDIA cards serves on the host without a change to the config.)"""
+        from serve.families import ling as LH
+        from serve import model_host as MH
+        p1, c1 = self.write(args(), gpus=2)
+        build = Path(c1["exe"]).parent
+        build.mkdir(parents=True, exist_ok=True)
+        (build / "saguaro-model").write_bytes(b"ELF " + LH.CARRIES)
+        # (the setup's own check, step 2: the family's fit says "fits" for the shape it wrote - the two 24 GB
+        #  cards write() gives, and 64 GB of RAM beside them)
+        word, line = LINGF.verdict([24.0, 24.0], 64.0, int(c1["args"][c1["args"].index("--max-context") + 1]),
+                                   "f16", maya.ling_table("maya-s") or "local")
+        self.assertEqual(word, "fits", line)
+        # (the start's side: wanted on one or two NVIDIA cards, and the written config translates)
+        with mock.patch("sys.platform", "linux"):
+            self.assertTrue(LH.wanted(c1), c1)
+            out, why = LH.served(c1, c1["args"])
+        self.assertEqual(why, "")
+        self.assertEqual((out["engine"], out["family"], out["exe"]), ("model-host", "ling", str(build / "saguaro-model")))
+        line = MH.host_args(out)
+        gguf = c1["args"][c1["args"].index("--gguf") + 1]
+        self.assertEqual(line[line.index("--pack") + 1], gguf)
+        self.assertEqual(line[line.index("--family") + 1], "ling")
+        self.assertEqual(line[line.index("--max-context") + 1],
+                         c1["args"][c1["args"].index("--max-context") + 1])
+        self.assertEqual(line[line.index("--kv") + 1], "f16")
+        self.assertEqual(line[line.index("--draft") + 1], "3")   # (--drafting auto: the family's ceiling)
+        # (the session folder: the host's own, beside the model - and the old restore folder is never handed over)
+        store = Path(gguf).parent / "saguaro-ling" / "host"
+        self.assertEqual(out["session_dir"], str(store))
+        self.assertEqual(line[line.index("--session-dir") + 1], str(store))
+        self.assertNotIn("--restore-dir", line)
+        self.assertTrue(any("not read on the model host" in n for n in out["host_notes"]))
+        # (the menu's shape: the config the picker's answers produced carries the installer's family and size)
+        self.assertEqual((c1["installer"]["family"], c1["installer"].get("ling_quant")), ("ling", "maya-s"))
+
     def test_the_amd_config_names_the_hip_engine(self):
         """And the config it writes starts that same file: a server started from a config pointing at build/ would
         find no engine on an AMD PC."""

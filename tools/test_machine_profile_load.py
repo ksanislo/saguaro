@@ -9,7 +9,10 @@ where the calibrate driver writes the file and the load finds it.
 from __future__ import annotations
 
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:   # (Python 3.10)
+    from pip._vendor import tomli as tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch

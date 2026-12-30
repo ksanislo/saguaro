@@ -132,9 +132,18 @@ def wanted(cfg: dict) -> bool:
 def served(cfg: dict, args) -> tuple[dict, str]:
     """(the config the server starts, why saguaro-ik2 serves it although the model host would - or "").  `args`:
     the engine options, or a function giving them.  A config the host does not serve goes to saguaro-ik2, unless
-    SAGUARO_IK2_HOST=1 asks for the host: then ValueError."""
+    SAGUARO_IK2_HOST=1 asks for the host: then ValueError.  The =1 where this install's saguaro-model does not
+    carry the family (installs do not build it: saguaro.py's HOST_PAIRED) is refused here in plain words - with
+    the way back beside it (serve/server.py's ap.error) - rather than started to fail inside the engine ("no
+    family 'ik2' is registered", app/model_host/host_main.cpp), the small-fixes2-144 item 5's rule the Port
+    families (glm, ds4, hy4, mm3) already answer with."""
     if not wanted(cfg):
         return cfg, ""
+    if switch(cfg) == "1":
+        exe = host_exe(cfg)          # (ValueError: no saguaro-model here - plain, with the way back)
+        if not carries_ik2(exe):
+            raise ValueError(f"{SWITCH}=1 asks for the model host, but this install's saguaro-model "
+                             f"({exe}) was not built with the ik2 family")
     try:
         return to_host(cfg, args() if callable(args) else args), ""
     except ValueError as e:
