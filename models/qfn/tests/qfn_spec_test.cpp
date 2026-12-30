@@ -2,20 +2,25 @@
 // (models/qfn/qfn_spec.hpp) pinned: the state parts of one stage and the conversation's own (seq, the drafter's K/V and
 // scales), the per-cell and fixed figures for both shapes the engine runs - Qwen4-35B-A3B and Flash-Next - as explicit
 // constants read off the engine's carve, the run structure, the tiers with and without the streamed K/V, the caps, the
-// answer_reserve and describe()/describe_config()'s totality.  CPU only, synthetic geometry.
+// answer_reserve and describe()/describe_config()'s totality, and (selfcommit-default-145) the two new defaults'
+// decisions - SAGUARO_BATCH_SELF_COMMIT's layout rule and SAGUARO_PIPED_MTP_MAX's helper - unset / 0 / 1 on one
+// card and on a layer split.  CPU only, synthetic geometry.
 //
 // Build (standalone, the house pattern for a pure-header unit; model.hpp needs C++20's std::span):
 //   g++ -std=c++20 -O2 -I models -I include -I engines/qfn/include -I runtime/mem/include
 //       -I runtime/exec/include -I runtime/sample/include models/qfn/tests/qfn_spec_test.cpp -o qfn_spec_test
 // (registered as a ctest target too - models/qfn/CMakeLists.txt's MAYA_BUILD_TESTS block.)
 #include "qfn/card_room.hpp"
+#include "qfn/piped_mtp_default.hpp"   // selfcommit-default-145: SAGUARO_PIPED_MTP_MAX's default helper
 #include "qfn/qfn_spec.hpp"
 
 #include "saguaro_qfn/core/geometry.hpp"
+#include "saguaro_qfn/core/self_commit_default.hpp"   // selfcommit-default-145: SAGUARO_BATCH_SELF_COMMIT's decision
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -226,6 +231,59 @@ static void check_shape(const strata::core::ModelGeometry& g, const char* shape,
           "the expert group is declared, unsized");
 }
 
+// (selfcommit-default-145) The two new defaults' decisions, unset / 0 / 1 on one card and on a layer split (the
+// plan's matrix): SAGUARO_BATCH_SELF_COMMIT's layout decision (saguaro_qfn/core/self_commit_default.hpp - the same
+// function Verifier::self_commit_on reads) and SAGUARO_PIPED_MTP_MAX's helper (qfn/piped_mtp_default.hpp - the same
+// function both read sites call, with each site's own non-positive hand fallback).  CPU only: the decisions read the
+// env and the layout figures, nothing else.
+static void test_selfcommit_defaults() {
+    using strata::core::self_commit_default_on;
+    constexpr int64_t NL = 48;
+    // leave the process env as it was found
+    const char* sc0 = std::getenv("SAGUARO_BATCH_SELF_COMMIT");
+    const bool sc_had = sc0 != nullptr;
+    const std::string sc_saved = sc_had ? sc0 : std::string();
+    const char* mm0 = std::getenv("SAGUARO_PIPED_MTP_MAX");
+    const bool mm_had = mm0 != nullptr;
+    const std::string mm_saved = mm_had ? mm0 : std::string();
+
+    // SAGUARO_BATCH_SELF_COMMIT: unset = on one card, off a layer split; 0 and 1 set by hand win.  One card: the
+    // stage holds layer 0 and the whole range (le -1 = "to the last", or le == n_layers); split: a two-way 24/24
+    // split's two stages.  n_layers 0 stands for before init (no geometry yet).
+    unsetenv("SAGUARO_BATCH_SELF_COMMIT");
+    check(self_commit_default_on(0, -1, NL) && self_commit_default_on(0, NL, NL), "selfcommit: unset is on on one card");
+    check(!self_commit_default_on(0, NL / 2, NL) && !self_commit_default_on(NL / 2, NL, NL),
+          "selfcommit: unset is off on a layer split");
+    check(!self_commit_default_on(0, -1, 0), "selfcommit: unset is off before init (no geometry yet)");
+    setenv("SAGUARO_BATCH_SELF_COMMIT", "0", 1);
+    check(!self_commit_default_on(0, -1, NL) && !self_commit_default_on(0, NL / 2, NL),
+          "selfcommit: 0 set by hand is off, on one card and on a split");
+    setenv("SAGUARO_BATCH_SELF_COMMIT", "1", 1);
+    check(self_commit_default_on(0, -1, NL) && self_commit_default_on(0, NL / 2, NL),
+          "selfcommit: 1 set by hand is on, on one card and on a split");
+
+    // SAGUARO_PIPED_MTP_MAX: unset = 4 on one card, 2 otherwise; a positive hand value wins; a non-positive one
+    // falls back per site as it is today (the drafter's clamp: 1, the engine's pass-through: 0).
+    unsetenv("SAGUARO_PIPED_MTP_MAX");
+    check(strata::qfn::piped_mtp_max_default(true, 1) == 4 && strata::qfn::piped_mtp_max_default(true, 0) == 4,
+          "MTP_MAX: unset is 4 on one card (both sites' fallbacks agree)");
+    check(strata::qfn::piped_mtp_max_default(false, 1) == 2 && strata::qfn::piped_mtp_max_default(false, 0) == 2,
+          "MTP_MAX: unset is 2 on a layer split (both sites' fallbacks agree)");
+    setenv("SAGUARO_PIPED_MTP_MAX", "1", 1);
+    check(strata::qfn::piped_mtp_max_default(true, 1) == 1 && strata::qfn::piped_mtp_max_default(false, 0) == 1,
+          "MTP_MAX: 1 set by hand wins, on one card and on a split");
+    setenv("SAGUARO_PIPED_MTP_MAX", "0", 1);
+    check(strata::qfn::piped_mtp_max_default(true, 1) == 1 && strata::qfn::piped_mtp_max_default(true, 0) == 0 &&
+              strata::qfn::piped_mtp_max_default(false, 1) == 1 && strata::qfn::piped_mtp_max_default(false, 0) == 0,
+          "MTP_MAX: 0 set by hand falls back per site (the drafter's 1, the engine's 0), as it is today");
+    setenv("SAGUARO_PIPED_MTP_MAX", "", 1);
+    check(strata::qfn::piped_mtp_max_default(true, 1) == 4 && strata::qfn::piped_mtp_max_default(false, 0) == 2,
+          "MTP_MAX: an empty value is no value (the default stands)");
+
+    if (sc_had) setenv("SAGUARO_BATCH_SELF_COMMIT", sc_saved.c_str(), 1); else unsetenv("SAGUARO_BATCH_SELF_COMMIT");
+    if (mm_had) setenv("SAGUARO_PIPED_MTP_MAX", mm_saved.c_str(), 1); else unsetenv("SAGUARO_PIPED_MTP_MAX");
+}
+
 int main() {
     // Qwen4-35B-A3B (qwen4_35b_a3b()): 40 layers -> 10 QSA / 30 GDN, n_head_kv 2, head_dim 256,
     // idx_key_dim 128, idx_block 4, ssm 128 x 32, conv channels 8192, n_embd 2048, hc 4:
@@ -308,6 +366,7 @@ int main() {
 
     test_split_free_room();
     test_split_failing_case();
+    test_selfcommit_defaults();
 
     if (failures != 0) {
         std::fprintf(stderr, "qfn_spec_test: %d failure(s)\n", failures);
