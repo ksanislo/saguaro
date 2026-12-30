@@ -43,7 +43,7 @@ symbols, one TU away - and the CUDA build's strata binary is its proof (the move
 qfn/CMakeFiles/strata.dir and CMakeFiles/saguaro_qfn_host.dir). It still runs until its switch-over (a run needs
 a card - the manager's, section 6).
 
-Config ledger, same commit: config/env_reads_allow.txt re-paired by the tool's own --write (the 19 moved
+Config ledger, same commit: config/env_reads_allow.txt re-paired by the tool's own --write (the 20 moved
 (file, name) pairs; the one out-of-scope line --write would have added - the pre-existing
 tools/gate/small_ram.py SAGUARO_IK2_SLOT_DIR - reverted, the base's red stays the base's, section 4);
 config/names.csv's 20 rows for the moved reads re-pointed to the new paths with the reads' current lines (the
@@ -169,7 +169,7 @@ Serve suite (the map names it; one module per process, venv python): **177/177 p
 Env-read gates (RULES 12-28's chain for the moved reads):
 - tools/check_env_ban.py: rc 1 on exactly one site - tools/gate/small_ram.py:677 SAGUARO_IK2_SLOT_DIR - the
   pre-existing base red (the int-145-prep review disclosed the same; the pair is absent from the base allowlist
-  and the file is untouched here). The 19 moved pairs are re-paired, none new, none stale.
+  and the file is untouched here). The 20 moved pairs are re-paired, none new, none stale.
 - tools/test_check_env_ban (venv python): 12/13 - the one failure is that same small_ram site
   (test_the_tree_passes_today), pre-existing at base, not this branch's.
 - serve/test_legacy_env_warn (venv python): 18/18 OK. tools/test_settings_doc: OK.
@@ -177,7 +177,7 @@ Env-read gates (RULES 12-28's chain for the moved reads):
   the move changes no name; serve/env_switches.py unchanged). tools/gen_settings_doc.py --check: rc 0
   (docs/SETTINGS.md unchanged).
 - tools/names_check.py --check: the same 63 pre-existing problems as at base (glm/serve/tools names the committed
-  CSV never carried); none of the 19 moved reads is flagged.
+  CSV never carried); none of the 20 moved reads is flagged.
 
 CUDA build (scratch/build-cuda: nvcc 13.1, -DCMAKE_CUDA_ARCHITECTURES=75, MAYA_GGML_DIR + SAGUARO_QFN_GGML_DIR
 the pinned toolchain /data/llm/toolchains/llama.cpp-3cf03257 - third_party/llama.cpp is a stub in this
