@@ -3324,6 +3324,13 @@ if(MAYA_BUILD_TESTS)
   add_executable(exec_comm_test runtime/exec/tests/comm_test.cpp)
   target_link_libraries(exec_comm_test PRIVATE maya_exec_comm)
   add_test(NAME exec_comm_test COMMAND exec_comm_test)
+  # card-copies-145: exec::CardCopy, the card-to-card copies (PLAN-card-copies-145: one card-to-card copy
+  # for every engine; the design src/mm3/mm3_link.cuh carried) over a fake device layer that moves the bytes
+  # - peers yes / no, the IOMMU on, one card, both directions at once, a failed peer copy falls back; the
+  # same bytes on every path (runtime/exec/tests/card_copy_test.cpp; no GPU, no CUDA)
+  add_executable(card_copy_test runtime/exec/tests/card_copy_test.cpp)
+  target_link_libraries(card_copy_test PRIVATE maya_exec_comm)
+  add_test(NAME card_copy_test COMMAND card_copy_test)
   # p9-comm-bench: the bench's --fake flow (PLAN-p9-comm-bench; PLAT-3 - multi-GPU designs are N-way and
   # topology-aware): the size table's figures against the engine code they cite, the fake box's pair rule
   # (pairs of cards are the P2P pairs), the row set per pair (impls x ops x sizes), the two verification
