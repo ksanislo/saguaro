@@ -1045,6 +1045,26 @@ if(MAYA_BUILD_TESTS)
   endif()
   target_link_libraries(ik2_lane_parity_test PRIVATE Threads::Threads)
   add_test(NAME ik2_lane_parity_test COMMAND ik2_lane_parity_test)
+  # ik2-lane-145 step 5: the joined step's lane split on the CPU - the rows split between the lane and the card
+  # give the same sums as all on one side (the fake card: ik2_exact.h's reference the off_gate_up_x / off_down_x
+  # kernels match), 1 / 2 / 4 chats' rows in one pass, a give-way between two steps moving an expert from the
+  # card's side to the lane's without moving a sum.  The lane's side is saguaro-ik2's own lane rows
+  # (src/ik2/ik2_lane.cpp's rows(), the Server's arithmetic) on the lane's four sources, cpu-only against the
+  # fake's CUDA runtime names (the p3-mem-thread-pregrow compile-check pattern), without contraction as the
+  # engine builds them (ik2_lane.cpp's own rule).  No GPU.
+  add_executable(ik2_lane_join_test
+    tests/ik2_lane_join_test.cpp
+    src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/hy4/ds4/ds4_iq_cpu.cpp src/hy4/ds4/ds4_gguf_cpu.cpp)
+  target_include_directories(ik2_lane_join_test PRIVATE
+    src/gpu/fake/compat src/gpu/fake include src src/ik2 src/hy4 src/hy4/ds4 src/ds4 third_party/ggml)
+  target_compile_definitions(ik2_lane_join_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  if(MSVC OR _maya_clang_cl)
+    target_compile_options(ik2_lane_join_test PRIVATE /fp:strict)
+  else()
+    target_compile_options(ik2_lane_join_test PRIVATE -ffp-contract=off)
+  endif()
+  target_link_libraries(ik2_lane_join_test PRIVATE maya_kernels_cpu Threads::Threads)
+  add_test(NAME ik2_lane_join_test COMMAND ik2_lane_join_test)
   # the Metal engine's CPU reference: every op and block type against a hand-worked value, and (on an x86 that builds
   # it) the NVFP4 row dots and the whole routed expert against the CPU lane (src/ik2/metal/ik2_metal_ref.hpp; no GPU)
   add_executable(ik2_metal_ref_test tests/ik2_metal_ref_test.cpp)

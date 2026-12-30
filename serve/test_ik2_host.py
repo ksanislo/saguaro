@@ -276,6 +276,12 @@ class Ik2Host(unittest.TestCase):
             out = self.convert(cfg, ARGS)
             self.assertTrue(any("--threads" in n for n in out["host_notes"]))
             self.assertNotIn("SAGUARO_IK2_LANE_THREADS", out["env"])
+            # (ik2-lane-145 step 5: --threads 0 is the same note - the host's lane sizes itself whatever --threads
+            #  says, 0 included (the lane's smallest width is the trial's to give, never this flag's), so it stays a
+            #  note and never becomes the lane's width)
+            out = self.convert(cfg, ARGS[:8] + ["--threads", "0"] + ARGS[10:])
+            self.assertTrue(any("--threads" in n for n in out["host_notes"]))
+            self.assertNotIn("SAGUARO_IK2_LANE_THREADS", out["env"])
             # (the CPU-only decode path and the two-GPU modes are still refused by name)
             for k in ("SAGUARO_IK2_CPU", "SAGUARO_IK2_EP", "SAGUARO_IK2_TP"):
                 with self.assertRaisesRegex(ValueError, k):
