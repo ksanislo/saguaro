@@ -1932,7 +1932,10 @@ int main() {
                             runtime/mem/src/backend_cuda.cpp)
     add_executable(maya-mm3 src/mm3/mm3_main.cpp)
     set_target_properties(maya-mm3 PROPERTIES OUTPUT_NAME saguaro-mm3)   # the program's name (the target keeps its old one)
-    target_include_directories(mm3_engine PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
+    # (mm3-experts-145 step 3: the pools' host memory rides saguaro_experts_tier's OsHostMem, and the NUMA gate and the
+    #  card's node read the shared platform's headers - engines/qfn/include, as saguaro_artifact's gguf_source sees them)
+    target_include_directories(mm3_engine PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml
+                               ${CMAKE_CURRENT_SOURCE_DIR}/engines/qfn/include)
     target_include_directories(maya-mm3 PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
     # (the CPU lane: the shared CPU EXL3 kernels, used as they are; ggml-cpu's dots for a GGUF's experts)
     # (mm3-experts-145 step 1: the shared residency's give-way policy and the experts tier - the engine's Mover

@@ -59,9 +59,11 @@
 #include "mm3_vmm.hpp"
 #include "mm3_wscan.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
+#include "saguaro/experts/host_mem.hpp"
 #include "saguaro/experts/residency.hpp"
 #include "saguaro/mem/backend.hpp"
 #include "saguaro/program/read_layers.hpp"
+#include "saguaro_qfn/platform/numa.hpp"
 
 namespace mm3 {
 namespace x3 = maya::mm3::exl3;
@@ -388,96 +390,13 @@ std::string tune_key_of(const std::vector<int>& gpus) {
 }  // namespace
 
 // SAGUARO_MM3_NUMA_POOL=1 (Linux, several NUMA nodes): the pinned pool split by the cards' NUMA nodes - the experts of a
-// card's layers in RAM on that card's node (mbind MPOL_PREFERRED, then registered), so its staging copies do not cross
-// the socket link (DS4_NUMA_STAGE's lesson on this 2 + 2 box).  Placement only: the same values, the same tokens.
-static int numa_nodes_online() {
-#if defined(__linux__)
-    int n = 0;
-    for (int k = 0; k < 64; ++k) {
-        const std::string pth = "/sys/devices/system/node/node" + std::to_string(k);
-        if (std::FILE* f = std::fopen((pth + "/cpulist").c_str(), "r")) {
-            std::fclose(f);
-            ++n;
-        }
-    }
-    return n;
-#else
-    return 1;
-#endif
-}
-static int dev_node(int dev) {
+// card's layers in RAM on that card's node (the shared platform binds the pool there and the backend pins it), so its
+// staging copies do not cross the socket link (DS4_NUMA_STAGE's lesson on this 2 + 2 box).  Placement only: the same
+// values, the same tokens.
+static int dev_node(int dev) {   // (the card's NUMA node - the shared platform's sysfs read; -1: unknown)
     char bus[32] = {};
     if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) return -1;
-    std::string id(bus);
-    for (char& c : id) c = (char) std::tolower((unsigned char) c);
-    std::FILE* f = std::fopen(("/sys/bus/pci/devices/" + id + "/numa_node").c_str(), "r");
-    if (f == nullptr) return -1;
-    int node = -1;
-    if (std::fscanf(f, "%d", &node) != 1) node = -1;
-    std::fclose(f);
-    return node;
-}
-static uint8_t* numa_map(size_t bytes, int node) {
-#if defined(__linux__)
-    void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED) return nullptr;
-    unsigned long mask[4] = {0, 0, 0, 0};
-    mask[node / 64] = 1ul << (node % 64);
-    if (syscall(SYS_mbind, m, bytes, 1 /* MPOL_PREFERRED */, mask, 256, 0) != 0)
-        std::fprintf(stderr, "saguaro mm3: NOTE: mbind to NUMA node %d failed: the pool's pages go where they are touched\n", node);
-    if (cudaHostRegister(m, bytes, cudaHostRegisterPortable) != cudaSuccess) {
-        cudaGetLastError();
-        ::munmap(m, bytes);
-        return nullptr;
-    }
-    return (uint8_t*) m;
-#else
-    (void) bytes, (void) node;
-    return nullptr;
-#endif
-}
-static void numa_unmap(uint8_t* p, size_t bytes) {
-#if defined(__linux__)
-    if (p) ::munmap(p, bytes);
-#else
-    (void) p, (void) bytes;
-#endif
-}
-// The pinned pool as anonymous memory registered with the GPU (cudaHostRegister), not cudaHostAlloc's: on AMD,
-// hipHostMalloc's pages count against TTM's page limit (half the RAM by default), past which the kernel swaps them out -
-// a 69 GB pool on a 91 GB PC swapped in and out at 100-400 MB/s and read a 1K prompt at 3.5 tok/s; registered memory
-// stays out of that accounting (the GLM engine's RAM tier, the same way; not VmPin-pinned on this ROCm either - the
-// win is measured with SAGUARO_MM3_FILE_EVICT keeping the page cache off the pool).  SAGUARO_MM3_POOL_REGISTER=1/0;
-// AMD Linux's default 1, NVIDIA's and Windows HIP's 0 (cudaHostAlloc as before - reg_map is Linux-only).
-static bool pool_register() {
-    static const bool on = [] {
-#if !defined(__linux__)
-        return false;   // (reg_map is Linux-only: the pool stays cudaHostAlloc's, on Windows HIP as before)
-#else
-        const char* v = ::mm3::env("MM3_POOL_REGISTER");
-#if defined(MAYA_USE_HIP)
-        return v == nullptr || std::atoi(v) != 0;
-#else
-        return v != nullptr && std::atoi(v) != 0;
-#endif
-#endif
-    }();
-    return on;
-}
-static uint8_t* reg_map(size_t bytes) {
-#if defined(__linux__)
-    void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED) return nullptr;
-    if (cudaHostRegister(m, bytes, cudaHostRegisterPortable) != cudaSuccess) {
-        cudaGetLastError();
-        ::munmap(m, bytes);
-        return nullptr;
-    }
-    return (uint8_t*) m;
-#else
-    (void) bytes;
-    return nullptr;
-#endif
+    return strata::platform::numa_node_of_pci(bus);
 }
 
 struct Model::Impl {
@@ -1256,8 +1175,9 @@ struct Model::Impl {
     static constexpr float kDecay = 0.95f, kPromote = 1.8f;
     static constexpr int kMaxPending = 4;
     uint8_t* pool = nullptr;         // the pinned pool
-    size_t pool_reg = 0;             // (pool_register(): its bytes, mapped + registered; 0: cudaHostAlloc's)
-    std::vector<std::pair<uint8_t*, size_t>> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node, mapped + registered)
+    std::vector<uint8_t*> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node - the shared HostMem's blocks)
+    std::unique_ptr<ex::OsHostMem> hmem;   // (the pools' host memory - host_mem.hpp, the shape the other families'
+                                           //  expert tiers ride: anonymous, bound to a node, pinned through the backend)
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
     cudaEvent_t feed_ev = nullptr;   // (mm3-joined-144 step 1: the taps buffer is the engine's - recorded after each
@@ -1445,17 +1365,9 @@ struct Model::Impl {
         for (auto& kv : ov_events)
             for (cudaEvent_t e : kv.second) cudaEventDestroy(e);
         for (auto& kv : help_ev) cudaEventDestroy(kv.second);
-        if (pool && node_pools.empty()) {
-            if (pool_reg) {
-                cudaHostUnregister(pool);
-                numa_unmap(pool, pool_reg);
-            } else {
-                cudaFreeHost(pool);
-            }
-        }
-        for (auto& np : node_pools) {
-            cudaHostUnregister(np.first);
-            numa_unmap(np.first, np.second);
+        if (hmem) {
+            if (pool && node_pools.empty()) hmem->unmap(pool);
+            for (uint8_t* np : node_pools) hmem->unmap(np);
         }
         if (kvh_elastic) {   // (elastic: unregister every run at its own base, then give the address range back)
             for (const KvSlab& sl : kv_slabs) {
@@ -3117,34 +3029,43 @@ struct Model::Impl {
                 want += b;
             }
             CK(cudaSetDevice(D[0].id));
+            // (the pools' bytes through the shared HostMem (mm3-experts-145 step 3): anonymous, bound to a node when
+            //  one is named, pinned whole through the backend - a pin the backend refuses fails the pool, as the old
+            //  registration did.  Nothing is noted in a ledger: the pools were never in one, and the old program has none)
+            hmem = std::make_unique<ex::OsHostMem>(be.get(), nullptr, [] {
+                const double a = os::ram_avail();
+                return a > 0 ? (uint64_t) a : ~uint64_t{0};
+            });
+            auto alloc_pool = [&](size_t bytes, int node) -> uint8_t* {
+                uint8_t* p = hmem->map(bytes, node, saguaro::mem::Owner::experts);
+                if (p != nullptr && !hmem->pin(p, bytes)) {
+                    hmem->unmap(p);
+                    return nullptr;
+                }
+                return p;
+            };
             // (SAGUARO_MM3_NUMA_POOL=1: one pool a node - the first nw candidates by their layer's card's node)
             std::map<int, size_t> by_node;
             const char* nv = ::mm3::env("MM3_NUMA_POOL");
-            if (nv != nullptr && std::atoi(nv) != 0 && numa_nodes_online() > 1 && want > 0) {
+            if (nv != nullptr && std::atoi(nv) != 0 && strata::platform::numa_node_count() > 1 && want > 0) {
                 for (size_t i = 0; i < nw; ++i) {
                     const Layer& l = L[(size_t) cand[i].li];
                     by_node[dev_node(D[(size_t) l.dev].id)] += l.blob;
                 }
                 if (by_node.count(-1)) by_node.clear();   // (a card's node unknown: the one pool)
                 for (auto& kv : by_node) {
-                    uint8_t* m = numa_map(kv.second, kv.first);
+                    uint8_t* m = alloc_pool(kv.second, kv.first);
                     if (m == nullptr) {
-                        for (auto& np : node_pools) {
-                            cudaHostUnregister(np.first);
-                            numa_unmap(np.first, np.second);
-                        }
+                        for (uint8_t* np : node_pools) hmem->unmap(np);
                         node_pools.clear();
                         by_node.clear();
                         break;
                     }
-                    node_pools.push_back({m, kv.second});
+                    node_pools.push_back(m);
                 }
             }
-            if (!node_pools.empty()) pool = node_pools[0].first;   // (the pool is there: its experts below, by node)
-            while (want > 0 && node_pools.empty() &&
-                   (pool_register() ? (pool = reg_map(want)) == nullptr
-                                    : cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess)) {
-                pool = nullptr;
+            if (!node_pools.empty()) pool = node_pools[0];   // (the pool is there: its experts below, by node)
+            while (want > 0 && node_pools.empty() && (pool = alloc_pool(want, -1)) == nullptr) {
                 cudaGetLastError();
                 const size_t next = want / 4 * 3;
                 if (next < total / 8) {
@@ -3153,7 +3074,6 @@ struct Model::Impl {
                 }
                 while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].li].blob;
             }
-            if (pool != nullptr && node_pools.empty() && pool_register()) pool_reg = want;
             if (want == 0 || pool == nullptr) {
                 pool = nullptr;
                 if (total > 0)
@@ -3166,7 +3086,7 @@ struct Model::Impl {
                 std::map<int, std::pair<uint8_t*, size_t>> at;   // (node pools: each node's base and offset)
                 {
                     size_t k = 0;
-                    for (auto& kv : by_node) at[kv.first] = {node_pools[k++].first, 0};
+                    for (auto& kv : by_node) at[kv.first] = {node_pools[k++], 0};
                 }
                 for (Layer& l : L)
                     if (l.moe) l.host_blob.assign((size_t) g.n_exp, nullptr);
