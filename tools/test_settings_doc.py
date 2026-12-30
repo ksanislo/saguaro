@@ -85,10 +85,9 @@ ENGINE_CHECKED = [
     "SAGUARO_DS4_IQ512", "SAGUARO_DS4_DENSE_REQ", "SAGUARO_DS4_ENGRAM_RAM", "SAGUARO_DS4_REQUIRE_ALL_RAM",
     "SAGUARO_DS4_MULTI_ATTN",
     "SAGUARO_DS4_VISION_RESIDENT", "SAGUARO_DS4_EXPERT_MMQ", "SAGUARO_DS4_PREFILL_FUSED",
-    # MiniMax (saguaro-mm3) and the shared link pick
+    # MiniMax (saguaro-mm3)
     "SAGUARO_MM3_ELASTIC", "SAGUARO_MM3_DIRECT", "SAGUARO_MM3_GRAPH", "SAGUARO_MM3_HOST_FREE",
     "SAGUARO_MM3_KV_HOST_ELASTIC", "SAGUARO_MM3_RAM_HEADROOM_GB", "SAGUARO_MM3_LANE_FREE",
-    "SAGUARO_LINK_PICK", "SAGUARO_LINK_PICK_MARGIN",
     # the Apple engine and the shared engine-wide names (the Inkling 2 knobs are documented in docs/INKLING2.md)
     "SAGUARO_IK2_KV", "SAGUARO_METAL_ARENA_GB", "SAGUARO_CUDA_STACK_BYTES",
     # the batch stall detector every src/ engine reads (include/saguaro/program/stall_watch.hpp, PLAN-nhs-other-engines)

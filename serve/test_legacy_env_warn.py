@@ -136,18 +136,20 @@ class DeletedNameWarning(unittest.TestCase):
         self.assertIn("SAGUARO_OFFLINE is no longer read", err)
         self.assertNotIn("old names", out)
 
-    def test_the_table_is_the_fifteen(self):
+    def test_the_table_is_the_full_list(self):
         # (the four behaviour-changing deletions plus the ten DEAD names read nowhere - SAGUARO_GLM_BESIDE_STREAM
         #  is the newest: deleted in p7-glm-port-1 as the plan says - only "on" remains - and named once at load
         #  like the rest; 1.4.5 adds SAGUARO_MM3_POOL_REGISTER: the registered pool is the only one now,
-        #  and Hy4's nine FETCH / PSTREAM names: that code is gone)
+        #  Hy4's nine FETCH / PSTREAM names: that code is gone; and SAGUARO_LINK_PICK / _MARGIN: the card
+        #  copy's pick is pinned to the measured timing, the margin to 5 percent)
         self.assertEqual(sorted(server.DELETED_ENV_NAMES),
                          ["SAGUARO_ALLOWED_HOSTS", "SAGUARO_DROP_CACHE_ON_EXIT", "SAGUARO_GLM_BESIDE_STREAM",
                           "SAGUARO_GLM_CPU_PIN", "SAGUARO_GLM_KDA_GRAPH", "SAGUARO_GLM_MULTI_BOUNDARY",
                           "SAGUARO_HY4_FETCH", "SAGUARO_HY4_FETCH_FILE", "SAGUARO_HY4_FETCH_GB",
                           "SAGUARO_HY4_FETCH_MEASURE", "SAGUARO_HY4_FETCH_PROF", "SAGUARO_HY4_PSTREAM",
                           "SAGUARO_HY4_PSTREAM_HEAD_GB", "SAGUARO_HY4_PSTREAM_MIN_T", "SAGUARO_HY4_PSTREAM_VERIFY",
-                          "SAGUARO_KEEP_EMPTY_TURNS", "SAGUARO_MM3_POOL_REGISTER", "SAGUARO_NO_PRESET", "SAGUARO_OFFLINE",
+                          "SAGUARO_KEEP_EMPTY_TURNS", "SAGUARO_LINK_PICK", "SAGUARO_LINK_PICK_MARGIN",
+                          "SAGUARO_MM3_POOL_REGISTER", "SAGUARO_NO_PRESET", "SAGUARO_OFFLINE",
                           "SAGUARO_OWNER_ATTEST_KEY", "SAGUARO_REPLICA_START", "SAGUARO_REPLY_REUSE",
                           "SAGUARO_SM75_Q8G_ROWS", "SAGUARO_TELEMETRY_KEY"])
         for name, note in server.DELETED_ENV_NAMES.items():

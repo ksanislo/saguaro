@@ -476,9 +476,8 @@ those picks' places before the sum - so every row and the sum's order are one ca
 on which card holds an expert (two cards of one kind: the one-card offload path's answers, checked on the CLI and the
 server's answers, tool calls, pictures and loop guard). Copies between the cards: peer to peer only where the driver
 offers it, the IOMMU translates neither card and a test copy at load arrives intact, else the shorter wait of the
-driver's copy and pinned host memory, timed at load (`SAGUARO_IK2_HOST_STAGE=1` forces the latter, `SAGUARO_LINK_PICK=driver`
-the former; the same answers: on an RTX 5080 + RTX 4060 Ti without P2P, 97-116 us a round trip against 120-170 us by
-the driver). Drafting is off on two cards (a NOTE; not checked against plain
+driver's copy and pinned host memory, timed at load (`SAGUARO_IK2_HOST_STAGE=1` forces the latter; the same answers: on
+an RTX 5080 + RTX 4060 Ti without P2P, 97-116 us a round trip against 120-170 us by the driver). Drafting is off on two cards (a NOTE; not checked against plain
 decoding there yet). Measured on 2x V100 (FP16 cache, 32K context, a 2K prompt): two 12 GB cards (emulated) 78.7
 tok/s answers / 1186 tok/s prompts, two 8 GB cards 46.3 / 935 (one 8 GB card: 15.0 / 927). The prompts stream the
 second card's experts from RAM, so they run at the offload path's speed. On Windows the setup offers one card (two
@@ -502,7 +501,7 @@ positions (`SAGUARO_IK2_PA70_MIN`), the option that needs no new layout; `SAGUAR
 card, and to about 2289 on an NVLink pair with `SAGUARO_IK2_PF_GPU1=1 SAGUARO_IK2_PF_PEER=1` added - their numbers, our T4s not
 measured. They also found that a peer copy issued on the DESTINATION card's stream arrives partly wrong between about 256 KB and
 3 MB on such a pair (on the SOURCE card's stream every size is right), which is why the checks above issue theirs on the source's
-stream. `tools/ik2_check.py` reproduces their speed table and checks the settings' answers; `tests/ik2_p2p_stream.cu` shows which
+stream. `tools/ik2_check.py` reproduces their speed table and checks the settings' answers; `runtime/exec/tests/p2p_stream.cu` shows which
 way a pair of cards' peer copies behave; `tests/ik2_kernels_test.cu` covers the flash kernel's layouts against a double reference.
 
 **Three or more NVIDIA GPUs** (`--gpus N`, N up to 8, Linux): the same split with more cards beside the first. Each of

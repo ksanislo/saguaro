@@ -41,7 +41,7 @@
                                        //  ranges as address ranges with chunks of VRAM behind them - runtime/mem's
                                        //  VmmRange over the Backend's VMM family; src/ik2/ik2_vmm.hpp is deleted
                                        //  with this step, its Range moved to the runtime once)
-#include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
+#include "saguaro/exec/card_copy.hpp"   // (two GPUs: the copies between them, peer only where tested)
 #include "saguaro/program/prompt_chunks.hpp"   // (PF1: a read's equal chunks)
 #include "saguaro/artifact/gguf_reader.hpp"
 #include "saguaro/experts/s3fifo.hpp"   // (PLAN-ik2-policy-145: the cache's eviction decisions - the shared pure policy the pools below run on)
@@ -4117,7 +4117,7 @@ struct TwoGpu {
     uint16_t* wlimbs = nullptr;
     int *wroute = nullptr, *wn = nullptr, *wtok = nullptr, *wrow = nullptr;
     const uint8_t** wblob = nullptr;
-    gpulink::Links link;
+    saguaro::exec::CardCopy link;
     int n_exp = 0;
     size_t bytes = 0;
     // (g_pfetch: its share of the misses, fetched over its own link from the pinned experts - ftab: the token path's
@@ -4556,11 +4556,11 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     CU(cudaEventRecord(T.ev_x, g_s));
     CU(cudaSetDevice(T.dev));
     CU(cudaStreamWaitEvent(T.s, T.ev_x, 0));
-    if (T.link.all_peer) {   // (tested peer copies both ways: plain device copies, ones a CUDA graph holds)
+    if (T.link.all_peer()) {   // (tested peer copies both ways: plain device copies, ones a CUDA graph holds)
         CU(cudaMemcpyAsync(T.xq, W.xq, (size_t) C * 4, cudaMemcpyDeviceToDevice, T.s));
         CU(cudaMemcpyAsync(T.rlog, W.rlog, (size_t) c.E * 4, cudaMemcpyDeviceToDevice, T.s));
-    } else if (!T.link.copy(0, g_s, W.xq, 1, T.s, T.xq, (size_t) C * 4, T.s, err) ||
-               !T.link.copy(0, g_s, W.rlog, 1, T.s, T.rlog, (size_t) c.E * 4, T.s, err)) {
+    } else if (!T.link.copy(0, W.xq, g_s, T.dev, T.xq, T.s, (size_t) C * 4, T.s, err) ||
+               !T.link.copy(0, W.rlog, g_s, T.dev, T.rlog, T.s, (size_t) c.E * 4, T.s, err)) {
         die(err);
     }
     int* rtop = T.route_d;
@@ -4617,8 +4617,8 @@ void two_take(const Model& M, Work& W, int l, int p) {
     TwoGpu& T = g_peer[p];
     std::string err;
     CU(cudaStreamWaitEvent(g_s, T.ev_y, 0));
-    if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
-    else if (!T.link.copy(1, T.s, T.y32, 0, g_s, T.y_in, (size_t) c.K * c.C * 4, g_s, err)) die(err);
+    if (T.link.all_peer()) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
+    else if (!T.link.copy(T.dev, T.y32, T.s, 0, T.y_in, g_s, (size_t) c.K * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
     k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s, held_by(c, l, W.route_d, p, true));
 }
@@ -4638,7 +4638,7 @@ struct Pf1 {
     int* gidx = nullptr;
     uint16_t* hx = nullptr;   // pinned
     float* hy = nullptr;      // pinned
-    float* y0 = nullptr;      // GPU 0's: GPU 1's sums on their way back (peer copies, g_two.link.all_peer)
+    float* y0 = nullptr;      // GPU 0's: GPU 1's sums on their way back (peer copies, g_two.link.all_peer())
     std::vector<std::vector<const uint8_t*>> tab;   // per layer: GPU 1's blocks (host copy)
     uint64_t n_run = 0, n_exps = 0;
 } g_pf1;
@@ -4650,7 +4650,7 @@ bool pf1_peer() {
         bool v = false;
         const bool host = getenv("SAGUARO_IK2_PF_HOST") && std::atoi(getenv("SAGUARO_IK2_PF_HOST"));
         if (!g_two.on || host) why = host ? "SAGUARO_IK2_PF_HOST=1" : "no two-GPU split";
-        else if (g_two.link.all_peer) v = true, why = "the engine's link test passed";
+        else if (g_two.link.all_peer()) v = true, why = "the engine's link test passed";
         else if (getenv("SAGUARO_IK2_PF_PEER") && std::atoi(getenv("SAGUARO_IK2_PF_PEER"))) {
             // (the engine's own test drives its copies from the destination's stream, which is the one direction NVLink gets wrong on
             //  RTX 2080 Ti pairs: here access is enabled and copies driven by the SOURCE's stream are checked both ways, sizes
@@ -4685,7 +4685,7 @@ bool pf1_peer() {
                 if (wrong) why = std::to_string(wrong) + " words wrong in the source-driven check copies";
                 else v = true, why = "SAGUARO_IK2_PF_PEER=1: source-driven peer copies checked both ways";
             }
-        } else why = "the engine's link test: " + g_two.link.say + " (SAGUARO_IK2_PF_PEER=1 tries source-driven copies)";
+        } else why = "the engine's link test: " + g_two.link.say() + " (SAGUARO_IK2_PF_PEER=1 tries source-driven copies)";
         std::fprintf(stderr, "NOTE GPU 1 prompt experts / remote drafter: hand-offs %s - %s\n", v ? "PEER (direct, NVLink)" : "through host memory",
                      why.c_str());
         return v;
@@ -5974,7 +5974,7 @@ void off_tables(Model& M) {
 
 // Two GPUs, at load (GPU 0's offload tier planned, the rest of the experts pinned): GPU 1 takes the most picked a byte
 // (the profile's picks; value) of the experts GPU 0's tier does not hold, as many as its memory holds; then its
-// tables, scales, router bias and token buffers, the link between the two GPUs (mm3_link.cuh) and GPU 0's tables
+// tables, scales, router bias and token buffers, the link between the two GPUs (runtime/exec's card copy) and GPU 0's tables
 // with GPU 1's experts marked.  False: GPU 1 holds none (GPU 0 alone then).
 // (--gpus N: GPUs 1 .. N-1 in turn, each taking the next of the same order as its memory holds - GPU 1's share is the
 // two-GPU split's; a GPU that holds none is left out; g_hold_d says which GPU holds which expert.  early (#1381):
@@ -6301,8 +6301,9 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
     const char* hp = getenv("SAGUARO_IK2_PEER");
     std::string err;
     const size_t yb = (size_t) K * C * 4;
-    if (!T.link.setup({0, T.dev}, {0, 1, 1, 0}, {(void*) T.y_in, (void*) T.y32}, (size_t) S * C * 4, {g_dev[0].s, T.s},
-                      hs && std::atoi(hs), hp && std::atoi(hp), yb, yb, "SAGUARO_IK2_HOST_STAGE", err))
+    if (!T.link.setup(*saguaro::exec::device_api(), {0, T.dev}, {0, 1, 1, 0}, {(void*) T.y_in, (void*) T.y32},
+                      (size_t) S * C * 4, {g_dev[0].s, T.s}, hs && std::atoi(hs), hp && std::atoi(hp), yb, yb,
+                      "SAGUARO_IK2_HOST_STAGE", err))
         die(err);
     CU(cudaSetDevice(0));
     maya::platform::protocol_printf("%s: GPU %d (%s) holds %d experts (%.1f GiB, %.0f%% of the profile's picks), copied in %.1f s; "
@@ -6314,7 +6315,7 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
                                                : "a token's experts on every GPU, every prompt on GPU 0"),
                 cls0 == cls1 ? "one kind (one GPU's answers)" : "two kinds (each GPU's own kernels; the split kept "
                                                                 "in whole GiB, so it repeats from start to start)",
-                T.link.say.c_str());
+                T.link.say().c_str());
     return true;
 }
 
@@ -6333,7 +6334,7 @@ bool part_setup(const Model& M, const std::vector<char>& tier, const std::vector
     if ((pe && std::atoi(pe) == 0) || g_lane || nf < 2 || nf > 1 + kMaxPeers || c.F % nf || c.C % nf || c.K > k::kOffMaxK)
         return false;
     for (int p = 0; p < g_n_peer; ++p)   // (the parts' hand-offs: plain peer copies)
-        if (g_peer[p].mail || g_peer[p].stage.empty() || !g_peer[p].link.all_peer) return false;
+        if (g_peer[p].mail || g_peer[p].stage.empty() || !g_peer[p].link.all_peer()) return false;
 #ifdef MAYA_USE_HIP
     const int exp_mma = getenv("SAGUARO_IK2_EXPERT_MMA") ? atoi(getenv("SAGUARO_IK2_EXPERT_MMA")) : 0;
 #else
@@ -6691,7 +6692,7 @@ void ahead_setup(const Model& M) {
     int n_peer = 0;
     for (int p = 0; g_pfetch && p < g_n_peer; ++p) {
         TwoGpu& T = g_peer[p];
-        if (T.stage.empty() || T.mail || !T.link.all_peer) continue;
+        if (T.stage.empty() || T.mail || !T.link.all_peer()) continue;
         CU(cudaSetDevice(T.dev));
         CU(cudaStreamCreateWithFlags(&T.as, cudaStreamNonBlocking));
         CU(cudaEventCreateWithFlags(&T.ev_af, cudaEventDisableTiming));
@@ -8040,11 +8041,11 @@ void two_send_win(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
     CU(cudaEventRecord(G.ev_x, g_s));
     CU(cudaSetDevice(G.dev));
     CU(cudaStreamWaitEvent(G.s, G.ev_x, 0));
-    if (G.link.all_peer) {
+    if (G.link.all_peer()) {
         CU(cudaMemcpyAsync(G.wx, W.xq, (size_t) T * C * 4, cudaMemcpyDeviceToDevice, G.s));
         CU(cudaMemcpyAsync(G.wroute, W.route_d, (size_t) 2 * S * 4, cudaMemcpyDeviceToDevice, G.s));
-    } else if (!G.link.copy(0, g_s, W.xq, 1, G.s, G.wx, (size_t) T * C * 4, G.s, err) ||
-               !G.link.copy(0, g_s, W.route_d, 1, G.s, G.wroute, (size_t) 2 * S * 4, G.s, err)) {
+    } else if (!G.link.copy(0, W.xq, g_s, G.dev, G.wx, G.s, (size_t) T * C * 4, G.s, err) ||
+               !G.link.copy(0, W.route_d, g_s, G.dev, G.wroute, G.s, (size_t) 2 * S * 4, G.s, err)) {
         die(err);
     }
     k::group_route(G.wroute, (const float*) (G.wroute + S), S, c.K, G.tab[l], G.sc[0][l], G.sc[1][l], G.sc[2][l], G.wblob,
@@ -8076,8 +8077,8 @@ void two_take_win(const Model& M, Work& W, int T, int l, int p) {
     const int S = T * c.K;
     std::string err;
     CU(cudaStreamWaitEvent(g_s, G.ev_y, 0));
-    if (G.link.all_peer) CU(cudaMemcpyAsync(G.y_in, G.y32, (size_t) S * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
-    else if (!G.link.copy(1, G.s, G.y32, 0, g_s, G.y_in, (size_t) S * c.C * 4, g_s, err)) die(err);
+    if (G.link.all_peer()) CU(cudaMemcpyAsync(G.y_in, G.y32, (size_t) S * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
+    else if (!G.link.copy(G.dev, G.y32, G.s, 0, G.y_in, g_s, (size_t) S * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
     k::two_take_rows_g(g_blk.blob, g_blk.n, g_blk.row, G.y_in, S, c.C, W.y32, g_s, held_by(c, l, W.route_d, p));
 }
@@ -12733,26 +12734,27 @@ int main(int argc, char** argv) {
     g_ep = n_gpu == 2 && getenv("SAGUARO_IK2_EP") && std::atoi(getenv("SAGUARO_IK2_EP"));
     g_tp = n_gpu == 2 && !g_ep && getenv("SAGUARO_IK2_TP") && std::atoi(getenv("SAGUARO_IK2_TP"));
     if (dual()) {
-        // (their copies are the runtime's peer copies: peer access only where mm3_link.cuh's test copy passes, and
+        // (their copies are the runtime's peer copies: peer access only where the card copy's test copy passes, and
         //  not at all where the IOMMU translates - those modes have no host-memory hand-off: refused there)
-        gpulink::Links lk;
+        saguaro::exec::CardCopy lk;
         std::string err;
         std::vector<void*> tb(2);
         for (int d = 0; d < 2; ++d) {
             CU(cudaSetDevice(d));
             CU(cudaMalloc(&tb[d], (size_t) 4 << 20));
         }
-        if (!lk.setup({0, 1}, {0, 1, 1, 0}, tb, (size_t) 4 << 20, {g_dev[0].s, g_dev[1].s}, false,
-                      getenv("SAGUARO_IK2_PEER") && std::atoi(getenv("SAGUARO_IK2_PEER")), 1, 1, "SAGUARO_IK2_HOST_STAGE", err))
+        if (!lk.setup(*saguaro::exec::device_api(), {0, 1}, {0, 1, 1, 0}, tb, (size_t) 4 << 20, {g_dev[0].s, g_dev[1].s},
+                      false, getenv("SAGUARO_IK2_PEER") && std::atoi(getenv("SAGUARO_IK2_PEER")), 1, 1,
+                      "SAGUARO_IK2_HOST_STAGE", err))
             die(err);
         for (int d = 0; d < 2; ++d) {
             CU(cudaSetDevice(d));
             CU(cudaFree(tb[d]));
         }
-        if (lk.of(0, 1) == gpulink::kHost || lk.of(1, 0) == gpulink::kHost)
-            die("SAGUARO_IK2_EP / SAGUARO_IK2_TP: " + lk.say + " - these modes copy only peer to peer or by the driver (the two-GPU "
+        if (lk.of(0, 1) == saguaro::exec::CopyPath::Host || lk.of(1, 0) == saguaro::exec::CopyPath::Host)
+            die("SAGUARO_IK2_EP / SAGUARO_IK2_TP: " + lk.say() + " - these modes copy only peer to peer or by the driver (the two-GPU "
                 "split without them hands over through host memory)");
-        const int p01 = lk.all_peer, p10 = lk.all_peer;
+        const int p01 = lk.all_peer(), p10 = lk.all_peer();
         CU(cudaSetDevice(0));
         CU(cudaEventCreateWithFlags(&g_ep_x, cudaEventDisableTiming));
         CU(cudaEventCreateWithFlags(&g_ep_cp[0], cudaEventDisableTiming));
@@ -12768,26 +12770,28 @@ int main(int argc, char** argv) {
     }
     if (g_tpn > 1) {   // every pair of members a tested peer copy: the sums are copies inside a token's CUDA graph
         const int N = g_tpn;
-        gpulink::Links lk;
+        saguaro::exec::CardCopy lk;
         std::string err;
         std::vector<void*> tb(N);
         std::vector<int> devs(N);
         std::vector<char> used((size_t) N * N, 1);
-        std::vector<cudaStream_t> sts(N);
+        std::vector<saguaro::exec::Stream> sts(N);
         for (int d = 0; d < N; ++d) {
             devs[d] = d, used[(size_t) d * N + d] = 0, sts[d] = g_dev[d].s;
             CU(cudaSetDevice(d));
             CU(cudaMalloc(&tb[d], (size_t) 4 << 20));
         }
-        if (!lk.setup(devs, used, tb, (size_t) 4 << 20, sts, false, false, 1, 1, "SAGUARO_IK2_HOST_STAGE", err)) die(err);
+        if (!lk.setup(*saguaro::exec::device_api(), devs, used, tb, (size_t) 4 << 20, sts, false, false, 1, 1,
+                      "SAGUARO_IK2_HOST_STAGE", err))
+            die(err);
         for (int d = 0; d < N; ++d) {
             CU(cudaSetDevice(d));
             CU(cudaFree(tb[d]));
         }
-        if (!lk.all_peer)
-            die("--tp " + std::to_string(N) + ": every pair of its GPUs needs peer access (" + lk.say +
+        if (!lk.all_peer())
+            die("--tp " + std::to_string(N) + ": every pair of its GPUs needs peer access (" + lk.say() +
                 ") - on a PC whose GPUs are peers only in pairs, --tp 2 over one pair (CUDA_VISIBLE_DEVICES)");
-        maya::platform::protocol_printf("tensor parallel: %s\n", lk.say.c_str());
+        maya::platform::protocol_printf("tensor parallel: %s\n", lk.say().c_str());
         CU(cudaSetDevice(0));
     }
     use_dev(0);
@@ -14500,8 +14504,8 @@ int main(int argc, char** argv) {
                 //  what admits peer copies and its setup what enables peer access - a raw cudaMemcpyPeer here died at
                 //  start on a pair whose access was not enabled then. So the head bounces through pinned host memory,
                 //  as every hand-off of this feature does when the link test fails; the peer branch stays for the
-                //  link being tested before the drafter, pf1_peer()/g_two.link.all_peer being its gate elsewhere)
-                if (g_two.link.all_peer) {
+                //  link being tested before the drafter, pf1_peer()/g_two.link.all_peer() being its gate elsewhere)
+                if (g_two.link.all_peer()) {
                     CU(cudaMemcpyPeer(R.q8, dg, M.out_w.q8, 0, qb));
                     CU(cudaMemcpyPeer(R.q8d, dg, M.out_w.q8d, 0, db));
                 } else {
@@ -15388,7 +15392,7 @@ int main(int argc, char** argv) {
                 off_tables(M);         //  predate this fetch - the token path's tab_tok wants the fetched marks)
             }
             bool peer_all = true;   // (every GPU beside GPU 0: peer copies, no ring)
-            for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer;
+            for (int p = 0; p < g_n_peer; ++p) peer_all = peer_all && !g_peer[p].mail && g_peer[p].link.all_peer();
             // (SAGUARO_IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x
             //  V100 16.9 tok/s as one graph, 14.4 one by one, 15.2 whole experts one by one)
             const char* tg = getenv("SAGUARO_IK2_TWO_GRAPH");
