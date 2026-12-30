@@ -1622,7 +1622,9 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # the Metal backend's strata target adds its own seat there (SAGUARO_QFN_SRC_PROGRAM_METAL).
   # qfn-saves-145 step 2: the engine's session files ride the program's SOURCES, not its LINK_LIBRARIES -
   # saguaro_qfn_host takes strata's LINK_LIBRARIES (_qfn_program_libs), so the host does not get them.
-  add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM} ${SAGUARO_QFN_SRC_SESSION})
+  # qfn-kv-145 step 2: the engine's elastic K/V driver (KvRoom) rides them the same way - the host's K/V is
+  # runtime/conv's Store's, and KvRoom's only caller is generate.cpp (the host does not compile it).
+  add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM} ${SAGUARO_QFN_SRC_SESSION} ${SAGUARO_QFN_SRC_KVROOM})
   set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
