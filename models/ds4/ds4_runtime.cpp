@@ -508,6 +508,13 @@ bool Ds4Model::reads_yield() const { return p_->bound; }
 
 uint64_t Ds4Model::give_way(int dev, uint64_t bytes) {
     if (dev != p_->engine_dev()) return 0;
+    // (ds4-elastic-arena-145 step 3) The engine's mutex for the whole call (ds4-pictures-144 unit 6's engine_mu):
+    // host_give moves the tail's granules and the driver's experts - the same memory an encode in flight borrows -
+    // so the give-way waits out the engine section in flight instead of moving memory under it
+    // (docs/design/DS4-ON-HOST.md's "The mutex, and the gap beside it", the gap closed).  Nothing of the seat is
+    // called from inside the engine section (CacheRoom's give is bookkeeping, host_give is the engine's own), so no
+    // call site nests and the wait stays bounded by that section, not a deadlock.
+    std::lock_guard<std::mutex> lk(p_->engine_mu);
     // (DS4_HOST_GIVE_WAY unit 2 step 5) CacheRoom first - the room the plan left the conversations free from the
     // load, no expert moving - then the engine's experts: host_give takes the tail's granules and hands them to the
     // driver for whatever CacheRoom could not cover.  The give-way answers the first card only (unit 5 covers
@@ -520,6 +527,10 @@ uint64_t Ds4Model::give_way(int dev, uint64_t bytes) {
 
 uint64_t Ds4Model::take_back(int dev, uint64_t bytes) {
     if (dev != p_->engine_dev()) return 0;
+    // (ds4-elastic-arena-145 step 3) The engine's mutex, as give_way's: host_take regrows the given granules and
+    // moves the experts back - the same memory an encode in flight reads - so the pair serializes with it and with
+    // each other.
+    std::lock_guard<std::mutex> lk(p_->engine_mu);
     // (DS4_HOST_GIVE_WAY unit 2 step 5) The other way round: the engine's experts first (host_take makes the given
     // granules again and gives them back to the tail, the experts to VRAM), then CacheRoom (the room the
     // conversations hand back regrown to at most the load's).

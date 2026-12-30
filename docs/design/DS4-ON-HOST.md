@@ -342,11 +342,16 @@ CUDA and HIP clean on the changed files. The card test has not run - no card - i
 **The mutex, and the gap beside it.** The host's picture step runs the encode on its own thread, beside every
 other row's reads and steps (`runtime/sched/src/host_loop.cpp:730-733`), and the engine is single-threaded by
 origin - so every engine entry point and the seat's encoder take `Impl::engine_mu`. No call site nests, so there
-is no deadlock. The gap, stated not hidden: `give_way()` / `take_back()` do not take it - they are the loop's
-`card_lend` / `card_back` (unit 2, behind `DS4_HOST_GIVE_WAY`, off by default), and locking them would block the
-loop's own memory management. The vision-while-giving-way combination is therefore not serialized; a single
-feature's use is. When the give-way's switch is measured, its fourth test's procedure with a picture chat beside
-it is the pair's card test.
+is no deadlock. The gap stood here until ds4-elastic-arena-145 step 3, stated not hidden: `give_way()` /
+`take_back()` - the loop's `card_lend` / `card_back` (unit 2, behind `DS4_HOST_GIVE_WAY`, off by default) - did
+not take it, so a give-way could move the tail's granules and the experts under an encode in flight, and the
+vision-while-giving-way combination was not serialized. Closed: both now take `engine_mu` for their whole body.
+What the gap avoided - the loop's own memory management waiting out the engine section in flight - is the
+serialization the pair needs; the wait is bounded, nothing of the seat being called from inside the engine
+section (CacheRoom's give/take are bookkeeping, `host_give`/`host_take` the engine's own), so no call site nests.
+The seat's ordering and its mutex over a fake engine are pinned by `models/ds4/tests/ds4_giveway_test.cpp`; the
+pair's card test - the give-way's switch measured with a picture chat beside it - is owed when the switch is
+measured.
 
 **A picture that does not fit ends that request alone.** The seat's `encode` answers false on any picture the
 encoder refuses or an abandon arrives, and removes its partial output; the host's picture step then ends that one
