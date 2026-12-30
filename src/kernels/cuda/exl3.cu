@@ -50,6 +50,12 @@ void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 bool win_experts(const WinArgs& a, cudaStream_t s);
 }  // namespace maya::kernels::exl3::legacy
+#if defined(EXL3_WM70_TOKENS)
+// (the engine's pre-sm_80 token path is this file's WM70 tiles below: v1.1.8's kernels are not built into it and the
+// device never decodes with them - use_legacy() says false on every GPU)
+#define EXL3_LEGACY(call) (void) 0
+#define EXL3_LEGACY_MOE(a, call) (void) 0
+#else
 #define EXL3_LEGACY(call) \
     if (use_legacy()) return legacy::call
 // ... the experts' kernels only where v1.1.8's cover the model: their rotated input slice is at most 4096 wide (GLM's);
@@ -57,6 +63,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s);
 // their results stay the same bits
 #define EXL3_LEGACY_MOE(a, call) \
     if ((a).n_embd <= 4096 && (a).n_ff <= 4096 && use_legacy()) return legacy::call
+#endif
 #else
 #define EXL3_LEGACY(call) (void) 0
 #define EXL3_LEGACY_MOE(a, call) (void) 0
@@ -413,6 +420,28 @@ constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
 #define EXL3_TC 1
 #endif
 
+// Volta / Turing (sm_70, sm_75: V100, T4, RTX 20) take the token path's tiles on the tensor cores through
+// nvcuda::wmma's 16x16x16 FP16 product with F32 sums - the same operands as the prompt path's EXL3_WMMA_V70 below:
+// A the warp's decoded tile from wt (row-major, output m's 16 inputs), B 16 activations' slice from xb (col-major:
+// an activation's inputs in a row), D stored col-major into out.  The chunk buffers and out take 16 rows (B and D
+// are 16 columns wide; the rows past nc hold whatever they hold - their outputs are never read).  EXL3_WM70_TOKENS:
+// the engine's define - MiniMax's pack picks it, the other families take it once measured; without it the pre-sm_80
+// token path is this file's CUDA-core FMA, or exl3_legacy.cu's kernels through use_legacy.
+#if defined(EXL3_WM70_TOKENS) && !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && \
+    __CUDA_ARCH__ < 800
+#define EXL3_WM70 1
+#endif
+#if defined(EXL3_WM70)
+constexpr int kTokB = 16;   // (the WM70 BlockSmem below: xb and out take 16 rows)
+#endif
+#if defined(MAYA_USE_HIP)
+constexpr int kWtP = 9;          // wt's pitch, words a decoded output row (8 + 1: banks)
+#else
+// (a wmma row 16-byte aligned: 8 words of its 16 inputs + 4 - ldm a multiple of 8 halves; the 8 rows a store takes
+//  stay on distinct banks)
+constexpr int kWtP = 12;
+#endif
+
 // RDNA 3 / 4: v_dot2_f32_f16 - two FP16 products and their FP32 sum onto c in one instruction (no conversions)
 #if defined(MAYA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
 #define EXL3_DOT2 1
@@ -422,12 +451,12 @@ __device__ __forceinline__ float dot2_acc(uint32_t a, uint32_t b, float c) {
 }
 #endif
 
-#if !defined(EXL3_TC)
+#if !defined(EXL3_TC) && !defined(EXL3_WM70)
 // a lane's 4 weights of one column times the activation's 4 inputs, added to a (the CUDA-core product)
 __device__ __forceinline__ float dot4_acc(float a, const float* v, float x0, float x1, float x2, float x3) {
     return __fadd_rn(a, __fmaf_rn(v[3], x3, __fmaf_rn(v[2], x2, __fmaf_rn(v[1], x1, __fmul_rn(v[0], x0)))));
 }
-#else
+#elif defined(EXL3_TC)
 __device__ __forceinline__ void mma_f32(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                         uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -582,6 +611,17 @@ constexpr int kMinBlocksMv = 2;
 #define EXL3_DECODE_INLINE
 #endif
 
+#if defined(EXL3_WM70)
+// the token path's wmma (EXL3_WM70_TOKENS): the chunk buffers and out take kTokB rows (B and D are 16 columns wide),
+// a warp's decoded tile (A) beside them - all live at once, no aliasing
+template <int K2, int Tokens = kTok>
+struct BlockSmem {
+    __half xb[2 * kTokB * kCols];
+    float out[kTokB * kCols];
+    uint32_t wt[kWarps * 16 * kWtP];   // a warp's decoded tile by output (A, row-major)
+    uint32_t stage[kWarps * 4 * K2];   // a tile per warp (K != 4)
+};
+#else
 // the shared memory of a block_gemv block
 // xb (+ stage when K2!=8) and out are never live at the same time; aliasing them cuts K2==8 smem from 9216 B -> 4096 B.
 template <int K2, int Tokens = kTok>
@@ -602,6 +642,7 @@ struct BlockSmem<8, Tokens> {
     };
     static constexpr uint32_t* stage = nullptr;  // unused for K2 == 8 (__shfl_sync)
 };
+#endif
 
 // the block's warp index - on AMD with 32-lane waves the wave's, read into a scalar register: block_gemv's tile
 // addresses (tc0 + warp) are then the wave's too, a slice's load a scalar base and the lane's word offset instead of a
@@ -640,6 +681,10 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     load_tiles<K2, NT>(tile, sstride, lane, wc);
 #if defined(EXL3_TC)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#elif defined(EXL3_WM70)
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> cw;
+    nvcuda::wmma::fill_fragment(cw, 0.0f);
+    uint32_t* wt = sm.wt + warp * 16 * kWtP;
 #else
     float acc[Tokens][2];
 #pragma unroll
@@ -676,6 +721,21 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
             }
             // A: rows (outputs) g / g + 8, columns (inputs) 2t.. / 2t + 8..: steps 0,1 / 4,5 / 2,3 / 6,7
             mma_f32(c, f[0], f[2], f[1], f[3], b0, b1);
+#elif defined(EXL3_WM70)
+            // f: outputs g (f[0], f[1]) and g + 8 (f[2], f[3]), inputs 2t, 2t + 1 (f[0], f[2]) / 2t + 8, 2t + 9
+            wt[g * kWtP + t] = f[0];
+            wt[g * kWtP + 4 + t] = f[1];
+            wt[(g + 8) * kWtP + t] = f[2];
+            wt[(g + 8) * kWtP + 4 + t] = f[3];
+            __syncwarp();
+            {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> fa;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> fb;
+                nvcuda::wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(wt), 2 * kWtP);
+                nvcuda::wmma::load_matrix_sync(fb, xq + s * 16, kCols);
+                nvcuda::wmma::mma_sync(cw, fa, fb, cw);
+            }
+            __syncwarp();   // (wt: the next slice's)
 #elif defined(EXL3_DOT2)
             // the pairs straight from FP16 (f[i]: steps 2i, 2i + 1; the activation's 2t, 2t + 1 / 2t + 8, 2t + 9)
 #pragma unroll
@@ -720,9 +780,13 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
             for (int r = 0; r < R; ++r) wc[s][r] = wn[s][r];
     }
     __syncthreads();   // sm.out aliases sm.xb: ensure every warp finished reading sm.xb
+#if defined(EXL3_WM70)
+    // D: output o of the warp's tile for activation n at out[n * kCols + warp * 16 + o] (16 columns: out is 16 rows)
+    nvcuda::wmma::store_matrix_sync(sm.out + warp * 16, cw, kCols, nvcuda::wmma::mem_col_major);
+#else
     const int o = warp * 16 + g;
 #if defined(EXL3_TC)
-    // c: the tile's outputs g (c[0], c[1]) and g + 8 (c[2], c[3]) for activations 2t (c[0], c[2]) and 2t + 1
+    // c: tile's outputs g (c[0], c[1]) and g + 8 (c[2], c[3]) for activations 2t (c[0], c[2]) and 2t + 1 (c[1], c[3])
     if (2 * t < nc) {
         sm.out[(2 * t) * kCols + o] = c[0];
         sm.out[(2 * t) * kCols + o + 8] = c[2];
@@ -746,6 +810,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
                 sm.out[cc * kCols + o + 8] = acc[cc][1];
             }
         }
+#endif
 #endif
     __syncthreads();
 }
@@ -906,6 +971,7 @@ struct KMoe {
     size_t suh[3], svh[3], tr[3];
     int k, n_embd, n_ff;
     float limit;
+    int act;             // the gate / up's activation (MoeArgs'): 0 the clamped swiglu, 1 swiglu_oai
     const int* skip;     // set_skip's flag (nullptr: none)
 #if defined(MAYA_USE_HIP)
     float* xp;           // gS / dS > 1: the input splits' partial sums (xsplit, AMD)
@@ -941,6 +1007,19 @@ __device__ __forceinline__ float swiglu(float gv, float uv, float limit) {
         uv = fminf(fmaxf(uv, -limit), limit);
     }
     return __fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0f, expf(-gv))), uv);
+}
+// ... MiniMax-M3.1's swigluoai: g = min(g, limit), u = clamp(u, -limit, limit), g * sigmoid(alpha g) * (u + 1)
+// (alpha the pack's swiglu_alpha, kSwigluAlpha; the routed experts of MiniMax's pack pick it as their act) ...
+__device__ __forceinline__ float swiglu_oai(float gv, float uv, float limit) {
+    if (limit > 0.0f) {
+        gv = fminf(gv, limit);
+        uv = fminf(fmaxf(uv, -limit), limit);
+    }
+    return __fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0f, expf(__fmul_rn(-kSwigluAlpha, gv)))), __fadd_rn(uv, 1.0f));
+}
+// the activation the args pick: act 0 the clamped swiglu, 1 swiglu_oai - each's own bits, as on its own
+__device__ __forceinline__ float swiglu(float gv, float uv, float limit, int act) {
+    return act != 0 ? swiglu_oai(gv, uv, limit) : swiglu(gv, uv, limit);
 }
 // ... the second block of a (gate, up) pair to finish (its counter back at zero for the next launch) ...
 __device__ __forceinline__ bool pair_last(unsigned* cnt, int& last) {
@@ -1023,7 +1102,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
     if (!pair_last(a.cnt_gu + ei * (a.n_ff / kCols) + g, last)) return;
     if (threadIdx.x < kCols)
         a.h[row + threadIdx.x] = swiglu(*(volatile const float*) &a.h[row + threadIdx.x],
-                                        *(volatile const float*) &a.u[row + threadIdx.x], a.limit);
+                                        *(volatile const float*) &a.u[row + threadIdx.x], a.limit, a.act);
 }
 
 // grid (n_embd / 128, k): expert blockIdx.y's down rows for 128 outputs; the last block of each output block adds
@@ -1104,6 +1183,7 @@ struct KWin {
     size_t suh[3], svh[3], tr[3];
     int k, n_embd, n_ff;
     float limit;
+    int act;             // (KMoe's: WinArgs')
 #if defined(MAYA_USE_HIP)
     float* xp;           // (KMoe's)
     int gS, gkr, dS, dkr;
@@ -1151,7 +1231,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
     if (threadIdx.x < kCols)
         for (int m = m0; m < m1; ++m) {
             const size_t row = (size_t) a.grp_ent[m] * a.n_ff + g * kCols + threadIdx.x;
-            a.h[row] = swiglu(*(volatile const float*) &a.h[row], *(volatile const float*) &a.u[row], a.limit);
+            a.h[row] = swiglu(*(volatile const float*) &a.h[row], *(volatile const float*) &a.u[row], a.limit, a.act);
         }
 }
 
@@ -1213,7 +1293,7 @@ __global__ void __launch_bounds__(kCols) moe_swiglu_kernel(const KMoe a) {
     if (a.plan_ptr[ei] == 0ull) return;
     if (a.skip != nullptr && *a.skip) return;
     const size_t row = (size_t) ei * a.n_ff + blockIdx.x * kCols + threadIdx.x;
-    a.h[row] = swiglu(a.h[row], a.u[row], a.limit);
+    a.h[row] = swiglu(a.h[row], a.u[row], a.limit, a.act);
 }
 // grid (n_embd / 128): moe_down_kernel's combine
 __global__ void __launch_bounds__(kCols) moe_combine_kernel(const KMoe a) {
@@ -1230,7 +1310,7 @@ __global__ void __launch_bounds__(kCols) win_swiglu_kernel(const KWin a) {
     if (grp >= *a.n_groups) return;
     for (int m = a.grp_start[grp]; m < a.grp_start[grp + 1]; ++m) {
         const size_t row = (size_t) a.grp_ent[m] * a.n_ff + blockIdx.x * kCols + threadIdx.x;
-        a.h[row] = swiglu(a.h[row], a.u[row], a.limit);
+        a.h[row] = swiglu(a.h[row], a.u[row], a.limit, a.act);
     }
 }
 // whether this GPU's device code runs those pieces as kernels of their own (EXL3_SEP_DEV above): gfx942 / gfx950,
@@ -1398,7 +1478,7 @@ __global__ void EXL3_BOUNDS(2) moe_gate_up_mix_kernel(const KMoe a, const KMix m
     if (!pair_last(a.cnt_gu + ei * (a.n_ff / kCols) + g, last)) return;
     if (threadIdx.x < kCols)
         a.h[row + threadIdx.x] = swiglu(*(volatile const float*) &a.h[row + threadIdx.x],
-                                        *(volatile const float*) &a.u[row + threadIdx.x], a.limit);
+                                        *(volatile const float*) &a.u[row + threadIdx.x], a.limit, a.act);
 }
 
 // moe_down_kernel, each expert at its class's K
@@ -1469,7 +1549,7 @@ __global__ void EXL3_BOUNDS(2) win_gu_mix_kernel(const KWin a, const KMix mx) {
     if (threadIdx.x < kCols)
         for (int m = m0; m < m1; ++m) {
             const size_t row = (size_t) a.grp_ent[m] * a.n_ff + g * kCols + threadIdx.x;
-            a.h[row] = swiglu(*(volatile const float*) &a.h[row], *(volatile const float*) &a.u[row], a.limit);
+            a.h[row] = swiglu(*(volatile const float*) &a.h[row], *(volatile const float*) &a.u[row], a.limit, a.act);
         }
 }
 template <int cb, bool NT = false>
@@ -1917,7 +1997,7 @@ __global__ void __launch_bounds__(kThreads) hip_set_kernel(SetArgs a, const floa
                 const int c = lane * 4 + i;
                 const float up = v[i] * h2f(((const uint16_t*) (blob + a.lay.svh[1]))[g * kCols + c]);
                 h[(size_t) (row + warp) * ldh + g * kCols + c] =
-                    __half_as_ushort(__float2half_rn(swiglu(gate[warp * kCols + c], up, a.limit)));
+                    __half_as_ushort(__float2half_rn(swiglu(gate[warp * kCols + c], up, a.limit, a.act)));
             }
         }
     } else {
@@ -2063,7 +2143,7 @@ __global__ void __launch_bounds__(kThreads) hip_scalar_set_kernel(SetArgs a, con
                     const int c = lane * 4 + i;
                     const float up = v[i] * h2f(((const uint16_t*) (blob + a.lay.svh[1]))[g * kCols + c]);
                     h[(size_t) (row + r) * ldh + g * kCols + c] =
-                        __half_as_ushort(__float2half_rn(swiglu(gate[r * kCols + c], up, a.limit)));
+                        __half_as_ushort(__float2half_rn(swiglu(gate[r * kCols + c], up, a.limit, a.act)));
                 }
             }
         }
@@ -2090,8 +2170,11 @@ struct KSetMix {
     const int* bounds;
     int row0, n_embd, n_ff;
     float limit;
+    int act;   // the gate / up's activation (SetArgs')
 };
-static KSetMix ksetmix(const SetArgs& a) { return KSetMix{a.eptr, a.bounds, a.row0, a.n_embd, a.n_ff, a.limit}; }
+static KSetMix ksetmix(const SetArgs& a) {
+    return KSetMix{a.eptr, a.bounds, a.row0, a.n_embd, a.n_ff, a.limit, a.act};
+}
 static_assert(sizeof(KSetMix) + sizeof(KMix) + 6 * sizeof(void*) + 3 * sizeof(int) <= 4096,
               "set_mix_kernel's parameters must fit the 4 KB Pascal (sm_6x) allows");
 
@@ -2132,7 +2215,7 @@ __global__ void __launch_bounds__(kThreads) set_mix_kernel(const KSetMix a, KMix
                 const int cc = lane * 4 + i;
                 const float up = v[i] * h2f(((const uint16_t*) (blob + mx.svh[c][1]))[g * kCols + cc]);
                 h[(size_t) (row + warp) * ldh + g * kCols + cc] =
-                    __half_as_ushort(__float2half_rn(swiglu(gate[warp * kCols + cc], up, a.limit)));
+                    __half_as_ushort(__float2half_rn(swiglu(gate[warp * kCols + cc], up, a.limit, a.act)));
             }
         }
     } else {
@@ -2162,11 +2245,6 @@ __global__ void __launch_bounds__(kThreads) set_mix_kernel(const KSetMix a, KMix
 // multiple of 8 halves; the 8 rows a store takes stay on distinct banks).  wmma_now(): sm_7x unless
 // SAGUARO_EXL3_WMMA=0 (SAGUARO_EXL3_WMMA=0).
 constexpr int kXS = kCols + 8;   // an activation's pitch in xb (halves: 2-way LDS reads)
-#if defined(MAYA_USE_HIP)
-constexpr int kWtP = 9;          // wt's pitch, words a decoded output row (8 + 1: banks)
-#else
-constexpr int kWtP = 12;
-#endif
 // gfx11's own pitch: 12 words, so a decoded output row is two 16-byte loads (ds_load_b128) instead of eight single
 // words, its rows still on distinct banks for the eight a phase takes
 constexpr int kWtP11 = 12;
@@ -2536,7 +2614,7 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
                 const int cc = lane * 4 + i;
                 const float up = v[i] * h2f(svh1[g * kCols + cc]);
                 h[(size_t) (row + rr) * ldh + g * kCols + cc] =
-                    __half_as_ushort(__float2half_rn(swiglu(gr[j][i], up, a.limit)));
+                    __half_as_ushort(__float2half_rn(swiglu(gr[j][i], up, a.limit, a.act)));
             }
         }
     } else if constexpr (gate_up) {
@@ -2556,7 +2634,7 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
                 const int cc = lane * 4 + i;
                 const float up = v[i] * h2f(svh1[g * kCols + cc]);
                 h[(size_t) (row + rr) * ldh + g * kCols + cc] =
-                    __half_as_ushort(__float2half_rn(swiglu(gate[rr * kCols + cc], up, a.limit)));
+                    __half_as_ushort(__float2half_rn(swiglu(gate[rr * kCols + cc], up, a.limit, a.act)));
             }
         }
     } else {
@@ -2987,8 +3065,9 @@ int sm_count() {
 // token path and the verify windows take the same family on a device, so a window stays bit for bit its token path.
 // Asked once per device.
 bool use_legacy() {
-#if defined(MAYA_USE_HIP)
-    return false;
+#if defined(MAYA_USE_HIP) || defined(EXL3_WM70_TOKENS)
+    return false;   // (HIP: this file's kernels everywhere.  EXL3_WM70_TOKENS: the engine's pre-sm_80 token path is
+                    //  this file's WM70 tiles and v1.1.8's kernels are not built into it)
 #else
     static std::atomic<int> cache[64];   // 0 not asked, 1 v1.1.8's kernels, 2 this file's
     int dev = 0;
@@ -3260,6 +3339,7 @@ static bool moe_args(const MoeArgs& a, KMoe& m, cudaStream_t s) {
     m.n_embd = a.n_embd;
     m.n_ff = a.n_ff;
     m.limit = a.limit;
+    m.act = a.act;
     m.skip = g_skip;
 #if defined(MAYA_USE_HIP)
     return xsplit_set(a.k, a.n_embd, a.n_ff, sc->xp, m.xp, m.gS, m.gkr, m.dS, m.dkr);
@@ -3393,6 +3473,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     w.n_embd = a.n_embd;
     w.n_ff = a.n_ff;
     w.limit = a.limit;
+    w.act = a.act;
 #if defined(MAYA_USE_HIP)
     if (!xsplit_set(a.T * 8, a.n_embd, a.n_ff, sc->xp, w.xp, w.gS, w.gkr, w.dS, w.dkr)) return false;
 #endif
