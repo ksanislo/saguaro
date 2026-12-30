@@ -231,6 +231,16 @@ Status Ds4Model::bind(const BindInput& in) {
         std::string why;
         if (!expert_settings(p.cfg, o, why)) return Status::fail("ds4: " + why);
     }
+    // (ds4-layer-split-145 step 2) the layer split: the plan's per-card layer ranges as the engine's split
+    // (Options::split, per-GPU layer counts; SAGUARO_DS4_SPLIT still stands over it).  One card: no split, the load's
+    // own rule over each GPU's free memory, as before.  Several cards: tp 1 - each card its own group, the layer
+    // split only (tensor parallelism is not on the host, above) - and the plan's counts, in the order of o.gpus.
+    if (p.spec.placement && p.spec.placement->devices.size() > 1) {
+        o.tp = 1;
+        o.split.clear();
+        for (const DevicePlace& d : p.spec.placement->devices)
+            o.split.push_back(d.layers.end - d.layers.begin);
+    }
     std::string err;
     if (!p.engine.load(o, err)) return Status::fail("ds4: " + err);
     // the state the host was told about is the state the engine reads

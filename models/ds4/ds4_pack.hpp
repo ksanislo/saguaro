@@ -7,6 +7,7 @@
 #include "ds4/ds4_spec.hpp"
 #include "../../src/ds4/ds4_vision.cuh"
 #include "../../src/ds4/ds4_work_mem.hpp"
+#include "saguaro/exec/choose.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -437,8 +438,126 @@ inline uint64_t vram_of(const ModelConfig& cfg) {
     return 0;
 }
 
+// (ds4-layer-split-145 step 2) the card's free room, as the plan prices it (exec's plan_room_bytes: the measured
+// free bytes when the host measured them, else the total).  0: neither known.
+inline uint64_t room_of(const ModelConfig& cfg, int dev) {
+    for (const auto& f : cfg.topology.devices)
+        if (f.id == dev) return exec::plan_room_bytes(f);
+    return 0;
+}
+
+// (ds4-layer-split-145 step 2) the family's per-layer costs for the layer split, from the pack's own bytes - what
+// exec::split_by_costs prices a card's share against its room.  weights: the layer's dense tensors - the pack
+// carries one dense total, so the even share stands per layer (a pack that prices its layers unevenly is the
+// engine's load-time split's business, src/ds4/ds4_model.cu's per-Layer dense_bytes); experts: the routed
+// experts' share - none on the leading dense layers (first_k_dense_replace), the expert total over the MoE
+// layers else; kv_per_token: a KV source's compressed rows and index keys a position (the state layout's rows
+// over the ratio) - every other layer's K/V is its window ring, fixed and bounded, which the room's host state
+// already carries.  head: the last card's - the head matrix rides in the dense total, so only the engine's own
+// vocab*4 logits rows and its 16 MiB reserve are booked here; tail: the first card's - the DSpark blocks (the
+// drafter rides the first GPU, as the engine's split puts them).  The engram's look-back is host memory (its
+// part is Tier::host), never on a card, so it is not priced.  Pure host code.
+inline exec::LayerCosts host_layer_costs(const Pack& p, const StateLayout& s, int64_t ctx, bool draft) {
+    exec::LayerCosts c;
+    const int nl = p.g.layers;
+    if (nl <= 0) return c;
+    const uint64_t dense_layer = p.dense_bytes / (uint64_t) nl;
+    const int dense_layers = std::max(0, std::min(p.g.dense_layers, nl));
+    const int moe_layers = nl - dense_layers;
+    const uint64_t expert_layer = moe_layers > 0 ? p.expert_bytes / (uint64_t) moe_layers : 0;
+    c.weights.assign((size_t) nl, dense_layer);
+    c.experts.assign((size_t) nl, 0);
+    for (int i = dense_layers; i < nl; ++i) c.experts[static_cast<size_t>(i)] = expert_layer;
+    c.kv_per_token.assign((size_t) nl, 0);
+    for (const auto& src : s.sources) {
+        if (src.layer < 0 || src.layer >= nl) continue;
+        uint64_t kv = cell_bytes(s.ckv_row, src.ratio);
+        if (src.ik) kv += cell_bytes(s.ik_row, src.ratio);
+        c.kv_per_token[static_cast<size_t>(src.layer)] = kv;
+    }
+    c.head = (uint64_t) std::max<int64_t>(0, p.g.vocab) * 4 + (16ull << 20);
+    c.tail = draft ? p.mtp_bytes : 0;
+    c.ctx = ctx;
+    return c;
+}
+
+// (ds4-layer-split-145 step 2) the conversation's state over several cards: every part on the card that runs its
+// layer (StatePart::dev), the way host_state() lays it out for one card but per card.  The rings part - one window
+// ring a layer, a compressor's partial group and rows a KV source - splits by card (each card the rings of its
+// own layers); a KV source's rows and index keys sit on its source layer's card; the drafter's rings on the
+// first card (where the blocks are); the Engram's tail stays host memory (Tier::host, kAnyDevice).  The Store
+// reads the parts by position and places each on its dev (runtime/conv's store.cpp), so the split needs no name
+// of its own.  `card_of_layer[il]` is the index into `devices` of the card running layer il.
+inline std::vector<StatePart> host_state_multi(const Pack& p, const StateLayout& s,
+                                               const std::vector<int>& card_of_layer,
+                                               const std::vector<int>& devices) {
+    std::vector<StatePart> v;
+    const int nl = p.g.layers;
+    const int ncards = static_cast<int>(devices.size());
+    if (nl <= 0 || ncards <= 0) return v;
+    auto part = [&](std::string name, uint64_t cell, uint64_t fixed, int dev, LayerRange lr) {
+        StatePart q;
+        q.name = std::move(name);
+        q.tiers = Tier::vram;
+        q.bytes_per_cell = cell, q.fixed_bytes = fixed;
+        q.layers = lr;
+        q.dev = dev;
+        v.push_back(q);
+    };
+    // the rings: each card the window rings, compressors' partial groups and rows of its own layers
+    std::vector<uint64_t> ring((size_t) nl, 0);
+    for (int il = 0; il < nl; ++il) {
+        uint64_t b = (s.win_bytes + 255) / 256 * 256;
+        if (s.comp_bytes.empty() || static_cast<int>(s.comp_bytes.size()) <= il) {
+            // no per-layer compressor figure: the window ring alone
+        } else if (s.comp_bytes[static_cast<size_t>(il)] > 0) {
+            b += 2 * ((s.comp_bytes[static_cast<size_t>(il)] + 255) / 256 * 256);
+        }
+        ring[static_cast<size_t>(il)] = b;
+    }
+    for (int c = 0; c < ncards; ++c) {
+        uint64_t rb = 0;
+        int cb = nl, ce = 0;
+        for (int il = 0; il < nl; ++il) {
+            if (card_of_layer[static_cast<size_t>(il)] == c) {
+                rb += ring[static_cast<size_t>(il)];
+                cb = std::min(cb, il);
+                ce = std::max(ce, il + 1);
+            }
+        }
+        if (rb > 0 && ce > cb) part("rings", 0, rb, devices[static_cast<size_t>(c)], LayerRange{cb, ce});
+    }
+    // a KV source's compressed rows and index keys: on the source layer's card
+    for (const auto& src : s.sources) {
+        if (src.layer < 0 || src.layer >= nl) continue;
+        const int c = card_of_layer[static_cast<size_t>(src.layer)];
+        part("kv." + std::to_string(src.layer), cell_bytes(s.ckv_row, src.ratio), 0,
+             devices[static_cast<size_t>(c)], LayerRange{src.layer, src.layer + 1});
+    }
+    for (const auto& src : s.sources) {
+        if (!src.ik || src.layer < 0 || src.layer >= nl) continue;
+        const int c = card_of_layer[static_cast<size_t>(src.layer)];
+        part("index_keys." + std::to_string(src.layer), cell_bytes(s.ik_row, src.ratio), 0,
+             devices[static_cast<size_t>(c)], LayerRange{src.layer, src.layer + 1});
+    }
+    // the Engram's look-back: host memory, never a card (as host_state()'s)
+    if (s.tail > 0) {
+        part("engram_tail", 0, (uint64_t) s.tail * 4, kAnyDevice, LayerRange{0, nl});
+        v.back().tiers = Tier::host;
+        v.back().dev = kAnyDevice;
+    }
+    // the drafter's rings: the first card, where the blocks are (as host_state()'s, card memory)
+    if (s.drafter_rings > 0) part("drafter_rings", 0, s.drafter_rings_bytes, devices[0], LayerRange{0, nl});
+    return v;
+}
+
 // What the host is told. A pack that does not read, or a shape not served yet, declares no placement but its reason
-// (Placement::notes): the plan says it, bind() refuses with it.
+// (Placement::notes): the plan says it, bind() refuses with it.  (ds4-layer-split-145 step 2) several cards named
+// are a layer split, not a refusal: the family's per-layer costs (host_layer_costs) against each card's free room
+// through exec's rule (exec::split_by_costs) cut the layers contiguously, every part of the conversation's state
+// lands on the card that runs its layer (host_state_multi), the head on the last card's.  The layout row: "single"
+// one card, "layer-split" the cards named split by that rule, "" / "exec" the same default (DS4's exec plan is a
+// layer split - tensor parallel and the peer tier are later units, refused by name).
 inline ModelSpec describe_host(const ModelConfig& cfg) {
     Pack p;
     StateLayout lay;
@@ -463,40 +582,89 @@ inline ModelSpec describe_host(const ModelConfig& cfg) {
     if (draft) s.caps.drafts = {DraftKind::dspark};
     s.state.clear();
     Placement pl;
-    pl.layout = "single";
-    if (ok && cfg.devices.size() > 1)
-        why = "DeepSeek-V4.1 runs on one card on the model host so far (" + std::to_string(cfg.devices.size()) + " named)";
-    const int dev = cfg.devices.empty() ? 0 : cfg.devices[0];
-    if (ok) {
-        s.state = host_state(p, lay, dev);
-        if (!s.must.empty()) s.must[0].bytes = p.dense_bytes / (uint64_t) p.g.layers;
-    }
-    if (!why.empty()) {
+    if (!ok) {
         pl.notes.push_back("ds4: " + why);
         s.placement = pl;
         return s;
     }
-    DevicePlace d;
-    d.dev = dev;
-    d.role = "every layer";
-    d.layers = LayerRange{0, p.g.layers};
-    // (DS4_HOST_DRAFT, unit 4) the DSpark blocks stay on the card with the drafter on: their bytes (dense and
-    // expert tensors alike) are booked as weights that must stay, so the plan's card room accounts for them
-    // (host_plan.hpp's card_demand reads weight_bytes).  The blocks' rings book apart, as the drafter_rings
-    // part's fixed bytes.
-    d.weight_bytes = p.dense_bytes + (draft ? p.mtp_bytes : 0);
-    const Work w = work_of(p, lay, cfg.max_context > 0 ? cfg.max_context : p.g.trained_context, vram_of(cfg),
-                           cfg.parallel);
-    d.work_bytes = w.card();
-    d.host_bytes = w.host();   // (unit 6) the embedding, the stages, the Engram cache - and the tower's pinned weights
-    d.cache_stream_bytes = w.lane;
-    d.cache_slot_bytes = p.expert_max;
-    d.cache_slots = p.experts;
-    pl.devices.push_back(d);
-    // the experts past the card are copied into RAM at the load: with them up to two spare slots a layer, and a GiB for the
+    // (ds4-layer-split-145 step 2) the layout row, refused by name when the host does not run it yet
+    std::string layout = cfg.layout;
+    if (layout.empty()) layout = "exec";
+    if (layout != "single" && layout != "layer-split" && layout != "exec") {
+        pl.notes.push_back("ds4: the layout '" + layout + "' is not on the model host yet (the layer split is)");
+        s.placement = pl;
+        return s;
+    }
+    const int named = static_cast<int>(cfg.devices.size());
+    const int first = cfg.devices.empty() ? 0 : cfg.devices[0];
+    int use = layout == "single" ? std::min(1, named) : named;
+    if (use < 1) use = 1;
+    const int nuse = std::min(use, named);
+    std::vector<int> cards;
+    cards.reserve(static_cast<size_t>(nuse));
+    for (int i = 0; i < nuse; ++i) cards.push_back(cfg.devices[static_cast<size_t>(i)]);
+    if (cards.empty()) cards.push_back(first);
+    const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : p.g.trained_context;
+    const int nl = p.g.layers;
+    // (ds4-layer-split-145 step 2) the split: the family's per-layer costs against each card's free room, through
+    // exec's rule.  One card: every layer on it (no cuts).
+    std::vector<int> cuts;
+    const exec::LayerCosts costs = host_layer_costs(p, lay, ctx, draft);
+    if (cards.size() > 1) {
+        std::vector<uint64_t> rooms;
+        for (int dev : cards) rooms.push_back(room_of(cfg, dev));
+        cuts = exec::split_by_costs(costs, rooms);
+    }
+    // the layers each card runs, and which card each layer is on
+    std::vector<LayerRange> ranges(cards.size(), LayerRange{0, 0});
+    std::vector<int> card_of_layer(static_cast<size_t>(std::max(0, nl)), 0);
+    {
+        int prev = 0;
+        for (size_t i = 0; i < cards.size(); ++i) {
+            const int end = i < cuts.size() ? cuts[i] : nl;
+            ranges[i] = LayerRange{prev, end};
+            for (int il = prev; il < end; ++il) card_of_layer[static_cast<size_t>(il)] = static_cast<int>(i);
+            prev = end;
+        }
+        if (prev < nl && !cards.empty()) ranges.back() = LayerRange{ranges.back().begin, nl};
+    }
+    // the conversation's state, every part on the card that runs its layer
+    s.state = cards.size() > 1 ? host_state_multi(p, lay, card_of_layer, cards) : host_state(p, lay, first);
+    if (!s.must.empty()) s.must[0].bytes = p.dense_bytes / (uint64_t) std::max(1, nl);
+    pl.layout = cards.size() > 1 ? "layer-split" : "single";
+    for (size_t i = 0; i < cards.size(); ++i) {
+        const int dev = cards[i];
+        DevicePlace d;
+        d.dev = dev;
+        d.layers = ranges[i];
+        const int a = ranges[i].begin, b = ranges[i].end;
+        // the weights the family uploads to it: its layers' dense tensors (the head matrix rides in the pack's
+        // dense total, as read_pack books it) and - the first card - the DSpark blocks (DS4_HOST_DRAFT unit 4:
+        // their bytes are booked as weights that must stay, so the plan's card room accounts for them; the
+        // blocks' rings book apart, as the drafter_rings part's fixed bytes).  The routed experts are a cache
+        // (cache_slots below), not weights that must stay, as on the one card.
+        uint64_t wb = 0;
+        for (int il = a; il < b; ++il) wb += costs.weights[static_cast<size_t>(il)];
+        if (i == 0) wb += costs.tail;
+        d.role = cards.size() == 1 ? "every layer" : "layer " + std::to_string(a) + "-" + std::to_string(b);
+        d.weight_bytes = wb;
+        const Work w = work_of(p, lay, ctx, room_of(cfg, dev), cfg.parallel);
+        d.work_bytes = w.card();
+        d.host_bytes = w.host();   // (unit 6) the embedding, the stages, the Engram cache - and the tower's pinned weights
+        d.cache_stream_bytes = w.lane;
+        d.cache_slot_bytes = p.expert_max;
+        // the experts the host sized for this card (ModelConfig::cache_slots, one per devices entry; -1 / empty:
+        // every routed expert the family's default)
+        int64_t slots = p.experts;
+        if (static_cast<int>(i) < static_cast<int>(cfg.cache_slots.size()) && cfg.cache_slots[static_cast<size_t>(i)] >= 0)
+            slots = cfg.cache_slots[static_cast<size_t>(i)];
+        d.cache_slots = slots;
+        pl.devices.push_back(d);
+    }
+    // the experts past the cards are copied into RAM at the load: with them up to two spare slots a layer, and a GiB for the
     // few more the engine's own fill of the card may leave out of it (copy_experts copies all of them or none)
-    pl.expert_ram_bytes = p.expert_bytes + 2ull * (uint64_t) p.g.layers * p.expert_max + (1ull << 30);
-    pl.logits_dev = dev;
+    pl.expert_ram_bytes = p.expert_bytes + 2ull * (uint64_t) std::max(0, nl) * p.expert_max + (1ull << 30);
+    pl.logits_dev = cards.back();   // the head writes the logits window on the last card's
     s.placement = pl;
     return s;
 }

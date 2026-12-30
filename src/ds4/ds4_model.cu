@@ -4628,11 +4628,18 @@ struct Model::Impl {
         g.from(pk);
         // (DS4_HOST_DRAFT, unit 4) the caller's state now covers the DSpark drafter too: its blocks' window rings
         // ride in HostState::dwin (the host's `drafter_rings` part), seq_attach points them, and the blocks'
-        // experts stay whole (el_layers_ok skips them).  ERNIE-5.5's MLA caches and more than one GPU are still
-        // refused by name.  Without the caller's state (the old program) this branch never runs.
-        if (o.host_state && (g.ernie || o.gpus.size() != 1)) {
-            err = g.ernie ? "the caller's state: ERNIE-5.5's MLA caches are not covered"
-                          : "the caller's state: one GPU so far";
+        // experts stay whole (el_layers_ok skips them).  ERNIE-5.5's MLA caches are still refused by name.
+        // Without the caller's state (the old program) this branch never runs.
+        if (o.host_state && g.ernie) {
+            err = "the caller's state: ERNIE-5.5's MLA caches are not covered";
+            return false;
+        }
+        // (ds4-layer-split-145 step 2) the layer split: several GPUs under the caller's state run when the split is
+        // given - Options::split (the host's plan: exec's rule over the family's per-layer costs) or SAGUARO_DS4_SPLIT
+        // (the manual override, which stands).  Without one, one GPU, as before.
+        const bool split_given = !o.split.empty() || std::getenv("SAGUARO_DS4_SPLIT") != nullptr;
+        if (o.host_state && o.gpus.size() != 1 && !split_given) {
+            err = "the caller's state: one GPU so far";
             return false;
         }
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
@@ -5268,6 +5275,15 @@ struct Model::Impl {
                     for (int il = a; il < b; ++il) L[(size_t) il].grp = gi;
                     b = a;
                 }
+            }
+            // (ds4-layer-split-145 step 2) Options::split: the host's plan's per-GPU layer counts (exec's rule over
+            // the family's per-layer costs).  SAGUARO_DS4_SPLIT below stands over it.  The drafter stays with the
+            // first, as the env var's split does.
+            if (!o.split.empty()) {
+                int il = 0;
+                for (size_t gi = 0; gi < o.split.size() && gi < groups.size(); ++gi)
+                    for (int j = 0; j < o.split[gi] && il < g.nl; ++j) L[(size_t) il++].grp = (int) gi;
+                for (; il < g.nl; ++il) L[(size_t) il].grp = (int) groups.size() - 1;
             }
             // DS4_SPLIT=a,b,..: the trunk layers each group takes (the drafter stays with the first)
             if (const char* sp = std::getenv("SAGUARO_DS4_SPLIT")) {

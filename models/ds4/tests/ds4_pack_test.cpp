@@ -444,7 +444,6 @@ int main(int argc, char** argv) {
 
     // ---- what is not served says so
     const std::string bad = root + "/bad";
-    refuses(bad, {}, "one card", {0, 1});
     refuses(bad, {"ernie55"}, "ERNIE");
     refuses(bad, {"", "0,2,2,1,1,0", 3}, "layer 2 expert 3");
     refuses(bad, {"", "2,2,2,1,1,0"}, "without a KV source");
@@ -454,6 +453,76 @@ int main(int argc, char** argv) {
     const sm::ModelSpec none = ds4::describe_host(cfg);
     CHECK(none.state.empty() && none.placement && none.placement->devices.empty() && !none.placement->notes.empty());
     cfg.pack = dir;
+
+    // ---- (ds4-layer-split-145 step 2) a layout the host does not run yet is refused by name; the layer split is
+    {
+        const std::string ldir = root + "/layout";
+        fs::remove_all(ldir);
+        write_pack(ldir + "/Made-Up/maya-ds4");
+        sm::ModelConfig lc;
+        lc.pack = ldir + "/Made-Up/maya-ds4";
+        lc.devices = {0};
+        lc.layout = "tp-stages";
+        const sm::ModelSpec ls = ds4::describe_host(lc);
+        CHECK(ls.placement && ls.placement->devices.empty() && ls.placement->notes.size() == 1 &&
+              ls.placement->notes[0].find("tp-stages") != std::string::npos);
+        // "single" with several cards named still runs one card
+        lc.devices = {0, 1};
+        lc.layout = "single";
+        const sm::ModelSpec ss = ds4::describe_host(lc);
+        CHECK(ss.placement && ss.placement->devices.size() == 1 && ss.placement->layout == "single");
+        CHECK(ss.placement && ss.placement->devices.size() == 1 && ss.placement->devices[0].dev == 0);
+    }
+
+    // ---- (ds4-layer-split-145 step 2) two cards named are a layer split, not a refusal: the family's per-layer
+    // costs against each card's room through exec's rule cut the six layers contiguously, every state part on the
+    // card that runs its layer, the head on the last card's.  No card of any kind: the rooms are the facts here.
+    {
+        const std::string sdir = root + "/split";
+        fs::remove_all(sdir);
+        write_pack(sdir + "/Made-Up/maya-ds4");
+        sm::ModelConfig sc;
+        sc.pack = sdir + "/Made-Up/maya-ds4";
+        sc.devices = {0, 1};
+        saguaro::exec::DeviceFact f0, f1;
+        f0.id = 0, f0.vram_bytes = 16ull << 30;
+        f1.id = 1, f1.vram_bytes = 16ull << 30;
+        sc.topology.devices = {f0, f1};
+        const sm::ModelSpec s = ds4::describe_host(sc);
+        CHECK(s.placement && s.placement->devices.size() == 2);
+        CHECK(s.placement && s.placement->layout == "layer-split");
+        if (s.placement && s.placement->devices.size() == 2) {
+            const sm::DevicePlace& d0 = s.placement->devices[0];
+            const sm::DevicePlace& d1 = s.placement->devices[1];
+            CHECK(d0.dev == 0 && d1.dev == 1);
+            CHECK(d0.layers.begin == 0 && d1.layers.end == 6);          // the whole model, in order
+            CHECK(d0.layers.end == d1.layers.begin);                     // contiguous
+            CHECK(d0.layers.end > d0.layers.begin && d1.layers.end > d1.layers.begin);   // a layer each
+            CHECK(d0.weight_bytes + d1.weight_bytes == p.dense_bytes);   // the dense weights, split (drafter off)
+            CHECK(s.placement->logits_dev == 1);                         // the head on the last card's
+        }
+        // the state: the rings split per card, a KV source's rows on its source layer's card
+        int rings = 0;
+        for (const sm::StatePart& q : s.state)
+            if (q.name == "rings") ++rings;
+        CHECK(rings == 2);                                               // one a card
+        // each card's rings part carries that card's layer range
+        for (const sm::DevicePlace& d : s.placement->devices) {
+            bool found = false;
+            for (const sm::StatePart& q : s.state)
+                if (q.name == "rings" && q.dev == d.dev && q.layers.begin == d.layers.begin) found = true;
+            CHECK(found);
+        }
+        // the KV sources are layers 1 and 3: each part on the card whose range holds its layer
+        for (const sm::StatePart& q : s.state) {
+            if (q.name.rfind("kv.", 0) != 0) continue;
+            const int layer = std::atoi(q.name.c_str() + 3);
+            bool on_right = false;
+            for (const sm::DevicePlace& d : s.placement->devices)
+                if (q.dev == d.dev && layer >= d.layers.begin && layer < d.layers.end) on_right = true;
+            CHECK(on_right);
+        }
+    }
 
     // ---- the registration; without the engine's objects bind refuses by name
     ds4::register_ds4();

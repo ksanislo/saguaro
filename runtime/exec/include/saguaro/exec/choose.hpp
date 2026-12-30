@@ -209,6 +209,74 @@ inline std::vector<int> split_layers(int n_layers, const std::vector<uint64_t>& 
 
 }  // namespace detail
 
+/// A family's per-layer costs for a layer split (ds4_pack.hpp's describe_host fills them from the pack).  The
+/// split rule (split_by_costs below) prices each layer as weights + experts + kv_per_token * ctx, the head on the
+/// last card and the tail on the first; the family hands them over and exec's rule cuts, the way nc_place.hpp
+/// hands NemoChonk's card set and links over and choose() cuts - only the cut itself lives here, once, for every
+/// family that splits layers over cards.
+struct LayerCosts {
+    std::vector<uint64_t> weights;       // [layer] the layer's weight bytes (dense tensors, drafter blocks apart)
+    std::vector<uint64_t> kv_per_token;  // [layer] the layer's K/V bytes per position (0: none - a dense layer's
+    std::vector<uint64_t> experts;       //          compressed source is priced by its kv part instead)
+    uint64_t head = 0;                   // the head's bytes: the last card carries them
+    uint64_t tail = 0;                   // the tail's bytes: the first card carries them
+    int64_t ctx = 0;                     // the context the K/V is priced at (the plan's max_context)
+};
+
+/// Split `costs.weights.size()` layers over the cards in `rooms` (the free bytes each has) by their byte costs:
+/// every card's share priced as weights + experts + kv_per_token * ctx against its room, the head on the last
+/// card and the tail on the first, every card at least one layer, the cuts contiguous and the sum exact - the
+/// same guarantees split_layers keeps for the VRAM-weight case, priced by what a layer really costs instead of by
+/// the layer count.  Pure: the family's costs in, the cuts out; no I/O, no refusal (a card with no room still
+/// takes one layer - the caller's problem, as choose()'s).
+inline std::vector<int> split_by_costs(const LayerCosts& costs, const std::vector<uint64_t>& rooms) {
+    const int n = static_cast<int>(costs.weights.size());
+    std::vector<int> cuts;
+    if (n <= 0 || rooms.empty()) return cuts;
+    const int nc = static_cast<int>(rooms.size());
+    if (nc >= n) {   // more cards than layers: one layer each, the rest empty
+        cuts.assign(nc - 1, 0);
+        for (int i = 0; i + 1 < nc; ++i)
+            cuts[static_cast<size_t>(i)] = std::min(i + 1, n);
+        return cuts;
+    }
+    // the running cost: pref[j] is the cost of layers [0, j), the tail booked before layer 0 (the first card
+    // carries it, so it reaches its target with fewer layers); the head rides the last card, priced into the
+    // total (as the engine prices head_b into need_sum), so every card's target carries a share of it.
+    std::vector<double> pref(static_cast<size_t>(n) + 1, 0.0);
+    pref[0] = static_cast<double>(costs.tail);
+    for (int i = 0; i < n; ++i) {
+        double c = static_cast<double>(costs.weights[static_cast<size_t>(i)]);
+        if (static_cast<int>(costs.experts.size()) > i) c += static_cast<double>(costs.experts[static_cast<size_t>(i)]);
+        if (costs.ctx > 0 && static_cast<int>(costs.kv_per_token.size()) > i)
+            c += static_cast<double>(costs.kv_per_token[static_cast<size_t>(i)]) * static_cast<double>(costs.ctx);
+        pref[static_cast<size_t>(i) + 1] = pref[static_cast<size_t>(i)] + c;
+    }
+    const double total = pref[static_cast<size_t>(n)] + static_cast<double>(costs.head);
+    double room_sum = 0;
+    for (uint64_t r : rooms) room_sum += static_cast<double>(r);
+    if (room_sum <= 0 || total <= 0) {   // no figures: even, as split_layers'
+        for (int i = 1; i < nc; ++i)
+            cuts.push_back(static_cast<int>(static_cast<double>(n) * i / nc));
+        return cuts;
+    }
+    // the proportional cut, split_layers' shape priced by bytes: card i's share of the cost is its room's share
+    // of the total; the cut after card i is the first layer where the running cost reaches the cumulative
+    // target, at least one layer a card, leaving at least one for each card still to come - so every named card
+    // runs at least one layer however uneven the rooms are.
+    double cum_room = 0;
+    for (int i = 0; i + 1 < nc; ++i) {
+        cum_room += static_cast<double>(rooms[static_cast<size_t>(i)]);
+        const double target = total * cum_room / room_sum;
+        const int start = i == 0 ? 1 : cuts[static_cast<size_t>(i) - 1] + 1;   // rising, >= 1 a card
+        const int end = n - (nc - 1 - i);                                       // leave >= 1 for the rest
+        int cut = start;
+        while (cut < end && pref[static_cast<size_t>(cut)] < target) ++cut;
+        cuts.push_back(std::min(cut, end));
+    }
+    return cuts;
+}
+
 /// The plan (ARCH 6's choose, narrowed to what P9 item 1 lands): pure, no I/O, no refusal.
 inline Plan choose(const ModelShape& model, const TopologyFacts& topo, const ChooseConfig& cfg) {
     Plan plan;
