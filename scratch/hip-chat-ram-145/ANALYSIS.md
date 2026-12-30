@@ -6,10 +6,19 @@ most of it - `other` rises by about as much (12-30 02:37: conversations 47.02 ->
 GiB). Over a day `other` reached 31 GiB; it shrinks only slowly by itself and an engine restart clears it.
 On NVIDIA it does not happen (mangonel 137 drops: other stays 2-3.7 GiB; the P40 PC 5 drops: 1.0-1.2 GiB).
 
-Everything below is from the code at this branch's tip, one source for CUDA and HIP (the same file is the
-HIP backend: include/saguaro/hip_compat/cuda_runtime.h:97-126 - `cudaFreeHost` is `hipFreeHost`,
+Everything below is from the code at 5e009394bb (step 1's tip), one source for CUDA and HIP (the same file is
+the HIP backend: include/saguaro/hip_compat/cuda_runtime.h:97-126 - `cudaFreeHost` is `hipFreeHost`,
 `cudaHostAlloc` is `hipHostMalloc`). What is **shown by code** is marked so; what is **only possible** is
 marked so and left to the step-4 card probe.
+
+(review ND: every line reference below is at that commit - the tip moved under the document. Steps 2-3 and
+the review's fix rounds changed part_memory_device.cpp (the give-back results are now checked, said with
+their size, kept and retried, and a give-back is proven landed by the pages - mincore - not by the calls'
+answers alone) and host_ram.hpp (the ledger names the give-backs refused), so the sites 3.1 names are fixed
+at the current tip and D1-D4 read against the pre-fix code; the corrections below that cite commits (the
+12-30 measurement, reviews MA/MB) describe the current tip. For the current state: REPORT-hip-chat-ram-145.md
+and FIX-REPORT.md. The files the references do not cover moved no further: store.cpp, quiet_memory.hpp,
+backend_cuda.cpp, cuda_runtime.h, main.cpp, host_loop, session_io are unchanged since 5e009394bb.)
 
 ## 1. The chat's RAM: who allocates what
 
