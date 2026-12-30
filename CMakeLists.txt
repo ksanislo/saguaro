@@ -456,6 +456,19 @@ add_library(saguaro_experts_residency STATIC runtime/experts/src/residency.cpp)
 target_include_directories(saguaro_experts_residency PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
 target_link_libraries(saguaro_experts_residency PUBLIC maya_warnings)
+# ---- saguaro_experts_s3fifo --------------------------------------------------
+# PLAN-ik2-policy-145 step 1: experts::S3Fifo - the expert cache's eviction DECISIONS as pure host
+# policy (map D1's shared half): which slot a miss takes, the S3-FIFO probation / main queues, the
+# ghost window, the saturating frequency demotion, the lend / give-back books - over plain slot
+# numbers, ported from the Inkling engine's expert cache (src/ik2/ik2_main.cu's ExpertCache) so the
+# rule lives in one place for every family.  No device call: "is this slot's copy still in flight"
+# is a hook the caller gives (the engine's is its lazy-copy ring).  Like the residency library:
+# defined OUT of the MAYA_BUILD_TESTS guard, so every engine links it without tests; its CPU test
+# (runtime/experts/tests/s3fifo_test.cpp) sits beside the others under the guard.
+add_library(saguaro_experts_s3fifo STATIC runtime/experts/src/s3fifo.cpp)
+target_include_directories(saguaro_experts_s3fifo PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
+target_link_libraries(saguaro_experts_s3fifo PUBLIC maya_warnings)
 # ---- saguaro_experts_tier -----------------------------------------------------
 # The bytes behind the residency rules (docs/design/EXPERTS-ON-HOST.md): the RAM store and the drive behind one
 # ExpertSource, the upload ring's bookkeeping and the CPU lane's split.  Host code, no device call.  Only host_mem.cpp
