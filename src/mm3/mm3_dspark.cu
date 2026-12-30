@@ -11,11 +11,12 @@
 #include <cstring>
 
 #include "mm3_draft_ring.hpp"
+#include "mm3_gguf.cuh"
 #include "mm3_kernels.cuh"
 #include "mm3_os.hpp"   // (seek_cur: a 64-bit skip on every OS)
 
 namespace mm3 {
-namespace x3 = maya::mm3::exl3;
+namespace x3 = maya::kernels::exl3;
 
 #define DK(call)                                                                       \
     do {                                                                               \
@@ -522,10 +523,10 @@ struct Draft::Impl {
             j.m = head;
             j.xf = hid + (size_t) c0 * D;
             j.y = logit + (size_t) c0 * V;
-            j.ncol = std::min(std::max(1, x3::mv_cols(*head)), n - c0);
+            j.ncol = std::min(head->fmt == gg::kFmtGG ? x3::kMaxMvCols : std::max(1, x3::mv_cols(*head)), n - c0);
             j.xf_cs = (size_t) D;
             j.y_cs = (size_t) V;
-            if (!x3::mv(&j, 1, s)) {
+            if (!(head->fmt == gg::kFmtGG ? gg::mv(&j, 1, s) : x3::mv(&j, 1, s))) {
                 err = "dspark: mv head";
                 return false;
             }

@@ -127,7 +127,7 @@ void act(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaS
     else q8(x, ldx, rows, k, q, d, s);
 }
 
-// ---- the routed experts' sum (mm3_exl3.cu's combine): the experts in plan order (one off the device adds 0), then
+// ---- the routed experts' sum (the shared exl3.cu's combine): the experts in plan order (one off the device adds 0), then
 // the CPU lane's part and the shared expert's
 struct Comb {
     const unsigned long long* plan_ptr;   // [T][8]
@@ -154,7 +154,7 @@ __global__ void __launch_bounds__(128) comb_kernel(const Comb a) {
     a.out[(size_t) t * a.out_stride + r] = __fadd_rn(m, a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
-// ---- the device's wait for the host's word (the CPU lane's parts), as mm3_exl3.cu's: it gives up after 120 s
+// ---- the device's wait for the host's word (the CPU lane's parts): it gives up after 120 s
 __device__ unsigned g_timeouts = 0;
 __global__ void wait_kernel(const unsigned* p, unsigned v, unsigned long long limit) {
     if (threadIdx.x != 0) return;
@@ -483,7 +483,7 @@ iq::SetArgs set_args(const x3::SetArgs& sa, const iq::Args& ia) {
 }  // namespace
 
 void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
-                 cudaStream_t s) {
+                 cudaStream_t s, const uint16_t* x16) {
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     iq::Args ia;
     if (!geometry("set_gate_up", 1, sa.n_embd, sa.n_ff) || sa.wbase == nullptr ||
@@ -495,7 +495,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     }
     iq::SetArgs q = set_args(sa, ia);
     q.xf = x;
-    q.xh = sa.x16;   // (the tensor-core tiles' FP16 rows; the light kernels keep xf)
+    q.xh = x16;   // (the tensor-core tiles' FP16 rows; the light kernels keep xf)
     q.idx = row_idx;
     q.ldx = ldx;
     q.h = h16;

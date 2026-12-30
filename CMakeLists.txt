@@ -1907,7 +1907,7 @@ int main() {
     set(_mm3_gguf_cpu_sources src/mm3/mm3_cpu_gg.cpp src/kernels/iq_cpu.cpp src/kernels/gguf_cpu.cpp)
     # (AMD (HIP) builds the same engine: the EXL3 kernels' HIP paths as the shared exl3.cu's, tensor parallel over
     #  peer copies, the DSpark draft and the vision tower through hipBLAS - include/saguaro/hip_compat)
-    set(_mm3_nv_sources src/mm3/mm3_exl3.cu src/mm3/mm3_dspark.cu src/mm3/mm3_vision.cu src/mm3/mm3_tp.cu)
+    set(_mm3_nv_sources src/kernels/cuda/exl3.cu src/kernels/cuda/exl3_legacy.cu src/mm3/mm3_dspark.cu src/mm3/mm3_vision.cu src/mm3/mm3_tp.cu)
     # (the engine as a library: saguaro-mm3's program and the model host's family - models/mm3 - link the same objects)
     add_library(mm3_engine STATIC src/mm3/mm3_model.cu src/mm3/mm3_kernels.cu src/mm3/mm3_cpu.cpp
                             src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources})
@@ -1921,7 +1921,7 @@ int main() {
     target_link_libraries(maya-mm3 PRIVATE mm3_engine)
     # (ds4_iq.cu without the rest of maya-ds4: its dependent launch (src/ds4/ds4_pdl.cuh) and its AMD prompt experts'
     #  MMQ (MAYA_DS4_EXPERT_MMQ) left out - MiniMax's kernels launch as before)
-    target_compile_definitions(mm3_engine PRIVATE MAYA_DS4_IQ_ONLY)
+    target_compile_definitions(mm3_engine PRIVATE MAYA_DS4_IQ_ONLY EXL3_WM70_TOKENS)
     saguaro_host_own_names(mm3 mm3_engine maya-mm3)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs on AMD: ds4_lt.cu, measured)
       set_source_files_properties(src/kernels/lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
@@ -2035,29 +2035,30 @@ int main() {
     endif()
     if(MAYA_BUILD_TESTS)
       # maya-mm3's EXL3 kernels against the scalar CPU reference (random matrices, no model): exl3_test's cases with
-      # swigluoai, the Volta / Turing tensor-core tiles and the FP16 GEMM path before sm_80
-      add_executable(mm3_exl3_test tests/mm3_exl3_test.cu src/mm3/mm3_exl3.cu ${_mm3_gguf_sources})
+      # swigluoai and the Volta / Turing tensor-core tiles before sm_80
+      add_executable(mm3_exl3_test tests/mm3_exl3_test.cu src/kernels/cuda/exl3.cu
+                                   src/kernels/cuda/exl3_legacy.cu ${_mm3_gguf_sources})
       target_include_directories(mm3_exl3_test PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
       target_link_libraries(mm3_exl3_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target}
                             ${_maya_gpu_blas_target})
       if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
         target_link_libraries(mm3_exl3_test PRIVATE roc::hipblaslt)
       endif()
-      target_compile_definitions(mm3_exl3_test PRIVATE MAYA_DS4_IQ_ONLY)
+      target_compile_definitions(mm3_exl3_test PRIVATE MAYA_DS4_IQ_ONLY EXL3_WM70_TOKENS)
       add_test(NAME mm3_exl3_test COMMAND mm3_exl3_test)
       set_tests_properties(mm3_exl3_test PROPERTIES TIMEOUT 300)
       # the GGUF weights (no model): the dense types' values, rows and GEMVs against ggml's dequantize_row_*, the GEMMs,
       # the routed experts with swigluoai (gate and up of one type and of two) on the token / window / prompt paths
       # against a double reference and each other, and the CPU lane's GGUF experts against the device's
-      add_executable(mm3_gguf_test tests/mm3_gguf_test.cu src/mm3/mm3_exl3.cu src/mm3/mm3_cpu.cpp
-                                   ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources})
+      add_executable(mm3_gguf_test tests/mm3_gguf_test.cu src/kernels/cuda/exl3.cu src/mm3/mm3_cpu.cpp
+                                   src/kernels/cuda/exl3_legacy.cu ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources})
       target_include_directories(mm3_gguf_test PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
       target_link_libraries(mm3_gguf_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target}
                             ${_maya_gpu_blas_target})
       if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
         target_link_libraries(mm3_gguf_test PRIVATE roc::hipblaslt)
       endif()
-      target_compile_definitions(mm3_gguf_test PRIVATE MAYA_DS4_IQ_ONLY)
+      target_compile_definitions(mm3_gguf_test PRIVATE MAYA_DS4_IQ_ONLY EXL3_WM70_TOKENS)
       add_test(NAME mm3_gguf_test COMMAND mm3_gguf_test)
       set_tests_properties(mm3_gguf_test PROPERTIES TIMEOUT 600)
       # iq_mmvq's multi-column path against single-column calls: every supported IQ format and width, compared

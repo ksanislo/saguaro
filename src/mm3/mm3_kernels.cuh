@@ -1,4 +1,4 @@
-// src/mm3/mm3_kernels.cuh - maya-mm3's own kernels around the EXL3 matrices (mm3_exl3.hpp): MiniMax-M3.1-Flash's
+// src/mm3/mm3_kernels.cuh - maya-mm3's own kernels around the EXL3 matrices (saguaro/kernels/exl3.hpp): MiniMax-M3.1-Flash's
 // norms, rotary, MiniMax Sparse Attention (the indexer's block selection and the attention over the kept blocks), the
 // sigmoid router and swigluoai.  The arithmetic follows transformers' modeling_minimax_m3_vl.py, in F32; the KV cache
 // and the indexer's keys are BF16 (vLLM's and transformers' model dtype).

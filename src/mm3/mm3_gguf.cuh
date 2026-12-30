@@ -2,9 +2,9 @@
 // the dense matrices in ggml's block types (Q4_K, Q5_K, Q6_K, Q8_0 ...) and the routed experts in its low-bit ones (IQ1_S,
 // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS ...), run by the shared kernels (src/kernels/iq.cuh) with MiniMax's swigluoai.
 //
-// They stand in for the EXL3 matrices behind the same interface (mm3_exl3.hpp: an x3::Mat / x3::ExpertLayout with fmt
-// kFmtGG; mm3_exl3.cu's entry points hand them here), so the engine's paths - the token, a verify window, the chunked
-// prompt - take either format:
+// They stand in for the EXL3 matrices behind the same interface (saguaro/kernels/exl3.hpp: an x3::Mat / x3::ExpertLayout
+// with fmt kFmtGG; the engine hands a GGUF's weights here and an EXL3's to the shared kernels), so the engine's paths -
+// the token, a verify window, the chunked prompt - take either format:
 //   * a dense GEMV (mv): the activations rounded to int8 per 32 values (llama.cpp's q8_1 scale, ds4_gguf.cu's
 //     q8_quant), each sub-block's dot exact in integers, F32 sums;
 //   * the prompt path's GEMMs (gemm_rows): the weight decoded to FP16 rows (ds4_iq's f16_rows: ggml's values) and a
@@ -24,12 +24,12 @@
 
 #include <cuda_runtime.h>
 
-#include "mm3_exl3.hpp"
+#include "saguaro/kernels/exl3.hpp"
 #include "mm3_gguf_host.hpp"
 
 namespace mm3::gg {
 
-namespace x3 = maya::mm3::exl3;
+namespace x3 = maya::kernels::exl3;
 
 /// x3::Mat::fmt / x3::ExpertLayout::fmt of a GGUF's weights (Mat: raw = [n][k] blocks of gg_type, ld bytes a row).
 constexpr int kFmtGG = 4;
@@ -44,14 +44,14 @@ const char* type_name(int type);
 size_t row_bytes(int type, int64_t k);
 int block_values(int type);
 
-/// mm3_exl3.cu's entry points for GGUF weights (the same contracts: mm3_exl3.hpp).
+/// The shared exl3's entry points for GGUF weights (the same contracts: saguaro/kernels/exl3.hpp).
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s);
 void gemm_rows(const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s);
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
-                 cudaStream_t s);
+                 cudaStream_t s, const uint16_t* x16 = nullptr);   // (x16: x's rows_f16, ldx apart - the low-bit tiles read it)
 void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);
 /// The per-stream scratch (the activations' int8 rows, a token's down outputs, the GEMMs' FP16 weight bands and their
 /// cuBLAS handle): allocated here at the load, so the plan counts it.  scratch_bytes() (mm3_gguf_host.hpp): what prepare() takes a stream.

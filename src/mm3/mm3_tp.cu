@@ -22,7 +22,7 @@
 #include "mm3_cpu.hpp"
 #include "mm3_env.hpp"
 #include "mm3_dspark.hpp"
-#include "mm3_exl3.hpp"
+#include "saguaro/kernels/exl3.hpp"
 #include "mm3_geo.hpp"
 #include "mm3_host.hpp"
 #include "mm3_kernels.cuh"
@@ -38,7 +38,7 @@
 #endif
 
 namespace mm3 {
-namespace x3 = maya::mm3::exl3;
+namespace x3 = maya::kernels::exl3;
 
 #define TK(call)                                                                       \
     do {                                                                               \

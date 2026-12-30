@@ -9,7 +9,7 @@
 //   * the CPU lane's GGUF experts against the device's, and a window's tokens bit for bit each token alone.
 // mm3_gguf_test [--dense | --experts | --cpu]
 #include "../src/mm3/mm3_cpu.hpp"
-#include "../src/mm3/mm3_exl3.hpp"
+#include "saguaro/kernels/exl3.hpp"
 #include "../src/mm3/mm3_gguf.cuh"
 #include "../src/mm3/mm3_gguf_host.hpp"
 #include "../src/kernels/iq.cuh"
@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-namespace x3 = maya::mm3::exl3;
+namespace x3 = maya::kernels::exl3;
 namespace iq = maya::ds4::gguf::iq;
 namespace gg = mm3::gg;
 
@@ -207,7 +207,7 @@ void test_dense(cudaStream_t s) {
         std::printf("%-52s %s  %d values: kernels %zu, tiles %zu, f16_rows %zu, host %zu differ%s\n",
                     (std::string("rows ") + iq::name(t) + " = ggml's").c_str(), ok ? "ok  " : "FAIL", n * k, bs, bt, bh,
                     bhost, r1 && r2 && hok ? "" : " (not run)");
-        // the GEMVs (through mm3_exl3's mv: a GGUF Mat)
+        // the GEMVs (through gg::mv: a GGUF-format Mat)
         x3::Mat m;
         m.fmt = gg::kFmtGG;
         m.gg_type = t;
@@ -230,7 +230,7 @@ void test_dense(cudaStream_t s) {
             j.ncol = nc;
             j.xf_cs = xcs;
             j.y_cs = n;
-            if (!x3::mv(&j, 1, s)) ++g_fail;
+            if (!gg::mv(&j, 1, s)) ++g_fail;
             CU(cudaStreamSynchronize(s));
             const std::vector<float> y = host(dy, (size_t) n * nc);
             std::vector<double> ref((size_t) n * nc);
@@ -253,7 +253,7 @@ void test_dense(cudaStream_t s) {
             for (auto& v : y0) v = frand();
             uint16_t* dx = dev(x16);
             float* dy = dev(y0);
-            x3::gemm_rows(m, dx, ldx, rows, dy, ldy, beta, s);
+            gg::gemm_rows(m, dx, ldx, rows, dy, ldy, beta, s);
             CU(cudaStreamSynchronize(s));
             const std::vector<float> y = host(dy, y0.size());
             std::vector<float> got;
@@ -287,7 +287,7 @@ void test_dense(cudaStream_t s) {
         for (auto& v : x16) v = f2h(frand());
         uint16_t* dx = dev(x16);
         float* dy = dev(std::vector<float>((size_t) rows * n));
-        x3::gemm_rows(m, dx, k, rows, dy, n, 0.0f, s);
+        gg::gemm_rows(m, dx, k, rows, dy, n, 0.0f, s);
         CU(cudaStreamSynchronize(s));
         const std::vector<float> y = host(dy, (size_t) rows * n);
         std::vector<double> ref((size_t) rows * n);
@@ -378,8 +378,8 @@ void test_experts(int tg, int tu, int td, cudaStream_t s) {
         a.n_embd = D;
         a.n_ff = F;
         a.limit = lim;
-        x3::moe_gate_up(a, dx + (size_t) t * D, dh, s);
-        x3::moe_down(a, dh, dsh + (size_t) t * D, dout, s);
+        gg::moe_gate_up(a, dx + (size_t) t * D, dh, s);
+        gg::moe_down(a, dh, dsh + (size_t) t * D, dout, s);
         CU(cudaStreamSynchronize(s));
         CU(cudaMemcpy(tok.data() + (size_t) t * D, dout, (size_t) D * 4, cudaMemcpyDeviceToHost));
         CU(cudaMemcpy(gh.data() + (size_t) t * 8 * F, dh, (size_t) 8 * F * 4, cudaMemcpyDeviceToHost));
@@ -453,7 +453,7 @@ void test_experts(int tg, int tu, int td, cudaStream_t s) {
     w.n_embd = D;
     w.n_ff = F;
     w.limit = lim;
-    if (!x3::win_experts(w, s)) ++g_fail;
+    if (!gg::win_experts(w, s)) ++g_fail;
     CU(cudaStreamSynchronize(s));
     const std::vector<float> win = host(dwo, (size_t) T * D);
     std::snprintf(what, sizeof what, "%s window (T %d) = the token path's", name, T);
@@ -495,12 +495,10 @@ void test_experts(int tg, int tu, int td, cudaStream_t s) {
         sa.n_ff = F;
         sa.limit = lim;
         sa.graw = graw;
-        sa.x16 = dx16;
-        x3::set_gate_up(sa, dxs, D, didx, dh16, F, s);
-        x3::set_down(sa, dh16, F, dy, D, s);
+        gg::set_gate_up(sa, dxs, D, didx, dh16, F, s, dx16);
+        gg::set_down(sa, dh16, F, dy, D, s);
         x3::SetArgs sb = sa;
-        sb.x16 = nullptr;
-        x3::set_gate_up(sb, dxs, D, didx, dh16b, F, s);
+        gg::set_gate_up(sb, dxs, D, didx, dh16b, F, s);
         CU(cudaStreamSynchronize(s));
         const std::vector<uint16_t> h16 = host(dh16, (size_t) R * F), h16b = host(dh16b, (size_t) R * F);
         const std::vector<float> y = host(dy, (size_t) R * D);
@@ -625,8 +623,8 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "--dense") test_dense(s);
     if (only.empty() || only == "--experts" || only == "--cpu")
         for (const auto& tr : kTriples) test_experts(tr[0], tr[1], tr[2], s);
-    if (x3::launch_errors() != 0) {
-        std::printf("launch errors: %d\n", x3::launch_errors());
+    if (x3::launch_errors() + gg::launch_errors() != 0) {
+        std::printf("launch errors: %d\n", x3::launch_errors() + gg::launch_errors());
         ++g_fail;
     }
     std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
