@@ -219,6 +219,100 @@ __global__ void dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* _
     for (int i = 0; i < QK_K; ++i) out[i] = (float) qs[i] * d;
 }
 
+// (ling-kernels-145 step 4) Ling's fused residual-add + RMSNorm + Q8_0 row quantization, moved from
+// src/ling/ling_kernels.cu - the same launch (grid T, block 512) and the same bits.  It is one fused
+// kernel (add [+ add2] then the per-row RMSNorm then the Q8_0 store in a single pass), so it stays fused
+// here rather than split into the elementwise rmsnorm and the quantize passes below; no family that did
+// not call it gets it by default.  Its three warp helpers come with it (they are add / fmax only - no
+// mul+add - so they contract identically everywhere).
+//
+// THE ONE BIT-SAFETY NOTE: this file is compiled -ffp-contract=off on HIP (see CMakeLists - the Q8_K and
+// embedding-gather kernels here need their multiply and bias rounding as separate FP32 ops), while the
+// sum-of-squares below was contracted to an FFMA in ling_kernels.cu (nvcc's default on CUDA; HIP's
+// -ffp-contract=on / clang's fast default).  A verbatim `ss += v * v` would split into mul+add here and
+// change the bits, so it is pinned to __fmaf_rn - the identical fma.rn.f32 the contracting builds emit
+// (verified against the PTX), and immune to this file's -off.  Everything else in the kernel is div /
+// mul-mul / fmax (no mul+add), so it contracts the same either way.
+
+__device__ __forceinline__ float warp_sum_f(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// a xor step among lanes 0..15 only (a block's per-warp sums, the other lanes outside the branch): CUDA's 16-lane
+// mask; the HIP compat layer takes full-wave masks only (a partial one traps), so on AMD the plain 16-wide xor - every
+// partner of a lane 0..15 is one of them, all active
+__device__ __forceinline__ float lanes16_xor_f(float v, int o) {
+#if defined(MAYA_USE_HIP)
+    return __shfl_xor(v, o, 16);
+#else
+    return __shfl_xor_sync(0x0000ffffu, v, o);
+#endif
+}
+
+__device__ __forceinline__ float warp_max_f(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// ---- Fused add / add2 + RMSNorm + Q8_0 quantization (T >= 1, E <= 4096) ----
+template <int NADD>
+__global__ void __launch_bounds__(512)
+    add_rmsnorm_q8_kernel(float* __restrict__ x, const float* __restrict__ a, const float* __restrict__ b,
+                          const float* __restrict__ w, int E, float eps, float* __restrict__ cur_out,
+                          int8_t* __restrict__ xq, float* __restrict__ xd) {
+    __shared__ float s_sum[16];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float* xr = x + (size_t) t * E;
+    const float* ar = a + (size_t) t * E;
+    const float* br = (NADD == 2) ? (b + (size_t) t * E) : nullptr;
+    float* cr = cur_out != nullptr ? (cur_out + (size_t) t * E) : nullptr;
+    int8_t* qr = xq + (size_t) t * E;
+    float* dr = xd + (size_t) t * (E / 32);
+
+    float xv[8], wv[8];
+    float ss = 0.0f;
+    const int n_iter = (E + 511) >> 9;
+    for (int j = 0; j < n_iter; ++j) {
+        const int i = tid + j * 512;
+        if (i < E) {
+            float v = xr[i] + ar[i];
+            if constexpr (NADD == 2) v += br[i];
+            xr[i] = v;
+            xv[j] = v;
+            wv[j] = w[i];
+            ss = __fmaf_rn(v, v, ss);
+        }
+    }
+    ss = warp_sum_f(ss);
+    if (lane == 0) s_sum[warp] = ss;
+    __syncthreads();
+    if (tid < 16) {
+        float v = s_sum[tid];
+        for (int o = 8; o > 0; o >>= 1) v += lanes16_xor_f(v, o);
+        if (tid == 0) s_sum[0] = rsqrtf(v / (float) E + eps);
+    }
+    __syncthreads();
+    const float inv = s_sum[0];
+
+    for (int j = 0; j < n_iter; ++j) {
+        const int i = tid + j * 512;
+        if (i < E) {
+            const float o = xv[j] * inv * wv[j];
+            if (cr != nullptr) cr[i] = o;
+            const float am = warp_max_f(fabsf(o));
+            const float sc = am / 127.0f;
+            qr[i] = (int8_t) (am > 0.0f ? __float2int_rn(o / sc) : 0);
+            if (lane == 0) dr[i >> 5] = sc;
+        }
+    }
+}
+
 }  // namespace
 
 void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
@@ -308,6 +402,22 @@ void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
+}
+
+// (ling-kernels-145 step 4) The host entries, moved verbatim - the same launches and arguments.  The
+// stream parameter follows this file's convention (void* stream, cast to cudaStream_t at the launch).
+void add_rmsnorm_q8(float* x, const float* a, const float* w, int T, int E, float eps, float* cur_out, int8_t* xq,
+                    float* xd, void* stream) {
+    if (T <= 0) return;
+    cudaStream_t s = (cudaStream_t) stream;
+    add_rmsnorm_q8_kernel<1><<<(unsigned) T, 512, 0, s>>>(x, a, nullptr, w, E, eps, cur_out, xq, xd);
+}
+
+void add2_rmsnorm_q8(float* x, const float* a, const float* b, const float* w, int T, int E, float eps,
+                     float* cur_out, int8_t* xq, float* xd, void* stream) {
+    if (T <= 0) return;
+    cudaStream_t s = (cudaStream_t) stream;
+    add_rmsnorm_q8_kernel<2><<<(unsigned) T, 512, 0, s>>>(x, a, b, w, E, eps, cur_out, xq, xd);
 }
 
 }  // namespace maya::kernels

@@ -27,4 +27,15 @@ namespace maya::kernels {
 void router_sigmoid(const float* logits, const float* bias, int n_tokens, int n_expert, int k,
                     float w_scale, bool norm_w, int* ids, float* weights, void* stream);
 
+/// Grouped sigmoid MoE router (Ling-3.2-air / bailingmoe3), the grouped form of the router above:
+/// p = sigmoid(logits), sel = p + bias, the top-2 sum per group, the top n_group_used groups kept, the
+/// top n_used experts by sel, weights = p renormalised by max(sum(p), 2**-14) * w_scale.  Deterministic
+/// lower-index tie-breaking matching ref/ling.py.  T tokens, n_exp <= 512, n_group <= 16, n_used <= 16.
+/// err_flag (optional): a device int the kernel sets to 1 when any logit is non-finite (that row then
+/// falls back to all-zero ids/weights).  Moved here from src/ling/ling_kernels.cu (ling-kernels-145
+/// step 1): the same launches, the same bits; the engine and the model host call it from here.
+void router_grouped(const float* logits, const float* bias, int T, int n_exp, int n_used, int n_group,
+                    int n_group_used, bool w_norm, float w_scale, int* ids_out, float* w_out, void* stream,
+                    int* err_flag = nullptr);
+
 }  // namespace maya::kernels

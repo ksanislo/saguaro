@@ -55,4 +55,14 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream);
 // The inverse: each element becomes `d * qs[j]`, with `d = 1/iscale` stored as f32.
 void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream);
 
+// (ling-kernels-145 step 4) Ling's fused residual-add + RMSNorm + Q8_0 row quantization, moved verbatim
+// from src/ling/ling_kernels.cu (its one contractible accumulation pinned to __fmaf_rn - see the .cu).
+// Updates x[t] += a[t] (+ b[t]) in place, writes the normalized F32 to cur_out (optional) and the Q8_0 to
+// (xq, xd).  T >= 1, E <= 4096, E % 32 == 0.  The same launches (grid T, block 512) and the same bits;
+// add2 adds a second residual.  No family that did not call these gets them by default.
+void add_rmsnorm_q8(float* x, const float* a, const float* w, int T, int E, float eps, float* cur_out, int8_t* xq,
+                    float* xd, void* stream);
+void add2_rmsnorm_q8(float* x, const float* a, const float* b, const float* w, int T, int E, float eps,
+                     float* cur_out, int8_t* xq, float* xd, void* stream);
+
 }  // namespace maya::kernels

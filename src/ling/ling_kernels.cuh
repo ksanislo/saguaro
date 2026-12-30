@@ -7,6 +7,11 @@
 #include <string>
 #include <cuda_runtime.h>
 #include "hy4_kernels.cuh"
+#include "saguaro/kernels/router_sigmoid.hpp"
+#include "saguaro/kernels/glm_kda.hpp"
+#include "saguaro/kernels/iq_kernels.hpp"
+#include "saguaro/kernels/quantize_act.hpp"
+#include "saguaro/kernels/sampler.hpp"
 
 namespace ling::k {
 
@@ -22,26 +27,18 @@ struct RopeLevel {
     double mscale = 1.0; // ggml's rope_yarn magnitude correction (1 with the default knobs)
 };
 
-/// Fused KDA decode prep (1 token): causal conv1d + SiLU + history slide on q/k/v (conv_state [3][d_inner][d_conv-1],
-/// matching glmb::kda_conv), ggml L2 norm on q/k per head, and full-width decay gate
-/// g1 = lb * sigmoid(f * ssm_a[h]) where ssm_a holds positive exp(A_log) and f already includes dt_bias.
-void kda_prep_full(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* conv_q,
-                   const float* conv_k, const float* conv_v, float* conv_state, const float* ssm_a, float lb, float eps,
-                   int n_head, int head_dim, int d_conv, float* q_out, float* k_out, float* v_out, float* g1_out,
-                   cudaStream_t s);
+// (ling-kernels-145 step 2) The fused decode KDA prep + recurrence now live in the shared
+// src/kernels/cuda/glm_kda.cu (declared in saguaro/kernels/glm_kda.hpp); the names stay bound here so
+// the engine's call sites are unchanged and call the shared kernel - the same launches, the same bits.
+// Ling's own copies are deleted.
+using maya::kernels::kda_prep_full;
+using maya::kernels::kda_rec_q8;
 
-/// Fused KDA decode recurrence (1 token, head_dim == 128) + head RMSNorm * norm_w * sigmoid(g2) + Q8 quantization
-/// matching hy4::k::q8_rows (xq_out [d_inner], xd_out [d_inner/32]).  beta_raw is pre-sigmoid.
-/// raw_o_opt (optional): pre-norm recurrence output [d_inner] for parity seam dumps.
-void kda_rec_q8(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
-                const float* g2, const float* norm_w, float eps, int n_head, int head_dim, int8_t* xq_out,
-                float* xd_out, float* raw_o_opt, cudaStream_t s);
-
-/// Grouped sigmoid MoE router for T tokens (n_exp <= 512, n_group <= 16, n_used <= 16):
-/// p = sigmoid(logits), sel = p + bias, top-2 sum per group, keep top n_group_used groups, top-n_used by sel,
-/// weights = p / max(sum(p), 2^-14) * w_scale.  Deterministic lower-index tie-breaking matching ref/ling.py.
-void router_grouped(const float* logits, const float* bias, int T, int n_exp, int n_used, int n_group, int n_group_used,
-                    bool w_norm, float w_scale, int* ids_out, float* w_out, cudaStream_t s, int* err_flag = nullptr);
+// (ling-kernels-145 step 1) The grouped router's implementation now lives in the shared
+// src/kernels/cuda/router_sigmoid.cu (declared in saguaro/kernels/router_sigmoid.hpp); the name stays
+// bound here so the engine's call sites are unchanged and call the shared kernel - the same launches,
+// the same bits.  Ling's own copy is deleted.
+using maya::kernels::router_grouped;
 
 /// Write T tokens of kv_a_mqa output ([T][kv_lora + n_rot]) into split (lat, k_pe) buffers matching glmd::mla_dec
 /// and glmd::mla_prompt_wmma: RMSNorm(kv_lora) -> lat (FP16 or 544-byte INT8 records), double-precision NORM RoPE
@@ -69,8 +66,12 @@ void head_gate_out(float* o, const float* gate, int T, int n_head, int head_dim,
 void swiglu_clamp_out(const float* g, const float* u, int rows, int n, float limit, float* h_opt, int8_t* xq_out,
                       float* xd_out, uint16_t* out16, cudaStream_t s);
 
-/// Batch embedding lookup for T device token IDs (F32=0, F16=1, Q8_0=8, BF16=30).
-bool emb_rows(const uint8_t* w, int type, int64_t k, const int* ids_dev, int T, float* out, cudaStream_t s);
+// (ling-kernels-145 step 3) The batch embedding lookup (emb_rows) now lives in the shared
+// src/kernels/cuda/iq_kernels.cu next to iq_embed_rows (declared in saguaro/kernels/iq_kernels.hpp);
+// the name stays bound here so the engine's call sites are unchanged and call the shared kernel - the
+// same launches, the same bits.  Ling's own copy is deleted.  (iq_embed_rows is a different function -
+// the IQ3+/IQ4 xs tables dequantized through dq_dispatch - and is untouched.)
+using maya::kernels::emb_rows;
 
 /// MTP prologue: concat [rms(emb) * enorm ; rms(h) * hnorm] (2 * E values) -> optional F32 + Q8.
 void concat_norm_eh(const float* emb, const float* enorm, const float* h, const float* hnorm, float eps, int E,
@@ -117,16 +118,19 @@ void max_rows_from_bounds(const int* bounds, int n_slots, int* out_dev, cudaStre
 void fetch_resolve_fast(const int* ids, int T, int n_used, const hy4::k::FetchLayer& fl, const hy4::k::FetchScratch& fs,
                         int k_gpu, bool cache, float decay, cudaStream_t s);
 
-/// Fast 2-stage parallel argmax over n floats (vocab = 157184) -> *out_id (1 int on device).
-/// scratch_val / scratch_idx must hold at least 128 floats / 128 ints.
-void argmax_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, int* out_id, cudaStream_t s);
+// (ling-kernels-145 step 5) The two-stage argmax and the top-1 + softmax probability now live in the shared
+// src/kernels/cuda/sampler.cu (declared in saguaro/kernels/sampler.hpp); the names stay bound here so the
+// engine's call sites are unchanged and call the shared kernel - the same launches, the same bits.  Ling's
+// own copies are deleted.
+using maya::kernels::argmax_f32;
 
-/// Fused residual add + RMSNorm + Q8_0 row quantization (T >= 1, E <= 4096, E % 32 == 0).
-/// Updates x[t] += a[t] (+ b[t]) in-place, writes normalized F32 to cur_out (optional), and Q8_0 to (xq, xd).
-void add_rmsnorm_q8(float* x, const float* a, const float* w, int T, int E, float eps, float* cur_out, int8_t* xq,
-                    float* xd, cudaStream_t s);
-void add2_rmsnorm_q8(float* x, const float* a, const float* b, const float* w, int T, int E, float eps, float* cur_out,
-                     int8_t* xq, float* xd, cudaStream_t s);
+// (ling-kernels-145 step 4) The fused residual-add + RMSNorm + Q8_0 row quantization now lives in the
+// shared src/kernels/cuda/quantize_act.cu (declared in saguaro/kernels/quantize_act.hpp); the names stay
+// bound here so the engine's call sites are unchanged and call the shared kernel - the same launches, the
+// same bits.  Ling's own copies are deleted.  (The kernel's one contractible accumulation is pinned to
+// __fmaf_rn so the destination file's -ffp-contract=off cannot split the FFMA - see quantize_act.cu.)
+using maya::kernels::add_rmsnorm_q8;
+using maya::kernels::add2_rmsnorm_q8;
 
 /// Pack routing outputs (ids, w, who) into one contiguous 96-byte device struct for single D2H transfer in kCpu mode.
 struct RoutePack {
@@ -147,26 +151,14 @@ bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off
                   int qk_rope, float scale, float* part, float* ctx, cudaStream_t s);
 
 
-/// Windowed KDA prep (W <= 4): snapshots conv_state into conv_bak (if non-null) and processes W sequential tokens.
-void kda_prep_window(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* conv_q,
-                     const float* conv_k, const float* conv_v, float* conv_state, float* conv_bak, const float* ssm_a,
-                     float lb, float eps, int W, int n_head, int head_dim, int d_conv, float* q_out, float* k_out,
-                     float* v_out, float* g1_out, cudaStream_t s);
-
-/// Roll back KDA conv_state from conv_bak to exact post-step-a state (1 <= a < W).
-void kda_conv_rollback(const float* conv_bak, const float* q_in, const float* k_in, const float* v_in, int a,
-                       int n_head, int head_dim, int d_conv, float* conv_state, cudaStream_t s);
-
-/// Windowed register-resident KDA recurrence (W <= 4): reads state once, writes final W-step state to state_tmp
-/// (leaving state untouched for exact rollback), writes W rows of quantized gated outputs to (xq_out, xd_out).
-void kda_rec_window_q8(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw,
-                       const float* state, float* state_tmp, const float* g2, const float* norm_w, float eps, int W,
-                       int n_head, int head_dim, int8_t* xq_out, float* xd_out, cudaStream_t s);
-
-/// Commit KDA recurrent state for `a` accepted tokens (1 <= a <= W): D2D copy state_tmp->state if a==W,
-/// else exact in-register replay of steps 0..a-1 from untouched state.
-void kda_commit_window(const float* k, const float* v, const float* g1, const float* beta_raw, float* state,
-                       const float* state_tmp, int a, int W, int n_head, int head_dim, cudaStream_t s);
+// (ling-kernels-145 step 2) The windowed KDA prep / rollback / recurrence / exact-commit moved to the
+// shared src/kernels/cuda/glm_kda.cu (declared in saguaro/kernels/glm_kda.hpp); the names stay bound
+// here so the engine's call sites are unchanged and call the shared kernel - the same launches, the
+// same bits.  Ling's own copies are deleted.
+using maya::kernels::kda_prep_window;
+using maya::kernels::kda_conv_rollback;
+using maya::kernels::kda_rec_window_q8;
+using maya::kernels::kda_commit_window;
 
 /// Pack routing outputs for a window W <= 4 into one contiguous device struct for single D2H transfer in kCpu mode.
 struct RoutePackWin {
@@ -189,12 +181,10 @@ void route_db_publish(const float* cur, int64_t ncur, const RoutePack* d_pack, R
 void route_db_publish_win(const float* cur, int64_t ncur, const RoutePackWin* d_packs, int npacks,
                           RoutePackWin* h_packs, float* h_cur, uint32_t* d_seq, cudaStream_t s);
 
-/// Fast 2-stage on-device top-1 + softmax confidence probability for a single logit row (writes 2 floats: {bits(id), prob}).
-void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, cudaStream_t s);
-
-/// Fast batched on-device argmax for W logit rows [W][n] -> out_ids[W].
-void argmax_rows_f32(const float* logits, int W, int n, float* scratch_val, int* scratch_idx, int* out_ids,
-                     cudaStream_t s);
+// (ling-kernels-145 step 5) top1_prob_f32 and argmax_rows_f32 moved to the shared src/kernels/cuda/sampler.cu
+// with argmax_f32 (see above); the names stay bound here.
+using maya::kernels::top1_prob_f32;
+using maya::kernels::argmax_rows_f32;
 
 /// Copy W contiguous rows from src [W][E] into ring buffer ring [R][E] at positions (pos0 + t) % R.
 void store_hring(const float* src, int W, int E, float* ring, int R, int pos0, cudaStream_t s);

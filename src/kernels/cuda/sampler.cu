@@ -743,4 +743,240 @@ std::string logprob_line(LpSink* s, long long rid, int64_t pos, int tok) {
     return maya::ds4::lp_line(rid, row);
 }
 
+// (ling-kernels-145 step 5) Ling-3.2-air's two-stage argmax and the top-1 + softmax-probability pick, moved
+// from src/ling/ling_kernels.cu - the four kernels and their warp helpers byte-identical, the host entries
+// verbatim except for this file's stream convention (void* stream, cast to cudaStream_t at the launch).
+// Neither group has a contractible multiply-add (compares, shuffles, expf, one bare multiply, one divide),
+// so no -ffp-contract setting can change a bit here: the same launches, the same bits.  No family that did
+// not call these gets them by default.  warp_sum_f is copied for top1_prob's sumexp reduction (Ling's copy
+// stays - its eight remaining call sites in ling_kernels.cu still use it); r_better / warp_best come with
+// the argmax stages and are deleted from ling_kernels.cu, where nothing else used them.
+
+namespace {
+__device__ __forceinline__ float warp_sum_f(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// ---- Fast warp-parallel best-of (tie: higher value, then lower index) ----
+__device__ __forceinline__ bool r_better(float av, int ai, float bv, int bi) {
+    return av > bv || (av == bv && ai < bi);
+}
+
+__device__ __forceinline__ void warp_best(float& v, int& id) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, id, o);
+        if (r_better(ov, oi, v, id)) {
+            v = ov;
+            id = oi;
+        }
+    }
+}
+
+// ---- Fast 2-stage parallel argmax (stage 1: 128 blocks x 256, stage 2: 1 block x 128) ----
+__global__ void __launch_bounds__(256)
+    argmax_stage1_kernel(const float* __restrict__ x, int n, float* __restrict__ pval, int* __restrict__ pidx) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+        const float v = x[i];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    warp_best(bv, bi);
+    if ((tid & 31) == 0) {
+        sv[tid >> 5] = bv;
+        si[tid >> 5] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float best_v = sv[0];
+        int best_i = si[0];
+        for (int w = 1; w < 8; ++w) {
+            if (r_better(sv[w], si[w], best_v, best_i)) {
+                best_v = sv[w];
+                best_i = si[w];
+            }
+        }
+        pval[blockIdx.x] = best_v;
+        pidx[blockIdx.x] = best_i;
+    }
+}
+
+__global__ void __launch_bounds__(128)
+    argmax_stage2_kernel(const float* __restrict__ pval, const int* __restrict__ pidx, int m, int* __restrict__ out) {
+    __shared__ float sv[4];
+    __shared__ int si[4];
+    const int tid = threadIdx.x;
+    float bv = tid < m ? pval[tid] : -INFINITY;
+    int bi = tid < m ? pidx[tid] : 0x7fffffff;
+    warp_best(bv, bi);
+    if ((tid & 31) == 0) {
+        sv[tid >> 5] = bv;
+        si[tid >> 5] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float best_v = sv[0];
+        int best_i = si[0];
+        for (int w = 1; w < 4; ++w) {
+            if (r_better(sv[w], si[w], best_v, best_i)) {
+                best_v = sv[w];
+                best_i = si[w];
+            }
+        }
+        *out = best_i;
+    }
+}
+
+// 2-stage on-device top-1 + softmax probability (grid 128 -> grid 1; scratch_val needs 256 floats: [0..127] max, [128..255] sumexp)
+__global__ void __launch_bounds__(256)
+    top1_prob_s1_kernel(const float* __restrict__ x, int n, float* __restrict__ pval, int* __restrict__ pidx) {
+    __shared__ float sm[8], ss[8];
+    __shared__ int si[8];
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    float bm = -INFINITY;
+    int bi = 0;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+        const float v = x[i];
+        if (v > bm) {
+            bm = v;
+            bi = i;
+        }
+    }
+    // Online softmax sumexp alongside max inside each thread pass? Two-pass over registers is unnecessary; compute sumexp vs local max
+    float bm_w = bm;
+    int bi_w = bi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, bm_w, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi_w, o);
+        if (om > bm_w || (om == bm_w && oi < bi_w)) {
+            bm_w = om;
+            bi_w = oi;
+        }
+    }
+    if ((tid & 31) == 0) {
+        sm[tid >> 5] = bm_w;
+        si[tid >> 5] = bi_w;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float m = sm[0];
+        int id = si[0];
+        for (int k = 1; k < 8; ++k) {
+            if (sm[k] > m || (sm[k] == m && si[k] < id)) {
+                m = sm[k];
+                id = si[k];
+            }
+        }
+        sm[0] = m;
+        si[0] = id;
+    }
+    __syncthreads();
+    const float bmax = sm[0];
+    float lsum = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+        lsum += expf(x[i] - bmax);
+    }
+    lsum = warp_sum_f(lsum);
+    if ((tid & 31) == 0) ss[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int k = 0; k < 8; ++k) tot += ss[k];
+        pval[blockIdx.x] = bmax;
+        pval[gridDim.x + blockIdx.x] = tot;
+        pidx[blockIdx.x] = si[0];
+    }
+}
+
+__global__ void __launch_bounds__(128)
+    top1_prob_s2_kernel(const float* __restrict__ pval, const int* __restrict__ pidx, int nb, float* __restrict__ out) {
+    __shared__ float sm[4], ss[4];
+    __shared__ int si[4];
+    const int tid = threadIdx.x;
+    float bm = tid < nb ? pval[tid] : -INFINITY;
+    int bi = tid < nb ? pidx[tid] : 0;
+    float bs = tid < nb ? pval[nb + tid] : 0.0f;
+    float wm = bm;
+    int wi = bi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, wm, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+        if (om > wm || (om == wm && oi < wi)) {
+            wm = om;
+            wi = oi;
+        }
+    }
+    if ((tid & 31) == 0) {
+        sm[tid >> 5] = wm;
+        si[tid >> 5] = wi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float m = sm[0];
+        int id = si[0];
+        for (int k = 1; k < 4; ++k) {
+            if (sm[k] > m || (sm[k] == m && si[k] < id)) {
+                m = sm[k];
+                id = si[k];
+            }
+        }
+        sm[0] = m;
+        si[0] = id;
+    }
+    __syncthreads();
+    const float gmax = sm[0];
+    float adj = tid < nb ? bs * expf(bm - gmax) : 0.0f;
+    adj = warp_sum_f(adj);
+    if ((tid & 31) == 0) ss[tid >> 5] = adj;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = ss[0] + ss[1] + ss[2] + ss[3];
+        const int best_id = si[0];
+        out[0] = __int_as_float(best_id);
+        out[1] = tot > 0.0f ? (1.0f / tot) : 0.0f;
+    }
+}
+
+}  // namespace
+
+// (ling-kernels-145 step 5) The host entries, moved verbatim - the same launches and arguments.  The stream
+// parameter follows this file's convention (void* stream, cast to cudaStream_t at the launch).
+void argmax_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, int* out_id, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    constexpr int kBlocks = 128;
+    argmax_stage1_kernel<<<kBlocks, 256, 0, s>>>(logits, n, scratch_val, scratch_idx);
+    argmax_stage2_kernel<<<1, 128, 0, s>>>(scratch_val, scratch_idx, kBlocks, out_id);
+}
+
+void top1_prob_f32(const float* logits, int n, float* scratch_val, int* scratch_idx, float* out_pair, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    constexpr int kBlocks = 128;
+    top1_prob_s1_kernel<<<kBlocks, 256, 0, s>>>(logits, n, scratch_val, scratch_idx);
+    top1_prob_s2_kernel<<<1, 128, 0, s>>>(scratch_val, scratch_idx, kBlocks, out_pair);
+}
+
+void argmax_rows_f32(const float* logits, int W, int n, float* scratch_val, int* scratch_idx, int* out_ids,
+                     void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    constexpr int kBlocks = 128;
+    for (int t = 0; t < W; ++t) {
+        argmax_stage1_kernel<<<kBlocks, 256, 0, s>>>(logits + (size_t) t * n, n, scratch_val, scratch_idx);
+        argmax_stage2_kernel<<<1, 128, 0, s>>>(scratch_val, scratch_idx, kBlocks, out_ids + t);
+    }
+}
+
 }  // namespace maya::kernels
