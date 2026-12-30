@@ -94,8 +94,12 @@ default 20 x 2 GiB (rounds and size tunable). Both branches compile here (`nvcc`
   configure's `compile_commands.json`; the full sweep deliberately **not** run - the manager runs it once):
   `part_memory_device.cpp` (the changed device seat, 2 database entries, which carries `giveback_refusals.hpp`)
   and `host_main.cpp` (1 entry - the only database TU carrying the changed `app/model_host/host_ram.hpp`, which
-  carries `giveback_refusals.hpp`): clean. `host_loop.cpp`'s "host_ram" is a different header
-  (`saguaro/platform/host_ram.hpp`), not this branch's. The probe's HIP branch: clean.
+  carries `giveback_refusals.hpp`): rc 0 for all three entries - with two pre-existing `-Wunused-result`
+  warnings for `part_memory_device.cpp` (the bare `cudaSetDevice(dev);` in `release()` and the bare
+  `cudaGetLastError();` in `compute_capability()`), both on lines this branch did not touch (the first is at
+  `a92f4194e7`'s :56, the second at its :214; the review fix run's own added lines moved them to :92 and
+  :257) - this report's earlier "clean" hid those two lines (review N3). `host_loop.cpp`'s "host_ram" is a
+  different header (`saguaro/platform/host_ram.hpp`), not this branch's. The probe's HIP branch: clean.
 - CUDA build (`scratch/build-cuda`, nvcc 13.1, `-DCMAKE_CUDA_ARCHITECTURES=80` - no GPU here for `native`
   detection, and the touched files are host `.cpp`, arch-independent; ggml from the pinned `llama.cpp-3cf03257`):
   the full `saguaro-model` GPU-program build - which compiles the touched `part_memory_device.cpp` (the device
