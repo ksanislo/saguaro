@@ -3361,24 +3361,9 @@ def engine_stamp_options(backend: str, archs, nvcc=None, rocm=None, host_compile
     return opts
 
 
-# The engines whose family the model host carries too: the target -> its CMake option SAGUARO_HOST_<name>
-HOST_FAMILY_TARGETS = {IK2_TARGET: "IK2", LING_TARGET: "LING",
-                       "maya": "GLM", "maya-ds4": "DS4", HY4_TARGET: "HY4", "maya-mm3": "MM3"}
-# The ones an install builds the model host for. The rest are ported but not proven on a card: nobody compiles a second
-# program for them yet. Add a target here when its card tests pass.
-HOST_PAIRED = {IK2_TARGET, LING_TARGET}
-
-
-def host_family_flags(targets: list) -> list:
-    """The -DSAGUARO_HOST_<family>=ON flags for the targets being built AND the engines this build folder already
-    holds: a machine with two of these engines installed must get a saguaro-model that carries BOTH families - the
-    second engine's build must not drop the first one's option (PLAN-ports-server-144).  An installed engine is one
-    the shared build record names whose binary is still in the folder."""
-    fam = {t for t in targets if t in HOST_PAIRED}
-    for t in read_json(STAMP).get("targets") or []:
-        if t in HOST_PAIRED and t not in fam and exe_for_target(t).exists():
-            fam.add(t)
-    return [f"-DSAGUARO_HOST_{HOST_FAMILY_TARGETS[t]}=ON" for t in sorted(fam)]
+# The engines whose family the model host carries too. saguaro-model is one program with every family in it: a build of
+# any of these makes it as well, whatever else is installed.
+HOST_PAIRED = {IK2_TARGET, LING_TARGET, "maya", "maya-ds4", HY4_TARGET, "maya-mm3"}
 
 
 def engine_targets(target: str, backend: str, archs) -> list:
@@ -3450,14 +3435,12 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
     targets = engine_targets(target, "cuda", archs)
-    if QFN_TARGET in targets:                      # (engines/qfn by the top project: <build>/qfn)
+    if QFN_TARGET in targets or MODEL_HOST_TARGET in targets:   # (the host carries it; engines/qfn by the top project: <build>/qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
                  f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
             conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
-    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/ - the
-        conf += host_family_flags(targets)           #  installed engines' families ride along: PLAN-ports-server-144)
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
@@ -3819,11 +3802,9 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
     targets = engine_targets(target, "hip", pc["archs"])
-    if QFN_TARGET in targets:                      # (engines/qfn by the top project for these archs: <build>/qfn)
+    if QFN_TARGET in targets or MODEL_HOST_TARGET in targets:   # (the host carries it; engines/qfn by the top project for these archs: <build>/qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
                  f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
-    if MODEL_HOST_TARGET in targets:                 # (the families the model host carries: serve/families/ - the
-        conf += host_family_flags(targets)           #  installed engines' families ride along: PLAN-ports-server-144)
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     # The engine build stamp (PLAN-build-stamp-1310 item 1), as compile_engine's for CUDA: this tree + these options

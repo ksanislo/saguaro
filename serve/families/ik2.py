@@ -27,7 +27,7 @@ PROGRAM = "saguaro-ik2"         # (the old engine: serve/server.py's one loop na
 SHOWN = "Inkling 2"             # (the load's line: "the model host ... serves this Inkling 2 config")
 
 # the build stamp: app/model_host/families.hpp's ik2 row ({"ik2", ..., {"inkling2", "inkling2_loop"}}) compiles the
-# literal into saguaro-model only with -DSAGUARO_HOST_IK2=ON; serve/qfn_host.py reads the QFN line the same way
+# literal into every GPU build's saguaro-model; serve/qfn_host.py reads the QFN line the same way
 CARRIES = b"inkling2_loop"
 WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on saguaro-ik2 instead'
 _carries: dict = {}
@@ -133,7 +133,7 @@ def served(cfg: dict, args) -> tuple[dict, str]:
     """(the config the server starts, why saguaro-ik2 serves it although the model host would - or "").  `args`:
     the engine options, or a function giving them.  A config the host does not serve goes to saguaro-ik2, unless
     SAGUARO_IK2_HOST=1 asks for the host: then ValueError.  The =1 where this install's saguaro-model does not
-    carry the family (installs do not build it: saguaro.py's HOST_PAIRED) is refused here in plain words - with
+    carry the family (a build from before 1.4.5) is refused here in plain words - with
     the way back beside it (serve/server.py's ap.error) - rather than started to fail inside the engine ("no
     family 'ik2' is registered", app/model_host/host_main.cpp), the small-fixes2-144 item 5's rule the Port
     families (glm, ds4, hy4, mm3) already answer with."""

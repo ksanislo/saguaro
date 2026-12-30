@@ -86,7 +86,7 @@ REFUSED = {
     "--dump-decode-logits": "a bench flag; the host serves requests",
 }
 
-CARRIES = b"saguaro-model: carries the Ling family"   # (app/model_host/main.cpp: in a build with SAGUARO_HOST_LING=ON)
+CARRIES = b"saguaro-model: carries the Ling family"   # (app/model_host/main.cpp: in every GPU build)
 WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on saguaro-ling instead'
 _carries: dict = {}
 
@@ -143,7 +143,7 @@ def served(cfg: dict, args) -> tuple[dict, str]:
     """(the config the server starts, why saguaro-ling serves it although the model host is wanted - or "").  `args`:
     the engine options, or a function giving them.  A config the host does not serve goes to saguaro-ling, unless
     SAGUARO_LING_HOST=1 asks for the host: then ValueError.  The =1 where this install's saguaro-model does not
-    carry the family (a 1.4.3 host, or one built without -DSAGUARO_HOST_LING=ON) is refused here in plain words -
+    carry the family (a build from before 1.4.5) is refused here in plain words -
     with the way back beside it (serve/server.py's ap.error) - rather than started to fail inside the engine
     ("no family 'ling' is registered", app/model_host/host_main.cpp), the small-fixes2-144 item 5's rule the
     Port families (glm, ds4, hy4, mm3) already answer with."""

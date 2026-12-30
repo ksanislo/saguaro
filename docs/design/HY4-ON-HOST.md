@@ -12,8 +12,7 @@ State 2026-12-28 (ports-server-144): the serve side is ported - a `saguaro-hy4` 
 setting is translated to the host's own way or refused BY NAME (this file's open units are refused by name - several
 cards, drafters, the K/V streaming path); a layout the host does not run yet falls back to `saguaro-hy4` with
 one log line. `saguaro-hy4` stays the default (`DEFAULT_HOST` in `serve/families/hy4.py`, flipped after the card
-tests). Setup pairs the Hy4 build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in
-`saguaro.py`). No card has run any of this. Pictures are served now (unit 7, `hy4-pictures-144`, section 8): the
+tests). Every Linux build with an NVIDIA or AMD card carries the family. No card has run any of this. Pictures are served now (unit 7, `hy4-pictures-144`, section 8): the
 pack's own vision tower behind the host's `vision::Tower` seat, `--vision` the host's way, still off until a card
 run measures it.
 

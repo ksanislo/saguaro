@@ -30,7 +30,7 @@ DEFAULT_HOST = False        # (PLAN-ports-server-144, the one constant: True ser
 PROGRAM = "saguaro-hy4"
 SHOWN = "Hy4-Flash"
 FAMILY = "hy4"
-CARRIES = b"saguaro-model: carries the Hy4 family"    # (app/model_host/main.cpp: in a build with SAGUARO_HOST_HY4=ON)
+CARRIES = b"saguaro-model: carries the Hy4 family"    # (app/model_host/main.cpp: in every GPU build)
 WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on {PROGRAM} instead'
 
 # the host does these in its own way, whatever their value: option -> what stands there instead (one note at the

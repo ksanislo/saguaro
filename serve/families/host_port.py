@@ -6,8 +6,8 @@ own reading of them (PLAN-ports-server-144).
 One switch per family, SAGUARO_<NAME>_HOST (in the config's "env", or in the shell): not set, the old program
 serves - the plan's default until the card tests pass (the family's DEFAULT_HOST is the one constant that flips
 it); 0: the old program; 1: the model host or no start.  On a Mac or Windows the old program serves unless asked.
-=1 where this install's saguaro-model does not carry the family (installs do not build it: saguaro.py's
-HOST_PAIRED) is no start either: the refusal says so in plain words, with the way back beside it, instead of
+=1 where this install's saguaro-model does not carry the family (a build from before 1.4.5; every later one
+carries them all) is no start either: the refusal says so in plain words, with the way back beside it, instead of
 starting a host that fails inside the engine (small-fixes2-144 item 5).
 Port.to_host() gives the model-host config that serve/model_host.py starts, from the same file the old engine is
 started from: every engine option the config makes is either the host's (a key of the model-host config), the
@@ -171,7 +171,7 @@ class Port:
         """(the config the server starts, why the old program serves it although the model host is wanted - or "").
         `args`: the engine options, or a function giving them.  A config the host does not serve goes to the old
         program, unless the switch asks for the host: then ValueError.  The switch's =1 where this install's
-        saguaro-model does not carry the family (installs do not build it: saguaro.py's HOST_PAIRED) is refused here
+        saguaro-model does not carry the family (a build from before 1.4.5) is refused here
         in plain words - with the way back beside it - rather than started to fail inside the engine
         (small-fixes2-144 item 5)."""
         if not self.wanted(cfg, default_host):

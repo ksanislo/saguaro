@@ -219,7 +219,7 @@ class Hy4HostSwitch(WithFolder):
 
     def test_served_refuses_a_host_without_the_family_when_asked(self):
         """(small-fixes2-144 item 5: SAGUARO_HY4_HOST=1 where the installed saguaro-model does not carry the Hy4
-        family - installs do not build it (saguaro.py's HOST_PAIRED): the start is refused here in plain words,
+        family - a build from before 1.4.5: the start is refused here in plain words,
         with the way back beside it (serve/server.py's ap.error), rather than started to fail inside the engine.)"""
         d = self.folder()
         (d / "saguaro-hy4").write_bytes(b"x")

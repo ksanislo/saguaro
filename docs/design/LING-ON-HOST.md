@@ -164,7 +164,7 @@ manager runs and what each must show. `DEFAULT_HOST` stays `False` until step E3
 **A. Build and carry (T4 first).**
 
 - **A1.** Build the model host with the family and the tests:
-  `cmake -S . -B scratch/build-t4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_HOST_LING=ON -DMAYA_BUILD_TESTS=ON`
+  `cmake -S . -B scratch/build-t4 -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75 -DMAYA_BUILD_TESTS=ON`
   then `cmake --build scratch/build-t4 -j 6 --target saguaro-model`. Must come out: rc 0, no errors. (The pair and
   the P40: the same with `-DCMAKE_CUDA_ARCHITECTURES=61`; the RX 9070 XT: the HIP build, `compile_engine_hip`.)
 - **A2.** `./scratch/build-t4/saguaro-model --engines` must print `saguaro-model: carries the Ling family` - the line

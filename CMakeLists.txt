@@ -152,20 +152,25 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CU
   set(_maya_tests_default ON)
 endif()
 option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
-# The engines moved onto the model host (app/model_host/families.hpp has a row for each; docs/design/<NAME>-ON-HOST.md):
-# -DSAGUARO_HOST_<NAME>=ON registers the family in saguaro-model and links its engine (a GPU build; a CPU build declares
-# and plans it). OFF: saguaro-model does not know the family, its own program serves it.
+# One saguaro-model: every build carries every family (app/model_host/families.hpp has a row for each;
+# docs/design/<NAME>-ON-HOST.md) with its engine in a GPU build; a CPU build declares and plans it. There is no switch
+# to leave one out. The Mac's engines are not on the host yet: there the families stay out.
 set(SAGUARO_HOST_FAMILIES ik2 ling ds4 mm3 glm hy4)
 if(APPLE)   # (these two read their packs through src/ds4/ds4_os.hpp: Linux and Windows)
   list(REMOVE_ITEM SAGUARO_HOST_FAMILIES mm3 hy4)
 endif()
 foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
   string(TOUPPER ${_f} _F)
-  option(SAGUARO_HOST_${_F} "saguaro-model carries the ${_f} family and its engine (not measured on a card yet)" OFF)
+  unset(SAGUARO_HOST_${_F} CACHE)   # (a build folder of before had it as an option)
+  if(APPLE)
+    set(SAGUARO_HOST_${_F} OFF)
+  else()
+    set(SAGUARO_HOST_${_F} ON)
+  endif()
 endforeach()
 # These engines carry copies of each other's sources (src/ds4's and src/hy4's kernels and CPU rows), each built with its
 # own settings.  In one program they need names of their own: saguaro_host_own_names(<family> <target>...) builds the
-# targets with the namespaces below renamed (ds4 -> ds4_ling).  Nothing changes while the family's switch is off.
+# targets with the namespaces below renamed (ds4 -> ds4_ling). 
 set(SAGUARO_HOST_NAMES_ik2 ds4 hy4)
 set(SAGUARO_HOST_NAMES_ling ds4 hy4)
 set(SAGUARO_HOST_NAMES_mm3 ds4)
@@ -1751,7 +1756,7 @@ int main() {
       target_compile_definitions(maya-ds4 PRIVATE SAGUARO_EXEC_CUDA=1)
     endif()
     # the DS4 family's Model on the model host (models/ds4/ds4_runtime.cpp), built with the engine it wraps; this
-    # program's own path never calls it (SAGUARO_HOST_DS4=ON links these objects into saguaro-model).  The seat
+    # program's own path never calls it (saguaro-model links these objects).  The seat
     # adapter over the engine's vision tower (models/ds4/ds4_tower.cpp, ds4-pictures-144 unit 6) is pure CPU - the
     # encode is the seated callback's - so it compiles here and into the family's CPU test below.
     set_source_files_properties(models/ds4/register.cpp PROPERTIES COMPILE_DEFINITIONS SAGUARO_HOST_DS4=1)

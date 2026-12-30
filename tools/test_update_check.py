@@ -142,6 +142,8 @@ class FakeInstall:
             if fail:
                 return "compiling"                      # (a failed build: cmake_steps returns its output)
             built.append(target)
+            if SG.MODEL_HOST_TARGET in build_cmd:       # (every engine's build makes the one model host too)
+                (self.build / "saguaro-model").write_text("host-after")
             name = {"maya": "saguaro-glm", "maya-ds4": "saguaro-ds4",
                     "maya-mm3": "saguaro-mm3"}.get(target)
             if name:
@@ -152,7 +154,7 @@ class FakeInstall:
                     engine.write_text(f"engine-{target}-after", encoding="utf-8")
             return None
 
-        fakeS = SimpleNamespace(ARM=False, ENGINE_SOURCES=("src",), source_hash=lambda *_: src,
+        fakeS = SimpleNamespace(ARM=False, cpu_info=lambda: ("a test CPU", True, False), ENGINE_SOURCES=("src",), source_hash=lambda *_: src,
                                 arm_cpu_arch=lambda: None)
         out = [
             patch.object(SG, "ROOT", self.root), patch.object(SG, "BUILD", self.build),
@@ -166,6 +168,7 @@ class FakeInstall:
             patch.object(SG, "HY4_EXE", self.build / "saguaro-hy4"),
             patch.object(SG, "IK2_EXE", self.build / "saguaro-ik2"),
             patch.object(SG, "LING_EXE", self.build / "saguaro-ling"),
+            patch.object(SG, "MODEL_HOST_EXE", self.build / "saguaro-model"),
             patch.object(SG, "S", fakeS),
             patch.object(SG, "mem_gb", return_value=(64.0, 48.0)),   # (macOS reads it through S.out(vm_stat))
             patch.object(SG, "pick_cmake", return_value="cmake"),

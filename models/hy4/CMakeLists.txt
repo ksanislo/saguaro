@@ -1,5 +1,5 @@
 # models/hy4/CMakeLists.txt - Hy4-Flash on the model host (docs/design/HY4-ON-HOST.md): the declaration on every build,
-# the engine's own objects (target maya-hy4, without its main) on a GPU build with SAGUARO_HOST_HY4=ON.
+# the engine's own objects (target maya-hy4, without its main) on a GPU build.
 add_library(hy4_model STATIC hy4_family.cpp hy4_tower.cpp)
 # (src/hy4 for the pack's reader and the state's shape, src/mm3 + src/ds4 for the OS helpers it includes)
 set(_hy4_family_inc ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src/hy4

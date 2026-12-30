@@ -26,7 +26,7 @@ DEFAULT_HOST = False        # (PLAN-ports-server-144, the one constant: True ser
 PROGRAM = "saguaro-glm"
 SHOWN = "GLM-5.3-Flash"
 FAMILY = "glm"
-CARRIES = b"saguaro-model: carries the GLM family"   # (app/model_host/main.cpp: in a build with SAGUARO_HOST_GLM=ON)
+CARRIES = b"saguaro-model: carries the GLM family"   # (app/model_host/main.cpp: in every GPU build)
 WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on {PROGRAM} instead'
 
 # the host does these in its own way, whatever their value: option -> what stands there instead (one note at the

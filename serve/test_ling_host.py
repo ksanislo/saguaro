@@ -369,7 +369,7 @@ class LingHostSwitch(unittest.TestCase):
 
     def test_the_asked_host_without_the_family_is_refused_before_anything_launches(self):
         """(small-fixes2-144 item 5's rule, Ling's own served(): SAGUARO_LING_HOST=1 where the installed
-        saguaro-model does not carry the family - a 1.4.3 host, or one built without -DSAGUARO_HOST_LING=ON - is
+        saguaro-model does not carry the family - a build from before 1.4.5 - is
         refused here in plain words, with the way back beside it (serve/server.py's ap.error), rather than started
         to fail inside the engine ("no family 'ling' is registered").  update-from-143-144 step 2: a failed update
         build leaves the host from before in place, and this is the line that install then gets.)"""

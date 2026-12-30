@@ -187,7 +187,7 @@ class CompileLines(unittest.TestCase):
                                   target="maya-ds4", clean=False)
             (a1, k1), (a2, k2) = got
             self.assertNotIn("--clean-first", a1[1])
-            self.assertEqual(k1["clean"], ["/venv/ninja", "-C", str(build), "-t", "clean", "maya-ds4"])
+            self.assertEqual(k1["clean"], ["/venv/ninja", "-C", str(build), "-t", "clean", "maya-ds4", "saguaro-model"])
             self.assertNotIn("clean", k2)                    # (no clean asked: the line is as it always was)
 
     def test_a_qwen_build_makes_the_model_host_too(self):
@@ -217,8 +217,8 @@ class CompileLines(unittest.TestCase):
             with tempfile.TemporaryDirectory(dir=_scratch()) as t:
                 root = Path(t)
                 (root / "build").mkdir()
-                made, on, _, stamps, conf = lines(root, "saguaro-model", archs, hip)    # (no Qwen here: the host alone)
-                self.assertEqual((made, on, stamps), (["saguaro-model"], False, ["saguaro-model"]))
+                made, on, _, stamps, conf = lines(root, "saguaro-model", archs, hip)    # (no Qwen installed: the host carries it all the same)
+                self.assertEqual((made, on, stamps), (["saguaro-model"], True, ["saguaro-model"]))
                 made, on, _, stamps, conf = lines(root, "saguaro-qfn", archs, hip)
                 self.assertEqual((made, on, stamps), (both, True, sorted(both)))
                 self.assertIn("-DSAGUARO_BUILD_STAMP=" + "saguaro-qfn".ljust(32, "0"), conf)
@@ -235,7 +235,7 @@ class CompileLines(unittest.TestCase):
 
     def test_an_ik2_build_makes_the_model_host_too(self):
         # (unit 9, serve/families/ik2.py: an Inkling 2 setup builds saguaro-model with the ik2 family in it -
-        #  -DSAGUARO_HOST_IK2=ON - so SAGUARO_IK2_HOST=1 can serve the config over the host; saguaro-ik2 itself is
+        #  every family in it - so SAGUARO_IK2_HOST=1 can serve the config over the host; saguaro-ik2 itself is
         #  built beside it and stays the default.  Windows and cards below 6.1: saguaro-ik2 alone.)
         def lines(root, target, archs, hip=False):
             build, got = root / "build", []
@@ -263,7 +263,8 @@ class CompileLines(unittest.TestCase):
                 (Path(t) / "build").mkdir()
                 made, conf = lines(Path(t), "saguaro-ik2", ["gfx1201"] if hip else ["75"], hip=hip)
                 self.assertEqual(made, ["saguaro-ik2", "saguaro-model"])
-                self.assertIn("-DSAGUARO_HOST_IK2=ON", conf)
+                self.assertFalse([x for x in conf if x.startswith("-DSAGUARO_HOST_")])   # (no switch: all are in it)
+                self.assertIn("-DSAGUARO_QFN_HOST=ON", conf)
                 self.assertEqual(sorted(p.stem for p in (Path(t) / "build").glob("*.stamp")),
                                  ["saguaro-ik2", "saguaro-model"])
         with patch.object(SG, "WIN", True):                                              # (Windows: saguaro-ik2 alone)
@@ -273,10 +274,6 @@ class CompileLines(unittest.TestCase):
             (Path(t) / "build").mkdir()
             made, _ = lines(Path(t), "saguaro-ik2", ["60"])
             self.assertEqual(made, ["saguaro-ik2"])
-        with tempfile.TemporaryDirectory(dir=_scratch()) as t:                           # (a Qwen build: no ik2 flag)
-            (Path(t) / "build").mkdir()
-            _, conf = lines(Path(t), "saguaro-qfn", ["75"])
-            self.assertNotIn("-DSAGUARO_HOST_IK2=ON", conf)
 
     def test_metal_clean_rebuild_cleans_only_its_target(self):
         with tempfile.TemporaryDirectory(dir=_scratch()) as t:
@@ -357,7 +354,9 @@ class UpdateOverAMissingEngine(unittest.TestCase):
         self.inst = FakeInstall(self.tmp / "prod", models=("glm",))
         self.inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(self.inst.nvcc), "gpu_ids": [0],
                                "llama": str(self.inst.root / "llama"), "targets": ["maya"]})
-        BS.write_stamp(self.inst.build / "maya.stamp", "maya", {}, BS.compute_stamp(self.inst.root, "maya", {}))
+        (self.inst.build / "saguaro-model").write_text("host")
+        for t in ("maya", "saguaro-model"):
+            BS.write_stamp(self.inst.build / f"{t}.stamp", t, {}, BS.compute_stamp(self.inst.root, t, {}))
 
     def update(self, built, extra=()):
         warns, oks = [], []

@@ -13,8 +13,7 @@ translates the drafts (`--mtp`), the K/V window (`--kv-resident N` -> `--kv-wind
 (N >= 2 -> N - 1); those are no longer refused by name. DFlash, the profiles and the refused engine switches still are
 (this file's open units are refused by name); a layout the host does not run yet falls back to `saguaro-glm` with one log
 line. `saguaro-glm` stays the default (`DEFAULT_HOST` in `serve/families/glm.py`, flipped after the card tests at the
-foot of this file). Setup pairs the GLM build with a `saguaro-model` that carries the family (`HOST_FAMILY_TARGETS` in
-`saguaro.py`). No card has run any of this.
+foot of this file). Every Linux build with an NVIDIA or AMD card carries the family. No card has run any of this.
 
 State 2026-12-28 (glm-draft-batch-144): the host's drafts batch. One engine call now drafts every conversation of a
 step - the ones that can together in groups of `hd_slots_` rows through the NextN block, one wait a step instead of
@@ -186,7 +185,7 @@ item 5), `<mtp-pack>` the MTP / NextN drafter pack `--mtp` names, `<mmproj>` the
 pinned llama.cpp. Build the host with the family (CUDA, touched targets only, `-j6` max - RULES 1.4.1):
 
 ```sh
-cmake -S . -B scratch/build-card -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DSAGUARO_HOST_GLM=ON \
+cmake -S . -B scratch/build-card -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON \
       -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc
 cmake --build scratch/build-card --target saguaro-model -j6
 ```

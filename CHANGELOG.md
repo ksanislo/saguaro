@@ -11,6 +11,12 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.5 (not released)
+
+- **One engine with every model in it.** On Linux with NVIDIA or AMD cards each install now builds the same `saguaro-model`,
+  with all supported model families in it. Until now it was built with some of them, depending on what was installed. An
+  update rebuilds it. Which program serves a model by default has not changed with this.
+
 ### Saguaro 1.4.4 (2026-12-30)
 
 Fixes since 1.4.3, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,

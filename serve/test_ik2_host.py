@@ -1,7 +1,7 @@
 """serve/test_ik2_host.py - a saguaro-ik2 config over the model host (serve/families/ik2.py, unit 9).  CPU only.
 
 The toy host: a file with the ik2 row's stamp literal (app/model_host/families.hpp's "inkling2_loop") stands in for
-a saguaro-model built with -DSAGUARO_HOST_IK2=ON - carries_ik2 reads it from the file, nothing is started.
+a saguaro-model of any GPU build - carries_ik2 reads it from the file, nothing is started.
 """
 import os
 import sys
@@ -236,7 +236,7 @@ class Ik2Host(unittest.TestCase):
 
     def test_the_asked_host_without_the_family_is_refused_before_anything_launches(self):
         """(small-fixes2-144 item 5's rule, ik2's own served(): SAGUARO_IK2_HOST=1 where the installed saguaro-model
-        does not carry the family - installs do not build it (saguaro.py's HOST_PAIRED) - is refused here in plain
+        does not carry the family - a build from before 1.4.5 - is refused here in plain
         words, with the way back beside it (serve/server.py's ap.error), rather than started to fail inside the
         engine ("no family 'ik2' is registered").  update-from-143-144: the rule Ling's served() now answers with
         too, where it was missing.)"""
