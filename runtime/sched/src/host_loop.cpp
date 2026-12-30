@@ -763,6 +763,7 @@ bool HostLoop::open(Row& r) {
     if (rec && rec->tier == conv::Tier::file) {   // (the others go on while its file is read)
         const conv::IoState st = store_.fetch(*rec);
         if (st == conv::IoState::running) return false;
+        if (st == conv::IoState::queued) return hold(r, "no memory for the conversation's state"), false;
         std::fprintf(stderr, "[host] slot %d: the conversation could not come back (%s) - read anew\n", slot,
                      rec->fetch_err.c_str());
         rec->busy = false;
@@ -949,6 +950,20 @@ void HostLoop::hold(Row& r, const std::string& what) {
     };
     if (std::any_of(held.begin(), held.end(), on_card)) std::erase_if(held, [&](const auto& h) { return !on_card(h); });
     Row& v = rows_[(size_t) grow_wait::stuck_victim(held)];
+    // chat-restore-direct-145 step 5 (D-060): still no room and no other answer running - the save is a
+    // cache: a chat whose conversation never came back is read again from its prompt instead of ending with
+    // an error.  Its file stays (the next save replaces it); the row goes through open() as a new chat.
+    if (store_.config().restore_direct && v.phase == Phase::opening && v.match.rec &&
+        v.match.rec->tier == conv::Tier::file) {
+        std::fprintf(stderr, "[host] slot %d: no memory for %lld s and no other answer running: the save is a cache "
+                             "(D-060) - the chat is read again from its prompt\n",
+                     v.req.slot, (long long) (cfg_.stuck_ms / 1000));
+        v.match.rec->busy = false;
+        v.match = conv::Match{};
+        v.rec = nullptr;
+        v.hold.next = 0;   // (asked again now: open() takes it as a new chat)
+        return;
+    }
     ++stats_.memory_ends;
     std::fprintf(stderr, "[host] slot %d ends at %lld tokens: no memory for %lld s, nothing left to give and no other "
                  "answer running; its conversation is kept\n", v.req.slot, (long long) (v.rec ? v.rec->fed.size() : 0),
@@ -1004,7 +1019,8 @@ bool HostLoop::open_with_root(Row& r) {
     std::string err;
     conv::Record* root = r.root_tried ? nullptr : store_.find_root(pr);
     if (root) {
-        if (const conv::IoState st = store_.fetch(*root); st == conv::IoState::running) return true;
+        if (const conv::IoState st = store_.fetch(*root); st == conv::IoState::running || st == conv::IoState::queued)
+            return true;
         else if (st == conv::IoState::failed) {
             std::fprintf(stderr, "[host] a shared opening's file does not read (%s) - dropped\n", root->fetch_err.c_str());
             store_.drop(*root);
