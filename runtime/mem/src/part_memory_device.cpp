@@ -391,7 +391,18 @@ private:
         for (auto it = refused_.begin(); it != refused_.end();) {
             Refused& q = *it;
             bool landed = true;
-            if (q.unreg && be_->unregister_host(q.p) != BackendError::ok) landed = false;
+            if (q.unreg) {
+                if (be_->unregister_host(q.p) != BackendError::ok) {
+                    landed = false;
+                } else {
+                    // (review NA): the unregister landed - from here the entry carries the discard alone, so
+                    // a refused madvise retries on its own instead of every later retry unregistering a
+                    // pointer that is no longer registered (which errors on a real driver and on the fake,
+                    // stranding the entry until the range's munmap: a transient madvise failure becoming
+                    // permanent retention, the exact failure class this branch fights).
+                    q.unreg = false;
+                }
+            }
             if (landed && q.discard) {
 #if defined(__linux__)
                 if (madvise(q.p, q.bytes, MADV_DONTNEED) != 0) landed = false;
