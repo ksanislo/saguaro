@@ -244,7 +244,8 @@ public:
         : drafter_(*this),
           tower_(cfg.pack.find("pic") != std::string::npos ? std::make_unique<SyntheticTower>() : nullptr),
           slow_(cfg.pack.find("slow") != std::string::npos),
-          join_(cfg.pack.find("join") != std::string::npos) {}
+          join_(cfg.pack.find("join") != std::string::npos),
+          hold_(cfg.pack.find("hold") != std::string::npos) {}
     sm::Status bind(const BindInput&) override {
         bound_ = true;
         return {};
@@ -402,6 +403,18 @@ public:
         for (int i = 0; i < R; ++i)
             for (int j = i + 1; j < R; ++j)
                 if (s.rows[(size_t) i].conv == s.rows[(size_t) j].conv) return sm::Status::fail("toy: one conversation in two rows");
+        // (cancel-test-145) the "hold" pack's known point: a row whose state has reached kHoldAt holds - the host's
+        // memory-hold path (Model's wait, out.refused naming the row) - instead of answering, so the answer cannot
+        // run to the context's end on its own and the test's cancel is the only thing that ends it (bdone
+        // "cancel").  The first such row is refused; a step's others are made anew next turn.  Nothing runs, so the
+        // held step writes no logits.
+        if (hold_) {
+            for (int i = 0; i < R; ++i)
+                if (s.rows[(size_t) i].pos >= kHoldAt) {
+                    out.refused = i;
+                    return sm::Status::wait("toy: the cancel test holds past " + std::to_string(kHoldAt) + " tokens");
+                }
+        }
         if (slow_) std::this_thread::sleep_for(std::chrono::milliseconds(3));
         if (faults().fail_at > 0 && (++calls_ == faults().fail_at || (faults().always && calls_ > faults().fail_at))) {
             faults().lost = faults().lose;
@@ -449,6 +462,7 @@ private:
     std::unique_ptr<SyntheticTower> tower_;
     bool slow_ = false;
     bool join_ = false;   // (read-join-144) pack "join": reads_yield, reads_together 4, a shared read
+    bool hold_ = false;   // (cancel-test-145) pack "hold": a row past kHoldAt holds (the cancel test's known point)
     const std::atomic<bool>* stop_flag_ = nullptr;   // (read-join-144) the host's stop flag, for the shared read
     int calls_ = 0;
     bool bound_ = false;

@@ -165,7 +165,12 @@ class HostEngineTest(unittest.TestCase):
         return e
 
     def test_greedy_drafting_two_cancel_continue(self):
-        e = self.engine()
+        # (cancel-test-145) the "hold" pack: the toy holds a row once its state reaches kHoldAt tokens, so this
+        # test's cancel (set at the 5th token) lands at a point the host has provably not passed - the answer cannot
+        # run to the context's end ("length") before the cancel arrives, which is the race this test used to hit on
+        # a loaded machine.  Every other request here answers whole and stays far below kHoldAt, so the hold bites
+        # only the cancel.  No sleep, no longer answer: the cancel ends the held row (bdone "cancel").
+        e = self.engine(pack="toy-hold")
         self.assertEqual(e.multi, 2)
         self.assertEqual(e.family, "toy")
         p1, p2 = list(range(10, 40)), list(range(100, 117))
