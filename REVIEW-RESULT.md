@@ -1,133 +1,110 @@
-# REVIEW-RESULT: ds4-tiers-145 - DeepSeek's experts on the shared tiers, its own store/pool/lane/picks headers deleted
+# REVIEW-RESULT: hy4-tiers-145 - HY4_HOT's learned placement on the shared residency, the dead GPU fetch and HY4_PSTREAM deleted, the Lane left engine-local with the reason said
 
 verdict: MERGE-WITH-NITS
 
-The diff (a13b49abf2..HEAD, the three step commits 4aea89cf64 / f5b64e3260 / 04748084ca and the report cc240549bc)
-read against PLAN-ds4-tiers-145.md and REPORT-ds4-tiers-145.md, and every gate the plan names re-executed here
-CPU-only with no GPU of any kind. No correctness bug found; every required plan item done on a commit; two nits,
-neither blocking. The four engine headers are git rename-detected into the shared tier (R086/R088/R078/R069), so the
-machinery moved rather than being rewritten: I diffed each deleted header against its new home line by line -
-ram_cache.hpp (985 lines) keeps the store's every rule (the per-layer slot size classes and slot_layout, the
-demand_q_/guess_q_ queues with promote/cancel_stale, victim()'s lru/lfu over unpinned non-loading slots, the floor_
-/kept_for/ram_need give-back, the #1580 anon_free outside mu_), with the only real change being the seam: the store's
-reads and chunk memory are now the caller's (Cfg::io's pread/pread_direct/open_unbuffered/pread_unbuffered/close and
-Cfg::mem's alloc/release, ram_cache.hpp:87-101), the engine wiring them to ds4_os.hpp's handles and anonymous memory
-(ds4_model.cu's init_store, the c.io/c.mem lambdas) and the test to the same os:: functions (ds4_store_test.cpp's
-make_store). worker_pool.hpp keeps the Pool byte for byte (the one 64-bit ticket's CAS, the spin-then-sleep loop,
-run()'s try_to_lock with its one log line) and makes IoQueue's file read the caller's (ReadFn/AdviseFn,
-worker_pool.hpp:229-234); the engine's read lambda (ds4_model.cu:6166-6173) is the old loop's branch order verbatim -
-the direct descriptor when the range is not all resident, else the buffered read landing at dst + (off % kAlign) -
-and its advise lambda is the old share-count advice; the test pins the one contract the two halves share
-(static_assert IoQueue::kAlign == os::kDirectAlign, ds4_pool_test.cpp:46, both 4096: ds4_os.hpp:82,
-ram_cache.hpp:66, worker_pool.hpp:202). exl3_lane.hpp and recent_picks.hpp are the deleted headers' code with the
-namespace changed and nothing else. The engine's remaining driver code in dm:14189-16113 (the cpu_experts_* drivers,
-init_store's io/mem wiring, the IoQueue reader setup, the recent-picks feed) is kept under the plan's step-3 fallback,
-and the report states the exact dependency: each of those calls the shared tier (exl3_experts / RamCache / IoQueue /
-RecentPicks) and none is a second copy; deleting them would stop maya-ds4 running, which step 3's own rule forbids
-until the switch-over. Nothing outside the worktree was read; serve/qfn_engine.py (the generated file) is not in the
-diff and no other generated file changed (gen_env_switch_table --check rc 0).
+The diff (aaf2475337..HEAD: the three step commits 28d6663c5b / fbfad7399d / 1e27fc79c2, the gates commit
+bef42152b1 and the report 4257182e5b) read against PLAN-hy4-tiers-145.md and REPORT-hy4-tiers-145.md, and every
+gate the plan names re-executed here CPU-only with no GPU of any kind (builds only, no GPU test binary built or
+run). No correctness bug found; every required plan item done on a commit; six nits, none blocking. serve/qfn_engine.py
+is untouched; the generated serve/env_switches.py matches its generator (gen_env_switch_table --check rc 0).
 
-## The gates, re-run here (all CPU-only, no GPU test binary, no engine, no nvidia-smi/rocm-smi load)
+## What I verified myself (all CPU-only, logs in scratch/)
 
-- **CUDA build of the changed targets** - the existing tests-ON configure (nvcc /usr/local/cuda-13.1/bin/nvcc, arch
-  75, MAYA_GGML_DIR the toolchain pin /data/llm/toolchains/llama.cpp-3cf03257, Ninja, Release) reused; the changed
-  sources' objects deleted first (maya-ds4's ds4_model.cu.o, ds4_kernels.cu.o, ds4_runtime.cpp.o and the five changed
-  test/bench objects) so it is a fresh compile: `cmake --build -j6 nice` rc 0, 22 steps, maya-ds4 and all five changed
-  test/bench targets linked, ds4_settings_test linked; saguaro-model then `ninja: no work to do` (nothing in its
-  graph changed - this configure carries no DS4 objects, SAGUARO_HOST_DS4 off). The 8 warnings are all at lines this
-  branch does not touch (ds4_kernels.cu's unused-function notes at 2616-5203 and the extern-init note at :108, the
-  same ones the report and the int-145 build named). Log scratch/review/cuda_build.log.
-- **ctest** - top level in the fully-built CPU configure (scratch/build-cpu, `ninja: no work to do` against HEAD):
-  **292/292 (100%)**, rc 0, 208 s - the report's 292 against the base's 291 is step 1's ds4_settings_test. The first
-  ctest I ran was in the tests-ON CUDA configure mid-build (362 Not Run/failed: its 1015-step default build was not
-  complete) - not the plan's gate shape; the plan's ctest is the built tree, which is what 292/292 is. Log
-  scratch/review/ctest_run2.log.
-- **The branch's own modules one at a time** (the report's claims re-executed): ds4_settings_test 31 checks ok;
-  ds4_pool_test 5000 rounds all passed (its two-threads-in-run() line is the #1421 path the test drives);
-  ds4_store_test ALL OK (the O_DIRECT refusal on this file system handled by the documented fallback - the one-line
-  note printed, the bytes the same); ds4_cpu_flow_test **parity: 0 of 200 windows differ** (flow against steps, bit
-  for bit; this box's timing numbers show flow slower than steps - a shared CPU, the parity is the gate). Logs
-  scratch/review/cpu_flow.log.
-- **serve/test_ds4_host** (the port's translation cases): 23 tests OK, 2 skipped - the report's "23 OK, 2 skipped,
-  no toy".
-- **HIP syntax of the changed files** - the tool configured once fresh per the brief (tools/hip_syntax_check.py
-  --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201; its
-  full sweep stopped after the configure wrote the 758-entry database, by its own PID; the clean full sweep is the
-  manager's), then the changed files' entries through that database with -fsyntax-only (my driver
-  scratch/review/hip_changed.py, its own TMPDIR): **14/14 rc 0** - 7x src/ds4/ds4_kernels.cu (incl. maya-ds4's),
-  src/ds4/ds4_model.cu, models/ds4/ds4_runtime.cpp (the entry the report's 13 did not count), and the five changed
-  test/bench TUs. The changed headers have no entries of their own and are reached through those TUs
-  (ds4_model.hpp via ds4_model.cu/ds4_kernels.cu, the four runtime/experts headers via the model and the five test
-  TUs). tests/ds4_pool_test.cpp, tests/ds4_store_test.cpp and models/ds4/tests/ds4_settings_test.cpp have no entry
-  in the database and no HIP part - CPU-only host tests - so they need no HIP check (said, per the brief).
-- **tools/check_env_ban.py** - rc 1 on the one site tools/gate/small_ram.py:677 (SAGUARO_IK2_SLOT_DIR), which I
-  verified is the base's: the read is present at a13b49abf2 and the file is not touched by this branch (git diff
-  --name-empty). None of this branch's changes add an env read in a scanned tree (the new reads are
-  models/ds4/ds4_settings.hpp's, outside the scan; the four deleted headers read no environment).
-  tools/gen_env_switch_table.py --check rc 0. Logs scratch/review/env_ban.log, env_table.log.
+- CPU build + ctest: the build (scratch/build-step1) is fresh on this tree (rc 0, nothing to do); ctest 290/290
+  (scratch/review-ctest-rerun.log). The first parallel run's one failure (#153 host_loop_test, 111.55 s under -j6)
+  passed in isolation (98 s, scratch/review-ctest-hostloop.log) and on the full re-run - a timing flake of that
+  loop test, not this branch's (it passed the coder's 290/290 too); the branch touches no code it exercises.
+- The change-carrying tests, re-run here: hy4_hot_residency_test 217 checks ok (the transcribed reference and the
+  shared policy make the same choices - load placement, every replay round's swaps and the standing set, one list
+  with a lent expert pinned); hy4_lend_test ok; hy4_spec_test 263 checks 0 failed; experts_residency_test and
+  experts_residency_sim_test passed inside ctest (the swap_margin guard's other engines).
+- CUDA build of the changed targets (nvcc 13.1, arch 75, the toolchain's ggml, SAGUARO_HOST_HY4=ON, tests off):
+  saguaro-model and maya-hy4 both linked, rc 0 (scratch/review-build-cuda.log), with every changed TU force-
+  recompiled (residency.cpp, hy4_lane.cpp, hy4_main.cpp, hy4_model.cu, hy4_family.cpp); the only warnings are the
+  pre-existing hy4_model.cu:9654/9726 pair in the untouched experts_streamed region.
+- HIP -fsyntax-only of the changed files through the one-time configure's database (scratch/hip-syntax, the brief's
+  full sweep not run): rc 0 for hy4_model.cu (the branch's one changed .cu), hy4_main.cpp, hy4_family.cpp,
+  hy4_host_check.cpp and residency.cpp (scratch/hip_changed.py run). The changed headers are reached through those
+  units (hy4_model.hpp and hy4_lane.hpp at hy4_model.cu:15/18, hy4_lend.hpp at :19, hy4_spec.hpp at hy4_family.cpp:6,
+  residency.hpp at residency.cpp:5). The three changed test targets (hy4_spec_test.cpp, hy4_hot_residency_test.cpp,
+  hy4_lend_test.cpp) and the deleted hy4_pstream.hpp carry no database entry - pure-CPU, no HIP part - and are
+  covered by the CPU build and ctest instead, as the report says.
+- tools/check_env_ban.py: rc 1 on the one site that is the base's (tools/gate/small_ram.py:677 SAGUARO_IK2_SLOT_DIR;
+  tools/gate/small_ram.py has no diff on this branch) - as documented. gen_env_switch_table --check and
+  gen_settings_doc --check: both rc 0.
+- Correctness reads: the policy's swap order equals the old rule's pairing (hottest miss against the coldest
+  unpinned resident; the old break-on-failure and the policy's continue agree because miss heats are non-
+  increasing and the coldest is unchanged while no swap runs); a zero-heat miss can never pass either guard
+  (hot.margin is clamped >= 0, hy4_model.cu:8377, and the policy skips h <= 0, residency.cpp:248); a fill is
+  refused by HotMover (last_freed < 0 -> false, hy4_model.cu:8474-8476) so the policy falls through to the swap
+  and the choices stay the old rule's even where a hole stands; a drop's freed slot is always the one the upload
+  takes (the policy's slot numbers are internal, the engine's slot_of is the truth); swap_margin 0 by default
+  leaves the guard exactly multiplicative (residency.cpp:291), so qfn/ling/nemochonk/ds4 do not move. Feature-OFF
+  paths are byte-identical: stage_slots() == kStage when PSTREAM is off (the three kStage sites, hy4_model.cu:3004,
+  6256, 6417), fx.mode was always 0 where the deleted guards stood, routed_token's nullptr/nullptr is the kernels'
+  plain path (hy4_model.cu:7669/7680), and the fetch/PSTREAM deletions left experts_streamed/stream_pipe/
+  route_start untouched. No new locks, threads or stdout lines (HotMover runs synchronously on the idle thread;
+  the hot.log line is unchanged). No paths outside the repo, no secrets, no card-product-name decision (D-069).
+- The report's numbers: src/hy4 33,696 -> 32,649 (net -1,047; my recount is the same net), hy4_model.cu
+  15,239 -> 14,241, step 1 +121/-85 and step 2 +51/-1,085 - all verified against the commits.
 
 ## Findings by severity
 
-None above nit. The two nits:
+No FIX-FIRST and no blocking finding. Nits (none requires a change here; each is noted for the record):
 
-- **N1 (nit)** - models/ds4/ds4_settings.hpp:35-45: the new setting refuses an mmap_experts value that is not
-  on/off/auto by name, while the old program's --mmap-experts took any other string as auto (ds4_main.cpp:5419-5421:
-  `v == "on" ? 1 : v == "off" ? 0 : -1` - no refusal). The header's and report's "each value the old flag meant" and
-  "a value the flag never took is refused here by name" hold for ssd_cache and ssd_policy (the old flag refused
-  those, ds4_main.cpp:5422-5439) but for mmap_experts the new parse is stricter than the old flag. Not a correctness
-  bug - refusing by name is the port's stated rule and the value is never dropped in silence - but it is a behaviour
-  difference the old program would not have had, worth a line in the report or a one-word change ("auto" for anything
-  else) if exact flag parity is wanted. The ds4_settings_test's refusal case for "yes" (ds4_settings_test.cpp:371-373)
-  pins the new, stricter shape (ds4_settings_test.cpp:107-109).
-- **N2 (nit)** - models/ds4/ds4_settings.hpp and models/ds4/tests/ds4_settings_test.cpp both end without a trailing
-  newline (the int-145 review's N4 shape).
-
-Checked and clean: behaviour with the feature OFF is unchanged - the store stays opt-in (Options::ssd_cache_gb
-defaults 0.0, ds4_model.hpp:1035, and the engine's `store` stays null without a setting), expert_settings touches
-nothing when no setting names it (ds4_settings_test's no-setting and defaults cases), the shared headers are new and
-no other family calls any of them (the only references outside runtime/experts are the engine's own includes and
-comments), the engine's prompt-path read logic is the old IoQueue loop's verbatim through the ReadFn seam, and the
-Pool/IoQueue locking is unchanged (mu_ before q_mu_, done_mu_ and w_mu_ separate, the CAS ticket and its fences
-byte-identical; the new pin_thread in worker_pool.hpp is ds4_os.hpp:687-696's, with an added Apple no-op). The test
-changes are additive - I grepped every removed line of every changed test file for EXPECT/CHECK/assert: the only
-removed assertion is serve/test_ds4_host.py's `assertIn("--ssd-cache", why)`, moved with its case to a flag still
-refused (--cpu-threads), and the new translation test covers what the old case did not; nothing weakened. No
-decision by a card's product name anywhere in the diff (D-069 clean). The report's line counts verify: src/ds4
-63,438 (78 files) at the base -> 61,969 (74 files) at HEAD, -1,469.
+1. NIT (dead code) - src/hy4/hy4_model.cu:8572: HotMover::err is never assigned, so the `if (!mv.err.empty())`
+   branch can never fire. Harmless; wire it or drop it at the next touch.
+2. NIT (performance, choices unchanged) - src/hy4/hy4_model.cu:8481-8488: HotMover::upload gathers, copies and
+   synchronizes per expert on the calling thread; the code it replaces batched the gather over the lane workers
+   (parallel_for over up to kStage swaps) and synchronized once per batch. A HY4_HOT round with many swaps will
+   spend longer in the bytes' half; the plan requires the same choices, not the same speed, and the owed decode
+   measure would show it.
+3. NIT (precision, undisclosed) - the swap guard moved from float to double: the old engine compared in float
+   ((float)ratio * sc[res] + (float)margin), the policy computes in double (runtime/experts/src/residency.cpp:291).
+   tests/hy4_hot_residency_test.cpp:150 transcribes the float form for the reference, so parity is pinned on the
+   synthetic visit lists, but a 1-ulp boundary case could flip one swap decision in the field. The consequence is
+   placement and the answers' last bits - which HY4_HOT already permits and the owed byte-check measures - so this
+   is a note, not a defect; the report does not mention the float-to-double shift.
+4. NIT (report arithmetic) - REPORT's branch-wide count "19 files: +557 / -1,411" is in fact 20 files,
+   +559 / -1,413 (excluding the report file itself). The src/hy4 net, hy4_model.cu's before/after and both
+   per-step deltas are exact (above); only the branch-wide pair is off.
+5. NIT (stale comment) - src/hy4/hy4_lane.hpp:125 still labels the CpuExperts pinned-blob fields "(HY4_PSTREAM:
+   ...)". The fields stay (ling is built on them - the report's table says so), but the comment names a mechanism
+   this branch deleted; refresh it with the ling-remove-old-145 re-pointing.
+6. NIT (one-time re-measure) - draft_key (src/hy4/hy4_model.cu:14144) and the route memo key (:8056) dropped the
+   fetch field, so verdicts saved under the old key no longer match: the first start after this change measures
+   the q4x copy and the prompt route once more. Inherent to the deletion, one-off cost, no correctness impact.
 
 ## Plan conformance
 
-| PLAN-ds4-tiers-145.md item | status |
-|---|---|
-| 1. The family asks its expert RAM through Placement::expert_ram_bytes; --ssd-cache / --mmap-experts become family settings with the same meaning | done - 4aea89cf64 (expert_ram_bytes was already the family's ask, ds4_pack.hpp:498, the grant reaching the engine at ds4_runtime.cpp's o.host_ram_bytes; the three flags translated by serve/families/ds4.py and read at bind() by models/ds4/ds4_settings.hpp, ds4_settings_test 31 checks; the one difference from the old flag's parse is N1, a nit) |
-| 2. The store, the card's expert pool, the promotion and the CPU lane's excerpts go through the shared tier; what made the old engine fast goes INTO the shared part once, behind a switch off for the other families until measured | done - f5b64e3260 (the four shared headers in runtime/experts, every trick the report's table names, verified line against the deleted originals; all four new, no other family calls them, the store itself still opt-in per family) |
-| 3. Delete ds4_store.hpp, ds4_pool.hpp, ds4_cpu_exl3.hpp, ds4_prefetch_recent.hpp and the engine's own fetch/pool code in the same commit; maya-ds4 must still build and run; if not in one piece, say so with the exact dependency and do the largest part that deletes code | done with the plan's own fallback - 04748084ca (the four headers deleted, -1,516 lines, nothing left including them; the map's dm:14189-16113 range kept with the exact dependency stated - the engine's drivers over the shared machinery, each calling exl3_experts / RamCache / IoQueue / RecentPicks, no second copy, deletion would stop maya-ds4 running which the step's rule forbids until the switch-over; maya-ds4 + saguaro-model build on the shared tier, re-run here) |
-| 4. Tests: byte-for-byte the experts a card and the RAM hold against the file (fake cards), give-way and take-back, a pack larger than RAM; ctest, CUDA build of saguaro-model + maya-ds4, HIP syntax of the changed files, tools/check_env_ban.py | done - the three scenarios carried by ds4_store_test (same() byte-for-byte incl. the page offsets and the put path; the lru/lfu/shrink/evict/floor and put/refill families; test_capacity and the floor family) re-run here ALL OK; ctest 292/292; the CUDA build fresh-compiled and linked here rc 0; the HIP check 14/14 rc 0 here; check_env_ban rc 1 on the one base site, verified pre-existing. The card side's real-card runs are owed the manager (below), as the report discloses |
-| One commit per step | done - 4aea89cf64 / f5b64e3260 / 04748084ca, plus the report commit cc240549bc |
-| REPORT-ds4-tiers-145.md: old lines before/after, each trick and where it went, the card runs still owed | done - cc240549bc; the line counts verify (63,438 -> 61,969), each trick's table row checked against the code, the owed runs listed |
+| # | the PLAN's item | state |
+|---|---|---|
+| 1 | HY4_HOT's learned placement becomes runtime/experts' residency - the same choices on a recorded visit list, a test with the numbers of both | done (28d6663c5b): hot_rebalance's decision body is the shared policy with the engine's own numbers (ratio 1.25, margin 2.0 as swap_gain/swap_margin, the folded scores as the live counts, re-seeded from slot_of every round, lent experts pinned, a fill refused); tests/hy4_hot_residency_test.cpp pins it - 217 checks ok re-run here (no recorded trace being in the tree, the fixed-seed synthetic visit list with the numbers of both is the stand-in, as the report discloses) |
+| 2 | The q4x copies and the lane's RAM story through the RAM tier and cpu_lane.hpp; the dead GPU fetch and HY4_PSTREAM (2.9) go | done (fbfad7399d) under the plan's own item-9 clause ("if a step does not fit in one piece: say the exact dependency and do the largest part that deletes code"): the fetch and PSTREAM deletion - hy4_model.cu -1,034 in that step, hy4_pstream.hpp and its test gone, nine env reads out of config/env_reads_allow.txt with serve/env_switches.py regenerated - is the part that deletes code, and the q4x/RAM-tier part's exact dependency is stated in the commit and the report and verified here (the shared tier's Mover/placement carry no NUMA placement - residency.hpp is pure host policy - and the engine's q4x budget, hy4_model.cu:7757-7761, differs from ram_budget.hpp's clamp_resident_budget, which leaves 256 MiB more when it clamps, ram_budget.hpp:37, so moving the resident bytes would move the answers' last bits, which ref/RULES.md 7 requires a switch and a measure of its own) |
+| 3 | Ling uses hy4_lane.hpp's Lane: move it once to the shared place and re-point Ling, or leave it and say why | done (1e27fc79c2): left engine-local with the reason said - the shared lane tier is decisions only by its own statement (runtime/experts/include/saguaro/experts/cpu_lane.hpp:1-2), Lane is the engine's threads, and ref/MAP-hy4.md's open questions put the re-pointing on ling-remove-old-145; comment-only change, verified |
+| 4 | CPU build + ctest, CUDA build of saguaro-model and the old program (arch 75), HIP syntax of every changed file, tools/check_env_ban.py, settings docs regenerated; no GPU use of any kind | done (bef42152b1) and re-executed here, all green (above); the settings docs' two hand-written rows corrected and both generators' --check rc 0; the nine removed envs are named nowhere in docs/ outside the one design-doc line the report discloses (docs/design/HY4-ON-HOST.md:151 - the design intent survives, the mechanisms do not; the refresh belongs to the map's next job) |
+| 5 | A step deletes the old code in the SAME commit that replaces it; no wrapper, no second copy; the old program must still build and run | done: step 2 deletes fetch/PSTREAM with their replacements in one commit (no wrapper - the call sites pass nullptr/nullptr and kStage directly); the old program builds here (the CUDA gate) and its CPU tests pass; its run on a card is owed and listed below |
+| 6 | One commit per step; REPORT with old lines before/after and card runs owed | done (4257182e5b): four commits, one per step plus the gates; the report carries the before/after lines (verified, nit 4) and the card runs owed (below) |
 
-Nothing missing, nothing deferred. Pushing is the manager's job; the local branch carries every step.
+## GPU runs owed (the manager's - none run here, no GPU of any kind in this worktree)
 
-## The card runs the manager still owes (restated, unrun here - no GPU)
+Per ref/PORTS.md:18's Hy4 row (mortar or one T4, never mangonel's four cards) and the report's list: the
+byte-check - the answers against the old engine's over the same pack in the give-way's shape, now carrying step 1's
+placement; decode of one chat and two, then prompt reads (ref/RULES.md 3); hy4_experts_test, hy4_kernels_test,
+hy4_vision_test; the two hand-built attention checks (tests/hy4_attn_flash_check.cu, tests/hy4_attn_tc_check.cu);
+hy4_host_check; the full HIP sweep (the integration runs it once); and the SAGUARO_HY4_HOT_SWAPS measure if that
+switch is ever set (the cap's subset may differ from the old gain-sorted top-N when it bites - default 1<<30:
+never; the report states it).
 
-- The map's step-1 card run: the store's answers against the old engine's over the same pack (the give-way's
-  byte-check shape, DS4-ON-HOST.md:200-208), then decode speed - with --ssd-cache on through the family setting, the
-  RAM store's held/given-way/guess counters against the old program's over one pack.
-- A clean full HIP sweep (the 758-entry database): this branch ran it once to completion (the 7 failures, all fixed
-  and re-verified on the changed files); the brief's configure-here-then-stop was honoured.
-- At the switch-over (map step 6): the card side's byte-check on a real card - the experts a card holds against the
-  file - policy-tested only here (experts_residency_test, experts_residency_sim_test, fake Mover).
-- The six EXCLUDE_FROM_ALL GPU test programs (ds4_gguf_test, ds4_multi_attn_test, ds4_index_score_tc,
-  ds4_router_rows_test, ds4_peer_allreduce_test, ds4_attention_layout_bench) need a card to run; their compiles of
-  ds4_kernels.cu are in the HIP database's 7 entries, all rc 0 here.
+Rules checked: ref/RULES.md 3-4 (build only the targets the change touches at most 6 jobs; HIP only the changed
+files through compile_commands.json, never the full sweep; say in the report exactly what a card run must show),
+7 (every change behind its switch, OFF until measured, bit-identical or say why and the check owed - HY4_HOT keeps
+its switch and meaning, the last-bits consequence is stated and the byte-check is owed), 12 (the nine removed env
+reads: env_reads_allow.txt, gen_env_switch_table, docs/SETTINGS.md, check_env_ban - all verified);
+plans/arch-next/SPEC-saguaro.md is not in this worktree, so no SPEC rule ids are named.
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md and the brief's D-069
-checked instead.
-
-Disclosure: REVIEW-RESULT.md is named in the shared git-dir's exclude (the standing pattern for this task's review
-file); it is committed here by named path with -f past it, as the int-145 review committed it. No code edited, only
-REVIEW-RESULT.md written; scratch/review/ for every log and the HIP driver; the HIP configure's fresh database under
-scratch/hip-syntax (the tool's own folder, wiped and re-configured by it); relative paths only except the brief's
-three exceptions (the venv python for the tools, nvcc 13.1, the HIP toolchain args); no cd out of the worktree, no
-git stash, no pkill -f/pgrep -f (the HIP sweep stopped by its own PID); no sub-agents; the test modules one at a
-time; no Co-Authored-By / Claude-Session / Assisted-by lines; nothing pushed.
+The review file is named in the shared git-dir's exclude (the standing pattern for this task's review); it is
+committed here by named path -f past it, as the ds4 review's commit did. No paths outside the worktree but the
+brief's three (the tools' python3, nvcc 13.1 with the toolchain's ggml, the HIP toolchain's args); scratch/ for
+every log and driver; no sub-agents; no git add -A; no Co-Authored-By/Claude-Session/Assisted-by lines; nothing
+pushed.
