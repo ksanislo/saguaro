@@ -359,7 +359,7 @@ NONREADS = {
     ("engines/qfn/src/core/expert_source.cpp", "SAGUARO_NUMA_SPLIT"):
         "a name picked for a message (:4343); the read is the NUMA split's own",
     ("src/ik2/ik2_main.cu", "SAGUARO_IK2_HOST_STAGE"):
-        "the name passed to gpulink::Links::setup as an error-message label (mm3_link.cuh:96-98); the read is the getenv at :6176",
+        "the name passed to exec::CardCopy::setup as env_host - setup's messages carry it (card_copy.hpp:137); the read is the getenv at :6277",
     # set_store's second argument is the warning's name only (src/kernels/lt.cu:57/:220); the reads are the getenvs cited
     ("src/ds4/ds4_model.cu", "SAGUARO_DS4_LT_STORE"):
         "set_store's warning-name argument (:4497); the read is the getenv at :4495",

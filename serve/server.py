@@ -4020,6 +4020,11 @@ DELETED_ENV_NAMES = {
                              "SAGUARO_GLM_DEFER_CPU is set, off in HIP builds",
     "SAGUARO_GLM_MULTI_BOUNDARY": "pinned to 32, the multi-conversation tier-boundary cadence's only value",
     "SAGUARO_KEEP_EMPTY_TURNS": "nothing reads it; an empty completed assistant turn is dropped from the next prompt",
+    "SAGUARO_LINK_PICK": "pinned to the measured pick: the pair's path - peer, the driver's copy or pinned host memory - "
+                         "is still chosen at load by the arrival-time timing in runtime/exec's card copy, the driver / off "
+                         "overrides are gone",
+    "SAGUARO_LINK_PICK_MARGIN": "pinned to 5 percent, the margin ours has to be shorter by for the measured pick to take "
+                                "it, in runtime/exec's card copy",
     "SAGUARO_NO_PRESET": "nothing reads or sets it; the start applies the active saved tuning",
     "SAGUARO_OFFLINE": "nothing reads it; the offline policy is the env's offline group and the URL check, not this name",
     "SAGUARO_OWNER_ATTEST_KEY": "nothing reads it; no launch-attestation key env surface exists",
