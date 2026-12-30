@@ -1467,6 +1467,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_host.cu src/core/glm_rows.cu
     src/core/glm_window.cu src/core/glm_dflash.cu src/core/glm_mtp.cu src/core/glm_mtp_rows.cu)
   target_include_directories(maya_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # glm-dead-145 A4: the layout search's new home - models/glm/glm_layout.hpp, a fragment glm_model.cu
+  # includes where the functions used to live.  PRIVATE: only maya_engine's own TUs resolve "glm/...".
+  target_include_directories(maya_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/models)
   # maya_spec since int-136: glm_dflash.cu's lookup block (port-maya-1166, PR #1166) calls SuffixDrafter's
   # append/propose, which live in maya_spec - without it on this interface every target that pulls glm_dflash.o
   # out of the archive (the five glm_*_test binaries, maya_prefill's consumers) fails to link. The maya
