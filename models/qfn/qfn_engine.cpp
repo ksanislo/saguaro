@@ -4604,8 +4604,9 @@ int QfnEngine::load_sessions() {
     if (batch_mtp && o.batch > 0)
         std::fprintf(stderr, "saguaro generate: --batch-mtp: %d group%s of %d slots: up to %d drafts for a conversation alone, %d each "
                              "beside others (SAGUARO_PIPED_MTP_DRAFTS) while at most %d decode (SAGUARO_PIPED_MTP_MAX), windows of "
-                             "up to %d rows\n", n_groups, n_groups == 1 ? "" : "s", o.batch / n_groups, plan_limits.mtp_alone,
-                     pm_drafts, piped_mtp_max, pm_group_rows);
+                             "up to %d rows%s\n", n_groups, n_groups == 1 ? "" : "s", o.batch / n_groups, plan_limits.mtp_alone,
+                     pm_drafts, piped_mtp_max, pm_group_rows,
+                     stages.size() <= 1 ? " (defaults: selfcommit on, MTP_MAX 4)" : "");
     if (fast_lane_max > 0)
         std::fprintf(stderr, "saguaro generate: SAGUARO_FAST_LANE: a read of at most %lld tokens goes through "
                              "its group's windows, %d rows a window (SAGUARO_FAST_LANE_MAX)\n", (long long) fast_lane_max,

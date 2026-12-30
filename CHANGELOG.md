@@ -11,6 +11,13 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.5 (draft)
+
+- **Qwen on one card: SELF_COMMIT and four drafting chats become the default** (GitHub #32). Measured 12-30 on 1.4.4:
+  one card (9070 XT, P40) 4/1 against the default: +3 to +17 % from 4 chats up, level at 1 and 2. Quality check
+  (KL, 48 questions, code + prose) PASSED on the 9070 XT and the P40. Four T4s, layer split: MAX=4 stays, MAX=8 loses.
+
+
 ### Saguaro 1.4.4 (draft)
 
 Fixes since 1.4.3-rc1, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
