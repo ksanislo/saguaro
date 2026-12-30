@@ -3961,7 +3961,7 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(host_loop_test PRIVATE src/gpu/fake/compat src/gpu/fake)
   target_link_libraries(host_loop_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
   add_test(NAME host_loop_test COMMAND host_loop_test)
-  set_tests_properties(host_loop_test PROPERTIES TIMEOUT 120 LABELS host)
+  set_tests_properties(host_loop_test PROPERTIES TIMEOUT 300 LABELS host)
   # hunt-loop-143: the seeded random stress - 1-16 chats, follow-up turns, cancels at any moment, card memory
   # refused for reads and steps (a window, a while, for ever), failed calls, parked chats, pictures waiting;
   # every run must end each request exactly once, answer whole, idle in time, and leave the Store at rest.

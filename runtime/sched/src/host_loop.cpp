@@ -162,6 +162,17 @@ bool write_sve1_file(const std::string& path, const std::vector<Sve1Record>& rec
     }
     return written(f, ok, path) ? true : (err = "the tower's embeddings file's write failed", false);
 }
+
+// (PLAN-slow-read-chat-145) A read's by-time chunk: the tokens that take `by_ms` at the read's own measured rate,
+// rounded DOWN to a whole pass (kPass) when it is at least one - a part of a wide read's pass costs as much as the
+// whole - and kept as it is when it is smaller.  The old rounding alone dropped a slow read's by-time chunk to 0
+// (NemoChonk's 20 tok/s x 1000 ms = 20 tokens, below one 256 pass), so the chunk beside a chat was the fixed floor's
+// (the 512-token floor's 25 s); keeping it lets the measured time size the chunk - the plan's "sized by measured
+// time ... never by a fixed count".  Used by read_chunk's beside path and read_wait_chunk.
+int64_t by_time_tokens(double tokens, int64_t kPass) {
+    const int64_t n = (int64_t) tokens;
+    return n >= kPass ? n / kPass * kPass : n;
+}
 }  // namespace
 
 HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& store, mem::PartMemory& memory,
@@ -518,7 +529,12 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
 }
 
 int64_t HostLoop::read_chunk(const Row& r) const {
-    const int64_t kFloor = cfg_.beside_least;
+    // (PLAN-slow-read-chat-145) The floor under a chunk taken beside a chat: the family's read_chunk_least - the
+    // fewest tokens its reads can take when the host sizes a chunk by TIME - when it declares one, else the host's
+    // beside_least.  A family that reads very slowly (NemoChonk's 14-21 tok/s with most experts in RAM) declares a
+    // small one, so the chunk beside a chat stays a few seconds instead of the 512-token floor's 25 s; a family that
+    // declares nothing keeps the host's floor exactly as before.
+    const int64_t kFloor = m_.read_chunk_least() > 0 ? m_.read_chunk_least() : cfg_.beside_least;
     constexpr int64_t kPass = 256;   // (a wide read's pass: a part of one costs as much)
     // (PLAN-read-beside-chunk-145) With the switch on, a read's next chunk is sized by TIME while somebody waits
     // or answers - a prompt that arrived during a long read gets its first window after about a second instead of
@@ -538,22 +554,26 @@ int64_t HostLoop::read_chunk(const Row& r) const {
     if (reads_beside()) {
         return reading_rows > 1 && m_.reads_together() < 2 ? std::min<int64_t>(cfg_.chunk, cfg_.read_turn) : cfg_.chunk;
     }
-    const int64_t by_time = read_rate_ > 0 ? (int64_t) (read_rate_ * cfg_.beside_ms) / kPass * kPass : kFloor;
+    // (PLAN-slow-read-chat-145) sized by the read's own measured time (by_time_tokens keeps a slow read's chunk the
+    // measured time's, not the pass rounding's nothing); the family's read_chunk_least is the floor under it.
+    const int64_t by_time = read_rate_ > 0 ? by_time_tokens(read_rate_ * cfg_.beside_ms, kPass) : kFloor;
     return std::min<int64_t>(cfg_.chunk, std::max(kFloor, by_time));
 }
 
 // (PLAN-read-beside-chunk-145) The chunk a read takes while somebody waits or answers: about kReadWaitChunkMs -
 // the family's declared turn (HostConfig::beside_ms, from Model::read_turn_ms) when it declares one - at the
-// read's own measured rate (kReadWaitUnmeasuredTokensPerMs until it is measured), rounded down to kPass, never
-// below max(beside_least, the family's read_chunk_least) and never above the whole chunk.  A lone read never gets
+// read's own measured rate (kReadWaitUnmeasuredTokensPerMs until it is measured), rounded down to kPass when it is
+// at least one pass and kept as it is when it is smaller (PLAN-slow-read-chat-145: by_time_tokens), never below the
+// family's read_chunk_least when it declares one (PLAN-slow-read-chat-145: a slow read's fewest good chunk, else the
+// host's beside_least) and never above the whole chunk.  A lone read never gets
 // here: `somebody` is false when the read is all there is, and read_ready's lone path takes max(read_chunk(),
 // cfg_.lone_chunk) on top of it - a lone read does not lose a token of speed.
 int64_t HostLoop::read_wait_chunk() const {
     constexpr int64_t kPass = 256;   // (a wide read's pass: a part of one costs as much)
     const double target_ms = m_.read_turn_ms() > 0 ? cfg_.beside_ms : kReadWaitChunkMs;
     const double rate = read_rate_ > 0 ? read_rate_ : kReadWaitUnmeasuredTokensPerMs;
-    const int64_t by_time = (int64_t) (rate * target_ms) / kPass * kPass;
-    const int64_t least = std::max<int64_t>(cfg_.beside_least, m_.read_chunk_least());
+    const int64_t by_time = by_time_tokens(rate * target_ms, kPass);
+    const int64_t least = m_.read_chunk_least() > 0 ? m_.read_chunk_least() : cfg_.beside_least;
     return std::min<int64_t>(cfg_.chunk, std::max(least, by_time));
 }
 

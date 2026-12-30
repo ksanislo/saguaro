@@ -4694,9 +4694,190 @@ void read_company_cases(bool device) {
                      fmt(reads_on).c_str());
         CHECK((reads_off == V{512, 1024, 6143, 6144}));   // (off: the lone call - max(4096, 8192), to the
                                                           //  checkpoint in one go)
-        CHECK((reads_on == V{512, 1024, 4352, 6143, 6144}));   // (on: no lone call within the window - the
-                                                               //  company's 3328, then the rest)
+         CHECK((reads_on == V{512, 1024, 4352, 6143, 6144}));   // (on: no lone call within the window - the
+                                                                //  company's 3328, then the rest)
     }
+}
+
+// (PLAN-slow-read-chat-145 step 1) the shape measured on the two T4s (ref/small-ram-saguaro-nemochonk-nano-c-server.out):
+// a 24,650-token read at 14-21 tok/s (most experts in RAM) and a 28-token chat sent 2 s into it - no words at the
+// client after 300 s (the server counted 26 tokens at 290 s).  This case is the diagnosis: the same shape on the toy,
+// the read's chunks made slow by the sleeping hook (read_hold_ms), and it prints WHERE THE CHAT'S TIME GOES - when
+// its own prompt is read, when its first step runs, when its tokens go out - beside the read's own chunk plan.  The
+// two causes the plan names are both here: the chunk is too long (every gap between the chat's tokens is a whole read
+// chunk) and the chat gets one step per chunk (read_rows takes one chunk and returns, decode_turn steps the chat once).
+// (The toy's prefill is one blocking call, so - unlike NemoChonk's passes - a chunk under way cannot be cut: the chat
+// is sent between chunks here, its own 28-token read goes in at once; on the card the chat's read waited the chunk
+// under way, the 26 s of the log.  What the toy pins is the spacing after that: one step per chunk.)
+void slow_read_chat_case(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a chat beside a slow read" : "host seat, a chat beside a slow read";
+    using MS = std::chrono::steady_clock;
+    const auto now_ms = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(MS::now().time_since_epoch()).count();
+    };
+    // NemoChonk's chunk is 2048 (read_chunk = max_chunk * 4) and two rows let the chat decode beside the read
+    // (--parallel 2).  read_hold_ms 600: a 2048-token chunk takes ~600 ms, the measured rate ~3.4 tok/ms - slow
+    // enough for the chunk's length to show in the chat's gaps, fast enough for the case to stay inside its time.
+    toy::faults().read_hold_ms = 600;
+    auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", 2048, -1, 16384, nullptr, 2048, nullptr, 1, 1);
+    const auto long_p = prompt_of(90, 12288), chat_p = prompt_of(91, 28);
+    r->submit(0, long_p, 3);
+    // the read has begun (its first chunk done): the chat goes in, as the gate's (c) sends it 2 s into the read
+    while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+    CHECK(!r->ev.s[0].read.empty() && r->ev.s[0].error.empty());
+    const int64_t t_send = now_ms();
+    r->submit(1, chat_p, 32);
+    int64_t t_prompt = 0, t_first = 0;
+    std::vector<int64_t> tok_at;   // each chat token's ms after the chat was sent
+    for (int i = 0; i < 200000 && !r->loop->idle(); ++i) {
+        const size_t pr = r->ev.s[1].read.size(), nt = r->ev.s[1].toks.size();
+        if (!r->loop->step()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            continue;
+        }
+        const int64_t now = now_ms() - t_send;
+        if (!t_prompt && r->ev.s[1].read.size() > pr) t_prompt = now;
+        if (r->ev.s[1].toks.size() > nt) {
+            for (size_t k = nt; k < r->ev.s[1].toks.size(); ++k) tok_at.push_back(now);
+            if (!t_first) t_first = now;
+        }
+    }
+    r->run();
+    toy::faults().read_hold_ms = 0;
+    CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3) && r->ev.s[0].error.empty());
+    CHECK(r->ev.s[1].toks == toy::toy_greedy(chat_p, 32) && r->ev.s[1].error.empty());
+    std::string chunks, gaps;
+    for (int64_t c : r->ev.s[0].read) chunks += std::to_string(c) + " ";
+    for (int64_t g : tok_at) gaps += std::to_string(g) + " ";
+    std::fprintf(stderr, "[slow-read-chat] the read's chunk ends: %s\n", chunks.c_str());
+    std::fprintf(stderr, "[slow-read-chat] the chat: its prompt read done %lld ms after it was sent, its first token "
+                         "%lld ms after, its tokens at %s ms\n",
+                 (long long) t_prompt, (long long) t_first, gaps.c_str());
+    std::fprintf(stderr, "[slow-read-chat] the interleaving (a read chunk end: its slot, a token: -1):");
+    for (int s : r->ev.reads) std::fprintf(stderr, " %d", s);
+    std::fprintf(stderr, "\n");
+}
+
+// (PLAN-slow-read-chat-145 step 3) the fix's pin - the toy's slow read with a chat before, during and after it.
+// The family declares its smallest good chunk (read_chunk_least 64, the figure NemoChonk declares, nc_model.hpp) and
+// the read is made slow by the sleeping hook (read_hold_ms 1100: the read's first 512-token chunk takes ~1.1 s, the
+// measured rate ~0.47 tok/ms), so the host's by-time sizing bites: the chunk beside the chat is the measured time's
+// (~465 tokens at that rate, rounded down to a pass's 256), and the family's 64 floor lets it stand instead of the
+// host lifting it to 512.  256 is under the hold's own 512-token threshold, so the chunks after the read's first are
+// not held at all.  Each sub-case pins the two things the plan names: the read's answer is the same (toy_greedy)
+// whatever the chat does beside it, and the chat's longest pause is bounded.  (The marks are printed so the bound is
+// read off the run, not asserted blind.)
+void slow_read_chat_bound_case(bool device) {
+    g_seat = device ? "device seat (gpu::fake), the chat's bounded pause" : "host seat, the chat's bounded pause";
+    using MS = std::chrono::steady_clock;
+    const auto now_ms = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(MS::now().time_since_epoch()).count();
+    };
+    toy::faults().read_chunk_least = 64;
+    toy::faults().read_hold_ms = 1100;
+    const auto long_p = prompt_of(90, 1024), chat_p = prompt_of(91, 28), after_p = prompt_of(92, 512);
+    struct Out { std::vector<int64_t> chunks, tok_at; };
+    // read_wait_chunk ON is the deterministic seat for this pin: it sizes a read's chunk by time whether the chat
+    // WAITS (queue not empty) or RUNS (decoding) - host_loop.cpp:547 - so the marks below are the fix's and not the
+    // scheduler's.  NemoChonk's production runs the switch off (SAGUARO_HOST_READ_WAIT_CHUNK unset, host_main.cpp:
+    // 1382) and takes its beside-a-RUNNING-chat chunk from read_chunk's beside path (host_loop.cpp:557), which applies
+    // the very same rule this case pins - by_time_tokens at the measured rate over the family's read_chunk_least floor;
+    // a waiting chat there falls to the whole chunk, which is why the off path is not the seat for a clean pin.
+    auto mk = [&] {
+        return std::make_unique<Rig>(device, 2, 0, 8, 64, "", 512, -1, 16384, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.read_wait_chunk = true; }, 1, 1);
+    };
+    // steps the loop to idle, recording the chat's (slot 1) each token's ms after t_send; the read's chunk ends come
+    // with it.  (A read chunk's hold is inside the model's prefill, so a step() blocks for it - the loop just waits.)
+    auto drain = [&](Rig& r, int64_t t_send, Out& out) {
+        size_t seen = r.ev.s[1].toks.size();
+        for (int i = 0; i < 400000 && !r.loop->idle(); ++i) {
+            if (!r.loop->step()) { std::this_thread::sleep_for(std::chrono::microseconds(100)); continue; }
+            if (r.ev.s[1].toks.size() > seen) {
+                const int64_t now = now_ms() - t_send;
+                while (seen < r.ev.s[1].toks.size()) { out.tok_at.push_back(now); ++seen; }
+            }
+        }
+        out.chunks = r.ev.s[0].read;
+    };
+    auto longest = [](const Out& o) {
+        int64_t mx = 0, prev = 0;
+        for (int64_t t : o.tok_at) { mx = std::max(mx, t - prev); prev = t; }
+        return mx;
+    };
+    auto gaps_of = [](const Out& o) {
+        std::string s;
+        for (int64_t g : o.tok_at) s += std::to_string(g) + " ";
+        return s;
+    };
+    {   // (a) the chat DURING the read - sent once its first chunk is done and the rate measured: the plan's shape,
+        // and the gate's (c) sends it 2 s into the read.
+        Out o;
+        auto r = mk();
+        r->submit(0, long_p, 3);
+        while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+        CHECK(!r->ev.s[0].read.empty() && r->ev.s[0].error.empty());
+        const int64_t t_send = now_ms();
+        r->submit(1, chat_p, 32);
+        drain(*r, t_send, o);
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3) && r->ev.s[0].error.empty());
+        CHECK(r->ev.s[1].toks == toy::toy_greedy(chat_p, 32) && r->ev.s[1].error.empty());
+        // the fix's pins on the read's own chunk plan: every chunk after the first is the by-time chunk the measured
+        // rate and the family's floor sized (256 here), never the whole 512 - and 256 is under the hold's 512-token
+        // threshold, so those chunks are not held and the chat's pause is bounded.  (Without the fix the floor was
+        // max(beside_least, read_chunk_least) = 512, the chunk stayed the whole 512, the hold applied to it, and the
+        // chat's pause was the ~1100 ms hold per token - the starvation this plan is about.)
+        int64_t prev = 0;
+        for (size_t i = 0; i < o.chunks.size(); ++i) {
+            if (i > 0) CHECK(o.chunks[i] - prev <= 256);
+            prev = o.chunks[i];
+        }
+        const int64_t lp = longest(o);
+        CHECK(lp < 1000);
+        std::string chunks;
+        for (int64_t c : o.chunks) chunks += std::to_string(c) + " ";
+        std::fprintf(stderr, "[slow-read-bound] chat DURING: the read's chunk ends %s| the chat's tokens at %s ms| "
+                             "its longest pause %lld ms\n",
+                     chunks.c_str(), gaps_of(o).c_str(), (long long) lp);
+    }
+    {   // (b) the chat BEFORE the read - sent first, the read right behind it: both stand in the queue, the chat's
+        // decode pacing against the read's chunks from the start.
+        Out o;
+        auto r = mk();
+        r->submit(1, chat_p, 32);
+        const int64_t t_send = now_ms();
+        r->submit(0, long_p, 3);
+        drain(*r, t_send, o);
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(long_p, 3) && r->ev.s[0].error.empty());
+        CHECK(r->ev.s[1].toks == toy::toy_greedy(chat_p, 32) && r->ev.s[1].error.empty());
+        // the chat sent before the read waits the read's FIRST chunk - sized before any rate is measured, and the
+        // plain toy's read does not yield mid-chunk the way NemoChonk's reads_yield does (nc_model.cpp:2625) - then
+        // runs at the read's fast by-time chunks.  What this pins is that the pause is bounded by that one chunk (the
+        // hold, a few seconds) and not the log's starvation: the chat is answered, and the chunks after it are small.
+        const int64_t lp = longest(o);
+        CHECK(lp < 5000);
+        std::fprintf(stderr, "[slow-read-bound] chat BEFORE: the chat's tokens at %s ms| its longest pause %lld ms\n",
+                     gaps_of(o).c_str(), (long long) lp);
+    }
+    {   // (c) the chat AFTER the read - sent once the read is done: the chat runs alone, at the read's full speed
+        // gone, so its pause is the toy's own step time.
+        Out o;
+        auto r = mk();
+        r->submit(0, after_p, 3);
+        r->run();
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(after_p, 3) && r->ev.s[0].error.empty());
+        const int64_t t_send = now_ms();
+        r->submit(1, chat_p, 32);
+        drain(*r, t_send, o);
+        CHECK(r->ev.s[1].toks == toy::toy_greedy(chat_p, 32) && r->ev.s[1].error.empty());
+        // the chat sent after the read runs alone - no read beside it - so its pause is the toy's own step time
+        const int64_t lp = longest(o);
+        CHECK(lp < 1000);
+        std::fprintf(stderr, "[slow-read-bound] chat AFTER: the chat's tokens at %s ms| its longest pause %lld ms\n",
+                     gaps_of(o).c_str(), (long long) lp);
+    }
+    toy::faults().read_chunk_least = 0;
+    toy::faults().read_hold_ms = 0;
 }
 
 int main() {
@@ -4745,6 +4926,10 @@ int main() {
     read_wait_cases(true);
     read_company_cases(false);
     read_company_cases(true);
+    slow_read_chat_case(false);
+    slow_read_chat_case(true);
+    slow_read_chat_bound_case(false);
+    slow_read_chat_bound_case(true);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;
