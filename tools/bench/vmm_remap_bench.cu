@@ -2,7 +2,8 @@
 // R3; ref/CARD-TESTS.md CB0).  One source for CUDA and HIP: a CUDA build includes <cuda.h> + <cuda_runtime.h>,
 // a HIP build (-DMAYA_USE_HIP=1, include/saguaro on the path) goes through include/saguaro/hip_compat/cuda_runtime.h,
 // which maps every cuda* name below; the virtual-memory layer itself is the engines' proven shape (src/ling/
-// ling_vmm.hpp, src/ik2/ik2_vmm.hpp): driver entry points resolved by name on CUDA (no libcuda link), ROCm's
+// ling_vmm.hpp, and runtime/mem's VmmRange - saguaro/mem/vmm_range.hpp, where ik2-vmm-145 moved ik2's
+// ik2_vmm.hpp): driver entry points resolved by name on CUDA (no libcuda link), ROCm's
 // own hipMem* API on HIP, one allocation per granule with the handle held until the release, the reservation
 // at alignment 0, the grant over the freshly mapped span, unmap granule by granule.
 //
@@ -248,7 +249,8 @@ static const char* vmm_err(int rc) {
     return buf;
 }
 
-#else  // MAYA_USE_HIP: ROCm's own virtual memory API (the shape src/ik2/ik2_vmm.hpp and src/ling/ling_vmm.hpp
+#else  // MAYA_USE_HIP: ROCm's own virtual memory API (the shape runtime/mem's VmmRange -
+       // saguaro/mem/vmm_range.hpp, where ik2-vmm-145 moved ik2's ik2_vmm.hpp - and src/ling/ling_vmm.hpp
        // proved on the 9070 XT: reservation at alignment 0, one allocation per granule with the handle held,
        // the grant over the freshly mapped span).  Needs a ROCm that ships hipMemCreate / hipMemMap; an older
        // one fails here at compile, and the card's verdict is POINTER-TABLE by rule until it has one.

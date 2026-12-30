@@ -21,7 +21,8 @@ namespace ik2::k {
 /// prompt's fused attention), 80 (Ampere and newer).  SAGUARO_IK2_ARCH=70 / 75 takes a lower class on a newer GPU (tests).
 int arch_class();
 
-/// n bytes moved BY THE GPU: dst[i] = src[i], either end standing in a VMM address range (src/ik2/ik2_vmm.hpp).
+/// n bytes moved BY THE GPU: dst[i] = src[i], either end standing in a VMM address range
+/// (runtime/mem/include/saguaro/mem/vmm_range.hpp - ik2-vmm-145 moved the engine's ik2_vmm.hpp here).
 /// A cudaMemcpy whose one end is a reservation address is taken for host memory by this ROCm's runtime and dies
 /// in a host-side memmove over a device-only VA (the mortar card 11-29 batch 8: the SIGSEGV in kv_take's
 /// demotion copy) - so the bytes a give-way moves between a range and the pinned host RAM, or between two slots

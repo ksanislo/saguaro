@@ -438,7 +438,8 @@ inline uint64_t glm_hip_alloc_step(uint64_t min_gran) {
 // no hip 700, dmesg quiet), deterministic to the granule.  The reading the plan records: ONE whole-prefix
 // hipMemSetAccess over many mappings is not applied past some count on this ROCm - the grant answered hipSuccess
 // but never gave the high granules their access, and the fill that named one spun.  The fix grants each grow's
-// OWN newly mapped span - the shape ik2's card-batch-6 (src/ik2/ik2_vmm.hpp's map_units) and QFN's commit_run
+// OWN newly mapped span - the shape ik2's card-batch-6 (now runtime/mem's VmmRange's commit,
+// saguaro/mem/vmm_range.hpp - ik2-vmm-145 moved ik2's ik2_vmm.hpp there) and QFN's commit_run
 // proved on this card, and the CUDA branch of src/core/glm_multi.cu has always used - split so no single grant
 // covers more than this many granules, which also keeps a large grow (the elastic state's fixed part, ~1500
 // granules in one vmm_back) off the same wall.  Pure arithmetic, so tests/glm_memory_test.cpp checks it without

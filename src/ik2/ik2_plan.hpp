@@ -45,7 +45,8 @@ inline bool elastic_start(bool fits_all, bool fits_committed, bool streaming_tak
 }
 
 // ---- P125o (a2 / a3): the committed K / V in chunks of positions.  The elastic global K / V is one address range
-// over the whole ceiling (src/ik2/ik2_vmm.hpp) with physical chunks behind the first committed positions; a request
+// over the whole ceiling (runtime/mem's VmmRange, saguaro/mem/vmm_range.hpp - ik2-vmm-145 moved the engine's
+// ik2_vmm.hpp to the runtime once) with physical chunks behind the first committed positions; a request
 // commits the chunks covering its positions before its first pass (host-side, a chunk at a time - a3), and the
 // kernels keep addressing rows by absolute position, so the CUDA graphs over the stable base pointer stay valid.
 // The arithmetic is here; the driver calls live beside it.
@@ -99,7 +100,8 @@ inline size_t rdna_moe_bytes(size_t rows, int E, int C, int F) {
 // [0, pos), a kept conversation holds its rows in host RAM and a snapshot its rewound state there (the report's
 // point, and full-layer positions rewrite cleanly).  Everything above the live high-water goes back: the engine
 // waits for the GPU, unmaps the chunks and marks them free, where a later grow - or the experts' demotion step
-// (b4) - can take the VRAM again.  The unmap (cuMemUnmap / hipMemUnmap, src/ik2/ik2_vmm.hpp) happens in the
+// (b4) - can take the VRAM again.  The unmap (cuMemUnmap / hipMemUnmap, through runtime/mem's VmmRange -
+// saguaro/mem/vmm_range.hpp) happens in the
 // engine, host-side between requests - never on a token's path.
 
 // The live high-water across the slots: the largest position a live slot can still read (the conversation in the
@@ -169,7 +171,8 @@ struct TakePlan {
 // ascending; the last keep_floor slots of the pool never give way.  k slots out means the pool maps
 // pool_mapped(n0 - k) instead of pool_mapped(n0) - the plan's freed figure is that difference, so a request that
 // needs 900 MiB takes enough slots for 900 MiB of whole-unit give-back (a straddling unit counts nothing), not
-// 900 MiB / slot_bytes' worth.  `gran` is that unit (kv_take passes the pool range's, ik2_vmm.hpp).
+// 900 MiB / slot_bytes' worth.  `gran` is that unit (kv_take passes the pool range's, VmmRange's -
+// saguaro/mem/vmm_range.hpp).
 inline TakePlan take_plan(const std::vector<uint8_t>& freq, const std::vector<uint64_t>& used,
                           const std::vector<int>& owner, const std::vector<uint64_t>& sseq, uint64_t seq_done,
                           size_t slot_bytes, size_t gran, size_t need, int keep_floor) {

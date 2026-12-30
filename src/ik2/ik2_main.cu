@@ -37,7 +37,10 @@
 #endif
 #include "ik2_tier.hpp"  // (the VRAM tier's order: upstream v1.1.85, two_setup's cand-sort)
 #include "ik2_plan.hpp"   // (the load-time sizing decision as helpers: the committed start step vs the ceiling)
-#include "ik2_vmm.hpp"    // (P125o a2 / a3: the elastic K / V as an address range with chunks of VRAM behind it)
+#include "saguaro/mem/vmm_range.hpp"   // (ik2-vmm-145, P125o a2 / a3: the elastic K / V and the expert pools'
+                                       //  ranges as address ranges with chunks of VRAM behind them - runtime/mem's
+                                       //  VmmRange over the Backend's VMM family; src/ik2/ik2_vmm.hpp is deleted
+                                       //  with this step, its Range moved to the runtime once)
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "saguaro/program/prompt_chunks.hpp"   // (PF1: a read's equal chunks)
 #include "saguaro/artifact/gguf_reader.hpp"
@@ -691,8 +694,17 @@ std::vector<char> g_kv_host; // [visit] 1: its K / V in host RAM (set by the pla
 //  range reserved at the load, chunks of VRAM committed in position order as conversations reach them (a3).  All
 //  buffers share the geometry (the row is the same across the global visits), so one chunk counter covers them.)
 bool g_kv_vmm = false;       // the elastic K / V is VMM-backed (grows on demand; the fallback: false, a1's layout)
+// (ik2-vmm-145: the ranges' virtual-memory calls are the runtime's - runtime/mem's VmmRange holds a
+//  saguaro::mem::Backend* and calls its VMM family (MANAGER RULING 12-21 Q3), and this engine seats
+//  make_cuda_backend() once, as src/ds4's engine seats it at el_open (ds4_model.cu's mem_real_backend).
+//  Leaked, never destroyed: the ranges' windows can outlive their callers' scope, the route's ledger() note's
+//  reason.)
+saguaro::mem::Backend& vmm_backend() {
+    static saguaro::mem::Backend* b = saguaro::mem::make_cuda_backend();
+    return *b;
+}
 struct KvVma {
-    ik2::vmm::Range k, v;
+    saguaro::mem::VmmRange k, v;
 };
 std::vector<KvVma> g_kvvma;  // the full visits' K / V ranges, in the order they were allocated
 int g_kv_rpc = 0;            // positions a committed chunk covers (4096 rounded up to the granule, ik2_plan.hpp)
@@ -875,7 +887,8 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         return true;
     };
     auto roll_back = [&]() {
-        for (auto& r : g_kvvma) r.k.shrink(old), r.v.shrink(old);
+        std::string rerr;   // (best effort, as before: the refusal's word rides the range's own log line)
+        for (auto& r : g_kvvma) r.k.shrink(old, rerr), r.v.shrink(old, rerr);
         cudaGetLastError();
     };
     // (the card's measured free, short of what the commit needs beside the floor: how much the tier must give;
@@ -1511,9 +1524,10 @@ inline size_t tp_bytes(const Layer& Ly, int d) {
 //  allocation a unit (hipMemCreate / cuMemCreate per unit, unmapped a unit at a time), the K / V uses its chunk
 //  the same way - and one commit of the whole cap, no per-step loop: the step shape was what this ROCm refused
 //  past offset 0.  Open or commit refused: no Range (close() after a failed open really unmaps now), the pool
-//  falls back to the plain allocation and only THAT pool stops being reclaimable (step 5))
-bool pool_vmm_open(int dev, size_t bytes, ik2::vmm::Range& r, std::string& err) {
-    if (!r.open(dev, bytes, (size_t) 64 << 20, err)) return false;
+//  falls back to the plain allocation and only THAT pool stops being reclaimable (step 5).  ik2-vmm-145: the
+//  range is runtime/mem's VmmRange over the seated backend's VMM family)
+bool pool_vmm_open(int dev, size_t bytes, saguaro::mem::VmmRange& r, std::string& err) {
+    if (!r.open(&vmm_backend(), dev, bytes, (size_t) 64 << 20, err)) return false;
     if (!r.commit(r.cap, err)) {
         r.close();
         return false;
@@ -1536,12 +1550,13 @@ struct ExpertCache {
                                         //  keep floor comes from this, not from the shrinking n_slots, so one
                                         //  kv_take call can never demote past the documented quarter)
         uint8_t* data = nullptr;
-        // (the card row 11-29, b4: on an elastic VMM start the pool's VRAM stands on an ik2::vmm::Range - the
+        // (the card row 11-29, b4: on an elastic VMM start the pool's VRAM stands on a VmmRange - the
         //  same flat bytes (data = the range's, so the kernels' and the tables' addressing never moves), but its
         //  tail chunks can go back to the driver when a conversation grows past the committed start step
         //  (kv_take); hruns keeps the pinned host RAM the demoted experts' bytes rest in, so their slots'
-        //  table entries can point at them and their picks still run, over the bus)
-        ik2::vmm::Range resv;
+        //  table entries can point at them and their picks still run, over the bus.  ik2-vmm-145: the range
+        //  is runtime/mem's, over the seated backend's VMM family)
+        saguaro::mem::VmmRange resv;
         // (ik2-give, unit 3: the pool's size at the load - what a take commits back to (first_mapped, 0 on a pool
         // whose range did not open) and the slots it comes back up to (n_first).  Set after the range opens.)
         size_t first_mapped = 0;
@@ -2373,17 +2388,19 @@ void kv_give_back(int live_pos, bool note = false) {
     //  what the refused ones still map (Range::commit is idempotent from its own `mapped`, so the refused
     //  ranges no-op), and the count is set only over the chunks EVERY range fully backs - if a refused range's
     //  VRAM cannot be taken back either, the chunks no lockstep covers go free rather than stay counted)
-    int refused = 0, rcode = 0, remap_fail = 0;
+    int refused = 0, remap_fail = 0;
+    std::string rcode;   // (the first refusal's word - ik2-vmm-145: the range's err string; the driver's
+                         //  own code rides the backend's refusal line on HIP, hip_why's line)
     size_t still = 0;
     const size_t nbuf = g_kvvma.size() * 2;
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
     for (auto& r : g_kvvma) {
         if (r.k.dev != prev_dev) cudaSetDevice(r.k.dev);
-        int code = 0;
-        if (!r.k.shrink(bytes, &code)) ++refused, rcode = code;
-        code = 0;
-        if (!r.v.shrink(bytes, &code)) ++refused, rcode = code;
+        std::string rerr;
+        if (!r.k.shrink(bytes, rerr)) ++refused, rcode = rerr;
+        rerr.clear();
+        if (!r.v.shrink(bytes, rerr)) ++refused, rcode = rerr;
         still = std::max(still, std::max(r.k.mapped, r.v.mapped));
     }
     if (still > bytes)   // (put the counted chunks' pages back under every range that lost them)
@@ -2405,9 +2422,9 @@ void kv_give_back(int live_pos, bool note = false) {
     cudaMemGetInfo(&fr, &tot);
     g_kv_given += gave;
     if (refused)
-        std::fprintf(stderr, "saguaro ik2 kv: the driver refused the give-back on %d of %zu buffers (code %d): "
+        std::fprintf(stderr, "saguaro ik2 kv: the driver refused the give-back on %d of %zu buffers (%s): "
                              "%d of %d chunks stay counted as mapped (free %.2f GiB)\n",
-                      refused, nbuf, rcode, g_kvc.used, g_kvc.n_total, fr / 1073741824.0);
+                     refused, nbuf, rcode.c_str(), g_kvc.used, g_kvc.n_total, fr / 1073741824.0);
     if (remap_fail)
         std::fprintf(stderr, "saguaro ik2 kv: the give-back's repair could not take the VRAM back on %d of %zu "
                              "buffers: only the chunks every buffer fully maps stay counted (free %.2f GiB)\n",
@@ -2577,13 +2594,13 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
              const size_t before = P.resv.mapped;
              size_t fr0 = 0, fr1 = 0, tot9 = 0;
              mem_info(&fr0, &tot9);
-             int code = 0;
-             const bool shrunk = P.resv.shrink((size_t) n1 * P.slot_bytes, &code);
+             std::string rerr;
+             const bool shrunk = P.resv.shrink((size_t) n1 * P.slot_bytes, rerr);
              mem_info(&fr1, &tot9);
              if (!shrunk) {
                  refused = true;
-                 std::fprintf(stderr, "saguaro ik2 kv: the pool's give-back unmap was refused (code %d): the tail "
-                                      "stays mapped; %d experts still moved to host RAM\n", code, (int) plan.slots.size());
+                 std::fprintf(stderr, "saguaro ik2 kv: the pool's give-back unmap was refused (%s): the tail "
+                                      "stays mapped; %d experts still moved to host RAM\n", rerr.c_str(), (int) plan.slots.size());
              }
              const size_t got = before - P.resv.mapped;
              std::fprintf(stderr, "saguaro ik2 kv: pool %zu gave %d experts, unmapped %zu of %zu units (%.2f GiB),"
@@ -13073,7 +13090,7 @@ int main(int argc, char** argv) {
             //  the commit laid out as one plain allocation, g_kv_run lowered to it, conversations run to it.)
             int cur_dev = 0;
             cudaGetDevice(&cur_dev);
-            g_kv_vmm = ik2::vmm::granule(cur_dev) > 0;
+            g_kv_vmm = saguaro::mem::vmm_sizing(&vmm_backend(), cur_dev).gran > 0;
             if (!g_kv_vmm) g_kv_run = kv_com;
             kv_b = kv_b_start;
             fits = true;
@@ -13094,7 +13111,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "saguaro ik2: no %s on this GPU - the global layers' K / V stays one "
                                      "allocation of %d positions and conversations run to it (the elastic start's "
                                      "fallback)\n",
-                             ik2::vmm::api_name(), kv_com);
+                             saguaro::mem::vmm_api_name(), kv_com);
         }
         // Two GPUs: where GPU 0 holds every expert, the resident path there alone (one GPU's speed, v1.1.73's path;
         // SAGUARO_IK2_TWO=1: the split anyway), else the split - GPU 0 on the offload path, GPU 1 with the next experts
@@ -13672,7 +13689,7 @@ int main(int argc, char** argv) {
             if (g_kv_rpc == 0) {
                 // (the merge review's INFO: the chunk rounds to the granularity the reservation aligns to
                 //  (the recommended one where the driver reports it) - not the minimum it may be finer than)
-                const size_t gran = ik2::vmm::granule_rounding(Ly.dev);
+                const size_t gran = saguaro::mem::vmm_sizing(&vmm_backend(), Ly.dev).rounding;
                 g_kv_rpc = ik2plan::kv_rows_per_chunk(ik2plan::kKvChunkPos, row_b, gran);
                 g_kv_chunk_b = (size_t) g_kv_rpc * row_b;
                 g_kvc.n_total = ik2plan::kv_chunks_for(ctx, g_kv_rpc);
@@ -13684,8 +13701,8 @@ int main(int argc, char** argv) {
             std::string verr;
             // (the batch 6's step 4: the unit is the chunk - one allocation a chunk, so a give-back's unmap is
             //  one whole allocation and the chunk lines are exactly the unit lines)
-            if (!r.k.open(Ly.dev, cap, g_kv_chunk_b, verr)) die("elastic K / V: " + verr);
-            if (!r.v.open(Ly.dev, cap, g_kv_chunk_b, verr)) { r.k.close(); die("elastic K / V: " + verr); }
+            if (!r.k.open(&vmm_backend(), Ly.dev, cap, g_kv_chunk_b, verr)) die("elastic K / V: " + verr);
+            if (!r.v.open(&vmm_backend(), Ly.dev, cap, g_kv_chunk_b, verr)) { r.k.close(); die("elastic K / V: " + verr); }
             if (!r.k.commit(committed, verr) || !r.v.commit(committed, verr)) {
                 r.k.close(), r.v.close();
                 die("elastic K / V: the committed " + std::to_string(committed >> 20) +
@@ -16146,7 +16163,7 @@ int main(int argc, char** argv) {
                             //  was a stat with no print - the b4 counter stands on the map line now, as g_kv_given
                             //  rides its give-back line)
                             g_dev[0].EC.pools_vmm ? 1 : 0,
-                            ik2::vmm::units_returned().load());   // (batch 6: whole units the driver got back -
+                            saguaro::mem::vmm_units_returned().load());   // (batch 6: whole units the driver got back -
                             //  K / V give-backs, the tier's tails, everything - the free-VRAM proof in numbers)
             use_dev(0);
             CU(cudaSetDevice(0));   // (GPU 1 was made current above without use_dev: g_cur still says 0)
@@ -18361,12 +18378,12 @@ void hosted_give(Model& M, HostedCall& c) {
         k::OffCache& dc = g_offs.dcache[(size_t) st.pool];
         const int n0 = P.fifo.n_slots();
         const size_t before = P.resv.mapped;
-        int code = 0;
-        const bool shrunk = P.resv.shrink(st.mapped_new, &code);
+        std::string rerr;
+        const bool shrunk = P.resv.shrink(st.mapped_new, rerr);
         const size_t after = P.resv.mapped;
         if (after >= before) {
-            std::fprintf(stderr, "saguaro ik2 give: pool %d's give-back unmap was refused (code %d): its units stay mapped\n",
-                         st.pool, code);
+            std::fprintf(stderr, "saguaro ik2 give: pool %d's give-back unmap was refused (%s): its units stay mapped\n",
+                         st.pool, rerr.c_str());
             continue;   // (the bookkeeping below follows what really went back)
         }
         // (the slots past the new end give their experts up; no copy goes back - the RAM store holds every one)

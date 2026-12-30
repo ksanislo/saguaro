@@ -2244,9 +2244,17 @@ int main() {
     else()
       set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     endif()
-    add_executable(saguaro-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_lane_sources})
+    add_executable(saguaro-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_lane_sources}
+                          # (ik2-vmm-145: the elastic K / V's and the expert pools' ranges are runtime/mem's
+                          #  VmmRange now - src/ik2/ik2_vmm.hpp is deleted - and its virtual-memory calls are
+                          #  the runtime's: CudaBackend's VMM family (backend_cuda.cpp, the one source of the
+                          #  CUDA driver-entry and the HIP hipMem* forms) compiles into the engine beside the
+                          #  range's own driver-calling half, as maya-ds4's does (PLAN-ds4-elastic-arena-145
+                          #  step 2); ik2_engine copies both below)
+                          runtime/mem/src/backend_cuda.cpp runtime/mem/src/vmm_range.cpp)
     target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/ds4 src/mm3 third_party/ggml
-                          ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
+                          ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include
+                          ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include ${_maya_gpu_include_directories})
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}
                           Threads::Threads maya_spec strata_fmt saguaro_experts_s3fifo)
     target_compile_definitions(saguaro-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
@@ -2255,9 +2263,13 @@ int main() {
       add_dependencies(saguaro-ik2 maya_build_id)
       target_include_directories(saguaro-ik2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     endif()
-    if(_ik2_hip)   # (the growable K / V of the elastic start (P125o a2, src/ik2/ik2_vmm.hpp): hipMemAddressReserve /
-                   #  hipMemCreate / hipMemMap when this ROCm ships them; where a piece is missing the engine keeps
-                   #  today's plain commit for the start step and says so once at the load)
+    if(_ik2_hip)   # (the growable K / V of the elastic start (P125o a2; ik2-vmm-145: runtime/mem's VmmRange over
+                   #  the Backend's VMM family - src/ik2/ik2_vmm.hpp is deleted): hipMemAddressReserve /
+                   #  hipMemCreate / hipMemMap when this ROCm ships them - the probe's verdict now defines
+                   #  SAGUARO_MEM_HIP_VMM, the one guard of backend_cuda.cpp's hipMem* branch (the engine's own
+                   #  copy compiled here, ik2_engine's below); where a piece is missing the stub branch refuses,
+                   #  the ranges' open refuses, and the engine keeps today's plain commit for the start step and
+                   #  says so once at the load)
       set(_ik2_hip_vmm OFF)
       if(TARGET hip::host)
         include(CheckCXXSourceCompiles)
@@ -2288,7 +2300,7 @@ int main() {
         set(_ik2_hip_vmm ${IK2_HIP_HAS_VMM})
       endif()
       if(_ik2_hip_vmm)
-        target_compile_definitions(saguaro-ik2 PRIVATE SAGUARO_IK2_HIP_VMM=1)
+        target_compile_definitions(saguaro-ik2 PRIVATE SAGUARO_MEM_HIP_VMM=1)
         message(STATUS "Saguaro: saguaro-ik2 grows its K / V on HIP virtual memory")
       else()
         message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ik2 keeps its K / V one allocation")
@@ -3974,6 +3986,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   if(MAYA_ENABLE_HIP)
     target_link_libraries(saguaro-model PRIVATE maya_hip_runtime)
     target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_HIP=1)
+    # (ik2-vmm-145: the mem backend's hipMem* branch behind the same probe's verdict maya-ds4 runs above -
+    #  the one source of the VMM calls serves every family in the model host: ds4's ConvArena and ik2's
+    #  VmmRange alike (saguaro-model's own backend_cuda.cpp object answers the link first, so its compile
+    #  carries the verdict).  Where this ROCm ships no hipMem* the stub branch refuses and the engines keep
+    #  their plain allocations, as before)
+    if(_ds4_hip_vmm)
+      target_compile_definitions(saguaro-model PRIVATE SAGUARO_MEM_HIP_VMM=1)
+    endif()
   endif()
 elseif(MAYA_KERNELS_METAL)
   target_sources(saguaro-model PRIVATE runtime/mem/src/part_memory_device.cpp)
