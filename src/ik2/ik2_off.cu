@@ -593,6 +593,45 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
     }
 }
 
+// The joined step's lane (ik2-lane-145): one row's picks the dynamic cache does not hold (off_cache_plan's cls 1)
+// into the lane's mailbox - as off_lane_plan_kernel's lane share, but the plan and the fetch list are the cache's
+// own and stand untouched (an expert the lane computes is still fetched for the next steps).  A row without
+// misses posts nothing: ls->n 0, so off_lane_wait returns at once and the job's seq is not raised.
+__global__ void off_lane_post_kernel(const int* __restrict__ top, int K, const float* __restrict__ sg,
+                                     const float* __restrict__ su, const float* __restrict__ xin, int C, int layer,
+                                     OffCount* cnt, LaneJob* job, LaneState* ls, const int* __restrict__ cls) {
+    const int lane = threadIdx.x;
+    uint32_t seq = 0;
+    if (lane == 0) seq = ++cnt->seq;
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    int miss[kOffMaxK], nm = 0;
+    for (int i = 0; i < K; ++i)
+        if (cls[i]) miss[nm++] = i;
+    if (lane == 0) {
+        ls->n = nm;
+        ls->seq = seq;
+        for (int k = 0; k < nm; ++k) {
+            const int i = miss[k];
+            job->slot[k] = i, job->e[k] = top[i], job->sg[k] = sg[i], job->su[k] = su[i];
+            ls->slot[k] = i;
+        }
+        job->n = (uint32_t) nm;
+        job->layer = layer;
+        if (nm > 0) cnt->cpu += (unsigned long long) nm;
+    }
+    if (nm > 0) {   // the input beside the job, then the flag the lane waits for
+        float* jx = (float*) ((uint8_t*) job + kLaneJobX);
+        for (int i = lane; i < C; i += 32) jx[i] = xin[i];
+        __threadfence_system();
+        __syncwarp();
+#ifdef MAYA_USE_HIP   // (AMD: a system-scope release of the flag in fine-grained host memory)
+        if (lane == 0) __hip_atomic_store(&job->seq, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+        if (lane == 0) *(volatile uint32_t*) &job->seq = seq;
+#endif
+    }
+}
+
 // an NVFP4 code's value (ik2_exact.h's table: 0 1 2 3 4 6 8 12, bit 3 the sign) without a table in local memory
 __device__ __forceinline__ float kv4(uint32_t mags, uint32_t code) {
     const float m = (float) ((mags >> (4 * (code & 7u))) & 0xFu);
@@ -837,6 +876,11 @@ void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const 
     else
         MAYA_LAUNCH(1, 32, s, off_lane_plan_kernel<false>)(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x,
                                                      C, sg, su, layer, job, ls, cls);
+}
+
+void off_lane_post(const int* top, int K, const float* sg, const float* su, const float* x, int C, int layer,
+                   OffCount* cnt, LaneJob* job, LaneState* ls, const int* cls, cudaStream_t s) {
+    MAYA_LAUNCH(1, 32, s, off_lane_post_kernel)(top, K, sg, su, x, C, layer, cnt, job, ls, cls);
 }
 
 void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t eb0, const float* x, int C, int F,
