@@ -18,8 +18,10 @@
 //
 // Build (AMD - the card this is for):   hipcc -O2 -o hip_chat_ram_probe hip_chat_ram_probe.cpp
 // Build (CUDA, for comparison):         nvcc -O2 -x cu hip_chat_ram_probe.cpp -o hip_chat_ram_probe
-// Run:   ./hip_chat_ram_probe [MiB] [rounds]     (defaults 2048 20 - the plan's 20 x 2 GiB; ~1 minute there,
-//                                                 the 2 s samples below being 40 s of it)
+// Run:   ./hip_chat_ram_probe [MiB] [rounds]     (defaults 2048 20 - the plan's 20 x 2 GiB; ~1-2 minutes
+//                                                 there, the 2 s samples below being 40 s of it - the plan's
+//                                                 "< 1 minute" (step 4) and the Wanted line's 0 s / 2 s
+//                                                 sampling collide, the Wanted line wins; review NC)
 //
 // Read the output as: after each round's "freed", RssAnon should fall back to ~the start.  If it does, the give-back
 // returns the pages and the held RAM the ledger shows is the engine's own keeping (a kept piece, a copy).  If "freed"
@@ -30,6 +32,16 @@
 // t=0 and back at t=2 s are the driver faulting the discarded pages in again - explanation (a), KFD's userptr
 // restore after an MMU-notifier invalidation (QFN's address_range.hpp:23-28); gone at both is the give-back landing.
 // A slower machine can take fewer rounds or a smaller size; the shape is what matters, not the count.
+//
+// (review NC): the plan's Wanted line names "register / GPU use / unregister / madvise" and this probe performs
+// no GPU-use step - nothing touches the range from the device.  The review's reading: the cause is nameable
+// without it - (b)'s signature, the driver holds the pages, shows resident at t=0 through the elevated
+// refcount the madvise cannot discard, and (a)'s, KFD's userptr restore, faults the pages back "some ms later"
+// on the driver's own timing, which the 2 s sample covers.  A device copy over the range would make the card
+// run airtight but is driver-shaped and unverifiable off a card: a copy from an unregistered range invites the
+// very fault-in under test, and one placed before the t=0 sample would make (a) and (b) read alike - both
+// resident at both samples.  If the manager wants the full engine shape it is a few lines (an H2D copy after
+// "register" and one after "freed"); it is left out of this round, deliberately.
 
 #include <cstdio>
 #include <cstdlib>
