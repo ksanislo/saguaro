@@ -57,6 +57,8 @@ void refusal_said(RefusalSite site, const char* what, uint64_t bytes, int err) {
                          "held until it lands\n",
                  what, (unsigned long long) s.since, wb);
     s.since = 0;
+    s.err = 0;   // (review N2: the line sums the refusals since the last one; the next line starts clean,
+                 //  not carrying this window's errno forever)
 }
 
 class DevicePartMemory final : public PartMemory {
