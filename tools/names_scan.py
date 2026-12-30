@@ -539,6 +539,9 @@ SYNTHETIC = {
         "a stand-in no-row cross partner in a fixture row (:600-603); exists nowhere else",
     ("tools/test_check_env_ban.py", "SAGUARO_OTHER_NEW"):
         "the ban tool's own test feeds the scanner a fixture source with it (:118-121); invented",
+    ("tools/test_names_check.py", "SAGUARO_TREE_READ"):
+        "a fixture source string in the completeness check's own test (the tree-reads-a-name-the-CSV-"
+        "lacks failure case, :87); invented",
     ("tools/card_tests/test_port_batch.py", "SAGUARO_ONE"):
         "an invented name in a C++ fixture source string (:143-147); exists nowhere else",
     ("tools/card_tests/test_port_batch.py", "SAGUARO_SLOT_DIR"):
