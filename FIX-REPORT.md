@@ -12,6 +12,10 @@ section). Logs under scratch/fix-*. Relative paths only; scratch/ for every log;
 | F3 - LOW nit, the 19-vs-20 count | fixed | d45848b75a |
 | F4 - LOW nit, stale comments | fixed (plus one same-class site the review's list did not carry) | 7ebdf48eac |
 
+Part 2 below answers the re-review (REVIEW-RESULT.md at 3cd74812d1): its F5 (the new blocker) and F6 (the nit),
+plus the standing verdicts on F1-F4 (fixed and verified by the reviewer - no action) and F2 (unchanged, the
+manager's merge call).
+
 ## F1 - the branch broke tools/check_non_linux.py and its CI test - FIXED (12cb0628ea)
 
 Changed, exactly the direction the review and the tool's own message name ("update this check to follow it"):
@@ -140,6 +144,8 @@ count is a report number; the allowlist and the generated files are not in the d
   module pins generate.cpp's anchors, not the table's files); and re-anchoring as files move is
   docs/dev/P4-SPLIT-MAP.md's deliverable-2 process, which the step's report already leaves its own drift to.
   Flagged here so it is not lost; the fix belongs with the map's own re-anchor, not with this review's nits.
+  [SUPERSEDED by the re-review's F5: the "no gate" claim above is falsified - the module's TestMainCLI real-file
+  tests ARE the gate over the table's files, and they were red. Fixed in 29a9257447; see Part 2.]
 - REPORT-qfn-probes-145.md section 4's gate list omits check_non_linux (F1's finding notes "the break was not
   seen"). The report is the step's record of what the step ran; correcting it to claim a run it never did would
   falsify the record - this FIX-REPORT carries the gate instead.
@@ -161,3 +167,136 @@ stand exactly as REVIEW-RESULT.md's last section lists them:
   guard that list).
 
 The moved TUs are byte-identical, so these vouch for the link-line change, not for new behaviour.
+
+---
+
+# Part 2 - the re-review's findings (REVIEW-RESULT.md at 3cd74812d1) and what each fix changed
+
+The re-review's verdict is FIX-FIRST on one new blocker (F5) plus one comment nit (F6); F1/F3/F4 are confirmed
+fixed and verified by the reviewer, and F2 stands as ruled (the manager's merge call - no action, see Part 1).
+One commit per fix. Every gate ran in this worktree, CPU-only, no GPU of any kind; the card runs are the
+manager's. Logs under scratch/fix-f5-*. Relative paths only; test modules one at a time; `git add` per fix, never
+`git add -A`; no sub-agents; nothing pushed.
+
+| Finding | Verdict here | Commit |
+|---|---|---|
+| F5 - HIGH, the blocker (the stale MOVED table leaves CI's tools job red) | fixed | 29a9257447 |
+| F6 - LOW nit (stale comments name the deleted archives) | fixed | f32bb4e5c9 |
+| F1 / F3 / F4 | fixed and verified by the reviewer - no action this round | - |
+| F2 - MEDIUM, disclosed scope deviation | unchanged - the manager's merge call, not coder-fixable (Part 1) | - |
+
+## F5 - tools/gen_region_map.py's MOVED table was not re-anchored for the five moved files - FIXED (29a9257447)
+
+The review is right on every fact, and the Part-1 observation above ("no gate checks those paths' existence")
+was wrong - the module's TestMainCLI real-file tests are exactly that gate, and the branch left them red. Changed,
+exactly the re-point the review verified:
+
+- tools/gen_region_map.py's MOVED table - five entries re-pointed to the new seats, the same re-point
+  config/names.csv's 20 rows got:
+  - R05 -> models/qfn/qfn_env.cpp (elastic_slots_mode, defined at :29)
+  - R09 -> models/qfn/qfn_options.cpp (apply_repeatable, :28)
+  - R13 -> models/qfn/qfn_options.cpp (parse_i64_list, :69)
+  - R21 -> models/qfn/qfn_batch_stall.cpp (stall_report, :32)
+  - R41 -> models/qfn/qfn_session_identity.cpp (session_identity, :40)
+- The five entries' comments carry the move's history (the P4 move + the qfn-probes-145 seat), as the table's
+  other entries do. The R20/R86 "no MOVED entry needed" notes and the M1/M2 block comments are updated to match
+  (the "two .cpp seats" are models/qfn's now). The test module's expectation does not change - it still says
+  every anchor resolves.
+
+Verified, all at HEAD after the fix:
+
+1. `python tools/gen_region_map.py --check` - rc 0; all five anchors resolve in the new seats (R05 def@29,
+   R09 def@28, R13 def@69, R21 def@32, R41 def@40, each "(moved: models/qfn/...)")
+   (scratch/fix-f5-gen-region-map-check.log).
+2. `python -m unittest tools.test_gen_region_map` - 26/26 OK, the two TestMainCLI real-file tests included
+   (scratch/fix-f5-test-gen-region-map.log).
+3. The CI's own discovery command, `python -m unittest discover -s tools -p "test_*.py"` with the venv python
+   (the system python lacks jinja2 for one serve-importing module) - the two F5 failures are gone. 5529 tests,
+   3 failures, all three accounted for below (scratch/fix-f5-tools-discover.log).
+
+The three remaining discovery failures, none of them this branch's or this fix's:
+
+- test_check_env_ban's test_the_tree_passes_today - the pre-existing tools/gate/small_ram.py:677
+  SAGUARO_IK2_SLOT_DIR site, absent from the base allowlist; the review verified it pre-existing and the file is
+  untouched by the branch (its Observations, line 127-129).
+- test_repo_tidy's test_no_task_files_tracked - the tracked report files (FIX-REPORT.md,
+  REPORT-int-145-prep.md, REPORT-qfn-probes-145.md, REVIEW-RESULT.md and this file's own kind), the
+  int-145-prep N1 pattern the manager drops at the merge (the review's Observations, line 123-126; disclosed at
+  REPORT-qfn-probes-145.md:261).
+- test_setup_matrix144's test_python_3_9_is_turned_away_by_one_plain_line - NEW this session, but environment,
+  not the branch: saguaro.sh's raise_memlock gate (saguaro.sh:13-26) stops setup on this session's shell before
+  the ok_py check the test exercises, because this shell's HARD `ulimit -l` is 8192 KiB, under the 8 GiB the gate
+  demands. The branch touches neither saguaro.sh nor tools/test_setup_matrix144.py (git diff empty for both over
+  the whole branch range), the test's own assertions are about the python-3.9 refusal path the gate now hides,
+  and the reviewer's discovery run in this same worktree passes it (the failure is absent from
+  scratch/rv-tools-discover.log). It is deterministic in this shell and would vanish in one with a higher
+  memlock hard limit; no code change is owed for it. Disclosed here so the manager sees it and is not surprised
+  if CI (whose runners set their own limits) or a later session shows the same.
+
+One housekeeping note: the discovery's saguaro.sh invocation left a stale .saguaro-install.lock in the tree root
+(pid 2521725, process gone) - removed, untracked, never committed.
+
+## F6 - stale comments name the deleted archives - FIXED (f32bb4e5c9)
+
+The F4 fix's grep targeted the six moved file paths, not the five archive names, so three comments still pointed
+at targets qfn-probes-145 deleted. Comment-only; no build line changed:
+
+- engines/qfn/CMakeLists.txt:962 - "(the definition rides the runtime target, as the comments beside strata_platform
+  / strata_obs note)" -> names only strata_platform, whose block comment (the strata_platform section) still
+  carries the same SAGUARO_USE_HIP/runtime-target pattern the note points at. strata_obs is gone with its archive.
+- engines/qfn/CMakeLists.txt:968 - "the same crossing strata_config takes above, so the archive takes the path
+  too" -> the crossing is now named as the strata target's own PRIVATE ../../src path (at the strata target
+  below), with qfn-probes-145 named as the deletion of the strata_config block that used to take the path here.
+- engines/qfn/cmake/backend_metal.cmake:199-201 - "the same crossing strata_config's PUBLIC path carries on the
+  CUDA / HIP side - and the host list's config/options.cpp is compiled here" -> both halves were stale. The
+  CUDA/HIP-side counterpart is now named as the strata target's PRIVATE ../../src path (qfn-probes-145 deleted
+  strata_config's PUBLIC block), and the reason the path line itself stays is now true: this archive's platform
+  TUs include numa_placement.hpp, which carries options.hpp (verified through SAGUARO_QFN_SRC_PLATFORM ->
+  src/platform/numa_placement.cpp -> numa_placement.hpp:19's options.hpp include). config/options.cpp itself
+  left strata_metal_host's list with strata_config at qfn-probes-145 - the comment now says so instead of
+  claiming it is compiled here.
+
+The path line at backend_metal.cmake:202 stays, per the review ("may still be needed ... but the comment is stale
+either way"); whether the Metal build still needs it is Mac CI's call, as the review and REPORT section 4 disclose.
+
+## Gates run this round (all CPU, no GPU; logs under scratch/)
+
+| Gate | Result |
+|---|---|
+| tools/gen_region_map.py --check (F5) | rc 0 - all five re-pointed anchors resolve in the new seats (scratch/fix-f5-gen-region-map-check.log) |
+| python -m unittest tools.test_gen_region_map (F5, the CI module, one at a time) | 26/26 OK (scratch/fix-f5-test-gen-region-map.log) |
+| python -m unittest discover -s tools -p "test_*.py" (the CI's own command, venv python) | 5529 tests, 3 failures: the two pre-existing disclosed ones + the environment-bound test_setup_matrix144 site (all three accounted for under F5 above); the two F5 failures gone (scratch/fix-f5-tools-discover.log) |
+
+HIP: no HIP part this round, said so per the brief - the fixes change one Python data table and CMake comments;
+no C-family file is touched, so no -fsyntax-only entry applies (the branch's changed C-family files were already
+checked 13/13 by the reviewer, and the Part-1 fixes' three entries by the Part-1 session). The 668-file sweep
+stays stopped and is the integration's.
+
+CUDA: no target the change touches - the fixes touch no compiled source, so no CUDA build is owed for this delta
+(the reviewer's fresh-compile rebuild of the 13 changed TUs in both targets stands over the branch's C-family
+changes). "Never deferred" applies to changes that touch a target; this delta touches none.
+
+Not re-run here, and why: the top ctest (291/291) and the engines/qfn modules - the reviewer ran them green at
+HEAD (3cd74812d1), and this round's diff is a Python data table and CMake comments; nothing compiled changed.
+check_env_ban / gen_env_switch_table / gen_settings_doc / names_check --check - untouched by the fixes (the
+reviewer ran them at HEAD: rc 1 only on the pre-existing base site, rc 0 / rc 0 / the 63 pre-existing problems).
+
+## Observations for the manager (no action owed here)
+
+- The re-review's process point stands and is owned: the coder (Part 1) never ran `unittest discover -s tools`,
+  and the previous review did not either, which is what let F5 through. This round ran the full discovery (the
+  CI's own command) and the result above is the whole picture.
+- The test_setup_matrix144 failure is environment-bound to this session's shell (hard ulimit -l 8192 KiB); it is
+  not a branch regression and needs no code change. If a future session's shell has the same hard limit, the
+  same single test will fail there for the same reason.
+- F2's remainder (-2,375: platform/* 1,687 + split_search 688) and the direct_file merge (-373) stand as the
+  re-review states them: the manager's merge call and a card-run-gated affinity change respectively.
+
+## Card runs owed - the manager's (the fixes add none of their own)
+
+The fixes are a Python data table and CMake comments - no new behaviour to vouch for - so the branch's owed runs
+stand exactly as the re-review's last section lists them: the old program's G1 greedy-identical + the engine's
+parity gates on the RULES targets (1x/2x/4x T4 - P2P only inside 0-1 / 2-3, 1x P40 sm_61, 1x RX 9070 XT
+gfx1201); the host's G1/G4/G3 (the host library's source list changed - the five TUs ride it now); the 668-file
+HIP syntax sweep at integration; the Mac build via the Mac CI job (the Metal CMake change). The moved TUs are
+byte-identical, so these vouch for the link-line change, not for new behaviour.
