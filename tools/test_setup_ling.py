@@ -784,8 +784,9 @@ class Steps(unittest.TestCase):
                                    "f16", maya.ling_table("maya-s") or "local")
         self.assertEqual(word, "fits", line)
         # (the start's side: wanted on one or two NVIDIA cards, and the written config translates)
-        self.assertTrue(LH.wanted(c1), c1)
-        out, why = LH.served(c1, c1["args"])
+        with mock.patch("sys.platform", "linux"):
+            self.assertTrue(LH.wanted(c1), c1)
+            out, why = LH.served(c1, c1["args"])
         self.assertEqual(why, "")
         self.assertEqual((out["engine"], out["family"], out["exe"]), ("model-host", "ling", str(build / "saguaro-model")))
         line = MH.host_args(out)
