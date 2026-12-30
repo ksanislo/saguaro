@@ -217,8 +217,9 @@ public:
     // (2) What to bring in / drop this step under a byte budget: the hottest misses (heat > 0,
     // unpinned) come in - a free slot on an eligible card, else a swap with the coldest unpinned
     // resident on an eligible card whose heat the miss passes by more than `swap_gain` times (strictly
-    // hotter at the default 1.0: nemochonk's rule; the guard is multiplicative - see swap_gain) - until
-    // `budget` bytes of uploads are spent.  Runs through the mover and returns what it did.
+    // hotter at the default 1.0: nemochonk's rule; the guard is multiplicative, plus `swap_margin` -
+    // see swap_gain) - until `budget` bytes of uploads are spent.  Runs through the mover and returns
+    // what it did.
     Plan step_plan(Mover& mover, uint64_t budget);
 
     // (3) The Broker asks `want` bytes of card `card` (an index into Facts::cards): the coldest
@@ -256,6 +257,12 @@ public:
     // (cand >= vict + 1.5, generate.cpp:30393): swap_gain = 1.5 does NOT reproduce QFN's rule - the
     // two diverge at small counts (miss 2.0 vs resident 1.0: this library swaps, QFN does not).
     double swap_gain = 1.0;
+    // An ADDITIVE term beside the multiplicative one (hy4-tiers-145 step 1): a miss swaps in only when its
+    // heat > swap_gain x the coldest resident's heat + swap_margin - HY4_HOT's rule (src/hy4/hy4_model.cu's
+    // hot_rebalance: sc[cpu] > ratio * sc[res] + margin, ratio 1.25, margin 2.0 by default, both measured
+    // per PC).  0 (the default) leaves the guard exactly the multiplicative one above, so no other engine's
+    // decision moves; the engine whose rule carries a margin sets it (hy4 sets it from its own setting).
+    double swap_margin = 0.0;
 
 private:
     struct Resv {  // one pair's reservation: `partner`'s room held for `owner`'s layers' experts

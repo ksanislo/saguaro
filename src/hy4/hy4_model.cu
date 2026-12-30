@@ -31,6 +31,7 @@
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "saguaro/program/prompt_chunks.hpp"   // (PF1: a forward's equal chunks)
 #include "saguaro/core/granule_arena.hpp"   // (G3: the streamed host rows' granule arena, the GLM P125g pattern)
+#include "saguaro/experts/residency.hpp"    // (hy4-tiers-145 step 1: HY4_HOT's swaps ride the shared residency policy)
 #include "hy4_elastic.hpp"               // (G3: the elastic K/V's byte spans and backing regions)
 #include "hy4_give.hpp"                  // (unit 4: the give-way's block and slot arithmetic, no GPU)
 #include "hy4_conv.hpp"                  // (H5: the saved conversations' file arithmetic, no GPU)
@@ -9233,9 +9234,77 @@ struct Model::Impl {
         hot.pend_T = 0;
         hot.pend_rows = false;
     }
-    // the kept picks folded into the scores (the old ones fading by the kept tokens), then up to max_swaps swaps of
-    // a layer's lowest scored VRAM experts with its highest scored CPU-lane ones.  Between requests only (idle()):
-    // the copies and the slot tables go on the layer GPU's stream, after what it has queued
+    // (hy4-tiers-145 step 1) The bytes' half of HY4_HOT's swaps: experts::Mover over one layer's blobs.
+    // upload: the expert's gate | up | down gathered into the staging blob (the old hot_rebalance's gather -
+    // serial, one expert a call), copied to the slot the drop just freed (the swap's, as the old code gave the
+    // leaving expert's slot to the one coming in); a fill - the policy's free-slot bring-in - is refused (the
+    // old rule only ever swapped, and the policy falls through to the swap).  drop: the expert out of the slot
+    // map - the CPU lane reads it from the file after.  seeding (the round's seed, place_at_load): uploads
+    // only look - an expert already standing is where it stands, nothing is copied - as ling's PoolMover's
+    // seeding (the engine filled the slots itself).
+    struct HotMover final : saguaro::experts::Mover {
+        HotMover(Model::Impl& x_, Layer& l_) : x(x_), l(l_) {}
+        bool upload(int64_t layer, int64_t expert, int) override {
+            if (layer != 0 || expert < 0 || expert >= x.g.n_expert) return false;
+            const int e = (int) expert;
+            if (seeding) return l.slot_of[(size_t) e] >= 0;   // (the seed's look: where it stands)
+            // (the swap's slot: the one the drop just freed - the old hot_rebalance gave the leaving expert's
+            //  slot to the one coming in.  A fill - the policy's free-slot bring-in, which a give-way's or a
+            //  lent record's hole offers - is refused: the old rule only ever swapped, and refusing keeps the
+            //  choices its even where a hole stands (the policy falls through to the swap, the hole stays))
+            const int slot = last_freed;
+            last_freed = -1;
+            if (slot < 0 || slot >= l.n_res) return false;
+            Gpu& gp = x.G[(size_t) l.gpu];
+            CK(cudaSetDevice(gp.dev));
+            uint8_t* b = x.sh[0].h_stage;
+            const size_t e_ = (size_t) e;
+            std::memcpy(b + l.tr[0], l.cex.G(e_), l.cex.g_stride);
+            std::memcpy(b + l.tr[1], l.cex.U(e_), l.cex.g_stride);
+            std::memcpy(b + l.tr[2], l.cex.D(e_), l.cex.d_stride);
+            if (last_out >= 0 && x.ps.on && l.ps_np > 0 && l.ps_of[e] >= 0) {
+                // (HY4_PSTREAM: e's pinned slot takes the one leaving VRAM, copied back before the stage's blob
+                //  goes in - the swap's pinned-slot exchange, as the old hot_rebalance did it)
+                const int q = ps_swap(l.ps_of, l.ps_ex, last_out, e);
+                CK(cudaMemcpyAsync(l.ps_mem + (size_t) q * l.blob, l.experts + (size_t) slot * l.blob, l.blob,
+                                   cudaMemcpyDeviceToHost, gp.s));
+                l.ps_ptr[e] = nullptr;
+                l.ps_ptr[(size_t) last_out] = l.ps_mem + (size_t) q * l.blob;
+            }
+            last_out = -1;
+            CK(cudaMemcpyAsync(l.experts + (size_t) slot * l.blob, b, l.tr[2] + l.cex.d_stride,
+                               cudaMemcpyHostToDevice, gp.s));
+            l.slot_of[(size_t) e] = slot;
+            if (x.ps.on && l.ps_np > 0 && !x.ps_upload(l, gp, err)) return false;
+            CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * x.g.n_expert, cudaMemcpyHostToDevice, gp.s));
+            CK(cudaStreamSynchronize(gp.s));   // (the staging blob taken before it is reused)
+            return true;
+        }
+        bool drop(int64_t layer, int64_t expert) override {
+            if (layer != 0 || expert < 0 || expert >= x.g.n_expert) return false;
+            const int e = (int) expert;
+            const int sl = l.slot_of[(size_t) e];
+            if (sl < 0) return false;
+            last_freed = sl;
+            last_out = e;
+            l.slot_of[(size_t) e] = -1;
+            return true;
+        }
+        void compute_on_cpu(int64_t, int64_t) override {}   // (the CPU lane reads the file's rows itself: nothing to run)
+        Model::Impl& x;
+        Layer& l;
+        bool seeding = false;
+        int last_freed = -1, last_out = -1;
+        std::string err;
+    };
+    // the kept picks folded into the scores (the old ones fading by the kept tokens), then the swaps the shared
+    // residency policy decides for the layer (hy4-tiers-145 step 1: runtime/experts, saguaro_experts_residency,
+    // decides which of the layer's CPU-lane experts come into VRAM for which of its residents - the folded
+    // scores the heat source, the guard the engine's own ratio and margin set; the HotMover above carries the
+    // bytes).  The policy is re-seeded from what stands every round (the engine's slot_of is the truth - a
+    // give-way, a take-back or a lent record changed it since the last round), HY4_LEND's experts pinned (a lent
+    // expert neither leaves nor takes a slot of the layer's own).  Between requests only (idle()): the copies
+    // and the slot tables go on the layer GPU's stream, after what it has queued.
     bool hot_rebalance(int max_swaps, std::string& err) {
         if (!hot.on) return true;
         const double t0 = now_s();
@@ -9244,13 +9313,12 @@ struct Model::Impl {
         hot.picks += wp;
         hot.hits += wh;
         hot.win_tokens = hot.win_picks = hot.win_hits = 0;
-        struct Sw {
-            float gain;
-            int il, out, in;
-        };
-        std::vector<Sw> plan;
-        size_t wanted = 0;
-        std::vector<int> res, cpu;
+        size_t wanted = 0, swaps = 0;
+        int done = 0;
+        if (tp <= 1) {
+            if (ps.on && ps.st) CK(cudaStreamSynchronize(ps.st));   // (HY4_PSTREAM: no copy under way)
+            mtp_settle();
+        }
         for (Layer& l : lane_layers()) {
             if (!l.partial() || l.il >= g.n_layer) continue;
             float* sc = hot.score.data() + (size_t) l.il * g.n_expert;
@@ -9260,83 +9328,51 @@ struct Model::Impl {
                 w[e] = 0;
             }
             if (tp > 1) continue;   // (tensor parallel: an expert's GPU is the load's - the scores place the next start)
-            res.clear();
-            cpu.clear();
-            // (HY4_LEND: a lent expert - slot n_res + k - counts as one in VRAM, and one on its way into a record as
-            //  one there: neither leaves nor takes a slot of the layer's own)
-            for (int e = 0; e < g.n_expert; ++e) {
-                const int sl = l.slot_of[(size_t) e];
-                if (sl >= 0 && sl < l.n_res) res.push_back(e);
-                else if (sl < 0 && !lend_busy_e(l.il, e)) cpu.push_back(e);
+            if (done >= max_swaps) continue;   // (the old cap: at most max_swaps swaps a round)
+            // the policy's facts: this layer's slots on its card (a lent expert's record is a slot too, so the
+            // seed's look marks every standing expert); the folded scores the usage's live counts
+            int n_lent = 0;
+            for (int e = 0; e < g.n_expert; ++e)
+                if (l.slot_of[(size_t) e] >= l.n_res) ++n_lent;
+            saguaro::experts::Facts f;
+            f.geo.n_layers = 1;
+            f.geo.n_expert = g.n_expert;
+            f.geo.layer_bytes.assign(1, (uint64_t) l.blob);
+            saguaro::experts::CardOffer co;
+            co.dev = G[(size_t) l.gpu].dev;
+            co.slot_bytes.assign((size_t) std::max(0, l.n_res) + (size_t) n_lent, (uint64_t) l.blob);
+            f.cards.push_back(std::move(co));
+            f.layer_card.assign(1, 0);
+            saguaro::experts::Usage u;
+            u.n_layers = 1;
+            u.n_expert = g.n_expert;
+            u.live.assign((size_t) g.n_expert, 0.0);
+            for (int e = 0; e < g.n_expert; ++e) u.live[(size_t) e] = sc[e];
+            saguaro::experts::Residency r(f, std::move(u));
+            r.swap_gain = hot.ratio;
+            r.swap_margin = hot.margin;
+            HotMover mv(*this, l);
+            mv.seeding = true;
+            r.place_at_load(mv);   // (the seed's look: the policy's table starts at what stands)
+            mv.seeding = false;
+            // (HY4_LEND: a lent expert - slot n_res + k - and one on its way into a record neither leave nor
+            //  take a slot of the layer's own: pinned, as the old res / cpu lists left them out)
+            std::vector<std::pair<int32_t, int32_t>> pins;
+            for (int e = 0; e < g.n_expert; ++e)
+                if (l.slot_of[(size_t) e] >= l.n_res || lend_busy_e(l.il, e)) pins.push_back({0, e});
+            r.pin_step(pins.data(), (int64_t) pins.size());
+            const saguaro::experts::Plan pl =
+                r.step_plan(mv, (uint64_t) std::max(0, max_swaps - done) * (uint64_t) l.blob);
+            if (!mv.err.empty()) {
+                err = mv.err;
+                return false;
             }
-            std::stable_sort(res.begin(), res.end(), [&](int a, int b) { return sc[a] < sc[b]; });
-            std::stable_sort(cpu.begin(), cpu.end(), [&](int a, int b) { return sc[a] > sc[b]; });
-            for (size_t i = 0; i < res.size() && i < cpu.size(); ++i) {
-                if (sc[cpu[i]] <= (float) hot.ratio * sc[res[i]] + (float) hot.margin) break;
-                plan.push_back({sc[cpu[i]] - sc[res[i]], l.il, res[i], cpu[i]});
-            }
-        }
-        if (ps.on && ps.st && !plan.empty()) CK(cudaStreamSynchronize(ps.st));   // (HY4_PSTREAM: no copy under way)
-        wanted = plan.size();
-        std::stable_sort(plan.begin(), plan.end(), [](const Sw& a, const Sw& b) { return a.gain > b.gain; });
-        if ((int) plan.size() > max_swaps) plan.resize((size_t) std::max(0, max_swaps));
-        if (!plan.empty()) {
-            mtp_settle();
-            for (size_t gi = 0; gi < G.size(); ++gi) {
-                Gpu& gp = G[gi];
-                std::vector<const Sw*> mine;
-                for (const Sw& s : plan)
-                    if (L[(size_t) s.il].gpu == (int) gi) mine.push_back(&s);
-                if (mine.empty()) continue;
-                CK(cudaSetDevice(gp.dev));
-                for (size_t b0 = 0; b0 < mine.size(); b0 += kStage) {
-                    const size_t nb = std::min<size_t>(kStage, mine.size() - b0);
-                    auto gather = [&](int it) {
-                        const size_t i = (size_t) (it / 3);
-                        const int role = it % 3;
-                        const Sw& s = *mine[b0 + i];
-                        const Layer& l = L[(size_t) s.il];
-                        uint8_t* dst = sh[0].h_stage + i * stage_blob + l.tr[role];
-                        const size_t e = (size_t) s.in;
-                        const uint8_t* src = role == 0 ? l.cex.G(e) : role == 1 ? l.cex.U(e) : l.cex.D(e);
-                        std::memcpy(dst, src, role == 2 ? l.cex.d_stride : l.cex.g_stride);
-                    };
-                    if (lane && nb >= 2) lane->parallel_for((int) (nb * 3), gather);
-                    else
-                        for (int it = 0; it < (int) (nb * 3); ++it) gather(it);
-                    std::vector<int> touched;
-                    for (size_t i = 0; i < nb; ++i) {
-                        const Sw& s = *mine[b0 + i];
-                        Layer& l = L[(size_t) s.il];
-                        uint8_t* b = sh[0].h_stage + i * stage_blob;
-                        const size_t e = (size_t) s.in;
-                        const int slot = l.slot_of[(size_t) s.out];
-                        l.slot_of[(size_t) s.out] = -1;
-                        l.slot_of[e] = slot;
-                        if (ps.on && l.ps_np > 0 && l.ps_of[e] >= 0) {   // (HY4_PSTREAM: e's pinned slot takes the one leaving VRAM,
-                            //  copied back before the stage's blob goes in)
-                            const int q = ps_swap(l.ps_of, l.ps_ex, (int) s.out, (int) e);
-                            CK(cudaMemcpyAsync(l.ps_mem + (size_t) q * l.blob, l.experts + (size_t) slot * l.blob, l.blob,
-                                               cudaMemcpyDeviceToHost, gp.s));
-                            l.ps_ptr[e] = nullptr;
-                            l.ps_ptr[(size_t) s.out] = l.ps_mem + (size_t) q * l.blob;
-                        }
-                        CK(cudaMemcpyAsync(l.experts + (size_t) slot * l.blob, b, l.tr[2] + l.cex.d_stride,
-                                           cudaMemcpyHostToDevice, gp.s));
-                        if (std::find(touched.begin(), touched.end(), s.il) == touched.end()) touched.push_back(s.il);
-                    }
-                    for (int il : touched) {
-                        Layer& l = L[(size_t) il];
-                        if (ps.on && l.ps_np > 0 && !ps_upload(l, gp, err)) return false;
-                        CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice,
-                                           gp.s));
-                    }
-                    CK(cudaStreamSynchronize(gp.s));   // (the staging blobs taken before they are reused)
-                }
-            }
+            wanted += pl.bring_in.size();
+            swaps += pl.drop.size();
+            done += (int) pl.drop.size();
         }
         const double dt = now_s() - t0;
-        hot.swaps += (int64_t) plan.size();
+        hot.swaps += (int64_t) swaps;
         hot.swap_s += dt;
         ++hot.rounds;
         if (hot.log) {   // (and the placement's and the scores' hashes: what the next answer runs on)
@@ -9350,7 +9386,7 @@ struct Model::Impl {
             }
             std::fprintf(stderr, "saguaro hy4: HY4_HOT: kept tokens %lld, picks %lld, %.1f%% in VRAM; %zu swaps of %zu "
                          "wanted, %.1f ms; placement %016llx scores %016llx\n", (long long) kt, (long long) wp,
-                         wp ? 100.0 * (double) wh / (double) wp : 0.0, plan.size(), wanted, dt * 1e3,
+                         wp ? 100.0 * (double) wh / (double) wp : 0.0, swaps, wanted, dt * 1e3,
                          (unsigned long long) hp, (unsigned long long) hs);
         }
         return true;

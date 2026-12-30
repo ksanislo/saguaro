@@ -1002,6 +1002,12 @@ if(MAYA_BUILD_TESTS)
    # saguaro-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
    add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
    add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+   # hy4-tiers-145 step 1: HY4_HOT's learned placement on the shared residency policy (runtime/experts) makes
+   # the same choices the engine's own rule made - the same choices on a recorded visit list, the numbers of
+   # both (tests/hy4_hot_residency_test.cpp; no GPU, no engine)
+   add_executable(hy4_hot_residency_test tests/hy4_hot_residency_test.cpp)
+   target_link_libraries(hy4_hot_residency_test PRIVATE saguaro_experts_residency)
+   add_test(NAME hy4_hot_residency_test COMMAND hy4_hot_residency_test)
    # saguaro-hy4's HY4_LEND: a lent slot's address, why lending is off, the prompt carve's staging slots, which lent
    # records a prompt carve keeps (src/hy4/hy4_lend.hpp; no GPU)
    add_executable(hy4_lend_test tests/hy4_lend_test.cpp)
@@ -1955,7 +1961,10 @@ int main() {
       target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/hy4/ds4 src/ds4
                                                   src/mm3 third_party/ggml)
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
-                                             Threads::Threads)
+                                             Threads::Threads
+                                             # (hy4-tiers-145 step 1: HY4_HOT's swaps ride the shared residency
+                                             #  policy - runtime/experts, as ling's engine links it)
+                                             saguaro_experts_residency)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
       saguaro_host_own_names(hy4 maya-hy4)
       if(MAYA_ENABLE_HIP)   # (G12: the elastic K / V of the whole-context rows (src/hy4/hy4_elastic.hpp) grows on
