@@ -1235,11 +1235,8 @@ src/core/glm_model.cu	SAGUARO_GLM_PREFETCH
 src/core/glm_model.cu	SAGUARO_GLM_PREFETCH_RANKS
 src/core/glm_model.cu	SAGUARO_GLM_SLOW
 src/core/glm_model.cu	SAGUARO_GLM_SPLIT
-src/core/glm_model.cu	SAGUARO_GLM_SPLIT_LAYER_MS
-src/core/glm_model.cu	SAGUARO_GLM_SPLIT_LOG
 src/core/glm_model.cu	SAGUARO_GLM_TIMING
 src/core/glm_model.cu	SAGUARO_GLM_TRACE
-src/core/glm_model.cu	SAGUARO_SPLIT_COVER_B
 src/core/glm_mtp.cu	SAGUARO_GLM_DFLASH
 src/core/glm_mtp.cu	SAGUARO_GLM_MTP_ACC_WINDOW
 src/core/glm_mtp.cu	SAGUARO_GLM_MTP_ADAPT
@@ -2215,7 +2212,6 @@ src/kernels/cuda/glm_prompt_dsa_engine.cuh	SAGUARO_GLM_PROMPT_DSA_CHECK
 src/kernels/cuda/glmd_batch.cu	SAGUARO_GLMD_PF_RDNA
 src/kernels/cuda/glmd_dec.cu	SAGUARO_GLMD_MLA_DEC
 src/kernels/cuda/glmd_dec.cu	SAGUARO_GLMD_MLA_DEC_RDNA
-src/kernels/cuda/shared_expert.cu	SAGUARO_DEC_BATCH
 src/ling/ling_main.cu	SAGUARO_LING_READ_PIECE
 src/ling/ling_main.cu	SAGUARO_LING_RESTORE_BG
 src/ling/ling_model.cu	SAGUARO_HY4_CREW_SPIN_MS
@@ -2257,8 +2253,6 @@ src/platform/direct_file.cpp	SAGUARO_IO_THREADS
 src/prefill/gemm.cu	SAGUARO_HIPBLASLT_TUNING
 src/prefill/gemm.cu	SAGUARO_HIPBLASLT_VERBOSE
 src/prefill/ggml_cuda_host.cu	SAGUARO_MMQ_POOL_FAIL
-src/prefill/kernels.cu	SAGUARO_GDN_CONV_SERIAL
-src/prefill/kernels.cu	SAGUARO_GDN_REC_HEADS
 src/prefill/moe_fused_rdna4.cu	SAGUARO_GLM_PREFILL_FUSED
 src/prefill/moe_mmq.cu	SAGUARO_PREFILL_FAST_DEQUANT
 src/program/generate.cpp	SAGUARO_GLM_CKPT_EVERY
