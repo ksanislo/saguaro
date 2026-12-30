@@ -1253,6 +1253,71 @@ void direct_root_eviction(const fs::path& root) {
     }
 }
 
+// chat-restore-fix-145 (Nit 2.2): the places a direct read has taken count in host_bytes() and settle's
+// bounds while the read runs - a windowed restore's host tier is RAM held, not the file's bytes (which the
+// read fills the places from, holding no copy).  A slow reader keeps the read under way for the check.
+void direct_fetch_counts(const fs::path& root) {
+    const fs::path d = root / "direct_fetch_counts";
+    fs::remove_all(d);
+    fs::create_directories(d);
+    FakeMemory mem;
+    model::ModelSpec s;
+    s.info.family = "test";
+    s.info.name = "direct_fetch_counts";
+    model::StatePart cells;
+    cells.name = "cells";
+    cells.bytes_per_cell = 4;
+    cells.tiers = model::Tier::both;
+    s.state = {cells};
+    {   // (the windowed chat's file: 62 tokens, saved without a window)
+        conv::StoreConfig c = cfg(d, 4, 8);
+        c.max_cells = 1024;
+        c.initial_cells = 64;
+        conv::Store st(s, mem, c);
+        std::string err;
+        conv::Record* r = st.create(0, err);
+        CHECK(r != nullptr, "create: %s", err.c_str());
+        if (r) {
+            r->fed.resize(62, 7);
+            r->hint = -1;
+            CHECK(st.save(*r, err), "save: %s", err.c_str());
+            st.wait_io();
+        }
+        st.save_all();
+    }
+    {   // (the fetching store: windowed, the RAM bound set, restore_direct on; a slow reader holds the read)
+        conv::StoreConfig c = cfg(d, 4, 8);
+        c.max_cells = 1024;   // (the context: the host tier's size - past the file's own bytes, the undercount)
+        c.window_cells = 32;
+        c.restore_direct = true;
+        c.keep_bytes = 1ull << 20;
+        c.host_free = [] { return 1ull << 20; };
+        c.io_tap = [](bool write) {
+            if (!write) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        };
+        conv::Store st(s, mem, c);
+        st.load_dir();
+        conv::Record* one = st.records().empty() ? nullptr : st.records()[0];
+        CHECK(one != nullptr && one->root, "the root loaded");
+        if (!one) {
+            fs::remove_all(d);
+            return;
+        }
+        std::string err;
+        CHECK(st.fetch(*one) == conv::IoState::running, "the root's direct read starts");
+        const uint64_t tier = one->views[0].host.bytes;   // (the window's host tier, taken with the places)
+        CHECK(tier > 0, "the host tier is taken");
+        st.settle();   // (the bounds see the taken places: the record under read is not evicted, the count holds)
+        CHECK(st.records().size() == 1, "the record under read stays: %zu", st.records().size());
+        CHECK(st.host_bytes() >= tier, "the taken host tier counts in host_bytes: %llu of %llu",
+              (unsigned long long) st.host_bytes(), (unsigned long long) tier);
+        st.wait_io();
+        CHECK(one->fetch == nullptr, "the read was taken over");
+        CHECK(one->tier == conv::Tier::device, "the opening stands in its places: %d", (int) one->tier);
+    }
+    fs::remove_all(d);
+}
+
 }  // namespace
 
 int main() {
@@ -2214,6 +2279,7 @@ int main() {
     kept_point_ram_short(root);
     restart_file_current(root, s, mem);
     direct_root_eviction(root);
+    direct_fetch_counts(root);
 
     fs::remove_all(root);
     std::printf("store_test: %s\n", fails ? "FAIL" : "ok");

@@ -1975,8 +1975,16 @@ uint64_t Store::rest_in_file(Record& r, std::string& err) {
 
 uint64_t Store::host_bytes() const {
     uint64_t n = 0;
-    for (const Record* x : recs_) n += x->tier == Tier::file ? (x->fetch ? x->fetch->bytes : 0) : host_held(*x);
+    for (const Record* x : recs_) n += x->tier == Tier::file ? fetch_held(*x) : host_held(*x);
     return n;
+}
+
+// chat-restore-fix-145 (Nit 2.2): a direct read's places are taken before the read runs - while it runs its
+// host-side places count against the RAM bound, as the staged read's file bytes do; the file's own bytes are
+// not held in RAM meanwhile (the read fills the places, not a copy).
+uint64_t Store::fetch_held(const Record& r) const {
+    if (!r.fetch) return 0;
+    return r.fetch->direct ? host_held(r) : r.fetch->bytes;
 }
 
 // ---- the session folder (session_io.hpp's threads)
@@ -2863,7 +2871,7 @@ void Store::settle() {
         Record* v = nullptr;
         for (Record* r : recs_) {
             if (r->tier == Tier::file) {
-                bytes += r->fetch ? r->fetch->bytes : 0;
+                bytes += fetch_held(*r);
                 continue;
             }
             if (r->leaving) continue;
@@ -2888,7 +2896,7 @@ void Store::settle() {
         uint64_t bytes = 0;
         bool any = false;
         for (Record* r : recs_) {
-            bytes += r->tier == Tier::file ? (r->fetch ? r->fetch->bytes : 0) : host_held(*r);
+            bytes += r->tier == Tier::file ? fetch_held(*r) : host_held(*r);
             any |= r->leaving;
         }
         if (!any || bytes <= limit) break;
