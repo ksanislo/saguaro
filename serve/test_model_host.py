@@ -434,6 +434,43 @@ class HostEngineTest(unittest.TestCase):
         self.assertEqual(run(e, p2, 4), toy_greedy(p2, 4))
         self.assertGreaterEqual(e.last["reused"], len(p) + len(got) - 1)
 
+    def test_a_cut_answer_hands_over_its_logprob_rows(self):
+        # pause-logprobs-145: the tokens a cut leaves the host writing ahead of the consumer come back from
+        # the driver's drain with their blp rows (the drain pairs them the way the loop above does), so a paused
+        # answer keeps every token's entry.  An early cut (3 tokens read) and a late one (50): the spill's rows
+        # are the toy oracle's at each position - one per token, in order, none twice - and the resume continues
+        # the sequence from the kept state.  (The host-logprobs-142 pairing, over the cut path.)
+        for read, p in ((3, list(range(10, 30))), (50, list(range(40, 60)))):
+            with self.subTest(read=read):
+                e = self.engine()
+                g = e.generate(p, 200, {"logprobs": True, "top_logprobs": 3}, threading.Event())
+                consumed = [next(t for t in g if t is not None) for _ in range(read)]
+                time.sleep(0.5)                   # (the host runs to its max_new while the consumer waits: the
+                e.collect_tail()                  #  whole written-ahead tail is in the queue for the drain)
+                g.close()
+                spill = e.take_spill()
+                self.assertIsNotNone(spill)
+                self.assertGreater(len(spill), 0)
+                toks = list(consumed) + list(spill)
+                self.assertTrue(all(isinstance(t, model_host.LpToken) for t in toks))
+                ids = [int(t) for t in toks]
+                self.assertEqual(ids, toy_greedy(p, len(ids)))
+                h = 0
+                for t in p:
+                    h = mix(h, t)
+                for t in toks:
+                    row = [((h >> (v % 48)) & 7) * 0.125 for v in range(256)]
+                    row[(h >> 17) % 256] = 10.0
+                    mx = max(row)
+                    lse = mx + math.log(sum(math.exp(x - mx) for x in row))
+                    self.assertAlmostEqual(t.lp[0], row[int(t)] - lse, places=5)
+                    order = sorted(range(256), key=lambda v: (-row[v], v))[:3]
+                    self.assertEqual([i for i, _ in t.lp[1]], order)
+                    h = mix(h, int(t))
+                p2 = p + ids                      # (the server's resume: prompt + every token written)
+                self.assertEqual([int(t) for t in run(e, p2, 6, {"logprobs": True, "top_logprobs": 3})],
+                                 toy_greedy(p2, 6))
+
     def test_a_read_reports_its_progress(self):
         e = self.engine(chunk=8)
         seen, p = [], [(i * 3) % 200 for i in range(50)]
@@ -1901,6 +1938,148 @@ class HostServerTest(unittest.TestCase):
         self.assertTrue(all(e["top_logprobs"] == [] for e in zero["content"] + (zero.get("reasoning_content") or [])))
         plain, _, _ = ask(False)
         self.assertIsNone(plain)
+
+
+@unittest.skipUnless(TOY and Path(TOY).exists() and HAVE_SERVER,
+                     "MODEL_HOST_TEST_TOY names no built saguaro-model-toy, or this Python has no jinja2")
+class HostPauseLogprobsTest(unittest.TestCase):
+    """pause-logprobs-145 end to end on CPU, over the real Service and the real model host: a low-priority
+    logprobs answer that a normal request pauses keeps every token's entry.  The tokens the host wrote ahead of
+    the cut come back from the driver's drain (serve/model_host.py) with their blp rows, so the answer's entries
+    are one per token, in order, never twice, and usage.completion_tokens matches.  The toy writes every byte, so
+    its 249/250 - the byte tokenizer's <|im_end|> / <|endoftext|>, in the server's stop set - end an answer within
+    ~128 tokens, too short for a reliable pause window; the test clears the server's stop set (setup: the stops
+    are orthogonal to the pause) so the answer runs long enough for the cut to land while the host is still
+    writing.  (The joined entries equal the text on a real tokenizer - the 12-29 measurement; the byte tokenizer
+    renders each high byte apart while the detokenizer combines them, so the toy's joined entries are longer than
+    its text however correct - the count against completion_tokens is the toy's check, the rows' correctness is
+    test_a_cut_answer_hands_over_its_logprob_rows's.)"""
+
+    def setUp(self):
+        from serve.frontend import ChatTemplate
+        from serve.server import PRIORITY_LOW, PRIORITY_NORMAL, Service
+        self.env = {k: os.environ.get(k) for k in ("SAGUARO_PRIORITY_IDLE_S", "SAGUARO_FAIR_SLICE_S")}
+        os.environ["SAGUARO_PRIORITY_IDLE_S"] = "0"     # (the pause races cut and continue at once: no idle grace)
+        os.environ.pop("SAGUARO_FAIR_SLICE_S", None)
+        self.addCleanup(self._restore_env)
+        self.LOW, self.NORMAL = PRIORITY_LOW, PRIORITY_NORMAL
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 1,
+               "tokenizer": "bytes", "model_name": "toy-64", "max_context": 8192,
+               "log": str(self.d / "engine.log")}
+        self.e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.d / "engine.log"))
+        self.addCleanup(self.e.close)
+        self.svc = Service(self.e, model_host.ByteIdTokenizer(),
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="toy-64")
+        self.svc.stop_ids, self.svc.eos_ids, self.svc.stop_texts = set(), set(), []
+        self.svc.loop_guard = False                     # (the toy's random bytes trip the guard's repetition detector)
+        self.first, self.out = threading.Event(), {}
+        orig = self.e.generate
+
+        def watched(ids, max_new, sampling, cancel, **kw):
+            for t in orig(ids, max_new, sampling, cancel, **kw):
+                if t is not None and not self.first.is_set():
+                    self.first.set()
+                yield t
+        self.e.generate = watched
+
+    def _restore_env(self):
+        for k, v in self.env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def ask(self, key, text, max_new, prio, want_lp):
+        ids, thinking, mn = self.svc.prepare([{"role": "user", "content": text}], None,
+                                             {"enable_thinking": False}, max_new)
+        sampling = {"_priority": prio}
+        if want_lp:
+            sampling.update(logprobs=True, top_logprobs=3)
+        text_out, entries, done = "", [], None
+        for kind, val in self.svc.run(ids, thinking, None, mn, sampling, threading.Event()):
+            if kind == "event" and val.kind in ("content", "reasoning"):
+                text_out += val.text or ""
+                entries.extend(val.logprobs or [])      # (the streamed view: each text event carries its tokens')
+            elif kind == "done":
+                done = val
+        self.out[key] = (text_out, entries, done)
+
+    class _Cap:                         # stdout capture the server's threads write to and this thread reads
+        def __init__(self):
+            self.buf, self.lock = [], threading.Lock()
+
+        def write(self, s):
+            with self.lock:
+                self.buf.append(s)
+
+        def flush(self):
+            pass
+
+        def get(self):
+            with self.lock:
+                return "".join(self.buf)
+
+    def _wait_log(self, cap, marker, count=1, timeout=60.0):
+        """Wait until the server log holds `marker` `count` times.  The pause / resume lines are printed by the
+        answering thread, so the cut is watched on the log, not by A's text freezing - a pause can be a few ms."""
+        end = time.time() + timeout
+        while time.time() < end:
+            if cap.get().count(marker) >= count:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def race(self, max_new, second=False):
+        """A low logprobs answer; a normal request at its first token and, with `second`, a second normal once the
+        answer has resumed and is writing again.  Returns (text, entries, completion_tokens, server log)."""
+        self.out = {}
+        cap = self._Cap()
+        with contextlib.redirect_stdout(cap):
+            a = threading.Thread(target=self.ask, args=("A", "the long low one " * 3, max_new, self.LOW, True))
+            a.start()
+            self.assertTrue(self.first.wait(30), "the low answer never wrote a token")
+            b = threading.Thread(target=self.ask, args=("B", "short", 8, self.NORMAL, False))
+            b.start()
+            if second:
+                self.assertTrue(self._wait_log(cap, "a low answer paused at"), "the first pause never came")
+                self.assertTrue(self._wait_log(cap, "the low answer continues"), "the answer never resumed")
+                time.sleep(0.05)                       # (A writes the segment it resumed on: C cuts into it)
+                c = threading.Thread(target=self.ask, args=("C", "second", 8, self.NORMAL, False))
+                c.start()
+            b.join(90)
+            if second:
+                c.join(90)
+            a.join(150)
+        text, entries, done = self.out["A"]
+        return text, entries, (done or {}).get("completion_tokens"), cap.get()
+
+    def assert_entries_kept(self, entries, ct, msg=""):
+        # (the byte detokenizer holds a trailing incomplete UTF-8 sequence: the answer's last few tokens emit no
+        #  text and so carry no entry - the 12-29 control saw 2 of 1200, a partial 4-byte sequence at most 3; the
+        #  pause bug lost hundreds.  One entry per token, in order, none twice, is verified exactly where there is
+        #  no detokenizer: test_a_cut_answer_hands_over_its_logprob_rows.)
+        self.assertLessEqual(ct - len(entries), 3, msg=msg)   # (no entry lost to the cut beyond the held tail)
+        self.assertLessEqual(len(entries), ct, msg=msg)
+
+    def test_an_early_pause_keeps_every_entry(self):
+        text, entries, ct, log = self.race(2000)
+        self.assertIn("a low answer paused at", log)    # (the cut landed while the host was writing ahead)
+        self.assertIn("the low answer continues", log)
+        self.assertEqual(ct, 2000)
+        self.assert_entries_kept(entries, ct)           # (every token's entry survived the cut - the bug lost them)
+        self.assertTrue(text)
+
+    def test_a_second_pause_keeps_every_entry(self):
+        # (the answer is long: the first cut's place varies with when the first normal request reaches the line,
+        #  and the resumed segment must stay long enough for the second one to cut into it)
+        text, entries, ct, log = self.race(6000, second=True)
+        self.assertGreaterEqual(log.count("a low answer paused at"), 2, msg="\n" + log)   # (two cuts, two spills)
+        self.assertGreaterEqual(log.count("the low answer continues"), 2)
+        self.assertEqual(ct, 6000)
+        self.assert_entries_kept(entries, ct)
+        self.assertTrue(text)
 
 
 # ---- NemoChonk TINY on a card (skips unless MODEL_HOST_TEST_BIN, MODEL_HOST_TEST_NC_PACK and MODEL_HOST_TEST_NC_RUN
