@@ -1,243 +1,178 @@
-# REVIEW-RESULT: chat-restore-direct-145 re-review (a saved chat comes back without existing twice in RAM)
+# REVIEW-RESULT: qfn-saves-145 (S1 - the engine's session files out of the host's build)
 
-MERGE-WITH-NITS
+FIX-FIRST
 
-`git diff a13b49abf21a212ceab3eb2979c13bb91e326247..HEAD` (11 files, +1281/-279: the five original commits, the
-prior review `35c892ae1e`, and the fix round `052fc8df65` + `c3c03babf1` + `25271a5598` + the FIX-REPORT
-`02a2930d56`) read against `PLAN-chat-restore-direct-145.md`, `REPORT-chat-restore-direct-145.md` and
-`FIX-REPORT.md`, with every gate re-run here myself, CPU-only and no GPU of any kind. The prior review's two
-FIX-FIRST findings are fixed and verified below, term for term and by re-run; what remains are the two nits the
-fix round left unchanged with their reasons (N4, N5), both disclosed and both classified non-blocking by the
-prior review on facts unchanged since. No new finding of any severity. The verdict is MERGE-WITH-NITS; the card
-runs the manager still owes are listed below, none run here. There is no blocked item (no manager action, no
-missing tool or file, no scope decision), so there is no BLOCKED.md.
+`git diff 2cc156995325fd1aa2b26d6c51ae3f2673994a8b..HEAD` (11 files, +609/-483: step 1 `60196f077c` + the report
+`4621cc626f`) read against PLAN-qfn-saves-145.md and REPORT-qfn-saves-145.md. Step 1 is clean and I re-ran its gates
+here CPU-only with no GPU of any kind. The branch is FIX-FIRST because the plan's required items 2, 3 and 4 are
+missing and the plan's `qfn_store_test` "one new case for each wire cut" is deferred - per the brief, a required
+item missing or deferred is FIX-FIRST whatever the reason. The step-1 work itself has no correctness bug at any
+severity; the findings below are conformance (the unfinished plan), not defects in what was committed.
 
-## The prior review's findings - status of each
+## What step 1 changed, and why it is sound (verified, no finding)
 
-### Finding 1 (was FIX-FIRST, correctness, data loss) - the windowed host tier: FIXED, verified
+- `conversation_memory.cpp` -> header-only. The .cpp's bodies moved verbatim into
+  `engines/qfn/include/saguaro_qfn/core/conversation_memory.hpp` (I compared all 16 moved functions old-vs-new:
+  identical modulo the `detail::` qualification and `inline`). The file-scope anonymous-namespace atomic became one
+  inline variable `detail::g_memory_limit_bytes` (conversation_memory.hpp:73) - one instance program-wide, same
+  semantics as the old single-TU static; the once-warned `static std::atomic<bool> warned` inside
+  `sample_host_memory` is a function-local static in an inline function, still one instance. The new
+  `#include "platform/mac/mac_memory.hpp"` resolves through the engine's `runtime/mem` include root
+  (engines/qfn/CMakeLists.txt:46) exactly as the old .cpp resolved it, and mac_memory.hpp is header-only and inert
+  off-Apple, so every TU that includes the sampler now pulls it safely (the CUDA build compiled
+  qfn_engine.cpp -> conversation_memory.hpp -> mac_memory.hpp green).
+- `conversation_file.hpp:39-43,59-122`: the identity-hash constants (P1..P5, rotl, round1, load64) and the
+  SessionHasher / SessionIdentityBuilder method bodies moved out of conversation_file.cpp's anonymous namespace to
+  `strata::core` scope as inline - verbatim, so the session digest's value is unchanged. No ODR collision: the only
+  other `rotl`/`round1`/`P1..` in the tree are runtime/conv/src/session_log.cpp:31-32, inside
+  `saguaro::conv`'s anonymous namespace - a different namespace, not a redefinition. control_vectors.cpp (the host's
+  session-digest reader) now reads them from the header; it is in the HIP database and compiles rc0 (below).
+- `step_cuda.cpp:149-156`: `window_checkpoint_save/restore` now refuse with `kSeat` like the file's other seats.
+  Verified dead on CUDA/HIP: the seam pair's only callers are conversation_state.cpp:224 and :260, both inside
+  `#if defined(SAGUARO_GPU_METAL)`, so on a CUDA/HIP build no call site reaches CudaStep's overrides; no test
+  exercises them (grep over engines/qfn/src, engines/qfn/tests, models, runtime: none). The strata program calls the
+  free functions directly (generate.cpp:2157/7709-7715/17380/17412), which step 1 does not touch. No behaviour
+  change, no test weakened.
+- `qfn_engine.cpp:67,91-93,276-283`: seven session includes it never called dropped (session_identity,
+  conversation_snapshot, conversation_file, session_save_reclaim, session_dir, checkpoint, read_beat). The CUDA build
+  compiled and linked qfn_engine.cpp into both saguaro_qfn_host and strata with 0 errors - no dangling reference.
+- CMake source lists: `conversation_memory.cpp` removed from SAGUARO_QFN_SRC_ENGINE
+  (qfn_host_sources.cmake) and from the three test targets that compiled it (root CMakeLists.txt:3071
+  relief_fence_test, engines/qfn/CMakeLists.txt:317 conversation_memory_test, :1311 memory_guard_test). No stale
+  reference anywhere (grep over every CMakeLists/*.cmake: only a comment names the deleted file), and the rebuilt
+  libstrata_engine.a carries no conversation_memory member. The test sources themselves are unchanged - the diff adds
+  no assertion and removes none.
+- Old code deleted in the SAME commit that replaces it (conversation_memory.cpp -378 in 60196f077c, bodies moved to
+  the header, no wrapper, no second copy); the old program (strata / qfn/saguaro-qfn) still builds and links.
 
-The review's bug: `take_places` took a windowed part's host tier but never set `views[i].split`, so `fill_piece`
-routed every cell past the window to VRAM, the read failed, and the next ask dropped the record - file and all
-(D-013). The fix (`052fc8df65`) is two lines, and I verified both against the code they must match:
+## Gates I re-ran here (CPU-only, no GPU of any kind)
 
-- `runtime/conv/src/store.cpp:1458`: `r.views[i].split = ns;` right after the `host_reserve` succeeds - the same
-  position `fill_views` sets it (`store.cpp:1323-1324`) and `slide` (`:684`->`:697`) and `move_record_window` do.
-  The condition and the `ns` formula match `fill_views` term for term: `used + max(1, pad_) > vram.cells`
-  (`:1451` vs `:1321`) and `down(state, max(0, used + 1 - vram.cells / 2))` (`:1452` vs `:1322`).
-- `store.cpp:1426`: the host tier's copy now ends at the split - `if (hs) n = std::min(n, v.split - c);` where
-  before it carried the whole rest of the image (`n = e - c`, uncapped) into the host region. With the cap, a
-  windowed part lays out exactly as `fill_views` does (`:1367-1369`): host tier cells [0, split) at offset 0, the
-  VRAM region the tail [split, used) at [0, used - split) - `fill_piece`'s `hs` branch copies [c, min(e, split))
-  and the next iteration routes [split, e) to the VRAM region at `at = c - v.split` (`:1421`), capped by
-  `reg.cells` (`:1427-1428`).
+- CUDA build of the changed targets, nvcc 13.1, arch 75, MAYA_GGML_DIR the pin 3cf03257, tests off, `nice -n 10
+  ninja -j6 saguaro-model strata`, with the changed sources' objects deleted first so they recompile fresh: rc 0.
+  step_cuda.cpp + conversation_file.cpp (strata_engine), qfn_engine.cpp (saguaro_qfn_host AND strata) all rebuilt;
+  qfn/saguaro-qfn and saguaro-model both linked. The only warnings are pre-existing and in code the diff does not
+  change: conversation_file.cpp:1501/1665 `-Wmissing-field-initializers` for `In::keep` (the `In in{...}` lines are
+  unchanged base..HEAD, line numbers merely shifted up by the removed hasher bodies - present at base :1553/:1717),
+  and moe_fused_iq.cu / mmq_nvfp4_w4a8.cu unused-function/redefinition warnings in untouched files. (review-cuda-build.log)
+- HIP `-fsyntax-only` through the one-time configure's 757-entry database (tools/hip_syntax_check.py, rocm-7.1-syntax,
+  ggml pin, gfx1201; the 668-file sweep stopped after configure and left to the integration): the three changed
+  sources' 4 entries (conversation_file.cpp, step_cuda.cpp, qfn_engine.cpp x2) all rc 0, AND every other TU that
+  includes the two changed headers and is compiled in the HIP build - session_identity.cpp, expert_source.cpp,
+  layer.cpp, chunk_plan.cpp, control_vectors.cpp, host_telemetry.cpp, generate.cpp, qfn_resident.cpp x2 - all rc 0
+  (13 entries, 0 fails). The engine .cpp files compile under the host CXX compiler with the HIP-compat environment
+  (SAGUARO_USE_HIP=1, hip_compat cuda_runtime.h shim, gfx1201) - that is what the database records and what the build
+  does for them. `conversation_memory.cpp` is deleted: no HIP part, nothing to check. `mac_memory.hpp` is a
+  comment-only change in a Mac header (every function inert off-__APPLE__): no HIP part. The changed tests are absent
+  from the database (MAYA_BUILD_TESTS=OFF) and have no HIP part. Warnings only: the pre-existing `In::keep` and
+  pinned_ring.hpp:52/59 nodiscard (untouched file). (review-hip-configure.log)
+- `qfn_store_test` (the plan-named module), CPU build, run once: OK. The full Store round-trip - create, ensure,
+  feed, write, checkpoint, restore, park, make_resident, save, a NEW store load_dir, make_resident, every part
+  byte-identical - plus the chat-restore-direct "never twice in RAM" proof (one copy 72831040 B < the chat 78172288 B
+  < the bound 97715360 B) and the older-saves fallback (the 300-token older save came back against the 330 the index
+  knew). (review-qfn-store-test.log)
+- `relief_fence_test` built (CPU): rc 0 - it compiles expert_source.cpp -> conversation_memory.hpp, proving the
+  header-only sampler and the dropped .cpp from its source list work in a test target. `conversation_memory_test`
+  and `memory_guard_test` are gated behind the GPU backend (engines/qfn is only added under a CUDA/HIP/Metal
+  branch, CMakeLists.txt:4295/4316/4329) and memory_guard_test additionally behind CUDA/HIP, so a plain CPU build
+  cannot reach them; their one-line source-list change is verified by inspection plus the relief_fence_test build and
+  the CUDA/HIP gates above. I did not run them (not plan-named).
+- `tools/check_env_ban.py`: rc 1 on the one site `tools/gate/small_ram.py:677` (SAGUARO_IK2_SLOT_DIR), pre-existing
+  and unchanged base..HEAD - not this branch's. The diff adds no env read (its `SAGUARO_*` hits are CMake variable
+  and macro names in comments and report prose). `gen_env_switch_table.py --check` and `gen_settings_doc.py --check`
+  both rc 0 - no settings/env drift. (review-env-ban.log, review-env-switch.log, review-settings-doc.log)
 
-The second half of the bug (the uncapped copy: with the split set but the copy uncapped, the read succeeds with
-the card's window left empty and the model refuses the state) is real in the pre-fix code, and the review's
-"one line plus a windowed test" would not have caught it - the review's own repro checked `make_resident` alone.
-The coder caught it with the new loop test (the FIX-REPORT's account matches the code) and fixed it; the
-windowed test verifies the state through the toy model's own cross-tier hash re-derivation
-(`app/model_host/tests/toy_family.cpp:273-278`), the check that refused the empty window.
+## Findings
 
-The windowed test (`app/model_host/tests/host_loop_test.cpp`, `windowed_direct_case`, both seats, registered in
-`main`): the toy `cells` part is `Tier::both` (`toy_family.cpp:527`) and `window_cells` caps a windowed part's
-VRAM region (`store.cpp:471`, `min(cells, cfg_.window_cells)`), so a 900-token chat under a 256-cell window
-forces a real slide; save, control with the switch off over the same folder (proves the save reads windowed),
-then the switch on: no error, `toy_greedy` tokens, `reused > 0` (the windowed state came back whole), the record
-and its file kept. `host_loop_test` ran green here (rc 0, zero failures).
+### FIX-FIRST - the plan's required items, missing or deferred
 
-The fix is behind the switch: `take_places` is reached only from `fetch` under `cfg_.restore_direct`
-(`store.cpp:1984-1990`) and from `make_resident`'s `restore_direct` branch (`:1860`->`:1870`); `fill_piece` only
-from the two direct-read paths (`:2469`, `:2674`). The off path cannot reach either changed line.
+1. **Plan item 2 - the five session files do not leave saguaro-model's inputs (MISSING, blocked).** The mechanism is
+   built and preserved at `scratch/step2-cmake-session.diff` but not committed; the tree is reverted to the clean
+   step-1 state (REPORT:9-12,38-90). The blocker is real and I traced it: the host's link still needs
+   `conversation_state.o` because `read_run.o` (strata_sched, which the host links via
+   engines/qfn/CMakeLists.txt:1660 -> :1678-1679) carries the inline checkpoint wrappers
+   (src/conv/checkpoint.hpp:227/245/250) that reference `strata::core::conversation_checkpoint_save/restore`,
+   defined in conversation_state.cpp:220/256 and called from read_run.cpp:37-38,61,187,215. `read_run.o` is pulled
+   into the host by models/qfn/qfn_read.cpp:94 (`strata::sched::br_dec_windows()`). **The wire is link-time only -
+   the checkpoint path is dead at host runtime:** the only caller of `strata::sched::read` (which holds the
+   checkpoint calls) is generate.cpp:11364, which the host does not compile. **I also answered the verification the
+   report left open:** `nm -uC` on the built conversation_state.cpp.o shows 73 undefined symbols, all cuda / C++
+   runtime / libc - **zero references to conversation_snapshot / conversation_file / session_dir / session_log** - so
+   once the conversation_state wire is resolved the other four can leave with confidence (matching the failed link's
+   report that only conversation_state's two symbols were undefined). This is coder-fixable, two ways: (a) the
+   largest partial piece the plan asks for - move conversation_snapshot/conversation_file/session_dir/session_log out
+   of the host's inputs and keep conversation_state.o (the host needs it only for read_run's refs); or (b) the full
+   step - sever the read_run wire so all five leave, e.g. move the read-beat statics (br_dec_windows, br_max,
+   adm_multi, br_chunk, br_fast) into their own TU so the host links that without read_run.o's checkpoint machinery.
+   Either way the strata program must keep building and running (it uses the checkpoint machinery through
+   generate.cpp -> sched::read), so the severing must not touch the strata program's path.
 
-### Finding 2 (was FIX-FIRST) - the `older`-saves check against the mechanism: FIXED, verified
+2. **Plan item 1 - "cut each wire" is not fully done (PARTIAL).** Step 1 (60196f077c) cut the conversation_memory,
+   step_cuda-checkpoint-seat, SessionHasher/Builder, qfn_engine-include and test-seat wires, each naming the Store
+   call. The one wire still uncut is the read_run.cpp -> conversation_state.cpp checkpoint wire above (finding 1) -
+   the host still reaches conversation_state through it.
 
-The fix (`c3c03babf1`, `models/qfn/tests/qfn_store_test.cpp`, the direct section beside the checksum case): a
-chat saved twice (300, then 330 - the record marked dirty after the direct mutation, as the loop marks a fed
-turn, and the test asserts the file grew, so the second commit is real), a byte of the newest commit's first new
-chunk flipped at `f1 + 8` (inside the chunk data the commit's table names; the chunk hash covers it, the commit
-record and the slot stand), and the restart with the switch on. The assertions are not vacuous: the index still
-knows 330 (so the slot and record read), the fallback fires (`older` set, `fed` 300 - so the newest's read did
-fail its chunk hash and `read_log`'s second attempt ran, `store.cpp:2538-2543`), its smaller image fills the
-places sized for the newer (G4 whole, `make_resident` OK), and the file stays (it read; it was not refused and
-dropped). The module ran green here: the line "the older save came back - 300 tokens of the 330 the index knew"
-printed, rc 0. No `store.cpp` change - the older mechanism itself was already correct, as the prior review said.
+3. **Plan item 3 - old save files read once and carried over, a test per format (MISSING, not started).** Nothing in
+   the diff addresses `.sessionlog` and the earlier whole-file host saves (REPORT:92-96).
 
-### Nit N3 - the failure text blames the file: FIXED, verified
+4. **Plan item 4 - CPU build + ctest, CUDA build of saguaro-model and the old program, HIP syntax of every changed
+   file, tools/check_env_ban.py, settings docs regenerated (MISSING, not started by the coder).** The coder ran only
+   step 1's CUDA build (REPORT:107-114); no ctest, no settings-doc regeneration. (My re-runs above are review
+   verification, not the coder's completion of the item - the full ctest and the settings-doc regeneration are still
+   owed.)
 
-`25271a5598`: `read_commit` (`store.cpp:2665-2688`) sets an `std::atomic<bool> refused` only when a job's
-`fill_piece` fails - a chunk that read whole and hashed but whose place refused the image - and the refusal says
-"the places of this store refused <path> ..."; a chunk that did not read or did not hash keeps the
-file-is-damaged words (the checksum case - a genuinely damaged file - re-proves that in the green run).
-`read_file`'s direct branch (`:2469-2473`) makes the same distinction, naming the part. `read_file`'s catch-all
-(`:2489`) sets the generic message only when none stands: on the off path `err` is empty at that point (the
-`blobs`/`read_spans` failure paths set none - `read_spans` takes no `err`), so the off path's words are unchanged;
-on the direct path a refusal's own words survive.
+5. **Plan item B - "models/qfn/tests/qfn_store_test, one new case for each wire cut" (MISSING, deferred).** The diff
+   does not touch qfn_store_test.cpp; no new case was added. The step-1 commit message defers them ("the
+   qfn_store_test case for each wire cut ... follow this commit"), and the brief counts a deferred required item as
+   missing. qfn_store_test still passes as-is (I ran it), but the plan's per-wire-cut cases are not there.
 
-### Nit N4 - "one commit per step" (steps 2-4 merged): NOT changed - stays a nit, disclosed
+### Nits (non-blocking, no action required to merge - listed for the record)
 
-Unchanged since the prior review, and the prior review's classification stands on the same facts: the content of
-all three steps is done (`2076758064`), the merge is disclosed with its technical reason (`REPORT:36-41`: a
-half-direct store whose `views` and `parked` disagree is a state no test covers), and the fix round kept one
-commit per fix (`052fc8df65`, `c3c03babf1`, `25271a5598`). Rewriting the branch's history now would change
-nothing of content. A disclosed process deviation, not a missing item.
-
-### Nit N5 - the identity case does not touch the mechanism: NOT changed - stays a nit, disclosed
-
-Unchanged, with the structural reason the FIX-REPORT gives and the prior review accepted ("fair as 'the check
-stands where it stood'"): a file of another layout is not indexed (`load_dir` drops it, D-013 - the case's own
-check), so the direct read never sees it; within one store the full read re-checks identity from the same header
-bytes the index read. The plan's step 4 item - the identity check kept - is done; this nit is about the case's
-depth against the new mechanism, not a missing item.
-
-## What I re-ran here (no card of any kind; every log under `scratch/`)
-
-- **HIP syntax check of the changed files** (`scratch/rereview_hip_check.log`). The one-time configure was run
-  in this worktree by the prior review and stopped the moment its database appeared - `scratch/hip-review/`'s
-  `configure.log` records "Configuring done"/"Generating done" with the 668-file sweep NOT run, and I verified
-  the 758-entry `compile_commands.json`'s own recorded commands carry the required toolchain
-  (`/data/llm/toolchains/rocm-7.1-syntax/llvm/bin/clang++`, `--offload-arch=gfx1201`,
-  `MAYA_GGML_DIR=/data/llm/toolchains/llama.cpp-3cf03257` - also in the cache). The database is a configure
-  product, independent of source content, so I reused it rather than re-configuring and racing the sweep, as the
-  fix round did. Each entry's own recorded command with `-fsyntax-only` in place of its `-c`/`-o`: the three
-  changed sources, four database entries - `runtime/conv/src/store.cpp` (two entries),
-  `runtime/sched/src/host_loop.cpp`, `app/model_host/host_main.cpp` - all **rc 0** for gfx1201. The two changed
-  headers have no entry of their own and are reached through those TUs (`store.hpp` included by all three,
-  `session_io.hpp` by `store.hpp` - verified at the prior review, unchanged since). The changed test programs are
-  absent from the database (`MAYA_BUILD_TESTS=OFF`) - they have no HIP part; `docs/SETTINGS.md` is a doc. The
-  only warning is `store.cpp:1538`'s unused parameter in `points_fit` - verified pre-existing at the base
-  (`git show a13b49abf2:runtime/conv/src/store.cpp` carries it at `:1441`; the diff mentions `points_fit` zero
-  times).
-- **CUDA build of the changed targets** (`scratch/rereview_cuda_build.log`). Cache verified against the brief's
-  flags (`scratch/build-cuda`: nvcc `/usr/local/cuda-13.1/bin/nvcc`, `CMAKE_CUDA_ARCHITECTURES=75`,
-  `MAYA_GGML_DIR` the pin, `MAYA_BUILD_TESTS=OFF`). I deleted the three changed sources' objects first
-  (`store.cpp.o`, `host_loop.cpp.o`, `host_main.cpp.o` under `CMakeFiles/saguaro_host.dir/`), so this is a fresh
-  compile, not a relink: `nice -n 10 ninja -j 6 saguaro_host saguaro-model` - **rc 0**, all three recompiled,
-  `libsaguaro_host.a` and `saguaro-model` linked. The one warning is the same pre-existing `points_fit`. The
-  changed sources live in the `saguaro_host` static lib (`CMakeLists.txt:3933`), linked by `saguaro-model`
-  (`:3961`) - those are the targets the change touches; tests are off in this build. Build only - no GPU binary
-  run.
-- **The ctest set, one module at a time, CPU only** (fresh compiles of the changed sources for all four,
-  `scratch/rereview_test_build.log`, rc 0): `qfn_store_test` **OK** rc 0 - the report's figures reproduce exactly
-  (`one copy 72831040 B, the chat holds 78172288 B, the bound 97715360 B`) and the new older case's line prints
-  (above); `host_loop_test` **rc 0** (its `main` returns 1 on any `CHECK` failure - zero failures: the windowed
-  case and the D-060 case hold); `store_test` **ok**; `store_stress_test` **ok** (4 seeds, 1 fork - the count
-  varies with timing, rc 0 as the report says). Logs: `scratch/rereview_qfn_store_test.log`,
-  `scratch/rereview_host_loop_test.log`, `scratch/rereview_store_test.log`,
-  `scratch/rereview_store_stress_test.log`. The two regression modules re-prove the off path's append/checksum/
-  crash mix over the rewritten `read_commit` bits loop and the final `store.cpp` (the fix round's two lines +
-  N3's words).
-- **The RULES env-switch procedure's checks** (`ref/RULES.md` 12-28): `tools/check_env_ban.py` **rc 1** on its
-  one pre-existing site (`tools/gate/small_ram.py:677`, `SAGUARO_IK2_SLOT_DIR` - the file unchanged base..HEAD
-  and the line present at the base, verified); the new `SAGUARO_RESTORE_DIRECT` read is in `app/`, outside the
-  C++ scan's `src/`/`engines/` scope (`tools/check_env_ban.py:22`), as `SAGUARO_HOST_RECENT_S`'s is -
-  `config/env_reads_allow.txt` carries no `app/` line (0 of 2357, verified). `tools/gen_env_switch_table.py
-  --check` **rc 0** (`serve/env_switches.py` unchanged); `tools/gen_settings_doc.py --check` **rc 0**; the
-  hand-written `docs/SETTINGS.md` row exists beside the other host switches. The two pytest modules the RULES
-  line names (`serve.test_legacy_env_warn`, `tools.test_settings_doc`) are not test modules the plan names, so I
-  did not re-run them (the fix round ran them green; the tool side is what I verified).
-- **No GPU of any kind:** no GPU test binary (all four modules are host-memory), no engine start, no
-  `nvidia-smi`/`rocm-smi` load. The only binaries run are the branch's own CPU test programs and the compile-only
-  gates.
-
-## Correctness, threads and locks, read term for term
-
-- **The off paths are unchanged.** Every new statement sits behind `cfg_.restore_direct` (default false,
-  `store.hpp:117-121`) or a non-null `direct` parameter (default `nullptr` at every old call site) or the
-  `refused` flag (set only inside the direct jobs). The fix round's two lines are in `take_places` and
-  `fill_piece`, reached only under the switch (above). `read_file`'s catch-all guard keeps the off path's exact
-  words (`err` is empty at that point on every off-path failure - verified above). The shared `read_commit`
-  rewrite is behaviour-identical for the staged path - the prior review read it term for term, and
-  `store_test`/`store_stress_test` re-ran green here over the append/checksum/crash mix.
-- **The direct read's concurrency is sound, unchanged by the fix.** The read runs on the store's reader threads
-  (`begin_direct_read`'s lambda, `store.cpp:1467-1480`), writing only into the places `take_places` took; the
-  record's tier stays `file` meanwhile and `service` collects it (`:2270-2313`). `fill_piece` is const and its
-  concurrent calls write disjoint ranges - the windowed cap only narrows what one call copies (host [c, split),
-  then VRAM [split, e)), and the two regions are distinct memory, so the disjointness `fill_views`' layout
-  already has holds. The `thread_local` staging buffer is per thread. No new lock exists, so no nested acquire;
-  the `refused` atomic is write-only until the join. New stderr lines are single `fprintf`s.
-- **The failure paths give the place back and stay consistent.** A failed or mismatched direct read frees the
-  views and returns the record to `Tier::file` with `fetch_err` (`store.cpp:2280-2308`); the next ask drops it
-  (D-013), as the off path does. The `older` fallback keeps the off path's meaning (fed replaced, `older` set,
-  `make_resident` refuses with "only an older save of it reads" - `:1882-1885`), now proven by the new test.
-- **The D-060 read-again is the rule's shape and terminates.** `hold`'s arm (`host_loop.cpp:956-966`) fires only
-  for a row still `Phase::opening` on a file-tier match after the stuck clock (with no other answer running -
-  `runs` returns early at `:932`), clears `busy`/`match`/`rec` and re-asks immediately (`hold.next = 0`); the
-  row then goes through `open` with no match as a new chat (`:758-773`), the old record stays on its file, and
-  the one log line says it. `open`'s `queued` arm (`:766`) holds the row on a `take_places` shortage;
-  `open_with_root`'s (`:1022-1023`) waits on it. Both arms are unreachable with the switch off (`fetch` returns
-  `queued` only in the direct branch, `store.cpp:1988`).
-- **No paths outside the repo, no secrets.** No added line carries an absolute path or a secret (verified by
-  grep over the diff); the tests write under `fs::temp_directory_path()` as the suite has always done.
-- **Generated files:** `serve/qfn_engine.py` and `serve/env_switches.py` are not in the diff; the switch's table
-  is the hand-written `docs/SETTINGS.md` row, and `gen_settings_doc.py --check` / `gen_env_switch_table.py
-  --check` are rc 0.
-- **D-069 clean.** "P40" appears only as the measurement's history (report, test comment
-  `qfn_store_test.cpp:396`); no decision anywhere keys on a card's product name - the switch reads no facts, and
-  the memory figures come from `host_free`/`keep_bytes` as before. No family name in any added production line
-  (verified by grep over the diff: the only family-word hits are the test file's own path and that comment).
+- N1: `engines/qfn/include/saguaro_qfn/core/conversation_memory.hpp` has no trailing newline (the diff's last line
+  is `\ No newline at end of file`). Same shape as the prior branch's disclosed nit N4.
+- N2: step 2 reverted entirely rather than taking the largest partial piece the plan asks for ("do the largest part
+  that deletes code"). Disclosed with reason (budget + the then-unverified conversation_state.o dependency); my
+  finding 1 shows the partial piece (move four, keep conversation_state) is viable, so the coder can take it next.
+- N3: REPORT-/REVIEW-RESULT files are committed into the branch's tree with a named-path `git add`, against
+  ref/RULES.md 12-28 line 14 ("never committed into the branch's tree") - but this is the disclosed standing pattern
+  every prior branch on this line of work used; REVIEW-RESULT.md is tracked and not git-ignored here.
+- N4: `conversation_memory_test` / `memory_guard_test` (two of the three test targets whose source lists the diff
+  changed) are gated behind the GPU backend and were not built in the CPU build; their change is inspection-verified
+  plus the relief_fence_test build and the CUDA/HIP gates. Not a defect - a coverage note.
 
 ## Plan conformance
 
-Every numbered item `PLAN-chat-restore-direct-145.md` requires, each marked done (commit) or its status:
+| PLAN item (PLAN-qfn-saves-145.md) | status |
+|---|---|
+| 1. List what the host still reaches of the engine's session files; cut each wire, naming the Store call | missing (partial: 60196f077c cut the conversation_memory / step_cuda-seat / SessionHasher / qfn_engine-include / test-seat wires; the read_run.cpp -> conversation_state.cpp checkpoint wire remains uncut - finding 2) |
+| 2. Those five files leave saguaro-model's inputs; strata keeps them to S10 | missing (blocked on the read_run wire; mechanism at scratch/step2-cmake-session.diff, tree reverted, not committed - finding 1) |
+| 3. Old save files (.sessionlog and earlier host files) read once and carried over, a test per format | missing (not started - finding 3) |
+| 4. CPU build + ctest, CUDA build of saguaro-model and the old program (arch 75), HIP syntax of every changed file, tools/check_env_ban.py, settings docs regenerated; no GPU | missing (coder ran only step 1's CUDA build; no ctest, no settings-doc regen - finding 4) |
+| A. Each step deletes the old code in the SAME commit; no wrapper, no second copy; the old program still builds and runs | done (step 1: conversation_memory.cpp -378 deleted in 60196f077c, bodies moved verbatim to the header, no second copy; strata / qfn/saguaro-qfn still links) |
+| B. If a step does not fit: say the dependency and do the largest part that deletes code; ALSO qfn_store_test one new case per wire cut | missing (no partial step 2 taken - nit N2; no qfn_store_test cases added - finding 5) |
+| C. One commit per step; REPORT with old lines before/after and card runs owed (G4 save/restart/restore; a 200K chat) | done (step 1 = 60196f077c, one commit; REPORT 4621cc626f carries the before/after via git show and lists the G4 / 200K card runs owed) |
 
-| # | Plan item | Status |
-|---|-----------|--------|
-| 1 | A test that shows it: one copy fits, two do not; save, reopen, `make_resident` | done - `db827d056d`; the off path fails there and the on path comes back (figures reproduced above); the windowed shape now has its own test (`052fc8df65`) |
-| 2 | Pinned in-place host parts read straight into their place, piece by piece (<= 64 MiB staging), on the reader threads; loop thread takes the places (memory first); shortage leaves the record on its file; a failed read gives the place back | done - `2076758064`, and the windowed host tier's split is now set and routed correctly - `052fc8df65`, verified above |
-| 3 | Card parts staged piece by piece too, never a whole part when the room is short | done - `2076758064` (`read_file`'s staging loop `store.cpp:2460-2477`, `read_commit`'s chunk jobs `:2624-2628,2666-2680`) |
-| 4 | Checks kept: the file's identity, checksums, `older` saves, `rollback` below the end, a cancelled request while the read runs, two chats coming back at once | done - identity/checksum/rollback/cancel/two-chats tested and green in `db827d056d`; `older` now exercised against the mechanism with the switch on - `c3c03babf1`, ran green here |
-| 5 | Still no room and no other answer running: the save is a cache (D-060), the chat read again from its prompt, said in one log line | done - `31b49a0e0e` (`host_loop.cpp:956-966`) + its test, green here |
-| 6 | All engines on the host share this: no family name in the code | done - `777b4497f6` (`host_main.cpp:1249-1257`, the generic switch; no family name in any added production line - verified) |
-| 7 | Report: before/after peak RAM from the test, the ctest set, what is left for a card test | done - the figures reproduce exactly (`REPORT:58-63`), the four ctest modules re-ran green here, the card runs are listed (`REPORT:89-96`, `FIX-REPORT:151-163`) |
-| 8 | "One commit per step" (PLAN:3-4) | deviation - steps 2-4 merged into `2076758064`, disclosed with its reason (`REPORT:36-41`); nit N4 above, the content of all three steps is done; the fix round kept one commit per fix |
+The binding conformance rule (REVIEW-BRIEF: a required item missing or deferred is FIX-FIRST whatever the reason) is
+what sets the verdict: items 1 (partial), 2, 3, 4 and B are missing or deferred. No test changed from answered to
+refused/fails and no assertion was weakened (the diff adds no test change at all), so that separate FIX-FIRST trigger
+does not additionally apply.
 
-Nothing is left undone by the coder: the two FIX-FIRST findings are fixed and verified, the two remaining nits
-are disclosed process/depth points the prior review classified non-blocking on facts unchanged since.
+## Card runs owed (the manager's - GPU, none run here)
 
-Rules checked: none touched (`plans/arch-next/SPEC-saguaro.md` absent, verified - the `plans/` directory does not
-exist). Checked instead: `ref/RULES.md`'s 12-28 env-switch procedure (the read sits in `app/`, outside
-`check_env_ban`'s C++ scan of `src/`/`engines/`, as `SAGUARO_HOST_RECENT_S`'s does; `config/env_reads_allow.txt`
-carries no `app/` read; `gen_env_switch_table.py --check` rc 0 with `serve/env_switches.py` unchanged; the
-hand-written `docs/SETTINGS.md` row exists and `gen_settings_doc.py --check` rc 0); the brief's D-069 (no
-decision by a card's product name) - clean above; D-060 (the save is a cache) - implemented by step 5 and
-matching the rule's words. `tools/review_lint.py` run on this file: OK.
+Restated from REPORT:98-105, unrun in this review (no GPU of any kind): G4 - save a conversation, restart, restore it
+whole, on a card, for the Qwen host; a 200K-token chat through the host's save/restore path; and the full HIP sweep
+(668 files) plus any CUDA builds beyond the arch-75 one done here. The host's save/restore is the Store's (proven
+CPU-side by qfn_store_test, which I ran green), but these card runs are the manager's to schedule and nothing here
+substitutes for them.
 
-## The card runs the manager still owes (none run here)
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md 12-28 (the env-switch
+procedure - no new SAGUARO_* read, check_env_ban rc 1 on the one pre-existing site only - and commit hygiene - no
+Co-Authored-By / Claude-Session / Assisted-by trailers on 60196f077c or 4621cc626f) and the brief's D-069 (clean -
+no card-product-name decision in the diff) checked instead.
 
-Restated from `REPORT:89-96` and `FIX-REPORT:151-163`, unrun in this review - no GPU test binary, no engine
-start, no `nvidia-smi` or `rocm-smi` load:
-
-1. **P40**: the same 329,611-token chat after a restart with `SAGUARO_RESTORE_DIRECT=1` - it comes back where it
-   ended with ERR-2 today, and the restore's peak RAM is the places, not places + the whole file. Note (the
-   prior review's, still true): the QFN spec has no `Tier::both` part, so this run does NOT cover the windowed
-   path.
-2. **A windowed family's windowed restore** - what the prior review's Finding 1 broke and `052fc8df65` repairs:
-   a `Tier::both` family (glm/ik2 under `--kv-window`, or `windowed_direct_case`'s shape on a card box) under
-   pressure, where `resolve_window` sets a nonzero window automatically: the chat comes back whole and its save
-   is not lost.
-3. **mortar**: a 1M chat, time to first word not worse than the parked path.
-4. **The full HIP sweep** (the 668-file `tools/hip_syntax_check.py` run) and the full CUDA builds - which
-   integration runs once. The one-time configure's database is in place (`scratch/hip-review/`), verified above.
-5. The switch stays off until those measure it (`host_main.cpp:1253` turns it on only for `1`); the
-   off-until-measured rule still stands.
-
-## Disclosures
-
-- I wrote `REVIEW-RESULT.md` only (it replaces the prior round's review file that sat at the tip; the brief names
-  this file as the only writable one) and committed it named-path. No code, no test, no plan/report/FIX-REPORT
-  file was edited; nothing else committed.
-- `scratch/` holds every log of this run: `rereview_hip_check.log`, `rereview_cuda_build.log`,
-  `rereview_test_build.log`, `rereview_qfn_store_test.log`, `rereview_host_loop_test.log`,
-  `rereview_store_test.log`, `rereview_store_stress_test.log`, `rereview_check_env_ban.log`,
-  `rereview_switch_table.log`, `rereview_settings_doc.log`. The HIP database and the two build directories
-  (`scratch/hip-review/`, `scratch/build-cuda`, `scratch/build`) are the prior runs' configure products,
-  verified and reused - not recreated. `scratch/` is gitignored: all of it stays untracked.
-- Relative paths only; the only absolute paths are the toolchain paths the brief names, as the HIP database's own
-  recorded commands resolve them (the configure's arguments, verified above, not re-typed by any command here
-  except the venv python the brief names). No `cd` out of the worktree, no `git stash`, no `pkill -f`/`pgrep -f`,
-  no sub-agents, no questions asked.
-- Test modules run one at a time, as instructed: the four are the report's ctest set - the plan names the two
-  test files and "the ctest set"; `store_test`/`store_stress_test` are the set's regressions over the rewritten
-  shared `read_commit` path, so I ran them rather than take them on trust. The two pytest modules the RULES
-  12-28 line names are not the plan's and were not re-run (noted above).
-- No GPU of any kind was used at any point.
+Process: REVIEW-RESULT.md is the only file I wrote or committed (named path); no code edited; scratch/ holds every
+log and the two helper scripts (review-cuda-build.log, review-hip-configure.log, review-qfn-store-test.log,
+review-env-ban.log, review-env-switch.log, review-settings-doc.log, scratch/hip_configure_only.py,
+scratch/review-old-conv-memory.cpp); relative paths only; no cd out, no git stash, no pkill -f / pgrep -f; no
+sub-agents; test modules run one at a time (qfn_store_test only); no GPU test binary, no engine, no nvidia-smi /
+rocm-smi load; no Co-Authored-By / Claude-Session / Assisted-by lines; no git add -A; nothing pushed (the manager's
+job).
