@@ -11,7 +11,7 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
-### Saguaro 1.4.4-rc1 (prerelease)
+### Saguaro 1.4.4 (2026-12-30)
 
 Fixes since 1.4.3, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,
 plus Ling-3.2-air on the model host by default on NVIDIA cards, five more models ported to it, and new settings for
@@ -288,6 +288,11 @@ Switches, all off until measured:
 Known limit, saved chats, as in 1.4.3: on a machine with little free RAM, a very long chat may not come back after a restart ("no
 memory for part kv_q8"), because it needs room twice while it is read from its file. On a PC with 32 GB, a chat of
 330K tokens did not come back, one of 199K did. The file stays. A fix is planned for 1.4.5.
+
+Known limit, AMD cards on the model host, as in 1.4.3: a chat that leaves the memory may not give all of its RAM back. In our
+use on a Radeon RX 9070 XT with 96 GB, about 39 GB was held after nine hours of constant work, which leaves less room for
+the saved chats; the answers were not affected. Unloading the model (the Models page, `idle_unload_s`, or a restart) frees it. A
+fix is planned for 1.4.5.
 
 Known limit, NemoChonk: where most of its experts are in RAM (Nano Q2_K on two 16 GB cards), a prompt is read at 14 to
 21 tokens/s, and a second chat may wait minutes for its first words while a long prompt is read. 1.4.3 stopped with an
