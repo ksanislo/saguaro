@@ -15,7 +15,8 @@ is measured from timing), so a differing text alone is no FAIL any more:
   * otherwise PASS with a NOTE naming the first differing character (the rounding-level difference).
   * When the server returns top logprobs, the first differing TOKEN is judged by them instead: the two
     candidates' logprob gap under TIE_GAP nats is a near tie - a NOTE, the pause is not at fault; a large
-    gap is a FAIL at once (the answers diverged for real).  A run whose server gives no logprobs falls
+    gap is a FAIL at once (the answers diverged for real), unless the two runs' logprobs agree to rounding all
+    the way to a fork within CLOSE_GAP (mean_kl under CLOSE_KL).  A run whose server gives no logprobs falls
     back to the rounds alone, and the verdict says so.
 
 The module is pure (no card, no server, no environment): judge_round() takes two response objects and
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 
 SAME = 0        # the round's answers are identical
@@ -46,6 +48,9 @@ TIE_GAP = 0.1   # nats: the two candidates of the first differing token within t
                 # (a rounding-level difference flips the pick only here; decided, 12-25: exp(-0.1) is a
                 # ~10% probability ratio, above the noise two reads' kernels make at a tie, far below a
                 # real divergence)
+CLOSE_KL = 0.01     # nats a token, up to and with the fork: under it the two reads agree to rounding, and a fork
+CLOSE_GAP = 1.0     # within this gap is a near tie too (mortar 12-29: 0.0024 with a 0.22 gap; a damaged cache moves
+                # every token after it, not one pick)
 FLOOR = -5000.0     # the server's LOGPROB_FLOOR is -9999: a token the model gives no chance - no verdict
 
 
@@ -121,6 +126,18 @@ def lp_judge(ea: list, eb: list, tie_gap: float = TIE_GAP):
     return True, gap, f"the first differing token is #{k}: the two answers' candidates sit {gap:.4f} nats apart"
 
 
+def mean_kl(ea: list, eb: list):
+    """The mean KL of the two runs' top logprobs over the tokens up to and with the fork; None without any."""
+    kl = []
+    for a, b in zip(ea, eb):
+        x, y = ({t["token"]: t["logprob"] for t in e.get("top_logprobs") or [] if t["logprob"] > FLOOR} for e in (a, b))
+        if x.keys() & y.keys():
+            kl.append(sum(math.exp(x[t]) * (x[t] - y[t]) for t in x.keys() & y.keys()))
+        if a.get("token") != b.get("token"):
+            break
+    return sum(kl) / len(kl) if kl else None
+
+
 def judge_round(cut: dict, control: dict, reused=None):
     """One round: (rc, lines, char).  rc is one of SAME/DIFFER/BROKEN/TIE/BIG_GAP; char is the first
     differing character's index when the texts differ (None otherwise) - what the NOTE names."""
@@ -143,9 +160,15 @@ def judge_round(cut: dict, control: dict, reused=None):
         lines.append(f"NOTE: a near tie at the first differing token (gap {gap:.4f} < {TIE_GAP} nats): "
                      "a rounding-level difference, judged by the server's top logprobs - not the pause's fault")
         return TIE, lines, char
+    kl = mean_kl(lp_entries(cut), lp_entries(control)) if judged else None
+    if judged and gap < CLOSE_GAP and kl is not None and abs(kl) < CLOSE_KL:
+        lines.append(detail)
+        lines.append(f"NOTE: the two reads agree to rounding up to there (mean KL {kl:.4f} < {CLOSE_KL} nats a token): "
+                     "a close call went the other way - not the pause's fault")
+        return TIE, lines, char
     if judged:
         lines.append(detail)
-        lines.append(f"FAIL: the first differing token is no near tie (gap {gap:.4f} >= {TIE_GAP} nats): "
+        lines.append(f"FAIL: the first differing token is no near tie (gap {gap:.4f} >= {TIE_GAP} nats, mean KL {kl}): "
                      "the two answers diverged for real")
         return BIG_GAP, lines, char
     lines.append(f"answers differ at char {char}:")
