@@ -389,6 +389,11 @@ public:
 
     bool reads_yield() const override { return join_; }
     int reads_together() const override { return join_ ? 4 : 1; }
+    // (PLAN-slow-read-chat-145) the tests' window into a family that declares its smallest good read chunk
+    // (NemoChonk declares 64, nc_model.hpp): the chunk the host takes beside a chat is this when it is under the
+    // by-time chunk, not the host's 512-token beside_least.  0 (the default) declares none - every case before this
+    // plan - so the host's floor binds exactly as it did.
+    int64_t read_chunk_least() const override { return faults().read_chunk_least; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag_ = flag; }
 
     sm::Status decode(const sm::Step& s, sm::StepOut& out) override {

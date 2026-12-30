@@ -172,6 +172,12 @@ struct Faults {
     // sleeps this long before it returns: the read's own measured rate becomes slow enough for the by-time
     // chunk sizing to bite (the tests' window into "about a second of the read's own rate").
     int read_hold_ms = 0;
+    // (PLAN-slow-read-chat-145) the family's smallest good read chunk when the host sizes a read's chunk by TIME
+    // (HostConfig::read_wait_chunk / read_chunk's beside path; Model::read_chunk_least).  0: the family declares
+    // none, so the host's beside_least binds - every case before this plan.  A family that reads very slowly
+    // (NemoChonk's 14-21 tok/s, most experts in RAM) declares a small one so the chunk beside a chat stays a few
+    // seconds instead of the 512-token floor's 25 s; the tests set it to watch the chunk and the chat's pause bound.
+    int read_chunk_least = 0;
 };
 Faults& faults();
 // What a call that never ended leaves of a chat: its fixed parts and the cells from its position on are anything.
