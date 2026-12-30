@@ -502,7 +502,7 @@ positions (`SAGUARO_IK2_PA70_MIN`), the option that needs no new layout; `SAGUAR
 card, and to about 2289 on an NVLink pair with `SAGUARO_IK2_PF_GPU1=1 SAGUARO_IK2_PF_PEER=1` added - their numbers, our T4s not
 measured. They also found that a peer copy issued on the DESTINATION card's stream arrives partly wrong between about 256 KB and
 3 MB on such a pair (on the SOURCE card's stream every size is right), which is why the checks above issue theirs on the source's
-stream. `tools/ik2_check.py` reproduces their speed table and checks the settings' answers; `tests/ik2_p2p_stream.cu` shows which
+stream. `tools/ik2_check.py` reproduces their speed table and checks the settings' answers; `runtime/exec/tests/p2p_stream.cu` shows which
 way a pair of cards' peer copies behave; `tests/ik2_kernels_test.cu` covers the flash kernel's layouts against a double reference.
 
 **Three or more NVIDIA GPUs** (`--gpus N`, N up to 8, Linux): the same split with more cards beside the first. Each of

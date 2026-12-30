@@ -174,7 +174,7 @@ Also in `engines/qfn`:
 Not referenced by any CMakeLists (verified by name): `ds4_copy_cache.cpp`, `ds4_engram_ram.cpp`,
 `ds4_allreduce_dma.cu`, `ds4_ar_latency.cu`, `ds4_attn_mma_test.cu`, `ds4_attn_v7t4_test.cu`,
 `ds4_index_score_tc.cu`, `ds4_router_rows_test.cu`, `ds4_tab_set_buffer_sentinel.cu`, `ds4_topk_order.cu`,
-`dsa_topk_parity.cu`, `hy4_attn_flash_check.cu`, `hy4_attn_tc_check.cu`, `ik2_p2p_stream.cu`,
+`dsa_topk_parity.cu`, `hy4_attn_flash_check.cu`, `hy4_attn_tc_check.cu`, `p2p_stream.cu` (runtime/exec/tests/),
 `iq_gu_bench.cu`, `iq_mv_bench.cu`, `iq_set_bench.cu`, `tp_sync_bench.cu` — GPU kernel tests/benches run by
 hand on card boxes. 1.4 should either fold them into the card-check family (`tools/card_tests/`) or delete
 them; they are invisible to every automated lane today. (`tests/hip/`, `tests/core/`, `tests/platform/`

@@ -1982,8 +1982,10 @@ int main() {
     # (the CPU lane: the shared CPU EXL3 kernels, used as they are; ggml-cpu's dots for a GGUF's experts)
     # (mm3-experts-145 step 1: the shared residency's give-way policy and the experts tier - the engine's Mover
     #  over the nine-piece blobs rides on experts::Residency; the family links both, as nemochonk's does)
+    # (card-copies-145: the card-to-card copies between the GPUs ride runtime/exec's CardCopy - maya_exec_comm)
     target_link_libraries(mm3_engine PUBLIC maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
-                                            ${_maya_gpu_blas_target} saguaro_experts_residency saguaro_experts_tier)
+                                            ${_maya_gpu_blas_target} saguaro_experts_residency saguaro_experts_tier
+                                            maya_exec_comm)
     target_link_libraries(maya-mm3 PRIVATE mm3_engine)
     if(MAYA_ENABLE_HIP)
       # (mm3-experts-145 step 2: the engine's HIP half of backend_cuda.cpp follows maya-ds4's configure-time
@@ -1997,6 +1999,9 @@ int main() {
     # (ds4_iq.cu without the rest of maya-ds4: its dependent launch (src/ds4/ds4_pdl.cuh) and its AMD prompt experts'
     #  MMQ (MAYA_DS4_EXPERT_MMQ) left out - MiniMax's kernels launch as before)
     target_compile_definitions(mm3_engine PRIVATE MAYA_DS4_IQ_ONLY)
+    if(MAYA_ENABLE_CUDA)   # (card-copies-145: the runtime's CUDA device layer - the card-to-card copies' calls)
+      target_compile_definitions(mm3_engine PRIVATE SAGUARO_EXEC_CUDA=1)
+    endif()
     saguaro_host_own_names(mm3 mm3_engine maya-mm3)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs on AMD: ds4_lt.cu, measured)
       set_source_files_properties(src/kernels/lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
@@ -2158,13 +2163,6 @@ int main() {
         target_link_libraries(mm3_kernels_test PRIVATE ${_maya_gpu_runtime_target})
         add_test(NAME mm3_kernels_test COMMAND mm3_kernels_test)
         set_tests_properties(mm3_kernels_test PROPERTIES TIMEOUT 600)
-        # the copies between two GPUs (src/mm3/mm3_link.cuh: peer only where tested, else the driver's, else host
-        # memory) both ways in every mode, against the bytes written (no model; one GPU: skipped)
-        add_executable(mm3_link_test tests/mm3_link_test.cu)
-        target_include_directories(mm3_link_test PRIVATE ${_maya_gpu_include_directories} include src/mm3)
-        target_link_libraries(mm3_link_test PRIVATE ${_maya_gpu_runtime_target})
-        add_test(NAME mm3_link_test COMMAND mm3_link_test)
-        set_tests_properties(mm3_link_test PROPERTIES TIMEOUT 300 LABELS gpu)
       endif()
       if(NOT WIN32)
         # the CPU lane's one-dispatch schedule against its four phases on random EXL3 sub-experts: the same bits
@@ -2293,8 +2291,12 @@ int main() {
     target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/ds4 src/mm3 third_party/ggml
                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}
-                          Threads::Threads maya_spec strata_fmt saguaro_experts_s3fifo)
+                          Threads::Threads maya_spec strata_fmt saguaro_experts_s3fifo maya_exec_comm)
     target_compile_definitions(saguaro-ik2 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+    if(MAYA_ENABLE_CUDA)   # (card-copies-145: the runtime's CUDA device layer - the card-to-card copies' calls;
+                           #  ik2_engine below inherits it and the link for the model host)
+      target_compile_definitions(saguaro-ik2 PRIVATE SAGUARO_EXEC_CUDA=1)
+    endif()
     # (--drafting auto's remembered choice is this build's: maya-ds4's maya_build_id.h, written at every build)
     if(TARGET maya_build_id)
       add_dependencies(saguaro-ik2 maya_build_id)
@@ -3331,6 +3333,20 @@ if(MAYA_BUILD_TESTS)
   add_executable(card_copy_test runtime/exec/tests/card_copy_test.cpp)
   target_link_libraries(card_copy_test PRIVATE maya_exec_comm)
   add_test(NAME card_copy_test COMMAND card_copy_test)
+  if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND (NOT WIN32 OR MAYA_ENABLE_HIP))
+    # the card-to-card copies on two GPUs (runtime/exec's CardCopy - PLAN-card-copies-145; tests/mm3_link_test.cu
+    # moved here when src/mm3/mm3_link.cuh was deleted): the pair's setup and copies both ways in every mode,
+    # against the bytes written (no model; one GPU: skipped) - the card run's gate, the fake device's shapes
+    # pinned by card_copy_test above (runtime/exec/tests/card_copy_device_test.cu)
+    add_executable(card_copy_device_test runtime/exec/tests/card_copy_device_test.cu)
+    target_include_directories(card_copy_device_test PRIVATE ${_maya_gpu_include_directories} include)
+    target_link_libraries(card_copy_device_test PRIVATE maya_exec_comm ${_maya_gpu_runtime_target})
+    if(MAYA_ENABLE_CUDA)
+      target_compile_definitions(card_copy_device_test PRIVATE SAGUARO_EXEC_CUDA=1)
+    endif()
+    add_test(NAME card_copy_device_test COMMAND card_copy_device_test)
+    set_tests_properties(card_copy_device_test PROPERTIES TIMEOUT 300 LABELS gpu)
+  endif()
   # p9-comm-bench: the bench's --fake flow (PLAN-p9-comm-bench; PLAT-3 - multi-GPU designs are N-way and
   # topology-aware): the size table's figures against the engine code they cite, the fake box's pair rule
   # (pairs of cards are the P2P pairs), the row set per pair (impls x ops x sizes), the two verification

@@ -49,7 +49,6 @@
 #include "mm3_kv_host_growth.hpp"
 #include "mm3_kv_relief.hpp"
 #include "mm3_lane_plan.hpp"
-#include "mm3_link.cuh"
 #include "mm3_os.hpp"
 #include "mm3_pool.hpp"
 #include "mm3_sizes.hpp"
@@ -59,6 +58,7 @@
 #include "mm3_vmm.hpp"
 #include "mm3_wscan.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
+#include "saguaro/exec/card_copy.hpp"
 #include "saguaro/experts/host_mem.hpp"
 #include "saguaro/experts/residency.hpp"
 #include "saguaro/mem/backend.hpp"
@@ -3160,26 +3160,28 @@ struct Model::Impl {
                                " MoE layers host-free (every expert in VRAM: the routing stays on the GPU)");
             // a token's and a window's whole forward as a graph (graph_ready): one GPU, every MoE layer host-free
             const char* gv = ::mm3::env("MM3_GRAPH");
-            // (several GPUs: the copies between them - mm3_link.cuh: a peer copy only where the driver offers it, the
-            //  IOMMU translates neither GPU and a test copy arrives intact, else through host memory; every pair a
-            //  tested peer copy: the forward's copies across them plain device copies.  MM3_HOST_STAGE=1: host memory
-            //  for all; MM3_PEER=1: peer copies tried (and tested) where the IOMMU translates too)
+            // (several GPUs: the copies between them - runtime/exec's card copy (exec::CardCopy): a peer copy only
+            //  where the driver offers it, the IOMMU translates neither GPU and a test copy arrives intact, else
+            //  through host memory; every pair a tested peer copy: the forward's copies across them plain device
+            //  copies.  MM3_HOST_STAGE=1: host memory for all; MM3_PEER=1: peer copies tried (and tested) where
+            //  the IOMMU translates too)
             if (D.size() > 1) {
                 const size_t n = D.size();
                 std::vector<int> ids(n);
                 std::vector<char> used(n * n, 1);   // (the hops, the head's rows, the prompt's stages, the draft's taps)
                 std::vector<void*> tb(n);
-                std::vector<cudaStream_t> ss(n);
+                std::vector<saguaro::exec::Stream> ss(n);   // (the members' streams, as the copies' opaque handles)
                 for (size_t i = 0; i < n; ++i) ids[i] = D[i].id, tb[i] = D[i].h, ss[i] = D[i].s, used[i * n + i] = 0;
                 const char* hs = ::mm3::env("MM3_HOST_STAGE");
                 const char* hp = ::mm3::env("MM3_PEER");
                 const char* sm = ::mm3::env("MM3_STAGE_MB");
                 const size_t hb = (size_t) o.chunk * g.dim * 4;
-                if (!links.setup(ids, used, tb, hb, ss, hs && std::atoi(hs) != 0, hp && std::atoi(hp) != 0, hb,
-                                 (size_t) std::max(1, sm ? std::atoi(sm) : 8) << 20, "MM3_HOST_STAGE", err))
+                if (!links.setup(*saguaro::exec::device_api(), ids, used, tb, hb, ss, hs && std::atoi(hs) != 0,
+                                 hp && std::atoi(hp) != 0, hb, (size_t) std::max(1, sm ? std::atoi(sm) : 8) << 20,
+                                 "MM3_HOST_STAGE", err))
                     return false;
-                p2p_all = links.all_peer;
-                info.push_back("hand-offs between GPUs: " + links.say);
+                p2p_all = links.all_peer();
+                info.push_back("hand-offs between GPUs: " + links.say());
             }
             graph_on = (gv == nullptr || std::atoi(gv) != 0) && D.size() == 1 && nhf > 0 && nhf == nmoe &&
                        !o.verbose &&
@@ -4636,14 +4638,14 @@ struct Model::Impl {
         return copy_peer(dst, b, a.h, a, bytes, b.s, err);
     }
     // the copies between the GPUs (load: links.setup): every pair a tested peer copy - a plain device copy, one a graph
-    // can hold; else each pair's own (mm3_link.cuh: a peer or driver copy on s, or through host memory - out on the
-    // source's stream, in on the destination's)
-    gpulink::Links links;
+    // can hold; else each pair's own (runtime/exec's card copy: a peer or driver copy on s, or through host memory -
+    // out on the source's stream, in on the destination's)
+    saguaro::exec::CardCopy links;
     bool p2p_all = false;
     bool copy_peer(void* dst, const Dev& db, const void* src, const Dev& sb, size_t bytes, cudaStream_t s,
                    std::string& err) {
         if (p2p_all) CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s));
-        else if (!links.copy((int) (&sb - D.data()), sb.s, src, (int) (&db - D.data()), db.s, dst, bytes, s, err))
+        else if (!links.copy(sb.id, src, sb.s, db.id, dst, db.s, bytes, s, err))
             return false;
         return true;
     }

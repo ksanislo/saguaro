@@ -1,12 +1,14 @@
-// tests/ik2_p2p_stream.cu - peer copies between two GPUs, issued on the SOURCE card's stream and on the DESTINATION card's.
+// runtime/exec/tests/p2p_stream.cu - peer copies between two GPUs, issued on the SOURCE card's stream and on the
+// DESTINATION card's.
 //
 // Found on 2x RTX 2080 Ti 22 GB with NVLink (driver 615.71, CUDA 13.4): cudaMemcpyPeerAsync issued on the destination
 // card's stream arrives partly wrong for about 256 KB to 3 MB (28-50% of the words at 589,824 bytes; a stream
-// synchronise does not help); issued on the source card's stream every size is right.  src/mm3/mm3_link.cuh's load-time test copies on
-// the destination's stream, so on such a pair it refuses peer copies; saguaro-ik2's SAGUARO_IK2_PF_PEER=1 issues its copies on the
-// source's stream (docs/INKLING2.md).  This program shows which way a PC's pair behaves:
+// synchronise does not help); issued on the source card's stream every size is right.  The shared card copy's
+// (runtime/exec's CardCopy) load-time test copies on the destination's stream, so on such a pair it refuses peer
+// copies; saguaro-ik2's SAGUARO_IK2_PF_PEER=1 issues its copies on the source's stream (docs/INKLING2.md).  This
+// program shows which way a PC's pair behaves:
 //
-//     nvcc -O2 -arch=sm_75 -o ik2_p2p_stream tests/ik2_p2p_stream.cu && ./ik2_p2p_stream [GPU_A GPU_B]
+//     nvcc -O2 -arch=sm_75 -o p2p_stream runtime/exec/tests/p2p_stream.cu && ./p2p_stream [GPU_A GPU_B]
 //
 // Exit 0: the source-stream copies are right at every size, both ways (the destination-stream lines are information).
 // Exit 1: a source-stream copy was wrong (SAGUARO_IK2_PF_PEER=1 would refuse the pair at load, and the engine stays on host
