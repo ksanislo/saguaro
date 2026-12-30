@@ -374,7 +374,7 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   # oldest-on-disk drop, the PLE row cache's shrink (the reader against a synthetic table, CPU and a temp
   # file).  The expert tier's stage-4 relief needs a pinned complement (cudaHostAlloc, a device sync): that
   # half is the manager's card test, not this module.
-  add_executable(host_pressure_test src/core/host_pressure_test.cpp src/ngram/ple_reader.cpp
+  add_executable(host_pressure_test src/core/host_pressure_test.cpp ../../models/qfn/qfn_ple_reader.cpp
                  src/platform/direct_file.cpp)
   target_include_directories(host_pressure_test PRIVATE include)
   target_link_libraries(host_pressure_test PRIVATE Threads::Threads)
@@ -2447,14 +2447,19 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   endif()
 
   # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
-  add_executable(ple_reader_test src/ngram/ple_reader_test.cpp)
+  # (qfn-drafts-145 S6: the reader is models/qfn/qfn_ple_reader.cpp's now and the table itself is models/qfn/
+  #  qfn_ngram.cpp's - step 2 moved both out of strata_kernels, so the tests compile the two moved TUs directly;
+  #  without qfn_ngram.cpp this target lost PleTable/ngram_rows at step 2 and only linked by luck of the archive)
+  add_executable(ple_reader_test src/ngram/ple_reader_test.cpp ../../models/qfn/qfn_ple_reader.cpp
+                 ../../models/qfn/qfn_ngram.cpp)
   target_include_directories(ple_reader_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_reader_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
   # #3602: the same reader under load - several clients, a tiny row cache, one in-flight slot, injected delays, rows on
   # every page phase, late-writer checks, the reader after a failed read. CPU and a temp file only; 77 = no direct reads here.
-  add_executable(ple_reader_stress_test src/ngram/ple_reader_stress_test.cpp)
+  add_executable(ple_reader_stress_test src/ngram/ple_reader_stress_test.cpp ../../models/qfn/qfn_ple_reader.cpp
+                 ../../models/qfn/qfn_ngram.cpp)
   target_include_directories(ple_reader_stress_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_reader_stress_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_stress COMMAND ple_reader_stress_test)

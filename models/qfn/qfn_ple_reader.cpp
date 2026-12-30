@@ -1,4 +1,8 @@
-// src/ngram/ple_reader.cpp - see include/saguaro_qfn/ngram/ple_reader.hpp.
+// models/qfn/qfn_ple_reader.cpp - see include/saguaro_qfn/ngram/ple_reader.hpp.
+// (engines/qfn/src/ngram/ple_reader.cpp until qfn-drafts-145 S6: the PLE reader - the SSD row reads behind every
+// PleTable gather - left strata_kernels for the family seat beside models/qfn/qfn_ngram.cpp, the reader of the
+// family's PLE layer; the header stays engines/qfn's until S10, and the strata target compiles this TU through
+// SAGUARO_QFN_SRC_PROGRAM - one copy, both backends.  A move, not a deletion.)
 #include "saguaro_qfn/ngram/ple_reader.hpp"
 #include "saguaro_qfn/platform/aux_cpus.hpp"
 

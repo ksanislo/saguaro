@@ -94,11 +94,12 @@ set(SAGUARO_QFN_SRC_ENGINE_METAL src/core/step_metal.cpp)
 set(SAGUARO_QFN_SRC_PREFILL_HOST src/prefill/prefill.cpp)
 
 # The direct-file host: on CUDA / HIP it lives in strata_kernels beside the .cu kernels; the Metal host archive
-# compiles it too.  qfn-drafts-145 (S6): ngram.cpp left this list for the family seat (models/qfn/qfn_ngram.cpp,
-# SAGUARO_QFN_SRC_PROGRAM below - the host's PLE layer is the family's; ple.cu still shares the geometry
-# constants through the header), and ple_reader.cpp leaves it at S6's next step (models/qfn/qfn_ple_reader.cpp).
+# compiles it too.  qfn-drafts-145 (S6): ngram.cpp and ple_reader.cpp left this list for the family seat
+# (models/qfn/qfn_ngram.cpp + models/qfn/qfn_ple_reader.cpp, SAGUARO_QFN_SRC_PROGRAM below - the host's PLE layer
+# and its reader are the family's; ple.cu still shares the geometry constants through the header, and the reader
+# keeps strata::platform::DirectFile - the engine's twin of the top tree's, with the worker pinning and the macOS
+# branch, arch14-platform-dup.md's one-copy job is a later platform pass, not this one).
 set(SAGUARO_QFN_SRC_NGRAM
-  src/ngram/ple_reader.cpp
   src/platform/direct_file.cpp)
 
 # P4 item 1's units, one variable each - the strata_spec / _sched / _platform / _model / _mem / _serve libraries on
@@ -157,8 +158,9 @@ set(SAGUARO_QFN_SRC_PROGRAM
   ../../models/qfn/qfn_session_identity.cpp # qfn-probes-145 (S5): the session identity + park preflight, from
                                              #   strata_conv (runtime/conv's Store owns the conversations, S1)
   ../../models/qfn/qfn_ngram.cpp            # qfn-drafts-145 (S6): the PLE n-gram hash + table read, from
-  ../../models/qfn/qfn_draft_glue.cpp       #   strata_kernels / strata_spec (the host's PLE layer and its one
-                                            #   strata::spec call are the family's; the headers stay engines/qfn's)
+  ../../models/qfn/qfn_ple_reader.cpp       #   strata_kernels (the reader is the table's other half);
+  ../../models/qfn/qfn_draft_glue.cpp       #   strata_spec: the host's PLE layer, its reader and its one
+                                            #   strata::spec call are the family's; the headers stay engines/qfn's
   ../../runtime/platform/src/lock.cpp)   # p3-memory-modes (MEM-11): the platform lock library's one source
 
 # The Metal backend's own sources - no CUDA / HIP seat:
