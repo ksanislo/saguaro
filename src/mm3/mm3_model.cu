@@ -51,18 +51,23 @@
 #include "mm3_lane_plan.hpp"
 #include "mm3_link.cuh"
 #include "mm3_os.hpp"
+#include "mm3_pool.hpp"
 #include "mm3_sizes.hpp"
 #include "mm3_state_gate.hpp"
-#include "mm3_take.hpp"
 #include "mm3_tp.hpp"
 #include "mm3_vision.hpp"
 #include "mm3_vmm.hpp"
 #include "mm3_wscan.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
+#include "saguaro/experts/host_mem.hpp"
+#include "saguaro/experts/residency.hpp"
+#include "saguaro/mem/backend.hpp"
 #include "saguaro/program/read_layers.hpp"
+#include "saguaro_qfn/platform/numa.hpp"
 
 namespace mm3 {
 namespace x3 = maya::mm3::exl3;
+namespace ex = saguaro::experts;   // (mm3-experts-145 step 1: the shared residency - the give-way's policy)
 
 #define CK(call)                                                                       \
     do {                                                                               \
@@ -385,96 +390,13 @@ std::string tune_key_of(const std::vector<int>& gpus) {
 }  // namespace
 
 // SAGUARO_MM3_NUMA_POOL=1 (Linux, several NUMA nodes): the pinned pool split by the cards' NUMA nodes - the experts of a
-// card's layers in RAM on that card's node (mbind MPOL_PREFERRED, then registered), so its staging copies do not cross
-// the socket link (DS4_NUMA_STAGE's lesson on this 2 + 2 box).  Placement only: the same values, the same tokens.
-static int numa_nodes_online() {
-#if defined(__linux__)
-    int n = 0;
-    for (int k = 0; k < 64; ++k) {
-        const std::string pth = "/sys/devices/system/node/node" + std::to_string(k);
-        if (std::FILE* f = std::fopen((pth + "/cpulist").c_str(), "r")) {
-            std::fclose(f);
-            ++n;
-        }
-    }
-    return n;
-#else
-    return 1;
-#endif
-}
-static int dev_node(int dev) {
+// card's layers in RAM on that card's node (the shared platform binds the pool there and the backend pins it), so its
+// staging copies do not cross the socket link (DS4_NUMA_STAGE's lesson on this 2 + 2 box).  Placement only: the same
+// values, the same tokens.
+static int dev_node(int dev) {   // (the card's NUMA node - the shared platform's sysfs read; -1: unknown)
     char bus[32] = {};
     if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) return -1;
-    std::string id(bus);
-    for (char& c : id) c = (char) std::tolower((unsigned char) c);
-    std::FILE* f = std::fopen(("/sys/bus/pci/devices/" + id + "/numa_node").c_str(), "r");
-    if (f == nullptr) return -1;
-    int node = -1;
-    if (std::fscanf(f, "%d", &node) != 1) node = -1;
-    std::fclose(f);
-    return node;
-}
-static uint8_t* numa_map(size_t bytes, int node) {
-#if defined(__linux__)
-    void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED) return nullptr;
-    unsigned long mask[4] = {0, 0, 0, 0};
-    mask[node / 64] = 1ul << (node % 64);
-    if (syscall(SYS_mbind, m, bytes, 1 /* MPOL_PREFERRED */, mask, 256, 0) != 0)
-        std::fprintf(stderr, "saguaro mm3: NOTE: mbind to NUMA node %d failed: the pool's pages go where they are touched\n", node);
-    if (cudaHostRegister(m, bytes, cudaHostRegisterPortable) != cudaSuccess) {
-        cudaGetLastError();
-        ::munmap(m, bytes);
-        return nullptr;
-    }
-    return (uint8_t*) m;
-#else
-    (void) bytes, (void) node;
-    return nullptr;
-#endif
-}
-static void numa_unmap(uint8_t* p, size_t bytes) {
-#if defined(__linux__)
-    if (p) ::munmap(p, bytes);
-#else
-    (void) p, (void) bytes;
-#endif
-}
-// The pinned pool as anonymous memory registered with the GPU (cudaHostRegister), not cudaHostAlloc's: on AMD,
-// hipHostMalloc's pages count against TTM's page limit (half the RAM by default), past which the kernel swaps them out -
-// a 69 GB pool on a 91 GB PC swapped in and out at 100-400 MB/s and read a 1K prompt at 3.5 tok/s; registered memory
-// stays out of that accounting (the GLM engine's RAM tier, the same way; not VmPin-pinned on this ROCm either - the
-// win is measured with SAGUARO_MM3_FILE_EVICT keeping the page cache off the pool).  SAGUARO_MM3_POOL_REGISTER=1/0;
-// AMD Linux's default 1, NVIDIA's and Windows HIP's 0 (cudaHostAlloc as before - reg_map is Linux-only).
-static bool pool_register() {
-    static const bool on = [] {
-#if !defined(__linux__)
-        return false;   // (reg_map is Linux-only: the pool stays cudaHostAlloc's, on Windows HIP as before)
-#else
-        const char* v = ::mm3::env("MM3_POOL_REGISTER");
-#if defined(MAYA_USE_HIP)
-        return v == nullptr || std::atoi(v) != 0;
-#else
-        return v != nullptr && std::atoi(v) != 0;
-#endif
-#endif
-    }();
-    return on;
-}
-static uint8_t* reg_map(size_t bytes) {
-#if defined(__linux__)
-    void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED) return nullptr;
-    if (cudaHostRegister(m, bytes, cudaHostRegisterPortable) != cudaSuccess) {
-        cudaGetLastError();
-        ::munmap(m, bytes);
-        return nullptr;
-    }
-    return (uint8_t*) m;
-#else
-    (void) bytes;
-    return nullptr;
-#endif
+    return strata::platform::numa_node_of_pci(bus);
 }
 
 struct Model::Impl {
@@ -759,64 +681,126 @@ struct Model::Impl {
             }
         }
     }
-    // at least `bytes` of d's VRAM freed: the coldest resident experts (the profile's and this run's routings) leave
-    // VRAM - each layer's kept ones moved into the slots below its new end, the region's tail unmapped.  A layer keeps
-    // a quarter of its load's experts; a host-free layer keeps all.  (host_kv: a layer keeps one, and what can be freed
-    // is, also when it is less than `bytes`)
-    bool ctx_take(Dev& d, size_t bytes, std::string& err) {
-        std::vector<ColdExpert> c;
-        std::map<int, TakeLayer> held;
-        for (int li : d.layers) {
-            const Layer& l = L[(size_t) li];
-            if (!l.moe || l.hf || l.resv.base == 0) continue;
-            held[li] = {l.blob, l.resv.mapped, l.res_ids.size(), (size_t) std::max(1, o.host_kv ? 0 : l.res_cap / 4)};
-            for (int e : l.res_ids) c.push_back({prof[(size_t) li * g.n_exp + e], li, e});
+    // (mm3-experts-145 step 1: the expert residency's Mover - the bytes over the nine-piece blobs: upload is the
+    //  take-back's copy into a region's next slot (ctx_give's inner step for one expert), drop the give-way's
+    //  removal (ctx_take's, with its keep floor and the top survivor's bytes into the gone slot); the slot tables'
+    //  mechanics are mm3_pool.hpp's pure functions.  Seeding (the load's place_at_load) only looks at what stands -
+    //  the load filled the regions itself - so the policy's table starts at what is really there.  The bodies are
+    //  below Impl.)
+    struct Mm3Mover final : ex::Mover {
+        explicit Mm3Mover(Impl& m) : m_(m) {}
+        bool upload(int64_t layer, int64_t expert, int card) override;
+        bool drop(int64_t layer, int64_t expert) override;
+        void compute_on_cpu(int64_t layer, int64_t expert) override {}   // (the engine's CPU lane runs them itself)
+        bool seeding_ = false;   // (the load's place_at_load: uploads only look at what stands)
+        bool moved_ = false;     // (a region changed: the graphs die, the caller says)
+        long dropped_ = 0;       // (experts this call's give-way dropped - the log line's count)
+        Impl& m_;
+    };
+
+    // the bytes a card's regions map now (the give-way's actual: the granules' slack is in it)
+    size_t mapped_of(const Dev& d) const {
+        size_t b = 0;
+        for (int li : d.layers) b += L[(size_t) li].resv.mapped;
+        return b;
+    }
+    // the policy's card index of a Dev (-1: the residency is not this engine's)
+    int res_card(const Dev& d) const {
+        if (res_ == nullptr) return -1;
+        for (size_t c = 0; c < res_->facts().cards.size(); ++c)
+            if (res_->facts().cards[c].dev == d.id) return (int) c;
+        return -1;
+    }
+    // (the policy's live counts: one routing - at the same sites prof is counted, so heat = saved + live is the
+    //  profile's plus this run's counts, what pick_cold read)
+    void note_res(int li, int e) {
+        if (res_ == nullptr || li < 0 || (size_t) li >= moe_of.size() || moe_of[(size_t) li] < 0) return;
+        const int32_t ee = e;
+        res_->note_routing(moe_of[(size_t) li], &ee, 1);
+    }
+    // The policy's table from what stands in the regions (the load's look): uploads only see what is already there.
+    void seed_residency() {
+        Mm3Mover seed{*this};
+        seed.seeding_ = true;
+        res_->place_at_load(seed);
+    }
+    // The card's own refills reach the policy before it decides (ctx_give's take-backs, read_end's): the table is
+    // rebuilt from what stands and re-seeded - the usage's live counts carry over.
+    void residency_from_experts() {
+        if (res_ == nullptr) return;
+        res_ = std::make_unique<ex::Residency>(res_->facts(), res_->usage());
+        seed_residency();
+    }
+    // One expert's bytes into its layer's region's next slot, keeping the room the region's tail needs free: the
+    // range grown, the streams idled, the blob copied from the pinned pool or the assembled pieces, the slot taken,
+    // the resident counts moved.  False on any refusal or failure (the range shrinks back, nothing changes);
+    // need_out: the bytes the range grows by (the caller's accounting).  (ctx_give's inner step and the residency
+    // Mover's upload ride on this one copy - mm3-experts-145 step 1, no second copy.)
+    bool region_append(Layer& l, int e, Dev& d, size_t* need_out) {
+        if (!l.moe || l.resv.base == 0 || (int) l.res_ids.size() >= l.res_cap) return false;
+        const size_t at = l.res_ids.size() * l.blob;
+        const size_t need = l.resv.round(at + l.blob) - l.resv.mapped;
+        size_t fr = 0, tot = 0;
+        const size_t floor = o.host_kv ? 0 : std::max(d.el_floor, 2 * el_min) + l.resv.gran * 8;
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < need + floor) return false;
+        std::string why;
+        if (!l.resv.grow(at + l.blob, why)) return false;
+        cudaSetDevice(d.id);
+        cudaDeviceSynchronize();   // (d.pin and the streams idle before the pin is a blob's scratch)
+        const uint8_t* src = pooled(l, e) ? l.host_blob[(size_t) e] : nullptr;
+        std::vector<uint8_t> pg;
+        if (src == nullptr) {
+            uint8_t* dst = d.pin;
+            if (dst == nullptr) {
+                pg.resize(l.blob);
+                dst = pg.data();
+            }
+            assemble(l, e, dst);
+            src = dst;
         }
-        const Take take = pick_cold(std::move(c), held, bytes, o.host_kv,
-                                    [&](int li, size_t b) { return L[(size_t) li].resv.round(b); });
-        const auto& pick = take.pick;
-        const size_t freed = take.freed;
-        if (!take.go) {
-            err = "CUDA" + std::to_string(d.id) + ": no VRAM for the context (" + std::to_string(bytes >> 20) +
-                  " MB wanted, the experts that may leave give " + std::to_string(freed >> 20) + " MB)";
+        if (cudaMemcpy(l.res_base + at, src, l.blob, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            l.resv.shrink(at);
             return false;
         }
-        CK(cudaSetDevice(d.id));
-        CK(cudaDeviceSynchronize());
-        long n = 0;
-        for (auto& kv : pick) {
-            Layer& l = L[(size_t) kv.first];
-            if (kv.second.empty()) continue;
-            const size_t n0 = l.res_ids.size(), n1 = n0 - kv.second.size();
-            std::vector<char> gone((size_t) g.n_exp, 0);
-            for (int e : kv.second) gone[(size_t) e] = 1;
-            std::vector<size_t> holes, movers;
-            for (size_t s = 0; s < n1; ++s)
-                if (gone[(size_t) l.res_ids[s]]) holes.push_back(s);
-            for (size_t s = n1; s < n0; ++s)
-                if (!gone[(size_t) l.res_ids[s]]) movers.push_back(s);
-            for (size_t i = 0; i < holes.size(); ++i) {
-                const int e = l.res_ids[movers[i]];
-                CK(cudaMemcpyAsync(l.res_base + holes[i] * l.blob, l.res_base + movers[i] * l.blob, l.blob,
-                                   cudaMemcpyDeviceToDevice, d.s));
-                l.res_ids[holes[i]] = e;
-                l.res_slot[(size_t) e] = (int) holes[i];
-            }
-            for (int e : kv.second) l.res_slot[(size_t) e] = -1;
-            l.res_ids.resize(n1);
-            n += (long) kv.second.size();
-            st.resident -= (long) kv.second.size();
-            st.vram_gb -= (double) (kv.second.size() * l.blob) / (1u << 30);
+        if (!res_take_slot(l.res_ids, l.res_slot, e, (size_t) l.res_cap)) {
+            l.resv.shrink(at);
+            return false;
         }
-        CK(cudaStreamSynchronize(d.s));
-        for (auto& kv : pick) {
-            Layer& l = L[(size_t) kv.first];
-            l.resv.shrink(l.res_ids.size() * l.blob);
+        ++st.resident;
+        st.vram_gb += (double) l.blob / (1u << 30);
+        if (need_out != nullptr) *need_out = need;
+        return true;
+    }
+    // at least `bytes` of d's VRAM freed: the shared residency's give-way - the coldest resident experts (the heat:
+    // the profile's and this run's routings) leave VRAM through the Mover, each layer's kept ones moved into the
+    // slots below its new end, the region's tail unmapped.  A layer keeps a quarter of its load's experts; a host-free
+    // layer keeps all.  (host_kv: a layer keeps one, and what can be freed is, also when it is less than `bytes`)
+    bool ctx_take(Dev& d, size_t bytes, std::string& err) {
+        if (res_ == nullptr) {
+            err = "CUDA" + std::to_string(d.id) + ": no VRAM for the context (" + std::to_string(bytes >> 20) +
+                  " MB wanted, this engine holds no routed experts)";
+            return false;
         }
-        graphs_clear();
-        el_taken += n;
+        const int card = res_card(d);
+        Mm3Mover mv{*this};
+        size_t actual = 0, before = mapped_of(d);
+        for (;;) {
+            res_->give_up(card, bytes - actual, mv);
+            const size_t after = mapped_of(d);
+            if (after >= before) break;
+            actual += before - after;
+            before = after;
+            if (actual >= bytes || !mv.moved_) break;   // (the granules' slack: ask again while the tails still give)
+        }
+        if (o.host_kv ? actual == 0 : actual < bytes) {
+            err = "CUDA" + std::to_string(d.id) + ": no VRAM for the context (" + std::to_string(bytes >> 20) +
+                  " MB wanted, the experts that may leave give " + std::to_string(actual >> 20) + " MB)";
+            return false;
+        }
+        if (actual > 0) graphs_clear();
         std::fprintf(stderr, "saguaro mm3: elastic context: CUDA%d gave %ld experts' VRAM (%zu MB) to the %s\n",
-                     d.id, n, freed >> 20, o.host_kv ? "conversations" : "index keys");
+                     d.id, mv.dropped_, actual >> 20, o.host_kv ? "conversations" : "index keys");
         return true;
     }
     // (an idle engine) experts back into the regions while VRAM is free past the floor, the most routed first - for at
@@ -884,7 +868,7 @@ struct Model::Impl {
     bool ctx_give(double budget_s, int only = -1, size_t limit = SIZE_MAX, size_t* took = nullptr) {
         if (el_pos <= 0 && !o.host_kv) return false;
         const double t0 = now();
-        bool more = false;
+        bool more = false, any = false;
         for (Dev& d : D)   // (a deep read's gather slots given back first)
             if (d.kgr[0].mapped > 0) {
                 cudaSetDevice(d.id);
@@ -921,42 +905,20 @@ struct Model::Impl {
                 const size_t at = l.res_ids.size() * l.blob;
                 const size_t need = l.resv.round(at + l.blob) - l.resv.mapped;
                 if (took != nullptr && *took + need > limit) break;
-                size_t fr = 0, tot = 0;
-                const size_t floor = o.host_kv ? 0 : std::max(d.el_floor, 2 * el_min) + l.resv.gran * 8;
-                if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < need + floor) break;
-                std::string err;
-                if (!l.resv.grow(at + l.blob, err)) break;
-                if (n == 0) cudaDeviceSynchronize();   // (d.pin and the streams idle)
-                const uint8_t* src = pooled(l, be) ? l.host_blob[(size_t) be] : nullptr;
-                std::vector<uint8_t> pg;
-                if (src == nullptr) {
-                    uint8_t* dst = d.pin;
-                    if (dst == nullptr) {
-                        pg.resize(l.blob);
-                        dst = pg.data();
-                    }
-                    assemble(l, be, dst);
-                    src = dst;
-                }
-                if (cudaMemcpy(l.res_base + at, src, l.blob, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    cudaGetLastError();
-                    l.resv.shrink(at);
-                    break;
-                }
-                l.res_slot[(size_t) be] = (int) l.res_ids.size();
-                l.res_ids.push_back(be);
-                if (took != nullptr) *took += need;
+                size_t got = 0;
+                if (!region_append(l, be, d, &got)) break;   // (the room, the grow, the copy, the table, the counts - the one copy)
+                if (took != nullptr) *took += got;
                 ++n;
-                ++st.resident;
-                st.vram_gb += (double) l.blob / (1u << 30);
             }
             if (n > 0) {
                 graphs_clear();
                 el_given += n;
+                any = true;
                 std::fprintf(stderr, "saguaro mm3: elastic context: CUDA%d took %ld experts back into VRAM\n", d.id, n);
             }
             if (more) break;
         }
+        if (any) residency_from_experts();   // (the card's own refills reach the policy before it decides next)
         return more;
     }
     // ---- the elastic host K/V's steps (mm3_kv_host_growth.hpp's rule): pin positions [from, to) of one slab's
@@ -1193,6 +1155,18 @@ struct Model::Impl {
         return out;
     }
     std::vector<uint32_t> prof;      // routings [layer][expert]: the loaded profile's plus this run's
+    bool prof_loaded = false;        // (the profile file was read: the residency's ranking line says which)
+    // (mm3-experts-145 step 1: the shared residency's table over the load's placement - the moe layers in the
+    //  policy's layer order (moe_of: a real layer's index, -1: not a routed layer), the policy instance, and the
+    //  profile's counts as its saved heat; the give-way (ctx_take) is its coldest-first give_up, and the card's
+    //  own refills (ctx_give) reach it again - residency_from_experts - before it decides next)
+    std::vector<int> moe_lis;        // policy layer -> real layer index
+    std::vector<int> moe_of;         // real layer -> policy layer (-1: not a routed layer)
+    std::unique_ptr<ex::Residency> res_;
+    // (mm3-experts-145 step 2: the runtime's device backend - the elastic ranges (Layer::resv, Context::icv,
+    //  Dev::kgr's) hold a pointer to it and call its virtual-memory family, the shape src/ds4's elastic pool
+    //  rides; seated once at the load, as src/ds4's engine seats make_cuda_backend() at el_open)
+    std::unique_ptr<saguaro::mem::Backend> be;
     std::vector<uint32_t> cpu_seen;  // (MM3_MISS_STATS: the CPU lane's computations [layer][expert] this run)
     // the promotions' scores: an expert not in VRAM, each use (on the CPU lane, or from a slot) adds 1, decayed by
     // kDecay a forward; at kPromote it is copied into the slot whose expert scores least
@@ -1201,8 +1175,9 @@ struct Model::Impl {
     static constexpr float kDecay = 0.95f, kPromote = 1.8f;
     static constexpr int kMaxPending = 4;
     uint8_t* pool = nullptr;         // the pinned pool
-    size_t pool_reg = 0;             // (pool_register(): its bytes, mapped + registered; 0: cudaHostAlloc's)
-    std::vector<std::pair<uint8_t*, size_t>> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node, mapped + registered)
+    std::vector<uint8_t*> node_pools;   // (SAGUARO_MM3_NUMA_POOL: a pool a NUMA node - the shared HostMem's blocks)
+    std::unique_ptr<ex::OsHostMem> hmem;   // (the pools' host memory - host_mem.hpp, the shape the other families'
+                                           //  expert tiers ride: anonymous, bound to a node, pinned through the backend)
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
     cudaEvent_t feed_ev = nullptr;   // (mm3-joined-144 step 1: the taps buffer is the engine's - recorded after each
@@ -1390,17 +1365,9 @@ struct Model::Impl {
         for (auto& kv : ov_events)
             for (cudaEvent_t e : kv.second) cudaEventDestroy(e);
         for (auto& kv : help_ev) cudaEventDestroy(kv.second);
-        if (pool && node_pools.empty()) {
-            if (pool_reg) {
-                cudaHostUnregister(pool);
-                numa_unmap(pool, pool_reg);
-            } else {
-                cudaFreeHost(pool);
-            }
-        }
-        for (auto& np : node_pools) {
-            cudaHostUnregister(np.first);
-            numa_unmap(np.first, np.second);
+        if (hmem) {
+            if (pool && node_pools.empty()) hmem->unmap(pool);
+            for (uint8_t* np : node_pools) hmem->unmap(np);
         }
         if (kvh_elastic) {   // (elastic: unregister every run at its own base, then give the address range back)
             for (const KvSlab& sl : kv_slabs) {
@@ -2250,6 +2217,13 @@ struct Model::Impl {
     bool load(const Options& opt, std::string& err) {
         const double t0 = now();
         o = opt;
+        // (mm3-experts-145 step 2: the elastic ranges' virtual memory rides the runtime's family - one backend
+        //  for the load's ranges, seated here)
+        if (!be) be.reset(saguaro::mem::make_cuda_backend());
+        if (!be) {
+            err = "no device backend for the virtual-memory ranges";
+            return false;
+        }
         o.seqs = std::max(1, std::min(o.seqs, 8));
         turbo_on.assign((size_t) o.seqs, 0);   // PLAN-turbo-live: every conversation starts exact (set_turbo moves it)
         if (o.seqs > 1) {   // (--parallel: one conversation's machinery left out, each with a NOTE)
@@ -2353,7 +2327,9 @@ struct Model::Impl {
             const bool off = o.host_kv || (ev != nullptr && std::atoi(ev) <= 0);
             const int want = ask ? std::atoi(ev) : 32768;
             if (!off) {
-                const size_t gr = vmm::granule(D[0].id), rb = (size_t) g.ix_dim * 2;
+                size_t gr = 0;
+                be->vmm_granularity(D[0].id, &gr);   // (0: no virtual memory API here - the elastic index stays off)
+                const size_t rb = (size_t) g.ix_dim * 2;
                 const int step = gr > 0 && gr % rb == 0 ? (int) (gr / rb) : 0;
                 if (step == 0 || ::mm3::env("MM3_IC_STREAM") || o.tp > 0) {
                     if (ask)
@@ -2538,7 +2514,7 @@ struct Model::Impl {
                     k::kv_carve(kvb, kvrows, o.kv_k, o.kv_v, o.kv_rot ? 3 : 0, c.kc, c.vc, c.kvq);
                     if (el_pos > 0) {
                         const size_t rb = (size_t) g.ix_dim * 2;
-                        if (!c.icv.open(dv, (size_t) o.max_ctx * rb, err) || !c.icv.grow((size_t) el_pos * rb, err))
+                        if (!c.icv.open(*be, dv, (size_t) o.max_ctx * rb, err) || !c.icv.grow((size_t) el_pos * rb, err))
                             return false;
                         c.ic = (uint16_t*) c.icv.ptr();
                         acct[dv][kAKV] += c.icv.mapped;
@@ -2693,7 +2669,7 @@ struct Model::Impl {
                     const size_t rows = (size_t) d.nblk * g.blk * g.n_kv;
                     const size_t by[4] = {rows * 128, rows * 128, rows * 4, rows * 4};
                     for (int a = 0; a < 4; ++a)
-                        if (!d.kgr[a].open(d.id, by[a], err)) return false;
+                        if (!d.kgr[a].open(*be, d.id, by[a], err)) return false;
                     if (!dalloc(d.id, d.kg_map, d.nblk, err) || !dalloc(d.id, d.kg_cnt, 1, err)) return false;
                 }
             st.kv_host_gb = (double) total / (1u << 30);
@@ -2829,6 +2805,7 @@ struct Model::Impl {
                                      : "expert profile " + o.profile + ": not read (missing or another geometry)");
             if (!have_prof) std::fill(prof.begin(), prof.end(), 0u);
         }
+        prof_loaded = have_prof;
         // the routed experts kept in VRAM while the GPU keeps reserve_gb free: by the profile, the most routed of the
         // GPU's layers first; without one round robin over its layers (expert 0 of every layer, then 1, ...)
         for (Dev& d : D) {
@@ -2884,7 +2861,9 @@ struct Model::Impl {
             size_t budget = fr > reserve ? fr - reserve : 0;
             const size_t hdi = (size_t) (&d - D.data());
             const bool counted = o.host_kv && hdi < o.host_slots.size() && o.host_slots[hdi] >= 0;
-            const bool ranged = el_pos > 0 || (counted && vmm::granule(d.id) > 0);   // (regions that can shrink)
+            size_t dgr = 0;
+            be->vmm_granularity(d.id, &dgr);   // (0: this device's driver does not manage virtual memory)
+            const bool ranged = el_pos > 0 || (counted && dgr > 0);   // (regions that can shrink)
             if (o.host_kv) {   // (the host's count, each slot the largest expert's bytes; else all of them)
                 size_t all = 0, big = 0;
                 for (int li : moe_layers) {
@@ -2893,7 +2872,7 @@ struct Model::Impl {
                 }
                 budget = counted ? std::min(all, (size_t) o.host_slots[hdi] * big) : all;
             }
-            if (el_pos > 0) budget -= std::min(budget, moe_layers.size() * vmm::granule(d.id));   // (each range's last granule)
+            if (el_pos > 0) budget -= std::min(budget, moe_layers.size() * dgr);   // (each range's last granule)
             std::vector<int> nres(moe_layers.size(), 0);
             const int cap = o.resident_cap < 0 ? g.n_exp : std::min(o.resident_cap, g.n_exp);
             std::vector<std::vector<int>> chosen(moe_layers.size());
@@ -2933,7 +2912,7 @@ struct Model::Impl {
                 l.res_slot.assign((size_t) g.n_exp, -1);
                 l.res_ids.clear();
                 if (nres[i] > 0 && ranged) {   // (elastic: a range, its tail given away and mapped back)
-                    if (!l.resv.open(d.id, (size_t) nres[i] * l.blob, err) || !l.resv.grow((size_t) nres[i] * l.blob, err))
+                    if (!l.resv.open(*be, d.id, (size_t) nres[i] * l.blob, err) || !l.resv.grow((size_t) nres[i] * l.blob, err))
                         return false;
                     l.res_base = l.resv.ptr();
                     l.res_cap = nres[i];
@@ -3050,34 +3029,43 @@ struct Model::Impl {
                 want += b;
             }
             CK(cudaSetDevice(D[0].id));
+            // (the pools' bytes through the shared HostMem (mm3-experts-145 step 3): anonymous, bound to a node when
+            //  one is named, pinned whole through the backend - a pin the backend refuses fails the pool, as the old
+            //  registration did.  Nothing is noted in a ledger: the pools were never in one, and the old program has none)
+            hmem = std::make_unique<ex::OsHostMem>(be.get(), nullptr, [] {
+                const double a = os::ram_avail();
+                return a > 0 ? (uint64_t) a : ~uint64_t{0};
+            });
+            auto alloc_pool = [&](size_t bytes, int node) -> uint8_t* {
+                uint8_t* p = hmem->map(bytes, node, saguaro::mem::Owner::experts);
+                if (p != nullptr && !hmem->pin(p, bytes)) {
+                    hmem->unmap(p);
+                    return nullptr;
+                }
+                return p;
+            };
             // (SAGUARO_MM3_NUMA_POOL=1: one pool a node - the first nw candidates by their layer's card's node)
             std::map<int, size_t> by_node;
             const char* nv = ::mm3::env("MM3_NUMA_POOL");
-            if (nv != nullptr && std::atoi(nv) != 0 && numa_nodes_online() > 1 && want > 0) {
+            if (nv != nullptr && std::atoi(nv) != 0 && strata::platform::numa_node_count() > 1 && want > 0) {
                 for (size_t i = 0; i < nw; ++i) {
                     const Layer& l = L[(size_t) cand[i].li];
                     by_node[dev_node(D[(size_t) l.dev].id)] += l.blob;
                 }
                 if (by_node.count(-1)) by_node.clear();   // (a card's node unknown: the one pool)
                 for (auto& kv : by_node) {
-                    uint8_t* m = numa_map(kv.second, kv.first);
+                    uint8_t* m = alloc_pool(kv.second, kv.first);
                     if (m == nullptr) {
-                        for (auto& np : node_pools) {
-                            cudaHostUnregister(np.first);
-                            numa_unmap(np.first, np.second);
-                        }
+                        for (uint8_t* np : node_pools) hmem->unmap(np);
                         node_pools.clear();
                         by_node.clear();
                         break;
                     }
-                    node_pools.push_back({m, kv.second});
+                    node_pools.push_back(m);
                 }
             }
-            if (!node_pools.empty()) pool = node_pools[0].first;   // (the pool is there: its experts below, by node)
-            while (want > 0 && node_pools.empty() &&
-                   (pool_register() ? (pool = reg_map(want)) == nullptr
-                                    : cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess)) {
-                pool = nullptr;
+            if (!node_pools.empty()) pool = node_pools[0];   // (the pool is there: its experts below, by node)
+            while (want > 0 && node_pools.empty() && (pool = alloc_pool(want, -1)) == nullptr) {
                 cudaGetLastError();
                 const size_t next = want / 4 * 3;
                 if (next < total / 8) {
@@ -3086,7 +3074,6 @@ struct Model::Impl {
                 }
                 while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].li].blob;
             }
-            if (pool != nullptr && node_pools.empty() && pool_register()) pool_reg = want;
             if (want == 0 || pool == nullptr) {
                 pool = nullptr;
                 if (total > 0)
@@ -3099,7 +3086,7 @@ struct Model::Impl {
                 std::map<int, std::pair<uint8_t*, size_t>> at;   // (node pools: each node's base and offset)
                 {
                     size_t k = 0;
-                    for (auto& kv : by_node) at[kv.first] = {node_pools[k++].first, 0};
+                    for (auto& kv : by_node) at[kv.first] = {node_pools[k++], 0};
                 }
                 for (Layer& l : L)
                     if (l.moe) l.host_blob.assign((size_t) g.n_exp, nullptr);
@@ -3284,6 +3271,52 @@ struct Model::Impl {
         // afterwards is the difference the re-printed VRAM lines show as a smaller pool
         el_load.assign(L.size(), 0);
         for (size_t li = 0; li < L.size(); ++li) el_load[li] = L[(size_t) li].resv.mapped;
+        // (mm3-experts-145 step 1: the shared residency's table over what the load placed - the moe layers in the
+        //  policy's order, the regions' slots as the cards' offers, the profile's counts as the saved heat.  From
+        //  here the give-way (ctx_take) is the policy's coldest-first give_up over a Mover on the nine-piece blobs,
+        //  and the card's own refills (ctx_give) reach the policy again - residency_from_experts - before it
+        //  decides next.  No RAM tier of the policy's: the pinned pool feeds the uploads, the files the rest.)
+        moe_of.assign(L.size(), -1);
+        moe_lis.clear();
+        for (size_t li = 0; li < L.size(); ++li)
+            if (L[li].moe) {
+                moe_of[li] = (int) moe_lis.size();
+                moe_lis.push_back((int) li);
+            }
+        if (!moe_lis.empty()) {
+            ex::Facts f;
+            f.geo.n_layers = (int64_t) moe_lis.size();
+            f.geo.n_expert = g.n_exp;
+            f.geo.layer_bytes.assign(moe_lis.size(), 0);
+            f.layer_card.assign(moe_lis.size(), -1);
+            for (size_t i = 0; i < moe_lis.size(); ++i) f.geo.layer_bytes[i] = L[moe_lis[i]].blob;
+            for (size_t di = 0; di < D.size(); ++di) {
+                ex::CardOffer co;
+                co.dev = D[di].id;
+                for (int li : D[di].layers) {
+                    const Layer& l = L[li];
+                    if (!l.moe) continue;
+                    f.layer_card[moe_of[li]] = (int) di;
+                    for (int s = 0; s < l.res_cap; ++s) co.slot_bytes.push_back(l.blob);
+                }
+                f.cards.push_back(std::move(co));
+            }
+            f.ram_budget = 0;
+            ex::Usage u;
+            u.n_layers = (int64_t) moe_lis.size();
+            u.n_expert = g.n_exp;
+            u.saved.assign(moe_lis.size() * g.n_exp, 0.0);
+            for (size_t i = 0; i < moe_lis.size(); ++i)
+                for (int e = 0; e < g.n_exp; ++e) u.saved[i * g.n_exp + e] = (double) prof[moe_lis[i] * g.n_exp + e];
+            res_ = std::make_unique<ex::Residency>(f, std::move(u));
+            seed_residency();
+            size_t slots = 0;
+            for (const auto& co : f.cards) slots += co.slots();
+            std::fprintf(stderr,
+                         "saguaro mm3: the shared residency - the pool's %zu slots on %zu cards ranked by %s; "
+                         "the give-way rides on it\n",
+                         slots, D.size(), prof_loaded ? "the profile's counts" : "the load's order");
+        }
         // the load's work on the legacy stream (cudaMemset of the KV rings' tags, the copies) done before the first
         // forward's on the non-blocking streams: nothing else orders the two (Windows + AMD submit queued work only when
         // the host waits - a pending memset there read as done)
@@ -3620,6 +3653,7 @@ struct Model::Impl {
                 const float wt = rw[t * g.k_exp + i] * g.scale;
                 if (wt < 0.0f) continue;   // (PLAN-turbo-live: the turbo_drop marker - no weight, no plan, no count)
                 ++prof[li * g.n_exp + x];
+                note_res((int) li, x);
                 const int tsk = turbo_row(turbo_seq(t, T)) >> 4;
                 if ((tsk == 2 || (tsk == 1 && !pooled(l, x))) && on_cpu(l, d, x))
                     continue;   // (PLAN-turbo-live: turbo_skip - routed and counted, but its tier leaves it un-served)
@@ -3991,7 +4025,10 @@ struct Model::Impl {
         // real zero-weight pick, no Turbo asked for, keeps today's path).  0: no branch opens, today's bits.
         const int tskip = turbo_row(bound) >> 4;
         for (int i = 0; i < g.k_exp; ++i)
-            if (w[i] >= 0.0f) ++prof[li * g.n_exp + top[i]];   // (a dropped pick is not a routing: not counted)
+            if (w[i] >= 0.0f) {
+                ++prof[li * g.n_exp + top[i]];   // (a dropped pick is not a routing: not counted)
+                note_res((int) li, top[i]);
+            }
         st.profiled += g.k_exp;
         std::vector<char> busy((size_t) d.n_slots, 0);
         unsigned long long* ph = d.plan_h;
@@ -4472,7 +4509,10 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(d.s));
         const std::vector<int> top(d.top_h, d.top_h + (size_t) T * g.k_exp);
         if (!routes_ok(top.data(), (int) top.size(), (size_t) li, err, &l, &d, T)) return false;
-        for (int e : top) ++prof[(size_t) li * g.n_exp + e];
+        for (int e : top) {
+            ++prof[(size_t) li * g.n_exp + e];
+            note_res((int) li, e);
+        }
         st.profiled += (long) top.size();
         pmark(d, kPSync);
         if (!experts(l, d, T, top, err)) return false;
@@ -4987,6 +5027,59 @@ struct Model::Impl {
         return true;
     }
 };
+
+// Model::Impl::Mm3Mover (mm3-experts-145 step 1): see the declaration in Impl - upload is ctx_give's inner step for
+// one expert (the take-back's copy into the region's next slot), drop ctx_take's removal for one (the give-way's,
+// with its keep floor and the top survivor's bytes into the gone slot).
+bool Model::Impl::Mm3Mover::upload(int64_t layer, int64_t expert, int card) {
+    if (layer < 0 || layer >= (int64_t) m_.moe_lis.size() || expert < 0 || expert >= m_.g.n_exp) return false;
+    const int li = m_.moe_lis[(size_t) layer];
+    const int e = (int) expert;
+    Layer& l = m_.L[(size_t) li];
+    if (card == ex::kRamTier) return false;   // (mm3 has no policy RAM tier: the pinned pool feeds the uploads)
+    if (l.res_slot[(size_t) e] >= 0) return true;   // (already stands: the seeding's look, or a re-upload that found it home)
+    if (seeding_) return false;
+    if (card < 0 || card >= (int) m_.D.size() || card != l.dev) return false;   // (the layer's own card)
+    Dev& d = m_.D[(size_t) card];
+    if (!m_.region_append(l, e, d, nullptr)) return false;   // (the one copy: room, grow, blob, table, counts)
+    ++m_.el_given;
+    moved_ = true;
+    std::fprintf(stderr, "saguaro mm3: elastic context: CUDA%d took expert %d back into VRAM (%.0f MB): %d of %d\n",
+                 d.id, e, (double) l.blob / 1048576.0, (int) l.res_ids.size(), l.res_cap);
+    return true;
+}
+
+bool Model::Impl::Mm3Mover::drop(int64_t layer, int64_t expert) {
+    if (layer < 0 || layer >= (int64_t) m_.moe_lis.size() || expert < 0 || expert >= m_.g.n_exp) return false;
+    const int li = m_.moe_lis[(size_t) layer];
+    const int e = (int) expert;
+    Layer& l = m_.L[(size_t) li];
+    if (!l.moe || l.hf || l.resv.base == 0) return false;   // (host-free and non-elastic layers keep what they hold)
+    const size_t keep = (size_t) std::max(1, m_.o.host_kv ? 0 : l.res_cap / 4);
+    if (e < 0 || l.res_slot[(size_t) e] < 0 || l.res_ids.size() <= keep) return false;
+    Dev& d = m_.D[(size_t) l.dev];
+    cudaSetDevice(d.id);
+    cudaDeviceSynchronize();   // (the streams idle: ctx_take's rule before the region moves)
+    const int s = l.res_slot[(size_t) e], top = (int) l.res_ids.size() - 1;
+    if (s != top)   // (the top survivor's bytes take the gone slot's - the region stays contiguous)
+        if (cudaMemcpyAsync(l.res_base + (size_t) s * l.blob, l.res_base + (size_t) top * l.blob, l.blob,
+                            cudaMemcpyDeviceToDevice, d.s) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+    }
+    res_drop_slot(l.res_ids, l.res_slot, e, keep);   // (the tables: the checks above let it through)
+    if (cudaStreamSynchronize(d.s) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    l.resv.shrink(l.res_ids.size() * l.blob);
+    --m_.st.resident;
+    m_.st.vram_gb -= (double) l.blob / (1u << 30);
+    ++m_.el_taken;
+    ++dropped_;
+    moved_ = true;
+    return true;
+}
 
 Model::Model() : p(new Impl) {}
 Model::~Model() {

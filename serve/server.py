@@ -4025,6 +4025,7 @@ DELETED_ENV_NAMES = {
     "SAGUARO_OWNER_ATTEST_KEY": "nothing reads it; no launch-attestation key env surface exists",
     "SAGUARO_REPLICA_START": "nothing reads it; the config's \"replicas\" engines start together",
     "SAGUARO_REPLY_REUSE": "nothing reads it; no reply-reuse env surface exists",
+    "SAGUARO_MM3_POOL_REGISTER": "always on: MiniMax's pinned pool is registered memory on every card",
     "SAGUARO_SM75_Q8G_ROWS": "pinned to 2, the Turing Q8G kernel's rows per warp",
     "SAGUARO_TELEMETRY_KEY": "nothing reads it; this server reads no \"telemetry_read_key\" either (SETTINGS.md)",
 }

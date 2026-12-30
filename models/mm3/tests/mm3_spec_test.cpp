@@ -4,7 +4,10 @@
 #include "mm3/mm3_runtime.hpp"
 #include "mm3/mm3_spec.hpp"
 
-#include "mm3_take.hpp"
+#include "mm3_model.hpp"   // (HostKv and host_kv_fault - the checks of a caller's caches, Model::set_host_kv asks first)
+#include "mm3_pool.hpp"    // (the resident region's slot tables - the give-way's and the take-back's mechanics)
+
+#include "saguaro/experts/residency.hpp"
 
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
@@ -381,26 +384,84 @@ static void test_store(const std::string& pack) {
     CHECK(store.park(*rec, err) && store.make_resident(*rec, err) && call(1601, 50, 4));
 }
 
-// The experts a card gives up: layer 0's are 3 MB, layer 1's 5 MB, regions in 2 MB granules, 4 held each, one stays.
+// (mm3-experts-145 step 1) The give-way and the take-back ride on the shared residency: a fake card's regions as the
+// engine's (res_ids / res_slot, the keep floor, the load's cap), the policy's coldest-first give_up through the
+// engine's slot mechanics (mm3_pool.hpp), and the take-back's hottest-first order over the given pairs.
+namespace {
+struct FakeRegion {   // one layer's resident region: the engine's tables, the blob, the floor, the load's cap
+    std::vector<int> res_ids, res_slot;
+    size_t blob = 0, keep = 1;
+    size_t cap = 0;
+};
+class FakeMover final : public saguaro::experts::Mover {
+public:
+    explicit FakeMover(std::vector<FakeRegion>& rs) : r_(rs) {}
+    bool upload(int64_t layer, int64_t expert, int) override {
+        FakeRegion& r = r_[(size_t) layer];
+        if (r.res_slot[(size_t) expert] >= 0) return true;   // (already stands: the seeding's look)
+        return ::mm3::res_take_slot(r.res_ids, r.res_slot, (int) expert, r.cap);
+    }
+    bool drop(int64_t layer, int64_t expert) override {
+        FakeRegion& r = r_[(size_t) layer];
+        return ::mm3::res_drop_slot(r.res_ids, r.res_slot, (int) expert, r.keep);
+    }
+    void compute_on_cpu(int64_t, int64_t) override {}
+    std::vector<FakeRegion>& r_;
+};
+}  // namespace
+
 static void test_take() {
+    namespace ex = saguaro::experts;
     constexpr size_t MB = 1u << 20;
-    auto up2 = [](int, size_t b) { return (b + 2 * MB - 1) / (2 * MB) * (2 * MB); };
-    const std::map<int, ::mm3::TakeLayer> held = {{0, {3 * MB, 12 * MB, 4, 1}}, {1, {5 * MB, 20 * MB, 4, 1}}};
-    std::vector<::mm3::ColdExpert> c;
-    for (int e = 0; e < 4; ++e) c.push_back({(uint32_t) (10 + e), 0, e}), c.push_back({(uint32_t) (20 + e), 1, e});
-    // more than may leave (3 x 5 MB + 3 x 3 MB, less the granules): all that may, not nothing
-    const ::mm3::Take all = ::mm3::pick_cold(c, held, 40 * MB, true, up2);
-    CHECK(all.go && all.freed == 8 * MB + 14 * MB && all.pick.at(0).size() == 3 && all.pick.at(1).size() == 3);
-    CHECK(!::mm3::pick_cold(c, held, 40 * MB, false, up2).go);   // (saguaro-mm3: all of it or none)
-    // enough: the coldest alone
-    const ::mm3::Take some = ::mm3::pick_cold(c, held, 6 * MB, true, up2);
-    CHECK(some.freed == 6 * MB && some.pick.at(0) == (std::vector<int>{0, 1}) && some.pick.count(1) == 0);
-    // an expert whose leaving frees no granule stays
-    const std::map<int, ::mm3::TakeLayer> thin = {{0, {MB / 2, 2 * MB, 4, 1}}};
-    const ::mm3::Take none = ::mm3::pick_cold({{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}, thin, MB, true, up2);
-    CHECK(!none.go && none.freed == 0 && none.pick.at(0).empty());
-    // (saguaro-mm3 trims nothing)
-    CHECK(::mm3::pick_cold({{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}, thin, MB, false, up2).pick.at(0).size() == 3);
+    // two layers of four experts: 3 MB and 5 MB a blob, four slots each (the load's cap), one kept (the floor)
+    std::vector<FakeRegion> regions(2);
+    regions[0].blob = 3 * MB;
+    regions[1].blob = 5 * MB;
+    for (auto& r : regions) {
+        r.cap = 4;
+        r.keep = 1;
+        r.res_slot.assign(4, -1);
+    }
+    for (int e = 0; e < 4; ++e) {   // (the load's placement: every expert stands)
+        CHECK(::mm3::res_take_slot(regions[0].res_ids, regions[0].res_slot, e, 4));
+        CHECK(::mm3::res_take_slot(regions[1].res_ids, regions[1].res_slot, e, 4));
+    }
+    CHECK(!::mm3::res_take_slot(regions[0].res_ids, regions[0].res_slot, 0, 4));   // (already stands)
+    CHECK(!::mm3::res_take_slot(regions[0].res_ids, regions[0].res_slot, 9, 4));   // (outside the layer)
+    ex::Facts f;
+    f.geo.n_layers = 2;
+    f.geo.n_expert = 4;
+    f.geo.layer_bytes = {3 * MB, 5 * MB};
+    f.layer_card = {0, 0};
+    ex::CardOffer co;
+    co.dev = 0;
+    for (int i = 0; i < 4; ++i) co.slot_bytes.push_back(3 * MB);
+    for (int i = 0; i < 4; ++i) co.slot_bytes.push_back(5 * MB);
+    f.cards.push_back(std::move(co));
+    ex::Usage u;
+    u.n_layers = 2;
+    u.n_expert = 4;
+    u.saved = {10, 11, 12, 13, 20, 21, 22, 23};   // (the profile's counts: the coldest is layer 0's expert 0)
+    ex::Residency res(f, u);
+    FakeMover mv(regions);
+    res.place_at_load(mv);   // (the load's look: everything that stands is Vram)
+    CHECK(res.tier(0, 0) == ex::Tier::Vram && res.tier(1, 3) == ex::Tier::Vram);
+    // more than may leave (the floor: three a layer): all that may, coldest first, and the answer says how much
+    const ex::GiveResult all = res.give_up(0, 40 * MB, mv);
+    CHECK(!all.complete() && all.freed == 24 * MB && all.given.size() == 6);
+    CHECK(all.given.front() == std::make_pair((int32_t) 0, (int32_t) 0));   // (the coldest: layer 0's expert 0)
+    CHECK(all.given.back() == std::make_pair((int32_t) 1, (int32_t) 2));    // (layer 1's expert 2 - expert 3 kept)
+    CHECK(regions[0].res_ids.size() == 1 && regions[0].res_ids[0] == 3);    // (the kept one, the table contiguous)
+    CHECK(regions[1].res_ids.size() == 1 && regions[1].res_ids[0] == 3);
+    for (const auto& r : regions)
+        for (size_t s = 0; s < r.res_ids.size(); ++s) CHECK(r.res_slot[(size_t) r.res_ids[s]] == (int) s);
+    // the take-back refills hottest-first over the given pairs, while they fit `want`
+    CHECK(res.take_back(0, 10 * MB, mv) == 10 * MB);   // (layer 1's two hottest: 5 + 5 MB)
+    CHECK(regions[1].res_ids.size() == 3 && res.tier(1, 2) == ex::Tier::Vram && res.tier(1, 0) == ex::Tier::File);
+    CHECK(res.take_back_order(0).size() == 4);         // (the four that may still come back)
+    CHECK(res.take_back(0, 40 * MB, mv) == 14 * MB);   // (the rest: 5 + 3 + 3 + 3 MB)
+    CHECK(regions[0].res_ids.size() == 4 && regions[1].res_ids.size() == 4);
+    CHECK(res.take_back_order(0).empty());
 }
 
 // A bad layer behind good ones is found before any layer is written (Model::set_host_kv asks this first).
