@@ -72,4 +72,158 @@ and the one additive family virtual the rounding needs (vmm_granularity_recommen
 refusing like the rest of the family). Its tests run over gpu::fake the conv_arena_test way (CudaBackend
 over the fake's compat shim, a FlakyBackend for the refusal paths).
 
-(Sketch of the steps that follow; the results land in the final sections below.)
+## Step 2 - what lacks goes into runtime/mem once (commit c1046c210c)
+
+`saguaro::mem::VmmRange` (runtime/mem/include/saguaro/mem/vmm_range.hpp, 192 lines, + runtime/mem/src/vmm_range.cpp,
+210 lines): the prefix-commit address range over the Backend's VMM family - the layer ik2_vmm.hpp's Range was,
+over the family MANAGER RULING 12-21 Q3 names as the one source. The shape the card rows proved is kept as is:
+
+- ONE physical allocation per unit (the caller's figure - the K / V chunk, 64 MiB for the pools - rounded to the
+  sizing's rounding, lcm-pinned to the granule), mapped whole at its own offset; the handle KEPT until the
+  give-back (the ConvArena's shape, the one the runtime's cards proved - ik2 released it at the map, and the fake's
+  resolve and every engine read beside a commit need the chunk standing); unmapped and released whole, so the
+  driver's memory returns with the allocation (HIP's "takes no physical memory back while the engine runs" stays
+  true: on ROCm one mapping IS one allocation, the batch 6's C).
+- commit: create -> map whole, the handle kept, one grant over the fresh span - one family call per device that
+  may reach the range (CUDA: this GPU and every GPU that can reach it via cudaDeviceCanAccessPeer, as cudaMalloc's
+  memory with peer access on; HIP: this device's alone, ik2's HIP branch's shape; the mm3 rewiring's shape
+  692a2632f0, the same access state at the end). Failure unmaps this call's units and says why, and `mapped` stays
+  honest at a unit line even when a rollback's unmap is refused (ik2's HIP branch's honesty - the CUDA branch's
+  `mapped = from` lost the stuck units from the books and could hand a mapped chunk out as free).
+- shrink: whole-unit give-backs top-down, a refusal stopping the walk with the stuck unit mapped and counted;
+  `vmm_units_returned()` counts the whole units given back (the KVVRAM line's proof in numbers).
+- open refuses with the family's word; `round_unit` is the sizing's rounding; `ptr` is the base, the graphs hold it.
+
+The sizing helper `vmm_sizing` (gran = the family's granule, the CUDA minimum / the HIP G15 floor - the safe
+figure where the drivers differ; rounding = the recommended where usable, else the minimum - the rec-if-usable
+rule the merge review 11-29's NIT put on both branches) needs one additive family virtual:
+`Backend::vmm_granularity_recommended` (backend.hpp, the default refusing like the rest of the family;
+CudaBackend's CUDA branch the CU_MEM_ALLOC_GRANULARITY_RECOMMENDED query, its HIP branch
+hipMemAllocationGranularityRecommended, the stub refusing). This is the engine's granule_rounding figure, one
+home. `vmm_api_name()` is the build's name for the family (the engine's fallback line).
+
+The test (runtime/mem/tests/vmm_range_test.cpp, 452 lines, ctest `vmm_range_test`): 99 checks over gpu::fake the
+conv_arena_test way (CudaBackend over the fake's compat shim + a FlakyBackend for the refusal paths): the sizing's
+rec-if-usable rule (a SizingBackend where the figures are the test's), open's refusals and unit/cap lines and
+grant list, commit's unit lines / idempotence / clamp / the bytes standing behind the prefix, the rollback against
+a refused create / map / grant (the earlier commit stands), the full card (the fake refusing a create past its
+VRAM, the refusal leaving the books whole), shrink's whole-unit give-back and the units-return count, shrink's
+refusal honesty and its retry, the engine's K / V lockstep (commit_all, the give-back's refusal repaired by the
+commit-back-to-still, the count floored at what every range fully maps), and the expert pool's whole-cap open with
+its tail's give / take-back, the move leaving the source at nothing. 99 checks OK; conv_arena_test 228 OK and
+device_arena_test 212865 OK beside it (the family's addition touches their backend).
+
+## Step 3 - the engine uses it; src/ik2/ik2_vmm.hpp deleted in the same commit (commit 74b215c008)
+
+src/ik2/ik2_main.cu's rewiring (47 insertions, 30 deletions):
+
+- the engine seats `saguaro::mem::make_cuda_backend()` once (`vmm_backend()`, the ds4 el_open seat's shape -
+  ds4_model.cu:1282's mem_real_backend; leaked, never destroyed, the ranges' windows can outlive their callers'
+  scope);
+- `KvVma`'s k/v and `ExpertCache::Pool`'s resv are `saguaro::mem::VmmRange` now; `pool_vmm_open` and the load's
+  per-visit open pass the seated backend;
+- the `g_kv_vmm` yes/no reads `vmm_sizing`'s gran, the chunk's rows read its rounding (the engine's
+  granule_rounding figure, one home in the runtime), the fallback line reads `vmm_api_name()`, the KVVRAM line
+  reads `vmm_units_returned()`;
+- the three shrink call sites take the range's err string instead of the driver's int code - the `(code %d)`
+  prints (kv_give_back's refusal count, kv_take's pool refusal, hosted_give's pool refusal) carry the word; on
+  HIP the driver's own code rides the backend's refusal line (hip_why), batch 6's A/B stays true;
+- `kv_grow`'s roll_back, `kv_give_back`'s repair and the pools' give/take are unchanged in shape: commit is
+  idempotent from its own mapped, the repair commits back to still, the count floors at least.
+
+HIP's "takes no physical memory back while the engine runs" stays true: the ranges ride the backend's HIP branch -
+one allocation per unit mapped whole at its own offset, unmapped and released whole - and the re-reserve-at-
+alignment-0 retry ik2's HIP branch ran is subsumed: the backend's HIP reservations are always at alignment 0, the
+shape QFN has always asked and the retry ended at.
+
+CMake: saguaro-ik2 compiles runtime/mem/src/backend_cuda.cpp + runtime/mem/src/vmm_range.cpp beside its own
+sources (maya-ds4's shape; ik2_engine copies the sources below), its include carries runtime/mem/include and the
+GPU includes; its HIP probe's verdict (IK2_HIP_HAS_VMM, unchanged) now defines SAGUARO_MEM_HIP_VMM - the one
+guard of backend_cuda.cpp's hipMem* branch - in place of the engine's own SAGUARO_IK2_HIP_VMM, and saguaro-model
+carries the same verdict from maya-ds4's probe (_ds4_hip_vmm) so the model host's own backend_cuda.cpp object -
+the one that answers the link first - carries the family too: ds4's ConvArena and ik2's VmmRange alike, the stub
+refusing where this ROCm ships no hipMem* and the engines keeping their plain allocations as before.
+
+The comments citing ik2_vmm.hpp as precedent (ik2_kernels.cuh, ik2_plan.hpp, hy4_model.cu's G12/G15 rows,
+glm_memory.hpp's grant split, vmm_remap_bench.cu) point at the runtime's home now.
+
+## Step 4 - the gates (all CPU-only: no card run, no model start, no nvidia-smi / rocm-smi)
+
+- Full ctest, scratch/build-cpu (Release, CUDA_VISIBLE_DEVICES=): 297/297, 100% (scratch/vmm145/ctest2.log).
+  The first pass's 12 Not Run are the EXCLUDE_FROM_ALL targets the standing pattern builds by name
+  (ds4_engram_reader_test ... granule_arena_lock_test); built by name and re-run, all pass. This branch's:
+  vmm_range_test #118 Passed, conv_arena_test #117, device_arena_test #127.
+- serve.test_ik2_host (`/opt/llm/saguaro/.venv/bin/python -m unittest serve.test_ik2_host`): 13 tests, OK
+  (scratch/vmm145/serve-test-ik2-host.log).
+- CUDA build, scratch/build-cuda (nvcc 13.1, arch 75, SAGUARO_HOST_IK2=ON, -j6 nice): saguaro-ik2 rc 0 and
+  ik2_engine rc 0 (step 3), saguaro-model rc 0 (step 4). Every warning pre-existing: saguaro-ik2's are the
+  policy report's seven #177-D in ik2_main.cu (line-shifted by the include) plus ik2_kernels.cu's four;
+  ik2_engine's and saguaro-model's ik2_main.cu warnings are those seven plus the hosted #128-D unreachable loop
+  (:14388); saguaro-model's exl3.cu / glm_fast.cu / glm_ffn.cu / weights.cpp warnings are the ds4-elastic-arena
+  build's own, in files this branch does not touch. Link checked by symbol: saguaro-model carries exactly one
+  `T saguaro::mem::make_cuda_backend()` (its own object answers the link first, the archive's
+  backend_cuda.cpp.o not pulled), 10 VmmRange symbols and 61 ik2::host symbols; saguaro-ik2 standalone: 12
+  VmmRange symbols, one make_cuda_backend; libik2_engine.a carries ik2_main.cu.o + backend_cuda.cpp.o +
+  vmm_range.cpp.o.
+- HIP syntax: one fresh configure of tools/hip_syntax_check.py (--rocm /data/llm/toolchains/rocm-7.1-syntax
+  --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201; the 759-entry database at
+  scratch/hip-syntax/configure/compile_commands.json), its sweep stopped after the configure - the integration
+  runs that once. The branch's changed sources run through the database's own entries with the tool's
+  -fsyntax-only conversion (scratch/hip_changed.py, the sweep's own entry_command shape): 10/10 rc 0
+  (scratch/vmm145/hip-changed.log) - ik2_main.cu x2 (saguaro-ik2, ik2_engine), backend_cuda.cpp x5 (maya-ds4,
+  saguaro-ik2, ik2_engine, saguaro-model, hy4_host_check), vmm_range.cpp x2 (saguaro-ik2, ik2_engine),
+  hy4_model.cu x1 (maya-hy4). Six of the ten entries carry SAGUARO_MEM_HIP_VMM, so the hipMem* branch is actually
+  compiled under clang++ gfx1201; the seventh (hy4_host_check) never defined the probe - pre-existing - and
+  compiles clean on the non-HIP path.
+  - No HIP part, no database entry, say so: runtime/mem/tests/vmm_range_test.cpp (CPU-only, gpu::fake),
+    tools/bench/vmm_remap_bench.cu (bench tool, not in the HIP build), CMakeLists.txt (host-side). Headers have
+    no entry of their own and are read through the entries above: runtime/mem/include/saguaro/mem/vmm_range.hpp,
+    backend.hpp, src/ik2/ik2_kernels.cuh, src/ik2/ik2_plan.hpp, src/core/glm_memory.hpp (the last four
+    comment-only on this branch; vmm_range.hpp and backend.hpp compile through the entries that include them).
+- tools/check_env_ban.py: rc 0 (3173 reads, all in the allowlist, 2330 pairs).
+- tools/names_check.py --check: rc 0 (2471 names / 4035 sites, all classified; no unclassified occurrence, no
+  stale row, no stale ledger).
+
+## Lines DELETED / Lines MOVED
+
+- DELETED: src/ik2/ik2_vmm.hpp, 545 lines (the CUDA driver-entry branch :40-316, the HIP hipMem* branch
+  :318-517, the refusing stub :519-543), in the same commit the engine takes the runtime's range. Step 3's
+  diffstat: 8 files, 96 insertions, 596 deletions.
+- MOVED: the driver calls were never ik2_vmm.hpp's own - they were the family's (backend_cuda.cpp) all along;
+  what moves is the range layer's mechanics, which now live in runtime/mem once: vmm_range.hpp 192 +
+  vmm_range.cpp 210 = 402 lines, plus the 54 the family needed to serve them (backend.hpp +15 net,
+  backend_cuda.cpp +39) and the 452-line test. The engine's own file trades 30 lines of range mechanics for 47
+  lines of calls; CMake +26/-6; the comment rewirings (glm_memory.hpp, hy4_model.cu, ik2_kernels.cuh,
+  ik2_plan.hpp, vmm_remap_bench.cu) +23/-15.
+- Branch total: step 1 +75 (the table), step 2 +929/-4, step 3 +96/-596.
+
+## Card runs owed (the manager's; none here - no GPU, no model start)
+
+1. T4 sm_75 (CUDA): the ik2 engine with elastic K/V - the KVVRAM stats line's units_returned() rises across a
+   give-back and free VRAM actually returns (whole-unit unmaps release the allocations); the refusal path prints
+   the word, not a bare code (shrink a range a live conversation holds: the refusal's text, `mapped` honest at
+   the unit line); the give/take cycle with DEPTH zeroing intact (the engine's memset zeroes the fresh span
+   after commit); kv_grow's roll_back on a refused commit leaves the earlier commit standing.
+2. RX 9070 XT gfx1201 (HIP): the engine rides the backend's HIP branch - one allocation per unit mapped whole;
+   "takes no physical memory back while the engine runs" still true and the KVVRAM line still prints; the
+   refusal's driver code rides hip_why (batch 6's A/B); the re-reserve retry is gone - confirm the fresh-range
+   SetAccess never needs it (the family reserves at alignment 0); a build whose ROCm ships no hipMem* - the stub
+   refuses and the engine keeps plain allocations, the one fallback line at the load.
+3. Model-host path (either card): saguaro-model with SAGUARO_HOST_IK2=ON loads the ik2 family (61 ik2::host
+   symbols, one make_cuda_backend - no duplicate symbol at runtime); ds4's ConvArena and ik2's VmmRange coexist
+   in one binary.
+4. The 759-entry HIP sweep: the integration runs it once; the changed files are clean through their own entries
+   (above), the sweep is the whole tree's verdict.
+
+## Open questions
+
+- On CUDA the engine's three refusal prints used to carry the CUresult int; they carry the family's word now,
+  and the family's CUDA refusals map every CUresult to the BackendError enum (backend_cuda.cpp's from_cu) - the
+  raw int rides only the HIP branch (hip_why). The word is what the refusal's honesty needs and what the card
+  rows proved, but if the manager wants the int back on CUDA the fix is one place in the family (a from_cu that
+  carries the code, mirroring hip_why), not the engine. Not done here: the plan's steps are done and the change
+  belongs to the family's owner's review.
+- vmm_granularity_recommended's default refuses: a future backend wanting the rec-if-usable rule overrides it
+  (CudaBackend's two branches do). The engine never asks the family for the recommended directly - only
+  vmm_sizing does - so a backend that forgets the override degrades to the minimum, the safe figure.
+- Nothing else: no BLOCKED.md, no deferred step.
