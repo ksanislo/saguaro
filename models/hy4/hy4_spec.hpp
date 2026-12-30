@@ -400,11 +400,6 @@ inline bool env_fits(const ::hy4::Geo& g, int64_t max_context, const ::hy4::Stat
             return false;
         }
     }
-    if (const char* e = std::getenv("SAGUARO_HY4_PSTREAM"); e && std::atoi(e) != 0) {
-        err = "SAGUARO_HY4_PSTREAM keeps pinned copies of the experts in RAM that the host's plan does not count: "
-              "unset it on this path";
-        return false;
-    }
     return true;
 }
 

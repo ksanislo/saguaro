@@ -97,7 +97,6 @@ int main(int argc, char** argv) {
         o.ring_slack = o.prefill_chunk = hf::kChunk;
         o.tp = 0, o.kv = 0, o.kv_streaming = 0, o.kv_spill = 0;
         o.vision = false;
-        o.gpu_fetch = "off";
         o.vram_experts = share;
         hy4::Model m;
         if (!m.load(o, err)) return die(err);

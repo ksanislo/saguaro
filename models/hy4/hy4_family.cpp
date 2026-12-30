@@ -119,7 +119,6 @@ Status Hy4Family::bind(const BindInput&) {
     o.kv_spill = 0;
     o.vision = have_vis;   // (unit 7: the pack's tower when the gate passed - the engine loads it on the head GPU,
                            //  a picture's room lent by the prompt buffers while one is read; text only where not)
-    o.gpu_fetch = "off";
     o.external_state = true;
     o.mtp = have_mtp;   // (unit 6: the MTP block's rows are a conversation's state - bind_state names them, the
                         //  drafter proposes over them; the gate passed, the load checks the block came with it)

@@ -829,9 +829,6 @@ int main() {
     ::setenv("SAGUARO_HY4_RING_SLACK", "512", 1);   // (under a chunk: the same rings)
     CHECK(refuses(cfg, "no GPU engine"));
     ::unsetenv("SAGUARO_HY4_RING_SLACK");
-    ::setenv("SAGUARO_HY4_PSTREAM", "1", 1);
-    CHECK(refuses(cfg, "SAGUARO_HY4_PSTREAM"));
-    ::unsetenv("SAGUARO_HY4_PSTREAM");
     // (the Engram's sizes: declared up to 8 tokens an n-gram, refused past it - the engine's load is not needed to say so)
     write_folder(dir / "eg", "hy_v4_flash", 16);
     sm::ModelConfig eg = cfg;

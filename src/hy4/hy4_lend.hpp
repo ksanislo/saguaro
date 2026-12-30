@@ -35,7 +35,6 @@ struct LendGate {
     bool lend_mtp = false;         // HY4_LEND_MTP set and non-zero
     bool dfly = false;             // the DFly2 drafter is loaded
     int tp = 1;                    // tensor-parallel members (>1: tensor parallel)
-    bool gpu_fetch = false;        // HY4_FETCH's GPU fetch owns the slots
     bool kv_grow = false;          // HY4_KV_GROW is on (it renumbers slots: refused)
     int chunk = 0;                 // Tc, the prompt chunk in tokens
     int window = 0;                // W, the token window in rows
@@ -49,7 +48,6 @@ inline const char* lend_off_reason(const LendGate& g) {
     if (g.mtp && !g.lend_mtp) return "the MTP block is loaded; HY4_LEND_MTP=1 lends beside it";
     if (g.dfly) return "the DFly2 drafter is loaded";
     if (g.tp > 1) return "tensor parallel";
-    if (g.gpu_fetch) return "the GPU fetch";
     if (g.kv_grow) return "HY4_KV_GROW (it renumbers the expert slots)";
     if (g.chunk <= g.window) return "no prompt chunks (--chunk at the token window)";
     if (!g.experts_outside) return "every expert in VRAM";
@@ -57,10 +55,9 @@ inline const char* lend_off_reason(const LendGate& g) {
 }
 
 // Does a prompt carve of T rows (T = min(n, chunk)) take the staging slots?  Yes when T >= chunk (a full chunk
-// streams), or T > nostage (HY4_LEND_NOSTAGE), or HY4_PSTREAM will stream this chunk (pstream_on && T >=
-// pstream_min_T) - PSTREAM writes into the staging slots, which must not overlap a kept record.
-inline bool lend_carve_stage(long long T, long long chunk, long long nostage, bool pstream_on, long long pstream_min_T) {
-    return T >= chunk || T > nostage || (pstream_on && T >= pstream_min_T);
+// streams), or T > nostage (HY4_LEND_NOSTAGE).
+inline bool lend_carve_stage(long long T, long long chunk, long long nostage) {
+    return T >= chunk || T > nostage;
 }
 
 // Record r (0 = hottest) of a GPU whose lent room ends at offset `top`, records of rec_b bytes each: offset
