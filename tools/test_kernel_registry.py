@@ -229,7 +229,10 @@ class PickTableTests(unittest.TestCase):
         # The defaults half of "the same pick": every row of runtime/tuning/qfn.toml records the
         # class the registry classifies its target to - the registry answers today's row selection
         # with the class, and the classes with no row today (rdna2, the apple ones) get none.
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:   # (Python 3.10)
+            from pip._vendor import tomli as tomllib
         data = tomllib.loads((ROOT / "runtime" / "tuning" / "qfn.toml").read_text(encoding="utf-8"))
         sm_target = re.compile(r"^sm_(\d+)(\d+)$")
         classified = set()

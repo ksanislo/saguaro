@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import pathlib
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:   # (Python 3.10)
+    from pip._vendor import tomli as tomllib
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
