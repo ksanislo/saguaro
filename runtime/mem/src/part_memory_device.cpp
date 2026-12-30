@@ -13,6 +13,7 @@
 
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>   // sysconf: mincore's addresses are page multiples, the page size is asked of the OS
 #endif
 
 #include <algorithm>
@@ -36,7 +37,7 @@ namespace {
 // the errno and the bytes really still held (engines/qfn/src/core/layer.cpp:1100-1143,
 // amd-host-trim-keeps-ram; the contract QFN counts a refused discard as still held:
 // engines/qfn/include/saguaro_qfn/platform/address_range.hpp:65-68).
-enum RefusalSite { kSiteUnregister, kSiteDiscard, kSiteProbe, kSiteCount };
+enum RefusalSite { kSiteUnregister, kSiteDiscard, kSiteProbe, kSiteResident, kSiteCount };
 
 void refusal_said(RefusalSite site, const char* what, uint64_t bytes, int err) {
     struct State {
@@ -339,6 +340,19 @@ private:
         if (madvise(at, bytes, MADV_DONTNEED) != 0) {
             refusal_said(kSiteDiscard, "the discard of a chat's RAM piece", bytes, errno);
             refuse(at, bytes, false, true);
+            return;
+        }
+        // (hip_chat_ram-145 review MA / the plan's explanation (b)): a "successful" unregister whose
+        // registration lives on (deferred, or a neighbour piece's) leaves the pages resident - the driver
+        // holds them - and a give-back the code believes landed is mortar's silent retention through the
+        // other explanation: the rc's said success, the retry list never sees it, the figure drops and the
+        // bytes stay held.  The pages are checked while the pointer is still mapped: still resident ->
+        // refused too, and the retry re-attempts both the unregister and the discard (the entry carries
+        // both, as the refused unregister's does - review F1).
+        if (pages_resident(at, bytes)) {
+            refusal_said(kSiteResident, "the unregister that answered success with the pages still resident",
+                         bytes, 0);
+            refuse(at, bytes, true, true);
         }
 #endif
     }
@@ -384,6 +398,35 @@ private:
         refused_giveback_bytes().fetch_add(bytes, std::memory_order_relaxed);
     }
 
+    // (hip_chat_ram-145 review MA / the plan's explanation (b)): the give-back's proof that the pages really
+    // went - a few pages of the piece sampled with mincore while the pointer is still mapped (the plan's "a
+    // few pages, cheap": at most kProbePages, evenly spaced, the span's ends included).  A page still
+    // resident after the unregister and the discard both answered success means the registration lives on -
+    // deferred, or a neighbour piece's - and the driver holds the pages (the measurement: ~40 GiB resident
+    // against 26.6 GiB of live chats, ref/mortar-mappings.txt).  A range mincore cannot read is no proof of
+    // held bytes: false (the give-back lands).
+    static constexpr size_t kProbePages = 16;
+    bool pages_resident(void* p, size_t bytes) {
+#if defined(__linux__)
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        if (ps <= 0 || bytes < (size_t) ps) return false;
+        const size_t pagesz = (size_t) ps;
+        const size_t npages = bytes / pagesz;   // (the piece's whole pages: bytes is a whole multiple of gran, >= 2 MiB)
+        if (npages == 0) return false;
+        const size_t step = npages > kProbePages ? (npages - 1) / (kProbePages - 1) : 1;
+        for (size_t i = 0; i < npages; i += step) {
+            unsigned char v = 0;
+            if (::mincore(p, pagesz, &v) != 0) return false;
+            if (v & 1) return true;
+        }
+        return false;
+#else
+        (void) p;
+        (void) bytes;
+        return false;
+#endif
+    }
+
     // A refused give-back lands at the next seat call (hip_chat_ram-145 step 3): the driver's refusal is a
     // refusal of the moment, and the bytes are held until it lands - the ledger names them while it stands.
     // A retry still refused says nothing new: the first line named it, and the figure stands until it lands.
@@ -405,7 +448,15 @@ private:
             }
             if (landed && q.discard) {
 #if defined(__linux__)
-                if (madvise(q.p, q.bytes, MADV_DONTNEED) != 0) landed = false;
+                if (madvise(q.p, q.bytes, MADV_DONTNEED) != 0) {
+                    landed = false;
+                } else if (pages_resident(q.p, q.bytes)) {
+                    // (review MA): the discard answered success but the pages are still held - the entry
+                    // stands and the bytes stay counted as refused until the pages actually go (the plan's
+                    // explanation (b): the seat keeps counting a give-back as refused until it is proven
+                    // landed, by the pages and not by the calls' answers alone).
+                    landed = false;
+                }
 #else
                 q.discard = false;   // (no madvise here: the piece's pages go with its unmap)
 #endif
