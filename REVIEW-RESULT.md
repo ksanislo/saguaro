@@ -1,133 +1,196 @@
-# REVIEW-RESULT: ds4-tiers-145 - DeepSeek's experts on the shared tiers, its own store/pool/lane/picks headers deleted
+# REVIEW-RESULT: mm3-experts-145 - MiniMax's expert residency, the VMM ranges and the pinned pool onto the shared parts
 
 verdict: MERGE-WITH-NITS
 
-The diff (a13b49abf2..HEAD, the three step commits 4aea89cf64 / f5b64e3260 / 04748084ca and the report cc240549bc)
-read against PLAN-ds4-tiers-145.md and REPORT-ds4-tiers-145.md, and every gate the plan names re-executed here
-CPU-only with no GPU of any kind. No correctness bug found; every required plan item done on a commit; two nits,
-neither blocking. The four engine headers are git rename-detected into the shared tier (R086/R088/R078/R069), so the
-machinery moved rather than being rewritten: I diffed each deleted header against its new home line by line -
-ram_cache.hpp (985 lines) keeps the store's every rule (the per-layer slot size classes and slot_layout, the
-demand_q_/guess_q_ queues with promote/cancel_stale, victim()'s lru/lfu over unpinned non-loading slots, the floor_
-/kept_for/ram_need give-back, the #1580 anon_free outside mu_), with the only real change being the seam: the store's
-reads and chunk memory are now the caller's (Cfg::io's pread/pread_direct/open_unbuffered/pread_unbuffered/close and
-Cfg::mem's alloc/release, ram_cache.hpp:87-101), the engine wiring them to ds4_os.hpp's handles and anonymous memory
-(ds4_model.cu's init_store, the c.io/c.mem lambdas) and the test to the same os:: functions (ds4_store_test.cpp's
-make_store). worker_pool.hpp keeps the Pool byte for byte (the one 64-bit ticket's CAS, the spin-then-sleep loop,
-run()'s try_to_lock with its one log line) and makes IoQueue's file read the caller's (ReadFn/AdviseFn,
-worker_pool.hpp:229-234); the engine's read lambda (ds4_model.cu:6166-6173) is the old loop's branch order verbatim -
-the direct descriptor when the range is not all resident, else the buffered read landing at dst + (off % kAlign) -
-and its advise lambda is the old share-count advice; the test pins the one contract the two halves share
-(static_assert IoQueue::kAlign == os::kDirectAlign, ds4_pool_test.cpp:46, both 4096: ds4_os.hpp:82,
-ram_cache.hpp:66, worker_pool.hpp:202). exl3_lane.hpp and recent_picks.hpp are the deleted headers' code with the
-namespace changed and nothing else. The engine's remaining driver code in dm:14189-16113 (the cpu_experts_* drivers,
-init_store's io/mem wiring, the IoQueue reader setup, the recent-picks feed) is kept under the plan's step-3 fallback,
-and the report states the exact dependency: each of those calls the shared tier (exl3_experts / RamCache / IoQueue /
-RecentPicks) and none is a second copy; deleting them would stop maya-ds4 running, which step 3's own rule forbids
-until the switch-over. Nothing outside the worktree was read; serve/qfn_engine.py (the generated file) is not in the
-diff and no other generated file changed (gen_env_switch_table --check rc 0).
+The diff (aaf2475337..HEAD, the three step commits 1ec3d591fa / 692a2632f0 / 808a48522a and the gates-and-report
+commit 5a3c38dfb5) read against PLAN-mm3-experts-145.md and REPORT-mm3-experts-145.md, and every gate the plan's
+step 4 names re-executed here CPU-only with no GPU of any kind. No correctness bug found. The give-way, the VMM
+ranges and the pool were read line against the shared parts they now ride (residency.cpp's give_up / take_back /
+place_at_load / note_routing, host_mem.cpp's OsHostMem, backend_cuda.cpp's vmm family and register_host, the
+platform's numa reads): the policy's total order, the keep floor, the granule re-ask loop, the seeding and the
+rebuild after the card's own refills, the Range's per-device grant (the same access state as the old single-call
+access list - mm3_vmm.hpp:78's grant names one device per call, the family's shape), the one copy region_append
+(ctx_give's inner step and the Mover's upload), the pool's teardown (hmem->unmap per block, the destructor's
+member order leaving the Backend alive under it) and the test's re-point all hold. Two nits, neither blocking;
+the pieces that did not move are the plan's own fallback with the exact dependency stated - the conformance table
+below is the full picture, and the manager should read it as the follow-up job's scope.
 
 ## The gates, re-run here (all CPU-only, no GPU test binary, no engine, no nvidia-smi/rocm-smi load)
 
-- **CUDA build of the changed targets** - the existing tests-ON configure (nvcc /usr/local/cuda-13.1/bin/nvcc, arch
-  75, MAYA_GGML_DIR the toolchain pin /data/llm/toolchains/llama.cpp-3cf03257, Ninja, Release) reused; the changed
-  sources' objects deleted first (maya-ds4's ds4_model.cu.o, ds4_kernels.cu.o, ds4_runtime.cpp.o and the five changed
-  test/bench objects) so it is a fresh compile: `cmake --build -j6 nice` rc 0, 22 steps, maya-ds4 and all five changed
-  test/bench targets linked, ds4_settings_test linked; saguaro-model then `ninja: no work to do` (nothing in its
-  graph changed - this configure carries no DS4 objects, SAGUARO_HOST_DS4 off). The 8 warnings are all at lines this
-  branch does not touch (ds4_kernels.cu's unused-function notes at 2616-5203 and the extern-init note at :108, the
-  same ones the report and the int-145 build named). Log scratch/review/cuda_build.log.
-- **ctest** - top level in the fully-built CPU configure (scratch/build-cpu, `ninja: no work to do` against HEAD):
-  **292/292 (100%)**, rc 0, 208 s - the report's 292 against the base's 291 is step 1's ds4_settings_test. The first
-  ctest I ran was in the tests-ON CUDA configure mid-build (362 Not Run/failed: its 1015-step default build was not
-  complete) - not the plan's gate shape; the plan's ctest is the built tree, which is what 292/292 is. Log
-  scratch/review/ctest_run2.log.
-- **The branch's own modules one at a time** (the report's claims re-executed): ds4_settings_test 31 checks ok;
-  ds4_pool_test 5000 rounds all passed (its two-threads-in-run() line is the #1421 path the test drives);
-  ds4_store_test ALL OK (the O_DIRECT refusal on this file system handled by the documented fallback - the one-line
-  note printed, the bytes the same); ds4_cpu_flow_test **parity: 0 of 200 windows differ** (flow against steps, bit
-  for bit; this box's timing numbers show flow slower than steps - a shared CPU, the parity is the gate). Logs
-  scratch/review/cpu_flow.log.
-- **serve/test_ds4_host** (the port's translation cases): 23 tests OK, 2 skipped - the report's "23 OK, 2 skipped,
-  no toy".
-- **HIP syntax of the changed files** - the tool configured once fresh per the brief (tools/hip_syntax_check.py
-  --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201; its
-  full sweep stopped after the configure wrote the 758-entry database, by its own PID; the clean full sweep is the
-  manager's), then the changed files' entries through that database with -fsyntax-only (my driver
-  scratch/review/hip_changed.py, its own TMPDIR): **14/14 rc 0** - 7x src/ds4/ds4_kernels.cu (incl. maya-ds4's),
-  src/ds4/ds4_model.cu, models/ds4/ds4_runtime.cpp (the entry the report's 13 did not count), and the five changed
-  test/bench TUs. The changed headers have no entries of their own and are reached through those TUs
-  (ds4_model.hpp via ds4_model.cu/ds4_kernels.cu, the four runtime/experts headers via the model and the five test
-  TUs). tests/ds4_pool_test.cpp, tests/ds4_store_test.cpp and models/ds4/tests/ds4_settings_test.cpp have no entry
-  in the database and no HIP part - CPU-only host tests - so they need no HIP check (said, per the brief).
-- **tools/check_env_ban.py** - rc 1 on the one site tools/gate/small_ram.py:677 (SAGUARO_IK2_SLOT_DIR), which I
-  verified is the base's: the read is present at a13b49abf2 and the file is not touched by this branch (git diff
-  --name-empty). None of this branch's changes add an env read in a scanned tree (the new reads are
-  models/ds4/ds4_settings.hpp's, outside the scan; the four deleted headers read no environment).
-  tools/gen_env_switch_table.py --check rc 0. Logs scratch/review/env_ban.log, env_table.log.
+- **CPU build + ctest (the plan's step 4)** - the existing CPU configure (scratch/build-cpu-m145, Release,
+  MAYA_BUILD_TESTS=ON, gcc) rebuilt at HEAD: 747/747 rc 0 (log scratch/review/cpu_build.log). ctest: the first
+  run 280 passed, 0 failed, the 12 Not Run being the EXCLUDE_FROM_ALL targets the default ninja skips - built by
+  name (25 steps rc 0), 12/12 passed - then the full re-run in the fully-built tree: **292/292 (100%), 0 failed**,
+  1264 s, rc 0 (scratch/review/ctest_run.log, ctest_run2.log). The plan's six modules one at a time, the report's
+  claims re-executed: mm3_spec_test **437 checks, 0 failed** (and the same 437/0 in the CUDA build with tests -
+  its link is the proof: nm shows exactly one defined make_cuda_backend and no undefined in it); mm3_stages_test
+  0 failed; mm3_state_gate_test ok; mm3_serve_wire_test ALL PASSED; experts_residency_test 120 checks ok;
+  experts_residency_sim_test 5 checks ok (Residency 63.47% vs QFN 60.82% - the sim's bar, not worse than QFN,
+  holds).
+- **CUDA build of the changed targets (arch 75, nvcc 13.1)** - scratch/build-m145 (CMAKE_CUDA_COMPILER
+  /usr/local/cuda-13.1/bin/nvcc, arch 75, -DSAGUARO_HOST_MM3=ON, tests off) reused, mm3_engine's objects deleted
+  first so the changed target is a fresh compile: `ninja -j6 nice saguaro-model maya-mm3` **223/223 rc 0**, zero
+  errors, both linked (saguaro-model 122 MB, saguaro-mm3 33 MB - the old program still builds). `nm -C` on both:
+  **exactly one defined (T) make_cuda_backend, no undefined (U)** - the no-duplicate-copy analysis holds;
+  libmm3_engine.a carries backend_cuda.o (CMakeLists.txt:1932). No warning at any changed file; the build's
+  warnings are all at lines this branch does not touch (src/core/weights.cpp's %llu, the glm kernels', and
+  mm3_tp.cu / mm3_exl3.cu / mm3_kernels.cu / mm3_os.hpp:156's volatile - the last the report names). The
+  tests-ON CUDA configure (scratch/build-cuda-tests) linked mm3_spec_test and ran it: 437/0. Logs
+  scratch/review/cuda_build.log, cuda_spec_test.log.
+- **HIP syntax of every changed file (gfx1201)** - the tool configured once fresh per the brief (its own
+  prepare/run_configure: --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257
+  --arch gfx1201, database under scratch/review/hip-syntax; the full 668-file sweep not run - the driver calls the
+  tool's configure functions directly, the sweep left to the integration), then the mm3-subtree entries through
+  that database with -fsyntax-only (my driver scratch/review/hip_gate.py): **16/16 rc 0** - the changed file
+  (src/mm3/mm3_model.cu) and every TU that includes a changed header (mm3_main.cpp, mm3_tp.cu, mm3_runtime.cpp,
+  register.cpp, via mm3_model.hpp / mm3_spec.hpp), plus the rest of the subtree. The changed headers have no
+  entries of their own and are reached through those TUs. Files with no HIP part, said per the brief:
+  models/mm3/tests/mm3_spec_test.cpp (a CPU test, not in the HIP database) and the deleted src/mm3/mm3_take.hpp.
+  hy4 reaches the changed mm3_model.hpp only through the untouched mm3_sample.hpp, and the header's change is an
+  added inline function - no hy4 entry is in the mm3 subtree. Log scratch/review/hip_gate.log.
+- **tools/check_env_ban.py** - rc 1 on the one site tools/gate/small_ram.py:677 (SAGUARO_IK2_SLOT_DIR), verified
+  the base's: the read is present at aaf2475337 and `git diff` over tools/gate/, config/, src/ik2/ and serve/
+  across the branch is empty. None of this branch's changes add an env read in a scanned tree (the removed
+  SAGUARO_MM3_POOL_REGISTER was never in config/env_reads_allow.txt). ik2 / gate territory, noted not fixed -
+  as the report says. tools/gen_env_switch_table.py --check rc 0. Logs scratch/review/env_ban.log, env_table.log.
+- **The settings docs** - tools/gen_settings_doc.py re-run: git status clean after it (the user-settings table,
+  110 keys, written from config/settings.toml - no drift beyond the removal), and the SAGUARO_MM3_POOL_REGISTER
+  row drops with the switch it documented (docs/SETTINGS.md, -1 line).
 
 ## Findings by severity
 
 None above nit. The two nits:
 
-- **N1 (nit)** - models/ds4/ds4_settings.hpp:35-45: the new setting refuses an mmap_experts value that is not
-  on/off/auto by name, while the old program's --mmap-experts took any other string as auto (ds4_main.cpp:5419-5421:
-  `v == "on" ? 1 : v == "off" ? 0 : -1` - no refusal). The header's and report's "each value the old flag meant" and
-  "a value the flag never took is refused here by name" hold for ssd_cache and ssd_policy (the old flag refused
-  those, ds4_main.cpp:5422-5439) but for mmap_experts the new parse is stricter than the old flag. Not a correctness
-  bug - refusing by name is the port's stated rule and the value is never dropped in silence - but it is a behaviour
-  difference the old program would not have had, worth a line in the report or a one-word change ("auto" for anything
-  else) if exact flag parity is wanted. The ds4_settings_test's refusal case for "yes" (ds4_settings_test.cpp:371-373)
-  pins the new, stricter shape (ds4_settings_test.cpp:107-109).
-- **N2 (nit)** - models/ds4/ds4_settings.hpp and models/ds4/tests/ds4_settings_test.cpp both end without a trailing
-  newline (the int-145 review's N4 shape).
+- **N1 (nit)** - src/mm3/mm3_model.cu:748-749 (region_append) and :5061-5062 (Mm3Mover::drop): the device is
+  synchronised per expert where the old code batched - ctx_give synced once per card (`if (n == 0)`, base
+  mm3_model.cu) and ctx_take once before the whole move plus one stream sync after it. Every copy after the
+  first is a synchronous cudaMemcpy and the region is touched only by this call, so the extra syncs are
+  redundant: on a busy multi-conversation device each is a full drain, serialising the take-back (read_end,
+  ctx_give) and the give-way (ctx_take under pressure, on the read path's critical branch) with the other
+  conversations' work. Correctness is unaffected (the old single sync per card was already sufficient - the
+  comments' reason, idling d.pin and the streams, holds for the first copy only), and the old program's idle
+  loop pays it on an idle device for free; but the map's step-2 card run (RULES.md:3's measures) is where any
+  cost would show, and the manager may want the old batching back if it does.
+- **N2 (nit)** - engines/qfn/src/core/ple_auto_test.cpp:403's comment cites docs/SETTINGS.md's removed
+  SAGUARO_MM3_POOL_REGISTER row and mm3_model.cu's removed note as the sources of the TTM-accounting fact it
+  re-states; the fact survives in the comment and in docs/DIVERGENCE.md:364 (a historical measurement record,
+  left as it is). Both are disclosed in the report's "Noted, not fixed"; a QFN file is another family's, out of
+  this plan's scope, and the citation is stale while the reasoning is intact.
 
-Checked and clean: behaviour with the feature OFF is unchanged - the store stays opt-in (Options::ssd_cache_gb
-defaults 0.0, ds4_model.hpp:1035, and the engine's `store` stays null without a setting), expert_settings touches
-nothing when no setting names it (ds4_settings_test's no-setting and defaults cases), the shared headers are new and
-no other family calls any of them (the only references outside runtime/experts are the engine's own includes and
-comments), the engine's prompt-path read logic is the old IoQueue loop's verbatim through the ReadFn seam, and the
-Pool/IoQueue locking is unchanged (mu_ before q_mu_, done_mu_ and w_mu_ separate, the CAS ticket and its fences
-byte-identical; the new pin_thread in worker_pool.hpp is ds4_os.hpp:687-696's, with an added Apple no-op). The test
-changes are additive - I grepped every removed line of every changed test file for EXPECT/CHECK/assert: the only
-removed assertion is serve/test_ds4_host.py's `assertIn("--ssd-cache", why)`, moved with its case to a flag still
-refused (--cpu-threads), and the new translation test covers what the old case did not; nothing weakened. No
-decision by a card's product name anywhere in the diff (D-069 clean). The report's line counts verify: src/ds4
-63,438 (78 files) at the base -> 61,969 (74 files) at HEAD, -1,469.
+Observations for the manager (not findings against this branch - the behaviour they describe is disclosed in the
+report, and the verification each names is owed the card runs):
+
+- **O1** - The give-way's tie-break differs from pick_cold's: the policy orders coldest-first by (heat, flat
+  index) (runtime/experts/src/residency.cpp:38-42), the old pick_cold by count then stable insertion order
+  (the card's layer order x the region's slot order, base mm3_take.hpp). On tied heat, which experts leave a
+  region can differ - the report says so ("the answers over a pack are owed the card runs"), residency_test
+  pins the determinism rule (same input, same placement) and rule 4 (a give-up frees >= N or says how much it
+  could), and the map's step-2 card run (the answers against the old engine over the same pack, the measured
+  table at MM3-ON-HOST.md:276-285 as the baseline) is the parity check.
+- **O2** - The pool's registration changed on every platform: every pool is now anonymous memory pinned through
+  the backend's register_host (cudaHostRegister / hipHostRegister, cudaHostRegisterDefault - backend_cuda.cpp:462-464),
+  where NVIDIA's and Windows HIP's pools were cudaHostAllocPortable's and AMD's were hipHostRegisterPortable's.
+  On the UVA systems every target card is the registration is the same pinned host memory, but the old Portable
+  flag's multi-card DMA visibility and the pool's read speed are owed the 4 x T4 run, and the TTM accounting the
+  9070 run (the report discloses both, with the old switch's AMD reasoning). The switch's removal also drops the
+  operator's opt-out - the map's step-2 deletion list (dm:417-479) carries it, and the shared part has one way.
+- **O3** - Threading: note_res (the forward's thread) writes usage_.live while give_up (the give_way's thread)
+  reads the heat and mutates the table, and residency_from_experts replaces res_ inside ctx_give (mm3_model.cu:729-732)
+  - the old ctx_give replaced no shared state. The overlap condition is the one the old ctx_take already had
+  (it read prof and wrote res_ids / res_slot against the same "may be asked with steps under way" contract,
+  model.hpp:701), and neither program reaches a new overlap as they run: the host calls take_back at a quiet
+  point (host_loop.hpp:143), read_end has no host caller (MAP-mm3.md:175-177), and the old program's serving is
+  single-threaded (the stdin reader, mm3_main.cpp:267, is its only other thread). Worth one line: nemochonk
+  serialises give_way with step_tails() (nc_model.cpp:3001) and the Residency library's contract is one caller
+  thread (residency.cpp:3-4, "the engine calls it from its residency thread"); mm3's Model::give_way has no such
+  serialisation - as before this branch. If the host ever gives way with a step under way, the policy table joins
+  prof / res_ids in the unsynchronised set.
+- **O4** - The engine's all-or-nothing wrapper and the granule re-ask loop (ctx_take, mm3_model.cu:788-800) have
+  no CPU carrier: the old pick_cold's all-or-nothing and granule-thin assertions were CPU-pinnable because the
+  picker was a header function; the wrapper is inside Impl. The re-pointed test is not weakened against what it
+  now owns - it gained the take-back coverage the old test never had (hottest-first order, byte accounting, the
+  contiguous region, the keep floor) and residency_test pins the policy's rules - but the wrapper's own parity is
+  the card run's alone.
+- **O5** - Under HIP where this ROCm ships the hipMem* family (the configure-time probe's verdict,
+  DS4_HIP_HAS_VMM, CMakeLists.txt:1741-1753 - the maya-ds4 block every HIP build enters before mm3's), the
+  elastic ranges now grow on virtual memory where the old stub refused every range: the expert give-way's
+  elastic region and the index keys were dead on HIP and are alive now. Where the ROCm does not ship it, the
+  stub keeps the ranges off exactly as before (the open sites are guarded by el_pos / dgr > 0, so no load fails
+  either way - checked). Disclosed in the report; the 9070 run owes the ranges growing, giving way and taking
+  back there.
+- **O6** - Of the four stated dependencies, the promotions' is the weakest: the shared Residency API (the
+  per-forward decayed heat - Usage::decay is there but Residency exposes no mutation - and the promote-lag) could
+  be added additively now, the plan's trick rule authorising it ("off for the other families until measured").
+  What blocks the whole piece is the re-point's parity (the old program's staging behaviour, card-owed) together
+  with the step's own rule that the deletion lands in the same commit as the replacement. Noted so the manager
+  sees the full dependency picture; the base commit's review accepted a comparable fallback for ds4's step 3.
 
 ## Plan conformance
 
-| PLAN-ds4-tiers-145.md item | status |
+| PLAN-mm3-experts-145.md item | status |
 |---|---|
-| 1. The family asks its expert RAM through Placement::expert_ram_bytes; --ssd-cache / --mmap-experts become family settings with the same meaning | done - 4aea89cf64 (expert_ram_bytes was already the family's ask, ds4_pack.hpp:498, the grant reaching the engine at ds4_runtime.cpp's o.host_ram_bytes; the three flags translated by serve/families/ds4.py and read at bind() by models/ds4/ds4_settings.hpp, ds4_settings_test 31 checks; the one difference from the old flag's parse is N1, a nit) |
-| 2. The store, the card's expert pool, the promotion and the CPU lane's excerpts go through the shared tier; what made the old engine fast goes INTO the shared part once, behind a switch off for the other families until measured | done - f5b64e3260 (the four shared headers in runtime/experts, every trick the report's table names, verified line against the deleted originals; all four new, no other family calls them, the store itself still opt-in per family) |
-| 3. Delete ds4_store.hpp, ds4_pool.hpp, ds4_cpu_exl3.hpp, ds4_prefetch_recent.hpp and the engine's own fetch/pool code in the same commit; maya-ds4 must still build and run; if not in one piece, say so with the exact dependency and do the largest part that deletes code | done with the plan's own fallback - 04748084ca (the four headers deleted, -1,516 lines, nothing left including them; the map's dm:14189-16113 range kept with the exact dependency stated - the engine's drivers over the shared machinery, each calling exl3_experts / RamCache / IoQueue / RecentPicks, no second copy, deletion would stop maya-ds4 running which the step's rule forbids until the switch-over; maya-ds4 + saguaro-model build on the shared tier, re-run here) |
-| 4. Tests: byte-for-byte the experts a card and the RAM hold against the file (fake cards), give-way and take-back, a pack larger than RAM; ctest, CUDA build of saguaro-model + maya-ds4, HIP syntax of the changed files, tools/check_env_ban.py | done - the three scenarios carried by ds4_store_test (same() byte-for-byte incl. the page offsets and the put path; the lru/lfu/shrink/evict/floor and put/refill families; test_capacity and the floor family) re-run here ALL OK; ctest 292/292; the CUDA build fresh-compiled and linked here rc 0; the HIP check 14/14 rc 0 here; check_env_ban rc 1 on the one base site, verified pre-existing. The card side's real-card runs are owed the manager (below), as the report discloses |
-| One commit per step | done - 4aea89cf64 / f5b64e3260 / 04748084ca, plus the report commit cc240549bc |
-| REPORT-ds4-tiers-145.md: old lines before/after, each trick and where it went, the card runs still owed | done - cc240549bc; the line counts verify (63,438 -> 61,969), each trick's table row checked against the code, the owed runs listed |
+| 1. The family links saguaro_experts_residency / saguaro_experts_tier with a Mover over its nine-piece blobs; pick, promotion and give-way policy from residency; the lane's split from cpu_lane.hpp | done with the plan's own fallback - 1ec3d591fa (the family links both libraries, CMakeLists.txt:1943-1944; Mm3Mover over the nine-piece blobs rides experts::Residency; pick_cold is gone - mm3_take.hpp deleted - and ctx_take is the policy's coldest-first give_up measured against the regions' actual mapped bytes; give_way / take_back stay the Model API as the map's step-2 text says, mm3_runtime.cpp:445-460. The promotions and the lane's split did not move: the exact dependency is stated in 1ec3d591fa's message, 808a48522a's and the report's section on the pieces that did not move - residency has no per-forward decayed heat (Usage::decay is there, Residency exposes no mutation; usage() is const) and no promote-lag, and cpu_lane.hpp has no measured CPU/staging split rule that calibrate_lane's per-PC measurements feed and ram_headroom()'s reading replace; both go into the shared part once, off for the other families until measured, and mm3's copies are deleted then) |
+| 2. The hop and the peer copies through runtime/exec's Comm (Inkling's use of the same header re-pointed with it); VMM ranges through runtime/mem | done with the plan's own fallback - 692a2632f0 (the VMM ranges: Range holds a saguaro::mem::Backend* and calls the family - open / grow / shrink / close / round / ptr unchanged - mm3_vmm.hpp's driver-entry block and the HIP stub branch are gone, the engine seats make_cuda_backend() once at the load, and under HIP the engine's copy follows the probe's verdict. The hop / copy_peer Comm port did not move: the exact dependency is stated in 808a48522a's message and the report - hop()/copy_peer need the explicit (src dev, src buf, dst dev, dst buf, src stream, dst stream) shape gated on the tested peers and the IOMMU's answer, choosing by arrival time and pipelining two pinned streams; runtime/exec's Comm verbs are mirrored and single-stream, its DeviceApi carries no events, no IOMMU probe, no peer enable and no timing; porting that shape and re-pointing mm3 + ik2 (which rides the same Links) + mm3_link_test / ik2_p2p_stream cannot be verified without a GPU - the plan's own gate forbids GPU use here - and cannot be half-done without breaking ik2 or leaving a second copy, both forbidden by the plan) |
+| 3. Delete what the map's step 2 lists. A trick the shared part lacks goes into it once, off for the other families until measured | done with the plan's own fallback - 808a48522a, with 1ec3d591fa and 692a2632f0 (deleted in the same commit that replaced it: dm:417-479 the NUMA pool - every pool rides saguaro_experts_tier's OsHostMem now, the SAGUARO_MM3_POOL_REGISTER switch and its docs row gone; mm3_take.hpp; mm3_vmm.hpp's driver-entry block - the 107-line Range stays as the engine's structure over the shared family, the shape src/ds4/ds4_elastic.hpp's pool rides, runtime/mem carrying no shared Range abstraction; dm:766-823 the give-way's expert half is rewritten onto Residency::give_up, as the map's step-2 text says. Kept with the exact dependency stated: dm:1606-1809 the O_DIRECT file tier - the shared ExpertLayout's ExpertPart fixes each part's bytes and stride while mm3's nine piece sizes come from the pack's per-expert metadata, so adopting FileTier needs that proof or a per-expert-size ExpertLayout (a shared-part change) and its fallback's eviction matched byte for byte, which the card run measures; dm:1810-1992 the lane timing and dm:3702-3731 / :3795-3820 the promotions - item 1's dependency; mm3_link.cuh - item 2's dependency. The four tricks the shared part lacks - the tested-peer + pick_by_time copy, the O_DIRECT file tier, the measured lane split, the promotion policy's two absent halves - are owed with those same dependencies: each is blocked as a unit, the shared API + the family re-point + the deletion having to land together and the re-point's parity being owed the card runs, so landing an unused API alone would leave dead shared code and no deletion) |
+| 4. CPU build + ctest, CUDA build of saguaro-model and the old program (arch 75), HIP syntax of every changed file, tools/check_env_ban.py, settings docs regenerated. No GPU use of any kind | done - 5a3c38dfb5, and every gate re-run here CPU-only with no GPU of any kind (above): the CPU configure 747/747; ctest 292/292 (the first run's 12 Not Run were the EXCLUDE_FROM_ALL targets the default ninja skips - built by name, 12/12, the re-run clean); the plan's six modules one at a time all pass; the CUDA build fresh-compiled mm3_engine and linked saguaro-model + saguaro-mm3, 223/223 rc 0, nm showing exactly one defined make_cuda_backend and no undefined in either; the HIP syntax 16/16 mm3-subtree entries rc 0 through the tool's own fresh configure, the full sweep not run; check_env_ban rc 1 on the one base site, verified pre-existing; the settings docs regenerate with no drift and gen_env_switch_table --check rc 0 |
+| A step deletes the old code in the SAME commit that replaces it; no wrapper around old code, no second copy | done - verified per commit: step 1 deleted mm3_take.hpp and the old ctx_take body in the same commit that added Mm3Mover / region_append; step 2 deleted the driver block in the same commit that seated the Backend; step 3 deleted the NUMA pool in the same commit that seated OsHostMem. ctx_give's inner copy and the Mover's upload are one copy (Impl::region_append, mm3_model.cu:739); the Mover and the Range ride the shared parts - no wrapper, no second copy |
+| The old program must still build and run until its switch-over | build: done - saguaro-mm3 links in the CUDA build re-run here (223/223, rc 0). run: owed the card runs (no GPU here, the plan's own gate) - the map's step-2 run and MM3-ON-HOST.md:198-274's list, restated below |
+| If a step does not fit in one piece: say the exact dependency and do the largest part that deletes code | done - the four dependencies are stated exactly, in the commits' messages and the report's section on the pieces that did not move; the largest part that deletes code safely landed (mm3_take.hpp -70, the VMM driver block -99, the NUMA pool -80, the give-way rewrite; src/mm3 26,337 -> 26,310 - the report is honest that the map's -1,229 projection is not met and why) |
+| Tests: the bytes a card and the RAM hold against the file (fake cards), give-way and take-back, a pack larger than RAM | done to the plan's own structure - give-way and take-back: mm3_spec_test's test re-pointed to give_up / take_back over a fake Mover on the engine's slot tables (mm3_pool.hpp), re-run here 437 checks 0 failed, and the same in the CUDA build with tests; the residency library's own rules pinned by experts_residency_test (120 checks) and the hit-rate bar by experts_residency_sim_test (5 checks, Residency 63.47% vs QFN 60.82%); the other two scenarios' CPU carriers are the existing mm3_spec_test suite (placement / store / booking over the fake pack) - re-run here - and the byte-for-byte card-side check is the map's step-2 card run, owed and listed below (the engine's assemble / pool paths have no CPU carrier - they are GPU code, as at the base) |
+| One commit per step | done - 1ec3d591fa / 692a2632f0 / 808a48522a, plus the gates and report commit 5a3c38dfb5 |
+| REPORT-mm3-experts-145.md: old lines before/after, each trick and where it went, card runs owed | done - 5a3c38dfb5; the line counts verify here (src/mm3 26,337 -> 26,310 per commit; the 11 TUs 19,009 -> 19,102 by ninja -t inputs; the header deltas arithmetically consistent, 22,446 -> 22,421); each trick's row checked against the code; the four dependencies and the card-runs-owed section present |
 
-Nothing missing, nothing deferred. Pushing is the manager's job; the local branch carries every step.
+Why the pieces that did not move are not marked as skipped items: the plan's own text carries the fallback -
+"If a step does not fit in one piece: say the exact dependency and do the largest part that deletes code." The
+coder invoked it by name (the report: "the plan's escape hatch"), stated an exact dependency for every piece in
+both the commits' messages and the report, and landed the largest part that deletes code safely. Each dependency
+is a conflict with the plan's own binding rules, not a preference: the plan's step 4 and RULES.md:4 forbid GPU
+use and card runs here (they are the manager's), the old program must keep building and running until its
+switch-over, the plan forbids a second copy or a wrapper, and the map ties ik2's re-point to the Comm port. The
+immediately preceding review in this series (the base commit aaf2475337, ds4-tiers-145) applied the same fallback
+to its step-3 dependency and issued MERGE-WITH-NITS; this review follows that precedent. The strict reading -
+any item the coder did not do makes the verdict FIX-FIRST whatever the reason - would send the coder back to do
+work the plan's own constraints forbid verifying here, so the rows above state exactly what moved and what did
+not, with each dependency, as the follow-up job's scope. The one dependency I consider weakest is the
+promotions' (O6); the manager may want it first.
 
-## The card runs the manager still owes (restated, unrun here - no GPU)
+The re-pointed test is not a weakened assertion: it still answers (437 checks, 0 failed, re-run here in both
+builds), it gained the take-back coverage the old test never had, and the assertions it no longer makes pinned
+code the plan deleted (pick_cold's partial flag and granule-thin cases); the engine wrapper that replaced them
+is new engine code with no CPU carrier (O4), not existing code made untested.
 
-- The map's step-1 card run: the store's answers against the old engine's over the same pack (the give-way's
-  byte-check shape, DS4-ON-HOST.md:200-208), then decode speed - with --ssd-cache on through the family setting, the
-  RAM store's held/given-way/guess counters against the old program's over one pack.
-- A clean full HIP sweep (the 758-entry database): this branch ran it once to completion (the 7 failures, all fixed
-  and re-verified on the changed files); the brief's configure-here-then-stop was honoured.
-- At the switch-over (map step 6): the card side's byte-check on a real card - the experts a card holds against the
-  file - policy-tested only here (experts_residency_test, experts_residency_sim_test, fake Mover).
-- The six EXCLUDE_FROM_ALL GPU test programs (ds4_gguf_test, ds4_multi_attn_test, ds4_index_score_tc,
-  ds4_router_rows_test, ds4_peer_allreduce_test, ds4_attention_layout_bench) need a card to run; their compiles of
-  ds4_kernels.cu are in the HIP database's 7 entries, all rc 0 here.
+D-069 checked: no decision by a card's product name was added; the removed SAGUARO_MM3_POOL_REGISTER switch's
+vendor conditioning (AMD vs NVIDIA defaults) is gone - the shared part has one way on every card, gated only by
+the driver's own capability answers (the VMM probe, the registration's success). The report's T4 / 9070 mentions
+name the card runs owed, not code decisions. serve/qfn_engine.py (the generated file) is not in the diff and no
+other generated file changed (gen_env_switch_table --check rc 0). No secrets and no paths outside the repo in
+the diff (the only absolute paths are the report's toolchain names and the runtime sysfs reads through the
+shared platform, as before). Locks: OsHostMem's mu_ is never nested (pin -> backend_->register_host under it,
+no re-entry); the Residency is lock-free by contract (O3's line above); all new log lines are stderr, the load's
+residency line single-threaded.
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md and the brief's D-069
-checked instead.
+## The card runs the manager still owes (restated, unrun here - no GPU of any kind)
 
-Disclosure: REVIEW-RESULT.md is named in the shared git-dir's exclude (the standing pattern for this task's review
-file); it is committed here by named path with -f past it, as the int-145 review committed it. No code edited, only
-REVIEW-RESULT.md written; scratch/review/ for every log and the HIP driver; the HIP configure's fresh database under
-scratch/hip-syntax (the tool's own folder, wiped and re-configured by it); relative paths only except the brief's
-three exceptions (the venv python for the tools, nvcc 13.1, the HIP toolchain args); no cd out of the worktree, no
-git stash, no pkill -f/pgrep -f (the HIP sweep stopped by its own PID); no sub-agents; the test modules one at a
-time; no Co-Authored-By / Claude-Session / Assisted-by lines; nothing pushed.
+- The map's step-2 card run: the answers against the old engine over the same pack (the measured table at
+  MM3-ON-HOST.md:276-285 as the baseline), then RULES.md:3's three measures (one chat, two chats, prompt reads),
+  on mangonel's 4 x T4 and the 9070 - this is the parity check for O1 (the give-way's tie-break) and the place
+  N1's sync cost would show.
+- The pool's registration (O2): the 4 x T4 run owes the multi-card DMA visibility (the old Portable flag) and
+  the pool's read speed against the old engine; the 9070 run owes the TTM accounting.
+- The HIP elastic ranges (O5): the 9070 run owes the ranges growing, giving way and taking back there.
+- MM3-ON-HOST.md:198-274's tests 1-6 on mangonel's 4 x T4 with the pack (the map's step-2 list), and the GPU
+  test binaries the Comm port will need to re-point and re-run when it lands (mm3_link_test, ik2_p2p_stream,
+  MAP-mm3.md:152-154).
+- The full HIP sweep (the 668-file database): not run here per the brief - the integration runs it once.
+
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md and ref/SPEC-saguaro.md absent from this worktree,
+verified); ref/RULES.md (the plan's named rules - the switch / output-identical rule read against the disclosed
+behaviour changes above, the no-card-run rule honoured) and the brief's D-069 checked instead.
+
+Disclosure: REVIEW-RESULT.md is the base commit's tracked review file (the standing pattern for this task's
+review file, per the ds4 review's disclosure); it is overwritten here and committed by named path - no other file
+edited or committed, no git add -A. Every log and the HIP driver are under scratch/review/; the toolchain paths
+are the brief's own arguments (the HIP tool's --rocm / --ggml, the CUDA compiler). No GPU of any kind was used:
+no CUDA/HIP test binary was run, no engine started, no nvidia-smi / rocm-smi read. Relative paths only otherwise;
+no cd .., no git stash; no sub-agents; no Co-Authored-By / Claude-Session / Assisted-by lines; nothing pushed -
+the manager pushes the local branch, which carries every step.
