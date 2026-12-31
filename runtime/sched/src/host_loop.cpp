@@ -474,6 +474,8 @@ bool HostLoop::decoding() const {
 // the steps go on (its admissions beside the slot groups), or - a model that cannot - batch_read.hpp's beside_chunk, one
 // row's, then decode steps for a share of its time (generate.cpp's SAGUARO_BATCH_DECODE_SHARE).
 void HostLoop::read_rows(double& model_ms, bool& worked) {
+    const auto now = Clock::now();
+    note_rank_pauses(now);   // (PLAN-first-word-rank-145) the pause's log line: one per pause, which chat, how long
     if (!reading_.empty()) {
         const bool landed = m_.read_landed();
         if (part_over()) parts_ended(), worked = true;
@@ -487,13 +489,21 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
     starved_part_ = 0;
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::reading && !r.cancel) read_order_.push_back(&r);
-    if (decoding() || m_.reads_yield()) {
-        const auto now = Clock::now();
+    // (PLAN-first-word-rank-145) the rank rule is on only while ranks differ (ranks_differ); with all ranks
+    // equal the sort key's rank part is 0 for every row and the order stays exactly as today
+    const bool ranked = ranks_differ(now);
+    if (decoding() || m_.reads_yield() || ranked) {
         // (one under way that ends within a piece ends first: its answer would wait for all the starved)
         const auto key = [&](const Row* r) {
             const int64_t fed = (int64_t) r->rec->fed.size(), left = (int64_t) r->req.prompt.size() - fed;
             const bool s = starved(*r, now), ends = m_.reads_together() > 1 && fed > r->reused && left <= cfg_.read_turn / 4;
-            return std::tuple(ends ? 0 : s ? 1 : 2, s && !ends ? (int64_t) 0 : left, r->t_read);
+            // (PLAN-first-word-rank-145) the highest effective rank first, then today's order (least left,
+            // starvation guard); a starved read before every other one while the rule is on - the plan's step 2
+            // guard needs it to fire while a higher read runs (QFN's starved-first feed, generate.cpp:12362);
+            // the aging's lift is at most 3, so an aged 2 never overtakes an 8
+            const int rk = ranked ? -row_rank(*r, now) : 0;
+            const int st = ranked && s && !ends ? -1 : 0;
+            return std::tuple(st, rk, ends ? 0 : s ? 1 : 2, s && !ends ? (int64_t) 0 : left, r->t_read);
         };
         std::sort(read_order_.begin(), read_order_.end(), [&](const Row* a, const Row* b) { return key(a) < key(b); });
         // a starved read goes first with one piece, not a whole call (QFN's br_feed): two groups whose calls outlast the
@@ -501,15 +511,23 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         const auto s = std::count_if(read_order_.begin(), read_order_.end(), [&](const Row* r) { return starved(*r, now); });
         if (m_.reads_together() > 1 && s > 0 && (size_t) s < read_order_.size()) starved_part_ = cfg_.read_turn;
     }
-    if (read_order_.size() > 1 && !decoding() && m_.reads_yield() && starved_part_ == 0) {   // one alone first (lone_seq_): it answers while the others are read
+    // (PLAN-first-word-rank-145 step 5) with the switch on and the family able to read rows together, the lone
+    // path stands aside: four high reads at once (four voice questions) are read together where the family can
+    // (reads_together), not one after the other - read_group below takes them in one call
+    if (read_order_.size() > 1 && !decoding() && m_.reads_yield() && starved_part_ == 0
+            && !(cfg_.rank_reads && m_.reads_together() > 1)) {   // one alone first (lone_seq_): it answers while the others are read
         const auto left = [](const Row* r) { return r->req.prompt.size() - r->rec->fed.size(); };
         auto lone = std::find_if(read_order_.begin(), read_order_.end(), [&](const Row* r) { return r->req.seq == lone_seq_; });
         if (lone == read_order_.end() || std::any_of(read_order_.begin(), read_order_.end(), [&](const Row* r) {
                 return r != *lone && goes_before(left(r), (*lone)->req.prompt.size());
             }))
             lone = read_order_.begin();
+        // (PLAN-first-word-rank-145) with the rank rule on, the lone path is the top rank's: a lower read does
+        // not answer first while a higher one waits for a read of its own
+        if (ranked && *lone != read_order_.front()) lone = read_order_.begin();
         const auto t = Clock::now();
-        if (((*lone)->req.seq == lone_seq_ || (int64_t) left(*lone) > cfg_.read_alone_over) && !(*lone)->hold.sits_out(now_ms()) && read_one(**lone)) {
+        if (((*lone)->req.seq == lone_seq_ || (int64_t) left(*lone) > cfg_.read_alone_over) && !(*lone)->hold.sits_out(now_ms())
+                && !rank_paused(**lone, now) && read_one(**lone)) {   // (PLAN-first-word-rank-145) a paused read does not answer first
             model_ms += ms_between(t, Clock::now()), decode_due_ms_ = 0, worked = true;
             return;
         }   // (it waits, for another row's opening, its picture or memory: the others go on)
@@ -521,13 +539,21 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
     // the prompt path reads them in shared chunks (qfn_read.cpp's run_shared).  A family says how many rows
     // one call takes through Model::reads_together; 1: every row goes its usual way, as before.
     const bool join = cfg_.read_join && m_.reads_yield();
-    if ((reads_beside() || join) && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
+    // (PLAN-first-word-rank-145 step 5) with the switch on, the group goes even without read_join or a read
+    // beside a decode: four high reads at once are read together where the family can (reads_together), not
+    // one after the other - QFN's br_feed feeds the waiting reads' pieces with the running ones
+    // (generate.cpp:12265)
+    if ((reads_beside() || join || cfg_.rank_reads) && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
         for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
         return;
     }
     for (Row* const row : read_order_) {
         Row& r = *row;
         if (!r.used || r.phase != Phase::reading || r.cancel || r.hold.sits_out(now_ms())) continue;
+        // (PLAN-first-word-rank-145) a read of a LOWER rank stops at its next piece while a higher one waits or
+        // runs; its state is kept (nothing read twice) and it goes on after the higher one's first token - or at
+        // least one piece every read_starve_s (rank_paused's starvation guard, never two pauses in a row)
+        if (rank_paused(r, now)) continue;
         const bool beside = decoding();
         if (beside && decode_due_ms_ > 0) return;
         const auto a = Clock::now();
@@ -538,7 +564,22 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         model_ms += ms;
         decode_due_ms_ = beside && reading_.empty() ? cfg_.decode_share * ms : 0;
         // (the order anew after every part: else a short prompt's last tokens wait for a long read's whole call)
-        if (beside || (m_.reads_yield() && read_order_.size() > 1)) return;
+        if (beside || (m_.reads_yield() && read_order_.size() > 1)) {
+            // (PLAN-first-word-rank-145) the only high one takes up to 2 pieces in a row: the decode steps
+            // between its pieces cost it (16 rows a step), so while it is the only high one it goes twice before
+            // the turn goes on.  At most 2, and only when this row's piece is not under way (an async call's own
+            // landing is its next piece): a lower answer is never stopped for longer than about 2 s - two
+            // by-time pieces, read_chunk's own bound while somebody decodes.
+            if (cfg_.rank_reads && ranked && reading_.empty() && r.used && r.phase == Phase::reading && !r.cancel
+                    && !r.hold.sits_out(now_ms()) && sole_top_reader(r, now)) {
+                const auto a2 = Clock::now();
+                if (read_one(r)) {
+                    model_ms += ms_between(a2, Clock::now());
+                    for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
+                }
+            }
+            return;
+        }
     }
 }
 
@@ -564,6 +605,12 @@ int64_t HostLoop::read_chunk(const Row& r) const {
     // wait a whole 21 s chunk.  A read that never had company keeps its whole chunk from the first to the last.
     if (cfg_.read_company && !decoding() && queue_.empty() && reading_rows <= 1 && company_recent(r))
         return read_company_chunk();
+    // (PLAN-first-word-rank-145) While a higher rank waits (queued) or reads, a lower read's piece is sized by
+    // time - read_wait_chunk's rule, about a second at the measured rate - also when nobody decodes: today a
+    // read with nothing beside it takes a whole chunk (the `!decoding()` return below) and a new request waits
+    // for it.  Only while ranks differ (higher_rank_waits needs a strictly higher one); with all ranks equal
+    // this never fires and the behaviour and the order of tokens stay exactly as today.
+    if (cfg_.rank_reads && higher_rank_waits(row_rank(r, Clock::now()), Clock::now())) return read_wait_chunk();
     if (!decoding()) return cfg_.chunk;
     if (reads_beside()) {
         return reading_rows > 1 && m_.reads_together() < 2 ? std::min<int64_t>(cfg_.chunk, cfg_.read_turn) : cfg_.chunk;
@@ -703,10 +750,93 @@ void HostLoop::drain() {
 
 int HostLoop::effective_rank(const Pending& p, Clock::time_point now) const {
     // ARCH 7: min(9, base + 3, base + floor(wait / age_step_s)); rank 0 never ages (D-018)
-    if (p.req.rank <= 0) return 0;
-    const double wait = std::chrono::duration<double>(now - p.t).count();
-    const int lift = std::min(3, (int) (wait / std::max(1.0, cfg_.age_step_s)));
-    return std::min(9, p.req.rank + lift);
+    return aged_rank(p.req.rank, std::chrono::duration<double>(now - p.t).count(), cfg_.age_step_s);
+}
+
+// (PLAN-first-word-rank-145) ARCH 7's rule as one place: rank 0 never ages (D-018), the lift at most 3 - an
+// aged 2 reaches 5 and never overtakes an 8
+int HostLoop::aged_rank(int rank, double wait_s, double age_step_s) {
+    if (rank <= 0) return 0;
+    const int lift = std::min(3, (int) (wait_s / std::max(1.0, age_step_s)));
+    return std::min(9, rank + lift);
+}
+
+// (PLAN-first-word-rank-145) the request's effective rank where it runs: the same aging as effective_rank's,
+// its wait from the row's admission
+int HostLoop::row_rank(const Row& r, Clock::time_point now) const {
+    return aged_rank(r.req.rank, std::chrono::duration<double>(now - r.t_admit).count(), cfg_.age_step_s);
+}
+
+// (PLAN-first-word-rank-145) the rank rule is on only while the ranks of the requests that wait or read differ:
+// with all ranks equal the behaviour and the order of tokens stay exactly as today (the tests pin it).  The set:
+// the queued requests (waiting, CHOLLA's "queued") and the reading rows (running) - a decoding answer's read is
+// over, and an opening row has no read yet.
+bool HostLoop::ranks_differ(Clock::time_point now) const {
+    if (!cfg_.rank_reads) return false;
+    int first = -1;
+    const auto same = [&](int k) {
+        if (first < 0) first = k;
+        else if (k != first) return false;
+        return true;
+    };
+    for (const Pending& p : queue_)
+        if (!same(effective_rank(p, now))) return true;
+    for (const Row& o : rows_)
+        if (o.used && !o.cancel && o.phase == Phase::reading && !same(row_rank(o, now))) return true;
+    return false;
+}
+
+// (PLAN-first-word-rank-145) A strictly higher rank waits (queued - CHOLLA's "waiting") or runs (a reading row):
+// the lower reads pause at their next piece.  A decoding answer is not a read any more - its read is over - and
+// an opening row has no read yet.
+bool HostLoop::higher_rank_waits(int rank, Clock::time_point now) const {
+    if (!cfg_.rank_reads) return false;
+    for (const Pending& p : queue_)
+        if (effective_rank(p, now) > rank) return true;
+    for (const Row& o : rows_)
+        if (o.used && !o.cancel && o.phase == Phase::reading && row_rank(o, now) > rank) return true;
+    return false;
+}
+
+// (PLAN-first-word-rank-145) r's read stops at its next piece while a higher rank waits or runs - never while r
+// is starved: the plan's step 2 guard, one piece at least every read_starve_s, never two pauses in a row
+// without progress (QFN's SAGUARO_READ_YIELD_STARVE_S rule, generate.cpp:9524 and the starved-first feed at
+// :12362 - one not fed for the limit goes first)
+bool HostLoop::rank_paused(const Row& r, Clock::time_point now) const {
+    if (!cfg_.rank_reads || r.phase != Phase::reading || r.cancel) return false;
+    if (starved(r, now)) return false;
+    return higher_rank_waits(row_rank(r, now), now);
+}
+
+// (PLAN-first-word-rank-145) r is the only high one: no queued request and no other reading row stands at r's
+// effective rank or above - then r may take a second piece in a row (read_rows), the decode steps between its
+// pieces costing it (16 rows a step)
+bool HostLoop::sole_top_reader(const Row& r, Clock::time_point now) const {
+    const int mine = row_rank(r, now);
+    for (const Pending& p : queue_)
+        if (effective_rank(p, now) >= mine) return false;
+    for (const Row& o : rows_)
+        if (o.used && !o.cancel && &o != &r && o.phase == Phase::reading && row_rank(o, now) >= mine) return false;
+    return true;
+}
+
+// (PLAN-first-word-rank-145) The pause's log line - one per pause, which chat, how long.  The pause is marked
+// when it begins (the next piece is the one skipped) and the line goes when it ends: the higher rank's first
+// token is out, the read is starved (the guard's piece), or the row left the reading phase.
+void HostLoop::note_rank_pauses(Clock::time_point now) {
+    if (!cfg_.rank_reads) return;
+    for (Row& r : rows_) {
+        const bool paused = r.used && r.phase == Phase::reading && !r.cancel && !reads(&r) && rank_paused(r, now);
+        const bool was = r.rank_paused_at.time_since_epoch().count() != 0;
+        if (paused && !was) r.rank_paused_at = now;
+        else if (!paused && was) {
+            const double s = std::chrono::duration<double>(now - r.rank_paused_at).count();
+            const int64_t at = r.rec ? (int64_t) r.rec->fed.size() : 0;
+            r.rank_paused_at = {};
+            std::fprintf(stderr, "[host] slot %d: its read paused %.1f s for a higher rank at %lld of %zu tokens; it goes on\n",
+                         r.req.slot, s, (long long) at, r.req.prompt.size());
+        }
+    }
 }
 
 void HostLoop::admit() {
@@ -1224,6 +1354,7 @@ bool HostLoop::read_group(bool& worked) {
     for (Row* const r : read_order_) {
         if ((int) reading_.size() == m_.reads_together()) break;
         if (!r->used || r->phase != Phase::reading || r->cancel || r->hold.sits_out(now_ms())) continue;
+        if (rank_paused(*r, Clock::now())) continue;   // (PLAN-first-word-rank-145) a lower read pauses: it is not read together
         if (!r->req.pictures.empty() || !r->req.img_keys.empty() || !r->rec->img_keys.empty()) continue;
         read_ready(*r, worked);
     }

@@ -426,11 +426,12 @@ struct Rig {
     }
     void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0,
                 int lp_top = -1, int last_n = 0, float rep = 1.0f, float freq = 0.0f, float pres = 0.0f,
-                int64_t root_doc = -1, float top_p = 0.95f) {
+                int64_t root_doc = -1, float top_p = 0.95f, int rank = 5) {
         sched::Submit s;
         s.slot = slot;
         s.prompt = std::move(prompt);
         s.max_new = max_new;
+        s.rank = rank;   // (PLAN-first-word-rank-145) the wire's rank=<n> as the server parses it
         s.params.greedy = temp <= 0;
         s.params.temperature = (float) temp;
         s.params.seed = seed;
@@ -5072,6 +5073,207 @@ void slow_read_chat_bound_case(bool device) {
     toy::faults().read_hold_ms = 0;
 }
 
+// (PLAN-first-word-rank-145) The request's rank orders the READS too: of the waiting and running reads the
+// highest effective rank goes first, then today's order (least left, starvation guard).  Here the shorter read
+// (32 tokens - least left first today) against the higher rank's longer one (48): off, today's order reads the
+// shorter (admitted first, row 0) first; on, the rank-8 read's pieces go first.  The aging's lift is at most 3
+// (aged_rank), so an aged 2 reaches 5 and never overtakes an 8.
+void rank_read_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), reads by rank" : "host seat, reads by rank";
+    const auto first_of = [](const std::vector<int>& reads, int slot) {
+        return (int) (std::find(reads.begin(), reads.end(), slot) - reads.begin());
+    };
+    {   // the order: the higher rank's read goes first, the lower's after (its state kept - nothing read twice)
+        int after[2][2];   // [read slot][0: off, 1: on] -> its first read call AFTER the rank-8 one arrived
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1);
+            const auto pa = prompt_of(61, 32), pb = prompt_of(62, 48);
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 2);   // (rank 2, the shorter)
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[0].read.empty());
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);   // (rank 8, the longer)
+            const int at = (int) r->ev.reads.size();
+            r->run();
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+            const auto tail = std::vector<int>(r->ev.reads.begin() + at, r->ev.reads.end());
+            after[0][on] = first_of(tail, 0);
+            after[1][on] = first_of(tail, 1);
+        }
+        std::fprintf(stderr, "[rank-reads] after the rank-8 one arrived, the shorter read's first call at %d, the "
+                     "rank-8 read's at %d (off); %d and %d (on)\n", after[0][0], after[1][0], after[0][1], after[1][1]);
+        CHECK(after[0][0] < after[1][0]);   // (off: today's order - the shorter, admitted first, reads first)
+        CHECK(after[1][1] < after[0][1]);   // (on: the highest effective rank's read goes first)
+    }
+    {   // the pause: while the rank-8 one reads, the rank-5 read stops at its next piece and goes on after the
+        // rank-8 one's first token (its state kept - nothing read twice); off: both read on as today
+        bool clean[2] = {true, true}, paused_only_up[2] = {false, false};
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1);
+            const auto pa = prompt_of(71, 64), pb = prompt_of(72, 64);
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[0].read.empty());
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);   // (rank 8, the longer one now)
+            const int at = (int) r->ev.reads.size();
+            r->run();
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));   // (nothing read twice: both answers right)
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+            for (const int slot : {0, 1}) {   // (no read twice: each slot's read positions grow)
+                int64_t last = -1;
+                for (const auto& e : r->ev.order) {
+                    if (e.first != slot || e.second < 0) continue;
+                    if (e.second <= last) clean[on] = false;
+                    last = e.second;
+                }
+            }
+            // on: between the rank-8 one's arrival and its first token only its reads go - the rank-5 read is paused
+            const auto tail = std::vector<int>(r->ev.reads.begin() + at, r->ev.reads.end());
+            const auto tok = std::find(tail.begin(), tail.end(), -1);
+            paused_only_up[on] = tok != tail.end() && std::none_of(tail.begin(), tok, [](int s) { return s == 0; });
+        }
+        CHECK(clean[0] && clean[1]);
+        std::fprintf(stderr, "[rank-reads] the paused read's pieces all after the higher one's first token: %s (on); "
+                     "nothing read twice: %s %s\n", paused_only_up[1] ? "yes" : "no", clean[0] ? "yes" : "no",
+                     clean[1] ? "yes" : "no");
+        CHECK(paused_only_up[1]);
+        CHECK(!paused_only_up[0]);   // (off: today - the lower read goes on beside the higher one)
+    }
+    {   // the starvation guard: the rank-8 one waits in the queue (one row only) - the lower read never stops for
+        // more than read_starve_s without a piece: it gets one at least every read_starve_s and goes on, then the
+        // higher one is admitted (off: today's path, both answer as before)
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 1, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; hc.read_starve_s = 0.05; }, 1, 1);
+            const auto pa = prompt_of(73, 32), pb = prompt_of(74, 8);
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[0].read.empty());
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->run(200000);
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+        }
+    }
+    {   // equal ranks unchanged: with all ranks equal the switch changes nothing - each read's chunk order and
+        // the tokens are exactly as today (off vs on), the new request arriving mid-read and all
+        std::vector<int64_t> rd[2][2];   // [slot][0: off, 1: on]
+        std::vector<int32_t> tk[2];
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1);
+            const auto pa = prompt_of(81, 32), pb = prompt_of(82, 48);
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);   // (rank 5 like the first)
+            r->run();
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+            rd[0][on] = r->ev.s[0].read, rd[1][on] = r->ev.s[1].read;
+            tk[on].insert(tk[on].end(), r->ev.s[0].toks.begin(), r->ev.s[0].toks.end());
+            tk[on].insert(tk[on].end(), r->ev.s[1].toks.begin(), r->ev.s[1].toks.end());
+        }
+        std::fprintf(stderr, "[rank-reads] equal ranks: the reads and the tokens %s (on vs off)\n",
+                     rd[0][0] == rd[0][1] && rd[1][0] == rd[1][1] && tk[0] == tk[1] ? "exactly as today" : "CHANGED");
+        CHECK(rd[0][0] == rd[0][1] && rd[1][0] == rd[1][1]);
+        CHECK(tk[0] == tk[1]);
+    }
+    {   // (PLAN step 3) the guard's piece is sized by time while the higher one waits: the rank-5 read's chunk
+        // that starts after the rank-8 one's arrival is about a second at the measured rate (read_hold_ms 1200:
+        // a 1024-token chunk measures 0.853 tok/ms, the by-time chunk is 768), not the whole chunk - and the
+        // answer is the same either way
+        using V = std::vector<int64_t>;
+        V a_reads[2];
+        for (const bool on : {false, true}) {
+            toy::faults().read_hold_ms = 1200;
+            auto r = std::make_unique<Rig>(device, 1, 0, 8, 64, "", 1024, -1, 4096, nullptr, 2048,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; hc.read_starve_s = 0.05; }, 1, 1);
+            const auto pa = prompt_of(83, 2048), pb = prompt_of(84, 29);
+            r->submit(0, pa, 3, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();   // (the read has begun)
+            CHECK(!r->ev.s[0].read.empty());
+            r->submit(1, pb, 3, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);   // (rows=1: it waits in the queue)
+            r->run(200000);
+            toy::faults().read_hold_ms = 0;
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 3));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 3));
+            a_reads[on] = r->ev.s[0].read;
+        }
+        std::string fmt;
+        for (int64_t x : a_reads[1]) fmt += std::to_string(x) + " ";
+        std::string fmt0;
+        for (int64_t x : a_reads[0]) fmt0 += std::to_string(x) + " ";
+        std::fprintf(stderr, "[rank-reads] the lower read's chunks while the higher one waits: %s-> %s\n",
+                     fmt0.c_str(), fmt.c_str());
+        CHECK(!a_reads[0].empty() && !a_reads[1].empty());
+        CHECK(a_reads[0].back() == 2048 && a_reads[1].back() == 2048);   // (both read the whole prompt)
+        CHECK(a_reads[1].size() > 1 && a_reads[1][1] < a_reads[0][1]);   // (on: the piece after the arrival is
+                                                                          //  the by-time 768, not the whole chunk)
+    }
+    {   // (PLAN step 4) the only high one takes up to 2 pieces in a row: with a long answer decoding beside, the
+        // rank-8 read reaches its first word in fewer steps than the off run (a decode step - 16 rows a step on
+        // the card - between its pieces costs it); the lower answer goes on all the same and answers right
+        int steps[2] = {0, 0};
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 3, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1);
+            const auto pa = prompt_of(91, 64), pb = prompt_of(92, 32), pc = prompt_of(93, 8);
+            r->submit(2, pc, 300, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 2);   // (the long answer)
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            int n = 0;
+            while (r->ev.s[0].toks.empty() && r->ev.s[0].error.empty() && n < 100000) {
+                if (!r->loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                ++n;
+            }
+            steps[on] = n;
+            r->run();
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length" && r->ev.s[2].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+            CHECK(r->ev.s[2].toks == toy::toy_greedy(pc, 300));   // (the lower answer went on and answered right)
+        }
+        std::fprintf(stderr, "[rank-reads] steps to the rank-8 read's first word beside a decoding answer: %d (off), "
+                     "%d (on)\n", steps[0], steps[1]);
+        CHECK(steps[1] < steps[0]);   // (on: two pieces in a row - fewer decode steps between them)
+    }
+    {   // (PLAN step 5) four high reads at once (four voice questions): read together where the family can
+        // (toy-join's reads_together 4), not one after the other - with the switch on every read call is a
+        // shared one taking all four (4 parts a call); off: one part a call, one after the other
+        int calls[2] = {0, 0}, parts[2] = {0, 0}, per_conv[2] = {0, 0};
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 4, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1, "toy-join");
+            const auto p0 = prompt_of(101, 32), p1 = prompt_of(102, 32), p2 = prompt_of(103, 32), p3 = prompt_of(104, 32);
+            r->submit(0, p0, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->submit(1, p1, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->submit(2, p2, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->submit(3, p3, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->run();
+            const std::vector<int32_t> ps[4] = {p0, p1, p2, p3};
+            for (const int s : {0, 1, 2, 3}) {
+                CHECK(r->ev.s[s].finish == "length");
+                CHECK(r->ev.s[s].toks == toy::toy_greedy(ps[s], 2));
+            }
+            auto& c = toy::read_counts_of(*r->model);
+            calls[on] = c.calls, parts[on] = c.parts;
+            per_conv[on] = c.by_conv.empty() ? 0 : (int) c.by_conv.begin()->second;
+        }
+        std::fprintf(stderr, "[rank-reads] four high reads at once: read calls %d (off), %d (on); parts %d/%d; "
+                     "one conversation's parts %d/%d\n", calls[0], calls[1], parts[0], parts[1], per_conv[0], per_conv[1]);
+        CHECK(parts[0] == calls[0]);                   // (off: one part a call - the lone path, one after the other)
+        CHECK(calls[1] > 0 && parts[1] == 4 * calls[1]);   // (on: every call is shared by all four - together)
+        CHECK(per_conv[1] * 4 == parts[1]);            // (each of the four read the same number of chunks)
+    }
+}
+
 int main() {
     sweep_stale_temp_dirs();
 #ifndef _WIN32
@@ -5120,6 +5322,8 @@ int main() {
     read_wait_cases(true);
     read_company_cases(false);
     read_company_cases(true);
+    rank_read_cases(false);
+    rank_read_cases(true);
     slow_read_chat_case(false);
     slow_read_chat_case(true);
     slow_read_chat_bound_case(false);
