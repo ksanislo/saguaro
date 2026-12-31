@@ -44,16 +44,23 @@ def public_name(path: Path) -> str:
 
 def find_config(root: Path, name) -> Path | None:
     """The installed model's config a request names: its API name, with or without ":latest", .json, or the leading
-    family name ("maya-" of an older install as well as "saguaro-", tools/config_names.py); None when nothing
-    matches."""
+    family name ("maya-" of an older install as well as "saguaro-", tools/config_names.py), in any case - the one
+    lookup `match_name` runs on a listing's entries, the request's exact spelling winning between names that differ
+    only in case; None when nothing matches."""
     n = str(name or "").strip()
     n = n.removesuffix(":latest").removesuffix(".json")
     if not n or "/" in n or "\\" in n or n.startswith("."):
         return None
+    want = name_key(n)
+    first = None
     for p in models.config_paths(root):
-        if config_names.matches(p.name.removesuffix(".json"), n):
+        stem = p.name.removesuffix(".json")
+        if not config_names.matches(name_key(stem), want):
+            continue
+        if n in (stem, config_names.bare(stem)):        # (the exact spelling wins, as match_name's does)
             return p
-    return None
+        first = first or p
+    return first
 
 
 def name_key(v) -> str:
@@ -61,24 +68,53 @@ def name_key(v) -> str:
     return str(v or "").strip().lower().removesuffix(":latest").removesuffix(".json")
 
 
+def exact_key(v) -> str:
+    """A model name as the tie-break compares it: trimmed, without a ":latest" tag or a ".json" ending - the case
+    kept, because between two names that differ only in case the exact spelling is the one meant (request-facts-145
+    step 5)."""
+    return str(v or "").strip().removesuffix(":latest").removesuffix(".json")
+
+
+def spellings(entry) -> list:
+    """The names a models listing's entry goes by, as its config spells them: the config's file name, its display
+    name (the leading family name off) and the model's own name - the spellings `spelled_as` compares."""
+    e = entry or {}
+    stem = str(e.get("file") or "").removesuffix(".json")
+    return [s for s in (stem, config_names.bare(stem), str(e.get("model") or "")) if s]
+
+
+def spelled_as(name, entry) -> bool:
+    """The request's name is this entry's name spelled exactly - the same characters in the same case, trimmed,
+    ":latest" / ".json" aside (`exact_key`, over the entry's file name, display name and model name): between two
+    ids that differ only in case, the exact spelling is the model the request means."""
+    want = exact_key(name)
+    return bool(want) and any(want == exact_key(s) for s in spellings(entry))
+
+
 def match_name(name, entries) -> dict | None:
     """The installed model a request names, out of a models listing's entries (models.describe() shapes: "file",
     "model"): the config's own name (its file without .json, with or without ":latest", ".json" or the leading
     family name of either family, case-insensitive, the way find_config takes them) or the model's own name (its
-    config's "model_name", case-insensitive); a config name beats a model name when both match.  None for an empty
-    name or no match.  Pure: the entries come in, nothing is read."""
+    config's "model_name", case-insensitive); a config name beats a model name when both match, and between names
+    that differ only in case the request's exact spelling wins (`spelled_as`) - two ids that differ in nothing but
+    case are told apart by it.  None for an empty name or no match.  Pure: the entries come in, nothing is read."""
     want = name_key(name)
     if not want or want in ("maya-", "saguaro-"):
         return None
+    first = None
     for e in entries or ():
         stem = name_key((e or {}).get("file"))
         if stem and config_names.matches(stem, want):
-            return e
+            if spelled_as(name, e):
+                return e
+            first = first or e
     for e in entries or ():
         got = name_key((e or {}).get("model"))
         if got and got == want:
-            return e
-    return None
+            if spelled_as(name, e):
+                return e
+            first = first or e
+    return first
 
 
 def _iso(t) -> str:

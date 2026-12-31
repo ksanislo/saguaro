@@ -1453,6 +1453,15 @@ class ContextOverflow(ValueError):
     context overflow and answer by compacting the conversation (#432)."""
     code = "context_length_exceeded"
 
+    def __init__(self, message, prompt_tokens=None, max_tokens=None, limit=None):
+        super().__init__(message)
+        # request-facts-145 step 1 (CHOLLA-API "Errors"): the sizes the 400 carries beside the envelope, so a
+        # gateway can act on the refusal.  A value that is not known stays None - errors.from_exception leaves it
+        # out of the body, never guessing it.
+        self.prompt_tokens = prompt_tokens
+        self.max_tokens = max_tokens
+        self.limit = limit
+
 
 class ConfigInvalid(RuntimeError):
     """The config's "settings" block failed validation (ERR-12 config_invalid, CFG-1): the load stops before the
@@ -4900,6 +4909,7 @@ class RequestStat:
                 "priority": self.priority, "paused_for_priority": self.paused_for_priority,   # (R122: the tag, and
                 #  its words while it waits: "paused for a higher-priority request")
                 "key": self.key_name,                 # (1.2.5: the key that asked, by its name - never the key)
+                "client": self.client,                # (request-facts-145 step 4: the client's own name, if it sent one)
                 "max_tokens": self.max_tokens, "prompt_read": pr[0] if pr else None, "prompt_total": pr[1] if pr else None,
                 "prefill_tok_s": round(self.read_rate_1s, 1) if not self.first_token and self.read_rate_1s else None,
                 "prefill_shared": self.read_shared,     # (it read beside another chat: that rate is a shared clock's)
@@ -7078,6 +7088,7 @@ class Service:
                          "state": "queued", "phase": None,
                           "priority": st.priority, "paused_for_priority": st.paused_for_priority,   # (R122)
                           "key": st.key_name,           # (1.2.5: the key's name beside its priority)
+                          "client": st.client,          # (request-facts-145 step 4: the client's own name)
                          "prompt_tokens": st.prompt_tokens or None, "prompt_read": None, "prompt_total": None,
                          "generated": 0, "max_tokens": st.max_tokens, "tok_s": None, "prefill_tok_s": None,
                          "turbo": dict(st.turbo) if st.turbo else None,
@@ -8435,30 +8446,41 @@ class Service:
             self.embeddings.path = combined
         if turn is not None:
             turn.length = len(ids)
-        ctx = self.engine.max_context
+        reported = self.engine.max_context
+        ctx = reported
         if ctx <= 0:
-            if getattr(self.engine, "starting", False):   # (a reload / /models/load / a restart under way: the start
-                raise BadBody(503, "the model is starting; try again in a moment")   # has not reported its context)
             # F2: a failed start leaves max_context 0 (QFN's __init__ zeroes it before READY).  Size the request
             # against the last known context - the engine's known_ctx, or the one a failed restart kept - so it
             # reaches run(), which starts the engine again (ensure_engine, with its back-off), instead of answering
             # "the model is starting" for ever: the stuck server after three failed starts on the P40, 12-04.
+            # (request-facts-145 step 1: a reload / /models/load / a restart under way (#344) has not reported its
+            #  context yet either, but the last known one still sizes the request: a prompt too long for it is
+            #  refused at once - no load started, no wait taken.  The retryable 503 below stays for the requests
+            #  the context cannot refuse.)
             ctx = getattr(self.engine, "known_ctx", 0)
-            if ctx <= 0:
-                raise BadBody(503, "the model is starting; try again in a moment")
+        if ctx <= 0:
+            raise BadBody(503, "the model is starting; try again in a moment")
         room = ctx - CTX_SLACK - len(ids)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 raise ContextOverflow(f"maximum context length is {ctx} tokens; prompt "
                                       f"({len(ids)} tokens) leaves no room to answer in the context; requests are "
-                                      "never truncated")
+                                      "never truncated",
+                                      prompt_tokens=len(ids),
+                                      max_tokens=max_new if max_new and max_new > 0 else None,
+                                      limit=ctx - CTX_SLACK)
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 raise ContextOverflow(f"maximum context length is {ctx} tokens; prompt "
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
-                                      "are never truncated")
+                                      "are never truncated",
+                                      prompt_tokens=len(ids), max_tokens=max_new, limit=ctx - CTX_SLACK)
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
+        if ctx != reported and getattr(self.engine, "starting", False):
+            # (request-facts-145 step 1: the engine is starting with no context of its own yet - the request fits
+            #  the last known one, so it is not refused, but the engine is not READY: #344's retryable 503.)
+            raise BadBody(503, "the model is starting; try again in a moment")
         # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
         # (Muse Glimmer always thinks - "thinking off" is effort low, Q13 / llama.cpp #35191 - so its parser is
         # always in the reasoning state: the to=self channel is the reasoning, the other channels the answer.
@@ -8484,6 +8506,10 @@ class Service:
 
     def count_tokens(self, req: dict) -> dict:
         return families.count_tokens(self, req)  # (serve/families/: POST /api/tokens, the context meter)
+
+    def count_tokens_anthropic(self, req: dict) -> dict:
+        # (serve/families/: POST /v1/messages/count_tokens - Anthropic's counter, the same count)
+        return families.count_tokens_anthropic(self, req)
 
     @staticmethod
     def _say_malformed(parser):
@@ -9312,7 +9338,9 @@ class Service:
         turn_exc = None                                 # (PLAN-request-list-145: the error itself, for the row's
         #  error_code - the turn record keeps the sentence, the row keeps the code)
         stat = RequestStat()                            # this request's live figures
-        stat.spec_off = request_spec_off(sampling)
+        if cancel is not None:                          # (request-facts-145 step 2: the handler answers this
+            cancel._saguaro_stat = stat                 #  request's 5xx with the "started" fact read off the
+        stat.spec_off = request_spec_off(sampling)      #  request's OWN state - the cancel it shares with _answer)
         stat.turbo = turbo_live.turbo_of(sampling)      # (the Monitor's Turbo badge shows its options)
         stat.id, stat.api = next(self._req_ids), (sampling or {}).get("_api")
         stat.key_name = (sampling or {}).get("_key_name")   # (1.2.5: the key's name beside its priority in the Monitor)
@@ -9982,6 +10010,7 @@ class Service:
                         "spec_off": stat.spec_off,
                         "priority": stat.priority,      # (R122: the level it queued and answered at)
                         "key": stat.key_name,           # (1.2.5: the key that asked, by name - never the key)
+                        "client": stat.client,          # (request-facts-145 step 4: the client's own name, if it sent one)
                         "turbo": dict(stat.turbo) if stat.turbo else None,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
@@ -10035,8 +10064,9 @@ class Service:
                     #  id GET /requests' row carries, so a row and the log's line match.  No id: nothing added, and
                     #  the line is exactly what it was.)
                     _rid = f" id={stat.request_id}" if stat.request_id else ""
+                    _c_suffix = f" client={stat.client}" if stat.client else ""
                     print(f"[saguaro] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
-                          f"({finish}, cancel={cancel.is_set()}){_rid}{hit_msg}{_p_suffix}", flush=True)
+                          f"({finish}, cancel={cancel.is_set()}){_rid}{hit_msg}{_p_suffix}{_c_suffix}", flush=True)
                     if priority_reads_on() and now - self._prio_log_t >= 30.0:   # (P4: the tally split by priority,
                         print(f"[saguaro] {prio_log(self.prio_stats)}", flush=True)   #  at most one line per 30 s)
                         self._prio_log_t = now
@@ -10515,17 +10545,24 @@ class StreamJob:
             self.items.append(c)
             self.cv.notify_all()
 
+    def _started(self):
+        """request-facts-145 step 2: this job's "started" fact for its error event - the request's OWN state, the
+        RequestStat Service._answer put on the cancel this job shares with it (read_pos / first_token)."""
+        stat = getattr(self.cancel, "_saguaro_stat", None)
+        return True if stat is None else row_started(stat)
+
     def _run(self, chunks):
         try:
             for c in chunks:
                 if c is not None:                      # heartbeats: each reader writes its own
                     self._add(c)
         except EngineDied as e:
-            self._add(errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it"))
+            err = errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it")
+            self._add(errors.stamp_started(err, started=self._started()))   # (request-facts-145 step 2)
         except Exception as e:  # noqa: BLE001 - the engine's ERR after the stream started, or anything else
-            self._add(errors.from_exception(e, default=errors.ENGINE_FAULT))   # (the one conversion; a
-                                                                                #  WaitExpired's wait_expired code
-                                                                                #  with it, ERR-10)
+            # (the one conversion; a WaitExpired's wait_expired code with it, ERR-10)
+            err = errors.from_exception(e, default=errors.ENGINE_FAULT)
+            self._add(errors.stamp_started(err, started=self._started()))   # (request-facts-145 step 2)
         finally:
             with self.cv:
                 self.done, self.ended = True, time.time()
@@ -10944,6 +10981,9 @@ def make_handler(svc: Service):
             return self.rfile.read(length)
 
         def _json(self, code, obj, retry_after=None):
+            if code is not None and code >= 500:         # (request-facts-145 step 2: every 5xx - however built,
+                errors.stamp_started(obj, status=code,   #  _err / _fail / _shutdown_503 / a site's own - carries
+                                     started=self._request_started())   #  this request's own "started" fact)
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             if retry_after:
@@ -10962,6 +11002,21 @@ def make_handler(svc: Service):
             self._json(status if status is not None else errors.status_of(k),
                        errors.envelope(k, message, **extra),
                        retry_after=retry_after if retry_after is not None else errors.retry_after_of(k))
+
+        def _request_started(self):
+            """request-facts-145 step 2 (CHOLLA-API "Errors"): this request's "started" fact for its 5xx and its
+            stream's error event - True from the first prompt token read or the first answer token written (it has
+            committed to this host), False while nothing has been read or written (another host may take it).  None
+            when there is no request to speak of (a 5xx off the inference routes): unknown, and the contract says
+            unknown is True.  The state is the request's OWN - the RequestStat Service._answer put on the cancel this
+            route shares with it (`_saguaro_stat`): read_pos is the prompt read, first_token the answer begun."""
+            cancel = getattr(self, "_req_cancel", None)
+            if cancel is None:
+                return None                             # (not an inference request: unknown)
+            stat = getattr(cancel, "_saguaro_stat", None)
+            if stat is None:
+                return False                            # (reached a route, but the engine never read a token)
+            return row_started(stat)
 
         def _who(self) -> str:
             """F6: the client behind this request, for the switch and unload log lines - its address, and its
@@ -11133,7 +11188,8 @@ def make_handler(svc: Service):
             except OSError:
                 cancel.set()                               # the client went away: stop the answer
                 return
-            out = (errors.from_exception(box["error"], default=errors.ENGINE_FAULT) if "error" in box
+            out = (errors.stamp_started(errors.from_exception(box["error"], default=errors.ENGINE_FAULT),
+                                        started=self._request_started()) if "error" in box
                    else box["body"])          # SCHED-11a: the status went with the headers; the error rides
                                               # in the body as the ERR envelope (serve/errors.py - a
                                               # WaitExpired's wait_expired code with it, ERR-10)
@@ -11327,7 +11383,13 @@ def make_handler(svc: Service):
             except ValueError as e:
                 if self.answer_started:
                     raise
-                self._err(errors.INVALID_REQUEST, str(e))
+                if isinstance(e, ContextOverflow):
+                    # (request-facts-145 step 1: the too-long refusal goes through the one conversion - its
+                    #  context_length_exceeded code and the request's sizes ride the 400, as on every other
+                    #  answer path (#432); a plain ValueError below stays the ERR-2 it always was)
+                    self._json(errors.status_of(errors.CONTEXT_LENGTH_EXCEEDED), errors.from_exception(e))
+                else:
+                    self._err(errors.INVALID_REQUEST, str(e))
             except QE.EngineStuck as e:                 # the engine is still releasing GPU/RAM - on Windows a
                 if self.answer_started:                 #  child stuck in ExitProcess holds the card: a 503 that
                     raise                              #  says so, never a dropped connection (as /models/unload's
@@ -11401,17 +11463,28 @@ def make_handler(svc: Service):
             served id /v1/models shows, the config's aliases, its config's stem and the model's own name -
             case-insensitive, with ":latest" / ".json" / the leading family name tolerated, as the listings show
             them; `hit` then its listing row, None when no config of it is listed), "other" for another installed
-            model (`hit` its row), "unknown" for a name no installed model has.  An empty name is "loaded": no
-            model named, the loaded model answers those."""
+            model (`hit` its row), "unknown" for a name no installed model has.  A name in any case is the name it
+            spells case-insensitively, on the one lookup (model_api.match_name, find_config's twin); two ids that
+            differ only in case are told apart by the request's exact spelling (spelled_as): it wins, and with no
+            exact spelling the loaded model answers.  The loaded model's own names keep shadowing whatever else is
+            installed under a near-identical name (alias_collisions, review N2): spelled exactly they are answered
+            with no listing read at all, in another case they are answered unless the request spells another
+            installed model's name exactly.  An empty name is "loaded": no model named, the loaded model answers
+            those."""
             if not name:
                 return "loaded", None, None
-            if model_api.name_key(name) in {model_api.name_key(n) for n in svc.model_names()}:
-                return "loaded", None, None                    # (the loaded model's served id or an alias)
+            names = svc.model_names()
+            if model_api.exact_key(name) in {model_api.exact_key(n) for n in names}:
+                return "loaded", None, None                # (the loaded model's served id or an alias, as it is spelled here)
             entries = svc.model_listing()
             run = next((m for m in entries if m["running"]), None)
             hit = model_api.match_name(name, entries)
             if hit is not None and run is not None and hit["file"] == run["file"]:
                 return "loaded", hit, run                    # (the loaded model by its config's stem or model_name)
+            if model_api.name_key(name) in {model_api.name_key(n) for n in names}:
+                if hit is not None and model_api.spelled_as(name, hit):
+                    return "other", hit, run                  # (two ids differing only in case: the exact spelling wins)
+                return "loaded", None, None                   # (the loaded model's served id or an alias, in another case)
             return ("other", hit, run) if hit is not None else ("unknown", None, run)
 
         def _strict_refusal(self, name):
@@ -11620,7 +11693,8 @@ def make_handler(svc: Service):
             # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
             #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
             cancel = threading.Event()
-            watch_client(self, cancel)
+            self._req_cancel = cancel                   # (request-facts-145 step 2: this request's 5xx and its
+            watch_client(self, cancel)                  #  stream's error event carry "started" off its own state)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
                                                  guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -11673,7 +11747,10 @@ def make_handler(svc: Service):
                 chunks.close()
             except EngineDied as e:
                 if self.answer_started:
-                    line(errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it"))
+                    err = errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it")
+                    errors.stamp_started(err, kind=errors.ENGINE_FAULT,     # (request-facts-145 step 2: the
+                                         started=self._request_started())   #  stream's error event carries it)
+                    line(err)
                 else:
                     self._err(errors.ENGINE_CRASHED, f"{e}; the next request restarts it")
             finally:
@@ -12165,6 +12242,7 @@ def make_handler(svc: Service):
             self._err(errors.MODEL_LOADING, message, retry_after=5)
 
         def do_POST(self):
+            self._req_cancel = None                      # (a kept-open connection: never the request before this one's)
             if not self._authorized() or self._foreign_page():
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
@@ -12326,6 +12404,11 @@ def make_handler(svc: Service):
                                req.get("model"))
                 if path == "/api/tokens":                    # the context meter: a prompt's size, nothing run
                     self._json(200, svc.count_tokens(req))
+                    return
+                if path == "/v1/messages/count_tokens":      # (request-facts-145 step 3: Anthropic's counter -
+                    #  its body in, {"input_tokens": n} out, the door's key /v1/messages' own; nothing runs, so
+                    #  nothing is waited for either: a request in flight holds the engine, the counter answers)
+                    self._json(200, svc.count_tokens_anthropic(req))
                     return
                 if path == "/tokenize":                      # llama.cpp's and vLLM's: a text's or a prompt's ids
                     self._json(200, svc.tokenize(req))
@@ -12840,7 +12923,8 @@ def make_handler(svc: Service):
                     return self._background_stream(owner, out["id"])
                 return self._json(200, out)
             cancel = threading.Event()
-            watch_client(self, cancel)
+            self._req_cancel = cancel                   # (request-facts-145 step 2: this request's 5xx and its
+            watch_client(self, cancel)                  #  stream's error event carry "started" off its own state)
             events = self._response_work(req, sampling, history, validation, owner, cancel)
             try:
                 if not req.get("stream"):
@@ -12936,6 +13020,7 @@ def make_handler(svc: Service):
             # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
             #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
             cancel = threading.Event()
+            self._req_cancel = cancel                   # (request-facts-145 step 2: "started" for this request's 5xx)
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
@@ -12990,12 +13075,17 @@ def make_handler(svc: Service):
                 # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
                 why = str(e) if svc.stopping else f"{e}; the next request restarts it"
                 err = errors.envelope(errors.ENGINE_FAULT, why)
+                errors.stamp_started(err, kind=errors.ENGINE_FAULT,     # (request-facts-145 step 2: the stream's
+                                     started=self._request_started())   #  error event carries "started" too)
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except WaitExpired as e:                          # ERR-10: the client's deadline ran out mid-stream
                 err = errors.from_exception(e)                 # (the headers are sent, so it rides the stream,
+                errors.stamp_started(err, kind=errors.WAIT_EXPIRED,     # (request-facts-145 step 2:
+                                     started=self._request_started())   #  "started" rides the error event too)
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")   #  code and all)
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = errors.envelope(errors.ENGINE_FAULT, str(e))   # headers are sent, so no 400 now
+                errors.stamp_started(err, kind=errors.ENGINE_FAULT, started=self._request_started())
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
         def _stream_job(self, job: StreamJob, n: int):
@@ -13060,6 +13150,7 @@ def make_handler(svc: Service):
             # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
             #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
             cancel = threading.Event()
+            self._req_cancel = cancel                   # (request-facts-145 step 2: "started" for this request's 5xx)
             watch_client(self, cancel)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
                                                  guard=svc._loop_guard_on(req))
@@ -13101,12 +13192,15 @@ def make_handler(svc: Service):
                 # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
                 why = str(e) if svc.stopping else f"{e}; the next request restarts it"
                 err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(why)}}
+                errors.stamp_started(err, kind=errors.ENGINE_FAULT, started=self._request_started())   # (step 2)
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except WaitExpired as e:                          # ERR-10: the client's deadline ran out mid-stream
                 err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(e)}}
+                errors.stamp_started(err, kind=errors.WAIT_EXPIRED, started=self._request_started())   # (step 2)
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(e)}}
+                errors.stamp_started(err, kind=errors.ENGINE_FAULT, started=self._request_started())   # (step 2)
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
 
     return Handler
@@ -13810,6 +13904,9 @@ def make_loading_handler(state: LoadState):
             pass
 
         def _json(self, code, obj, retry_after=None):
+            if code is not None and code >= 500:         # (request-facts-145 step 2: every 5xx carries "started";
+                errors.stamp_started(obj, status=code,   #  here the engine is still loading, so nothing of any
+                                     started=False)      #  prompt has been read - another host may take it)
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             if retry_after:

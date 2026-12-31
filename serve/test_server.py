@@ -2853,7 +2853,7 @@ class KeyPriority(unittest.TestCase):
 
     def test_a_bad_priority_is_a_clear_startup_error(self):
         from serve.server import key_entries
-        for bad in ("urgent", "background", "idle", 5, True, {"p": 1}):    # any value that is not the three names
+        for bad in ("urgent", "background", "idle", 10, -1, True, {"p": 1}):    # any value that is neither 0-9 nor one of the three names
             with self.assertRaises(ValueError, msg=repr(bad)) as cm:
                 key_entries(["plain-key", {"key": "sk-secret", "name": "agents", "priority": bad}])
             self.assertIn("api_key entry 2 ('agents')", str(cm.exception))  # names the entry ...
@@ -3557,14 +3557,14 @@ class QueuedKeepAlives(GoneClients):
             s = self.send_to(path, body)
             self.assertTrue(self.wait(lambda: self.queued() == 1), path)
             waited = self.read_for(s, 1.0)
-            self.assertGreaterEqual(waited.count(b": keep-alive"), 3, (path, waited[-300:]))
+            self.assertGreaterEqual(waited.count(b": saguaro waiting started=false"), 3, (path, waited[-300:]))
             self.assertNotIn(b"hello", waited)                         # (still queued: nothing answered yet)
             s.close()
             self.assertTrue(self.wait(lambda: self.queued() == 0), path)   # (gone while queued: left the line)
         # the answer after a wait: unchanged
         s = self.send_to("/v1/chat/completions", {"max_tokens": 64, "stream": True, "messages": msg})
         self.assertTrue(self.wait(lambda: self.queued() == 1))
-        self.assertIn(b": keep-alive", self.read_for(s, 0.5))
+        self.assertIn(b": saguaro waiting started=false", self.read_for(s, 0.5))
         self.engine.release.set()
         rest = self.read_for(s, 10, b"data: [DONE]")
         s.close()

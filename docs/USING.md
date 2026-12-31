@@ -21,8 +21,10 @@ Back to the [README](../README.md).
   has - `claude-...`, `gpt-4o` - is answered by the loaded model). Tool calls are
   streamed as the model writes them, and a long prompt's reading progress too when a request asks for it
   (`"return_progress": true`). A web page served from another address can call it too once you allow its address
-  (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)). Every route, field and answer code:
-  below, and the Ollama-shaped model API in the same list.
+  (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)). A request can name itself -
+  `X-Saguaro-Client` (up to 32 characters of `A-Z`, `a-z`, `0-9`, `.`, `_` or `-`; anything else is ignored): the
+  Monitor shows the name beside its rows and the request's log line carries it - display and log only, never rights
+  or order. Every route, field and answer code: below, and the Ollama-shaped model API in the same list.
 - **Priority:** an API request can ask to run ahead of, or behind, the others - `"priority": "high" | "normal" |
   "low"` or any number 0-9 - or the `X-Saguaro-Priority` header - so a person's question steps an agent's long
   answer aside at its next
@@ -151,13 +153,16 @@ page's engine is still starting, every route but the page's files and `/health` 
 | DELETE | `/v1/responses/{id}` | forgets it: `{"id", "object": "response.deleted", "deleted": true}` |
 | POST | `/v1/responses/{id}/cancel` | cancels a background response (400 for one that is not background) |
 | POST | `/v1/messages` | Anthropic Messages (Claude Code); a `?beta=true` suffix is ignored; `stream: true` answers SSE events |
+| POST | `/v1/messages/count_tokens` | Anthropic's counter: an Anthropic Messages body, `{"input_tokens": n}` - the same template as the real request renders, nothing run, no engine waited for |
 
 A stored response belongs to the key that created it (without a key: one shared `public` owner), and responses
 are stored only when the request says `"store": true`.
 
 **`/v1/chat/completions` reads:** `model` (checked on every answer path - `/v1/responses` and `/v1/messages` too,
 and the Ollama `/api/chat` / `/api/generate`: the loaded model's own names are answered - its `/v1/models` id, its
-config's stem, the model's name, an `"aliases"` one; a name for another installed model switches the server with
+config's stem, the model's name, an `"aliases"` one - each in any case, and the Ollama `/api/show` and the delete
+take a name in any case too; two installed ids differing only in case are told apart by the request's exact
+spelling, and with none, the loaded model answers; a name for another installed model switches the server with
 `load_by_name` on and is a 409 `model_switch_refused` naming the loaded model with it off, pinned, or under a supervisor that owns the
 switches; one whose files are no longer on this PC is a 404 `model_not_found`; a name no installed model has is answered by the loaded model, supervised or not - so Claude Code, the
 OpenAI SDKs and other tools can point at this server with whatever model name they send (`claude-...`, `gpt-4o`,

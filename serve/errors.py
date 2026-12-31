@@ -90,6 +90,11 @@ KINDS = {k.name: k for k in (CONTEXT_LENGTH_EXCEEDED, INVALID_REQUEST, AUTHENTIC
 
 # the OpenAI-compatible codes that name a kind (from_exception reads an exception's .code with them)
 _BY_CODE = {k.code: k for k in KINDS.values() if k.code}
+# the stable saguaro_codes that name a kind (stamp_started reads a built envelope's own saguaro_code with them,
+# so a stream's error event - whose HTTP status is already out - is told its 5xx from the envelope alone)
+_BY_SAGUARO_CODE = {}
+for _k in KINDS.values():
+    _BY_SAGUARO_CODE.setdefault(_k.saguaro_code, _k)
 
 
 def kind_of(name_or_kind) -> Kind:
@@ -157,17 +162,54 @@ def retry_after_of(kind) -> int | None:
     return kind_of(kind).retry_after
 
 
+# request-facts-145 step 1 (CHOLLA-API "Errors"): the sizes a context_length_exceeded (ERR-1) carries beside the
+# envelope, so a gateway can act on the refusal.  from_exception copies them off the exception when it carries
+# them (serve.server.ContextOverflow); a value that is not known is LEFT OUT, never guessed.
+_SIZES = ("prompt_tokens", "max_tokens", "limit")
+
+
 def from_exception(e: BaseException, default=INVALID_REQUEST) -> dict:
     """The envelope for a raised error - the one conversion (the old serve/server.py error_body): an exception that
     names a kind (.kind) or an OpenAI code of the set (.code, as ContextOverflow's context_length_exceeded)
     answers with it; anything else is the `default` (ERR-2 for a request's own ValueError)."""
     k = getattr(e, "kind", None)
     if k is not None:
-        return envelope(kind_of(k), e)
-    code = getattr(e, "code", None)
-    if code in _BY_CODE:
-        return envelope(_BY_CODE[code], e)
-    return envelope(default, e)
+        kind = kind_of(k)
+    else:
+        kind = _BY_CODE.get(getattr(e, "code", None)) or kind_of(default)
+    body = envelope(kind, e)
+    if kind is CONTEXT_LENGTH_EXCEEDED:      # (the sizes belong to ERR-1 alone - never leaked onto another kind)
+        for field in _SIZES:
+            v = getattr(e, field, None)
+            if v is not None:
+                body["error"][field] = v
+    return body
+
+
+# request-facts-145 step 2 (CHOLLA-API "Errors"): "Every 5xx: started: false (no token of the prompt read, none
+# written: another host may take it) | true. Unknown = true."  The fact rides the error body's own "error" object -
+# the closed envelope's, or a stream's error event's (Anthropic's dialect carries its own there, the field the same).
+# ONE place stamps it; the sites hand it the request's own state (serve.server's _request_started / the stat on the
+# cancel the request shares with Service._answer).  `status` tells a 5xx for a JSON answer (the status going out);
+# `kind` for a stream's error event, whose status is already out (200) and whose error is 5xx by its kind alone.
+def stamp_started(body, status: int | None = None, kind=None, started=None) -> dict:
+    """Stamp the "started" fact on an error body whose HTTP `status` is a 5xx, or whose error is a 5xx `kind`:
+    false = no token of the prompt read, none written (another host may take it); true = it has; unknown (`started`
+    None) = true, but false for model_loading (a switch, a load, held cards: the request never began).  A body with no "error" object, or a non-5xx one, comes back as it is - the field belongs to 5xx
+    alone."""
+    err = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(err, dict):
+        return body
+    k = kind_of(kind) if kind is not None else None
+    if k is None:
+        k = _BY_SAGUARO_CODE.get(err.get("saguaro_code"))   # (the envelope's own kind - a stream's error event)
+    is_5xx = ((status is not None and status >= 500)
+              or (k is not None and k.status is not None and k.status >= 500))
+    if is_5xx:
+        if started is None:     # (a switch, a load, held cards: refused before the request began)
+            started = k is not MODEL_LOADING
+        err["started"] = bool(started)
+    return body
 
 
 class SaguaroError(RuntimeError):

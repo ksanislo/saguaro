@@ -31,9 +31,10 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, LoadState, MockEngine, Service, serve_loading, take_over  # noqa: E402
 from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs for the page's modules)
 
-# the loading gate's answer since PLAN-p5-errors-envelope: the one envelope of serve/errors.py, ERR-7
+# the loading gate's answer since PLAN-p5-errors-envelope: the one envelope of serve/errors.py, ERR-7 - and, since
+# request-facts-145 step 2, the "started" fact (false: the engine is still loading, no token of any prompt is read)
 LOADING = {"error": {"message": "the model is loading", "type": "server_error",
-                     "code": "model_loading", "saguaro_code": "ERR-7"}}
+                     "code": "model_loading", "saguaro_code": "ERR-7", "started": False}}
 
 
 def req(base, method, path, body=None, headers=None, timeout=5):

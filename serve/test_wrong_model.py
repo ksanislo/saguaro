@@ -7,6 +7,10 @@ Ollama /api/chat and /api/generate:
 * the loaded model's own names - its /v1/models id, the config's stem (with ":latest" / ".json" / the leading
   family name), the model's own name, an "aliases" one - are answered, and the reply's "model" field is the model
   that answered;
+* a name in any case is the name it spells case-insensitively - the one lookup (match_name, find_config's twin,
+  which /api/show and the delete run too) reads it on every answer path - and two ids that differ only in case are
+  told apart by the request's exact spelling: it wins, and with no exact spelling the loaded model answers
+  (request-facts-145 step 5);
 * a name no installed model has (a client's own: Claude Code's "claude-...", "gpt-4o", "default", or under
   llama-swap its own id for this model): answered by the loaded model, supervised or not, one log line per
   distinct name - /models/load alone answers it with a 404 naming the loaded model.  With strict model names on
@@ -25,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import sys
 import unittest
@@ -264,6 +269,23 @@ class Switching(Served):
                 self.assertEqual(len(line), 1, log)
                 self.assertIn("Ollama /api", line[0])
 
+    def test_the_exact_spelling_of_a_case_twin_starts_the_switch(self):
+        """request-facts-145 step 5: the loaded model's id installed a second time in another case - the request
+        that spells the twin's id exactly is the twin: the switch starts on every answer path, and the switch line
+        names the config it resolved to (the case folding alone would have had the loaded model answer the name)."""
+        cfg = json.loads(self.cfg.read_text(encoding="utf-8"))
+        cfg["model_name"] = self.svc.model.upper()          # ("GLM-5.3-FLASH" beside the loaded "glm-5.3-flash")
+        twin = self.d / "maya-twin.json"
+        twin.write_text(json.dumps(cfg, indent=1))
+        for path, body in ALL:
+            s, b, log = self.logged("POST", path, {**body, "model": cfg["model_name"]})
+            with self.subTest(path=path):
+                self.assertEqual(s, 503)
+                line = [l for l in log.splitlines() if "model switch:" in l]
+                self.assertEqual(len(line), 1, log)
+                for want in (cfg["model_name"], "maya-twin.json", "127.0.0.1", "f11-test/1.0"):
+                    self.assertIn(want, line[0])
+
     def test_a_supervisor_owns_the_switch_and_gets_a_409(self):
         self.svc.supervisor = "llama-swap"
         for path, body in ALL:
@@ -328,6 +350,64 @@ class Switching(Served):
                 for want in ("not started by saguaro.sh", self.svc.model):
                     self.assertIn(want, msg)
                 self.refusal(self.refusal_lines(log), path, self.other_public)
+
+
+class CaseNames(Served):
+    """request-facts-145 step 5: model names in any case, on every answer path.  The twin installed here is the
+    loaded config under a second name with the loaded model's id in another case ("GLM-5.3-FLASH" beside
+    "glm-5.3-flash"): a name in another case is the name it spells case-insensitively, two ids that differ only in
+    case are told apart by the request's exact spelling - it wins, and with no exact spelling the loaded model
+    answers.  Load-by-name off (as by default): the twin's exact spelling is the 409 that names it, and strict
+    model names changes none of it - the twin is installed, so its name is never the unknown one."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc.model_management = True
+        self.run_name = model_api.public_name(self.cfg)            # (maya-maya-m: the loaded config's stem)
+        cfg = json.loads(self.cfg.read_text(encoding="utf-8"))
+        cfg["model_name"] = self.svc.model.upper()                 # ("GLM-5.3-FLASH": the loaded id, another case)
+        self.twin = self.d / "maya-twin.json"
+        self.twin.write_text(json.dumps(cfg, indent=1))
+        self.twin_id = cfg["model_name"]
+        self.twin_name = self.twin.name
+
+    def loaded_answers(self, path, body, name):
+        """The loaded model answers `name` on `path`: 200, the reply's "model" the model that answered, no switch."""
+        s, b = self.req("POST", path, {**body, "model": name}, UA)
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["model"], self.run_name + ":latest" if path in ("/api/chat", "/api/generate")
+                         else self.svc.model)
+        self.assertFalse(getattr(self.svc, "model_restart", None))     # (nothing switched)
+
+    def test_a_name_in_another_case_is_answered_by_the_loaded_model(self):
+        for path, body in ALL:
+            with self.subTest(path=path):
+                self.loaded_answers(path, body, "Glm-5.3-Flash")     # (no exact spelling of either id: the loaded one)
+
+    def test_the_loaded_models_id_in_its_own_spelling_is_answered(self):
+        for path, body in ALL:
+            with self.subTest(path=path):
+                self.loaded_answers(path, body, self.svc.model)      # (the twin never takes the loaded id's spelling)
+
+    def test_the_twins_id_in_its_own_spelling_is_the_twin(self):
+        for path, body in ALL:
+            s, b = self.req("POST", path, {**body, "model": self.twin_id}, UA)
+            with self.subTest(path=path):
+                self.assertEqual(s, 409)                             # (load-by-name off: the 409 naming the twin)
+                err = b["error"]
+                msg = err if isinstance(err, str) else err["message"]
+                for want in (self.twin_name, self.svc.model):
+                    self.assertIn(want, msg)
+                self.assertFalse(getattr(self.svc, "model_restart", None))
+
+    def test_strict_model_names_leaves_the_rule(self):
+        self.svc.strict_model_names = True
+        s, b = self.req("POST", "/v1/chat/completions", {**CHATS[0][1], "model": self.twin_id}, UA)
+        self.assertEqual(s, 409)                                     # (installed: the switch rule, never the 404)
+        self.assertIn(self.twin_name, b["error"]["message"])
+        self.loaded_answers("/v1/chat/completions", CHATS[0][1], "Glm-5.3-Flash")
+        s, b = self.req("POST", "/v1/chat/completions", {**CHATS[0][1], "model": "GPT-4O"}, UA)
+        self.assertEqual((s, b["error"]["code"]), (404, "model_not_found"))   # (a name no installed model has, any case)
 
 
 class StrictNames(Served):

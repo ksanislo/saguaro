@@ -90,6 +90,13 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `read_s` / `write_s`, so the speeds are the real ones. A figure that is not known is left out, never guessed.
   `X-Saguaro-Request-Id` and `X-Saguaro-Client` name a request - one attempt, and a display name - and anything
   else they carry is ignored.
+- **A model is named in any case, on every API.** `GLM-5.3-FLASH:latest` and `glm-5.3-flash` name the same model -
+  the Ollama `/api/show` and the delete take a name in any case too, as every answer path always did. Two installed
+  ids that differ only in case are told apart by the request's exact spelling - the spelling the request gives is the
+  model meant - and with no exact spelling, the loaded model answers its own names.
+- **The errors and requests a gateway can act on.** The too-long 400 carries the request's sizes; every 5xx and every
+  stream's error event carries `"started"` (was any of the prompt read - may another host take it);
+  `POST /v1/messages/count_tokens` counts an Anthropic prompt; `X-Saguaro-Client` names a request in the Monitor and its log line.
 
 ### Saguaro 1.4.4 (2026-12-30)
 
