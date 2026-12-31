@@ -363,7 +363,9 @@ class CapacityAnswer(unittest.TestCase):
         self.assertGreaterEqual(svc.capacity()["idle_s"], 30)
 
     def test_no_chat_text_in_the_answer(self):
-        """A marker in a prompt and an answer: nowhere in the JSON (no chat text, no paths, no keys)."""
+        """A marker in the prompt: nowhere in the JSON (no chat text, no paths, no keys).  The answer half of the
+        plan's pin - a finished turn's text - needs a real turn, so it is pinned end to end in
+        test_a_marker_in_the_prompt_and_the_answer_stays_out below."""
         svc = self.svc()
         c = Conversation(1, "openai", "SECRETMARKER-prompt")
         c.stat = RequestStat()
@@ -652,6 +654,32 @@ class CapacityHTTP(unittest.TestCase):
             self.assertLess(elapsed, 60 * 0.02 * 3 + 10, "the stream was delayed by the polls")
         finally:
             svc._blocked_stop.set()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_a_marker_in_the_prompt_and_the_answer_stays_out(self):
+        """The plan's no-chat-text pin, end to end - the answer half the unit test cannot carry (a Conversation
+        row holds no answer text, only the prompt's words).  A marker in the prompt (the request's words) AND in
+        the answer (the finished turn's text, which the engine really produced and the client really got): neither
+        is anywhere in /capacity's JSON afterwards, however the conversation table fills up.  (The prompt half at
+        the unit level is test_no_chat_text_in_the_answer; this one proves the answer side for real.)"""
+        eng = FakeEngine(self.tok, script="</think>\n\nSECRETMARKER-answer hello")
+        svc = make_service(eng)
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            body = {"model": svc.model, "messages": [{"role": "user", "content": "SECRETMARKER-prompt"}],
+                    "max_tokens": 64}
+            req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                said = json.loads(r.read())
+            self.assertIn("SECRETMARKER-answer", said["choices"][0]["message"]["content"])   # (the answer carried it)
+            cap = check_capacity(json.loads(urllib.request.urlopen(base + "/capacity", timeout=10).read()))
+            self.assertNotIn("SECRETMARKER", json.dumps(cap, ensure_ascii=False))
+        finally:
+            svc._blocked_stop.set()
+            svc._blocked_watch.join(timeout=5)
             httpd.shutdown()
             httpd.server_close()
 
