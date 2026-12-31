@@ -9881,8 +9881,9 @@ def make_handler(svc: Service):
             kind, _hit, _run = self._model_names_check(name)
             if kind == "loaded":
                 name = svc.model                      # (the loaded model by its own name: the model below)
-                if op == "load" and getattr(svc, "model_restart", None) and not svc._engine_ready():
-                    return self._switch_wait_answer("/models/load", True)
+                restart = getattr(svc, "model_restart", None)
+                if op == "load" and restart and not svc._engine_ready():
+                    return self._switch_wait_answer("/models/load", True, restart)
                     # (PLAN-switch-direct-145 item 2: a switch is under way and the engine is not running - this
                     #  name passes the gate below only when it names another installed model, so the check is here
                     #  too: the load would start the model the switch leaves, and the restart waits for it)
@@ -10127,7 +10128,7 @@ def make_handler(svc: Service):
                 return "loaded", hit, run                    # (the loaded model by its config's stem or model_name)
             return ("other", hit, run) if hit is not None else ("unknown", None, run)
 
-        def _switch_wait_answer(self, path, plain):
+        def _switch_wait_answer(self, path, plain, restart):
             """PLAN-switch-direct-145 item 2: a switch is under way and the engine is not running - an idle
             unload, a death, or nothing loaded yet - and the request asked for the loaded model's own name, a
             name no installed model has, or no name at all.  Answering it would start a load of the model the
@@ -10136,8 +10137,9 @@ def make_handler(svc: Service):
             not needed.  The request gets the switch's own answer instead - the one a second request for the
             other model gets at _model_gate's end: no load, the retry lands on the server that starts with the
             model asked for.  No line here: the switch itself was logged when it started (_switch_log), and the
-            second request's 503 is not logged either."""
-            restart = getattr(svc, "model_restart", None) or {}
+            second request's 503 is not logged either.  `restart` is the dict the caller's gate checked (review
+            F2): a cancel since sets svc.model_restart None but leaves the dict, so the answer still names the
+            model the switch was going to."""
             shown = model_api.public_name(str(restart.get("to") or ""))
             self._err(errors.MODEL_LOADING,
                       f"loading model {shown}: Saguaro starts again with it (a big model takes minutes); "
@@ -10165,9 +10167,9 @@ def make_handler(svc: Service):
             asked = (req or {}).get("model")
             name = asked.strip() if isinstance(asked, str) else ""
             kind, hit, run = self._model_names_check(name)
-            if kind != "other" and not (kind == "unknown" and load) and \
-                    getattr(svc, "model_restart", None) and not svc._engine_ready():
-                return self._switch_wait_answer(path, plain)
+            restart = getattr(svc, "model_restart", None)
+            if kind != "other" and not (kind == "unknown" and load) and restart and not svc._engine_ready():
+                return self._switch_wait_answer(path, plain, restart)
             if kind == "loaded":
                 return True
             if kind == "unknown" and not load:
