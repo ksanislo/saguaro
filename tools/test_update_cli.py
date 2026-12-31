@@ -209,6 +209,10 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         # (GLM's engine carries the build stamp record of THIS tree - its build stamp says current; DeepSeek's has
         #  none, so the plan's "(or is missing)" rebuilds it from a clean build dir)
         BS.write_stamp(inst.build / "maya.stamp", "maya", {}, BS.compute_stamp(inst.root, "maya", {}))
+        # (and the shared engine is there and current: without it the config that comes first rebuilds its own engine too)
+        (inst.build / f"saguaro-model{inst.ext}").write_text("engine-saguaro-model-before")
+        BS.write_stamp(inst.build / "saguaro-model.stamp", "saguaro-model", {},
+                       BS.compute_stamp(inst.root, "saguaro-model", {}))
         built = []
         rc = inst.run_update(built)
         self.assertEqual((rc, built), (0, ["maya-ds4"]))
