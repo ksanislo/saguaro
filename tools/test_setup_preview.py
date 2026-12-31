@@ -536,6 +536,27 @@ class TestPretendPcs(PreviewRun):
                         self.assertIn("would ", text, f"{pc_name} / {model}: the setup would have done nothing")
 
 
+class TestDFlash2DrafterPreview(PreviewRun):
+    """REVIEW-RESULT F1 (PLAN-quant-no-surprise-download-145): the branch made drafter_step ask before it downloads,
+    so it takes the setup's `a` too - the preview's stand-in for it keeps that (a, models) shape, and a --draft
+    dflash2 GLM walk says the drafter's "would download" line and ends with the summary, never a TypeError (the
+    suite's own contract, above: a run that reaches its config ends with the summary; anything else fails)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fake = fake_install(Path(self.tmp.name).resolve())
+
+    def test_the_dflash2_walk_says_the_drafter_and_ends_with_the_summary(self):
+        a = preview_args(preview_pc="1x24gb", backend="cuda", model="Maya-S24", draft="dflash2")
+        self.assertIsNone(maya.model_option(a))
+        rc, exc, text = self.run_preview(self.fake, a)
+        self.assertIsNone(exc, text[-3000:])
+        self.assertEqual(rc, 0, text[-3000:])
+        self.assertIn("Preview summary", text)
+        self.assertIn("would download the DFlash2 drafter", text)
+
+
 def model_state(d: Path) -> dict:
     """Every name under d with its size, times, links and sha256 (a file over 1 MB: of its first and last MB).  Not its
     blocks: ZFS reports a new file's only seconds later, with nothing written meanwhile."""

@@ -435,7 +435,7 @@ class Preview:
             "build", f"the Inkling 2 Mini tokenizer export into {Path(d) / 'tokenizer'}") or Path(d) / "tokenizer")
         self._p(maya, "ling_tokenizer_step", lambda a, d, gguf: self.would(
             "build", f"the Ling tokenizer export into {Path(d) / 'tokenizer'}") or Path(d) / "tokenizer")
-        self._p(maya, "drafter_step", lambda models: self.would(
+        self._p(maya, "drafter_step", lambda a, models: self.would(
             "download", "the DFlash2 drafter (5.9 GB)") or models / "GLM-5.3-Flash-DFlash2" / maya.DFLASH["file"])
         self._p(maya, "ds4_drafter_step", lambda a, d, quant=None, model=None: self.would(
             "download", "the DSpark drafter") or False)
