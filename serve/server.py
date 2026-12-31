@@ -10758,7 +10758,36 @@ def make_handler(svc: Service):
                     if svc.aliases:                       # F11 (QFN #297): the aliases, each listed under its own
                         model["aliases"] = list(svc.aliases)   # id - they are the loaded model's own names
                     data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
-                    self._json(200, {"object": "list", "data": data if loaded or svc.unloaded else []})
+                    out = {"object": "list", "data": data if loaded or svc.unloaded else []}
+                    # (PLAN-serve-key-rights-145 part 2: ?installed=1 lists the OTHER installed models after the
+                    #  current one - the exact name a request must use (the config's name, the one find_config and
+                    #  the switch accept), its context limit, whether it reads pictures (from its config; never
+                    #  guessed, so text alone unless the config says images), loaded or unloaded, and no paths.  It
+                    #  also says whether this server switches by request (load_by_name, pin_model, supervisor).
+                    #  model_listing is files only - no card query, no weights read - so this is cheap to poll.
+                    #  Without the parameter the answer above is sent, byte for byte as before.)
+                    q_installed = parse_qs(urlsplit(self.path).query).get("installed", [""])[0].lower()
+                    if q_installed in ("1", "true", "yes", "on"):
+                        served = model_api.name_key(svc.model)
+                        for e in svc.model_listing():
+                            if e.get("running") or model_api.name_key(e.get("model")) == served:
+                                continue                       # the current model - already first, under its own id
+                            s = e.get("settings") or {}
+                            ctx = s.get("context")
+                            out["data"].append({
+                                "id": model_api.public_name(Path(e["file"])), "object": "model", "owned_by": "saguaro",
+                                "status": {"value": "loaded" if e.get("running") else "unloaded"},
+                                "meta": {"n_ctx": ctx}, "context_length": ctx,
+                                "architecture": {"input_modalities": ["text", "image"] if s.get("images") else ["text"],
+                                                 "output_modalities": ["text"]}})
+                        out["can_switch"] = {
+                            "by_request": bool(getattr(svc, "load_by_name", False))
+                                            and not getattr(svc, "pin_model", False)
+                                            and not getattr(svc, "supervisor", None),
+                            "load_by_name": bool(getattr(svc, "load_by_name", False)),
+                            "pin_model": bool(getattr(svc, "pin_model", False)),
+                            "supervisor": getattr(svc, "supervisor", None)}
+                    self._json(200, out)
             elif path == "/props":
                 if self._authorized():
                     self._props()
