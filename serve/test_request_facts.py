@@ -365,7 +365,7 @@ class StartedUnit(unittest.TestCase):
         self.assertIs(body["error"]["started"], True)
 
     def test_unknown_is_true(self):
-        body = errors_mod.envelope(errors_mod.MODEL_LOADING, "x")
+        body = errors_mod.envelope(errors_mod.ENGINE_FAULT, "x")
         errors_mod.stamp_started(body, status=503)                 # started not given: unknown
         self.assertIs(body["error"]["started"], True)
 
