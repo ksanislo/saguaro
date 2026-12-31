@@ -26,6 +26,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(MAYA_USE_HIP)
+#include "saguaro/mem/hip_settle.hpp"
+#endif
+
 namespace maya::core {
 
 // ---- ELASTIC CONTEXTS: the driver's virtual memory calls, taken from the runtime (no link to libcuda).
@@ -300,6 +304,7 @@ bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
             break;
         }
     }
+    if (rc1 == hipSuccess) rc1 = saguaro::mem::hip_settle_maps(dev);
     if (rc1 != hipSuccess) {
         hip_why(why, "hipMemSetAccess on the grow's span", rc1, failed.bytes, failed.off);
         hipGetLastError();

@@ -24,6 +24,10 @@
 #include <cuda_runtime.h>
 #endif
 
+#if defined(MAYA_USE_HIP)
+#include "saguaro/mem/hip_settle.hpp"
+#endif
+
 namespace ling::vmm {
 
 #if !defined(MAYA_USE_HIP)
@@ -260,7 +264,8 @@ inline bool back(int dev, uint64_t base, size_t off, size_t bytes, uint64_t h, b
     } else {
         rc1 = hipMemSetAccess((hipDeviceptr_t) (base + off), bytes, &a, 1);
     }
-    const bool granted = rc1 == hipSuccess || (tried2 && rc2 == hipSuccess);
+    const bool granted = (rc1 == hipSuccess || (tried2 && rc2 == hipSuccess)) &&
+                         saguaro::mem::hip_settle_maps(dev) == hipSuccess;
     if (granted && rc1 != hipSuccess) {   // (the other form is the one this driver takes: remember, say once)
         if (g_form.load(std::memory_order_relaxed) == 0) g_form.store(1, std::memory_order_relaxed);
         else g_form.store(0, std::memory_order_relaxed);

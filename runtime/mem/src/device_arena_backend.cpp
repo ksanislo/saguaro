@@ -41,6 +41,8 @@
 
 #if defined(MAYA_USE_HIP) || defined(SAGUARO_USE_HIP)
 #include <hip/hip_runtime.h>
+
+#include "saguaro/mem/hip_settle.hpp"
 #include <hip/hip_version.h>
 #else
 #include <cuda_runtime.h>
@@ -110,16 +112,6 @@ hipMemAllocationProp vmm_prop(int dev) {
     p.location.type = hipMemLocationTypeDevice;
     p.location.id = dev;
     return p;
-}
-// ROCm maps a chunk through a call that does not flush the GPU's translations, so a grant is followed by
-// a flush (vmm.cpp:429-438: a shader launched within about 1 ms still held "not mapped" and faulted;
-// freeing a host buffer unmaps it through the driver's other path, which flushes and waits).
-bool flush_translations() {
-    void* p = nullptr;
-    if (hipHostMalloc(&p, 4096, 0) != hipSuccess) return false;
-    const hipError_t e = hipHostFree(p);
-    if (e != hipSuccess) note_err("the translation flush after a map", e);
-    return e == hipSuccess;
 }
 #else
 constexpr bool kHipVmmAvailable = false;   // ROCm older than 6, or gfx906: no virtual memory (vmm.cpp:269)
@@ -235,7 +227,7 @@ static DeviceArenaOps vmm_ops_from(int dev, const HipFacts& f) {
         desc.flags = hipMemAccessFlagsProtReadWrite;
         const hipError_t e = hipMemSetAccess(at, bytes, &desc, 1);
         if (e != hipSuccess) note_err("hipMemSetAccess (a freshly mapped granule)", e);
-        return e == hipSuccess && flush_translations();   // (the grant is what maps the granule for the card)
+        return e == hipSuccess && hip_settle_maps(d) == hipSuccess;   // (the grant is what maps the granule for the card)
     };
     // The pool's half, so a card that refuses the VMM path still has a pointer-table shape to fall to.
     ops.block_alloc = [](int, size_t bytes) -> void* { return pool_alloc(bytes); };

@@ -27,6 +27,10 @@
 #include <mutex>
 #include <set>
 
+#if defined(SAGUARO_MEM_HIP_VMM)
+#include "saguaro/mem/hip_settle.hpp"
+#endif
+
 namespace saguaro::mem {
 namespace {
 
@@ -391,13 +395,8 @@ inline BackendError vmm_op_unmap(int dev, void* ptr, size_t bytes) {
     if (!hip_unmap(dev, (uint64_t) (uintptr_t) ptr, 0, bytes)) return BackendError::unknown;
     return BackendError::ok;
 }
-// QFN's VmmRange::flush_translations: freeing a host buffer unmaps it through the driver's other path, which
-// flushes the card's translations and waits (a device sync does not help).
 inline BackendError vmm_op_settle(int dev) {
-    void* p = nullptr;
-    int rc = hipSetDevice(dev);
-    if (rc == hipSuccess) rc = hipHostMalloc(&p, 4096, 0);
-    if (rc == hipSuccess) rc = hipHostFree(p);
+    const int rc = hip_settle_maps(dev);
     if (rc == hipSuccess) return BackendError::ok;
     hip_why(dev, "the translation flush after a map", rc, 4096, 0);
     hipGetLastError();

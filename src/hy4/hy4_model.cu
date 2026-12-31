@@ -66,6 +66,10 @@
 #include <thread>
 #include <type_traits>
 
+#if defined(MAYA_USE_HIP)
+#include "saguaro/mem/hip_settle.hpp"
+#endif
+
 namespace hy4 {
 
 namespace iq = maya::ds4::gguf::iq;
@@ -4826,7 +4830,8 @@ struct Model::Impl {
                 tried2 = true;
             }
         }
-        const bool granted = rc1 == hipSuccess || (tried2 && rc2 == hipSuccess);
+        const bool granted = (rc1 == hipSuccess || (tried2 && rc2 == hipSuccess)) &&
+                             saguaro::mem::hip_settle_maps(r.dev) == hipSuccess;
         if (granted && rc1 != hipSuccess) {   // (the other form is the one this driver takes: remember, say once)
             g_form.store(prefix_first ? 1 : 0, std::memory_order_relaxed);
             static std::atomic<bool> said{false};
@@ -5064,7 +5069,8 @@ struct Model::Impl {
         a.flags = hipMemAccessFlagsProtReadWrite;
         const uint64_t off = (uint64_t) k0 * r.step;
         const uint64_t bytes = (uint64_t) k1 * r.step + give_blk_bytes(r, k1) - off;
-        const int rc = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
+        int rc = hipMemSetAccess((hipDeviceptr_t) ((char*) r.base + off), (size_t) bytes, &a, 1);
+        if (rc == hipSuccess) rc = saguaro::mem::hip_settle_maps(r.dev);
         if (rc != hipSuccess) {
             hip_why(why, "hipMemSetAccess", rc, bytes, off);
             hipGetLastError();
