@@ -4737,7 +4737,8 @@ class Service:
         # _req_rev: the rev of the newest row, seeded from the clock ("rev starts from the clock, as chats_rev") and
         # never going backwards, so a restart's revs are new and an ?after= from before the restart is told apart
         # (_req_rev_seed keeps the start's own); _req_dropped: the highest rev the ring dropped, 0 = none yet.
-        # _req_images: this thread's picture count - prepare() counts them, run() reads them on the same thread.
+        # _req_images: this thread's picture count - prepare() counts them; run()'s row reads the count on the thread
+        # that answers, which _collect_wait carries across to the side thread a non-streaming answer runs on.
         self.req_ring = collections.deque()
         self._req_rev = self._req_rev_seed = int(time.time() * 1000)
         self._req_dropped = 0
@@ -7715,7 +7716,8 @@ class Service:
                   else [src for kind, src in media if kind == "image"])
         videos = [src for kind, src in media if kind == "video"]
         # (PLAN-request-list-145: GET /requests' row - the pictures THIS request carries, counted here where the media
-        #  is known and read by run() on this same thread.  A video's frames are the family's own, not the client's
+        #  is known; run()'s row reads the count on the thread that answers, which _collect_wait carries across to the
+        #  side thread a non-streaming answer runs on.  A video's frames are the family's own, not the client's
         #  pictures, so they are not counted; the thread-local is overwritten by every prepare that gets this far,
         #  and a prepare that raises before it never reaches a run.)
         self._req_images.n = len(images)
@@ -10474,10 +10476,13 @@ def make_handler(svc: Service):
             cannot change the status any more - the log says so once, and the error's JSON rides as the body."""
             box = {}
             emb = getattr(svc.embeddings, "path", None)    # (thread-local: this thread prepared the prompt's pictures)
+            imgs = getattr(svc._req_images, "n", None)     # (the same thread-local hop: prepare() counted the request's
+            #  pictures here, and run()'s prologue - the row's `images` - reads the count on the thread that answers)
 
             def work():
                 svc.embeddings.path = emb                  # (the answer runs here: without it a picture went to the
-                try:                                       #  engine as bare pad tokens - see carry_embeddings)
+                svc._req_images.n = imgs                   #  engine as bare pad tokens - see carry_embeddings; the
+                try:                                       #  row's `images` reads it here too - REVIEW-RESULT F1)
                     box["body"] = make()
                 except Exception as e:                     # any of them (a QueueWaitExpired is a plain
                     box["error"] = e                       #  RuntimeError): the thread must not die with the box

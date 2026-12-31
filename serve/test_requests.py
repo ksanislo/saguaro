@@ -1,5 +1,6 @@
 """serve/test_requests.py - GET /requests (PLAN-request-list-145; the contract is ref/CHOLLA-API.md, "GET /requests"):
-the answer's shape against the contract, the two headers that name a request, the ring of 500 and its rev, the sums of
+the answer's shape against the contract, the two headers that name a request, the row's picture count on every path
+that carries one, the ring of 500 and its rev, the sums of
 a request the server paused, sliced or cut, an engine that died under it, two requests with one id - and a gateway
 polling a thousand times while sixteen chats are live.  Fake engines only: no GPU, no pack, no network.
 
@@ -13,16 +14,19 @@ import os
 import random
 import string
 import sys
+import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import errors, ranks                                     # noqa: E402
+from serve import errors, models as M, ranks                         # noqa: E402
 from serve.frontend import ChatTemplate                             # noqa: E402
 from serve.server import (CLIENT_NAME_MAX, REQ_ID_MAX, REQ_RING, ByteTokenizer, EngineDied, EngineFault,  # noqa: E402
                           EngineStopped, MockEngine, RequestStat, Service, WaitExpired, serve)
@@ -536,6 +540,105 @@ class Naming(Served):
             self.assertNotIn(marker, text, f"{marker!r} is in the answer")
         check_answer(ans)
         self.assertEqual((ans["ended"][-1]["id"], ans["ended"][-1]["client"]), ("pin-1", "pin-client"))
+
+
+class Reader:
+    """The picture encoder's shape the service drives (test_picture_beside_answer's Reader, trimmed to what prepare's
+    picture step needs): encode() answers with an embeddings file of 3 image tokens - no picture is ever decoded and
+    no card is touched."""
+
+    def __init__(self, d):
+        self.dir = Path(d)
+        self.rows = self.dir / "img.sve"
+        self.rows.write_bytes(b"rows")
+
+    def encode(self, source):
+        return self.rows, 3
+
+
+class Pictures(unittest.TestCase):
+    """The row's `images` figure over HTTP - the contract's row carries the pictures the request carried
+    (ref/CHOLLA-API.md).  prepare() counts them on the handler thread; the non-streaming dialects collect the answer
+    on the side thread _collect_wait spawns, and run()'s row reads the count on whichever thread the answer runs on -
+    so the count has to cross that hop the way the embeddings file does (REVIEW-RESULT F1)."""
+
+    PICTURE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.gpus = mock.patch.object(M, "machine_gpus", return_value=[])
+        self.gpus.start()
+        self.addCleanup(self.gpus.stop)
+        self.svc = Service(MockEngine(tok, "</think>\n\nhello"), tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"),
+                           vision=Reader(self.tmp.name))
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.svc._blocked_stop.set()            # (the card watch's thread stops with the server it watches)
+        self.svc._blocked_watch.join(timeout=5)
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def req(self, method, path, body=None, headers=None):
+        h = {"Content-Type": "application/json"} if body is not None else {}
+        h.update(headers or {})
+        r = urllib.request.Request(self.base + path, method=method, headers=h,
+                                   data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def chat(self, content, stream=False):
+        body = {"model": self.svc.model, "messages": [{"role": "user", "content": content}],
+                "max_tokens": 64}
+        if stream:
+            body["stream"] = True
+            r = urllib.request.Request(self.base + "/v1/chat/completions", method="POST",
+                                       headers={"Content-Type": "application/json"},
+                                       data=json.dumps(body).encode())
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                for _line in resp:
+                    pass
+            return 200, None
+        return self.req("POST", "/v1/chat/completions", body)
+
+    def test_a_non_streaming_request_that_carried_a_picture_shows_the_count(self):
+        """The review's F1: the count prepare() made on the handler thread must reach run()'s row on the side thread
+        the non-streaming answer is collected on - the row shows the pictures the request carried, not none."""
+        s, _b = self.chat([{"type": "text", "text": "what is this?"}, self.PICTURE])
+        self.assertEqual(s, 200)
+        row = self.req("GET", "/requests")[1]["ended"][-1]
+        check_row(row, "ended")
+        self.assertEqual(row.get("images"), 1)
+
+    def test_two_pictures_count_as_two(self):
+        s, _b = self.chat([self.PICTURE, self.PICTURE])
+        self.assertEqual(s, 200)
+        row = self.req("GET", "/requests")[1]["ended"][-1]
+        self.assertEqual(row.get("images"), 2)
+
+    def test_a_text_only_request_shows_zero_not_nothing(self):
+        """The count is known when there are no pictures: 0, as the streaming row has always shown it - "left out"
+        is for a figure that is not known, and this one is."""
+        s, _b = self.chat("hi")
+        self.assertEqual(s, 200)
+        row = self.req("GET", "/requests")[1]["ended"][-1]
+        self.assertEqual(row.get("images"), 0)
+
+    def test_a_streaming_request_that_carried_a_picture_too(self):
+        """The streaming path reads the count on the handler thread already (run()'s prologue runs there); pinned so
+        the two paths cannot drift apart."""
+        self.chat([{"type": "text", "text": "what is this?"}, self.PICTURE], stream=True)
+        row = self.req("GET", "/requests")[1]["ended"][-1]
+        check_row(row, "ended")
+        self.assertEqual(row.get("images"), 1)
 
 
 class Polling(Served):
