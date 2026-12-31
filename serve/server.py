@@ -12879,15 +12879,20 @@ def make_loading_handler(state: LoadState):
                 self._loading()
 
         def do_HEAD(self):
-            # (PLAN-serve-capacity-145: HEAD /capacity while the load runs, as the real handler answers it)
-            if self.path.split("?")[0].rstrip("/") == "/capacity" and self._authorized():
-                body = json.dumps(state.capacity_answer(), ensure_ascii=False).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
+            # (PLAN-serve-capacity-145: HEAD /capacity while the load runs, as the real handler answers it.
+            #  The refusal returns, as the real handler's do_HEAD does: _authorized() has sent the 401, and a
+            #  501 after it would leave a stray status line on the connection.)
+            path = self.path.split("?")[0].rstrip("/")
+            if path != "/capacity":
+                self.send_response(501)
                 self.end_headers()
                 return
-            self.send_response(501)
+            if not self._authorized():
+                return                                    # (the 401 went out with _authorized)
+            body = json.dumps(state.capacity_answer(), ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
 
         def do_POST(self):

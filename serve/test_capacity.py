@@ -740,6 +740,33 @@ class LoadingCapacity(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_head_capacity_with_a_wrong_key_is_a_single_401(self):
+        """The review's finding pinned: HEAD /capacity on the loading page with a wrong key sends the 401 and
+        nothing after it.  The old code fell through to a 501 after the refusal - a stray status line on the
+        connection (the real handler's do_HEAD returns after the refusal; this one does too).  With the right
+        key the same HEAD answers 200."""
+        state = LoadState("Loading-Model-4B", api_key="k1", port=0, config_path=None)
+        state.static_facts = {"slots": 2, "per_chat": 32768, "images": True, "advise": None}
+        httpd = serve_loading(state, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=10) as s:
+                s.sendall(b"HEAD /capacity HTTP/1.0\r\nHost: saguaro\r\n\r\n")
+                data = b""
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            self.assertIn(b" 401 ", data.split(b"\r\n", 1)[0], data[:80])   # (one 401 status line, nothing before)
+            self.assertNotIn(b"501", data)                                   # (no stray status line after it)
+            req = urllib.request.Request(base + "/capacity", method="HEAD", headers={"x-api-key": "k1"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200)                              # (the right key: 200, no body)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 # ------------------------------------------------------------------ ?installed=1 over HTTP (the plan's step 2)
 
