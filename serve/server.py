@@ -6052,6 +6052,19 @@ class Service:
     # beside them.  A figure that is not known is LEFT OUT, never guessed (the contract's rule, the same one
     # turn_record.py states).  Field order is the contract's, in both row builders.
 
+    def _req_pause_close(self, stat, at=None) -> None:
+        """(status_lock held) the pause in flight ends (PLAN-request-list-145): its seconds join the phase it opened
+        in, once and only once - `paused_t0` goes with them, so a second call here books nothing (both the place
+        coming back and the request's own finally can reach it).  `at`: when it ended, now by default."""
+        if stat.paused_t0 is None:
+            return
+        dur = max(0.0, (time.time() if at is None else at) - stat.paused_t0)
+        if stat.paused_kind == "write":
+            stat.paused_write_s += dur
+        else:
+            stat.paused_read_s += dur
+        stat.paused_t0, stat.paused_kind = None, None
+
     def _req_row_add(self, row: dict) -> None:
         """(status_lock held) one ended row into the ring, with the rev a client polls after.  The rev is the clock in
         milliseconds and never goes backwards (`max` of the last rev + 1 and the clock), so two rows can never carry
@@ -8525,6 +8538,12 @@ class Service:
                 self.active -= 1
                 hold[1] = False
                 stat.at_engine = False                  # (it holds no engine place: neither read nor write counts now)
+                # (PLAN-request-list-145: the pause opens HERE and closes where the engine place comes back.  The
+                #  seconds between are this request's paused_s and come out of read_s / write_s (the contract's rule:
+                #  the queue is wait_s, a pause is paused_s, never the other two).  Which phase it paused in is asked
+                #  of the answer's own state - nothing written yet, it was reading.)
+                stat.paused_t0 = time.time()
+                stat.paused_kind = "write" if stat.first_token is not None else "read"
                 self.status["busy"] = self.active > 0
                 self.status["queued"] += 1
                 self._wall_tick()
@@ -8595,6 +8614,8 @@ class Service:
                 self.touch_telemetry()
                 hold[1] = True
                 stat.at_engine = True
+                self._req_pause_close(stat)             # (PLAN-request-list-145: the engine place is back - the
+                #  seconds it was paused are booked, once, into the phase the pause opened in)
                 self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
                                                          "max_tokens") if k in mine},
                                    generated=len(produced))
@@ -9389,6 +9410,8 @@ class Service:
                     self.ended.appendleft({**stat.view(time.time()), "finish": finish, "time": time.time()})
                 self._wall_tick()                       # (its read/write ends here: a clock may close with it)
                 self._read_close(stat)                  # (its read's interval too: counted, spread over its span)
+                self._req_pause_close(stat)             # (PLAN-request-list-145: a pause still open when the request
+                #  ends - cancelled while it waited to go on again - is booked here, before its row is built)
                 if counted:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect)
                     last = dict(getattr(self.engine, "last", {}) or {}) \
