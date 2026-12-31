@@ -7463,11 +7463,27 @@ def quant_option(a) -> str | None:
     return None
 
 
+def tree_file_missing(e: dict, f: Path) -> str | None:
+    """Why a file of a catalog pick is not usable in a --gguf-dir / --model-dir folder (PLAN item 3), or None when
+    it is the one: not there, its size is not the published one (still being downloaded, or not the file), or its
+    sha256 does not match the published one.  e: a fetch_plan entry ({path, size, sha256, role})."""
+    if not f.exists():
+        return "not there"
+    if e["size"] and f.stat().st_size != e["size"]:
+        return (f"is {f.stat().st_size / 1e9:.1f} of {e['size'] / 1e9:.1f} GB"
+                " (still being downloaded, or not the file)")
+    if e.get("sha256") and not sha256_ok(f, e["sha256"]):
+        return "the sha256 does not match the published one"
+    return None
+
+
 def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
     """The download a catalog-only leaf means - tree_leaf_setup's body, shared with the in-flow pick (tree_route):
     under --preview (and --check) the download is said, never done - the preview's contract is "no download, no
     change" (REVIEW-RESULT F3; it runs before run_preview's fetch / models_folder patches, so it must not reach
-    tree_download or models_folder at all) and --check checks only; otherwise the setup ASKS before it downloads,
+    tree_download or models_folder at all) and --check checks only; a --gguf-dir / --model-dir folder is looked
+    in first (PLAN item 3: its files are used in place when they are the ones, else the setup refuses naming what
+    is missing - the option is never ignored); otherwise the setup ASKS before it downloads,
     as offer_download does (PLAN-quant-no-surprise-download-145 item 2): the size, the folder and the free space
     are in the question, --yes answers it no and --download-model answers it yes; without a yes the setup ends
     with the command that would download it.  With the yes the file and the companions the pick carries go into
@@ -7487,6 +7503,28 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
                 "checked here")
         say("  the family's pack / config wiring for a published file like this is an open item "
             "(REPORT-all-quants-setup-141.md)")
+        return
+    # (item 3: --gguf-dir / --model-dir given and the pick is a published file - the option is never ignored: the
+    #  files there are used in place when they are the ones, else a plain refusal naming what is missing)
+    given = getattr(a, "gguf_dir", None) or getattr(a, "model_dir", None)
+    if plan and given:
+        src = Path(given).expanduser().resolve()
+        if src.is_file():
+            src = src.parent
+        missing = [(src / Path(e["path"]).name, why) for e in plan["files"] + plan["companions"]
+                   for why in (tree_file_missing(e, src / Path(e["path"]).name),) if why]
+        if missing:
+            f, why = missing[0]
+            fail(f"{src} does not hold all of {leaf}'s files ({f.name}: {why})",
+                 f"the folder has to hold every file of the pick - {leaf} - or leave --gguf-dir / --model-dir out "
+                 f"and {ME} downloads them")
+        ok(f"{leaf}: your files in {src}, used in place (each against its published sha256 where one is pinned)")
+        if rotational(src):
+            warn(f"{src} is on a spinning hard disk: the engine reads experts from these files while it answers - "
+                 "use an NVMe SSD")
+        say("The files are yours and checked, but the family's pack / config wiring for this published file is an "
+            "open item (REPORT-all-quants-setup-141.md): the engine's config for it is not written yet.  A file the "
+            "setup packs end to end is one of the tree's recommended picks (the * leaf).")
         return
     models = models_folder(a, {})
     d = models / model_id / re.sub(r"[^A-Za-z0-9._-]+", "-", leaf)

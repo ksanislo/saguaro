@@ -9,6 +9,7 @@ in, which had no test.  Headless: patched cards, the setup's own MODELS and the 
 """
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import sys
 import types
@@ -638,6 +639,96 @@ class TreeLeafTakeAsks(unittest.TestCase):
         self.assertEqual(len(called), 1, "--download-model downloads without asking")
         self.assertEqual(called[0][0], "glm")
         self.assertEqual(called[0][1], self.LEAF)
+
+
+class TreeLeafTakeGivenDir(unittest.TestCase):
+    """PLAN-quant-no-surprise-download-145 item 3: --gguf-dir / --model-dir given and the pick is a published file -
+    the option is never ignored: the files there are used in place when they are the ones, else a plain refusal
+    naming what is missing.  A fake fetch_plan (one small file, a real sha256); headless, no GPU, no network."""
+
+    LEAF = "unsloth/GLM-5.3-Flash-GGUF:UD-IQ2_XXS"   # (a GLM catalog leaf the setup does not pack)
+    NAME = "GLM-5.3-Flash-UD-IQ2_XXS.gguf"
+    CONTENT = b"test data"
+
+    def _run(self, *, content=None, drop=False, wrong_sha=False, option="gguf_dir"):
+        import tempfile
+        called, lines, failures = [], [], []
+        names = ("tree_download", "say", "ok", "warn", "rotational")
+        orig = {n: getattr(maya, n) for n in names}
+        ask_orig, fail_orig, plan_orig = maya.ask, maya.fail, maya.QT.fetch_plan
+
+        def boom(*a, **k):
+            raise AssertionError("the option is honoured: no download question may be asked")
+
+        def boom_folder(a, inst):
+            raise AssertionError("the option is honoured: the models folder is not needed")
+
+        maya.tree_download = lambda a, mid, leaf, d: (called.append((mid, leaf)), True)[1]
+        maya.say = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.ok = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.warn = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.rotational = lambda p: False
+        maya.fail = lambda msg, hint="": (failures.append((msg, hint)),
+                                          (_ for _ in ()).throw(SystemExit(1)))
+        maya.ask = boom
+        maya.models_folder = boom_folder
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                sha = hashlib.sha256(content if content is not None else self.CONTENT).hexdigest()
+                plan = {"repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "r" * 40,
+                        "files": [{"path": self.NAME, "size": len(self.CONTENT),
+                                   "sha256": "0" * 64 if wrong_sha else sha, "role": "model"}],
+                        "companions": [], "total_gb": len(self.CONTENT) / 1e9}
+                maya.QT.fetch_plan = lambda mid, leaf, catalog_dir=None: plan
+                src = pathlib.Path(td) / "given"
+                src.mkdir()
+                if not drop:
+                    (src / self.NAME).write_bytes(self.CONTENT if content is None else content)
+                a = _A(preview=False, backend="cuda")
+                setattr(a, option, str(src))
+                a._tree_leaf = ("glm", self.LEAF)
+                try:
+                    maya.tree_leaf_take(a, "glm", self.LEAF, "--quant UD-IQ2_XXS")
+                    rc = 0
+                except SystemExit as e:
+                    rc = e.code
+                text = "\n".join(lines)
+            return rc, called, failures, text
+        finally:
+            for n, fn in orig.items():
+                setattr(maya, n, fn)
+            maya.ask, maya.fail, maya.QT.fetch_plan = ask_orig, fail_orig, plan_orig
+
+    def test_the_files_there_are_used_in_place(self):
+        rc, called, failures, text = self._run()
+        self.assertEqual((rc, called, failures), (0, [], []))
+        self.assertIn("used in place", text)
+        self.assertIn("open item", text)            # (the note still says what the file cannot do yet)
+
+    def test_model_dir_is_honoured_too(self):
+        rc, called, failures, text = self._run(option="model_dir")
+        self.assertEqual((rc, called, failures), (0, [], []))
+        self.assertIn("used in place", text)
+
+    def test_a_missing_file_is_refused_naming_it(self):
+        rc, called, failures, _text = self._run(drop=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(called, [], "a refusal must not download")
+        self.assertEqual(len(failures), 1)
+        self.assertIn("does not hold all of", failures[0][0])
+        self.assertIn(self.NAME, failures[0][0])
+
+    def test_a_file_that_is_not_the_one_is_refused(self):
+        rc, called, failures, _text = self._run(wrong_sha=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(called, [], "a refusal must not download")
+        self.assertIn("sha256 does not match", failures[0][0])
+
+    def test_a_partial_file_names_its_size(self):
+        rc, called, failures, _text = self._run(content=b"short")
+        self.assertEqual(rc, 1)
+        self.assertEqual(called, [], "a refusal must not download")
+        self.assertIn("not the file", failures[0][0])
 
 
 class ChooseDs4Tree(unittest.TestCase):
