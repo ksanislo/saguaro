@@ -21,6 +21,15 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   lists every installed model in the same shape - the exact name a request must send, its aliases, context and
   slots, what it can do, its size on disk and its measured figures - steady while the model loads, switches or is
   idle-unloaded. Saguaro never chooses a model on its own: the choice stays with the caller.
+- **`GET /requests`: the requests this server knows about, in one answer a gateway reconciles from.** `live` - the
+  ones running or waiting now, in `/capacity`'s own words (`queued` / `paused` / `reading` / `writing`) - and
+  `ended`, the last 500 that finished since `?after=<rev>`, oldest first, with `rev` to poll after and `complete`
+  saying whether every row after it is still kept. Every figure is read from the records `/capacity`, `/metrics`
+  and the turn records already keep, so the answers never disagree: a request the server continues by itself (a
+  pause, a slice) is one row, the time in the queue is `wait_s` and the time paused `paused_s` and never
+  `read_s` / `write_s`, so the speeds are the real ones. A figure that is not known is left out, never guessed.
+  `X-Saguaro-Request-Id` and `X-Saguaro-Client` name a request - one attempt, and a display name - and anything
+  else they carry is ignored.
 
 ### Saguaro 1.4.4 (2026-12-30)
 
