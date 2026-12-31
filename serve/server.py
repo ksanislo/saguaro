@@ -1505,6 +1505,22 @@ def load_by_name_setting(cfg: dict | None, env=None) -> bool:
     return want and model_management_setting(cfg, env)
 
 
+def strict_model_names_setting(cfg: dict | None, env=None) -> bool:
+    """Strict model names (strict-model-names-145): a request whose "model" no installed model has - and that is
+    not one of the loaded model's "aliases" - is refused with a 404 model_not_found naming the installed models,
+    instead of being answered by the loaded model.  ON a server that is the only one on its machine, answering a
+    request for DeepSeek with Qwen4 hides a missing model.  OFF unless the run config has "strict_model_names":
+    true or SAGUARO_STRICT_MODEL_NAMES says 1 / on / true / yes (the environment, when set, wins over the
+    config); off is today's behaviour - the loaded model answers such names (a client's own: "claude-...",
+    "gpt-4o"), one log line per distinct name."""
+    on = ("1", "on", "true", "yes")
+    env = os.environ if env is None else env
+    v = env.get("SAGUARO_STRICT_MODEL_NAMES")
+    if v is not None and str(v).strip():
+        return str(v).strip().lower() in on
+    return bool((cfg or {}).get("strict_model_names"))
+
+
 def pin_model_setting(cfg: dict | None) -> bool:
     """F6 - the model is pinned: a request that would switch it (llama.cpp's /models/load, a chat's load-by-name, an
     Ollama-style /api request naming another installed model) is refused with a 409 that names the loaded model; the
@@ -10089,12 +10105,30 @@ def make_handler(svc: Service):
                 return "loaded", hit, run                    # (the loaded model by its config's stem or model_name)
             return ("other", hit, run) if hit is not None else ("unknown", None, run)
 
+        def _strict_refusal(self, name):
+            """strict-model-names-145: the 404 of strict model names - a name no installed model has (and no alias
+            of the loaded model's is) is refused, never answered by the loaded model: the one envelope of
+            serve/errors.py on every answer path (as _refuse_model's - the Ollama /api's plain-string error and the
+            llama.cpp endpoint's message-only error are gone, a client reads error.message on all of them), with
+            error.code model_not_found, and the message names the installed models so the client can ask for one
+            that is here.  The refusal's log line went out once per name in _model_gate (the unknown-name
+            pattern), so this sends the answer only."""
+            installed = ", ".join(model_api.public_name(Path(e["file"])) for e in svc.model_listing())
+            self._err(errors.NOT_FOUND,
+                      f"model '{name}' not found: no installed model has that name, and strict model names is on "
+                      f"('strict_model_names': true / SAGUARO_STRICT_MODEL_NAMES=1), so {svc.model} (loaded) does "
+                      f"not answer it - installed here: {installed or 'none'}",
+                      code="model_not_found")
+            return False
+
         def _model_gate(self, req, path, plain=False, load=False) -> bool:
             """F11 - a request naming another model is never answered by the loaded one (the 12-04 fault: an
             agent's requests for Qwen4-35B-A3B-UD-Q4_K_XL answered by Qwen3.8-Flash-Next for half an hour,
             silently).  True: the loaded model answers - no model named, or the name is one of its own
             (_model_names_check), or a name no installed model has (a client's own name: "claude-...", "gpt-4o";
-            logged once per distinct name).  False: the answer is sent - /models/load of a name no installed model
+            logged once per distinct name) - with strict model names on (strict-model-names-145) such a name is
+            refused instead: a 404 model_not_found naming the installed models (_strict_refusal).  False: the
+            answer is sent - /models/load of a name no installed model
             has: a 404 naming the loaded model; another installed model: the switch (the chat routes under
             "load_by_name", the Ollama /api and /models/load as ever), or a 409 naming the loaded model when this
             server may not switch (pinned, under a supervisor that owns switching, load-by-name off, or not started
@@ -10110,16 +10144,26 @@ def make_handler(svc: Service):
             if kind == "unknown" and not load:
                 # a name no installed model has is answered by the loaded model, supervised or not: clients send
                 # their own names (Claude Code "claude-...", OpenAI tools "gpt-4o", "default"), and under llama-swap
-                # it is llama-swap's own id or alias for this model.  One log line per distinct name.
+                # it is llama-swap's own id or alias for this model.  One log line per distinct name.  With strict
+                # model names on (strict-model-names-145) the name is refused instead - a server that is the only
+                # one on its machine must not answer a request for DeepSeek with Qwen4.
+                strict = getattr(svc, "strict_model_names", False)
                 key = model_api.name_key(name)
                 with svc.status_lock:
                     first = key not in svc.unknown_names and len(svc.unknown_names) < 1024   # (bounded: no log flood)
                     if first:
                         svc.unknown_names.add(key)
                 if first:
-                    print(f"[saguaro] model '{name}' is not installed here: answered by {svc.model} "
-                          f"({path}, {self._who()})", flush=True)
-                return True
+                    if strict:
+                        print(f'[saguaro] model refusal: {path}: "{name}" -> 404 model_not_found ({self._who()}): '
+                              f"not installed here; strict model names is on, so {svc.model} does not answer it",
+                              flush=True)
+                    else:
+                        print(f"[saguaro] model '{name}' is not installed here: answered by {svc.model} "
+                              f"({path}, {self._who()})", flush=True)
+                if not strict:
+                    return True
+                return self._strict_refusal(name)
             if kind == "unknown":                       # (/models/load: nothing installed to load by that name)
                 return self._refuse_model(
                     path, name, 404,
@@ -13825,6 +13869,11 @@ def main() -> int:
     if svc.pin_model:                                             #  naming another model is refused; the page's Switch)
         print("[saguaro] model pinned: a request naming another installed model is refused (409); the Models page's "
               "Switch still works", flush=True)
+    svc.strict_model_names = strict_model_names_setting(cfg)      # (strict-model-names-145: "strict_model_names":
+    if svc.strict_model_names:                                    #  true - a request naming a model no installed
+        print("[saguaro] strict model names: on - a request whose \"model\" no installed model has (and is not an "
+              "alias of the loaded one) is refused with a 404 model_not_found naming the installed models, instead "
+              "of being answered by the loaded model", flush=True)
     try:
         svc.set_aliases(cfg.get("aliases"))               # F11 (QFN #297): other names this model answers to -
     except ValueError as e:                               #  the loaded model's own names, served by the gate
