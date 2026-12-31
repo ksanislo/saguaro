@@ -272,6 +272,7 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | GET | `/models` | the loaded model as OpenAI's list: id, `context_length`, modalities; `?installed=1` lists every installed model in one entry shape - the exact name a request must send, its aliases inside their entry, its context and slots, what it can do (pictures, tools, thinking), its size on disk, its measured speeds and the last load's error, loaded or not, steady across a load, a switch and an idle unload - and `can_switch`, whether this server switches by request |
 | GET | `/v1/models` | the same listing under its `/v1` name |
 | GET | `/capacity` | what this host has loaded and how much it can take, in one answer a gateway places work from: the state (ready / loading / switching / unloaded / failed), the slots and the context behind them, the queue and the paused answers, the idle and unload countdown, the loaded model's measured speeds, the cards' memory - what other programs hold included - and the RAM. A figure that is not known is left out, never guessed; a load that waits because another program holds the cards says so (`blocked`) |
+| GET | `/requests` | the requests this server knows about, in one answer a gateway reconciles from: `live` - the ones running or waiting now, in `/capacity`' own words (`queued` / `paused` / `reading` / `writing`) - and `ended`, the last 500 that finished since `?after=<rev>`, oldest first. Every figure is read from the records `/capacity`, `/metrics` and the turn records already keep, so the answers never disagree: a request the server continues by itself (a pause, a slice) is ONE row, the time in the queue is `wait_s` and the time paused `paused_s` and never either of `read_s` / `write_s`, so `tokens / read_s` and `tokens / write_s` are the real speeds. `rev` is the cursor to poll after and `complete` says whether every row after it is still kept (false once some are gone, or when it is from before a restart - `rev` starts from the clock). A figure that is not known is left out, never guessed. Any key of any right; well under 200 ms in every state |
 | GET | `/props` | llama.cpp's props: default generation params, slots, the chat template |
 | GET | `/slots` | llama.cpp's slots: one row per parallel conversation |
 | POST | `/slots/{id}` | with the key, llama.cpp's disk-session API: `id` is `0` or `auto`, `?action=save` or `?action=restore` and `{"filename": NAME}` write or read back the conversation the engine holds under `--slot-save-path` (a 501 without the flag, on an engine without session files, or with parallel requests - `--batch`; 503 while a request runs, the next request restarts a ended engine). The answer carries `n_saved` or `n_restored`, the bytes and the timing |
@@ -287,6 +288,14 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 
 **Saguaro never chooses a model on its own**: it swaps only when a request or `/models/load` names another one.
 `/capacity` and `?installed=1` say what is loaded and what is installed - the choice stays with the caller.
+
+**Naming a request.** A client may name what it sends with two headers: `X-Saguaro-Request-Id`, up to 64 characters
+of `[A-Za-z0-9._-]`, and `X-Saguaro-Client`, up to 32 of the same. Anything else - too long, another character, empty
+- is ignored: it is not kept, not logged and not answered with an error. The id marks one *attempt*, so two requests
+that name the same id are two rows; it rides the request's `done:` log line and its `GET /requests` row, which is how
+a row is matched to the log. The client name is for people, shown beside the request. Neither one changes what the
+engine reads or answers, nor any right, nor any order in the queue, and neither ever carries the request's text, a
+session id or a key name.
 
 ### Per-turn records
 

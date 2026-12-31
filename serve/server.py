@@ -845,6 +845,15 @@ def queue_wait_ms(stat) -> "float | None":
     return None
 
 
+# PLAN-request-list-145 (ref/CHOLLA-API.md "GET /requests"): what a client may name its request.  X-Saguaro-Request-Id
+# names one ATTEMPT - two requests with the same id are two rows, it marks the attempt, it is not a key - and runs to
+# at most REQ_ID_MAX characters; X-Saguaro-Client is a display name of at most CLIENT_NAME_MAX.  Both take [A-Za-z0-9._-]
+# and nothing else: anything else is ignored, never trusted, never logged (the contract's rule for the two).
+# REQ_RING: the ended rows GET /requests keeps, oldest dropped first - the contract's "the last 500 kept".
+REQ_ID_MAX, CLIENT_NAME_MAX, REQ_RING = 64, 32, 500
+_REQ_TOKEN = re.compile(r"[A-Za-z0-9._-]+")
+
+
 def prio_log(by: dict) -> str:
     """One INFO line splitting the running tally by priority, for the 8-agent test to read out of the log."""
     parts = []
@@ -4861,6 +4870,16 @@ class RequestStat:
         self.restore_ms = None                            # (the turn record: the engine's K/V staging time, if said)
         # who this request is in the Monitor's "Now": a stable id, the client it came from and when it queued
         self.id, self.api, self.queued_at = None, None, None
+        # PLAN-request-list-145 (GET /requests): what the client named this attempt, whether it asked for a stream and
+        # how many pictures it carried - and the two clocks a paused request needs.  A pause is booked in the phase it
+        # happened in (paused_read_s / paused_write_s) so neither read_s nor write_s counts it: the contract puts the
+        # queue in wait_s and the pause in paused_s, and never in the other two.  paused_t0 / paused_kind: the pause
+        # in flight - when it opened and which phase it is - None while the request holds the engine.
+        self.request_id, self.client = None, None      # X-Saguaro-Request-Id / X-Saguaro-Client, as named (else None)
+        self.stream, self.images = None, None          # the client asked for a stream; its pictures' count
+        self.paused_read_s = self.paused_write_s = 0.0
+        self.paused_t0, self.paused_kind = None, None
+        self.reused_from = None                        # where the reused prefix came from, as the engine said it
         self.conv = None                                # the Conversation its opening names (its row in the card)
         # shared with other answers (several at once): the most decoding beside it, and the engine's total rate
         # (summed over them) sampled while it decoded - "this chat 7 tok/s · engine 14 tok/s across 2 chats"
@@ -5053,6 +5072,18 @@ class Service:
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
+        # PLAN-request-list-145: GET /requests' own bookkeeping, beside the ones /capacity and the turn record read.
+        # req_ring: the ended rows, oldest first, as (rev, row) pairs - a plain deque with NO maxlen, so the rev of
+        # the row that leaves is known and "complete" can say so (the contract: false while rows after <rev> are gone).
+        # _req_rev: the rev of the newest row, seeded from the clock ("rev starts from the clock, as chats_rev") and
+        # never going backwards, so a restart's revs are new and an ?after= from before the restart is told apart
+        # (_req_rev_seed keeps the start's own); _req_dropped: the highest rev the ring dropped, 0 = none yet.
+        # _req_images: this thread's picture count - prepare() counts them; run()'s row reads the count on the thread
+        # that answers, which _collect_wait carries across to the side thread a non-streaming answer runs on.
+        self.req_ring = collections.deque()
+        self._req_rev = self._req_rev_seed = int(time.time() * 1000)
+        self._req_dropped = 0
+        self._req_images = threading.local()
         # PLAN-serve-capacity-145: GET /capacity's own facts.  advise: the owner's "advise" block (main validates
         # it against config/settings.toml and sets it); static_facts: what the run config says with nothing
         # loaded ({slots, per_chat, images} - main sets them); speed_facts: the measured per-model figures
@@ -6320,6 +6351,248 @@ class Service:
             out["hardware"] = hw                           # (the contract's last field: a background reading,
                                                            #  at most 10 s old - left out when it is not)
         return out
+
+    # PLAN-request-list-145: GET /requests (ref/CHOLLA-API.md).  Every figure here comes from the records the server
+    # already keeps - the FIFO's sets, RequestStat's clocks, the read window, the engine's own DONE / BRA figures -
+    # so the answer and /capacity, /metrics and the turn record can never disagree, and no second bookkeeping runs
+    # beside them.  A figure that is not known is LEFT OUT, never guessed (the contract's rule, the same one
+    # turn_record.py states).  Field order is the contract's, in both row builders.
+
+    def _req_pause_close(self, stat, at=None) -> None:
+        """(status_lock held) the pause in flight ends (PLAN-request-list-145): its seconds join the phase it opened
+        in, once and only once - `paused_t0` goes with them, so a second call here books nothing (both the place
+        coming back and the request's own finally can reach it).  `at`: when it ended, now by default."""
+        if stat.paused_t0 is None:
+            return
+        dur = max(0.0, (time.time() if at is None else at) - stat.paused_t0)
+        if stat.paused_kind == "write":
+            stat.paused_write_s += dur
+        else:
+            stat.paused_read_s += dur
+        stat.paused_t0, stat.paused_kind = None, None
+
+    def _req_row_add(self, row: dict) -> None:
+        """(status_lock held) one ended row into the ring, with the rev a client polls after.  The rev is the clock in
+        milliseconds and never goes backwards (`max` of the last rev + 1 and the clock), so two rows can never carry
+        the same one and `?after=` keeps meaning "the rows after this".  The ring keeps the last REQ_RING; the rev of
+        what leaves is remembered, because "complete" is false while rows after a rev are gone."""
+        self._req_rev = max(self._req_rev + 1, int(time.time() * 1000))
+        self.req_ring.append((self._req_rev, row))
+        while len(self.req_ring) > REQ_RING:
+            self._req_dropped = self.req_ring.popleft()[0]
+
+    @staticmethod
+    def _req_finish(finish: str, counted: bool, called: bool, exc=None) -> str:
+        """The engine's `finish` word mapped to the contract's five - stop, length, tool_calls, cancelled, error.
+        A client that left or was cut is `cancelled` (a disconnect too: it asked for nothing more); anything the
+        engine ended on an error is `error`, as the turn record decides it (serve/metrics.py: an error and a finish
+        that is not one of the three ends the turn in error); an answer that ran to its own end is `stop`, or
+        `tool_calls` when it wrote a call instead of words; one that reached the output cap is `length`.  `length`
+        with no engine DONE behind it is `error`: the server never saw the answer end, and saying "length" would be
+        the guess #827 removed from the engine's own wording."""
+        if finish in ("cancel", "disconnect"):
+            return "cancelled"
+        if exc is not None:
+            return "error"
+        if finish == "stop":
+            return "tool_calls" if called else "stop"
+        if finish == "length":
+            return "length" if counted else "error"
+        return "error"
+
+    @staticmethod
+    def _req_error_code(exc, wrote: bool):
+        """The `error_code` of an ended row: the code of the error that ended it.  An error that carries one of the
+        errors' own codes gives it (WaitExpired's "wait_expired", a context overflow's "context_length_exceeded");
+        else the family it belongs to, by the rule errors.py states - an engine the server stopped on purpose is
+        model_loading (ERR-7), one that faulted is engine_fault (ERR-9), and one that died is engine_crashed (ERR-14)
+        before it wrote a word and engine_fault once it had.  None where nothing is known: unknown is left out."""
+        if exc is None:
+            return None
+        code = getattr(exc, "code", None)
+        if code and any(k.code == code for k in errors.KINDS.values()):
+            return code
+        if isinstance(exc, EngineStopped):
+            return "model_loading"
+        if isinstance(exc, EngineFault):
+            return "engine_fault"
+        if isinstance(exc, EngineDied):
+            return "engine_fault" if wrote else "engine_crashed"
+        return None
+
+    def _req_ended_row(self, stat, n, finish, exc, last, read_n, eng_read, end, called, counted) -> dict:
+        """One ended row.  `last` / `read_n` / `eng_read` are the counted path's figures - {} / None / the read's own
+        pair where the engine never finished this request - `n` the tokens written, `called` that it wrote a tool
+        call, `end` when it ended.  The three sums follow the contract's rule (ref/CHOLLA-API.md:46): the queue is in
+        `wait_s`, a pause in `paused_s`, and never in `read_s` or `write_s`, so tokens / read_s and tokens / write_s
+        are the real speeds.  `others_running` (the contract's mean of the others running over this one's reading and
+        writing time) is LEFT OUT: nothing here measures it, and a mean over time would be a second bookkeeping
+        beside the one /capacity and the turn record already do."""
+        wrote = bool(stat.first_token)
+        paused_r = stat.paused_read_s + (max(0.0, end - stat.paused_t0) if stat.paused_t0 is not None
+                                        and stat.paused_kind != "write" else 0.0)
+        paused_w = stat.paused_write_s + (max(0.0, end - stat.paused_t0) if stat.paused_t0 is not None
+                                         and stat.paused_kind == "write" else 0.0)
+        took = stat.engine_first or stat.started
+        wait_s = (stat.started - stat.queued_at) if stat.started and stat.queued_at and stat.started > stat.queued_at \
+            else (end - stat.queued_at if stat.queued_at and end > stat.queued_at else None)
+        first_s = turn_record.ms_between(stat.queued_at, stat.first_token)
+        if eng_read and eng_read[1] > 0:
+            read_s = eng_read[1] / 1000.0              # the engine's own time for this request's read (its RDONE/BRA)
+        elif last.get("prompt_ms") is not None:
+            read_s = last["prompt_ms"] / 1000.0
+        else:
+            # the server's own wall clock, the turn record's last resort: it DOES carry the pauses, so they come out
+            wall = turn_record.ms_between(took, stat.first_token or end)
+            read_s = max(0.0, wall / 1000.0 - paused_r) if wall is not None else None
+        write_s = turn_record.ms_between(stat.first_token, end) if n else None
+        write_s = max(0.0, write_s / 1000.0 - paused_w) if write_s is not None else None
+        out = {}
+        if stat.request_id:
+            out["id"] = stat.request_id
+        out["model"] = self.model
+        if stat.client:
+            out["client"] = stat.client
+        out["rank"] = stat.rank if isinstance(stat.rank, int) and not isinstance(stat.rank, bool) \
+            else ranks.RANK_DEFAULT
+        out["state"] = "ended"
+        if stat.queued_at:
+            out["at"] = int(stat.queued_at)
+        if stat.stream is not None:
+            out["stream"] = bool(stat.stream)
+        if stat.images is not None:
+            out["images"] = int(stat.images)
+        pt = int(stat.prompt_tokens or 0)
+        if pt:
+            out["prompt_tokens"] = pt
+        if counted and isinstance(last, dict) and last.get("reused") is not None:
+            out["reused"] = max(0, int(last["reused"])) if not pt else min(max(0, int(last["reused"])), pt)
+        if stat.reused_from:
+            out["reused_from"] = stat.reused_from
+        if read_n is not None:
+            out["read"] = int(read_n)
+        elif eng_read:
+            out["read"] = int(eng_read[0] or 0)
+        elif not stat.started:
+            out["read"] = 0                            # it never held the engine: nothing was read, and that is known
+        out["output_tokens"] = int(n or 0)
+        if write_s and n:
+            out["tok_s"] = round(n / write_s, 1)
+        if wait_s is not None and wait_s >= 0:
+            out["wait_s"] = round(wait_s, 1)
+        out["paused_s"] = round(paused_r + paused_w, 1)
+        if first_s is not None:
+            out["first_token_s"] = round(first_s / 1000.0, 1)
+        if read_s is not None:
+            out["read_s"] = round(read_s, 1)
+        if write_s is not None:
+            out["write_s"] = round(write_s, 1)
+        if counted and isinstance(last, dict) and last.get("drafts_offered") is not None:
+            drafts = {"offered": int(last["drafts_offered"])}
+            if last.get("drafts_accepted") is not None:
+                drafts["accepted"] = int(last["drafts_accepted"])
+            out["drafts"] = drafts
+        out["started"] = bool(stat.started or n or (read_n or 0) > 0)
+        out["ended_at"] = int(end)
+        mapped = self._req_finish(finish, counted, called, exc)
+        out["finish"] = mapped
+        if mapped == "error":
+            code = self._req_error_code(exc, wrote)
+            if code:
+                out["error_code"] = code
+        return out
+
+    def _req_live_row(self, st, now) -> dict:
+        """(status_lock held) one row of a request that is running or waiting now.  The words are /capacity's:
+        `queued` = in the FIFO, nothing read yet; `paused` = started and waiting to go on; `reading` / `writing` =
+        the engine is its.  The two pause clocks carry the pause IN FLIGHT as well as the ones that closed, so a row
+        polled mid-pause already says how long it has been paused."""
+        if st in self.waiting:
+            state = "queued"
+        elif not st.at_engine:
+            state = "paused"
+        elif st.first_token is None:
+            state = "reading"
+        else:
+            state = "writing"
+        paused_r, paused_w = st.paused_read_s, st.paused_write_s
+        if st.paused_t0 is not None:
+            dur = max(0.0, now - st.paused_t0)
+            if st.paused_kind == "write":
+                paused_w += dur
+            else:
+                paused_r += dur
+        eng = getattr(st, "read_engine", None)
+        if eng and eng[1] > 0:
+            read_n, read_s = int(eng[0]), eng[1] / 1000.0
+        elif state == "queued":
+            read_n, read_s = 0, None
+        else:
+            read_n = self._read_counted(st)            # the window's own count: what the Monitor's row shows
+            read_s = turn_record.ms_between(st.engine_first or st.started, st.first_token or now)
+            read_s = max(0.0, read_s / 1000.0 - paused_r) if read_s is not None else None
+        wait_s = max(0.0, (st.started or now) - st.queued_at) if st.queued_at else None
+        first_s = turn_record.ms_between(st.queued_at, st.first_token)
+        write_s = turn_record.ms_between(st.first_token, now) if st.first_token else None
+        write_s = max(0.0, write_s / 1000.0 - paused_w) if write_s is not None else None
+        out = {}
+        if st.request_id:
+            out["id"] = st.request_id
+        out["model"] = self.model
+        if st.client:
+            out["client"] = st.client
+        out["rank"] = st.rank if isinstance(st.rank, int) and not isinstance(st.rank, bool) else ranks.RANK_DEFAULT
+        out["state"] = state
+        if st.queued_at:
+            out["at"] = int(st.queued_at)
+        if st.stream is not None:
+            out["stream"] = bool(st.stream)
+        if st.images is not None:
+            out["images"] = int(st.images)
+        pt = int(st.prompt_tokens or 0)
+        if pt:
+            out["prompt_tokens"] = pt
+        hb = getattr(st, "read_hb", None) or {}        # the engine's last heartbeat: its own figure for this read
+        if hb.get("reused") is not None:
+            out["reused"] = max(0, int(hb["reused"])) if not pt else min(max(0, int(hb["reused"])), pt)
+        out["read"] = read_n
+        out["output_tokens"] = int(st.generated or 0)
+        rate = st.write_rate_1s
+        if st.first_token and rate:
+            out["tok_s"] = round(rate, 1)
+        if wait_s is not None:
+            out["wait_s"] = round(wait_s, 1)
+        out["paused_s"] = round(paused_r + paused_w, 1)
+        if first_s is not None:
+            out["first_token_s"] = round(first_s / 1000.0, 1)
+        if read_s is not None:
+            out["read_s"] = round(read_s, 1)
+        if write_s is not None:
+            out["write_s"] = round(write_s, 1)
+        out["started"] = state != "queued"             # (nothing read yet = it never began: /capacity's own words)
+        return out
+
+    def requests_list(self, after=None) -> dict:
+        """GET /requests: the requests this server knows about - the ones running or waiting now, and the ones that
+        ended since the client's last look (`after` = the rev of that look; without it, every kept row).  ONE
+        status_lock for the whole answer: the live rows are built from the sets it guards and the ring is copied under
+        it, so a request moving from one to the other cannot show twice or not at all.  The ring is copied as (rev,
+        row) pairs - the rows are finished dicts nobody writes again - and the `after` filter runs OUTSIDE the lock,
+        so a poll of 500 rows holds it for the copy and the live rows only (the contract's 200 ms).
+        `complete`: false when some rows after `after` have left the ring, or when `after` is from before this start
+        (rev starts from the clock, as chats_rev, so a restart's revs are new)."""
+        now = time.time()
+        with self.status_lock:
+            live = [self._req_live_row(st, now) for st in
+                    sorted(list(self.waiting) + list(self.running), key=lambda r: r.queued_at or 0.0)]
+            ring = list(self.req_ring)
+            seed, dropped, rev = self._req_rev_seed, self._req_dropped, self._req_rev
+        ended = [row for rev_at, row in ring if after is None or rev_at > after]
+        # complete: false when a row after `after` has left the ring (the ring keeps the last REQ_RING, and
+        # _req_dropped is the highest rev that went), or when `after` is from before this start - rev starts from the
+        # clock, so a restart's revs are new and an older one cannot be placed against this server's rows.
+        complete = after is None or (after >= seed and after >= dropped)
+        return {"rev": rev, "complete": complete, "live": live, "ended": ended}
 
     def start_blocked_watch(self) -> None:
         """PLAN-serve-capacity-145: the background card watch behind /capacity's "blocked" - started from serve()
@@ -7926,6 +8199,12 @@ class Service:
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                   else [src for kind, src in media if kind == "image"])
         videos = [src for kind, src in media if kind == "video"]
+        # (PLAN-request-list-145: GET /requests' row - the pictures THIS request carries, counted here where the media
+        #  is known; run()'s row reads the count on the thread that answers, which _collect_wait carries across to the
+        #  side thread a non-streaming answer runs on.  A video's frames are the family's own, not the client's
+        #  pictures, so they are not counted; the thread-local is overwritten by every prepare that gets this far,
+        #  and a prepare that raises before it never reaches a run.)
+        self._req_images.n = len(images)
         if isinstance(self.vision, mm3_vision.Vision) and any(kind == "video" for kind, _ in media):
             raise ValueError(("Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else "MiniMax-M3.1")
                              + " reads pictures, not videos")
@@ -8746,6 +9025,12 @@ class Service:
                 self.active -= 1
                 hold[1] = False
                 stat.at_engine = False                  # (it holds no engine place: neither read nor write counts now)
+                # (PLAN-request-list-145: the pause opens HERE and closes where the engine place comes back.  The
+                #  seconds between are this request's paused_s and come out of read_s / write_s (the contract's rule:
+                #  the queue is wait_s, a pause is paused_s, never the other two).  Which phase it paused in is asked
+                #  of the answer's own state - nothing written yet, it was reading.)
+                stat.paused_t0 = time.time()
+                stat.paused_kind = "write" if stat.first_token is not None else "read"
                 self.status["busy"] = self.active > 0
                 self.status["queued"] += 1
                 self._wall_tick()
@@ -8816,6 +9101,8 @@ class Service:
                 self.touch_telemetry()
                 hold[1] = True
                 stat.at_engine = True
+                self._req_pause_close(stat)             # (PLAN-request-list-145: the engine place is back - the
+                #  seconds it was paused are booked, once, into the phase the pause opened in)
                 self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
                                                          "max_tokens") if k in mine},
                                    generated=len(produced))
@@ -9016,8 +9303,14 @@ class Service:
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
+        # (PLAN-request-list-145 step 3: the engine's last ADMISSION report - where its reused prefix came from.  Kept
+        #  before the request so the finally can tell this admission's report from the one before it: a report that is
+        #  not new, or is not for this prompt, says nothing about THIS request and is left out.)
+        ctx0 = getattr(self.engine, "last_ctx", None)
         counted, my_started, my_first, queued = False, time.time(), None, False
         turn_err = None                                 # (the turn record's error: what ended the turn, if anything)
+        turn_exc = None                                 # (PLAN-request-list-145: the error itself, for the row's
+        #  error_code - the turn record keeps the sentence, the row keeps the code)
         stat = RequestStat()                            # this request's live figures
         stat.spec_off = request_spec_off(sampling)
         stat.turbo = turbo_live.turbo_of(sampling)      # (the Monitor's Turbo badge shows its options)
@@ -9026,6 +9319,13 @@ class Service:
         stat.rank = (sampling or {}).get("_rank")           # (P5 item 4: the request's rank - the per-rank
         #  expert counters count it; a caller that never went through check_request leaves it None = the default 5)
         stat.rank_cap = (sampling or {}).get("_rank_cap")
+        # (PLAN-request-list-145: what the client named this attempt - X-Saguaro-Request-Id and X-Saguaro-Client, both
+        #  already checked by the handler - whether it asked for a stream, and the pictures it carries.  GET /requests'
+        #  rows and the request's log line read these; nothing here changes what the engine reads or answers.)
+        stat.request_id = (sampling or {}).get("_request_id")
+        stat.client = (sampling or {}).get("_client_name")
+        stat.stream = bool((sampling or {}).get("stream"))
+        stat.images = getattr(self._req_images, "n", None)
         prio = request_priority(sampling)               # (R122: its place in the FIFO and the preemption rule)
         stat.cid = (sampling or {}).get("_cid")
         stat.prompt_tokens, stat.max_tokens, stat.queued_at = len(ids), max_new, my_started
@@ -9070,6 +9370,9 @@ class Service:
                     print(f"[saguaro] this request waited {waited:.0f} s for the engine "
                           f"({self.fifo.waiting()} request(s) behind it)", flush=True)
                 if cancel.is_set():
+                    finish = "cancel"                  # (PLAN-request-list-145: the row GET /requests keeps reads this
+                    #  word, and it opened as "length" - left stale here a request cut before the engine took it would
+                    #  be a row saying "error" with no code; the done event below has always said "cancel")
                     yield "done", {"finish": "cancel", "completion_tokens": 0}
                     return
                 if self.stopping:
@@ -9081,6 +9384,8 @@ class Service:
                 # starts by itself when the memory frees
                 yield from self._ensure_engine(cancel, stat)
                 if cancel.is_set():
+                    finish = "cancel"                  # (PLAN-request-list-145: as above - cut before the engine took
+                    #  it, so the row says "cancelled", not the stale "length" this variable opened with)
                     yield "done", {"finish": "cancel", "completion_tokens": 0}
                     return
                 with self.status_lock:
@@ -9612,6 +9917,7 @@ class Service:
             raise
         except Exception as e:                          # (only noted for the turn record; it propagates unchanged)
             turn_err = f"{type(e).__name__}: {e}"
+            turn_exc = e                                # (PLAN-request-list-145: the error itself, for the row's code)
             raise
         finally:
             if emb:
@@ -9629,6 +9935,8 @@ class Service:
                     self.ended.appendleft({**stat.view(time.time()), "finish": finish, "time": time.time()})
                 self._wall_tick()                       # (its read/write ends here: a clock may close with it)
                 self._read_close(stat)                  # (its read's interval too: counted, spread over its span)
+                self._req_pause_close(stat)             # (PLAN-request-list-145: a pause still open when the request
+                #  ends - cancelled while it waited to go on again - is booked here, before its row is built)
                 if counted:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect)
                     last = dict(getattr(self.engine, "last", {}) or {}) \
@@ -9723,8 +10031,12 @@ class Service:
                     # the base's (no tag), so the OFF path is byte-identical; one print either way (the line's
                     # stdout interleaving is unchanged).
                     _p_suffix = f" prio={prio_name(request_priority(sampling))}" if priority_reads_on() else ""
+                    # (PLAN-request-list-145: the id the client named this attempt with, when it named one - the same
+                    #  id GET /requests' row carries, so a row and the log's line match.  No id: nothing added, and
+                    #  the line is exactly what it was.)
+                    _rid = f" id={stat.request_id}" if stat.request_id else ""
                     print(f"[saguaro] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
-                          f"({finish}, cancel={cancel.is_set()}){hit_msg}{_p_suffix}", flush=True)
+                          f"({finish}, cancel={cancel.is_set()}){_rid}{hit_msg}{_p_suffix}", flush=True)
                     if priority_reads_on() and now - self._prio_log_t >= 30.0:   # (P4: the tally split by priority,
                         print(f"[saguaro] {prio_log(self.prio_stats)}", flush=True)   #  at most one line per 30 s)
                         self._prio_log_t = now
@@ -9738,6 +10050,31 @@ class Service:
                     stat.conv.stat, stat.conv.last_active = None, time.time()   # (it died: free the row, keep its turns)
                 if not counted and turn_err is not None:   # (an error before the engine took it: a record too)
                     self._turn_record(stat, ids, 0, "error", turn_err, {}, None, None, time.time())
+                # PLAN-request-list-145: the row GET /requests keeps - one per ATTEMPT, whether or not the engine
+                # finished it (a cancel, a death, a disconnect all end here, and all of them are rows).  Built inside
+                # the same status_lock as everything above: the sets it reads and the ring it joins are both the
+                # lock's, so a poll can never see a request in both lists or in neither.  `last` / `read_n` are the
+                # counted branch's own figures and are only read there (the conditional names are never evaluated
+                # when counted is false); the read's pair is the stat's either way, so a request that died mid-read
+                # still says what the engine had read of it.
+                # PLAN-request-list-145 step 3: where this request's reused prefix came from, as the engine said it -
+                # its own ctx_source= line for this admission (serve/qfn_engine.py's last_ctx: gpu / ram / disk /
+                # none), which is emitted AT the admission, before the read, so it stands even when no DONE follows.
+                # Attributed HERE and only here, where this request's own prompt is in hand, and only to a report that
+                # can only be this request's: one that is new (not the one before it), made after the engine took it
+                # and before it ended, and for THIS prompt.  Anything else - a report from before the take, from after
+                # the end, for another prompt, or the engine's own "none" (nothing was reused) - says nothing about
+                # this request, so reused_from stays LEFT OUT rather than guessed (the contract's rule, and the
+                # plan's: leave it out if the engine does not say it, never estimate).  The one case the guards cannot
+                # settle is a second request admitted in between with exactly this prompt's token count; REPORT says so.
+                ctx = getattr(self.engine, "last_ctx", None)
+                if stat.started and isinstance(ctx, dict) and ctx is not ctx0 \
+                        and stat.started <= (ctx.get("at") or 0) <= time.time() \
+                        and ctx.get("prompt") == len(ids):
+                    stat.reused_from = {"gpu": "card", "ram": "ram", "disk": "file"}.get(ctx.get("source"))
+                self._req_row_add(self._req_ended_row(
+                    stat, n, finish, turn_exc, last if counted else {}, read_n if counted else None,
+                    getattr(stat, "read_engine", None), time.time(), called, counted))
                 if queued:                              # never started (a cancel, an error while waiting): not waiting now
                     self.status["queued"] -= 1
                 if hold[1]:
@@ -10738,10 +11075,13 @@ def make_handler(svc: Service):
             cannot change the status any more - the log says so once, and the error's JSON rides as the body."""
             box = {}
             emb = getattr(svc.embeddings, "path", None)    # (thread-local: this thread prepared the prompt's pictures)
+            imgs = getattr(svc._req_images, "n", None)     # (the same thread-local hop: prepare() counted the request's
+            #  pictures here, and run()'s prologue - the row's `images` - reads the count on the thread that answers)
 
             def work():
                 svc.embeddings.path = emb                  # (the answer runs here: without it a picture went to the
-                try:                                       #  engine as bare pad tokens - see carry_embeddings)
+                svc._req_images.n = imgs                   #  engine as bare pad tokens - see carry_embeddings; the
+                try:                                       #  row's `images` reads it here too - REVIEW-RESULT F1)
                     box["body"] = make()
                 except Exception as e:                     # any of them (a QueueWaitExpired is a plain
                     box["error"] = e                       #  RuntimeError): the thread must not die with the box
@@ -11272,6 +11612,8 @@ def make_handler(svc: Service):
             self._max_wait_header(oreq)                          # (SCHED-11: the client's deadline for its waits)
             self._rank_header(oreq)                             # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
             self._client_meta(oreq)                              # (PLAN-conv-titles: the client's identity fields)
+            self._request_headers(oreq)                           # (PLAN-request-list-145: the request's id and its
+            #                                                     #  client's name, as the two headers say them)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
             max_new = int(oreq.get("max_tokens") or 0)
@@ -11696,6 +12038,26 @@ def make_handler(svc: Service):
                         self._json(200, (snap or {}).get("capacity") or svc.capacity())
                     except Exception:   # (said in the log - the handler's own traceback goes to a pipe nobody reads)
                         print("[saguaro] /capacity failed:\n" + traceback.format_exc(), flush=True)
+                        raise
+            elif path == "/requests":
+                # (PLAN-request-list-145: the gateway's poll - the requests this server knows about, the ones running
+                #  or waiting now and the ones that ended since ?after=<rev>.  Any key of any right, like /capacity
+                #  and /metrics; GET only, as do_HEAD says: every path but /capacity keeps the base class's 501.)
+                if self._authorized():
+                    # ?after=<rev>: the rev of the client's last look.  Not a number (or not one of them): the 400,
+                    #  saying what belongs there - the answer never guesses at a rev it was not given.
+                    after = (parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("after") or [""])[0]
+                    rev = None
+                    if after:
+                        try:
+                            rev = int(after)
+                        except ValueError:
+                            self._err(errors.INVALID_REQUEST, "after: the rev GET /requests gave, an integer")
+                            return
+                    try:
+                        self._json(200, svc.requests_list(rev))
+                    except Exception:   # (said in the log - the handler's own traceback goes to a pipe nobody reads)
+                        print("[saguaro] /requests failed:\n" + traceback.format_exc(), flush=True)
                         raise
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
@@ -12243,6 +12605,20 @@ def make_handler(svc: Service):
             prompt's text, and nothing here changes what the engine reads or answers."""
             req["_client_meta"] = client_identity(self.headers, req)
 
+        def _request_headers(self, req: dict):
+            """PLAN-request-list-145: the two headers a client may name its request with - X-Saguaro-Request-Id (one
+            id per ATTEMPT: GET /requests' row key, and in the request's log line) and X-Saguaro-Client (a display
+            name, shown beside the request) - onto the request as the server's own fields, like `_api` and `_cid`.
+            Both take [A-Za-z0-9._-] and at most REQ_ID_MAX / CLIENT_NAME_MAX characters; anything else is IGNORED,
+            never trusted and never kept (the contract's rule for the two), so a bad value costs nothing and says
+            nothing.  Neither changes what the engine reads or answers, nor any right, nor any order."""
+            h = self.headers.get("X-Saguaro-Request-Id")
+            if h is not None and len(h) <= REQ_ID_MAX and _REQ_TOKEN.fullmatch(h):
+                req["_request_id"] = h
+            h = self.headers.get("X-Saguaro-Client")
+            if h is not None and len(h) <= CLIENT_NAME_MAX and _REQ_TOKEN.fullmatch(h):
+                req["_client_name"] = h
+
         def _context(self):
             # It reloads the model for every client, so only the app's own page may ask for it
             body = self._body()
@@ -12452,6 +12828,8 @@ def make_handler(svc: Service):
             # (PLAN-conv-titles: the client's identity fields - read off the request as sent: normalize_request
             #  drops prompt_cache_key / metadata, and the headers are the handler's)
             sampling["_client_meta"] = client_identity(self.headers, req)
+            self._request_headers(sampling)                      # (PLAN-request-list-145: the request's id and its
+            #                                                     #  client's name, as the two headers say them)
             svc.check_request(sampling)
             if req.get("background"):
                 initial = new_response(svc.model, req, status="queued")
@@ -12541,6 +12919,8 @@ def make_handler(svc: Service):
             self._max_wait_header(req)                           # (SCHED-11: the client's deadline for its waits)
             self._rank_header(req)                               # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
             self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
+            self._request_headers(req)                           # (PLAN-request-list-145: the request's id and its
+            #                                                     #  client's name, as the two headers say them)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -12672,6 +13052,8 @@ def make_handler(svc: Service):
             self._max_wait_header(req)                           # (SCHED-11: the client's deadline for its waits)
             self._rank_header(req)                               # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
             self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
+            self._request_headers(req)                           # (PLAN-request-list-145: the request's id and its
+            #                                                     #  client's name, as the two headers say them)
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context

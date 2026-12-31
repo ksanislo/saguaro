@@ -84,6 +84,8 @@ ROUTES = (
     ("GET", "/api/update", "key", None, None, False, "none"),         # the network (GitHub): the keyless 401 only
     ("GET", "/api/report", "key", None, 200, True, "none"),
     ("GET", "/status", "key", None, 200, True, "none"),
+    ("GET", "/capacity", "key", None, 200, True, "none"),                # the gateway's poll (PLAN-serve-capacity-145)
+    ("GET", "/requests", "key", None, 200, True, "none"),                # (PLAN-request-list-145: the same poll)
     ("GET", "/v1/models", "key", None, 200, True, "none"),
     ("GET", "/models", "key", None, 200, True, "none"),
     ("GET", "/props", "key", None, 200, True, "none"),
