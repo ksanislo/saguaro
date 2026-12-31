@@ -131,8 +131,14 @@ class ThinkingBudget(unittest.TestCase):
                 self.svc.think_budget = 64
                 self.assertEqual(self.call(api, 512)["_think_budget"], 64)
                 self.assertNotIn("_think_budget", self.call(api, 512, "none"))
+                # small-limit-answer-145: with no budget set (the default) a tiny limit still keeps the
+                # answer's room - the same reserve the budget's tiny path keeps (512 - a 256 reserve -
+                # 1 forced close) - where before the thinking had it all and the answer was empty
                 self.svc.think_budget = 0
-                self.assertNotIn("_think_budget", self.call(api, 512))
+                self.assertEqual(self.call(api, 512)["_think_budget"], 255)
+                self.assertNotIn("_think_budget", self.call(api, 512, "none"))
+                # a larger limit with no budget is unchanged: the client's cap leaves the thinking alone
+                self.assertNotIn("_think_budget", self.call(api, 4096))
         finally:
             self.svc.think_budget = old
 

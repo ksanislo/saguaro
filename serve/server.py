@@ -8065,20 +8065,30 @@ class Service:
         return answer
 
     @staticmethod
+    def tiny_answer_reserve(max_new, forced: int = 1) -> int:
+        """The tokens of thinking a request with a tiny output limit keeps for the answer: `max_new` (THINK_TINY_LIMIT
+        or fewer) minus its reserve - a quarter of the limit, with a preferred floor of SAGUARO_GLM_THINK_RESERVE
+        (1024), capped at half the limit - minus `forced` tokens of the close (</think>: 1, the model host's close
+        marks: their count).  Never below 1.  The one reserve of the tiny limit: lowered_think_budget's tiny path,
+        Inkling 2's block and the no-budget tiny block of Service._answer all read it (small-limit-answer-145)."""
+        reserve_floor = max(0, int(os.environ.get("SAGUARO_GLM_THINK_RESERVE", "1024") or 1024))
+        reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
+        return max(1, int(max_new) - reserve - forced)
+
+    @staticmethod
     def lowered_think_budget(budget: int, max_new, forced: int = 1, *,
                              reserve_answer: bool = False) -> tuple[int, int | None]:
         """-> (budget, soft) for a request whose output limit is `max_new` (None or 0: none): `forced` tokens of the
         close count toward that limit (</think>: 1).  A limit of THINK_TINY_LIMIT or less lowers the budget (a side
-        request such as a title must still get an answer: a reserve is kept for it) and leaves it at that - no soft;
+        request such as a title must still get an answer: a reserve is kept for it, tiny_answer_reserve) and leaves it
+        at that - no soft;
         a larger one is the client's cap on the whole output and leaves the budget alone unless `reserve_answer` is
         set (Qwen4: keeps a quarter of `max_new`, 512..8192 tokens, so a client's `max_tokens` at or below the
         thinking budget still closes the thinking and leaves room for the answer).  Otherwise `soft` is the budget at
         which the reasoning is closed at its next sentence or line end, and `budget` the hard one THINK_GRACE tokens
         later (at most half the room the limit leaves after it; no room: no soft, #613)."""
         if max_new and int(max_new) <= THINK_TINY_LIMIT:
-            reserve_floor = max(0, int(os.environ.get("SAGUARO_GLM_THINK_RESERVE", "1024") or 1024))
-            reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
-            return (max(1, min(budget, int(max_new) - reserve - forced)), None)
+            return (max(1, min(budget, Service.tiny_answer_reserve(max_new, forced))), None)
         if max_new and reserve_answer:
             reserve = min(max(int(max_new) // 4, 512), 8192)
             budget = max(1, min(budget, int(max_new) - reserve - forced))
@@ -8327,13 +8337,36 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": b, "_think_soft": s_ or b, "_think_hard": b,
                                 "_think_end": self.host_close[0], "_think_close": self.host_close,
                                 "_think_head": self.host_think}
+                elif bool(thinking) and not self.think_budget and max_new and int(max_new) <= THINK_TINY_LIMIT \
+                        and not self.ink_close and (host or in_think):
+                    # A tiny output limit with no thinking budget set (the default: no limit) still keeps the answer's
+                    # room - the same reserve the budget's own tiny path keeps (tiny_answer_reserve): a side request
+                    # such as a title, or a model whose template has no "off" (NemoChonk's thinking off is "low", it
+                    # always thinks) asked for max_tokens 400, gets an answer, not only thinking
+                    # (small-limit-answer-145: on the model host all 400 tokens were thinking, the answer empty).
+                    # A larger max_tokens with no budget is unchanged: the client's cap on the whole output leaves
+                    # the thinking alone, as above.
+                    if host and self.host_close:
+                        # (the model host closes no thinking itself: the server closes the reasoning at the limit's
+                        # own close marks, as the block above does with a budget - Glimmer's <|eom|><|start|>assistant
+                        # and its header included; forced counts every mark)
+                        b = self.tiny_answer_reserve(max_new, len(self.host_close))
+                        sampling = {**(sampling or {}), "_think_budget": b, "_think_soft": b, "_think_hard": b,
+                                    "_think_end": self.host_close[0], "_think_close": self.host_close,
+                                    "_think_head": self.host_think}
+                    else:
+                        # (an engine that closes its own thinking: the engine's own close at this budget - the line
+                        # driver's think_budget= key, the same keys the budget's tiny path sets - and the server's
+                        # own close at it too, soft and hard both at the reserve, for an engine that reads no
+                        # budget (QFN's): whichever closes it, the reasoning ends there and the answer follows)
+                        b = self.tiny_answer_reserve(max_new, 1)
+                        sampling = {**(sampling or {}), "_think_budget": b, "_think_soft": b, "_think_hard": b,
+                                    "_think_end": self.think_end_id}
                 if bool(thinking) and self.ink_close and max_new and int(max_new) <= THINK_TINY_LIMIT:
                     # Inkling 2 (saguaro-ik2 closes no thinking itself): the same reserve for the answer as above -
                     # the server closes the reasoning at a sentence's or line's end past it, at the latest halfway
                     # through what is left, and the answer follows
-                    reserve_floor = max(0, int(os.environ.get("SAGUARO_GLM_THINK_RESERVE", "1024") or 1024))
-                    reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
-                    ink_soft = max(1, int(max_new) - reserve - 1)
+                    ink_soft = self.tiny_answer_reserve(max_new, 1)
                     sampling = {**(sampling or {}), "_think_soft": ink_soft, "_think_end": self.ink_close[-1],
                                 "_think_close": self.ink_close, "_think_marks": self.ink_marks,
                                 "_think_hard": ink_soft + max(0, (int(max_new) - ink_soft - 3) // 2)}
