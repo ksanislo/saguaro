@@ -11117,9 +11117,12 @@ def make_handler(svc: Service):
                     #  a request must send (the config's model_name, never its file's name where they differ),
                     #  each config's own facts (N1: a config that names no context gets no context_length), the
                     #  missing ones out, aliases inside their entry.  The loaded entry's advised context is the
-                    #  one /capacity just computed, so the two answers never disagree.  It is files only - no
-                    #  card query, no weights read - so this is cheap to poll.  Without the parameter the
-                    #  answer above is sent, byte for byte as before.)
+                    #  one /capacity just computed, so the two answers never disagree.  The branch is no longer
+                    #  files only: it shares /capacity's answer - the engine's last reported figures, the
+                    #  telemetry's background reading and the live RAM figure, no engine round trip, no weights
+                    #  read and no card query in the request path (the card watch is its own thread) - so this
+                    #  is still cheap to poll.  Without the parameter the answer above is sent, byte for byte
+                    #  as before.)
                     q_installed = parse_qs(urlsplit(self.path).query).get("installed", [""])[0].lower()
                     if q_installed in ("1", "true", "yes", "on"):
                         cap = svc.capacity()
