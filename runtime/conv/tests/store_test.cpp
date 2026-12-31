@@ -2267,6 +2267,171 @@ int main() {
         CHECK(fs::exists(file), "the file stands");
     }
 
+    // chat-tags-145: the gateway's chat tags kept beside the record's hint - display only, saved with the
+    // record, a record that goes back loses the tags past the point it went back to, and files from before
+    // the tags stay readable.
+    {
+        const fs::path d = root / "chat_tags";
+        fs::create_directories(d);
+        conv::Store st(s, mem, cfg(d, 4, 10));
+        std::string err;
+        conv::Record* r = st.create(7, err);
+        CHECK(r != nullptr, "create: %s", err.c_str());
+        auto tg = [&st](conv::Record& q, std::vector<uint64_t> ts, int64_t pos) { st.tag(q, ts, pos); };
+        r->fed = {1, 2, 3};
+        tg(*r, {11}, 3);
+        tg(*r, {12}, 5);
+        tg(*r, {11}, 9);   // (a tag already there moves to the front and takes the new position)
+        CHECK(r->tags.size() == 2 && r->tags[0].tag == 11 && r->tags[0].pos == 9 && r->tags[1].tag == 12 && r->tags[1].pos == 5,
+              "a tag moves to the front: %zu", r->tags.size());
+        tg(*r, {13}, 10);
+        tg(*r, {14}, 11);
+        tg(*r, {15}, 12);
+        CHECK(r->tags.size() == conv::kMaxChatTags && r->tags[0].tag == 15 && r->tags[1].tag == 14 &&
+                  r->tags[2].tag == 13 && r->tags[3].tag == 11,
+              "the %zu used last stay: %zu", conv::kMaxChatTags, r->tags.size());
+        r->fed.assign(12, 0);
+        for (size_t i = 0; i < r->fed.size(); ++i) r->fed[i] = (int32_t) (i + 1);
+        CHECK(st.checkpoint(*r, std::vector<int32_t>(r->fed.begin(), r->fed.begin() + 10), err), "checkpoint: %s", err.c_str());
+        conv::Record* x = st.fork(*r, 10, 8, err);
+        CHECK(x != nullptr && x->tags.size() == 2 && x->tags[0].tag == 13 && x->tags[0].pos == 10 && x->tags[1].tag == 11,
+              "a fork keeps the tags at or before its point: %s%zu", err.c_str(), x ? x->tags.size() : 0);
+        st.prune_tags(*r, 10);
+        CHECK(r->tags.size() == 2 && r->tags[0].tag == 13 && r->tags[0].pos == 10 && r->tags[1].tag == 11 && r->tags[1].pos == 9,
+              "a record that went back loses the tags past the point: %zu", r->tags.size());
+        st.restart(*x);
+        CHECK(x->tags.empty(), "a record that starts over takes no tags: %zu", x->tags.size());
+        CHECK(st.save(*r, err), "save: %s", err.c_str());
+        st.wait_io();
+        conv::Store y(s, mem, cfg(d, 4, 10));
+        int n = y.load_dir();
+        CHECK(n == 1 && !y.records().empty() && y.records()[0]->tags.size() == 2 && y.records()[0]->tags[0].tag == 13 &&
+                  y.records()[0]->tags[1].tag == 11,
+              "the tags come back with the record: %d %zu", n, y.records().empty() ? 0 : y.records()[0]->tags.size());
+        tg(*r, {16}, 12);
+        CHECK(st.save(*r, err), "the next save: %s", err.c_str());
+        conv::Store z(s, mem, cfg(d, 4, 10));
+        n = z.load_dir();
+        CHECK(n == 1 && !z.records().empty() && z.records()[0]->tags.size() == 3 && z.records()[0]->tags[0].tag == 16 &&
+                  z.records()[0]->tags[0].pos == 12,
+              "the growing file's newest tags read back: %d %zu", n, z.records().empty() ? 0 : z.records()[0]->tags.size());
+    }
+
+    {   // the whole file (Windows' format): the tags after the picture keys, and a file from before them reads
+        const fs::path w = root / "chat_tags_whole";
+        fs::create_directories(w);
+        conv::StoreConfig c = cfg(w, 4, 10);
+        c.append = false;
+        conv::Store st(s, mem, c);
+        std::string err;
+        conv::Record* r = st.create(3, err);
+        CHECK(r != nullptr, "create: %s", err.c_str());
+        r->fed = {5, 6, 7};
+        st.tag(*r, std::vector<uint64_t>{21}, 3);
+        CHECK(st.save(*r, err), "save: %s", err.c_str());
+        st.wait_io();
+        conv::Store y(s, mem, c);
+        int n = y.load_dir();
+        CHECK(n == 1 && !y.records().empty() && y.records()[0]->tags.size() == 1 && y.records()[0]->tags[0].tag == 21,
+              "the whole file's tags read back: %d %zu", n, y.records().empty() ? 0 : y.records()[0]->tags.size());
+        // an old whole file: the tags section taken out, the trailer recomputed - it stays readable and takes no tags
+        std::string body = read_file(r->file);
+        CHECK(body.size() > 32, "the file is there: %zu", body.size());
+        uint64_t nt = 0;
+        std::memcpy(&nt, body.data() + body.size() - 24 - 8 - 16, 8);   // (the count: one tag's section is 8 + 16 bytes)
+        CHECK(nt == 1, "the tags section is the last before the trailer: %llu", (unsigned long long) nt);
+        body.resize(body.size() - 24 - 8 - 16 * nt);
+        conv::FileHash h;
+        h.update(body.data(), body.size());
+        uint64_t v[2] = {body.size(), h.digest()};
+        body.append(conv::kTrailerMark, 8);
+        body.append(reinterpret_cast<const char*>(v), 16);
+        {
+            std::ofstream o(r->file, std::ios::binary | std::ios::trunc);
+            o.write(body.data(), (std::streamsize) body.size());
+        }
+        conv::Store x(s, mem, c);
+        n = x.load_dir();
+        CHECK(n == 1 && !x.records().empty() && x.records()[0]->tags.empty(), "the old file is read and takes no tags: %d", n);
+        if (n == 1 && !x.records().empty()) {   // (and it reads whole: the trailer's checksum holds)
+            conv::Record* zr = x.records()[0];
+            CHECK(x.make_resident(*zr, err), "the old file reads whole: %s", err.c_str());
+            CHECK(zr->tags.empty(), "still no tags: %zu", zr->tags.size());
+        }
+    }
+
+    {   // the growing file's old commit (from before the tags), built by hand: the head ends at the table
+        if (conv::log_supported()) {
+            const fs::path g = root / "chat_tags_log";
+            fs::create_directories(g);
+            const std::string path = (g / "conv-old.sgcv").string();
+            {
+                conv::LogFile f;
+                CHECK(f.open(path, true, true) && f.lock(), "the new file opens");
+                CHECK(conv::log_begin(f), "the header");
+                std::vector<uint8_t> head;
+                auto u64 = [&head](uint64_t v) {
+                    head.insert(head.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 8);
+                };
+                const std::string ident = "store_test";
+                u64(ident.size());
+                head.insert(head.end(), ident.begin(), ident.end());
+                u64(9);   // the hint
+                u64(0);   // no tokens of its own: the state's bytes are none, the head is what reads
+                u64(0);
+                u64(0);
+                u64(0);
+                u64(0);
+                u64(0);   // the checkpoint's count - the head ends here
+                std::vector<uint8_t> record;
+                uint64_t table = 8 + head.size();
+                record.insert(record.end(), reinterpret_cast<uint8_t*>(&table), reinterpret_cast<uint8_t*>(&table) + 8);
+                record.insert(record.end(), head.begin(), head.end());
+                conv::log_put_table(record, {});
+                conv::LogCommit c;
+                c.seq = 1;
+                c.off = conv::kLogData;
+                c.len = record.size();
+                c.hash = conv::log_hash(record.data(), record.size());
+                c.end = c.off + c.len;
+                c.named = c.len;
+                CHECK(f.write(record.data(), record.size(), c.off) && f.sync() && conv::log_commit(f, c), "the commit");
+            }
+            conv::Store st(s, mem, cfg(g, 4, 10));
+            const int n = st.load_dir();
+            CHECK(n == 1 && !st.records().empty() && st.records()[0]->tags.empty(),
+                  "the old commit is read and takes no tags: %d", n);
+        }
+    }
+
+    {   // a cut tags section: the file is dropped, it takes not half a tag
+        const fs::path t = root / "chat_tags_cut";
+        fs::create_directories(t);
+        conv::StoreConfig c = cfg(t, 4, 10);
+        c.append = false;
+        conv::Store st(s, mem, c);
+        std::string err;
+        conv::Record* r = st.create(4, err);
+        CHECK(r != nullptr, "create: %s", err.c_str());
+        r->fed = {8, 9};
+        st.tag(*r, std::vector<uint64_t>{31}, 2);
+        CHECK(st.save(*r, err), "save: %s", err.c_str());
+        st.wait_io();
+        std::string body = read_file(r->file);
+        CHECK(body.size() > 24 + 20, "the file is there: %zu", body.size());
+        body.resize(body.size() - 24 - 20);   // (the trailer, and all but 4 bytes of the tags section)
+        {
+            std::ofstream o(r->file, std::ios::binary | std::ios::trunc);
+            o.write(body.data(), (std::streamsize) body.size());
+        }
+        conv::Store y(s, mem, c);
+        const std::string said = capture_stderr(t, [&] {
+            const int n = y.load_dir();
+            CHECK(n == 0, "the cut file is dropped: %d", n);
+        });
+        CHECK(has(said, "chat tags"), "%s", said.c_str());
+    }
+
     exit_save_cases(root, s, mem);
 
 #ifndef _WIN32

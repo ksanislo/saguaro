@@ -161,6 +161,15 @@ struct Point {
     std::vector<std::vector<uint8_t>> fixed;   // (as Record::ckpt_fixed; empty on the file tier)
 };
 
+// chat-tags-145: one of the gateway's chat tags (X-Saguaro-Chat-Tag), kept beside Record::hint: display
+// only, NEVER used to match, pick, keep or evict a chat (LIFE-I5).  Each with the token position its
+// request's prompt ended at.  A record keeps the kMaxChatTags most recent, front first.
+struct ChatTag {
+    uint64_t tag = 0;
+    int64_t pos = 0;
+};
+constexpr size_t kMaxChatTags = 4;
+
 struct Record {
     uint64_t id = 0;
     bool root = false;               // a shared opening (see above): never a conversation, only copied from
@@ -173,6 +182,10 @@ struct Record {
     // so a true continuation always carries them).  Empty: a record from before the keys, or a text-only
     // state - it matches as before (the token match alone).
     std::vector<uint64_t> img_keys;
+    // chat-tags-145: the request's chat tags, most recent first, at most kMaxChatTags of them.  Display only
+    // (as the hint): never used to match, pick, keep or evict.  Saved in the record's file with each save;
+    // a record that goes back to an earlier point loses the tags whose position lies past it (Store::prune_tags).
+    std::vector<ChatTag> tags;
     Point undo;   // a long read's own way back after a device fault (Store::keep_undo; pos 0: none), never in a file
     std::vector<int32_t> ckpt_tokens;   // the reply-start checkpoint's prompt (empty: none)
     std::vector<std::vector<uint8_t>> ckpt_fixed;   // its fixed parts' bytes (spec order; empty for per-cell)
@@ -288,6 +301,13 @@ public:
     // most rewind() positions past it.
     bool checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err);
     int64_t rewind() const { return spec_.rewind; }
+    // chat-tags-145: the request's tags at the position its prompt ended at.  A tag already there moves to
+    // the front and takes the new position; the kMaxChatTags most recent stay.  Display only: never used to
+    // match, pick, keep or evict.  The record's file is written with them at its next save.
+    void tag(Record& r, std::span<const uint64_t> tags, int64_t pos);
+    // A record that went back to `pos` (an edit, a branch, a restart) loses the tags whose position lies
+    // past it: what they stood for is no longer there.
+    void prune_tags(Record& r, int64_t pos);
     // The state at r's position (a read standing at its prompt's root) kept as a root; the LRU one past kMaxRoots leaves.
     bool save_root(const Record& r, std::string& err);
     // The longest root `prompt` starts with (and goes on past), or null.
