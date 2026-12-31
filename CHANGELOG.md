@@ -25,8 +25,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   objects are now converted by the tool's own schema, streamed or not; text stays exactly as written.
 - **Status answers never wait for work.** `/health`, `/status`, `/slots`, `/v1/models`, `/metrics` and the loading page's
   `/health` read a snapshot the server refreshes in the background instead of building their bodies in the request - the
-  same answers, but a poll stays fast while a long prompt is read or tokenized (`SAGUARO_FAST_STATUS=1`, off until
-  measured).
+  same answers, but a poll stays fast while a long prompt is read or tokenized (`SAGUARO_FAST_STATUS=0`
+  turns it off).
 
 ### Saguaro 1.4.4 (2026-12-30)
 

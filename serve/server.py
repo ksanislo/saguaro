@@ -4765,7 +4765,7 @@ class Service:
         #                                                  the idle stop sees it
         self.vision_lifecycle = VisionLifecycle(self)    # P11 server split: vision encoder lifecycle methods
         self.metrics_tracker = MetricsTracker(self)      # P11 server split: metrics and rate tracking methods
-        self._engine_stamp = _STAMP_UNSET                # (fast-status-145: the build stamp is read once)
+        self._engine_stamp, self._engine_stamp_of = _STAMP_UNSET, None   # (fast-status-145: read once per engine)
         self.status_snapshot = None                      # (fast-status-145: serve() starts it under SAGUARO_FAST_STATUS)
         self.updater = Updater(SAGUARO_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
@@ -6755,10 +6755,12 @@ class Service:
     # background sampler) out of band.  OFF until measured: the routes answer live without it.
 
     def engine_stamp(self):
-        """The engine's build stamp for /health, read ONCE (build/<target>.stamp does not change while this server
-        runs): the snapshot refresher must not read the disk on every refresh (fast-status-145)."""
-        if self._engine_stamp is _STAMP_UNSET:
-            eng = getattr(self, "engine", None)
+        """The engine's build stamp for /health, read once per engine process (a restart may bring a rebuilt one):
+        the snapshot refresher must not read the disk on every refresh (fast-status-145)."""
+        eng = getattr(self, "engine", None)
+        of = (eng, getattr(eng, "proc", None))
+        if self._engine_stamp is _STAMP_UNSET or self._engine_stamp_of != of:
+            self._engine_stamp_of = of
             self._engine_stamp = engine_build_stamp(
                 exe=(getattr(eng, "spawn", None) or getattr(eng, "args", None) or (None,))[0],
                 config_path=self.config_path)
@@ -10641,7 +10643,7 @@ def make_handler(svc: Service):
                         if "requests=all" in self.path:      # (the whole history stays live: rare, and large)
                             m = svc.metrics(all_requests=True)
                         else:
-                            m = snap["metrics"] if snap else svc.metrics()
+                            m = snap["metrics"] if snap and "metrics" in snap else svc.metrics()
                     except Exception:   # (said in the log - the handler's own traceback goes to a pipe nobody reads)
                         print("[saguaro] /metrics failed:\n" + traceback.format_exc(), flush=True)
                         raise
@@ -11698,15 +11700,16 @@ SERVER_ENV = ("SAGUARO_ENGINE_STALL_S", "SAGUARO_REQUEST_QUIET_S", "SAGUARO_DRAI
               "SAGUARO_LOOP_GUARD_HESITATION", "SAGUARO_QUEUE_PING_S",
               "SAGUARO_LATE_CLOSE",
               "SAGUARO_PRIORITY_AGE_S", "SAGUARO_PRIORITY_IDLE_S", "SAGUARO_WAIT_EVENT_S", "SAGUARO_WAIT_SPACE_S",
+              "SAGUARO_FAST_STATUS",
               "SAGUARO_UPDATE_CHECK", "SAGUARO_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
     ("SAGUARO_DS4_RESTORE_POINTS", "SAGUARO_DS4_RESTORE_TAIL")
 
 
 def fast_status_on() -> bool:
-    """SAGUARO_FAST_STATUS (default OFF): with it on, the status routes (/health, /status, /slots, /v1/models,
+    """SAGUARO_FAST_STATUS (main() turns it on where nothing says 0): with it on, the status routes (/health, /status, /slots, /v1/models,
     /metrics) read a snapshot the server refreshes in the background (serve/status_snapshot.py) instead of
-    building their bodies in the request; the payload methods below build the very same bodies.  Off until
-    measured: off, the routes answer live exactly as before."""
+    building their bodies in the request; the payload methods below build the very same bodies.
+    Off, the routes answer live."""
     v = os.environ.get("SAGUARO_FAST_STATUS")
     return str(v or "").strip().lower() in ("1", "on", "true", "yes")
 
@@ -11717,8 +11720,6 @@ def start_status_snapshot(svc) -> None:
     if svc.status_snapshot is None and fast_status_on():
         svc.status_snapshot = status_snapshot.StatusSnapshot(svc)
         svc.status_snapshot.start()
-        print("[saguaro] SAGUARO_FAST_STATUS is on: /health, /status, /slots, /v1/models and /metrics read a "
-              "snapshot refreshed in the background every 0.2 s", flush=True)
 
 
 def apply_server_env(cfg: dict) -> None:
@@ -13582,6 +13583,7 @@ def main() -> int:
         if why:
             return card_hold_refused(cfg, why)
     apply_server_env(cfg)
+    os.environ.setdefault("SAGUARO_FAST_STATUS", "1")   # (here and not in the function: a test's own server answers live)
     logctx.set_log_limit(cfg.get("log_max_mb"))         # (PLAN-log-size-145: the run's log's size cap, before the
                                                          #  first handle opens - an existing big log moves at that open)
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [saguaro] line, in the log too)

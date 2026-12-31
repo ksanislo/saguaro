@@ -12,11 +12,12 @@ the routes read the last snapshot with no lock, no child process and no disk in 
 read once, Service.engine_stamp; NVML is already the telemetry's background sampler).  A route that finds no
 snapshot yet (the first fraction of a second) answers live, exactly as before.
 
-Switch: SAGUARO_FAST_STATUS, OFF until measured.  serve() starts the refresher only when it is on.
+Switch: SAGUARO_FAST_STATUS, on by default in the server program (0: every status answer is built live).
 """
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 
@@ -25,6 +26,10 @@ METRICS_EVERY = 5      # /metrics is the Monitor's page (a person watches it, ra
                        # once a second; the four fast bodies every interval.  Metrics is the heavy one (the
                        # conversation list, the history copy) and under a busy box its GIL time is worth less
                        # than the polls it costs (fast-status-145's measurement).
+
+
+SWITCH_S = 0.001       # Python hands the interpreter from thread to thread every 5 ms; a status answer needs it many times.
+                       # With 1 MB being tokenized beside it: 1 ms = 49 ms a typical answer, 122 the slowest (5 ms: 125 / 277)
 
 
 class StatusSnapshot:
@@ -43,6 +48,7 @@ class StatusSnapshot:
         self._failed = False
 
     def start(self) -> None:
+        sys.setswitchinterval(min(sys.getswitchinterval(), SWITCH_S))
         self._thread = threading.Thread(target=self._loop, name="status-snapshot", daemon=True)
         self._thread.start()
 

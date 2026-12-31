@@ -397,7 +397,7 @@ class TestSnapshotMatchesLive(unittest.TestCase):
         self.assertTrue(body.get("busy"), "the snapshot never picked the change up")
 
     def test_switch_off_answers_live(self):
-        """Off (the default): no snapshot, the routes answer live exactly as before."""
+        """Off: no snapshot, the routes answer live exactly as before."""
         os.environ.pop("SAGUARO_FAST_STATUS", None)
         svc, httpd, base = self._serve(SlowWriteEngine())
         self.assertIsNone(svc.status_snapshot, "the snapshot started with the switch off")
