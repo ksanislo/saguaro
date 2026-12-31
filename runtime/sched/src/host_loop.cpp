@@ -582,6 +582,12 @@ int64_t HostLoop::read_chunk(const Row& r) const {
     // wait a whole 21 s chunk.  A read that never had company keeps its whole chunk from the first to the last.
     if (cfg_.read_company && !decoding() && queue_.empty() && reading_rows <= 1 && company_recent(r))
         return read_company_chunk();
+    // (PLAN-first-word-rank-145) While a higher rank waits (queued) or reads, a lower read's piece is sized by
+    // time - read_wait_chunk's rule, about a second at the measured rate - also when nobody decodes: today a
+    // read with nothing beside it takes a whole chunk (the `!decoding()` return below) and a new request waits
+    // for it.  Only while ranks differ (higher_rank_waits needs a strictly higher one); with all ranks equal
+    // this never fires and the behaviour and the order of tokens stay exactly as today.
+    if (cfg_.rank_reads && higher_rank_waits(row_rank(r, Clock::now()), Clock::now())) return read_wait_chunk();
     if (!decoding()) return cfg_.chunk;
     if (reads_beside()) {
         return reading_rows > 1 && m_.reads_together() < 2 ? std::min<int64_t>(cfg_.chunk, cfg_.read_turn) : cfg_.chunk;

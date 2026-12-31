@@ -5160,6 +5160,63 @@ void rank_read_cases(bool device) {
             CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
         }
     }
+    {   // equal ranks unchanged: with all ranks equal the switch changes nothing - each read's chunk order and
+        // the tokens are exactly as today (off vs on), the new request arriving mid-read and all
+        std::vector<int64_t> rd[2][2];   // [slot][0: off, 1: on]
+        std::vector<int32_t> tk[2];
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1);
+            const auto pa = prompt_of(81, 32), pb = prompt_of(82, 48);
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);   // (rank 5 like the first)
+            r->run();
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+            rd[0][on] = r->ev.s[0].read, rd[1][on] = r->ev.s[1].read;
+            tk[on].insert(tk[on].end(), r->ev.s[0].toks.begin(), r->ev.s[0].toks.end());
+            tk[on].insert(tk[on].end(), r->ev.s[1].toks.begin(), r->ev.s[1].toks.end());
+        }
+        std::fprintf(stderr, "[rank-reads] equal ranks: the reads and the tokens %s (on vs off)\n",
+                     rd[0][0] == rd[0][1] && rd[1][0] == rd[1][1] && tk[0] == tk[1] ? "exactly as today" : "CHANGED");
+        CHECK(rd[0][0] == rd[0][1] && rd[1][0] == rd[1][1]);
+        CHECK(tk[0] == tk[1]);
+    }
+    {   // (PLAN step 3) the guard's piece is sized by time while the higher one waits: the rank-5 read's chunk
+        // that starts after the rank-8 one's arrival is about a second at the measured rate (read_hold_ms 1200:
+        // a 1024-token chunk measures 0.853 tok/ms, the by-time chunk is 768), not the whole chunk - and the
+        // answer is the same either way
+        using V = std::vector<int64_t>;
+        V a_reads[2];
+        for (const bool on : {false, true}) {
+            toy::faults().read_hold_ms = 1200;
+            auto r = std::make_unique<Rig>(device, 1, 0, 8, 64, "", 1024, -1, 4096, nullptr, 2048,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; hc.read_starve_s = 0.05; }, 1, 1);
+            const auto pa = prompt_of(83, 2048), pb = prompt_of(84, 29);
+            r->submit(0, pa, 3, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();   // (the read has begun)
+            CHECK(!r->ev.s[0].read.empty());
+            r->submit(1, pb, 3, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);   // (rows=1: it waits in the queue)
+            r->run(200000);
+            toy::faults().read_hold_ms = 0;
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 3));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 3));
+            a_reads[on] = r->ev.s[0].read;
+        }
+        std::string fmt;
+        for (int64_t x : a_reads[1]) fmt += std::to_string(x) + " ";
+        std::string fmt0;
+        for (int64_t x : a_reads[0]) fmt0 += std::to_string(x) + " ";
+        std::fprintf(stderr, "[rank-reads] the lower read's chunks while the higher one waits: %s-> %s\n",
+                     fmt0.c_str(), fmt.c_str());
+        CHECK(!a_reads[0].empty() && !a_reads[1].empty());
+        CHECK(a_reads[0].back() == 2048 && a_reads[1].back() == 2048);   // (both read the whole prompt)
+        CHECK(a_reads[1].size() > 1 && a_reads[1][1] < a_reads[0][1]);   // (on: the piece after the arrival is
+                                                                          //  the by-time 768, not the whole chunk)
+    }
 }
 
 int main() {
