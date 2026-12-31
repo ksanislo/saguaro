@@ -13,6 +13,11 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.5 (not released)
 
+- **AMD: a crash and a slowdown with long chats are fixed** (in 1.4.3 to 1.4.5-beta.1, models on the shared engine). A chat that
+  needed more card memory could end the engine with a page fault: the memory was used before AMD's driver had finished
+  mapping it. And ROCm sometimes refused new pieces of a chat's memory for their size, which was taken for a full card, so
+  the model's experts were moved off the card again and again and answers fell to about 1 token per second. NVIDIA and
+  Apple were not affected.
 - **One priority scale, 0 to 9.** `"priority"`, `"rank"` and their headers are the same number; `"low"`, `"normal"` and
   `"high"` are 0, 5 and 9. When every place is taken, a waiting request with a higher number gets one at once: the
   lowest running answer is paused and goes on from the same token afterwards. Before, only `"high"` paused others.
