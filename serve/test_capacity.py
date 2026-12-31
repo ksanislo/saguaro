@@ -25,8 +25,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import capacity, gpu_map  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (ByteTokenizer, Conversation, LoadState, MockEngine, RequestStat, Service,  # noqa: E402
-                          serve, serve_loading, unmanaged_key_warnings)
+from serve.server import (CARD_IN_USE, ByteTokenizer, CardInUse, Conversation, LoadState, MockEngine,  # noqa: E402
+                          RequestStat, Service, serve, serve_loading, unmanaged_key_warnings)
 from serve.test_models import Served  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -350,6 +350,76 @@ class CapacityAnswer(unittest.TestCase):
         self.assertIs(out["abilities"]["tools"], True)
         self.assertIn(out["abilities"]["thinking"], ("always", "switchable", "none"))
 
+    def test_unloads_in_s_counts_down_only_when_a_model_would_leave(self):
+        svc = self.svc()
+        self.assertIsNone(check_capacity(svc.capacity())["unloads_in_s"])    # (idle_unload_s 0: stays loaded)
+        svc.idle_unload_s = 60
+        svc.last_request_at = time.time() - 10
+        out = check_capacity(svc.capacity())
+        self.assertIsInstance(out["unloads_in_s"], int)
+        self.assertTrue(45 <= out["unloads_in_s"] <= 51)
+        svc.engine.running = False
+        svc.unloaded = True
+        self.assertNotIn("unloads_in_s", check_capacity(svc.capacity()))     # (nothing loaded: left out)
+
+    def test_load_names_when_the_load_began(self):
+        svc = self.svc()
+        self.assertNotIn("load", check_capacity(svc.capacity()))             # (ready: nothing loads)
+        t = time.time()
+        svc.reload = {"state": "running", "from": CTX, "to": CTX // 2, "started": t}
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["load"], {"since": int(t)})                     # (eta_s from this machine's earlier
+                                                                              #  loads; share only where the engine
+                                                                              #  reports it - here it never does)
+        svc.reload = None
+        svc.model_restart = {"to": "other.json", "model": "Other-Model-8B", "why": "switch", "started": t - 5}
+        out = check_capacity(svc.capacity())
+        self.assertEqual((out["state"], out["load"]["since"]), ("switching", int(t - 5)))
+        svc.model_restart = None
+        svc.updater = SimpleNamespace(busy=lambda: True)                     # (an update is loading too, but no
+        self.assertNotIn("load", check_capacity(svc.capacity()))             #  load of its own to name)
+
+    def test_blocked_while_a_foreign_program_holds_the_cards(self):
+        svc = self.svc()
+        svc.engine.running = False                     # (nothing loaded: the watch looks at the card's memory)
+        def held():
+            raise CardInUse(f"card 0 has 100 MiB free and the load needs 8000 MiB of it: {CARD_IN_USE}")
+        svc._check_card_room = held
+        svc._poll_blocked()
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "failed")
+        self.assertEqual(out["blocked"]["reason"], CARD_IN_USE)
+        since = out["blocked"]["since"]
+        self.assertIsInstance(since, float)
+        svc._poll_blocked()                            # (still held: since stays the first notice's)
+        self.assertEqual(svc.capacity()["blocked"]["since"], since)
+        svc._check_card_room = lambda: None            # (the memory is back: the block lifts)
+        svc._poll_blocked()
+        self.assertNotIn("blocked", svc.capacity())
+        svc.engine.running = True                      # (the engine running: never blocked, however the check reads)
+        svc._check_card_room = held
+        svc._poll_blocked()
+        self.assertNotIn("blocked", svc.capacity())
+
+    def test_the_watch_thread_looks_by_itself(self):
+        svc = self.svc()
+        svc.engine.running = False
+        svc.blocked_poll_s = 0.02
+        def held():
+            raise CardInUse(f"card 0 has 100 MiB free and the load needs 8000 MiB of it: {CARD_IN_USE}")
+        svc._check_card_room = held
+        svc.start_blocked_watch()
+        try:
+            end = time.time() + 5
+            while time.time() < end and svc._card_blocked is None:
+                time.sleep(0.02)
+            self.assertIsNotNone(svc._card_blocked)     # (the thread noticed the block by itself, off the
+            self.assertEqual(svc._card_blocked["reason"], CARD_IN_USE)     #  request path)
+        finally:
+            svc._blocked_stop.set()
+            svc._blocked_watch.join(timeout=5)
+            self.assertFalse(svc._blocked_watch.is_alive())
+
 
 # ------------------------------------------------------------------ over HTTP: the route, the key, HEAD
 
@@ -363,6 +433,8 @@ class CapacityHTTP(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
     def tearDown(self):
+        self.svc._blocked_stop.set()            # (PLAN-serve-capacity-145: the card watch's thread stops with the
+        self.svc._blocked_watch.join(timeout=5)   #  server it watches)
         self.httpd.shutdown()
         self.httpd.server_close()
 
@@ -425,6 +497,7 @@ class CapacityHTTP(unittest.TestCase):
             self.assertLess(times[949], 0.2, "a poll took over 200 ms while a request streamed")
             self.assertLess(elapsed, 60 * 0.02 * 3 + 10, "the stream was delayed by the polls")
         finally:
+            svc._blocked_stop.set()
             httpd.shutdown()
             httpd.server_close()
 
@@ -470,6 +543,21 @@ class LoadingCapacity(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_load_while_the_engine_loads(self):
+        state, httpd, base = self.serve_state()
+        try:
+            state.pct = 40                                    # (the engine's own load lines through the family's
+            out = check_capacity(json.loads(urllib.request.urlopen(base + "/capacity", timeout=10).read()))
+            self.assertEqual(out["state"], "loading")         #  milestone table: the last value, 0..100)
+            self.assertEqual(out["load"]["since"], int(state.t0))
+            self.assertEqual(out["load"]["share"], 0.4)
+            state.pct = None
+            out = check_capacity(json.loads(urllib.request.urlopen(base + "/capacity", timeout=10).read()))
+            self.assertNotIn("share", out["load"])            # (the engine reports no progress: no share)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 # ------------------------------------------------------------------ ?installed=1 over HTTP (the plan's step 2)
 
@@ -508,6 +596,17 @@ class InstalledList(Served):
         self.assertTrue(during[0]["loaded"])          # (the loaded model still says loaded through the switch)
         self.assertFalse(after[0]["loaded"])            # (only "loaded" differs once the engine is ended)
 
+    def test_a_dead_engine_puts_its_error_on_the_entry(self):
+        self.svc.engine.alive = lambda: False             # (the engine died: /capacity says failed)
+        cap = self.req("GET", "/capacity")[1]
+        self.assertEqual(cap["state"], "failed")
+        data = self.req("GET", "/v1/models?installed=1")[1]["data"]
+        self.assertEqual(data[0]["error"], cap["error"])  # (the one source: the entry's error is /capacity's)
+        del self.svc.engine.alive                         # (the engine back: a good load clears it)
+        data = self.req("GET", "/v1/models?installed=1")[1]["data"]
+        self.assertNotIn("error", data[0])
+        self.assertTrue(data[0]["loaded"])
+
 
 class LoadingInstalledList(unittest.TestCase):
     """The loading page answers ?installed=1 too (PLAN-serve-capacity-145): the same entries the running server
@@ -543,6 +642,11 @@ class LoadingInstalledList(unittest.TestCase):
                 state.fail(RuntimeError("the engine would not start"))
                 failed = json.loads(urllib.request.urlopen(base + "/v1/models?installed=1", timeout=10).read())
                 self.assertFalse(any(m["loaded"] for m in failed["data"]))   # (a failed load: nothing loaded)
+                tgt = [m for m in failed["data"] if m["id"] == "Target-9B"][0]
+                self.assertIn("the engine would not start", tgt["error"]["message"])
+                self.assertNotIn("code", tgt["error"])                       # (no engine died, no schema problem)
+                cap = json.loads(urllib.request.urlopen(base + "/capacity", timeout=10).read())
+                self.assertEqual(tgt["error"], cap["error"])                 # (the one source)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
