@@ -278,6 +278,25 @@ class PrepareBranchTest(unittest.TestCase):
             self.prepare(svc, [{"type": "image_url", "image_url": {"url": data_url(56, 56)}}])
         self.assertIn("no mmproj file", str(cm.exception))
 
+    def test_a_copies_host_reads_its_mmproj(self):
+        # (inkling-copies-145 step 1: the picture step over several copies - HostCopies carries the config's
+        # mmproj (serve/host_copies.py), and prepare_pictures reads it as it does on the one engine)
+        from serve import host_copies as hc
+        from serve.test_host_copies import NoEngine
+        with tempfile.TemporaryDirectory() as d:
+            mm = mmproj(Path(d), "p.gguf", patch=16, merge=2)
+            ik2_vision._geometry.pop(mm, None)
+            eng = hc.HostCopies({"copies": [[0], [1]], "parallel": 1, "mmproj": mm}, make=NoEngine)
+            self.addCleanup(eng.close)
+            self.assertEqual(eng.mmproj, mm)
+            pics = ik2_vision.prepare_pictures(SimpleNamespace(engine=eng), [data_url(56, 56)])
+            self.assertEqual([(p.width, p.height, p.n) for p in pics], [(56, 56, 4)])
+            none = hc.HostCopies({"copies": [[0]], "parallel": 1}, make=NoEngine)
+            self.addCleanup(none.close)
+            self.assertEqual(none.mmproj, "")
+            with self.assertRaisesRegex(ValueError, "no mmproj file"):
+                ik2_vision.prepare_pictures(SimpleNamespace(engine=none), [data_url(56, 56)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -350,6 +350,45 @@ def recommended_context(vram_gb: float, kv: str = DEFAULT_KV, hip: bool = False,
     return max(fits) if fits else CONTEXTS[0]
 
 
+# (inkling-copies-145 4a: the copies' K/V.  The pair runs the K/V as FP8 - SAGUARO_IK2_KV=fp8, half of KV_BYTES a
+#  token, so ~8 KB a token a card over a tensor-parallel pair - where the one-card and two-card layouts above were
+#  measured with f16 (DEFAULT_KV).  What is known of FP8's quality against f16 is the report's to say; a KL check on
+#  the cards is owed (the manager's).  The reservation below is the engine's own, found on the cards 12-30: it books
+#  the WHOLE-context K/V of every guaranteed conversation a card serves, not one - see pair_fits.)
+PAIR_KV = "fp8"
+PAIR_CHUNK = 2048                                            # (checked on two pairs of T4s, 12-30)
+PAIR_ROWS = 2                                                # the copies' parallel: serve/host_copies.py:4 - "parallel
+                                                             #  is per copy", so each engine books PAIR_ROWS chats
+
+
+def pair_fits(vram_gb: float, ctx: int, kv: str = PAIR_KV, experts_gib: float = EXPERTS_GIB, rows: int = 1) -> bool:
+    """Whether a tensor-parallel pair of these cards holds the model and the K/V the engine reserves at `ctx` with
+    every expert in VRAM - the engine's own booking (models/ik2/ik2_spec.hpp:483 "the dense counted whole",
+    runtime/mem planner.hpp:331,345-347): the dense weights count WHOLE on each card of the pair and only the experts
+    split (DENSE_GIB and experts_gib / 2 a card), the K/V splits over the two too (KV_BYTES[kv] / 2 a token a card,
+    ~8 KB in FP8 - ik2_spec.hpp:434,456 KD = KV / tp), and the engine reserves the whole-context K/V of `rows`
+    guaranteed conversations per card (its slots = the config's parallel, planner.hpp:331; serve/host_copies.py:4 -
+    parallel is per copy), so rows * ctx * KV_BYTES[kv] / 2.  TWO_ROOM_GIB of room beside each card's experts,
+    MARGIN_GIB the driver's and the desktop's.  plan()'s resident for one card, over a pair; `rows` the copies'
+    parallel (PAIR_ROWS), which is what makes 262144 not fit a T4 pair where one conversation's would."""
+    if not vram_gb:
+        return True                                          # (a card whose VRAM is not known: the engine measures)
+    room = float(vram_gb) - MARGIN_GIB - TWO_ROOM_GIB
+    need = DENSE_GIB + float(experts_gib) / 2 + rows * ctx * KV_BYTES.get(kv, KV_BYTES["f16"]) / 2 / GIB
+    return room >= need
+
+
+def pair_context(vram_gb: float, kv: str = PAIR_KV, experts_gib: float = EXPERTS_GIB, rows: int = PAIR_ROWS) -> int:
+    """The largest context the setup can back on a tensor-parallel pair with every expert in VRAM (inkling-copies-145
+    4a): the largest of CONTEXTS up to RECOMMEND_MAX that pair_fits() holds at `rows` guaranteed conversations, else
+    the smallest.  `rows` defaults to PAIR_ROWS (the copies' parallel - the engine reserves that many chats' whole K/V
+    per card), so on a 16 GB class pair this is TWO_CONTEXT (131072): two conversations at 262144 are the 4.00 GiB
+    the engine refused on the cards 12-30.  RECOMMEND_MAX is the cap - the setup recommends no more by itself - and
+    1M on a pair needs the K/V window (inkling-pair-window-145), not a bigger number here."""
+    fits = [c for c in CONTEXTS if c <= RECOMMEND_MAX and pair_fits(vram_gb, c, kv, experts_gib, rows)]
+    return max(fits) if fits else CONTEXTS[0]
+
+
 def amd_unsupported(cards: list, experts_gib: float = EXPERTS_GIB, ram_gb: float = 0.0) -> str | None:
     """The AMD half of unsupported(): saguaro-ik2's HIP build (Linux) runs on RDNA 3 / 3.5 / 4 (gfx11 / gfx12) with
     12 GB or more - every expert in VRAM where the file fits, else the offload path as on NVIDIA (checked on an RX 9070
@@ -427,6 +466,16 @@ def pascal(g: dict) -> bool:
 
 def _t4_sized(g: dict) -> bool:
     return 14.5 <= float(g.get("vram_gb") or 0) < 22.0
+
+
+def copies_cards(cards: list) -> list:
+    """The cards Inkling 2's copies run on (inkling-copies-145 step 3): every card of the selection when there are
+    four or more of the 16 GB class (_t4_sized - a pair's two cards equal in what they hold, as the measured layout
+    is), else [] (the one / two card layouts are theirs).  A mixed selection is not a copies PC: the pair wants equal
+    cards, and a card left out would run another model's experts it was picked for.  The class is the measured size,
+    never a card's name (D-069)."""
+    ok = [g for g in cards if _t4_sized(g)]
+    return ok if len(ok) >= 4 and len(ok) == len(cards) else []
 
 
 def layout(cards: list, want: int = 0, kv: str = DEFAULT_KV, experts_gib: float = EXPERTS_GIB) -> dict | None:

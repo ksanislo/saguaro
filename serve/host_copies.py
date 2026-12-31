@@ -593,6 +593,10 @@ class HostCopies:
         return any(getattr(c.engine, "images", False) for c in self.copies if c.engine is not None)
 
     @property
+    def mmproj(self) -> str:        # (one config: every copy names the same mmproj, as serve/model_host.py's one
+        return str(self.copies[0].cfg.get("mmproj") or "")   #  engine carries it - the family's picture module reads the geometry from it)
+
+    @property
     def max_context(self) -> int:
         return max((c.engine.max_context for c in self.copies if c.engine is not None), default=0)
 

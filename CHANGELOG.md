@@ -38,6 +38,10 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   turns it off).
 - **A small answer limit leaves room for the answer.** A model that always thinks (NemoChonk, Glimmer) could spend all of a
   small `max_tokens` (1,024 or less) on thinking and return nothing. The thinking now ends in time; larger limits stay as they were.
+- **Inkling 2 Mini on four cards is one model.** With four like NVIDIA cards the setup now runs a copy on each pair of cards
+  behind one server and one name, like Glimmer. On four T4s: 74 tok/s for one chat, 126 for two, 138 for four, 131,072 tokens
+  each, pictures included; a restart keeps the chats. Before, two of the four cards stayed unused.
+- **A stop during a model switch ends Saguaro.** Until now the new model was started anyway.
 
 ### Saguaro 1.4.4 (2026-12-30)
 
