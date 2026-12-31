@@ -20,6 +20,13 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `SAGUARO_PIPED_MTP_MAX=4` are now what one card does by itself: 3 to 17 % faster with 4 or more chats answering at once
   (RX 9070 XT, Tesla P40), prose 4 to 15 %, the same with 1 or 2. The quality check passed on both cards. A value you set yourself
   still wins, and models split over several cards keep what they had.
+- **A request for a model that is not installed can be refused** (`"strict_model_names": true` in the config, or
+  `SAGUARO_STRICT_MODEL_NAMES=1`; off, as before). Until now a chat asking for a model this server does not have - a client's
+  own name, or one you meant to install - was silently answered by the loaded model: on a server that is the only one on its
+  machine, a request for DeepSeek answered by Qwen4 hides the missing model. With the setting on, such a request gets a 404
+  `model_not_found` naming the models that are installed, on every API (`/v1/chat/completions`, `/v1/responses`,
+  `/v1/messages`, the Ollama `/api`); a request that names no model, and the loaded model's own names and `"aliases"`, are
+  answered as before. One log line per name.
 
 ### Saguaro 1.4.4 (2026-12-30)
 
