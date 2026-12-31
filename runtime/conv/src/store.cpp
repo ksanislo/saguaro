@@ -1963,6 +1963,13 @@ uint64_t Store::rest_in_file(Record& r, std::string& err) {
     if (r.busy || r.root || r.save || r.fetch || r.tier != Tier::device) return 0;
     std::error_code ec;
     if (r.dirty || r.file.empty() || !fs::exists(r.file, ec)) {
+        // (save-room-145) a chat whose file went for room is not saved again at once only to push another file
+        // out - it is saved when it is used again, or when it has to leave the RAM for good (leave, the exit
+        // save, send out).  This pass gives card memory back; the chat keeps it until then.
+        if (!r.dirty && r.unsaved_for_room) {
+            err = "conv: its file went for room; it is saved when it is used again or leaves the RAM";
+            return 0;
+        }
         (void) begin_save(r, err);
         return 0;
     }
@@ -2023,12 +2030,16 @@ struct OldFile {
     uint64_t bytes;
 };
 
-// The older program's files, the longest unused first; those past their age leave.
-std::vector<OldFile> old_files(const StoreConfig& c) {
+// The older program's files, the longest unused first; those past their age leave.  `gone`: how many left by age
+// (save-room-145: a file leaving the folder is room a refused save may be tried again for).
+std::vector<OldFile> old_files(const StoreConfig& c, int* gone = nullptr) {
     std::vector<OldFile> v;
-    if (c.old_dir.empty()) return v;
+    if (c.old_dir.empty()) {
+        if (gone) *gone = 0;
+        return v;
+    }
     std::error_code ec;
-    int gone = 0;
+    int n_gone = 0;
     const auto now = fs::file_time_type::clock::now();
     for (const auto& e : fs::directory_iterator(c.old_dir, ec)) {
         std::error_code fc;
@@ -2036,18 +2047,29 @@ std::vector<OldFile> old_files(const StoreConfig& c) {
         if ((x != ".session" && x != ".sessionlog") || !e.is_regular_file(fc)) continue;
         const OldFile f{e.path(), e.last_write_time(fc), (uint64_t) e.file_size(fc)};
         if (fc) continue;
-        if (std::chrono::duration<double>(now - f.used).count() > c.old_days * 86400.0 && fs::remove(f.path, fc)) ++gone;
+        if (std::chrono::duration<double>(now - f.used).count() > c.old_days * 86400.0 && fs::remove(f.path, fc)) ++n_gone;
         else v.push_back(f);
     }
-    if (gone)
-        std::fprintf(stderr, "[host] %d saguaro-qfn chat files in %s left: not used for %.0f days\n", gone, c.old_dir.c_str(), c.old_days);
+    if (n_gone)
+        std::fprintf(stderr, "[host] %d saguaro-qfn chat files in %s left: not used for %.0f days\n", n_gone, c.old_dir.c_str(), c.old_days);
     std::sort(v.begin(), v.end(), [](const OldFile& a, const OldFile& b) { return a.used < b.used; });
+    if (gone) *gone = n_gone;
     return v;
+}
+
+// save-room-145: a dir_room refusal's cause, without its figures - one line per chat and cause (the figures move
+// with every try, the cause should not).
+std::string room_cause(const std::string& err) {
+    if (err.find("is larger than the session folder's size limit") != std::string::npos) return "too large";
+    if (err.find("size limit") != std::string::npos) return "size limit";
+    if (err.find("no room in the session folder") != std::string::npos) return "disk";
+    return err;
 }
 }  // namespace
 
-bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFreed* freed) {
-    std::vector<OldFile> old = old_files(cfg_);
+bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFreed* freed, const Record* self) {
+    int old_gone = 0;
+    std::vector<OldFile> old = old_files(cfg_, &old_gone);
     uint64_t avail = 0;
     if (cfg_.disk_free) {
         avail = cfg_.disk_free();
@@ -2072,15 +2094,35 @@ bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFre
         used -= std::min(used, replaces);
         if (used > cfg_.dir_cap) over = used - cfg_.dir_cap;
     }
+    // (save-room-145) a single chat larger than the whole limit: refused once, plainly - no file that could go
+    // makes room for it, and nothing is evicted for a save that could never fit (QFN's make_room_locked: a write
+    // that would not fit even if every evictable file went is refused, and evicts nothing).
+    if (cfg_.dir_cap > 0 && need > cfg_.dir_cap) {
+        err = "conv: a chat of " + std::to_string(need >> 20) + " MiB is larger than the session folder's size limit of " +
+              std::to_string(cfg_.dir_cap >> 20) + " MiB: it is not saved here";
+        return false;
+    }
     if (avail >= want && over == 0) return true;
-    std::vector<std::pair<Record*, uint64_t>> may;
+    // (save-room-145) the files that may go.  The file tier's first: a record that has left the RAM, its file
+    // the folder's only copy of a cold chat - the last eviction the limit exists for.  Then the files of the
+    // records whose state is wholly in RAM (ram_whole): their file is a copy beside the RAM one, and dropping it
+    // leaves the chat answerable from RAM - unsaved until it is used again or leaves the RAM (forget_file).
+    // Never a record in use - busy, a save or a read under way, one with a fetch - nor the record whose save
+    // asks (self: its file is in use, QFN's rule), nor a part whose bytes are only in the file.  Least recently
+    // used first, roots last, as in settle; the order between the two kinds is written down in REPORT-save-room-145.
+    std::vector<std::pair<Record*, uint64_t>> may, may_ram;
     uint64_t give = 0;
     for (Record* r : recs_) {
-        if (r->tier != Tier::file || r->busy || r->fetch) continue;
+        if (r == self || r->busy || r->save || r->fetch) continue;
         std::error_code ec;
         const uint64_t n = fs::file_size(r->file, ec);
-        may.emplace_back(r, ec ? 0 : n);
-        give += may.back().second;
+        if (r->tier == Tier::file) {
+            may.emplace_back(r, ec ? 0 : n);
+            give += may.back().second;
+        } else if (!ec && ram_whole(*r)) {
+            may_ram.emplace_back(r, n);
+            give += n;
+        }
     }
     for (const OldFile& f : old) give += f.bytes;
     if (over > give) {
@@ -2094,16 +2136,19 @@ bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFre
               " MiB of that kept free, " + std::to_string(give >> 20) + " MiB in files that could go";
         return false;
     }
-    std::sort(may.begin(), may.end(), [](const auto& a, const auto& b) {   // (roots last, as in settle)
+    const auto lru = [](const std::pair<Record*, uint64_t>& a, const std::pair<Record*, uint64_t>& b) {   // (roots last, as in settle)
         return a.first->root != b.first->root ? b.first->root : a.first->stamp < b.first->stamp;
-    });
+    };
+    std::sort(may.begin(), may.end(), lru);
+    std::sort(may_ram.begin(), may_ram.end(), lru);
     auto left = [&](uint64_t n) { avail += std::min(n, UINT64_MAX - avail), over -= std::min(over, n); };
     int gone = 0;
     uint64_t old_bytes = 0;
+    bool any = false;
     for (const OldFile& f : old) {   // (older than any file written here)
         std::error_code ec;
         if (avail >= want && over == 0) break;
-        if (fs::remove(f.path, ec)) left(f.bytes), ++gone, old_bytes += f.bytes;
+        if (fs::remove(f.path, ec)) left(f.bytes), ++gone, old_bytes += f.bytes, any = true;
     }
     if (gone && !freed) std::fprintf(stderr, "[host] the session folder needs room: %d of saguaro-qfn's oldest chat files left\n", gone);
     for (auto& [r, n] : may) {
@@ -2122,7 +2167,19 @@ bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFre
         left(n);
         drop(*r);
         if (freed) ++freed->convs, freed->bytes += n;
+        any = true;
     }
+    for (auto& [r, n] : may_ram) {
+        if (avail >= want && over == 0) break;
+        if (!freed)
+            std::fprintf(stderr, "[host] the session folder %s: the file of a chat of %zu tokens in RAM leaves for room - "
+                         "it stays, unsaved, until it is used again or leaves the RAM\n",
+                         over ? "is at its size limit" : "has a disk that is short", r->fed.size());
+        left(n);
+        forget_file(*r);
+        any = true;
+    }
+    if (any) ++dir_epoch_;   // (save-room-145: a file left the folder - a save refused for room may find room now)
     if (freed) freed->old_files = gone, freed->bytes += old_bytes;
     return true;
 }
@@ -2143,6 +2200,7 @@ bool Store::begin_save(Record& r, std::string& err) {
         err = "conv: no session dir";
         return false;
     }
+    r.refused_cause.clear();   // (save-room-145: every try starts fresh - turn_save's gate reads it after)
     if (r.tier == Tier::file || r.save) return true;
     std::error_code ec;
     if (!r.dirty && !r.file.empty() && fs::exists(r.file, ec)) return true;   // (its file is current)
@@ -2175,16 +2233,108 @@ bool Store::begin_save(Record& r, std::string& err) {
         need = s->bytes;
     }
     const uint64_t before = r.file.empty() || (log && s->log->append) ? 0 : (uint64_t) fs::file_size(r.file, ec);
-    if (!dir_room(need, ec ? 0 : before, err)) {
+    if (!dir_room(need, ec ? 0 : before, err, nullptr, &r)) {
         // no room to write it whole again: what is new may still fit onto the file
-        if (!log || s->log->append || !r.commit) return false;
+        if (!log || s->log->append || !r.commit) {
+            refuse_room(r, err);   // (save-room-145: remembered, so the turn save is not tried again for nothing)
+            return false;
+        }
         err.clear();
-        if (!dir_room(s->bytes + s->log->head.size(), 0, err)) return false;
+        if (!dir_room(s->bytes + s->log->head.size(), 0, err, nullptr, &r)) {
+            refuse_room(r, err);
+            return false;
+        }
         s->log->append = true;
     }
     r.save = s;
     io_->save(std::move(s));
     return true;
+}
+
+// save-room-145: the room refusal, remembered on the record - what the folder and the record were then, so
+// turn_save knows when something changed and the save may be tried again (and when the cause is a new one, said).
+void Store::refuse_room(Record& r, const std::string& err) {
+    r.refused_stamp = r.stamp;
+    r.refused_tokens = r.fed.size();
+    r.refused_epoch = dir_epoch_;
+    r.refused_flushed = io_ ? io_->replaced_gone() : 0;
+    r.refused_cause = room_cause(err);
+    ++stats_.room_refusals;
+}
+
+// save-room-145: the periodic turn save's try (HostLoop::save_due).  begin_save, with the room refusals gated:
+// a save dir_room refused for want of room is not tried again - and says nothing - until something changed (a
+// file gone from the folder, the record used or dropped, a new turn), and its refusal is said once per chat and
+// cause, not once per try.  leave, the exit save and send out keep calling begin_save: a chat is saved when it
+// has to leave the RAM, whatever the folder holds.
+bool Store::turn_save(Record& r, std::string& err) {
+    err.clear();
+    if (!r.refused_cause.empty() && r.stamp == r.refused_stamp && r.fed.size() == r.refused_tokens &&
+        dir_epoch_ == r.refused_epoch && (!io_ || io_->replaced_gone() == r.refused_flushed))
+        return false;   // (nothing changed since the refusal: not tried again, and nothing said)
+    const std::string was = r.refused_cause;
+    if (!begin_save(r, err)) {
+        if (r.refused_cause.empty()) return false;   // (not a room refusal: the caller says it, as before, every try)
+        if (was != r.refused_cause)   // (a new cause for this chat: said once per chat and cause, not once per try)
+            std::fprintf(stderr, "[host] turn save: %s\n", err.c_str());
+        return false;
+    }
+    return true;
+}
+
+// save-room-145: whether a record's state is wholly in RAM - every part's bytes in its regions (device tier) or
+// in its parked / kept bytes (host tier).  Only such a record's file may leave for room: dropping it leaves the
+// chat answerable from RAM.  A part whose bytes are only in the file (a windowed part's cells that slid out of
+// both its regions, a pinned part's kept region gone) disqualifies it - its file is the only copy of them.
+bool Store::ram_whole(const Record& r) const {
+    if (r.tier == Tier::device) {
+        if (r.views.size() != spec_.state.size()) return false;
+        for (size_t i = 0; i < r.views.size(); ++i) {
+            const model::PartView& v = r.views[i];
+            if (spec_.state[i].tiers == model::Tier::host) {
+                if (!v.host.base) return false;   // (a host-only part: all of it in its host region)
+            } else {
+                if (!v.vram.base) return false;
+                // (a windowed part's cells [0, split) live in its host region; without it they are only in the file)
+                if (windowed(i) && v.split > 0 && !v.host.base) return false;
+            }
+        }
+        return true;
+    }
+    if (r.tier == Tier::host) {
+        if (r.parked.size() != spec_.state.size()) return false;
+        for (size_t i = 0; i < spec_.state.size(); ++i) {
+            if (pinned(i)) {
+                if (!(i < r.kept.size() && r.kept[i].base)) return false;   // (the whole region is kept)
+                continue;
+            }
+            const int64_t split = i < r.kept_split.size() ? r.kept_split[i] : 0;
+            const bool held = i < r.kept.size() && r.kept[i].base;
+            const bool copied = !r.parked[i].empty();
+            if (windowed(i) && split > 0) {
+                // (parked: cells [split, used); kept: cells [0, split) - both, or part of it is only in the file)
+                if (!held) return false;
+                if (split < (int64_t) r.fed.size() && !copied) return false;
+            } else if (!copied && part_bytes(i, (int64_t) r.fed.size()) != 0)
+                return false;
+        }
+        return true;
+    }
+    return false;   // (the file tier: the file is the only copy)
+}
+
+// save-room-145: a RAM record's file leaves for room - the file goes, the record stays.  Its RAM copy is the only
+// one of it now: it counts as not saved, and is saved when it is used again, or when it has to leave the RAM for
+// good (leave, the exit save, send out) - never at once only to push another file out.
+void Store::forget_file(Record& r) {
+    std::error_code ec;
+    if (!r.file.empty()) fs::remove(r.file, ec);
+    r.file.clear();
+    r.commit = 0;
+    r.file_end = 0;
+    r.same = 0;
+    r.same_points.clear();
+    r.unsaved_for_room = true;
 }
 
 void Store::roll_write_day() {
@@ -2214,6 +2364,7 @@ void Store::saved(Record& r, bool again) {
     if (s->state == IoState::done) {
         r.file = s->path;
         r.dirty = false;
+        r.unsaved_for_room = false;   // (save-room-145: its file is here again)
         ++stats_.saves;
         stats_.save_bytes += s->wrote;
         r.commit = s->log ? s->log->done.hash : 0;
@@ -2721,7 +2872,7 @@ int Store::load_dir() {
         std::string err;
         if (!read_file(e.path().string(), *r, true, nullptr, err)) {
             std::fprintf(stderr, "[host] %s - dropped (D-013)\n", err.c_str());
-            fs::remove(e.path(), ec);
+            if (fs::remove(e.path(), ec)) ++dir_epoch_;   // (save-room-145: a file left the folder)
             delete r;
             continue;
         }
@@ -2825,7 +2976,7 @@ void Store::drop(Record& r, bool keep_file) {
     }
     if (!keep_file && !r.file.empty()) {
         std::error_code ec;
-        fs::remove(r.file, ec);
+        if (fs::remove(r.file, ec)) ++dir_epoch_;   // (save-room-145: a file left the folder)
     }
     ++stats_.drops;
     forget(r);

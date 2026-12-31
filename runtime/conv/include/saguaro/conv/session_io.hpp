@@ -95,6 +95,9 @@ public:
     bool writing() const;
     std::function<void()> flush_tap_;   // tests: before each flush (set before the first save)
     double rate() const { return rate_.load(); }   // the disk's measured bytes a second (0: not yet)
+    // save-room-145: the replaced files the flusher has taken away since the store started.  A save's gate
+    // (Store::turn_save) reads it: a file gone on the flusher's thread is room the loop thread cannot see.
+    uint64_t replaced_gone() const { return replaced_gone_.load(std::memory_order_relaxed); }
 
 private:
     void writer();
@@ -128,6 +131,7 @@ private:
         std::string path, old;   // `old`: the file it replaces, deleted once `path` is on the disk ("": none)
     };
     std::deque<Flush> flushes_;
+    std::atomic<uint64_t> replaced_gone_{0};   // save-room-145: the flusher's removed replaced files
     bool end_flush_ = false;
     std::thread writer_, flusher_;
     std::vector<std::thread> readers_;
