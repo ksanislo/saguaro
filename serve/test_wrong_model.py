@@ -9,7 +9,9 @@ Ollama /api/chat and /api/generate:
   that answered;
 * a name no installed model has (a client's own: Claude Code's "claude-...", "gpt-4o", "default", or under
   llama-swap its own id for this model): answered by the loaded model, supervised or not, one log line per
-  distinct name - /models/load alone answers it with a 404 naming the loaded model;
+  distinct name - /models/load alone answers it with a 404 naming the loaded model.  With strict model names on
+  ("strict_model_names": true / SAGUARO_STRICT_MODEL_NAMES=1, off by default) that name is refused instead: a
+  404 model_not_found naming the installed models, on every answer path, one log line per distinct name;
 * another installed model: the switch (the chat routes under "load_by_name", the Ollama /api as ever), or a 409
   naming the loaded model when this server may not switch (pinned, under a supervisor that owns the switches,
   load-by-name off, or not started by saguaro.sh);
@@ -305,6 +307,109 @@ class Switching(Served):
                 for want in ("not started by saguaro.sh", self.svc.model):
                     self.assertIn(want, msg)
                 self.refusal(self.refusal_lines(log), path, self.other_public)
+
+
+class StrictNames(Served):
+    """strict-model-names-145: with "strict_model_names": true on, a request naming a model no installed model
+    has - and that is not an alias of the loaded one - is refused with a 404 model_not_found naming the
+    installed models, in the one envelope every answer path uses, instead of being answered by the loaded model.
+    The loaded model's own names, an alias and no name at all are answered as before, another installed model
+    keeps the switch / 409 rule, and each distinct refused name logs one line."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc.model_management = True
+        self.svc.strict_model_names = True
+        self.run_name = model_api.public_name(self.cfg)            # (maya-maya-m: the loaded config's stem)
+        self.other_public = model_api.public_name(self.other)      # (maya-gguf-q8: another installed model)
+
+    def refusal_lines(self, log):
+        lines = [l for l in log.splitlines() if "model refusal:" in l]
+        return lines
+
+    def test_an_unknown_name_is_a_404_model_not_found_on_every_path(self):
+        for i, (path, body) in enumerate(ALL):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                s, b = self.req("POST", path, {**body, "model": UNKNOWN}, UA)
+            log = buf.getvalue()
+            with self.subTest(path=path):
+                self.assertEqual(s, 404)
+                err = b["error"]
+                self.assertEqual((err["saguaro_code"], err["code"]), ("ERR-5", "model_not_found"))
+                self.assertEqual(err["type"], "invalid_request_error")
+                for want in (UNKNOWN, "not found", "strict model names", self.svc.model,
+                             self.run_name, self.other_public, "installed here"):
+                    self.assertIn(want, err["message"])
+                lines = self.refusal_lines(log)                    # (the one log line per name: the first path's)
+                self.assertEqual(len(lines), 1 if i == 0 else 0, log)
+                if i == 0:
+                    for want in (path, UNKNOWN, "404", "model_not_found", "127.0.0.1", "f11-test/1.0"):
+                        self.assertIn(want, lines[0])
+
+    def test_one_log_line_per_distinct_name(self):
+        """The same name again - and a spelling name_key folds onto it (case, ":latest") - is refused with no
+        second line, as the answered unknown name's one line was."""
+        for i, name in enumerate(("gpt-4o", "gpt-4o", "GPT-4o:latest")):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                s, b = self.req("POST", "/v1/chat/completions", {**CHATS[0][1], "model": name}, UA)
+            log = buf.getvalue()
+            with self.subTest(name=name):
+                self.assertEqual(s, 404)
+                self.assertEqual(b["error"]["code"], "model_not_found")
+                self.assertEqual(len(self.refusal_lines(log)), 1 if i == 0 else 0, log)
+
+    def test_the_loaded_models_own_names_aliases_and_no_name_are_answered(self):
+        self.svc.set_aliases(["flashy"])
+        for path, body in ALL:
+            for name in (None, self.svc.model, self.run_name + ":latest", "flashy"):
+                req = dict(body)
+                if name is not None:
+                    req["model"] = name
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    s, b = self.req("POST", path, req, UA)
+                with self.subTest(path=path, name=name):
+                    self.assertEqual(s, 200, b)
+                    self.assertEqual(b["model"], self.run_name + ":latest" if path in
+                                     ("/api/chat", "/api/generate") else self.svc.model)
+                    self.assertEqual(self.refusal_lines(buf.getvalue()), [])
+
+    def test_another_installed_model_keeps_its_rule(self):
+        """Strict model names changes only the unknown-name branch: another installed model is still the switch
+        (load-by-name off here: the 409 naming the loaded model), never the 404."""
+        for path, body in CHATS:
+            s, b = self.req("POST", path, {**body, "model": self.other_public}, UA)
+            with self.subTest(path=path):
+                self.assertEqual(s, 409)
+                self.assertIn(self.other_public, b["error"]["message"])
+        for path, body in OLLAMA:
+            s, b = self.req("POST", path, {**body, "model": self.other_public}, UA)
+            with self.subTest(path=path):
+                self.assertEqual(s, 409)
+
+    def test_models_load_of_an_unknown_name_keeps_its_own_404(self):
+        s, b = self.req("POST", "/models/load", {"model": UNKNOWN})
+        self.assertEqual(s, 404)                                    # (the load branch, as it always was)
+        self.assertIn(UNKNOWN, b["error"]["message"])
+        self.assertIn(self.svc.model, b["error"]["message"])
+
+
+class StrictSetting(unittest.TestCase):
+    """The setting's own reader: the config's key, the environment over it, off by default."""
+
+    def test_strict_model_names_setting(self):
+        from serve.server import strict_model_names_setting
+        self.assertFalse(strict_model_names_setting({}, env={}))
+        self.assertFalse(strict_model_names_setting(None, env={}))
+        self.assertTrue(strict_model_names_setting({"strict_model_names": True}, env={}))
+        self.assertFalse(strict_model_names_setting({"strict_model_names": False}, env={}))
+        self.assertTrue(strict_model_names_setting({}, env={"SAGUARO_STRICT_MODEL_NAMES": "1"}))
+        self.assertTrue(strict_model_names_setting({"strict_model_names": False},
+                                                    env={"SAGUARO_STRICT_MODEL_NAMES": "yes"}))
+        self.assertFalse(strict_model_names_setting({"strict_model_names": True},
+                                                    env={"SAGUARO_STRICT_MODEL_NAMES": "0"}))
 
 
 if __name__ == "__main__":

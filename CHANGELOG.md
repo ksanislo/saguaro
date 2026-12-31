@@ -23,6 +23,13 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 - **Tool calls: values have the type the tool asks for.** Models that write Python's `False`, `None` or `{'a': 1}` in a tool
   call (Qwen4 does) came through as text, so a program could take "False" for true. Booleans, null, numbers, lists and
   objects are now converted by the tool's own schema, streamed or not; text stays exactly as written.
+- **A request for a model that is not installed can be refused** (`"strict_model_names": true` in the config, or
+  `SAGUARO_STRICT_MODEL_NAMES=1`; off, as before). Until now a chat asking for a model this server does not have - a client's
+  own name, or one you meant to install - was silently answered by the loaded model: on a server that is the only one on its
+  machine, a request for DeepSeek answered by Qwen4 hides the missing model. With the setting on, such a request gets a 404
+  `model_not_found` naming the models that are installed, on every API (`/v1/chat/completions`, `/v1/responses`,
+  `/v1/messages`, the Ollama `/api`); a request that names no model, and the loaded model's own names and `"aliases"`, are
+  answered as before. One log line per name.
 
 ### Saguaro 1.4.4 (2026-12-30)
 

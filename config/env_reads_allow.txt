@@ -1032,6 +1032,7 @@ serve/server.py	SAGUARO_RESTART_ON_UPDATE
 serve/server.py	SAGUARO_SERVER_HEAP_TRIM
 serve/server.py	SAGUARO_SERVER_LOG
 serve/server.py	SAGUARO_START_RETRY_S
+serve/server.py	SAGUARO_STRICT_MODEL_NAMES
 serve/server.py	SAGUARO_SUPERVISOR
 serve/server.py	SAGUARO_SWITCH
 serve/server.py	SAGUARO_THINK_RECLOSE_HOLD
