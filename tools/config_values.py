@@ -199,6 +199,9 @@ def host_files(cfg: dict) -> list:
     return out + [Path(str(cfg[k])) for k in ("mtp_pack", "mmproj") if cfg.get(k)]
 
 
+READER_FAMILIES = ("glimmer", "ik2")   # (their pictures are read by a program of its own; the others' tower is in the host)
+
+
 def host_missing(cfg: dict) -> str | None:
     """What keeps a model host config from starting; None: nothing."""
     if not cfg.get("exe") or host_pack(cfg) is None:
@@ -209,4 +212,9 @@ def host_missing(cfg: dict) -> str | None:
     tok = cfg.get("tokenizer")
     if tok not in (None, "gguf", "bytes") and not (Path(str(tok)) / "vocab.json").is_file():
         return f"its tokenizer folder is not on this PC ({tok})"
+    if cfg.get("family") in READER_FAMILIES and cfg.get("mmproj"):
+        exe = cfg.get("vision_exe")
+        if not exe or not Path(str(exe)).is_file():
+            return ("it names a picture file (\"mmproj\") but its picture reader (\"vision_exe\") is " +
+                    (f"not on this PC ({exe})" if exe else "not set") + " - run the setup again")
     return None

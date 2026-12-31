@@ -646,6 +646,20 @@ class Steps(unittest.TestCase):
         self.assertNotIn("vision_exe", cfg)
         self.assertNotIn("mmproj", cfg)
 
+    def test_pictures_without_their_reader_are_said(self):
+        from tools import config_values as CV
+        d, gguf = self.files()
+        (d / "mm.gguf").write_bytes(b"x")
+        cfg = {"engine": "model-host", "exe": "/x", "family": "ik2", "pack": str(gguf), "tokenizer": str(self.tok(d))}
+        self.assertIsNone(CV.host_missing(cfg))
+        cfg["mmproj"] = str(d / "mm.gguf")
+        self.assertIn('"vision_exe") is not set', CV.host_missing(cfg))
+        cfg["vision_exe"] = str(d / "gone")
+        self.assertIn("not on this PC", CV.host_missing(cfg))
+        cfg["vision_exe"] = str(gguf)
+        self.assertIsNone(CV.host_missing(cfg))
+        self.assertIsNone(CV.host_missing({**cfg, "family": "ling", "vision_exe": None}))   # (its tower is in the host)
+
     def test_copies_pairs_by_socket(self):
         node = {0: 0, 1: 1, 2: 0, 3: 1, 4: 1}
         with patch.object(maya, "pci_numa", lambda g: node[g["index"]]):
