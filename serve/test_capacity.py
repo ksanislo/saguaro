@@ -210,7 +210,9 @@ class Helpers(unittest.TestCase):
         self.assertIs(a["images"], True)
         self.assertIs(a["video"], False)
         self.assertIs(a["tools"], True)
-        self.assertIn(a["thinking"], ("always", "switchable", "none"))
+        self.assertEqual(a["thinking"], "switchable")
+        tpl.glimmer = True                                       # (always thinks: "off" is only its lowest effort)
+        self.assertEqual(capacity.abilities_of(tpl, True, False)["thinking"], "always")
         self.assertEqual(capacity.static_abilities(None), {})    # (a config that says nothing: nothing)
         self.assertEqual(capacity.static_abilities(True), {"images": True})
 

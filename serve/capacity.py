@@ -207,16 +207,11 @@ def abilities_of(template, images: bool, video: bool) -> dict:
     """What the LOADED model can do (the contract's "abilities"), from the chat template's own rules:
     images - the config says (never guessed); video - the vision encoder the /v1/models listing shows;
     tools - every template this server renders tools for and parses calls from, so every model has them;
-    thinking - "always" when the template forces it, "switchable" when it has a think block to switch,
-    "none" when it has neither; thinking_levels - the words this template really tells apart, lowest first,
-    as reasoning_effort sends them, only where there are named ones.  Unknown = left out, never guessed.
-
-    (The least a request can ask for, as PLAN-serve-capacity-145 allows until job small-limit-answer-145's
-    own function is merged; REPORT-serve-capacity-145.md says so.)"""
+    thinking - "always" when a request cannot turn it off, "switchable" when it can, "none" without any
+    (ChatTemplate.thinking_floor); thinking_levels - the words this template really tells apart, lowest first,
+    as reasoning_effort sends them, only where there are named ones.  Unknown = left out, never guessed."""
     out = {"images": bool(images), "video": bool(video), "tools": True}
-    forced = bool(getattr(template, "forced_thinking", False))
-    think = forced or "<think" in str(getattr(template, "source", "") or "")
-    out["thinking"] = "always" if forced else "switchable" if think else "none"
+    out["thinking"] = {"low": "always", "off": "switchable", "none": "none"}[template.thinking_floor()]
     levels = _thinking_levels(template)
     if levels:
         out["thinking_levels"] = levels
