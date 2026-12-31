@@ -9881,6 +9881,11 @@ def make_handler(svc: Service):
             kind, _hit, _run = self._model_names_check(name)
             if kind == "loaded":
                 name = svc.model                      # (the loaded model by its own name: the model below)
+                if op == "load" and getattr(svc, "model_restart", None) and not svc._engine_ready():
+                    return self._switch_wait_answer("/models/load", True)
+                    # (PLAN-switch-direct-145 item 2: a switch is under way and the engine is not running - this
+                    #  name passes the gate below only when it names another installed model, so the check is here
+                    #  too: the load would start the model the switch leaves, and the restart waits for it)
             elif op == "load":                        # (another installed model: the swap, a load on request)
                 if not self._model_gate({"model": name}, "/models/load", plain=True, load=True):
                     return                            # (the answer went out: the swap, or a 409 saying why not)
@@ -10122,6 +10127,24 @@ def make_handler(svc: Service):
                 return "loaded", hit, run                    # (the loaded model by its config's stem or model_name)
             return ("other", hit, run) if hit is not None else ("unknown", None, run)
 
+        def _switch_wait_answer(self, path, plain):
+            """PLAN-switch-direct-145 item 2: a switch is under way and the engine is not running - an idle
+            unload, a death, or nothing loaded yet - and the request asked for the loaded model's own name, a
+            name no installed model has, or no name at all.  Answering it would start a load of the model the
+            switch leaves (the ~45 s the live 1.4.4 server spent before the switch), and the restart waits for
+            the FIFO that load holds before the process ends: the model asked for waited behind a load that was
+            not needed.  The request gets the switch's own answer instead - the one a second request for the
+            other model gets at _model_gate's end: no load, the retry lands on the server that starts with the
+            model asked for.  No line here: the switch itself was logged when it started (_switch_log), and the
+            second request's 503 is not logged either."""
+            restart = getattr(svc, "model_restart", None) or {}
+            shown = model_api.public_name(str(restart.get("to") or ""))
+            self._err(errors.MODEL_LOADING,
+                      f"loading model {shown}: Saguaro starts again with it (a big model takes minutes); "
+                      f"retry this request, GET {'/api/ps' if plain else '/v1/models'} shows when it is loaded",
+                      retry_after=30, loading=shown + ":latest")
+            return False
+
         def _model_gate(self, req, path, plain=False, load=False) -> bool:
             """F11 - a request naming another model is never answered by the loaded one (the 12-04 fault: an
             agent's requests for Qwen4-35B-A3B-UD-Q4_K_XL answered by Qwen3.8-Flash-Next for half an hour,
@@ -10134,10 +10157,17 @@ def make_handler(svc: Service):
             by saguaro.sh).
             Every refusal logs one line, as a switch does.  `plain`: the Ollama /api's error shapes; `load`
             (/models/load): the switch is what was asked for, so it answers 200 + loading instead of the 503 a
-            chat gets (a chat's request cannot be served by the model that is starting)."""
+            chat gets (a chat's request cannot be served by the model that is starting).
+            PLAN-switch-direct-145 item 2: with a switch under way and the engine not running, the requests that
+            would load the model the switch leaves (the loaded model's own names, unknown names, no name) get the
+            switch's own answer at the door - _switch_wait_answer - instead of a load the restart would only wait
+            for; with the engine running the loaded model keeps answering (part 3's window, SwitchWindow's pin)."""
             asked = (req or {}).get("model")
             name = asked.strip() if isinstance(asked, str) else ""
             kind, hit, run = self._model_names_check(name)
+            if kind != "other" and not (kind == "unknown" and load) and \
+                    getattr(svc, "model_restart", None) and not svc._engine_ready():
+                return self._switch_wait_answer(path, plain)
             if kind == "loaded":
                 return True
             if kind == "unknown" and not load:
