@@ -1013,6 +1013,7 @@ serve/server.py	SAGUARO_ENGINE_WRAP_S
 serve/server.py	SAGUARO_FAIR_READ_S
 serve/server.py	SAGUARO_FAIR_READ_YIELD_S
 serve/server.py	SAGUARO_FAIR_SLICE_S
+serve/server.py	SAGUARO_FAST_STATUS
 serve/server.py	SAGUARO_GLM_THINK_RESERVE
 serve/server.py	SAGUARO_LATE_CLOSE
 serve/server.py	SAGUARO_LOAD_BY_NAME
@@ -1044,6 +1045,7 @@ serve/server.py	SAGUARO_WAIT_SPACE_S
 serve/test_conversations.py	SAGUARO_LOG_CLIENT_META
 serve/test_detok.py	SAGUARO_TOKENIZER
 serve/test_fair.py	SAGUARO_FAIR_SLICE_S
+serve/test_fast_status.py	SAGUARO_FAST_STATUS
 serve/test_loop_guard.py	SAGUARO_LOOP_GUARD_HESITATION
 serve/test_minimax_frontend.py	SAGUARO_MM3_TEMPLATE
 serve/test_paul_kv_180k.py	SAGUARO_KV_HOST_MIB
