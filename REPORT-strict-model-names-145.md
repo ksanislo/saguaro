@@ -1,0 +1,23 @@
+# REPORT-strict-model-names-145 - strict model names
+
+What changed (4 commits, fc814f6beb..d659067e09; base 5f38ad15c5):
+1. serve/server.py - strict_model_names_setting():1508 (config "strict_model_names", SAGUARO_STRICT_MODEL_NAMES over it, default OFF = today's behaviour); _model_gate:10124's unknown-name branch refuses when on: _strict_refusal():10108 answers the one serve/errors.py envelope with error.code "model_not_found" (ERR-5), naming the installed configs, on all five answer paths; one log line per distinct name (the bounded unknown_names set, F11's pattern); one line at load when on. Own names / aliases / no name answered as before; another installed model keeps the switch/409 rule; /models/load keeps its own 404.
+2. config/settings.toml ([settings.strict_model_names], ERR-5, default false) + engines/qfn/include/saguaro_qfn/core/settings_file.hpp (kSettingsKeys:73 gains "strict_model_names" - the drift pin's two sets move together, serve/test_settings_load.py:141) + docs/SETTINGS.md (env-table row + regenerated table) + config/env_reads_allow.txt (serve/server.py SAGUARO_STRICT_MODEL_NAMES).
+3. serve/test_wrong_model.py - StrictNames (404 model_not_found on every path, envelope fields, installed names in the message, one line per name, own names/alias/no name answered, other-installed 409 kept, /models/load 404 kept) and StrictSetting (the reader: config key, env over it, off by default).
+4. CHANGELOG.md - the 1.4.5 entry.
+"Each API's own error shape": since PLAN-p5-errors-envelope the one envelope IS every path's shape (serve/errors.py; _refuse_model's docstring) - the 404 rides it on chat/completions/responses/messages and Ollama /api alike.
+
+Tests run (CPU only, no GPU of any kind), one at a time:
+- serve.test_wrong_model: 21 OK (the 15 pre-existing green with the setting off - behaviour byte-identical; 6 new)
+- serve.test_legacy_env_warn 18 OK; tools.test_settings_doc 5 OK; tools/check_env_ban.py rc 0 (3169 reads); gen_settings_doc --check and gen_env_switch_table --check OK (the new read is serve/'s, not an engine's)
+- settings_file_test - the changed header's own test, g++ -std=c++17 -Wall -Wextra standalone: build OK, run "ok" rc 0
+- HIP -fsyntax-only, the branch's changed files only, through the tool's own configure + entry_command (scratch/hip_check_changed.py, log scratch/hip_check_changed.log): generate.cpp 1/1, load_helpers.cpp 2/2, rc 0, gfx1201. settings_file.hpp has no HIP part of its own (host-only header; its one "hip" mention is a comment, settings_file.hpp:10) - the TUs that include it are the compiles that see it. The 668-file sweep: the integration's.
+- CUDA: the branch touches no CUDA source and no GPU target (the one C++ change is a host-only constexpr string - no .cu, no device code, no __CUDA_ARCH__), so there is no CUDA build of a changed target to run; the header's compiles are the CPU (g++) and HIP (clang -fsyntax-only) ones above. Nothing deferred: no CUDA target this change can break exists outside those two compiles.
+
+QFN reference (ref/RULES.md): engines/qfn has no model-name gate (the engine is not an HTTP server; searched - no model_not_found / strict-name site). The existing "same thing" is the server's F11 gate (_model_gate:10124, _refuse_model:10078, _model_names_check:10089), which this extends; the one QFN-side counterpart is the settings key registry the drift pin ties (settings_file.hpp:73), where the key was added. Invented, as RULES asks me to say: the "model_not_found" code string (the ERR-5 Kind carries no code of its own; it rides the envelope's extra) and the strict refusal's log wording.
+
+Open questions: none blocking. Two glances owed: the code rides as an envelope extra (errors.py untouched - the closed set stays closed); the strict refusal logs once per distinct name per run (the plan's "one log line per name"), not per request.
+
+GPU tests for the manager: none owed by this change (the switch is off by default; its on-path is pure Python request handling plus one host C++ key - no engine, no card behaviour). The standing integration runs cover it: the 668-file HIP sweep, the full CUDA/HIP builds, the full ctest and serve suites.
+
+Housekeeping: RULES.md 12-28 keeps REPORT- out of the branch's tree - this file is committed with git add -f per the standing pattern (the merge drops it); tools/test_repo_tidy.py is red at the tip over it, as it was before. scratch/ (gitignored) holds hip_check_changed.py, hip_check_changed.log and the settings_file_test binary. No push.
