@@ -124,6 +124,13 @@ METAL_HOST_SETS = ("SAGUARO_QFN_SRC_CORE", "SAGUARO_QFN_SRC_ENGINE", "SAGUARO_QF
                    "SAGUARO_QFN_SRC_SCHED", "SAGUARO_QFN_SRC_SCHED_GPU", "SAGUARO_QFN_SRC_PLATFORM",
                    "SAGUARO_QFN_SRC_MODEL", "SAGUARO_QFN_SRC_MEM", "SAGUARO_QFN_SRC_SERVE",
                    "SAGUARO_QFN_SRC_METAL_EXTRA")
+# The strata executable's own sets - engines/qfn/CMakeLists.txt's add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM}
+# ${SAGUARO_QFN_SRC_SESSION} ${SAGUARO_QFN_SRC_KVROOM}).  qfn-drafts-145 (S6) moved the PLE layer (ngram.cpp +
+# ple_reader.cpp) and qfn-probes-145 (S5) the config / turbo / conv TUs out of engines/qfn/src into models/qfn,
+# where the strata target compiles them; tree_files(engines/qfn/src) does not see them, so the CUDA/HIP definition
+# scan reads their models/qfn entries from these sets (strata_target_entries) or it loses the definitions they
+# carry - the 11 PLE entry points' rc2 shape.  The sets' engines/qfn/src entries are already in tree_files.
+STRATA_TARGET_SETS = ("SAGUARO_QFN_SRC_PROGRAM", "SAGUARO_QFN_SRC_SESSION", "SAGUARO_QFN_SRC_KVROOM")
 GGML_INCLUDE = re.compile(rb"#\s*include\s*[<\"]ggml[\./]")
 
 
@@ -151,6 +158,40 @@ def metal_host_entries(repo: Path) -> list:
     for var in METAL_HOST_SETS:
         for rel in sets[var]:
             path = (repo / "engines/qfn" / rel).resolve()
+            if not path.exists():
+                raise SystemExit(f"check_non_linux: {QFN_SOURCES_CMAKE} lists {rel} (in {var}), which is not "
+                                 "in the tree")
+            if path not in seen:
+                seen.add(path)
+                srcs.append(path)
+    return srcs
+
+
+def strata_target_entries(repo: Path) -> list:
+    """The strata executable's sources that live outside engines/qfn/src - the family seat's models/qfn TUs and
+    the platform lock - read from the strata target's sets of engines/qfn/cmake/qfn_host_sources.cmake (MU-8's one
+    source list).  The sets' engines/qfn/src entries (generate.cpp, the load helpers, the evictables, the split
+    search, the session seat) are already in tree_files(engines/qfn/src), so only the ones outside that tree are
+    returned; backend_definition_gaps adds them to the CUDA/HIP source set so the definitions the moved TUs carry
+    count.  A set that moved is this check's fail, never a silent pass."""
+    cmake = repo / QFN_SOURCES_CMAKE
+    if not cmake.is_file():
+        raise SystemExit(f"check_non_linux: {cmake} is not in the tree - the build's source list moved; "
+                         "update this check to follow it")
+    text = cmake.read_text(encoding="utf-8")
+    text = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    sets = {m.group(1): m.group(2).split() for m in QFN_SET_RE.finditer(text)}
+    missing = [v for v in STRATA_TARGET_SETS if v not in sets]
+    if missing:
+        raise SystemExit(f"check_non_linux: {cmake} has no set(...) for {', '.join(missing)} - the strata "
+                         "executable's source list moved; update this check to follow it")
+    src_root = (repo / "engines" / "qfn" / "src").resolve()
+    srcs, seen = [], set()
+    for var in STRATA_TARGET_SETS:
+        for rel in sets[var]:
+            path = (repo / "engines/qfn" / rel).resolve()
+            if path.is_relative_to(src_root):
+                continue
             if not path.exists():
                 raise SystemExit(f"check_non_linux: {QFN_SOURCES_CMAKE} lists {rel} (in {var}), which is not "
                                  "in the tree")
@@ -648,6 +689,7 @@ def backend_definition_gaps(repo: Path, cc: str | None, ggml_arg: str | None, wo
         return [], 0, 0, [], [], "engines/qfn/src or engines/qfn/metal/src is not in the tree"
     try:
         host = host_sources_full(repo)
+        strata = strata_target_entries(repo)
     except SystemExit as e:
         return [], 0, 0, [], [], str(e)
     generate = src_root / "program" / "generate.cpp"
@@ -656,7 +698,7 @@ def backend_definition_gaps(repo: Path, cc: str | None, ggml_arg: str | None, wo
                          "executable source moved"
     # main()'s load half (qfn-host unit 1): compiled into the same executable, outside engines/qfn
     load_half = [p for p in [repo / "models" / "qfn" / "qfn_engine.cpp"] if p.exists()]
-    src_files = tree_files(src_root, SOURCE_EXTS) + load_half
+    src_files = tree_files(src_root, SOURCE_EXTS) + load_half + strata
     metal_files = tree_files(metal_root, SOURCE_EXTS)
     header_files = tree_files(qfn / "include" / "saguaro_qfn", HEADER_EXTS)
     all_files = sorted(set(src_files) | set(metal_files) | set(header_files))
