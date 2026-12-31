@@ -73,7 +73,7 @@ YES_PICK = {                       # 2x P40 box     4x T4 box
     "ling":     ([0, 1],           [0, 1, 2, 3]),
     "qfn":      ([0],              [0, 1, 2, 3]),   # (QFN's fit: one big card alone - the reference)
     "qwen4":    ([0, 1],           [0, 1, 2, 3]),   # (issue #4: Qwen4's own fit now, not QFN's)
-    "ik2":      ([0],              [0, 1]),         # (ik2_fit.layout: one where the largest holds every expert,
+    "ik2":      ([0],              [0, 1, 2, 3]),         # (ik2_fit.layout: one where the largest holds every expert,
 }                                                   #  else two)
 
 

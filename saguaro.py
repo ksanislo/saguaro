@@ -2082,8 +2082,9 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
             want = [int(x) for x in str(a.gpus).split(",") if x.strip()] if a.gpus else [a.gpu]
         except ValueError:
             fail(f"--gpus takes GPU numbers as nvidia-smi numbers them, e.g. --gpus 0,1, not {a.gpus!r}")
-        if family == "ik2" and len(want) > 2:
-            fail(f"{IK2_SHOWN} runs on one GPU or two: --gpu 0, or --gpus 0,1")
+        if family == "ik2" and len(want) > 2 and not IK2F.copies_cards([byid.get(i, {}) for i in want]):
+            fail(f"{IK2_SHOWN} runs on one GPU or two: --gpu 0, or --gpus 0,1 (or four or more of the 16 GB class "
+                 "as copies - the model host runs a pair each: --gpus 0,1,2,3)")
         if family in ("qfn", "qwen4") and len(want) > QF.MAX_SPLIT:
             over = want[QF.MAX_SPLIT:]                  # (the entries past the split's reach, named, not dropped -
             fail(f"{QFN_SHOWN} splits its layers across up to {QF.MAX_SPLIT} GPUs - more than {QF.MAX_GROUP} are "  #  many-cards-145 item 2's word
@@ -2161,20 +2162,37 @@ def ik2_gpus_asked(a) -> int:
 
 
 def choose_ik2_gpus(a, usable: list) -> list:
-    """Inkling 2 Mini's cards: one where the largest holds every expert, else two where the PC has them (the split:
-    the larger first), else one with the offload path - asked when both are possible (families.ik2.layout)."""
+    """Inkling 2 Mini's cards: four or more of the 16 GB class as copies - a pair each, the model host running one
+    engine per pair (inkling-copies-145), offered first - one where the largest holds every expert, else two where
+    the PC has them (the split: the larger first), else one with the offload path - asked when both are possible
+    (families.ik2.layout)."""
     why = IK2F.unsupported("cuda", 0, usable or [{"arch": 0, "vram_gb": 0}], mem_gb()[0])
     if why:
         fail(why, f"a card with 8 GB or more of VRAM runs it; {ME} --check lists this PC's")
     best = IK2F.layout(usable)
     one = IK2F.layout(usable, 1)
-    if len(best["gpus"]) == 1:
-        return best["gpus"]
-    opts = [best, one]
-    rows = [(" + ".join(gpu_label(g) for g in o["gpus"]), "recommended" if i == 0 else None,
-             o["said"] + ("; " + IK2F.speeds(o) if IK2F.speeds(o) else "")) for i, o in enumerate(opts)]
-    pick = choose("Which GPUs?", [f"{IK2_SHOWN} runs on one card or two:"], rows, 0, a.yes or a.check)
-    return opts[pick]["gpus"]
+    copies = IK2F.copies_cards(usable)
+    if len(copies) < 4:
+        if len(best["gpus"]) == 1:
+            return best["gpus"]
+        opts = [best, one]
+        rows = [(" + ".join(gpu_label(g) for g in o["gpus"]), "recommended" if i == 0 else None,
+                 o["said"] + ("; " + IK2F.speeds(o) if IK2F.speeds(o) else "")) for i, o in enumerate(opts)]
+        pick = choose("Which GPUs?", [f"{IK2_SHOWN} runs on one card or two:"], rows, 0, a.yes or a.check)
+        return opts[pick]["gpus"]
+    opts = [copies]
+    rows = [(" + ".join(gpu_label(g) for g in copies), "recommended",
+             f"{len(copies)} cards as {len(copies) // 2} pairs: one server, one model name, a copy of the model on "
+             "each pair - two chats at full speed beside each other")]
+    if len(best["gpus"]) > 1:
+        opts.append(best["gpus"])
+        rows.append((" + ".join(gpu_label(g) for g in best["gpus"]), None,
+                     best["said"] + ("; " + IK2F.speeds(best) if IK2F.speeds(best) else "")))
+    opts.append(one["gpus"])
+    rows.append((" + ".join(gpu_label(g) for g in one["gpus"]), None, one["said"]))
+    pick = choose("Which GPUs?", [f"{IK2_SHOWN} runs on one card, two, or - on four or more of these - as copies:"],
+                  rows, 0, a.yes or a.check)
+    return opts[pick]
 
 
 def choose_qfn_gpus(a, usable: list) -> list:
@@ -2241,8 +2259,15 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if family == "qwen4" and family_unavailable("qwen4", a.backend):   # (said before anything is built)
         fail(family_unavailable("qwen4", a.backend), "it runs on a Linux PC with NVIDIA or AMD GPUs", end=NOT_HERE)
     if family in ("hy4", "ik2"):   # (said before anything is built or downloaded)
-        why = IK2F.unsupported(a.backend, ik2_gpus_asked(a), []) if family == "ik2" else \
-            family_unavailable(family, a.backend)
+        if family == "ik2":
+            # (inkling-copies-145: four or more cards named on cuda may be copies - the model host runs a pair each.
+            #  The cards decide after the picker (the post-picker check below refuses a selection that is neither one
+            #  / two cards nor copies), so the "one or two" line is not said here for cuda; hip / metal / intel keep
+            #  it - copies are cuda's, and AMD / Mac run one card.)
+            asked = ik2_gpus_asked(a)
+            why = None if a.backend == "cuda" and asked > 3 else IK2F.unsupported(a.backend, asked, [])
+        else:
+            why = family_unavailable(family, a.backend)
         if why:
             fail(why, ("it runs on a PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
                        "RDNA 3 / 4 GPU of 12 GB or more" if family == "ik2" else
@@ -2328,8 +2353,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             line = f"too old (this model needs compute capability {min_cc / 10:.1f} or newer)"
         say(f"    {gpu_label(g)} - " + line)
     chosen = choose_gpus(a, found, min_cc, family)
-    if family == "ik2":                                # (the cards picked: 8 GB or more each)
-        why = IK2F.unsupported("cuda", len(chosen), chosen, mem_gb()[0])
+    if family == "ik2":                                # (the cards picked: 8 GB or more each; four or more of the
+        why = None if IK2F.copies_cards(chosen) else \
+            IK2F.unsupported("cuda", len(chosen), chosen, mem_gb()[0])   # (16 GB class are copies - inkling-copies-145)
         if why:
             fail(why)
     if family == "qfn":                                # (the cards picked: above the true minimum - --gpus can
@@ -2355,6 +2381,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
        ("" if family in ("qfn", "qwen4") and len(chosen) == 2 and QF.peer_pair(chosen) else
         f": the model's layers are split across the {len(chosen)}"      # (a mismatched pair: its layout comes later)
         if len(chosen) > 1 and family not in ("hy4", "ik2") else
+        f": {len(chosen)} cards as {len(chosen) // 2} pairs - the model host runs a copy of the model per pair "
+        "(tensor parallel), that many answers at once (inkling-copies-145)" if len(chosen) > 1 and family == "ik2"
+        and IK2F.copies_cards(chosen) else
         ": the experts are split across the two (the first holds the rest)" if len(chosen) > 1 and family == "ik2"
         else ""))
     if any(g.get("unified_memory") for g in chosen):
@@ -17183,6 +17212,31 @@ def ik2_draft_forget() -> None:
 IK2_USER_FLAGS = ("--chunk", "--threads", "--drafting", "--parallel")   # (what the Models page or a hand may set)
 
 
+def ik2_copies_pairs(cards: list) -> tuple[list[list[int]], list[int]] | None:
+    """(the pairs, the cards left out) for Inkling 2's copies, or None with fewer than four cards of the 16 GB class
+    (families.ik2.copies_cards).  Pairs are made on one socket where they can be (pci_numa, never a card's name -
+    D-069), by index; the sockets' odd cards pair with each other, a last one is left out."""
+    ok = IK2F.copies_cards(cards)
+    if len(ok) < 4:
+        return None
+    by_node: dict = {}
+    for g in ok:
+        by_node.setdefault(pci_numa(g), []).append(int(g["index"]))
+    pairs, odd = [], []
+    for idx in map(sorted, by_node.values()):
+        pairs += [idx[i:i + 2] for i in range(0, len(idx) - 1, 2)]
+        odd += idx[len(idx) - len(idx) % 2:]
+    odd.sort()
+    pairs += [odd[i:i + 2] for i in range(0, len(odd) - 1, 2)]
+    return sorted(pairs), odd[len(odd) - len(odd) % 2:]
+
+
+def ik2_copies_config_path(gguf: Path) -> Path:
+    """The copies' config: saguaro-<the model file's name>.json, one file for every pair of the PC (the configs of one
+    card or one pair keep their own: ik2_config_path)."""
+    return CN.locate(ROOT, "saguaro-" + re.sub(r"[^a-z0-9_.]+", "-", gguf.stem.lower()).strip("-."))
+
+
 def ik2_config_path(gguf: Path, cards: list | None = None) -> Path:
     """Each Inkling 2 Mini file on each card selection its own config, so the Models page switches between them each
     with its own layout (U2b step 3: a PC that runs two pairs - the live 4 x T4 box's - keeps one config per pair,
@@ -17361,6 +17415,82 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     return cfg_path
 
 
+def write_config_ik2_copies(a, meta: dict, gguf: Path, tok: Path, ctx: int, par: int, models: Path, d: Path,
+                            pairs: list, vision: dict | None = None, prev: dict | None = None,
+                            quant: str = Q.IK2_QUANT) -> Path:
+    """The config and start script of Inkling 2 on several pairs, as Glimmer's: one server and one model name on the
+    model host, "copies" one tensor-parallel pair each (serve/host_copies.py starts an engine per pair), the K/V in
+    FP8.  A setup again keeps where the server listens, its key and this file's own env; of another Inkling config
+    (one card, one pair) only the server's settings, its layout's variables are not the copies'."""
+    step(8, "the configuration and the start script")
+    port = a.port or 8080
+    cfg_path = ik2_copies_config_path(gguf)
+    own = read_json(cfg_path)
+    old = own or (prev if config_family(prev or {}) == "ik2" else {}) or {}
+    gpus = [i for p in pairs for i in p]
+    inst = {"family": "ik2", "quant": Q.OTHERS[("ik2", quant)], "ik2_quant": quant, "drafting": "off"}
+    if gguf.name != ik2_entry(quant)["gguf"]:
+        inst["ik2_file"] = gguf.name
+    cfg = {"engine": "model-host", "exe": str(MODEL_HOST_EXE), "family": "ik2", "layout": "tp2",
+           "model_name": gguf.stem, "pack": str(gguf), "tokenizer": str(tok), "cwd": str(ROOT), "gpu": gpus,
+           "devices": list(range(len(gpus))), "copies": [[2 * k, 2 * k + 1] for k in range(len(pairs))],
+           "parallel": par, "max_context": ctx, "chunk": IK2F.PAIR_CHUNK, "port": port,
+           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or []}
+    if vision:                                         # (the two go in together: the host refuses one without the other)
+        cfg.update({"mmproj": vision["mmproj"], "vision_exe": vision["exe"]})
+    cfg["sampling"], cfg["reasoning_effort"] = Q.model_defaults({"installer": inst})
+    kept = [k for k in ("host", "api_key", "cors_origins", "mcp_servers") if old.get(k) is not None]
+    cfg.update({k: old[k] for k in kept})
+    env = merge_env({"SAGUARO_IK2_KV": IK2F.PAIR_KV}, own.get("env") if own else {}, parse_env(a.env))
+    if env:
+        cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if kept:
+        ok("kept from the config before: " + ", ".join(kept))
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "cards": len(gpus),
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, port)}")
+    return cfg_path
+
+
+def set_up_ik2_copies(a, prev: dict, pc: dict, pairs: list, models: Path, d: Path, quant: str, local: Path | None,
+                      ex: float) -> Path | None:
+    """Steps 2-8 for Inkling 2 on several pairs of cards: the model host is the engine (saguaro-ik2 runs one card or
+    one pair), no drafter (the pairs were measured without one)."""
+    vram = min(float(g.get("vram_gb") or 0) for g in pc["gpus"] if int(g["index"]) in {i for p in pairs for i in p})
+    step(2, "your choices")
+    ok(f"model: {local.name if local else Q.shown('ik2', quant, ik2_entry(quant)['download_gb'])}"
+       " - thinkingmachines' Inkling-2-Mini (Apache 2.0)")
+    ok(f"layout: {len(pairs)} copies of the model, one on each pair of cards: " +
+       ", ".join(f"GPU {p[0]} + {p[1]}" for p in pairs))
+    again = prev if prev.get("copies") and config_family(prev) == "ik2" else {}
+    par = int(getattr(a, "parallel", None) or again.get("parallel") or IK2F.PAIR_ROWS)
+    rec = IK2F.pair_context(vram, experts_gib=ex, rows=par)
+    ctx = choose_context(a, again.get("max_context"), IK2F.CONTEXTS, rec)
+    ok(f"context: {ctx} tokens" + (" (recommended for these cards)" if ctx == rec else ""))
+    if not IK2F.pair_fits(vram, ctx, experts_gib=ex, rows=par):
+        warn(f"{par} chats of {context_label(ctx)} on each pair need more VRAM than these cards have beside the model: "
+             f"it may not start ({context_label(rec)} fits)")
+    ok(f"answers at once: {par} on each pair, {par * len(pairs)} in all")
+    ok(f"model folder: {d}")
+    llama = tools_step(a)
+    meta = build_step(a, pc, llama, MODEL_HOST_TARGET)
+    if not MODEL_HOST_EXE.exists():
+        fail(f"the engine was not built ({MODEL_HOST_EXE})", "the reason is in the build's messages above")
+    gguf = ik2_model_step(a, d, quant)
+    if gguf is None:
+        return None
+    tok = ik2_tokenizer_step(a, d, gguf)
+    vision = ik2_vision_step(a, pc, meta, llama, d)
+    return write_config_ik2_copies(a, meta, gguf, tok, ctx, par, models, d, pairs, vision, prev, quant)
+
+
 def ik2_amd_room(g: dict) -> float:
     """The memory an AMD GPU gives saguaro-ik2 (GiB): its VRAM; an APU's is the RAM it shares, less the max(8 GB,
     10%) the system keeps."""
@@ -17391,6 +17521,15 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     d = ik2_dir(a, models, prev, quant)
     local = ik2_local_gguf(a, d) if quant == Q.IK2_QUANT else None
     ex = (IK2F.experts_gib_of(local) if local else None) or ik2_entry(quant)["experts_gib"]
+    if pc.get("backend") == "cuda" and len(pc["gpus"]) > 2:   # (four or more like cards: a copy on each pair)
+        found = ik2_copies_pairs(pc["gpus"])
+        if found is None:
+            fail(f"{IK2_SHOWN} runs on one GPU, two, or pairs of like cards: these do not make two pairs",
+                 "pick the cards with --gpu N or --gpus A,B")
+        pairs, left = found
+        if left:
+            ok("not used (no partner): GPU " + ", ".join(map(str, left)))
+        return set_up_ik2_copies(a, prev, pc, pairs, models, d, quant, local, ex)
     if amd:   # (every expert in the GPU's memory where the file fits, else the offload path)
         g = pc["gpus"][0]
         room = ik2_amd_room(g)

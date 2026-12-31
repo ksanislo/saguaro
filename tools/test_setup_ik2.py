@@ -425,7 +425,8 @@ class Picker(unittest.TestCase):
     def test_gpus(self):
         with patch.object(maya, "choose", lambda *a, **k: 0), patch.object(maya, "WIN", False):
             got = maya.choose_gpus(args(), [t4(i) for i in range(4)], F.MIN_CC, "ik2")
-            self.assertEqual(len(got), 2)
+            self.assertEqual(len(got), 4)                     # (two pairs: a copy of the model on each)
+            self.assertEqual(len(maya.choose_gpus(args(), [t4(i) for i in range(3)], F.MIN_CC, "ik2")), 2)
             self.assertEqual(len(maya.choose_gpus(args(), [t4()], F.MIN_CC, "ik2")), 1)
             self.assertEqual([g["index"] for g in maya.choose_gpus(args(gpu=3), [t4(i) for i in range(4)],
                                                                    F.MIN_CC, "ik2")], [3])
@@ -616,6 +617,67 @@ class Steps(unittest.TestCase):
         path, cfg = self.write({"gpus": [t4(2), t4(3)], "backend": "cuda"}, gguf, tok, 131072, d)
         self.assertEqual(cfg["args"][cfg["args"].index("--chunk") + 1], "4096")
         self.assertEqual(cfg["api_key"], "k")
+
+    def test_copies_one_config_for_all_pairs(self):
+        d, gguf = self.files()
+        tok = self.tok(d)
+        v = {"exe": "/b/vision-glm", "mmproj": str(d / "mm.gguf"), "gpu": True}
+
+        def write(a=None, prev=None, vision=v):
+            with patch.object(maya, "ROOT", self.root), \
+                    patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+                path = maya.write_config_ik2_copies(a or args(), {}, gguf, tok, 131072, 2, self.root / "models", d,
+                                                    [[0, 1], [2, 3]], vision, prev)
+            return path, json.loads(path.read_text(encoding="utf-8"))
+        path, cfg = write(prev={"installer": {"family": "ik2"}, "api_key": "k", "env": {"SAGUARO_IK2_KV": "f16"}})
+        self.assertEqual(path.name, "saguaro-inkling-2-mini-ud-q4_k_xl.json")
+        self.assertEqual(cfg["model_name"], "Inkling-2-Mini-UD-Q4_K_XL")
+        self.assertEqual((cfg["engine"], cfg["family"], cfg["layout"]), ("model-host", "ik2", "tp2"))
+        self.assertEqual((cfg["gpu"], cfg["devices"], cfg["copies"]), ([0, 1, 2, 3], [0, 1, 2, 3], [[0, 1], [2, 3]]))
+        self.assertEqual((cfg["parallel"], cfg["max_context"], cfg["env"]), (2, 131072, {"SAGUARO_IK2_KV": "fp8"}))
+        self.assertEqual((cfg["mmproj"], cfg["vision_exe"], cfg["api_key"]), (v["mmproj"], v["exe"], "k"))
+        from serve import host_copies as HC, models as M
+        self.assertEqual([c["gpu"] for c in HC.copy_configs(cfg, cfg["gpu"], {0, 1, 2, 3})], [[0, 1], [2, 3]])
+        self.assertEqual(M.family(cfg), "ik2")
+        cfg["env"]["MINE"] = "1"                               # (a setup again keeps this file's own env)
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        _, cfg = write(vision=None)
+        self.assertEqual((cfg["env"]["MINE"], cfg["api_key"]), ("1", "k"))
+        self.assertNotIn("vision_exe", cfg)
+        self.assertNotIn("mmproj", cfg)
+
+    def test_copies_pairs_by_socket(self):
+        node = {0: 0, 1: 1, 2: 0, 3: 1, 4: 1}
+        with patch.object(maya, "pci_numa", lambda g: node[g["index"]]):
+            self.assertEqual(maya.ik2_copies_pairs([t4(i) for i in range(4)]), ([[0, 2], [1, 3]], []))
+            self.assertEqual(maya.ik2_copies_pairs([t4(i) for i in range(5)]), ([[0, 2], [1, 3]], [4]))
+            self.assertIsNone(maya.ik2_copies_pairs([t4(0), t4(1)]))
+        with patch.object(maya, "pci_numa", lambda g: int(g["index"] == 0)):   # (one card on a socket, three on the other)
+            self.assertEqual(maya.ik2_copies_pairs([t4(i) for i in range(4)]), ([[0, 3], [1, 2]], []))
+        with patch.object(maya, "pci_numa", lambda g: None):
+            self.assertEqual(maya.ik2_copies_pairs([t4(i) for i in range(4)]), ([[0, 1], [2, 3]], []))
+
+    def test_copies_context(self):
+        self.assertEqual(F.pair_context(t4(0)["vram_gb"]), 131072)
+        self.assertTrue(F.pair_fits(t4(0)["vram_gb"], 262144, rows=1))
+        self.assertFalse(F.pair_fits(t4(0)["vram_gb"], 262144, rows=2))
+
+    def test_set_up_takes_the_copies(self):
+        d, gguf = self.files()
+        tok = self.tok(d)
+        exe = self.root / "saguaro-model"
+        exe.write_bytes(b"x")
+        built = []
+        pc = {"gpus": [t4(i) for i in range(4)], "backend": "cuda"}
+        with patch.multiple(maya, ROOT=self.root, MODEL_HOST_EXE=exe, check_pc=lambda a, f: pc, windows_being_tested=lambda *a: None,
+                            models_folder=lambda a, i: self.root / "models", choose_ik2_quant=lambda *a: maya.Q.IK2_QUANT,
+                            ik2_dir=lambda *a: d, ik2_local_gguf=lambda *a: None, tools_step=lambda a: d,
+                            build_step=lambda a, pc, l, t: built.append(t) or {}, ik2_model_step=lambda *a: gguf,
+                            ik2_tokenizer_step=lambda *a: tok, ik2_vision_step=lambda *a: None, pci_numa=lambda g: g["index"] // 2,
+                            write_run_script=lambda p, port: p.with_name("run.sh")):
+            path = maya.set_up_ik2(args(), {})
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((built, cfg["copies"], cfg["max_context"]), ([maya.MODEL_HOST_TARGET], [[0, 1], [2, 3]], 131072))
 
     def test_two_pairs_keep_two_configs(self):
         """U2b step 3, the live 4 x T4 box's shape: the [0, 1] pair and the [2, 3] pair each get their own config
