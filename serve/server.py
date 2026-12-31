@@ -7009,7 +7009,9 @@ class Service:
             used = int(used * keep)
             vram_pos = int(vram_pos * keep)
             ram_pos = used - vram_pos                       # (one floor: the split still sums to used)
-            active, kept_idle = int(active * keep), int(kept_idle * keep)   # (the same floor for the gateway's two)
+            active = int(active * keep)
+            kept_idle = used - active                       # (one floor for the gateway's two as well: they
+                                                            #  still sum to used, never a token apart)
         fc_bytes = self._session_file_cache()               # (PLAN-context-panel-held: the OS page cache's share
         #  of the saved conversations' folder - None where there is nothing to measure)
         ub = self._context_unbacked()                       # (PLAN-ctx-bar-unbacked: the bar's red tail)
