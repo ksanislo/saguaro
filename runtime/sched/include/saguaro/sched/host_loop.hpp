@@ -109,6 +109,15 @@ struct HostConfig {
     // cancelled slot of the P40's log - its chat's rest, sent as a new request, waited a whole 21 s chunk.  A read
     // that never had company keeps its whole chunk from the first to the last token.  Off until measured.
     bool read_company = false;
+    // (PLAN-first-word-rank-145) The request's rank orders the READS too: of the waiting and running reads the
+    // highest effective rank goes first, then today's order (least left, starvation guard).  While a HIGHER rank
+    // waits (queued) or runs (reading), reads of lower ranks stop at their next piece (state kept, nothing read
+    // twice) and go on after its first token - never two such pauses in a row without progress: one piece at
+    // least every read_starve_s.  While a higher one waits, a running lower read's piece is sized by time
+    // (read_wait_chunk's rule) also when nobody decodes.  The only top-rank read takes up to 2 pieces in a row.
+    // The rule is on only while ranks differ: with all ranks equal the behaviour and the order of tokens stay
+    // exactly as today.  Off until measured.
+    bool rank_reads = false;
     size_t keep_freed = (size_t) 1 << 30;   // so much memory chats gave up is kept beside steps before they land for it (quiet_memory.hpp)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)
@@ -430,6 +439,11 @@ private:
     void finish(Row& r, const char* why);
     void fail(Row& r, const std::string& msg, bool drop_conv);
     int effective_rank(const Pending& p, Clock::time_point now) const;
+    // (PLAN-first-word-rank-145) the same rule for a row that runs (its wait from its admission) and the set
+    // the rule is on for: the queued requests (waiting) and the reading rows (running)
+    static int aged_rank(int rank, double wait_s, double age_step_s);
+    int row_rank(const Row& r, Clock::time_point now) const;
+    bool ranks_differ(Clock::time_point now) const;
     void find_state(Row& r);
     void keep_checkpoint(Row& r);
     bool emit(Row& r, int32_t tok, const sample::LogprobRow* lp = nullptr);   // true when the reply ended at this token

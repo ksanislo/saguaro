@@ -487,13 +487,19 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
     starved_part_ = 0;
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::reading && !r.cancel) read_order_.push_back(&r);
-    if (decoding() || m_.reads_yield()) {
+    // (PLAN-first-word-rank-145) the rank rule is on only while ranks differ (ranks_differ); with all ranks
+    // equal the sort key's rank part is 0 for every row and the order stays exactly as today
+    const bool ranked = ranks_differ(Clock::now());
+    if (decoding() || m_.reads_yield() || ranked) {
         const auto now = Clock::now();
         // (one under way that ends within a piece ends first: its answer would wait for all the starved)
         const auto key = [&](const Row* r) {
             const int64_t fed = (int64_t) r->rec->fed.size(), left = (int64_t) r->req.prompt.size() - fed;
             const bool s = starved(*r, now), ends = m_.reads_together() > 1 && fed > r->reused && left <= cfg_.read_turn / 4;
-            return std::tuple(ends ? 0 : s ? 1 : 2, s && !ends ? (int64_t) 0 : left, r->t_read);
+            // (PLAN-first-word-rank-145) the highest effective rank first, then today's order (least left,
+            // starvation guard); the aging's lift is at most 3, so an aged 2 never overtakes an 8
+            const int rk = ranked ? -row_rank(*r, now) : 0;
+            return std::tuple(rk, ends ? 0 : s ? 1 : 2, s && !ends ? (int64_t) 0 : left, r->t_read);
         };
         std::sort(read_order_.begin(), read_order_.end(), [&](const Row* a, const Row* b) { return key(a) < key(b); });
         // a starved read goes first with one piece, not a whole call (QFN's br_feed): two groups whose calls outlast the
@@ -508,6 +514,9 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
                 return r != *lone && goes_before(left(r), (*lone)->req.prompt.size());
             }))
             lone = read_order_.begin();
+        // (PLAN-first-word-rank-145) with the rank rule on, the lone path is the top rank's: a lower read does
+        // not answer first while a higher one waits for a read of its own
+        if (ranked && *lone != read_order_.front()) lone = read_order_.begin();
         const auto t = Clock::now();
         if (((*lone)->req.seq == lone_seq_ || (int64_t) left(*lone) > cfg_.read_alone_over) && !(*lone)->hold.sits_out(now_ms()) && read_one(**lone)) {
             model_ms += ms_between(t, Clock::now()), decode_due_ms_ = 0, worked = true;
@@ -703,10 +712,40 @@ void HostLoop::drain() {
 
 int HostLoop::effective_rank(const Pending& p, Clock::time_point now) const {
     // ARCH 7: min(9, base + 3, base + floor(wait / age_step_s)); rank 0 never ages (D-018)
-    if (p.req.rank <= 0) return 0;
-    const double wait = std::chrono::duration<double>(now - p.t).count();
-    const int lift = std::min(3, (int) (wait / std::max(1.0, cfg_.age_step_s)));
-    return std::min(9, p.req.rank + lift);
+    return aged_rank(p.req.rank, std::chrono::duration<double>(now - p.t).count(), cfg_.age_step_s);
+}
+
+// (PLAN-first-word-rank-145) ARCH 7's rule as one place: rank 0 never ages (D-018), the lift at most 3 - an
+// aged 2 reaches 5 and never overtakes an 8
+int HostLoop::aged_rank(int rank, double wait_s, double age_step_s) {
+    if (rank <= 0) return 0;
+    const int lift = std::min(3, (int) (wait_s / std::max(1.0, age_step_s)));
+    return std::min(9, rank + lift);
+}
+
+// (PLAN-first-word-rank-145) the request's effective rank where it runs: the same aging as effective_rank's,
+// its wait from the row's admission
+int HostLoop::row_rank(const Row& r, Clock::time_point now) const {
+    return aged_rank(r.req.rank, std::chrono::duration<double>(now - r.t_admit).count(), cfg_.age_step_s);
+}
+
+// (PLAN-first-word-rank-145) the rank rule is on only while the ranks of the requests that wait or read differ:
+// with all ranks equal the behaviour and the order of tokens stay exactly as today (the tests pin it).  The set:
+// the queued requests (waiting, CHOLLA's "queued") and the reading rows (running) - a decoding answer's read is
+// over, and an opening row has no read yet.
+bool HostLoop::ranks_differ(Clock::time_point now) const {
+    if (!cfg_.rank_reads) return false;
+    int first = -1;
+    const auto same = [&](int k) {
+        if (first < 0) first = k;
+        else if (k != first) return false;
+        return true;
+    };
+    for (const Pending& p : queue_)
+        if (!same(effective_rank(p, now))) return true;
+    for (const Row& o : rows_)
+        if (o.used && !o.cancel && o.phase == Phase::reading && !same(row_rank(o, now))) return true;
+    return false;
 }
 
 void HostLoop::admit() {

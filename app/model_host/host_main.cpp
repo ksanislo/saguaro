@@ -1405,6 +1405,17 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                              "4 s (at least 2048 tokens) for 20 s after the company left - a cancelled chat's rest does "
                              "not wait a whole chunk; a read that never had company keeps its whole chunk\n");
     }
+    // (PLAN-first-word-rank-145) the request's rank orders the reads too: of the waiting and running reads the
+    // highest effective rank goes first; while a higher rank waits or runs, lower reads stop at their next piece
+    // and go on after its first token (one piece at least every read_starve_s); a lower read's piece is sized by
+    // time while a higher one waits, also when nobody decodes.  On only while ranks differ - with all ranks
+    // equal the behaviour and the order of tokens stay exactly as before.  Off until measured on a card.
+    if (const char* v = std::getenv("SAGUARO_HOST_RANK_READS"); v && v[0] == '1') {
+        hc.rank_reads = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_RANK_READS is on: the reads go by the request's rank - a higher "
+                             "rank's read goes first and a lower rank's read pauses for it at its next piece "
+                             "(one piece at least every read_starve_s); on only while ranks differ\n");
+    }
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     // PLAN-session-cap-start-144: the folder's limit is checked once at the start, on the loop's first turn (after
     // es.ready below): files over --session-gib leave before the first request instead of at the next save.

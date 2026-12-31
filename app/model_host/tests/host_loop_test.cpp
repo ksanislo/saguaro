@@ -426,11 +426,12 @@ struct Rig {
     }
     void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0,
                 int lp_top = -1, int last_n = 0, float rep = 1.0f, float freq = 0.0f, float pres = 0.0f,
-                int64_t root_doc = -1, float top_p = 0.95f) {
+                int64_t root_doc = -1, float top_p = 0.95f, int rank = 5) {
         sched::Submit s;
         s.slot = slot;
         s.prompt = std::move(prompt);
         s.max_new = max_new;
+        s.rank = rank;   // (PLAN-first-word-rank-145) the wire's rank=<n> as the server parses it
         s.params.greedy = temp <= 0;
         s.params.temperature = (float) temp;
         s.params.seed = seed;
@@ -5072,6 +5073,42 @@ void slow_read_chat_bound_case(bool device) {
     toy::faults().read_hold_ms = 0;
 }
 
+// (PLAN-first-word-rank-145) The request's rank orders the READS too: of the waiting and running reads the
+// highest effective rank goes first, then today's order (least left, starvation guard).  Here the shorter read
+// (32 tokens - least left first today) against the higher rank's longer one (48): off, today's order reads the
+// shorter (admitted first, row 0) first; on, the rank-8 read's pieces go first.  The aging's lift is at most 3
+// (aged_rank), so an aged 2 reaches 5 and never overtakes an 8.
+void rank_read_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), reads by rank" : "host seat, reads by rank";
+    const auto first_of = [](const std::vector<int>& reads, int slot) {
+        return (int) (std::find(reads.begin(), reads.end(), slot) - reads.begin());
+    };
+    {   // the order: the higher rank's read goes first, the lower's after (its state kept - nothing read twice)
+        int after[2][2];   // [read slot][0: off, 1: on] -> its first read call AFTER the rank-8 one arrived
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1);
+            const auto pa = prompt_of(61, 32), pb = prompt_of(62, 48);
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 2);   // (rank 2, the shorter)
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[0].read.empty());
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);   // (rank 8, the longer)
+            const int at = (int) r->ev.reads.size();
+            r->run();
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+            const auto tail = std::vector<int>(r->ev.reads.begin() + at, r->ev.reads.end());
+            after[0][on] = first_of(tail, 0);
+            after[1][on] = first_of(tail, 1);
+        }
+        std::fprintf(stderr, "[rank-reads] after the rank-8 one arrived, the shorter read's first call at %d, the "
+                     "rank-8 read's at %d (off); %d and %d (on)\n", after[0][0], after[1][0], after[0][1], after[1][1]);
+        CHECK(after[0][0] < after[1][0]);   // (off: today's order - the shorter, admitted first, reads first)
+        CHECK(after[1][1] < after[0][1]);   // (on: the highest effective rank's read goes first)
+    }
+}
+
 int main() {
     sweep_stale_temp_dirs();
 #ifndef _WIN32
@@ -5120,6 +5157,8 @@ int main() {
     read_wait_cases(true);
     read_company_cases(false);
     read_company_cases(true);
+    rank_read_cases(false);
+    rank_read_cases(true);
     slow_read_chat_case(false);
     slow_read_chat_case(true);
     slow_read_chat_bound_case(false);
