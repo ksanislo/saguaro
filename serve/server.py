@@ -10127,6 +10127,17 @@ def make_handler(svc: Service):
                                      (s.had_to_wait or s.paused_for_priority)
                                      for s in list(svc.running) + list(svc.waiting))
 
+        def _request_started(self, stat):
+            """(wait-lines-145 step 3; request-facts-145 step 2's rule, CHOLLA-API "Errors"): this request's
+            "started" fact - True from the first prompt token read or the first answer token written (it has
+            committed to this host), False while nothing has been read or written (another host may take it).
+            The one place this branch computes it.  request-facts-145 (branch saguaro/q1-request-facts-145, not
+            merged here) has the same rule under the same name, read off the RequestStat the Service put on the
+            request's cancel (`_saguaro_stat`), a field this branch does not have yet; this takes the row itself,
+            found by cid in the Monitor's sets.  Same rule, same fields - when that branch merges, its method is
+            the one and this goes with it."""
+            return bool(stat.read_pos > 0 or stat.first_token is not None)
+
         def _wait_beats(self, req):
             """(wait-lines-145 steps 1-2, CHOLLA-API "Keep-alive while a streamed request waits or is paused"): the
             keep-alive comment writer of ONE streamed request - the three SSE APIs (chat completions, messages,
@@ -10173,7 +10184,7 @@ def make_handler(svc: Service):
                         last[0] = now
                         words = ("; paused for a higher-priority request" if s.paused_for_priority
                                  else "; waiting for the engine")
-                        started = s.read_pos > 0 or s.first_token is not None   # (step 3's rule: read or written)
+                        started = self._request_started(s)    # (step 3: the one place, request-facts-145's rule)
                         self.wfile.write((f": saguaro waiting started={'true' if started else 'false'}"
                                           f"{words}\n\n").encode())
                     return                                      # (the waiting line is this beat's keep-alive)
