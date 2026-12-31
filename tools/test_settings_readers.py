@@ -55,6 +55,10 @@ BLOCK_FUNCTIONS = {
 NOT_THE_BLOCK = {
     ("saguaro.py", f) for f in ("calibrate_config", "qfn_hardware_calibration", "speed_calibration", "write_config")
 } | {("serve/model_api.py", "show_entry"), ("serve/models.py", "listing"), ("serve/server.py", "_models"),
+     # (serve-key-rights-145's ?installed=1: do_GET reads each listing entry's "settings" - the page's view
+     #  (models.py's shown_settings, built from the config's args/env by _settings_of), not the config's
+     #  "settings" block, the same read listing above makes; it only reports context and images)
+     ("serve/server.py", "do_GET"),
      ("setup.py", "calibrate_config"), ("tools/calibrate_driver/profile.py", "_settings_of"),
      ("tools/calibrate_driver/profile.py", "_strata_gain")} | {
     ("engines/qfn/strata_control/presets.py", f) for f in ("create", "import_preset", "overlay")}
