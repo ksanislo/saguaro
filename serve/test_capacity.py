@@ -943,8 +943,9 @@ class InstalledList(Served):
 
 class LoadingInstalledList(unittest.TestCase):
     """The loading page answers ?installed=1 too (PLAN-serve-capacity-145): the same entries the running server
-    lists - the config being loaded first, under "loaded": true - so the gateway's list is steady across the
-    load, and a failed load leaves nothing loaded."""
+    lists - the config being loaded first - so the gateway's list is steady across the load.  While THIS page
+    answers no engine is loaded, so every entry is "loaded": false (PLAN-capacity-facts-145 step 4); a failed
+    load leaves its error on the entry."""
 
     def test_steady_while_the_engine_loads(self):
         with tempfile.TemporaryDirectory() as td:
@@ -966,12 +967,24 @@ class LoadingInstalledList(unittest.TestCase):
                     check_entry(e)
                 by_id = {m["id"]: m for m in out["data"]}
                 self.assertEqual(out["data"][0]["id"], "Target-9B")     # (the config being loaded first)
-                self.assertTrue(by_id["Target-9B"]["loaded"])           # (it is on its way)
+                self.assertFalse(by_id["Target-9B"]["loaded"])          # (the loading page answers: nothing loaded yet)
                 self.assertFalse(by_id["Other-8B"]["loaded"])
                 self.assertEqual(by_id["Target-9B"]["context_length"], 65536)
                 self.assertNotIn("context_length", by_id["Other-8B"])   # (N1: it names none - left out)
                 again = json.loads(urllib.request.urlopen(base + "/v1/models?installed=1", timeout=10).read())
                 self.assertEqual(again["data"], out["data"])            # (the 2 s cache: steady)
+                # (P125m: the other half of a model switch - the page answers in "switching"; still nothing loaded)
+                state_sw = LoadState("Target-9B", api_key="", port=0, config_path=str(d / "maya-target.json"),
+                                     switching=True)
+                httpd_sw = serve_loading(state_sw, port=0)
+                try:
+                    base_sw = f"http://127.0.0.1:{httpd_sw.server_address[1]}"
+                    sw = json.loads(urllib.request.urlopen(base_sw + "/v1/models?installed=1", timeout=10).read())
+                    self.assertFalse(any(m["loaded"] for m in sw["data"]))   # (switching: nothing loaded)
+                    self.assertEqual(sw["data"][0]["id"], "Target-9B")
+                finally:
+                    httpd_sw.shutdown()
+                    httpd_sw.server_close()
                 state.fail(RuntimeError("the engine would not start"))
                 failed = json.loads(urllib.request.urlopen(base + "/v1/models?installed=1", timeout=10).read())
                 self.assertFalse(any(m["loaded"] for m in failed["data"]))   # (a failed load: nothing loaded)

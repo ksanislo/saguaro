@@ -85,9 +85,9 @@ def installed_entries(rows, loaded_aliases=None, advised_seen=None, loaded_advis
     server remembers beside the remembered load times (a changed config of that model drops it) - for the loaded
     row the figure /capacity just computed (loaded_advised - the one source).  A model never loaded on this
     machine gets none (left out, never guessed from the config's rule).  "loaded" is the host's model with its
-    engine running - engine_alive False (the idle unload ended it, a load failed) leaves every entry loaded false
-    while the entries themselves stay steady, and the loading page says True (the config being loaded is on its
-    way).  "error" (the last load's failure, the one source /capacity's error comes from) rides on the host's
+    engine running - engine_alive False (the idle unload ended it, a load failed, or the loading page answers while
+    the engine is not there yet) leaves every entry loaded false while the entries themselves stay steady.
+    "error" (the last load's failure, the one source /capacity's error comes from) rides on the host's
     model's entry and is gone after the next good load.
     "abilities": the loaded model's own (the full dict /capacity just answered - the one source), the others what
     their config alone says (images).  The measured figures (load_s, read_tps, write_tps, bytes_per_token) ride on

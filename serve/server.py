@@ -12706,10 +12706,11 @@ class LoadState:
 
     def installed_listing(self) -> dict:
         """GET /v1/models?installed=1 while the engine is not there yet (PLAN-serve-capacity-145): the same
-        entries the running server lists - the config being loaded first, under "loaded": true, the others from
-        their configs - so the gateway's list is steady across the load, the switch and the idle unload and only
-        "loaded" differs.  Files only, cached 2 s while the load runs (the page and the gateway poll it; a failed
-        load is always re-read); a figure that is not known is left out, never guessed."""
+        entries the running server lists - the config being loaded first - so the gateway's list is steady across
+        the load, the switch and the idle unload.  While THIS page answers (loading, switching, failed) no engine
+        is loaded, so every entry is "loaded": false (PLAN-capacity-facts-145 step 4); only the entries' other
+        figures stay steady.  Files only, cached 2 s while the load runs (the page and the gateway poll it; a
+        failed load is always re-read); a figure that is not known is left out, never guessed."""
         now = time.time()
         hit = self._listing_cache
         if hit and self.status == "loading" and now - hit[0] < 2.0:
@@ -12717,7 +12718,7 @@ class LoadState:
         root = Path(self.config_path).parent if self.config_path else ROOT
         out = {"object": "list",
                "data": capacity.installed_entries(models.described(root, self.config_path),
-                                                  engine_alive=self.status != "failed",
+                                                  engine_alive=False,
                                                   error=self.error_answer())}
         self._listing_cache = (now, out)
         return out
@@ -12984,8 +12985,8 @@ def make_loading_handler(state: LoadState):
                 q_installed = parse_qs(urlsplit(self.path).query).get("installed", [""])[0].lower()
                 if q_installed in ("1", "true", "yes", "on"):
                     # (PLAN-serve-capacity-145: the same entries the running server lists - the config being
-                    #  loaded first, under "loaded": true - so the gateway's list is steady across the load,
-                    #  the switch and the idle unload and only "loaded" differs)
+                    #  loaded first - so the gateway's list is steady across the load, the switch and the idle
+                    #  unload; while this page answers no engine is loaded, so every entry is "loaded": false)
                     if self._authorized():
                         self._json(200, state.installed_listing())
                     return
