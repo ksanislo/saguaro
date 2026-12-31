@@ -26,8 +26,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import capacity, gpu_map, host_copies, models as M  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (CARD_IN_USE, ByteTokenizer, CardInUse, Conversation, LoadState, MockEngine,  # noqa: E402
-                          RequestStat, Service, serve, serve_loading, unmanaged_key_warnings)
+from serve.server import (BLOCKED_CARDS_HELD, BLOCKED_CARDS_IN_USE, BLOCKED_MESSAGES, CARD_IN_USE,  # noqa: E402
+                          ByteTokenizer, CardInUse, Conversation, LoadState, MockEngine, RequestStat, Service,
+                          serve, serve_loading, unmanaged_key_warnings)
 from serve.test_models import Served, glm_cfg  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -115,7 +116,7 @@ SLOTS_SCHEMA = {"total": int, "busy": int, "advised": int}
 CONTEXT_SCHEMA = {"per_chat": int, "advised": int, "total": int, "active": int, "kept": int}
 ERROR_SCHEMA = {"code": str, "message": str, "at": (int, float)}
 LOAD_SCHEMA = {"since": (int, float), "eta_s": (int, float), "share": (int, float)}
-BLOCKED_SCHEMA = {"reason": str, "since": (int, float)}
+BLOCKED_SCHEMA = {"reason": str, "message": str, "since": (int, float)}
 ABILITIES_SCHEMA = {"images": bool, "video": bool, "tools": bool, "thinking": str, "thinking_levels": list}
 ENTRY_SCHEMA = {"id": str, "object": str, "loaded": bool, "aliases": list, "context_length": int,
                 "context_advised": int, "slots": int, "images": bool, "quant": str, "abilities": dict,
@@ -471,7 +472,8 @@ class CapacityAnswer(unittest.TestCase):
         svc._poll_blocked()
         out = check_capacity(svc.capacity())
         self.assertEqual(out["state"], "failed")
-        self.assertEqual(out["blocked"]["reason"], CARD_IN_USE)
+        self.assertEqual(out["blocked"]["reason"], BLOCKED_CARDS_IN_USE)   # (the reason is a CODE)
+        self.assertEqual(out["blocked"]["message"], BLOCKED_MESSAGES[BLOCKED_CARDS_IN_USE])   # (one sentence, people)
         since = out["blocked"]["since"]
         self.assertIsInstance(since, float)
         svc._poll_blocked()                            # (still held: since stays the first notice's)
@@ -483,6 +485,41 @@ class CapacityAnswer(unittest.TestCase):
         svc._check_card_room = held
         svc._poll_blocked()
         self.assertNotIn("blocked", svc.capacity())
+
+    def test_blocked_while_a_hold_reserves_the_cards(self):
+        """PLAN-capacity-facts-145 step 2: cards_held - a reservation of the cards, the hold file the start
+        already obeys (tools/card_hold.py).  The watch looks for it BEFORE the card's free memory: a reserved card
+        refuses the load at once, and the card-room check never runs.  A real hold in a temporary folder - no GPU."""
+        import card_hold as CH
+        with tempfile.TemporaryDirectory() as td:
+            hold_dir = Path(td) / "cards.hold.d"
+            hold_dir.mkdir()
+            old_dir = os.environ.get(CH.DIR_ENV)
+            old_tok = os.environ.pop(CH.TOKEN_ENV, None)      # (not the holder: the server sees the hold)
+            os.environ[CH.DIR_ENV] = str(hold_dir)
+            room = []
+            try:
+                CH.take("the 1.4.5 gate", who="manager", cards="all", for_s=600, env={CH.DIR_ENV: str(hold_dir)})
+                svc = self.svc()
+                svc.engine.running = False                    # (nothing loaded: the watch looks)
+                svc.card_hold_cfg = {"gpu": [0]}              # (the config whose cards a hold is checked against)
+                svc._check_card_room = lambda: room.append(True)
+                svc._poll_blocked()
+                out = check_capacity(svc.capacity())
+                self.assertEqual(out["blocked"]["reason"], BLOCKED_CARDS_HELD)
+                self.assertEqual(out["blocked"]["message"], BLOCKED_MESSAGES[BLOCKED_CARDS_HELD])
+                self.assertEqual(room, [])                    # (the card-room check never ran while the hold covered)
+                CH.release(env={CH.DIR_ENV: str(hold_dir)})   # (the hold ends: the block lifts)
+                svc._poll_blocked()
+                self.assertNotIn("blocked", svc.capacity())
+                self.assertEqual(room, [True])                # (the card-room check runs once the hold is gone)
+            finally:
+                if old_dir is None:
+                    os.environ.pop(CH.DIR_ENV, None)
+                else:
+                    os.environ[CH.DIR_ENV] = old_dir
+                if old_tok is not None:
+                    os.environ[CH.TOKEN_ENV] = old_tok
 
     def test_the_watch_thread_looks_by_itself(self):
         svc = self.svc()
@@ -497,7 +534,7 @@ class CapacityAnswer(unittest.TestCase):
             while time.time() < end and svc._card_blocked is None:
                 time.sleep(0.02)
             self.assertIsNotNone(svc._card_blocked)     # (the thread noticed the block by itself, off the
-            self.assertEqual(svc._card_blocked["reason"], CARD_IN_USE)     #  request path)
+            self.assertEqual(svc._card_blocked["reason"], BLOCKED_CARDS_IN_USE)     #  request path)
         finally:
             svc._blocked_stop.set()
             svc._blocked_watch.join(timeout=5)

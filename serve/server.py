@@ -339,6 +339,15 @@ START_RETRY_S = max(0.0, float(os.environ.get("SAGUARO_START_RETRY_S", "30") or 
 # foreign process holds the card - the request WAITS (it is never refused: ERR-8's gpu_busy is gone) and the load
 # starts by itself when the memory frees.  No load is attempted while the foreign process holds it (the game wins).
 CARD_IN_USE = "card in use by another program"
+# PLAN-capacity-facts-145 step 2: /capacity's "blocked" carries a reason CODE (the contract's closed pair) and a
+# one-sentence message for people.  cards_in_use: a foreign program holds the cards' memory (MEM-9's CardInUse).
+# cards_held: the cards are RESERVED - a live hold file (tools/card_hold.py), the very one the start already obeys.
+BLOCKED_CARDS_IN_USE = "cards_in_use"
+BLOCKED_CARDS_HELD = "cards_held"
+BLOCKED_MESSAGES = {
+    BLOCKED_CARDS_IN_USE: "another program is using the cards; the model loads by itself when the memory frees",
+    BLOCKED_CARDS_HELD: "the cards are reserved for a while (a test); use another host, or try here again later",
+}
 # The engine's `--plan --json` - the memory plan's need, what a load requires, measured against the card's free
 # memory before any load (MEM-9).  A plan is a manifest read, so seconds bound it; a start that cannot get the
 # answer in that time measures nothing and starts as today.
@@ -6040,11 +6049,44 @@ class Service:
             self._poll_blocked()
             self._blocked_stop.wait(self.blocked_poll_s)
 
+    def _card_hold_why(self):
+        """The hold's refusal words when a live hold covers this server's cards - the hold file the start already
+        obeys (tools/card_hold.py, the same config and the same check `_card_hold_gate` runs); None when no hold
+        covers them or no config is known to check.  Never raises: a watch's reading that fails says nothing."""
+        cfg = self.card_hold_cfg
+        if cfg is None and self.config_path:
+            try:
+                cfg = models.read(Path(self.config_path))
+            except Exception:   # noqa: BLE001 - a config that will not read names no cards: no hold to see
+                cfg = None
+        if cfg is None:
+            return None
+        try:
+            # (the notes on the ignored holds are the start gate's to print - a poll every few seconds would
+            #  only repeat them; the watch itself says nothing but the block)
+            why, _notes = card_hold.check_start(card_hold.cards_of_config(cfg))
+            return why
+        except Exception:   # noqa: BLE001 - a hold reading that fails says nothing, never a block
+            return None
+
+    def _set_blocked(self, reason: str) -> None:
+        """/capacity's "blocked" for one cause: the reason CODE and its one-sentence message for people, with
+        "since" the FIRST notice's time (a poll that finds the same cause again leaves it standing; a cause that
+        changes keeps the first notice's "since" and takes the new reason).  The whole dict is swapped in one
+        step, never edited under a reader."""
+        prev = self._card_blocked
+        if prev is not None and prev.get("reason") == reason:
+            return
+        since = prev["since"] if prev else time.time()
+        self._card_blocked = {"reason": reason, "message": BLOCKED_MESSAGES[reason], "since": since}
+
     def _poll_blocked(self) -> None:
-        """One look of the watch: the engine running, or the card's memory back - the block lifts; a foreign
-        program still holds the cards while nothing is loaded - /capacity says blocked, since the FIRST notice
-        (the same CardInUse a waiting request's heartbeats carry, MEM-9 / D-038).  Never in a request's path:
-        this runs on the watch's own thread, every few seconds."""
+        """One look of the watch: the engine running, or the card's memory back - the block lifts; a reservation
+        of the cards (a live hold file, the one the start obeys) or a foreign program holding them while nothing
+        is loaded - /capacity says blocked, since the FIRST notice (the same CardInUse a waiting request's
+        heartbeats carry, MEM-9 / D-038).  The hold is looked for first: a reserved card refuses the start at
+        once, before the card's free memory is measured.  Never in a request's path: this runs on the watch's
+        own thread, every few seconds."""
         try:
             alive = not hasattr(self.engine, "alive") or self.engine.alive()
         except Exception:   # noqa: BLE001 - an engine that raises about being alive reads as ended
@@ -6052,12 +6094,14 @@ class Service:
         if alive:
             self._card_blocked = None
             return
+        if self._card_hold_why():
+            self._set_blocked(BLOCKED_CARDS_HELD)
+            return
         try:
             self._check_card_room()
             self._card_blocked = None
         except CardInUse:
-            if self._card_blocked is None:
-                self._card_blocked = {"reason": CARD_IN_USE, "since": time.time()}
+            self._set_blocked(BLOCKED_CARDS_IN_USE)
         except Exception:   # noqa: BLE001 - a reading that fails says nothing, never a block
             pass
 
