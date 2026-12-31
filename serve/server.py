@@ -517,6 +517,84 @@ def ask_plan_cards(cmd, env=None, cwd=None):
     return out or None
 
 
+def start_plan_query(kind: str, cfg: dict, config_path):
+    """The plan question THIS start's engine would answer - (cmd, env, cwd), or None when there is no plan to ask
+    (a mock, a config the command names nothing for the plan to read).  The one question the start's card wait
+    (wait_cards_room) asks and the reload's card check asks (Service._ask_plan_cards), in the shape each engine is
+    spawned with: the model host plans from its own command line (host_args is the whole question - it has no
+    --settings-file), the QFN (batch) engine reads the run config's "settings" block (--settings-file <config>),
+    and a line engine reads whatever config its args carry.  None is today's start: nothing to measure against."""
+    if not cfg or kind == "mock":
+        return None
+    if kind == "host":
+        return model_host.host_args(cfg) + ["--plan", "--json"], child_env(cfg), None
+    if kind == "batch":
+        from serve import qfn_engine as QE            # (serve/qfn_engine.py: the QFN driver's own child_env)
+        if not config_path:
+            return None
+        exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+        return [str(exe), "--plan", "--settings-file", str(config_path), "--json"], QE.child_env(cfg), cfg.get("cwd")
+    if kind == "line":
+        args = [str(x) for x in (cfg.get("args") or [])]
+        settings = None
+        for i, x in enumerate(args[:-1]):
+            if x == "--settings-file":
+                settings = args[i + 1]
+                break
+        if settings is None:
+            return None                  # (the engine's --plan needs a config: exit 2 without it - today's start)
+        return [str(cfg["exe"]), "--plan", "--settings-file", str(settings), "--json"], child_env(cfg), cfg.get("cwd")
+    return None
+
+
+def wait_cards_room(kind: str, cfg: dict, config_path, telemetry=None) -> None:
+    """PLAN start-waits-for-cards-145 (mangonel 12-30): the start's card wait - the ONE card check (card_room_short,
+    what every load path asks, via ask_plan_cards for the question) with a wait around it, for the load that happens
+    before any engine exists: a first start, a model switch's start (the engine before must have left the cards
+    before this one plans), a reload's start.  The server that ran before this one may still be giving its cards'
+    memory back when this one plans: the plan fits the cards' TOTAL and not what is free now, and a foreign process
+    holds the memory - so wait and look again (every CARD_WAIT_STEP_S, up to CARD_WAIT_S), saying ONCE who holds how
+    much, and go on when the memory frees.  A plan that would not fit empty cards is NOT waited for (the engine's
+    own line speaks, as today); without a plan question or a card reading there is nothing to measure against
+    (today's start).  When the time runs out the card is still held: CardInUse, the holder named - the load fails
+    with the holder in its words, and from a request's load the next start may try again after START_RETRY_S (F2),
+    never a dead end.  `telemetry`: the card readings (a test's stand-in; a Telemetry of the config's cards when
+    None - start=False, read on each look)."""
+    asked = start_plan_query(kind, cfg, config_path)
+    if not asked:
+        return
+    cmd, env, cwd = asked
+    cards = ask_plan_cards(cmd, env=env, cwd=cwd)
+    if not cards:
+        return                              # (no plan to measure against: today's start)
+    if telemetry is None:
+        from serve.telemetry import Telemetry
+        cards_cfg = gpu_list(cfg)
+        telemetry = Telemetry(start=False, gpu_index=(cards_cfg or [0])[0], gpu_indices=cards_cfg,
+                              amd=cfg.get("backend") == "hip", intel=cfg.get("backend") == "intel")
+    t0 = time.monotonic()
+    said = False
+    while True:
+        now = telemetry.sample()
+        free = cards_free_mib(now)
+        if not free:
+            return                          # (the reading cannot say: today's start)
+        short = card_room_short(cards, free, env, plan_card_index)
+        if short is None:
+            return                          # (room for the load, or a card that can never hold it: go on)
+        idx, card_free, must = short
+        if not said:
+            said = True
+            bound = f", at most {CARD_WAIT_S:g} s" if CARD_WAIT_S else ""
+            print(f"[saguaro] the cards are still being emptied: card {idx} has {card_free} MiB free and this load "
+                  f"needs {must} MiB of it{card_holder_words(now, idx)} - the load waits for the memory to come "
+                  f"back, looking every {CARD_WAIT_STEP_S:g} s{bound}", flush=True)
+        if CARD_WAIT_S and time.monotonic() - t0 >= CARD_WAIT_S:
+            raise CardInUse(f"card {idx} has {card_free} MiB free and the load needs {must} MiB of it"
+                            f"{card_holder_words(now, idx)}: {CARD_IN_USE}")
+        time.sleep(CARD_WAIT_STEP_S)
+
+
 def text_file_limit(context: int) -> int:
     """The largest text file the chat page attaches (#635): the context holds at most this many bytes of text (about 4
     bytes a token), at least the 512 KB the page always took and at most 16 MB.  The page sends the file as text, so
@@ -13653,6 +13731,12 @@ def main() -> int:
                     from None                               #  the load with a bare "No module named ..."
             tok = ST.Tokenizer.from_dir(tpath)              # with the pack's own pre-tokenizer (GLM: glm4, #27)
         hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+        # PLAN start-waits-for-cards-145 (mangonel 12-30): the cards may still be being emptied by the program that
+        # ran before this start (the server before, a switch's): the ONE card check with a wait around it, before any
+        # engine is spawned - so a plan that fits the cards' total but not what is free now waits for the memory to
+        # come back instead of planning into a held card and failing for good.  A plan that would not fit empty cards
+        # is not waited for (the engine's own line speaks); no plan question or reading is today's start.
+        wait_cards_room(kind, cfg, a.config)
         vcfg = None                                         # (the normalized vision config the line branch's vision_plan produces; None for batch/mock)
         if kind == "line":
             vision = None
