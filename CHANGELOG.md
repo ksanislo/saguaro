@@ -23,6 +23,15 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 - **Tool calls: values have the type the tool asks for.** Models that write Python's `False`, `None` or `{'a': 1}` in a tool
   call (Qwen4 does) came through as text, so a program could take "False" for true. Booleans, null, numbers, lists and
   objects are now converted by the tool's own schema, streamed or not; text stays exactly as written.
+- **`--quant` finds our own files, and the setup never downloads without being told to.** A name of one of the family's
+  own quants - in any case (`UD-Q4_K_XL`), or as `publisher:<name>` where our pins are that maker's - now takes the
+  family's own path: the pinned revision, never the catalog's newer upload of the same name (on 12-30 that mismatch
+  started a 115 GB download of unsloth's newer Qwen3.8-Flash-Next upload and would have ended without a config). A
+  catalog-only download asks first: the size, the folder and the free space are in the question, `--yes` answers no
+  and `--download-model` answers yes, and a no ends the setup with the command that would download it. A
+  `--gguf-dir` / `--model-dir` folder is no longer ignored: its files are used in place when they are the ones, else
+  the setup refuses naming what is missing. And a file the setup cannot write a config for yet says so before the
+  download question, not after.
 
 ### Saguaro 1.4.4 (2026-12-30)
 
