@@ -166,3 +166,11 @@ def nvml_pids(pid: int | None, listed: set) -> set:
         return {pid} | {c.pid for c in psutil.Process(pid).children(recursive=True)}
     except Exception:  # noqa: BLE001 - no psutil, or the process has just ended: the pid alone
         return {pid}
+
+
+def engine_pids(engine, listed: set) -> set:
+    """nvml_pids of the engine's process - or of every copy's (serve/host_copies.py: one process a card group)."""
+    procs = getattr(engine, "procs", None)
+    if not isinstance(procs, list):
+        procs = [getattr(engine, "proc", None)]
+    return set().union(*(nvml_pids(getattr(p, "pid", None), listed) for p in procs)) if procs else set()

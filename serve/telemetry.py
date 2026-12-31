@@ -482,11 +482,20 @@ def amd_device_dir(index, sysfs=None):
     when there is no such card (or no amdgpu).  HIP orders the cards as the KFD topology lists its GPU nodes (the
     CPU nodes skipped) - the same order setup's amd_gpus() and HIP_VISIBLE_DEVICES use - and KFD links each node to
     its render node by drm_render_minor, which is the bridge between the two numberings."""
+    gpus = [props for _, props in _amd_gpu_nodes(sysfs)]
+    if not 0 <= index < len(gpus) or not gpus[index].get("drm_render_minor"):
+        return None
+    dev = os.path.join(sysfs or SYSFS, "class", "drm", "renderD" + gpus[index]["drm_render_minor"].strip(), "device")
+    return dev if os.path.isdir(dev) else None
+
+
+def _amd_gpu_nodes(sysfs=None):
+    """The KFD topology's GPU nodes in HIP's order: [(node folder, its properties)]; [] without amdgpu."""
     base = os.path.join(sysfs or SYSFS, "class", "kfd", "kfd", "topology", "nodes")
     try:
         nodes = sorted((n for n in os.listdir(base) if n.isdigit()), key=int)
     except OSError:
-        return None
+        return []
     gpus = []
     for n in nodes:
         try:
@@ -494,13 +503,32 @@ def amd_device_dir(index, sysfs=None):
                 props = dict(line.strip().partition(" ")[::2] for line in f if line.strip())
             if int(props.get("gfx_target_version") or 0) == 0 or int(props.get("simd_count") or 0) == 0:
                 continue
-            gpus.append(props)
+            gpus.append((os.path.join(base, n), props))
         except (OSError, ValueError):
             continue
-    if not 0 <= index < len(gpus) or not gpus[index].get("drm_render_minor"):
+    return gpus
+
+
+def amd_held_by(index, pids, sysfs=None):
+    """Bytes the processes `pids` hold on the AMD GPU that HIP numbers `index`, as KFD counts them
+    (kfd/proc/<pid>/vram_<gpu_id>); None when KFD lists none of them there or cannot be read."""
+    gpus = _amd_gpu_nodes(sysfs)
+    if not 0 <= index < len(gpus):
         return None
-    dev = os.path.join(sysfs or SYSFS, "class", "drm", "renderD" + gpus[index]["drm_render_minor"].strip(), "device")
-    return dev if os.path.isdir(dev) else None
+    try:
+        with open(os.path.join(gpus[index][0], "gpu_id"), encoding="utf-8") as f:
+            gid = f.read().strip()
+    except OSError:
+        return None
+    held = []
+    for pid in pids:
+        try:
+            with open(os.path.join(sysfs or SYSFS, "class", "kfd", "kfd", "proc", str(pid), "vram_" + gid),
+                      encoding="utf-8") as f:
+                held.append(int(f.read()))
+        except (OSError, ValueError):
+            continue
+    return sum(held) if held else None
 
 
 def _amd_tool(name):

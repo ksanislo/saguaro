@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import capacity, gpu_map, host_copies, models as M  # noqa: E402
+from serve import capacity, gpu_map, host_copies, models as M, telemetry  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (BLOCKED_CARDS_HELD, BLOCKED_CARDS_IN_USE, BLOCKED_MESSAGES, CARD_IN_USE,  # noqa: E402
                           ByteTokenizer, CardInUse, Conversation, LoadState, MockEngine, RequestStat, Service,
@@ -643,8 +643,40 @@ class CapacityAnswer(unittest.TestCase):
         self.assertEqual((card["name"], card["vram_total"], card["vram_used"]), ("Tesla T4", 16 << 30, 8 << 30))
         self.assertEqual(card["vram_other"], 3 << 30)                   # (8 GiB used - the engine's 5 GiB)
         self.assertNotIn("vram_other", hw["cards"][1])                  # (our own share not known: left out)
+        svc.engine.procs = [SimpleNamespace(pid=4321), SimpleNamespace(pid=9999)]   # (a copy a card group)
+        self.assertEqual(svc.capacity()["hardware"]["cards"][0]["vram_other"], 1 << 30)
         svc.telemetry.now["sampled_at"] = time.time() - 20              # (stale: the sampler died)
         self.assertNotIn("hardware", check_capacity(svc.capacity()))
+
+    def test_vram_other_on_an_amd_card_and_while_unloaded(self):
+        """vram_other where NVML lists nothing: KFD's own count of what our engine holds, by the card's GPU id; and
+        with the model unloaded everything used is other programs' - once the reading is from after the unload."""
+        with tempfile.TemporaryDirectory() as d:
+            kfd = Path(d) / "class" / "kfd" / "kfd"
+            for n, (gid, ver) in enumerate(((0, 0), (45211, 120001), (6642, 100306))):   # (node 0: the CPU)
+                node = kfd / "topology" / "nodes" / str(n)
+                node.mkdir(parents=True)
+                (node / "gpu_id").write_text(f"{gid}\n")
+                (node / "properties").write_text(f"simd_count {2 if ver else 0}\ngfx_target_version {ver}\n")
+            (kfd / "proc" / "4321").mkdir(parents=True)
+            (kfd / "proc" / "4321" / "vram_45211").write_text(f"{13 << 30}\n")
+            self.assertEqual(telemetry.amd_held_by(0, {4321, 77}, d), 13 << 30)
+            self.assertIsNone(telemetry.amd_held_by(0, {77}, d))         # (none of ours listed: not known)
+            self.assertIsNone(telemetry.amd_held_by(1, {4321}, d))       # (no figure for that card)
+            self.assertIsNone(telemetry.amd_held_by(5, {4321}, d))
+            svc = self.svc()
+            svc.backend = "hip"
+            svc.engine.proc = SimpleNamespace(pid=4321)
+            svc.telemetry = SimpleNamespace(now={"sampled_at": time.time(), "vram": [
+                {"index": 0, "name": "RX 9070 XT", "used": 14 << 30, "total": 16 << 30, "procs": None}]})
+            with mock.patch.object(telemetry, "SYSFS", d):
+                self.assertEqual(svc.capacity()["hardware"]["cards"][0]["vram_other"], 1 << 30)
+            svc.engine.alive = lambda: False
+            svc.unloaded, svc.unloaded_at = True, time.time() - 30
+            svc.telemetry.now["vram"][0]["used"] = 6 << 30
+            self.assertEqual(check_capacity(svc.capacity())["hardware"]["cards"][0]["vram_other"], 6 << 30)
+            svc.unloaded_at = time.time()                                # (the reading may still hold our model)
+            self.assertNotIn("vram_other", svc.capacity()["hardware"]["cards"][0])
 
     def test_display_figures_only_when_known(self):
         """The entry's display-only figures - size_bytes, params, params_active, family - last in order, and a

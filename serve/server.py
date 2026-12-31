@@ -6753,8 +6753,10 @@ class Service:
         - a background reading, never one this request's path takes - and never older than 10 s (a stale reading
         says nothing: the field is left out).  "vram_other": what other programs hold on the card - the card's
         used bytes minus this server's own engine's and picture encoder's, as NVML's own process list tells them
-        (gpu_map.held_by); left out where our own share is not known (NVML lists no processes - an AMD card's, a
-        pid namespace the server does not share).  A figure that is not known is left out, never guessed."""
+        (gpu_map.held_by) or, on an AMD card, as KFD counts them (telemetry.amd_held_by); left out where our own
+        share is not known (a pid namespace the server does not share).  With the model unloaded nothing here is
+        ours: all that is used is other programs'.  A figure that is not known is left out, never guessed."""
+        from serve import telemetry   # (its KFD count of an AMD card's processes)
         tele = getattr(self, "telemetry", None)
         now = getattr(tele, "now", None) or {}
         at = now.get("sampled_at")
@@ -6766,8 +6768,12 @@ class Service:
             listed = {pid for c in cards if isinstance(c, dict) for pid in (c.get("procs") or {})}
             v = self.vision
             vproc = getattr(v, "proc", None) if v is not None else None
-            mine = nvml_pids(getattr(getattr(self.engine, "proc", None), "pid", None), listed) \
+            mine = gpu_map.engine_pids(self.engine, listed) \
                 | nvml_pids(getattr(vproc, "pid", None), listed)
+            # (unloaded, and the reading is from after the engine's end: its memory is no longer in "used")
+            gone = bool(self.unloaded) and self.capacity_state()[0] == "unloaded" \
+                and at > (getattr(self, "unloaded_at", None) or 0) + 2.0 \
+                and (vproc is None or vproc.poll() is not None)
             cl = []
             for c in cards:
                 if not isinstance(c, dict):
@@ -6780,10 +6786,16 @@ class Service:
                 if c.get("name"):
                     card["name"] = str(c["name"])
                 procs = c.get("procs") if isinstance(c.get("procs"), dict) else None
-                if procs:
+                if gone:
+                    ours = 0
+                elif procs:
                     ours = gpu_map.held_by(procs, mine)
-                    if ours is not None:
-                        card["vram_other"] = max(0, int(used) - int(ours))
+                elif getattr(self, "backend", None) == "hip" and isinstance(c.get("index"), int):
+                    ours = telemetry.amd_held_by(c["index"], mine)
+                else:
+                    ours = None
+                if ours is not None:
+                    card["vram_other"] = max(0, int(used) - int(ours))
                 cl.append(card)                  # (total and used are known: the card is worth saying)
             if cl:
                 out["cards"] = cl
@@ -15455,6 +15467,7 @@ def main() -> int:
             host_kw = dict(died=EngineDied, overflow=ContextOverflow, turn_token=turn[0] if len(turn) == 1 else None,
                            root_token=next((e[0] for s_ in ("<|im_start|>", "<|start|>", "[INST]")
                                             for e in [tok.encode(s_, parse_special=True)] if len(e) == 1), None))
+            t0 = time.time()
             if cfg.get("copies"):                       # (one engine a card group: serve/host_copies.py)
                 engine = host_copies.HostCopies(cfg, stop_ids, gpus=gpu_list(cfg), env_of=child_env, expired=WaitExpired,
                                                 here=host_copies.cards_here(cfg, gpu_list(cfg)), **host_kw)
@@ -15464,6 +15477,7 @@ def main() -> int:
                                                     **host_kw)
                 if cfg.get("session_dir"):              # (chats a start with "copies" saved)
                     host_copies.adopt_strays(cfg["session_dir"], [(None, engine)])
+            engine.load_s = round(time.time() - t0, 1)
             print(f"[saguaro] model host: {engine.family} ({engine.info.get('model')}), "
                   f"{engine.multi} rows, context {engine.max_context}, drafts {engine.info.get('draft')}", flush=True)
         elif kind == "batch":

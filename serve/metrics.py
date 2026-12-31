@@ -689,10 +689,9 @@ class MetricsTracker:
         report = getattr(self.service.engine, "vram", None)
         if not report:
             return None
-        proc = getattr(self.service.engine, "proc", None)
         v = self.service.vision
         vproc = getattr(v, "proc", None) if v is not None else None
         lent = v is not None and getattr(v, "lend", None) is not None and (vproc is not None or getattr(v, "owed", False))
         listed = {pid for c in cards or [] for pid in c.get("procs") or {}}
-        return gpu_map.view(report, cards, gpu_map.nvml_pids(proc.pid if proc is not None else None, listed),
+        return gpu_map.view(report, cards, gpu_map.engine_pids(self.service.engine, listed),
                             gpu_map.nvml_pids(vproc.pid if vproc is not None else None, listed), lent, now=time.monotonic())

@@ -87,6 +87,7 @@ def unload(svc, idle_for: float | None = None) -> str:
             if getattr(proc, "pid", None) is not None:
                 wait_gpu_release(proc.pid)
         svc.unloaded = True
+        svc.unloaded_at = time.time()
         print(f"[saguaro] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
               "RAM tier given back); the next request loads it again", flush=True)
         return "unloaded"
