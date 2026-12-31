@@ -563,11 +563,18 @@ EXC_TEXT = [
     # strata::ModelFamily) and no maya::core:: twin exists: a strata->maya pass would name namespaces that are
     # not declared anywhere and break the build.  The exception list, not a reword - the way every entry above
     # does it.  Kept, reported by --check.  One-line reason per entry
-    ("models/qfn/", re.compile(r"strata::|STRATA_(?:VERSION|APR|ROUTE_WIN)\b")),   # the whole folder: the engine's own halves (moved word for word), its state, the host's side of it, their tests
+    ("models/qfn/", re.compile(r"strata::|strata_kernels|STRATA_(?:VERSION|APR|ROUTE_WIN)\b")),   # the whole folder: the engine's own halves (moved word for word), its state, the host's side of it, their tests; strata_kernels is the engine's real target (engines/qfn/CMakeLists.txt:1027), which the two moved PLE TUs name where they came from
     ("models/nemochonk/moe/moe_cpu_lane.cpp", re.compile(r"strata::|strata_kernels_cpu")),   # QFN's own CPU rows, called by their real names
     ("models/nemochonk/CMakeLists.txt", re.compile(r"strata_kernels_cpu|strata=strata_nemochonk")),   # (the QFN library those rows come from)
     ("CMakeLists.txt", re.compile(r"so strata_core's")),   # (QFN's library, in the relief fence test's comment)
     ("runtime/experts/src/host_mem.cpp", re.compile(r"strata::platform")),   # the engine's NUMA and page calls
+    # 145 step 5: the shared strata::platform the QFN engine declares and the whole runtime calls by its real name.
+    # maya::platform has no commit_range / discard_range / reserve_range / release_range and no numa_node_of_pci /
+    # numa_node_count, so a strata->maya pass here would name functions declared nowhere and break the build - the
+    # exception list, not a reword, the way every entry above does it.  Kept, reported by --check
+    ("include/saguaro/core/address_range.hpp", re.compile(r"strata::platform")),   # the shared range calls (reserve/commit/discard/release): engines/qfn's layer.cpp and the runtime's part_memory_device.cpp / host_mem.cpp all call them
+    ("runtime/mem/src/part_memory_device.cpp", re.compile(r"strata::platform")),   # (the shared range calls above - address_range.hpp's - the engine's pages)
+    ("src/mm3/mm3_model.cu", re.compile(r"strata::platform")),   # the engine's NUMA and page calls
     ("tools/qfn_host_move_proof.py", re.compile(r"strata::")),           # quotes the engine's lines the proof compares
 ]
 # (the header folders' own rename, rename_folders.py: an exception for a header holds at its new place too)
