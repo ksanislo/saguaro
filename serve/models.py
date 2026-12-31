@@ -1251,6 +1251,26 @@ def described(root: Path, running: str | None) -> list:
     return [describe(p, running) for p in config_paths(root)]
 
 
+def static_facts(cfg: dict) -> dict:
+    """What the config says with nothing loaded (PLAN-serve-capacity-145's "static" facts - GET /capacity and
+    ?installed=1 answer from it while the engine is not there yet): the chats at once, the context the config
+    ITSELF names (None when it names none - never the page's default 32768, the review's N1), and whether it
+    reads pictures.  Files only: no engine, no driver question."""
+    out = {}
+    try:
+        sett = settings_of(cfg)
+        n = sett.get("parallel")
+        if n:
+            out["slots"] = max(1, int(n))
+        out["images"] = bool(sett.get("images"))
+    except Exception:  # noqa: BLE001 - a config the page's settings cannot read says neither figure
+        pass
+    ctx = CV.context_of(cfg)          # (the config's own context: None when it names none)
+    if ctx:
+        out["per_chat"] = int(ctx)
+    return out
+
+
 def listing(root: Path, running: str | None) -> dict:
     models = described(root, running)
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")

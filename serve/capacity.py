@@ -1,0 +1,154 @@
+"""serve/capacity.py - the pure halves of GET /capacity and of GET /v1/models?installed=1
+(PLAN-serve-capacity-145; the contract is ref/CHOLLA-API.md, and where its prose differs from the plan the
+contract wins): the shapes and the rules as functions - no engine, no files, no locks - so the server and the
+tests read one implementation.  A value that is not known is LEFT OUT, never guessed; times are Unix seconds,
+durations seconds, sizes bytes; no chat text, no paths, no keys.
+
+CPU only, no engine, no GPU.  python -m unittest serve.test_capacity runs the tests.
+"""
+from __future__ import annotations
+
+import json
+import re
+import statistics
+
+FORMAT = 1        # 1 = the first: a field changing meaning or going away lifts it; new fields may come at any time
+
+# ------------------------------------------------------------------ the numbers
+
+
+def median(values):
+    """The median of a list of numbers, None when there is none (nothing measured yet: the field is left out).
+    Booleans are not numbers here (True is not 1 for a measurement)."""
+    vals = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return statistics.median(vals) if vals else None
+
+
+def valid_int(v, lo=1):
+    """v as a usable positive int, None when it is not one (a bad "advise" type is left out, never guessed)."""
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v if v >= lo else None
+
+
+# ------------------------------------------------------------------ the owner's advice
+
+
+def advise_facts(slots_total, per_chat, total, advise, backed=None) -> dict:
+    """{"slots": n, "context": n} - what slots.advised and context.advised say (PLAN-serve-capacity-145).
+
+    slots.advised: the owner's "advise": {"slots": n} when it is a usable number, else the real slot count -
+    never above the real values.  context.advised: the largest context one chat gets when slots.advised chats
+    have it at once - min(per_chat, total / advised slots) - with the owner's "advise": {"context": n} applied
+    on top (never above per_chat), and lowered to what the host can back when it cannot back the set context
+    (`backed`: the fraction of the set context the host can back, _context_unbacked's room over need; None:
+    not known, no lowering).  A figure that is not known is left out of the dict."""
+    adv = advise if isinstance(advise, dict) else {}
+    slots = valid_int(adv.get("slots"))
+    if slots is None:
+        slots = slots_total
+    if slots and slots_total:
+        slots = min(slots, slots_total)                 # (never above the real places - clamped BEFORE the share)
+    ctx = valid_int(adv.get("context"))
+    if slots and per_chat and total:
+        share = max(1, int(total // slots))
+        ctx = share if ctx is None else min(ctx, share)
+        if ctx and backed is not None and backed < 1:
+            ctx = min(ctx, max(0, int(per_chat * backed)))   # (the host cannot back more than this)
+    if ctx and per_chat:
+        ctx = min(ctx, per_chat)
+    out = {}
+    if slots and slots_total:
+        out["slots"] = slots
+    if ctx:
+        out["context"] = ctx
+    return out
+
+
+# ------------------------------------------------------------------ bytes_per_token's numerator
+
+
+_PICTURE_TYPES = ("image", "image_url", "input_image", "video", "input_video", "audio", "input_audio")
+
+
+def wire_prompt_bytes(messages, tools):
+    """The UTF-8 bytes of a request's messages and tools as sent, pictures not counted (the contract's
+    bytes_per_token).  A content part that carries a picture, a video or an audio clip is dropped - its base64
+    is not text and the contract says pictures are not counted - everything else stands as it came.  None when
+    there is nothing to count or the blob will not serialise."""
+    def kept(content):
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return [p for p in content
+                    if not (isinstance(p, dict) and str(p.get("type") or "").lower() in _PICTURE_TYPES)]
+        return content
+    msgs = [({**m, "content": kept(m.get("content"))} if isinstance(m, dict) else m) for m in messages or ()]
+    if not msgs and not tools:
+        return None
+    try:
+        blob = json.dumps({"messages": msgs, "tools": tools or None}, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return None
+    return len(blob.encode("utf-8"))
+
+
+# ------------------------------------------------------------------ params, from the name only
+
+
+_TOTAL_PARAMS = re.compile(r"\d+(?:\.\d+)?B\b", re.IGNORECASE)
+_ACTIVE_PARAMS = re.compile(r"A(\d+(?:\.\d+)?)B\b", re.IGNORECASE)
+
+
+def params_of(name) -> tuple:
+    """("35B", "3B") from a model's name ("Qwen4-35B-A3B-UD-Q4_K_XL"): the total parameters and, on a MoE's,
+    the active ones as the model card writes them (the "A" of "A3B" dropped - the contract's "3B").
+    (None, None) when the name says neither - never guessed from the family, the file size or the config."""
+    s = str(name or "")
+    m, a = _TOTAL_PARAMS.search(s), _ACTIVE_PARAMS.search(s)
+    return (m.group(0) if m else None, f"{a.group(1)}B" if a else None)
+
+
+# ------------------------------------------------------------------ abilities, from the template's own rules
+
+
+def abilities_of(template, images: bool, video: bool) -> dict:
+    """What the LOADED model can do (the contract's "abilities"), from the chat template's own rules:
+    images - the config says (never guessed); video - the vision encoder the /v1/models listing shows;
+    tools - every template this server renders tools for and parses calls from, so every model has them;
+    thinking - "always" when the template forces it, "switchable" when it has a think block to switch,
+    "none" when it has neither; thinking_levels - the words this template really tells apart, lowest first,
+    as reasoning_effort sends them, only where there are named ones.  Unknown = left out, never guessed.
+
+    (The least a request can ask for, as PLAN-serve-capacity-145 allows until job small-limit-answer-145's
+    own function is merged; REPORT-serve-capacity-145.md says so.)"""
+    out = {"images": bool(images), "video": bool(video), "tools": True}
+    forced = bool(getattr(template, "forced_thinking", False))
+    think = forced or "<think" in str(getattr(template, "source", "") or "")
+    out["thinking"] = "always" if forced else "switchable" if think else "none"
+    levels = _thinking_levels(template)
+    if levels:
+        out["thinking_levels"] = levels
+    return out
+
+
+def _thinking_levels(template):
+    """The words a request may send as reasoning_effort that this template really tells apart, lowest first -
+    /health's thinking_levels is Hy4's alone; the Qwen templates' own effort words join it here.  None when
+    the template has no named levels of its own."""
+    if getattr(template, "hy4", False):
+        return list(template.thinking_levels() or []) or None      # (["none", "high"])
+    if getattr(template, "qwen4", False):
+        return ["low", "high", "xhigh"]                            # (QWEN4_EFFORT's values, lowest first)
+    if getattr(template, "forced_thinking", False):
+        return ["low", "medium", "xhigh"]                          # (a Qwen3.x template's QWEN_EFFORT values)
+    return None
+
+
+def static_abilities(images) -> dict:
+    """What a config alone says of a model's abilities (the installed list's other entries): images only -
+    the rest needs the loaded model's own template, and a value that is not known is left out."""
+    out = {}
+    if images is not None:
+        out["images"] = bool(images)
+    return out

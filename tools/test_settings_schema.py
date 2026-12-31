@@ -62,7 +62,7 @@ SEED_KEYS = {"memory_mode", "oom_priority", "ram_cap_mib", "vram_cap_mib",
 # descriptors' fields - are reasoned in config/settings.toml's header and REPORT-p6-settings-complete;
 # the gaps the CFG-7 completeness scan found - mcp, mtp, user_args, vram_elastic - and the exclusions
 # they reasoned are in PLAN-p6-cfg7-completeness's REPORT and tools/test_cfg7_completeness.py).
-COMPLETE_KEYS = {"aliases", "allow", "api_key", "attn_p40", "backend", "cors_origins", "dirty_cap_mb",
+COMPLETE_KEYS = {"advise", "aliases", "allow", "api_key", "attn_p40", "backend", "cors_origins", "dirty_cap_mb",
                  "drafter", "drafting",
                  "exit_on_fail", "fit_max_tokens", "full_context_conversations", "gdn_p40", "gpus", "hc_p40",
                  "host", "idle_unload_s", "ignore_machine_profile", "layer_split", "live_prices",
@@ -80,6 +80,7 @@ COMPLETE_KEYS = {"aliases", "allow", "api_key", "attn_p40", "backend", "cors_ori
                  "turn_log", "user_args", "vision", "vram_cap_mib", "vram_elastic", "vram_reserve_mib"}
 
 EXPECTED_DEFAULTS = {
+    "advise": {},
     "aliases": [],
     "allow": [],
     "api_key": "",
