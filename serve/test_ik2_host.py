@@ -85,6 +85,43 @@ class Ik2Host(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.convert(one, ARGS[:2] + ["--tp", "2"])
 
+    def test_tp_two_over_many_cards_becomes_copies(self):
+        # (inkling-copies-145 step 2: --tp 2 over 2n cards is n copies, each a tensor-parallel pair, the way
+        #  Glimmer's copies run; the two old configs - one card, one pair, no --tp - keep their shapes)
+        from serve import host_copies
+        with tempfile.TemporaryDirectory() as d:
+            cfg = toy_host(d)
+            cfg["gpu"] = [0, 1, 2, 3]
+            four = ARGS[:1] + ARGS[1:2] + ["--gpus", "4", "--tp", "2", "--chunk", "8192", "--threads", "8"]
+            out = self.convert(cfg, four)
+            self.assertEqual(out["copies"], [[0, 1], [2, 3]])
+            self.assertEqual((out["layout"], out["devices"]), ("tp2", [0, 1, 2, 3]))
+            self.assertTrue(any("copies" in n for n in out["host_notes"]))
+            # (each copy is a pair: copy_configs gives every copy its own two cards, numbered from 0, and the
+            #  mmproj/vision keys ride into both copies - pictures in every copy)
+            copies = host_copies.copy_configs(out, [0, 1, 2, 3], here={0, 1, 2, 3})
+            self.assertEqual([c["gpu"] for c in copies], [[0, 1], [2, 3]])
+            self.assertEqual([c["devices"] for c in copies], [[0, 1], [0, 1]])
+            self.assertEqual([c["copy_count"] for c in copies], [2, 2])
+            # (six cards: three copies)
+            out6 = self.convert({**cfg, "gpu": [0, 1, 2, 3, 4, 5]},
+                                ARGS[:1] + ARGS[1:2] + ["--gpus", "6", "--tp", "2"])
+            self.assertEqual(out6["copies"], [[0, 1], [2, 3], [4, 5]])
+            # (an odd count leaves a card over, named; --kv-streaming on stays refused for the copies too - a
+            #  pair's window is one card's)
+            with self.assertRaisesRegex(ValueError, "odd count"):
+                self.convert(cfg, ARGS[:1] + ARGS[1:2] + ["--gpus", "5", "--tp", "2"])
+            with self.assertRaisesRegex(ValueError, "one card"):
+                self.convert(cfg, four + ["--kv-streaming", "on"])
+            # (the old shapes are untouched: --gpus 3 without --tp still refuses, --gpus 2 stays one pair with no
+            #  "copies" key, one card stays one card)
+            with self.assertRaisesRegex(ValueError, "one or two cards"):
+                self.convert(cfg, ARGS[:1] + ARGS[1:2] + ["--gpus", "3"])
+            out2 = self.convert({**cfg, "gpu": [0, 1]}, ARGS[:1] + ARGS[1:2] + ["--gpus", "2"])
+            self.assertNotIn("copies", out2)
+            self.assertEqual(out2["layout"], "tp2")
+            self.assertNotIn("copies", self.convert(cfg, ARGS))
+
     def test_drafting_goes_as_the_host_asks_it(self):
         # (ik2-joined item 4: the host does drafting, so --drafting / --draft are translated, not refused; the
         #  old program's default for this model - --drafting off - stays the default: no keys, no --draft flag)

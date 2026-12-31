@@ -210,7 +210,15 @@ def to_host(cfg: dict, args: list) -> dict:
     if tp is not None and tp != 2:
         raise ValueError(f"--tp {tp}: the model host runs a pair as tensor parallel over two cards, and one card alone")
     n = gpus if gpus is not None else len(qfn_host.cards(cfg))
-    if n > 2:
+    if tp == 2 and n >= 4 and n % 2 == 0:
+        # (inkling-copies-145 step 2: --tp 2 over 2n cards is n pairs, the way Glimmer's copies run - serve/
+        #  host_copies.py starts one engine per group, each a tensor-parallel pair (tp2).  The two old configs
+        #  (one card, one pair, no --tp) keep their shapes: below two pairs and without --tp, nothing changes.)
+        out["copies"] = [[2 * k, 2 * k + 1] for k in range(n // 2)]
+    elif tp == 2 and n > 2:
+        raise ValueError(f"--tp 2 with {n} cards: the model host runs a pair as tensor parallel and the cards pair "
+                         f"up - an odd count leaves a card over")
+    elif n > 2:
         raise ValueError(f"--gpus {n}: the model host runs Inkling 2 on one or two cards")
     if tp == 1 and n == 2:
         raise ValueError("--tp 1 with two cards: the model host runs a pair as tensor parallel only")
@@ -219,8 +227,9 @@ def to_host(cfg: dict, args: list) -> dict:
     # (ik2-kvstream-144 unit 5: --kv-streaming is translated, not refused - the host slides its own K/V window
     # (HOST_WAY's note; the family's kv_global is Tier::both, the engine reads the host rows through its staging
     # pair).  The window is one card's: the engine refuses --tp with --kv-streaming on (src/ik2/ik2_main.cu:12486)
-    # and the hosted load refuses a window with a pair (ik2_host.hpp's load), so a pair runs without it.  More
-    # than one socket pair (mangonel's four cards) never streams in lockstep: the card count above refuses it.)
+    # and the hosted load refuses a window with a pair (ik2_host.hpp's load), so a pair runs without it - and so
+    # does every copy (inkling-copies-145: the copies are separate engines, they never stream in lockstep, and a
+    # pair's window is inkling-pair-window-145's, not this job's).)
     if opts.get("--kv-streaming") == "on" and (tp == 2 or n == 2):
         raise ValueError("--kv-streaming on is one card's: the model host's K/V window is one card's, and a pair "
                          "runs tensor parallel (the engine refuses --tp with --kv-streaming on); start with "
@@ -256,6 +265,9 @@ def to_host(cfg: dict, args: list) -> dict:
     if gpus == 2 or tp == 2:
         out["layout"] = "tp2"
         notes.append("--gpus 2 / --tp 2: the host runs a pair as tensor parallel (tp2), not the old engine's split")
+    if out.get("copies"):
+        notes.append(f"--tp 2 with {n} cards: the host runs {len(out['copies'])} copies, each a tensor-parallel pair "
+                     "(tp2), the way Glimmer's copies run (serve/host_copies.py)")
     # (ik2-joined item 4: drafting - the host does it, so it is translated, not refused.  The engine's --drafting
     # on/auto turns on the drafter and the prompt lookup; --draft alone names a drafter's GGUF and means drafting
     # on, and --drafting off clears the path (ik2_main.cu's load: drafting = draft_path.empty() ? off : on, then
