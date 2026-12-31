@@ -81,12 +81,16 @@ def unload(svc, idle_for: float | None = None) -> str:
         # QUIT (close: with SAGUARO_GLM_SLOT_KEEP the engine first writes the conversation it holds), then the GPU has
         # its memory back.  (StrataEngine.stop is the request's STOP, not the engine's end.)
         svc.stop_why = "the model was unloaded"
-        svc.engine.close()
+        svc.unloaded = True        # (before the end: a dead engine is "unloaded" from its first moment, never a crash)
+        try:
+            svc.engine.close()
+        except BaseException:
+            svc.unloaded = False
+            raise
         svc.engine.ended = True
         for proc in getattr(svc.engine, "procs", None) or [getattr(svc.engine, "proc", None)]:
             if getattr(proc, "pid", None) is not None:
                 wait_gpu_release(proc.pid)
-        svc.unloaded = True
         svc.unloaded_at = time.time()
         print(f"[saguaro] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
               "RAM tier given back); the next request loads it again", flush=True)

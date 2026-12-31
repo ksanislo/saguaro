@@ -678,6 +678,23 @@ class CapacityAnswer(unittest.TestCase):
             svc.unloaded_at = time.time()                                # (the reading may still hold our model)
             self.assertNotIn("vram_other", svc.capacity()["hardware"]["cards"][0])
 
+    def test_an_unload_is_never_a_crash(self):
+        """/capacity while the engine ends for an unload: ready, then unloaded - no "failed" and no error between."""
+        svc, up, seen = self.svc(), [True], []
+        svc.engine.alive = lambda: up[0]
+        svc.engine.restart = lambda *a: None
+
+        def close():
+            seen.append(svc.capacity()["state"])
+            up[0] = False
+            seen.append(svc.capacity()["state"])
+        svc.engine.close = close
+        self.assertEqual(svc.unload(), "unloaded")
+        self.assertEqual((seen, svc.last_error), (["ready", "unloaded"], None))
+        up[0], svc.engine.close = True, mock.Mock(side_effect=OSError("no"))
+        self.assertRaises(OSError, svc.unload)
+        self.assertFalse(svc.unloaded)                                   # (it did not end: not unloaded)
+
     def test_display_figures_only_when_known(self):
         """The entry's display-only figures - size_bytes, params, params_active, family - last in order, and a
         value that is not known is left out, never guessed."""
