@@ -65,7 +65,9 @@ def scratch_dir() -> Path:
 
 # -------------------------------------------------------------------------------------------- 1. the closed set
 # the SPEC's ERR-* table (ref/SPEC-saguaro.md): kind -> (saguaro_code, OpenAI type, OpenAI code, status,
-# Retry-After).  ERR-8 is absent - gpu_busy is gone (D-038: such a request waits, never refused).
+# Retry-After).  ERR-8 is absent - gpu_busy is gone (D-038: such a request waits, never refused).  ERR-14
+# (engine_crashed) is this repo's addition (PLAN-serve-key-rights-145 part 4): the crash before any output
+# left ERR-7 for a code of its own - the SPEC's table has no row for it (the file is not in this worktree).
 TABLE = {
     "context_length_exceeded": ("ERR-1", "invalid_request_error", "context_length_exceeded", 400, None),
     "invalid_request": ("ERR-2", "invalid_request_error", None, 400, None),
@@ -80,13 +82,14 @@ TABLE = {
     "storage_error": ("ERR-11", "server_error", "storage_error", 500, None),
     "config_invalid": ("ERR-12", "server_error", "config_invalid", None, None),
     "cancelled": ("ERR-13", "server_error", "cancelled", None, None),
+    "engine_crashed": ("ERR-14", "server_error", "engine_crashed", 503, 5),
 }
 
 
 class ClosedSet(unittest.TestCase):
     def test_the_set_is_exactly_the_spec_table(self):
         self.assertEqual(set(E.KINDS), set(TABLE))
-        self.assertEqual(len(E.KINDS), 13)
+        self.assertEqual(len(E.KINDS), 14)
         for name, (code, type_, openai_code, status, retry) in TABLE.items():
             k = E.KINDS[name]
             self.assertEqual((k.saguaro_code, k.type, k.code, k.status, k.retry_after),

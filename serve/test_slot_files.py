@@ -167,6 +167,8 @@ class SlotFiles(unittest.TestCase):
         s, b = self.post("0", "save")
         self.assertEqual(s, 503)
         self.assertIn("restarts", b["error"]["message"])
+        self.assertEqual((b["error"]["code"], b["error"]["saguaro_code"]),
+                         ("engine_crashed", "ERR-14"))   # (PLAN-serve-key-rights-145 part 4: a crash has a code of its own)
 
     def test_a_closed_engine_is_503_not_400(self):
         """An idle unload or /models/unload ended the engine while the server serves (close(): proc = None): a save

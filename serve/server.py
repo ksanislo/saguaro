@@ -9740,7 +9740,7 @@ def make_handler(svc: Service):
             """The one way this handler answers an error (PLAN-p5-errors-envelope): serve/errors.py's envelope for
             the closed set's kind, the kind's HTTP status - or the site's own where the kind's would not do (the
             413 body limit, the 415 content type, the 501 disabled feature, the engine's SERR categories) - and the
-            kind's Retry-After when it carries one (ERR-7)."""
+            kind's Retry-After when it carries one (ERR-7, ERR-14)."""
             k = errors.kind_of(kind)
             self._json(status if status is not None else errors.status_of(k),
                        errors.envelope(k, message, **extra),
@@ -10321,7 +10321,7 @@ def make_handler(svc: Service):
                 if self.answer_started:
                     line(errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it"))
                 else:
-                    self._err(errors.MODEL_LOADING, f"{e}; the next request restarts it")
+                    self._err(errors.ENGINE_CRASHED, f"{e}; the next request restarts it")
             finally:
                 if ka == 0:                                      # keep_alive 0: out of memory as soon as it is idle
                     threading.Thread(target=svc.unload, daemon=True).start()
@@ -11069,7 +11069,7 @@ def make_handler(svc: Service):
                     #  for here there is no next request)
                     self._shutdown_503(str(e))
                 else:
-                    self._fail(errors.MODEL_LOADING, f"{e}; the next request restarts it")
+                    self._fail(errors.ENGINE_CRASHED, f"{e}; the next request restarts it")
             except WaitExpired as e:
                 # (ERR-10 / SCHED-11: the client's own deadline ran out while it waited - a 503 that says
                 #  wait_expired and that the client may retry; nothing failed.  Mid-stream on a route without an
@@ -11166,7 +11166,7 @@ def make_handler(svc: Service):
                 body = errors.envelope(k, e, published=True) if e.published else errors.envelope(k, e)
                 out = (e.status, body)
             except (QE.EngineDied, EngineDied) as e:
-                out = (503, errors.envelope(errors.MODEL_LOADING, f"{e}; the next request restarts it"))
+                out = (503, errors.envelope(errors.ENGINE_CRASHED, f"{e}; the next request restarts it"))
             except ValueError as e:
                 out = (400, errors.from_exception(e))
             finally:

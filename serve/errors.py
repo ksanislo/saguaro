@@ -8,7 +8,7 @@ returns.  ERR-12 (config_invalid) and ERR-13 (cancel) are in the set but are not
 load (the Models page and the log show it), the second is the client's own disconnect.
 
 One envelope: every error the server answers with is this shape - OpenAI-compatible (error.message, error.type,
-error.code where the kind has one) plus the stable `saguaro_code` (ERR-1 .. ERR-13) that names the kind for a
+error.code where the kind has one) plus the stable `saguaro_code` (ERR-1 .. ERR-14) that names the kind for a
 client, a log line or a test that wants the server's own word and not a vendor's:
 
     {"error": {"message": "...", "type": "invalid_request_error",
@@ -33,11 +33,11 @@ from dataclasses import dataclass
 class Kind:
     """One kind of the closed set: its stable code, its OpenAI-compatible fields, its HTTP status."""
     name: str                    # the set's own name (the key of KINDS)
-    saguaro_code: str            # "ERR-1" .. "ERR-13" - stable, the client's handle on the kind
+    saguaro_code: str            # "ERR-1" .. "ERR-14" - stable, the client's handle on the kind
     type: str                    # the OpenAI-compatible error.type
     code: str | None             # the OpenAI-compatible error.code (None: the envelope carries no code)
     status: int | None           # the HTTP status (None: the kind is not a request answer)
-    retry_after: int | None      # the Retry-After the kind's answers carry (ERR-7), in seconds
+    retry_after: int | None      # the Retry-After the kind's answers carry (ERR-7, ERR-14), in seconds
     request_time: bool           # whether the server may answer a request with it
 
 
@@ -59,7 +59,8 @@ NOT_FOUND = Kind("not_found", "ERR-5", "invalid_request_error", None, 404, None,
 CONFLICT = Kind("conflict", "ERR-6", "invalid_request_error", None, 409, None, True)
 # ERR-7: the engine is not answerable right now - starting, switching, restarting, stopped (the next request starts
 # it), the server shutting down, the store busy - a 503 the client may retry; Retry-After says when to.  After
-# LIFE-16's limit the cause is `device_reset_needed` (the message carries it; the kind stays ERR-7).
+# LIFE-16's limit the cause is `device_reset_needed` (the message carries it; the kind stays ERR-7).  An engine
+# that CRASHED before any output went out is ERR-14 (engine_crashed): the same 503, its own code.
 MODEL_LOADING = Kind("model_loading", "ERR-7", "server_error", "model_loading", 503, 5, True)
 # ERR-8 (gpu_busy) is REMOVED (D-038, Ken 12-15): such a request waits with heartbeats (MEM-9), never refused.
 # ERR-9: the engine died after the output started - the stream's error event, or an error after the headers went.
@@ -76,10 +77,15 @@ STORAGE_ERROR = Kind("storage_error", "ERR-11", "server_error", "storage_error",
 CONFIG_INVALID = Kind("config_invalid", "ERR-12", "server_error", "config_invalid", None, None, False)
 # ERR-13: the client disconnected - the server ends the answer, it does not answer.  Not a response.
 CANCELLED = Kind("cancelled", "ERR-13", "server_error", "cancelled", None, None, False)
+# ERR-14: the engine crashed - it died between or during requests, before any output went out (PLAN-serve-key-
+# rights-145 part 4): the crash answers carried ERR-7, the same 503 with the same message and Retry-After; now the
+# crash has a code of its own, so a client can tell a crash from a load.  A death mid-stream stays ERR-9
+# (engine_fault); an engine stopped on purpose (idle unload, /models/unload) stays ERR-7.
+ENGINE_CRASHED = Kind("engine_crashed", "ERR-14", "server_error", "engine_crashed", 503, 5, True)
 
 KINDS = {k.name: k for k in (CONTEXT_LENGTH_EXCEEDED, INVALID_REQUEST, AUTHENTICATION, PERMISSION, NOT_FOUND,
                              CONFLICT, MODEL_LOADING, ENGINE_FAULT, WAIT_EXPIRED, STORAGE_FULL, STORAGE_ERROR,
-                             CONFIG_INVALID, CANCELLED)}
+                             CONFIG_INVALID, CANCELLED, ENGINE_CRASHED)}
 
 # the OpenAI-compatible codes that name a kind (from_exception reads an exception's .code with them)
 _BY_CODE = {k.code: k for k in KINDS.values() if k.code}
@@ -118,7 +124,7 @@ def status_of(kind, default_status: int | None = None) -> int:
 
 
 def retry_after_of(kind) -> int | None:
-    """The kind's Retry-After (ERR-7's), in seconds, or None."""
+    """The kind's Retry-After (ERR-7's, ERR-14's), in seconds, or None."""
     return kind_of(kind).retry_after
 
 
