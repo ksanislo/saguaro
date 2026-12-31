@@ -20,6 +20,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `SAGUARO_PIPED_MTP_MAX=4` are now what one card does by itself: 3 to 17 % faster with 4 or more chats answering at once
   (RX 9070 XT, Tesla P40), prose 4 to 15 %, the same with 1 or 2. The quality check passed on both cards. A value you set yourself
   still wins, and models split over several cards keep what they had.
+- **Tool calls: values have the type the tool asks for.** Models that write Python's `False`, `None` or `{'a': 1}` in a tool
+  call (Qwen4 does) came through as text, so a program could take "False" for true. Booleans, null, numbers, lists and
+  objects are now converted by the tool's own schema, streamed or not; text stays exactly as written.
 
 ### Saguaro 1.4.4 (2026-12-30)
 

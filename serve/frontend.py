@@ -16,6 +16,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import ast
 import json
 import copy
 import functools
@@ -1067,15 +1068,63 @@ ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
 _TOOL_PROTOCOL_MARKUP = re.compile(r"</?(?:arg_key|arg_value|tool_call|function|parameter)\b", re.IGNORECASE)
 
 
-def _arg_value(value: str, declared) -> object:
-    """A parameter's text as the client gets it: as written when the schema says string, else JSON-decoded when it
-    parses (numbers, booleans, objects, arrays), else as written."""
-    if declared == "string":
-        return value
+def _types(prop) -> set:
+    """The JSON types a parameter's schema admits: its "type" and its anyOf / oneOf branches' (Optional[bool] is
+    anyOf boolean, null); empty when it names none."""
+    out = set()
+    for p in [prop] + [b for k in ("anyOf", "oneOf") for b in ((prop.get(k) if isinstance(prop, dict) else None) or [])]:
+        t = p.get("type") if isinstance(p, dict) else None
+        out.update([t] if isinstance(t, str) else [x for x in t if isinstance(x, str)] if isinstance(t, list) else [])
+    return out
+
+
+def _is_type(v, types: set) -> bool:
+    if v is None:
+        return "null" in types
+    if isinstance(v, bool):
+        return "boolean" in types
+    if isinstance(v, (int, float)):
+        return "number" in types or ("integer" in types and float(v).is_integer())
+    return {str: "string", list: "array", dict: "object"}.get(type(v)) in types
+
+
+def _python_value(text: str, types: set):
+    """What a model wrote as Python where the schema asks for JSON (False, None, {'a': 1}): (True, the value) when it
+    is of a type the schema admits, else (False, None)."""
+    t = text.strip()
+    if "boolean" in types and t.lower() in ("true", "false"):
+        return True, t.lower() == "true"
+    if "null" in types and t in ("None", "null"):
+        return True, None
+    if t[:1] in ("[", "{", "(") and types & {"array", "object"} and len(t) <= 200_000:
+        try:
+            v = json.loads(json.dumps(ast.literal_eval(t), allow_nan=False))   # (a tuple is an array; a set is neither)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            return False, None
+        return _is_type(v, types), v
+    return False, None
+
+
+def arg_value(text: str, prop) -> object:
+    """A parameter's text as the client gets it, by its schema: a string as written, anything else as the JSON value it
+    is, also when the model wrote it as Python (`False` for a boolean is false, never the text "False", which a client
+    would take for true).  A text that is no value of a type the schema admits stays as it was read before."""
+    types = _types(prop)
+    if types == {"string"}:
+        return text
     try:
-        return json.loads(value)
-    except ValueError:
-        return value
+        v = json.loads(text)
+    except (ValueError, RecursionError):
+        ok, v = _python_value(text, types)
+        return v if ok else text
+    if not types or _is_type(v, types):
+        return v
+    if "string" in types:                # (`123` for a string or null is the text)
+        return text
+    if isinstance(v, str):               # (a boolean in quotes)
+        inner = arg_value(v, prop)
+        return inner if _is_type(inner, types) else v
+    return v
 
 
 def call_name(body: str) -> str:
@@ -1209,13 +1258,7 @@ def repair_arguments(args, schema=None, notes=None):
             for k, v in inner.items():
                 declared = declared_type(props.get(k))
                 if isinstance(v, str) and declared is not None and not _declares(declared, "string"):
-                    # (this tree reads a non-string parameter's text as JSON when it parses - parse_tool_call's own
-                    # reading; Strata's coerce_value also reads Python-form numbers and damaged JSON, #5493's
-                    # machinery, not ported: a text the schema does not settle as JSON stays as written)
-                    try:
-                        v = json.loads(v)
-                    except ValueError:
-                        pass
+                    v = arg_value(v, props.get(k))
                 out[k] = v
             if notes is not None:
                 notes.append("an `arguments` object was read as the call's own parameters")
@@ -1311,7 +1354,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
             end = rest.find(ARG_VAL_END)
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + len(ARG_VAL_END):] if end >= 0 else ""
-            args[key] = _arg_value(value, (props.get(key) or {}).get("type"))
+            args[key] = arg_value(value, props.get(key))
         return ToolCall(name=name, arguments=repair_arguments(args, schema, notes))
     if ">" not in body:
         raise MalformedToolCall(body)
@@ -1332,14 +1375,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = (props.get(pname) or {}).get("type")
-        if declared == "string":
-            args[pname] = value
-        else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+        args[pname] = arg_value(value, props.get(pname))
     return ToolCall(name=name, arguments=repair_arguments(args, schema, notes))
 
 
@@ -2437,10 +2473,7 @@ class OutputParser:
                         value = value[1:]
                     if value.endswith("\n"):
                         value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
+                v = arg_value(value, self.sprops.get(self.sraw_pname))
                 if self.sheld_name is not None:
                     args(self._repaired_args(v))       # #6315: the name(s) and value the schema settles
                 elif isinstance(v, list) and v and any(not isinstance(x, str) for x in v) \
