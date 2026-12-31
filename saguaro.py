@@ -9602,7 +9602,9 @@ def run_server(cmd, env=None, wait_s: float = STOP_WAIT_S) -> int:
     deadline = None
     while True:
         try:
-            return p.wait(timeout=0.5)
+            rc = p.wait(timeout=0.5)
+            # (a stop that comes while the server ends for a model switch or an update: the stop wins, no new start)
+            return 0 if deadline is not None and rc in (UPDATE_EXIT, RESTART_EXIT) else rc
         except subprocess.TimeoutExpired:
             if deadline is not None and time.monotonic() > deadline:
                 say(f"  (the server did not end within {wait_s:.0f} s of the stop: ended)")

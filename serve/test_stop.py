@@ -391,6 +391,23 @@ sys.exit(maya.run_server({cmd!r}, wait_s=60))
 """
 
 
+@unittest.skipIf(WIN, "POSIX signals")
+class StopDuringASwitch(unittest.TestCase):
+    """A stop that comes while the server ends for a model switch: saguaro.py ends, it does not start the new model."""
+
+    def run_it(self, stop: bool) -> int:
+        server = [sys.executable, "-c", "import sys, time; print('up', flush=True); time.sleep(1.5); sys.exit(76)"]
+        p = Proc([sys.executable, "-c", DRIVER.format(root=str(ROOT), cmd=server)], stdin=subprocess.DEVNULL)
+        self.addCleanup(p.close)
+        self.assertTrue(p.until("up"))
+        if stop:
+            p.p.send_signal(signal.SIGTERM)
+        return p.p.wait(timeout=30)
+
+    def test_the_stop_wins(self):
+        self.assertEqual((self.run_it(True), self.run_it(False)), (0, 76))
+
+
 @unittest.skipIf(psutil is None, "psutil is not installed")
 class MayaStops(unittest.TestCase):
     """maya.run_server as saguaro.py runs it: a stop of saguaro.py alone - SIGTERM, SIGHUP, even SIGKILL / Task Manager -
