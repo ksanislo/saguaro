@@ -8244,6 +8244,19 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         for ext in ("sh", "bat"):
             (ROOT / f"run-{legacy.stem}.{ext}").unlink(missing_ok=True)
         ok(f"{legacy.name} (this quant's config before) is now {cfg_path.name}")
+    # (model-names-quant-145 items 1-2: a config's model_name is the model's name on disk with its quant - the
+    #  GGUF's name without the shard suffix and .gguf; an EXL3 folder holds no GGUF: the model's name with the
+    #  quant's own, the folder's own when it is one of the user's; a config before keeps its own - a client may
+    #  use it)
+    kept_name = read_json(cfg_path).get("model_name")
+    if kept_name:
+        cfg["model_name"] = kept_name
+    elif gguf is not None and str(gguf).lower().endswith(".gguf"):
+        cfg["model_name"] = gguf_stem(gguf.name)
+    elif quant.lower().startswith("glm"):
+        cfg["model_name"] = quant
+    else:
+        cfg["model_name"] = f"{Q.MODEL['glm']}-{quant}"
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     if vision:                                       # (the config before's encoder settings survive a setup again -
         cfg["vision"] = vision_entry(a, read_json(cfg_path), vision, pc)
@@ -9895,6 +9908,32 @@ def hand_made_model_said(cfg: dict) -> str:
     return f"{name or '?'} ({quant or '?'}){where}"
 
 
+GGUF_SHARD_SUFFIX = re.compile(r"-\d{5}-of-\d{5}$")
+NOT_THE_MODEL = ("mtp-", "mmproj-", "dspark-", "drafter-", "dflash-")   # (the pack's own files beside the model's)
+
+
+def gguf_stem(file_name) -> str:
+    """The model's name on disk with its quant (model-names-quant-145 item 1 - what a NEW config's model_name is):
+    the file's name without the shard suffix and ".gguf" (or ".strata"):
+    "Ling-3.2-air-Maya-L-IQ3_S-00001-of-00002.gguf" gives "Ling-3.2-air-Maya-L-IQ3_S",
+    "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf" gives
+    "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL".  Two quants of one model then sit beside each other in one Saguaro
+    and a router tells them apart (item 2: a config before keeps its model_name - a client may use it)."""
+    s = str(file_name).replace("\\", "/").rsplit("/", 1)[-1]
+    return GGUF_SHARD_SUFFIX.sub("", re.sub(r"(?i)\.(gguf|strata)$", "", s))
+
+
+def model_gguf_stem(d: Path) -> str | None:
+    """The model's name on disk with its quant from the model's folder: the first model GGUF's stem (gguf_stem).
+    The pack's own files beside it (mtp-, mmproj-, dspark-, drafter-, dflash-) are not the model.  None when the
+    folder holds no GGUF (an EXL3 pack reads safetensors): the caller names the quant itself."""
+    try:
+        ggufs = [p for p in sorted(d.glob("*.gguf")) if not p.name.lower().startswith(NOT_THE_MODEL)]
+    except OSError:
+        return None
+    return gguf_stem(ggufs[0].name) if ggufs else None
+
+
 def gguf_bytes(d: Path) -> int:
     """The *.gguf bytes in `d` and its subfolders (symlinked folders not followed)."""
     total = 0
@@ -10911,8 +10950,9 @@ def _set_up(a, prev: dict) -> Path | None:
     dflash = drafter_step(models) if draft == "dflash2" else None
     pack = metal_tokenizer_step(a, d, shards, quant) if metal else pack_step(a, d, shards, llama, quant)       # 6
     vision = vision_step(a, pc, meta, llama, d, quant, models, shards)  # 7
-    cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash, shards[0] if metal else None,
-                            rb)   # 8
+    cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash,
+                            shards[0] if shards else None, rb)   # 8   (the first file whatever the kind: its name
+                                                                 #    says the quant in the config - write_config)
     if dflash is not None and metal:                   # (the speed calibration is CUDA's: on a Mac the choice is yours)
         ok("DFlash2 drafts on this Mac, not measured against the MTP block (both are exact): "
            f"{ME} --setup --draft mtp goes back")
@@ -12167,23 +12207,45 @@ def ds4_parallel(a, pc: dict, prev_args: list, quant: str, model: str = DS4) -> 
     return ds4_parallel_default(pc, quant, model)
 
 
+def ds4_config_path(quant: str, model: str = DS4, hip: bool = False, d: Path | None = None) -> Path:
+    """The config's file (model-names-quant-145 item 4: two quants of one model must not overwrite each other's
+    config).  The file an install already has is its own while its installer records this quant and model - the
+    saguaro-ds4.json / maya-ds4.json of a setup before is adopted, its name kept - and a new config is named after
+    the quant, as Inkling's per-file configs are (ik2_config_path): the model's files' name with its quant,
+    .../DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf giving saguaro-ds4-1017-ud-iq2_xxs.json (an EXL3
+    folder holds no GGUF: the quant's own key, saguaro-ds4-1017-exl3.json)."""
+    suffix = "-hip" if hip else ""
+    base = CN.locate(ROOT, f"ds4{suffix}")
+    old = read_json(base) if base.is_file() else {}
+    inst = old.get("installer") or {}
+    if inst.get("ds4_quant", "exl3") == quant and inst.get("quant", DS4) == model:
+        return base
+    stem = model_gguf_stem(d) if d is not None else None
+    rest = re.sub(r"[^a-z0-9_.]+", "-",
+                  re.sub(rf"^{re.escape(model.lower())}-?", "", (stem or quant).lower())).strip("-.")
+    return CN.locate(ROOT, f"ds4-{model.rsplit('-', 1)[-1]}-{rest or re.sub(r'[^a-z0-9_.]+', '-', quant).strip('-.')}")
+
+
 def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
                      quant: str = "exl3", vision: bool | None = None, model: str | None = None) -> Path:
-    """saguaro-ds4.json and run-saguaro-ds4.sh (an install from before 1.2.2: maya-ds4.json, found either way).  A
-    setup again keeps what the config before says that this one does not
+    """saguaro-ds4.json and run-saguaro-ds4.sh (an install from before 1.2.2: maya-ds4.json, found either way;
+    model-names-quant-145 item 4: a new quant's config a file of its own, ds4_config_path, so two quants do not
+    overwrite each other's).  A setup again keeps what the config before says that this one does not
     ask: the engine settings below, the thinking level and sampling, where the server listens and its key.  vision:
     whether the engine runs the vision tower (default: the EXL3 quant's own; a GGUF's when its pack has one).  model:
     DS4 or DS4_1214 (default: ds4_model_for's - --model's, else the config before's)."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
-    cfg_path = CN.locate(ROOT, "maya-ds4-hip" if hip else "maya-ds4")
-    old = read_json(cfg_path)
+    base = CN.locate(ROOT, "maya-ds4-hip" if hip else "maya-ds4")
+    before = read_json(base)                       # (the config the install has: model resolution reads its identity)
     # DeepSeek-V4.1-Flash-1214: the config carries 1214's identity - its own model_name (the API's id) and
     # installer.quant (the model the ds4_dir / calibration readers tell apart from 1017's); a bare re-run (no --model)
     # reads it from the config before, so it cannot overwrite a 1214 install's identity with 1017's
     if model is None:
-        model = ds4_model_for(a, old)
+        model = ds4_model_for(a, before)
+    cfg_path = ds4_config_path(quant, model, hip, d)   # (item 4: a quant's own file; the install's own when it
+    old = read_json(cfg_path) if cfg_path != base else before   #  records this quant and model)
     # --tp is the tensor-parallel group: two equal GPUs per group (a GPU without an equal neighbour runs
     # its layers alone).  On one GPU that group must be the GPU itself: with --tp 2 the prompt path falls
     # back to 16-token windows, and the chunked path (--threads on there) is what makes prompts fast.
@@ -12245,7 +12307,13 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     ds4_state_profile(d, pack, old, args)
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
-           "model_name": (DS4_1214_MODEL_NAME if model == DS4_1214 else
+           # (model-names-quant-145 items 1-2: the model's name on disk with its quant - the first model GGUF's
+           #  name without the shard suffix and .gguf; an EXL3 folder holds no GGUF: the model's name with the
+           #  quant's own; a config before keeps its own - a client may use it; a folder of the user's own with
+           #  none: the old constants, as a last resort)
+           "model_name": old.get("model_name") or model_gguf_stem(d) or
+                         (f"{model}-EXL3-{DS4_EXL3[quant]['bits']}bpw" if quant in DS4_EXL3
+                          else DS4_1214_MODEL_NAME if model == DS4_1214 else
                           DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME),
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": dict(DS4_SAMPLING), "reasoning_effort": DS4_EFFORT,   # (the model's own, every setup)
@@ -12596,6 +12664,19 @@ def ernie_recommended_context(vram: float, ram: float, need: float, parallel: in
     return max(fits) if fits else ERNIE_CONTEXTS[0]
 
 
+def ernie_config_path(quant: str) -> Path:
+    """The config's file (model-names-quant-145 item 4: two tiers of ERNIE must not overwrite each other's
+    config).  The file an install already has is its own while its installer records this tier - the
+    saguaro-ernie55.json / maya-ernie55.json of a setup before is adopted, its name kept - and a new config is
+    named after the tier: saguaro-ernie55-ernie-s.json."""
+    base = CN.locate(ROOT, "ernie55")
+    old = read_json(base) if base.is_file() else {}
+    if (old.get("installer") or {}).get("ds4_quant") == quant:
+        return base
+    rest = re.sub(r"[^a-z0-9_.]+", "-", quant).strip("-.") or "own"
+    return CN.locate(ROOT, f"ernie55-{rest}")
+
+
 def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path, quant: str) -> Path:
     """saguaro-ernie55.json and run-saguaro-ernie55.sh: the same saguaro-ds4 as DeepSeek's, reading the pack
     tools/ds4/pack_ernie55.py wrote.  A setup again keeps what the config before says that this one does not ask.
@@ -12607,7 +12688,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
-    cfg_path = CN.locate(ROOT, "maya-ernie55")
+    cfg_path = ernie_config_path(quant)
     old = read_json(cfg_path)
     args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", "1"]   # (one GPU a layer: what the engine's
                                                                             #  ERNIE preflight takes, any other
@@ -12631,7 +12712,9 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
     ds4_state_profile(d, pack, old, args)
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
-           "model_name": ERNIE_MODEL_NAME,
+           "model_name": old.get("model_name") or model_gguf_stem(d) or ERNIE_MODEL_NAME,   # (model-names-quant-145
+           #  items 1-2: the GGUF's name with its quant - ERNIE's GGUFs are not pinned yet, a --model-dir folder's
+           #  first GGUF names it; a config before keeps its own, a client may use it)
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": dict(ERNIE_SAMPLING),
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
@@ -13225,7 +13308,13 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     kept_reserve_says(a, pc, kept, "--reserve-gb", 1024)   # (item 4: kept in GiB, state now gives another)
     cfg = {"exe": str(MM3_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
-           "model_name": MM3_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]],
+           # (model-names-quant-145 items 1-2: the model's name on disk with its quant - the first model GGUF's
+           #  name without the shard suffix and .gguf; an EXL3 folder holds none: the folder's own name, which is
+           #  the quant's; a folder of the user's own: its name; a config before keeps its own - a client may use
+           #  it (a moved config of this quant's, and its own file's))
+           "model_name": (old.get("model_name") if (cfg_path.exists() or moved) else None) or
+                         model_gguf_stem(d) or str(d.name).strip("-.") or MM3_MODEL_NAME,
+           "gpu": [g["index"] for g in pc["gpus"]],
            # (the model's own, every setup - an EXL3 folder of the user's own: its generation_config.json's)
            "sampling": folder_sampling(d, MM3_SAMPLING) if own else dict(MM3_SAMPLING),
            "reasoning_effort": MM3_EFFORT,
@@ -14371,7 +14460,8 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}{'-hip' if hip else ''}")
-    old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
+    own = read_json(cfg_path)                             # (this file's own, model-names-quant-145 item 2)
+    old = own or (prev if is_qfn_config(prev or {}) else {})
     name = qfn_entry(quant)["name"]
     var = install_state(models / name, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
@@ -14549,7 +14639,10 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     inst = {"family": "qfn", "qwen_quant": quant, "engine": Q.QFN_ENGINE}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
-           "tokenizer": str(pack / "tokenizer"), "model_name": name, **({"backend": "hip"} if hip else {}),
+           "tokenizer": str(pack / "tokenizer"),
+           "model_name": own.get("model_name") or name,   # (model-names-quant-145 item 2: the entry's name carries
+                                                          #  the quant already; a config before keeps its own)
+           **({"backend": "hip"} if hip else {}),
            "gpu": ([g["index"] for g in pc["gpus"]] if peer is None else [peer[0]["index"], peer[1]["index"]]),
            **({"gpu_order": "as_given"} if peer is not None else {}),   # (the peer tier's cards are the order the
                                                                         #  engine stages them in: the primary
@@ -15331,7 +15424,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     e = Q4F.model(m)
     dense = e["kind"] != "moe"
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
-    old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
+    own = read_json(cfg_path)                             # (this file's own, model-names-quant-145 item 2)
+    old = own or (prev if Q.qwen4_key(prev or {}) else {})
     var = install_state(d, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     named = bool(getattr(a, "gpu", None) is not None or getattr(a, "gpus", None))   # (--gpu / --gpus: as given)
@@ -15490,7 +15584,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     inst = {"family": "qfn", "engine": Q.QFN_ENGINE, "qwen4_model": m, "qwen4_quant": q}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(exe), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
-           "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
+           "tokenizer": str(pack / "tokenizer"),
+           "model_name": own.get("model_name") or f"{e['name']}-{e['quants'][q]['type']}",   # (model-names-quant-145
+           #  item 2: the name carries the quant already; a config before keeps its own - a client may use it)
            "arch": "qwen4exp",
            **({"backend": "hip"} if hip else {}), "gpu": [g["index"] for g in cards],
            **({"gpu_order": "as_given"} if peer is not None else {}),   # (the peer tier's cards are the order the
@@ -15903,7 +15999,8 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     qwen4_engine_path(m, files, exe=exe, lib_dirs=meta.get("lib_dirs"))   # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, False, q)  # 6
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
-    old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
+    own = read_json(cfg_path)                             # (this file's own, model-names-quant-145 item 2)
+    old = own or (prev if Q.qwen4_key(prev or {}) else {})
     var = install_state(d, old)                        # (this install's own: beta and production never share it)
     profile = var / "expert-profile-qfn-qwen4.bin"
     if not profile.exists():
@@ -15954,7 +16051,9 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     inst2 = {"family": "qfn", "engine": Q.QFN_ENGINE, "qwen4_model": m, "qwen4_quant": q}
     sampling, effort = Q.model_defaults({"installer": inst2})
     cfg = {"exe": str(exe), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
-           "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
+           "tokenizer": str(pack / "tokenizer"),
+           "model_name": own.get("model_name") or f"{e['name']}-{e['quants'][q]['type']}",   # (model-names-quant-145
+           #  item 2: the name carries the quant already; a config before keeps its own - a client may use it)
            "arch": "qwen4exp", "backend": "metal", "gpu": [0], "sampling": sampling, "reasoning_effort": effort,
            "port": port}
     cfg["parallel"] = par   # (1 written too: a later setup keeps a chosen 1)
@@ -16095,7 +16194,8 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
     m = qfn_entry(quant)
     stream = qfn_metal_streams(quant, ram)
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}-metal")
-    old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
+    own = read_json(cfg_path)                             # (this file's own, model-names-quant-145 item 2)
+    old = own or (prev if is_qfn_config(prev or {}) else {})
     budget, rb_menu = qfn_metal_budget(a, quant, ram, stream, old)
     stream = stream or budget is not None
     ok(f"model: {Q.shown('qfn', quant, m['download_gb'])} - Qwen's Qwen3.8-Flash-Next (Qwen Community License 1.0: "
@@ -16197,8 +16297,10 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
     inst2 = {"family": "qfn", "qwen_quant": quant, "engine": Q.QFN_ENGINE}
     sampling, _ = Q.model_defaults({"installer": inst2})
     cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
-           "tokenizer": str(pack / "tokenizer"), "model_name": m["name"], "backend": "metal",
-           "gpu": [0], "sampling": sampling, "port": port}
+           "tokenizer": str(pack / "tokenizer"),
+           "model_name": own.get("model_name") or m["name"],   # (model-names-quant-145 item 2: the entry's name
+           "backend": "metal",                                #  carries the quant already; a config before keeps
+           "gpu": [0], "sampling": sampling, "port": port}    #  its own - a client may use it)
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
@@ -16587,7 +16689,10 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     inst = {"family": "hy4", "hy4_quant": quant, "quant": HY4_QUANTS[quant]}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(HY4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
-           "model_name": HY4_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]],
+           "model_name": old.get("model_name") or model_gguf_stem(d) or HY4_MODEL_NAME,   # (model-names-quant-145
+           #  items 1-2: the GGUF's name with its quant, e.g. Hy4-Flash-Maya-S-IQ2_S; a config before keeps its
+           #  own - a client may use it)
+           "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
@@ -17294,6 +17399,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     port = a.port or 8080
     cfg_path = ik2_config_path(gguf, [g["index"] for g in pc["gpus"]])
     old = read_json(cfg_path)
+    kept_name = old.get("model_name")                      # (this file's own, model-names-quant-145 item 2)
     base = old or (prev if config_family(prev or {}) == "ik2" else {}) or {}
     how = ik2_drafting(a, ik2_default_drafting(pc, lay))
     args = ["--model", str(gguf), "--max-context", str(ctx)] + list(lay["args"]) + \
@@ -17312,7 +17418,11 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     if gguf.name != ik2_entry(quant)["gguf"]:         # (a GGUF of your own: its name, for the page and a setup again)
         inst["ik2_file"] = gguf.name
     sampling, effort = Q.model_defaults({"installer": inst})
-    cfg = {"exe": str(IK2_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok), "model_name": IK2_MODEL_NAME,
+    cfg = {"exe": str(IK2_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok),
+           "model_name": kept_name or gguf_stem(gguf.name),   # (model-names-quant-145 items 1-2: the file's own
+                                                              #  name with its quant - Inkling-2-Mini-UD-Q4_K_XL;
+                                                              #  each file its own config already, ik2_config_path;
+                                                              #  a config before keeps its own)
            **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {}),
            "gpu": [g["index"] for g in pc["gpus"]], "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
@@ -17598,14 +17708,17 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
     step(8, "the configuration and the start script")
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('ik2', quant)}-metal")   # (beside an NVIDIA / AMD one, not over it)
-    old = read_json(cfg_path) or (prev if config_family(prev or {}) == "ik2" else {}) or {}
+    own = read_json(cfg_path)                             # (this file's own, model-names-quant-145 item 2)
+    old = own or (prev if config_family(prev or {}) == "ik2" else {}) or {}
     inst2 = {"family": "ik2", "quant": Q.OTHERS[("ik2", quant)], "ik2_quant": quant, "drafting": drafting}
     if gguf.name != m["gguf"]:
         inst2["ik2_file"] = gguf.name
     sampling, effort = Q.model_defaults({"installer": inst2})
     dargs = (["--drafting", "on"] + (["--draft", str(drafter)] if drafter else [])) if drafting == "on" else []
     cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)] + dargs, "cwd": str(ROOT),
-           "tokenizer": str(tok), "model_name": IK2_MODEL_NAME, "backend": "metal", "gpu": [0],
+           "tokenizer": str(tok), "model_name": own.get("model_name") or gguf_stem(gguf.name),   # (model-names-quant-145
+           "backend": "metal", "gpu": [0],              #  items 1-2: the file's own name with its quant,
+                                                         #  Inkling-2-Mini-UD-Q4_K_XL; a config before keeps its own)
            "sampling": sampling, "reasoning_effort": effort, "port": port}
     env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if env:
@@ -17884,18 +17997,38 @@ def ling_ram_question(a, pc: dict, ram: float, vrams: list, size_gib: float, old
     return (round(budget - held, 1) if below else None), menu, (budget if below else None)
 
 
+def ling_config_path(gguf: Path, key: str | None) -> Path:
+    """A Ling-3.2-air config's file: a Maya size its own (key: saguaro-ling-3.2-air-maya-s.json, one config a size,
+    as ever).  (model-names-quant-145 item 4: a GGUF of the user's own gets one config a file - two of them must not
+    overwrite each other's, as Inkling's do (ik2_config_path) - named after the rest of the GGUF's name:
+    .../Ling-3.2-air-Maya-L-IQ3_S-00001-of-00002.gguf giving saguaro-ling-3.2-air-maya-l-iq3_s.json.)  An existing
+    file keeps its name: the one file a setup before wrote for any GGUF is adopted while it runs this one."""
+    if key is not None:
+        return CN.locate(ROOT, Q.config_stem("ling", key))
+    stem = re.sub(r"[^a-z0-9_.]+", "-", re.sub(r"^ling-3[.]2-air-?", "", gguf_stem(gguf).lower())).strip("-.") or "own"
+    own = CN.locate(ROOT, f"ling-3.2-air-{stem}")
+    if own.is_file():
+        return own
+    base = CN.locate(ROOT, Q.config_stem("ling", None))
+    old = read_json(base) if base.is_file() else {}
+    if old and str(flag_value(old.get("args") or [], "--gguf") or "") == str(gguf):
+        return base
+    return own
+
+
 def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
                       models_root: Path, d: Path, mmproj: Path | None, quant_name: str, prev: dict,
                       key: str | None = None) -> Path:
     """A Ling-3.2-air config and its start script: saguaro-ling-3.2-air-maya-s.json for a Maya size (key), one config a
-    size, saguaro-ling-3.2-air.json for a GGUF of the user's own (Q.config_stem, found under either name family by
-    tools/config_names.py).  A setup again keeps what the config before says that this one does not ask (the engine
+    size, and for a GGUF of the user's own one config a file, named after it (model-names-quant-145 item 4:
+    ling_config_path, as Inkling's are; the one file a setup before wrote is adopted while it runs this GGUF).  A setup
+    again keeps what the config before says that this one does not ask (the engine
     flags set by hand: LING_KEPT_FLAGS, where the server listens and its key); the model's own sampling and thinking
     level every setup (its generation_config.json: tools/maya_quants.py).  Conversations are kept by default: the
     config names <model folder>/saguaro-ling/restore-points as the engine's --restore-dir (the folder a hand-run
     engine falls back to itself, ling::sys::default_restore_dir); one the config before named stays."""
     step(8, "the configuration and the start script")
-    cfg_path = CN.locate(ROOT, Q.config_stem("ling", key))
+    cfg_path = ling_config_path(gguf, key)
     old = read_json(cfg_path) if cfg_path.exists() else {}
     gpus = [int(g["index"]) for g in pc["gpus"]]
     args = ["--serve", "--gguf", str(gguf), "--max-context", str(ctx),
@@ -17943,7 +18076,10 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
     cfg = {"exe": str(LING_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
-           "model_name": old.get("model_name") or LING_MODEL_NAME,
+           "model_name": old.get("model_name") or gguf_stem(gguf.name),   # (model-names-quant-145 items 1-2: the
+                                                                            #  GGUF's name with its quant, e.g.
+                                                                            #  Ling-3.2-air-Maya-L-IQ3_S; a config
+                                                                            #  before keeps its own)
            "port": getattr(a, "port", None) or old.get("port") or 8080,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": (meta or {}).get("lib_dirs") or old.get("lib_dirs") or [],
@@ -18552,20 +18688,45 @@ def glimmer_license_step(a, d: Path) -> list:
     return installed
 
 
-def nemochonk_config_path(geometry: str) -> Path:
+def nemochonk_config_path(geometry: str, pack_name: str | None = None, model_file=None) -> Path:
     """saguaro-nemochonk-<geometry>.json - each geometry its own config (the two are different models to the
-    server: their own model_name, their own packs)."""
-    return CN.locate(ROOT, f"saguaro-nemochonk-{geometry}")
+    server: their own model_name, their own packs).  (model-names-quant-145 item 4: two packs of one geometry must
+    not overwrite each other's config either - while the installer records that pack the geometry's config is
+    adopted, its name kept, and a pack's new config is named after the rest of the model file's name:
+    saguaro-nemochonk-nano-ud-q8_k_xl.json.)"""
+    base = CN.locate(ROOT, f"saguaro-nemochonk-{geometry}")
+    if pack_name is None or model_file is None:
+        return base
+    old = read_json(base) if base.is_file() else {}
+    if (old.get("installer") or {}).get("quant") == pack_name:
+        return base
+    from tools.nemochonk import setup as NC
+    head = (NC.model(geometry)["name"] + "-Preview").lower()
+    rest = re.sub(r"[^a-z0-9_.]+", "-",
+                  re.sub(rf"^{re.escape(head)}-?", "", gguf_stem(model_file).lower())).strip("-.")
+    return CN.locate(ROOT, f"nemochonk-{geometry}-{rest or 'own'}")
 
 
-def glimmer_config_path() -> Path:
-    """saguaro-muse-glimmer-1.5-30b.json."""
-    return CN.locate(ROOT, "saguaro-muse-glimmer-1.5-30b")
+def glimmer_config_path(pack_name: str | None = None, model_file=None) -> Path:
+    """saguaro-muse-glimmer-1.5-30b.json.  (model-names-quant-145 item 4: two packs must not overwrite each other's
+    config either - while the installer records that pack the model's config is adopted, its name kept, and a pack's
+    new config is named after the rest of the model file's name: saguaro-muse-glimmer-1.5-30b-ud-q5_k_m.json.)"""
+    base = CN.locate(ROOT, "saguaro-muse-glimmer-1.5-30b")
+    if pack_name is None or model_file is None:
+        return base
+    old = read_json(base) if base.is_file() else {}
+    if (old.get("installer") or {}).get("quant") == pack_name:
+        return base
+    from tools.glimmer import setup as GL
+    rest = re.sub(r"[^a-z0-9_.]+", "-",
+                  re.sub(rf"^{re.escape(GL.NAME.lower())}-?", "", gguf_stem(model_file).lower())).strip("-.")
+    return CN.locate(ROOT, f"muse-glimmer-1.5-30b-{rest or 'own'}")
 
 
 def write_config_nemochonk(a, pc: dict, meta: dict, d: Path, geometry: str, pack_name: str, files: dict,
                            ctx: int, par: int, models: Path, prev: dict | None = None) -> Path:
-    """saguaro-nemochonk-<geometry>.json and its start script: the config the model host serves NemoChonk from
+    """saguaro-nemochonk-<geometry>.json - or a pack's own file beside it (model-names-quant-145 item 4:
+    nemochonk_config_path) - and its start script: the config the model host serves NemoChonk from
     (tools/nemochonk/setup.py host_config() - the pack, the MTP head as its second file, the tokenizer and chat
     template read from the pack's own GGUF, the cards, the context, the conversations at once) with the setup's
     envelope around it (the installer record, the port, the log, the kept keys).  A setup again keeps the config
@@ -18573,9 +18734,9 @@ def write_config_nemochonk(a, pc: dict, meta: dict, d: Path, geometry: str, pack
     from tools.nemochonk import setup as NC
     step(8, "the configuration and the start script")
     port = a.port or 8080
-    cfg_path = nemochonk_config_path(geometry)
-    old = read_json(cfg_path) if cfg_path.exists() else {}
-    old = old or (prev if setup_family(prev or {}) == "nemochonk" else {}) or {}
+    cfg_path = nemochonk_config_path(geometry, pack_name, files.get("model"))
+    own = read_json(cfg_path) if cfg_path.exists() else {}   # (this file's own, model-names-quant-145 item 2)
+    old = own or (prev if setup_family(prev or {}) == "nemochonk" else {}) or {}
     devices = [int(g["index"]) for g in pc["gpus"]]
     cfg = NC.host_config(d, MODEL_HOST_EXE, geometry,
                          {"model": files["model"].name,
@@ -18584,6 +18745,11 @@ def write_config_nemochonk(a, pc: dict, meta: dict, d: Path, geometry: str, pack
                          devices=list(range(len(devices))), parallel=par, max_context=ctx)
     cfg.update({"cwd": str(ROOT), "gpu": devices, "port": port,
                 "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or []})
+    # (model-names-quant-145 items 1-2: the model's name on disk with its quant - the pack's model file's name
+    #  without the shard suffix and .gguf, e.g. NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL - so two packs of one
+    #  geometry sit beside each other; a config before keeps its own, a client may use it; host_config's is the
+    #  geometry's name alone)
+    cfg["model_name"] = own.get("model_name") or gguf_stem(files["model"].name)
     if pc.get("backend") == "hip":
         cfg["backend"] = "hip"
     sampling, effort = Q.model_defaults(cfg)
@@ -18613,7 +18779,8 @@ def write_config_nemochonk(a, pc: dict, meta: dict, d: Path, geometry: str, pack
 
 def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files: dict, ctx: int, par: int,
                          models: Path, prev: dict | None = None, vision_exe: str | None = None) -> Path:
-    """saguaro-muse-glimmer-1.5-30b.json and its start script: the config the model host serves Muse Glimmer from
+    """saguaro-muse-glimmer-1.5-30b.json - or a pack's own file beside it (model-names-quant-145 item 4:
+    glimmer_config_path) - and its start script: the config the model host serves Muse Glimmer from
     (tools/glimmer/setup.py host_config() - the pack's model file as the trunk, its DFlash-2 drafter as the second
     file, the tokenizer and chat template read from the GGUF, the cards, the context, the conversations at once;
     the mmproj and the picture reader when the pack carries them - gl-pictures-141 step 4: the host's --mmproj +
@@ -18623,9 +18790,9 @@ def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files
     from tools.glimmer import setup as GL
     step(8, "the configuration and the start script")
     port = a.port or 8080
-    cfg_path = glimmer_config_path()
-    old = read_json(cfg_path) if cfg_path.exists() else {}
-    old = old or (prev if setup_family(prev or {}) == "glimmer" else {}) or {}
+    cfg_path = glimmer_config_path(pack_name, files.get("model"))
+    own = read_json(cfg_path) if cfg_path.exists() else {}   # (this file's own, model-names-quant-145 item 2)
+    old = own or (prev if setup_family(prev or {}) == "glimmer" else {}) or {}
     devices = [int(g["index"]) for g in pc["gpus"]]
     cfg = GL.host_config(d, MODEL_HOST_EXE, devices=list(range(len(devices))), parallel=par, max_context=ctx,
                          files={"model": files["model"].name,
@@ -18634,6 +18801,10 @@ def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files
                          vision_exe=vision_exe)
     cfg.update({"cwd": str(ROOT), "gpu": devices, "port": port,
                 "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or []})
+    # (model-names-quant-145 items 1-2: the model's name on disk with its quant - the pack's model file's name
+    #  without the shard suffix and .gguf, e.g. Muse-Glimmer-1.5-30B-UD-Q5_K_M - so two packs sit beside each
+    #  other; a config before keeps its own, a client may use it; host_config's is the model's name alone)
+    cfg["model_name"] = own.get("model_name") or gguf_stem(files["model"].name)
     if pc.get("backend") in ("hip", "metal"):
         cfg["backend"] = pc["backend"]
     sampling, effort = Q.model_defaults(cfg)
