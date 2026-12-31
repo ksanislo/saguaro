@@ -45,11 +45,13 @@ class InheritServerSettings(unittest.TestCase):
         self.put("saguaro-old.json", {"host": "10.0.0.1", "api_key": "old", "port": 8070, "reasoning_effort": "low"}, 500)
         self.put("saguaro-glm.json", {"model_name": "GLM", "host": "0.0.0.0", "api_key": "k", "allow": ["192.168.0.0/16"],
                                       "idle_unload_s": 600, "port": 8090, "reasoning_effort": "medium",
+                                      "load_by_name": True, "strict_model_names": True, "rank_ceiling": 9,
                                       "mcp_servers": {"x": {}}, "args": ["--glm-pack", "p"]}, 10)
         cfg = self.setup_writes("saguaro-qwen4-35b-a3b-ud-q4_k_xl.json",
                                 {"model_name": "Qwen4", "port": 8080, "reasoning_effort": "high", "args": ["--native", "q"]})
         self.assertEqual((cfg["host"], cfg["api_key"], cfg["allow"], cfg["idle_unload_s"], cfg["port"]),
                          ("0.0.0.0", "k", ["192.168.0.0/16"], 600, 8090))
+        self.assertEqual((cfg["load_by_name"], cfg["strict_model_names"], cfg["rank_ceiling"]), (True, True, 9))
         self.assertEqual(cfg["reasoning_effort"], "medium")
         self.assertEqual(cfg["mcp_servers"], {"x": {}})
         self.assertEqual(cfg["args"], ["--native", "q"])              # (the model's own keys are untouched)

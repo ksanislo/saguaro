@@ -50,6 +50,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   behind one server and one name, like Glimmer. On four T4s: 74 tok/s for one chat, 126 for two, 138 for four, 131,072 tokens
   each, pictures included; a restart keeps the chats. Before, two of the four cards stayed unused.
 - **A stop during a model switch ends Saguaro.** Until now the new model was started anyway.
+- **A model you add keeps the way the server switches models.** The setup of a further model now takes `load_by_name`,
+  `strict_model_names` and `rank_ceiling` over from the config used last, as it already did with the API key, the
+  address and the port.
 - **`--quant` finds our own files, and the setup never downloads without being told to.** A name of one of the family's
   own quants - in any case (`UD-Q4_K_XL`), or as `publisher:<name>` where our pins are that maker's - now takes the
   family's own path: the pinned revision, never the catalog's newer upload of the same name (on 12-30 that mismatch

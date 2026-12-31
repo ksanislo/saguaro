@@ -300,6 +300,7 @@ KEY_PINS = {
         "pack": X(DESC),
     },
     "serve/host_copies.py": {                 # (several of serve/model_host.py's engines: the same descriptor)
+        "mmproj": X(DESC),                    #  (its presence: whether the copies read pictures)
         "backend": K("backend"),
         "copies": X(DESC),
         "copies_move": X(DESC),
@@ -474,6 +475,7 @@ KEY_PINS = {
         "port": K("port"),
         "pre": N(TOK_META),
         "reasoning_effort": K("reasoning_effort"),
+        "sampling": K("sampling"),
         "settings": X("the settings block itself: a setup again keeps the block's connection keys nothing reads, "
                       "so the start still refuses (inherit_server_settings)"),
         "thinking_budget": K("thinking_budget"),

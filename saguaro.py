@@ -11005,7 +11005,8 @@ def setup_screen(a, asks: bool = True) -> bool:
 
 
 # the run config's keys that belong to the install's server, not to a model (serve/server.py reads them at start)
-SERVER_KEYS = ("host", "api_key", "allow", "cors_origins", "mcp_servers", "idle_unload_s", "priority_idle_s", "live_prices")
+SERVER_KEYS = ("host", "api_key", "allow", "cors_origins", "mcp_servers", "idle_unload_s", "priority_idle_s", "live_prices",
+               "load_by_name", "strict_model_names", "rank_ceiling")
 
 
 def inherit_server_settings(a, cfg_path: Path, before: dict) -> list:
