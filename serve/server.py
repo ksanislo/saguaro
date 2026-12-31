@@ -10882,6 +10882,7 @@ def make_handler(svc: Service):
             self._err(errors.MODEL_LOADING, message, retry_after=5)
 
         def do_POST(self):
+            self._req_cancel = None                      # (a kept-open connection: never the request before this one's)
             if not self._authorized() or self._foreign_page():
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true

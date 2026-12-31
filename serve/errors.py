@@ -160,7 +160,7 @@ def from_exception(e: BaseException, default=INVALID_REQUEST) -> dict:
 def stamp_started(body, status: int | None = None, kind=None, started=None) -> dict:
     """Stamp the "started" fact on an error body whose HTTP `status` is a 5xx, or whose error is a 5xx `kind`:
     false = no token of the prompt read, none written (another host may take it); true = it has; unknown (`started`
-    None) = true.  A body with no "error" object, or a non-5xx one, comes back as it is - the field belongs to 5xx
+    None) = true, but false for model_loading (a switch, a load, held cards: the request never began).  A body with no "error" object, or a non-5xx one, comes back as it is - the field belongs to 5xx
     alone."""
     err = body.get("error") if isinstance(body, dict) else None
     if not isinstance(err, dict):
@@ -171,7 +171,9 @@ def stamp_started(body, status: int | None = None, kind=None, started=None) -> d
     is_5xx = ((status is not None and status >= 500)
               or (k is not None and k.status is not None and k.status >= 500))
     if is_5xx:
-        err["started"] = True if started is None else bool(started)
+        if started is None:     # (a switch, a load, held cards: refused before the request began)
+            started = k is not MODEL_LOADING
+        err["started"] = bool(started)
     return body
 
 

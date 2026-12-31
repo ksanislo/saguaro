@@ -394,6 +394,15 @@ class StartedUnit(unittest.TestCase):
         self.assertNotIn("started", body)
 
 
+class NeverBegun(unittest.TestCase):
+    def test_a_switch_a_load_and_held_cards_never_began(self):
+        for code in ("model_loading", "cards_held"):
+            body = errors_mod.envelope(errors_mod.MODEL_LOADING, "loading", code=code)
+            self.assertIs(errors_mod.stamp_started(body, status=503)["error"]["started"], False)
+        body = errors_mod.envelope(errors_mod.ENGINE_FAULT, "x")
+        self.assertIs(errors_mod.stamp_started(body, status=500)["error"]["started"], True)
+
+
 class CountTokensAnthropic(ServedFacts):
     """Step 3: POST /v1/messages/count_tokens - Anthropic's counter: an Anthropic Messages body in,
     {"input_tokens": n} out, the same template as the real /v1/messages request renders; the door's key is
