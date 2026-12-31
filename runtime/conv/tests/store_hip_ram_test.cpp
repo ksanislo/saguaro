@@ -324,6 +324,7 @@ int main() {
     // the grow tried again and again while the experts were thrown off the card).
     {
         maya::gpu::fake::set_access_by_running_sum(true);
+        maya::gpu::fake::maps_reach_the_card_late(true);   // (the page fault of 12-31: zeroed before the map had landed)
         auto seat = mem::make_device_part_memory();
         const size_t G = 2u << 20, stride = 16 * G;
         char* const b = (char*) seat->range_open(0, 2, stride);
@@ -336,6 +337,7 @@ int main() {
             seat->range_close(b);
         }
         maya::gpu::fake::set_access_by_running_sum(false);
+        maya::gpu::fake::maps_reach_the_card_late(false);
     }
 
     if (fails) {

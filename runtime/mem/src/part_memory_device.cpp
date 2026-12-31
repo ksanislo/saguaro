@@ -168,13 +168,27 @@ public:
             std::fill(r.held.begin(), r.held.end(), 0);
             return true;
         }
+        const size_t had = r.maps.size();
+        bool all = true;
         for (const auto& [a, b] : missing(r, want)) {
             Map m{a, b, 0};
-            if (!back(r, m)) return false;   // (what landed stays: the next try or the close finds it)
+            if (!(all = back(r, m))) break;   // (what landed stays: the next try or the close finds it)
             r.maps.push_back(m);
-            std::fill(r.held.begin() + (std::ptrdiff_t) a, r.held.begin() + (std::ptrdiff_t) b, 1);
         }
-        return true;
+        // a card's pieces are zeroed once all are mapped: the first use waits for the maps (Backend::vmm_settle)
+        if (r.dev >= 0 && r.maps.size() > had) {
+            bool ok = be_->vmm_settle(r.dev) == BackendError::ok;
+            for (size_t i = had; ok && i < r.maps.size(); ++i)
+                ok = zero(r.dev, (char*) r.base + r.maps[i].a * r.gran, (r.maps[i].b - r.maps[i].a) * r.gran);
+            if (!ok) {
+                for (size_t i = had; i < r.maps.size(); ++i) unback(r, r.maps[i]);
+                r.maps.resize(had);
+                return false;
+            }
+        }
+        for (size_t i = had; i < r.maps.size(); ++i)
+            std::fill(r.held.begin() + (std::ptrdiff_t) r.maps[i].a, r.held.begin() + (std::ptrdiff_t) r.maps[i].b, 1);
+        return all;
     }
     void range_close(void* p) override {
         const auto it = ranges_.find(p);
@@ -319,7 +333,7 @@ private:
             (void) be_->vmm_release(m.handle);
             return false;
         }
-        if (be_->vmm_set_access(r.dev, at, 0, bytes) == BackendError::ok && zero(r.dev, at, bytes)) return true;
+        if (be_->vmm_grant(r.dev, at, 0, bytes) == BackendError::ok) return true;
         unback(r, m);
         return false;
     }

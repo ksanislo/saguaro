@@ -98,7 +98,12 @@ public:
     virtual BackendError vmm_release(uint64_t) { return BackendError::unsupported; }
     virtual BackendError vmm_map(int, void*, size_t, uint64_t) { return BackendError::unsupported; }
     virtual BackendError vmm_unmap(int, void*, size_t) { return BackendError::unsupported; }
+    // The grant, after which the card may use the range at once.
     virtual BackendError vmm_set_access(int, void*, size_t, size_t) { return BackendError::unsupported; }
+    // The same in two halves for many pieces: grant each, then one settle BEFORE the card's first use. On ROCm a
+    // mapping reaches the card later than the call returns: a shader launched within about 1 ms faulted.
+    virtual BackendError vmm_grant(int dev, void* base, size_t off, size_t bytes) { return vmm_set_access(dev, base, off, bytes); }
+    virtual BackendError vmm_settle(int) { return BackendError::ok; }
     // true: a range must be mapped in pieces of ONE size. hipMemSetAccess (ROCm 7.1, hip_vm.cpp) adds up the
     // range's pieces in the order of its own objects' addresses and refuses a size no running sum meets, so
     // pieces of mixed sizes are refused or taken by chance.

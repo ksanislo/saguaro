@@ -215,6 +215,8 @@ Error vmm_unmap(uint64_t va, size_t bytes);
 Error vmm_set_access(uint64_t va, size_t bytes);
 /// ROCm's hipMemSetAccess: refused unless a running sum over the range's pieces, first one first, meets `bytes`.
 void set_access_by_running_sum(bool on);
+/// ROCm's late maps: a memset of virtual memory granted since the last free_host fails, as a shader faults there.
+void maps_reach_the_card_late(bool on);
 /// The chunk backing a device address inside a reserved range (nullptr when the address is not in one).
 const void* vmm_resolve(const void* p);
 

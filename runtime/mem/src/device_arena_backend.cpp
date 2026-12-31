@@ -111,7 +111,7 @@ hipMemAllocationProp vmm_prop(int dev) {
     p.location.id = dev;
     return p;
 }
-// ROCm maps a chunk through a call that does not flush the GPU's translations, so a map is followed by
+// ROCm maps a chunk through a call that does not flush the GPU's translations, so a grant is followed by
 // a flush (vmm.cpp:429-438: a shader launched within about 1 ms still held "not mapped" and faulted;
 // freeing a host buffer unmaps it through the driver's other path, which flushes and waits).
 bool flush_translations() {
@@ -221,7 +221,7 @@ static DeviceArenaOps vmm_ops_from(int dev, const HipFacts& f) {
             note_err("hipMemMap (an arena granule into the range)", e);
             return false;
         }
-        return flush_translations();
+        return true;
     };
     ops.unmap = [](void* at, size_t bytes) -> bool {
         const hipError_t e = hipMemUnmap(at, bytes);
@@ -235,7 +235,7 @@ static DeviceArenaOps vmm_ops_from(int dev, const HipFacts& f) {
         desc.flags = hipMemAccessFlagsProtReadWrite;
         const hipError_t e = hipMemSetAccess(at, bytes, &desc, 1);
         if (e != hipSuccess) note_err("hipMemSetAccess (a freshly mapped granule)", e);
-        return e == hipSuccess;
+        return e == hipSuccess && flush_translations();   // (the grant is what maps the granule for the card)
     };
     // The pool's half, so a card that refuses the VMM path still has a pointer-table shape to fall to.
     ops.block_alloc = [](int, size_t bytes) -> void* { return pool_alloc(bytes); };

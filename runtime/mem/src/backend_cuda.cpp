@@ -391,7 +391,19 @@ inline BackendError vmm_op_unmap(int dev, void* ptr, size_t bytes) {
     if (!hip_unmap(dev, (uint64_t) (uintptr_t) ptr, 0, bytes)) return BackendError::unknown;
     return BackendError::ok;
 }
-inline BackendError vmm_op_set_access(int dev, void* base, size_t off, size_t bytes) {
+// QFN's VmmRange::flush_translations: freeing a host buffer unmaps it through the driver's other path, which
+// flushes the card's translations and waits (a device sync does not help).
+inline BackendError vmm_op_settle(int dev) {
+    void* p = nullptr;
+    int rc = hipSetDevice(dev);
+    if (rc == hipSuccess) rc = hipHostMalloc(&p, 4096, 0);
+    if (rc == hipSuccess) rc = hipHostFree(p);
+    if (rc == hipSuccess) return BackendError::ok;
+    hip_why(dev, "the translation flush after a map", rc, 4096, 0);
+    hipGetLastError();
+    return BackendError::unknown;
+}
+inline BackendError vmm_op_grant(int dev, void* base, size_t off, size_t bytes) {
     if (base == nullptr) return BackendError::invalid_argument;
     if (!hip_grant(dev, (uint64_t) (uintptr_t) base, off, bytes)) return BackendError::unknown;
     return BackendError::ok;
@@ -542,8 +554,22 @@ public:
     }
     BackendError vmm_unmap(int dev, void* ptr, size_t bytes) override { return vmm_op_unmap(dev, ptr, bytes); }
     BackendError vmm_set_access(int dev, void* base, size_t off, size_t bytes) override {
+#if defined(SAGUARO_MEM_HIP_VMM)
+        const BackendError e = vmm_op_grant(dev, base, off, bytes);
+        return e == BackendError::ok ? vmm_op_settle(dev) : e;
+    }
+    BackendError vmm_grant(int dev, void* base, size_t off, size_t bytes) override { return vmm_op_grant(dev, base, off, bytes); }
+    BackendError vmm_settle(int dev) override { return vmm_op_settle(dev); }
+#else
         return vmm_op_set_access(dev, base, off, bytes);
     }
+#endif
+#if defined(SAGUARO_TEST_EQUAL_PIECES)   // (the fake card in ROCm's shape)
+    BackendError vmm_settle(int) override {
+        void* p = nullptr;
+        return cudaHostAlloc(&p, 4096, 0) == cudaSuccess && cudaFreeHost(p) == cudaSuccess ? BackendError::ok : BackendError::unknown;
+    }
+#endif
 #if defined(SAGUARO_MEM_HIP_VMM) || defined(SAGUARO_TEST_EQUAL_PIECES)
     bool vmm_equal_pieces() const override { return true; }
 #endif

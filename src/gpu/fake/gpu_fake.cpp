@@ -63,6 +63,7 @@ struct State {
     std::vector<Range> ranges;                        // VMM address ranges
     std::unordered_map<uint64_t, Chunk> chunks;       // VMM physical chunks
     uint64_t next_handle = 1;
+    bool late_maps = false, unsettled = false;        // a grant is not visible to the card before a free_host
     bool access_running_sum = false;                  // vmm_set_access answers as ROCm's hipMemSetAccess
     int fail_next = 0;                                // the next N allocation attempts refuse
     int fail_unreg_next = 0;                          // the next N host_unregister calls refuse (hip_chat_ram-145)
@@ -354,6 +355,12 @@ uint64_t purged_bytes() { return 0; }   // nothing is purged while held on the f
 
 Error memset_device(void* p, int value, size_t bytes) {
     std::lock_guard<std::mutex> g(mtx());
+    if (st().unsettled)
+        for (const Range& r : st().ranges)
+            if ((uint64_t) (uintptr_t) p >= r.va && (uint64_t) (uintptr_t) p < r.va + r.bytes) {
+                set_err(kErrorInvalidValue);
+                return kErrorInvalidValue;
+            }
     // a span crosses chunk boundaries one mapping at a time (the engine memsets a whole segmented arena)
     size_t done = 0;
     while (done < bytes) {
@@ -462,6 +469,7 @@ Error free_host(void* p) {
         return kErrorInvalidValue;
     }
     st().node_used[(size_t) it->second.node] -= it->second.bytes;
+    st().unsettled = false;
     host_unmap(it->first, it->second.bytes);
     st().host_allocs.erase(it);
     return kSuccess;
@@ -816,8 +824,14 @@ void set_access_by_running_sum(bool on) {
     st().access_running_sum = on;
 }
 
+void maps_reach_the_card_late(bool on) {
+    std::lock_guard<std::mutex> g(mtx());
+    st().late_maps = on, st().unsettled = false;
+}
+
 Error vmm_set_access(uint64_t va, size_t bytes) {   // (the fake's memory is always readable and writable)
     std::lock_guard<std::mutex> g(mtx());
+    st().unsettled = st().late_maps;
     if (!st().access_running_sum) return kSuccess;
     for (const Range& r : st().ranges) {
         if (va < r.va || va >= r.va + r.bytes) continue;
