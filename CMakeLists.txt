@@ -589,6 +589,12 @@ if(MAYA_BUILD_TESTS)
   add_executable(give_back_policy_test tests/give_back_policy_test.cpp)
   target_include_directories(give_back_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME give_back_policy_test COMMAND give_back_policy_test)
+  # engine-json-depth-146: the tree's JSON reader (src/strata_fmt/sf_json.h) descends no deeper than
+  # maya::kMaxJsonDepth (include/saguaro/json_depth.hpp, the one shared limit): a document nested past
+  # it is the parser's error, never a stack overflow (header-only, CPU: no pack, no model, no GPU)
+  add_executable(sf_json_depth_test tests/sf_json_depth_test.cpp)
+  target_include_directories(sf_json_depth_test PRIVATE src include)
+  add_test(NAME sf_json_depth_test COMMAND sf_json_depth_test)
   # p3-displace-policy: displacement by base rank and the equal-rank deadlock break (SCHED-9, SCHED-9a;
   # D-030, D-032): the victim pick and the break, plus ARCH 5.4's termination property, on CPU
   # (runtime/sched/include/saguaro/sched/displace.hpp; no GPU, no CUDA)
@@ -4027,6 +4033,10 @@ endif()
 find_package(Threads REQUIRED)
 add_library(saguaro_wire STATIC runtime/wire/wire_gen.cpp runtime/wire/handshake.cpp)
 target_include_directories(saguaro_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wire)
+# engine-json-depth-146: wire_gen.cpp's JsonParse descends no deeper than maya::kMaxJsonDepth
+# (include/saguaro/json_depth.hpp, the one shared limit); the codec's own test compiles it too
+# (tools/test_wire_cpp_codec.py carries the same -I).
+target_include_directories(saguaro_wire PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(saguaro_wire PRIVATE maya_warnings)
 add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/conv/src/session_io.cpp runtime/conv/src/session_log.cpp
                                 runtime/sched/src/host_loop.cpp

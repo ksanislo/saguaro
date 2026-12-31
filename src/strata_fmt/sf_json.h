@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "saguaro/json_depth.hpp"   // maya::kMaxJsonDepth: the one depth limit (PLAN-engine-json-depth-146)
+
 namespace strata_fmt {
 
 struct JVal {
@@ -142,7 +144,9 @@ struct JParser {
         return out;
     }
 
-    JVal parse_val() {
+    // depth is the value's nesting level (the root value is 1): a container deeper than
+    // maya::kMaxJsonDepth is this parser's error, never a stack overflow (PLAN-engine-json-depth-146)
+    JVal parse_val(int depth) {
         char c = peek();
         if (c == '"') {
             JVal v;
@@ -151,6 +155,8 @@ struct JParser {
             return v;
         }
         if (c == '{') {
+            if (depth > maya::kMaxJsonDepth)
+                throw std::runtime_error("JSON: nested deeper than " + std::to_string(maya::kMaxJsonDepth) + " levels");
             ++p;
             JVal v;
             v.t = JVal::OBJ;
@@ -159,7 +165,7 @@ struct JParser {
                 std::string k = parse_str();
                 if (peek() != ':') throw std::runtime_error("JSON: expected ':'");
                 ++p;
-                v.o.emplace(std::move(k), parse_val());
+                v.o.emplace(std::move(k), parse_val(depth + 1));
                 char d = peek();
                 if (d == ',') { ++p; continue; }
                 if (d == '}') { ++p; break; }
@@ -168,12 +174,14 @@ struct JParser {
             return v;
         }
         if (c == '[') {
+            if (depth > maya::kMaxJsonDepth)
+                throw std::runtime_error("JSON: nested deeper than " + std::to_string(maya::kMaxJsonDepth) + " levels");
             ++p;
             JVal v;
             v.t = JVal::ARR;
             if (peek() == ']') { ++p; return v; }
             while (true) {
-                v.a.push_back(parse_val());
+                v.a.push_back(parse_val(depth + 1));
                 char d = peek();
                 if (d == ',') { ++p; continue; }
                 if (d == ']') { ++p; break; }
@@ -231,7 +239,7 @@ struct JParser {
 
 inline JVal json_parse(const std::string& text) {
     detail::JParser jp{text.data(), text.data() + text.size()};
-    return jp.parse_val();
+    return jp.parse_val(1);
 }
 
 }  // namespace strata_fmt

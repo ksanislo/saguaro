@@ -146,10 +146,10 @@ SAGUARO_DIRTY_CAP_MB,engines/qfn/include/saguaro_qfn/core/settings_file.hpp:140,
 SAGUARO_DISJOINT_ADAPT,models/qfn/qfn_engine.cpp:7275,unset,"731 (opt-in, SAGUARO_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's",TUNING
 SAGUARO_DMA_BATCH,engines/qfn/include/saguaro_qfn/core/dma_batch.hpp:32,unset,"The mode: SAGUARO_DMA_BATCH (0, 1, 2); unset = the engine's default (`default_mode`, set at the call site's first",TUNING
 SAGUARO_DMTP_FULL_WINDOW,models/qfn/qfn_engine.cpp:4776,2048,"the DMTP drafter's full-attention layer: how many context rows it keeps and reads (the other four layers read 2048 by design). The reference after a 4,932-token code prompt: 4.26 tokens per verify step with the whole context, 4.28 at 2048 ...",TUNING
-SAGUARO_DMTP_NOGRAPH,engines/qfn/src/core/dmtp.cpp:726;engines/qfn/src/core/dmtp.cpp:763,unset,undocumented,TUNING
-SAGUARO_DMTP_SCORE_START,engines/qfn/src/core/dmtp.cpp:330,unset,research: which block rows the drafts are read from,TUNING
-SAGUARO_DMTP_TIMING,engines/qfn/src/core/dmtp.cpp:515,unset,undocumented,TUNING
-SAGUARO_DMTP_TRACE,engines/qfn/src/core/dmtp.cpp:239,unset,"SAGUARO_DMTP_TRACE=<file> (checks only): every context push and every round with its inputs and outputs, for",DEBUG
+SAGUARO_DMTP_NOGRAPH,engines/qfn/src/core/dmtp.cpp:623;engines/qfn/src/core/dmtp.cpp:660,unset,undocumented,TUNING
+SAGUARO_DMTP_SCORE_START,engines/qfn/src/core/dmtp.cpp:227,unset,research: which block rows the drafts are read from,TUNING
+SAGUARO_DMTP_TIMING,engines/qfn/src/core/dmtp.cpp:412,unset,undocumented,TUNING
+SAGUARO_DMTP_TRACE,engines/qfn/src/core/dmtp.cpp:136,unset,"SAGUARO_DMTP_TRACE=<file> (checks only): every context push and every round with its inputs and outputs, for",DEBUG
 SAGUARO_DOORBELL_STORE,engines/qfn/src/core/verify.cpp:284,unset,"649 (HIP, opt-in A/Bs for the gfx1030 verify timeouts; CUDA never reads them) SAGUARO_VERIFY_COHERENT=1 the handshake words and rows in explicitly coherent (fine-grained) host memory SAGUARO_DOORBELL_STORE=1 the GPU stores each step's ring ...",TUNING
 SAGUARO_DOWN_WS,engines/qfn/src/kernels/cuda/iq_kernels.cu:5433,unset,"SAGUARO_DOWN_WS=1 on a compute capability 6.x device: the IQ4_NL / Q2_0 down rows at n_ff 640 take native_down_ws_kernel (whatever the expert mode: it is bitwise mode 0's, and mode 8's matches mode 0). Upstream",TUNING
 SAGUARO_DRAFT_TIMING,engines/qfn/src/core/mtp.cpp:2437;engines/qfn/src/prefill/prefill.cpp:2293,unset,"SAGUARO_DRAFT_TIMING=1: where a draft round's time goes, from cudaEvent pairs around each graph launch (GPU time of the round",TUNING

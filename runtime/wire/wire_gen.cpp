@@ -5,6 +5,8 @@
 // The framing, the minimal JSON and every message's encoder/decoder.  See wire_gen.hpp.
 #include "wire_gen.hpp"
 
+#include "saguaro/json_depth.hpp"   // maya::kMaxJsonDepth: the one depth limit (PLAN-engine-json-depth-146)
+
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -51,7 +53,7 @@ public:
     explicit JsonParse(const std::string& s) : s_(s) {}
     Json parse() {
         skip_ws();
-        Json v = value();
+        Json v = value(1);
         skip_ws();
         if (pos_ != s_.size()) fail("trailing characters after the value");
         return v;
@@ -71,10 +73,12 @@ private:
         pos_ += n;
     }
 
-    Json value() {
+    // depth is the value's nesting level (the root value is 1): a container deeper than
+    // maya::kMaxJsonDepth is this parser's error, never a stack overflow (PLAN-engine-json-depth-146)
+    Json value(int depth) {
         switch (peek()) {
-            case '{': return object();
-            case '[': return array();
+            case '{': return object(depth);
+            case '[': return array(depth);
             case '"': { Json v; v.t = Json::T::Str; v.s = string(); return v; }
             case 't': lit("true");  { Json v; v.t = Json::T::Bool; v.b = true;  return v; }
             case 'f': lit("false"); { Json v; v.t = Json::T::Bool; v.b = false; return v; }
@@ -83,7 +87,8 @@ private:
         }
     }
 
-    Json object() {
+    Json object(int depth) {
+        if (depth > maya::kMaxJsonDepth) fail("nested deeper than " + std::to_string(maya::kMaxJsonDepth) + " levels");
         expect('{');
         Json v; v.t = Json::T::Obj;
         skip_ws();
@@ -94,7 +99,7 @@ private:
             std::string k = string();
             skip_ws();
             expect(':');
-            v.obj.emplace_back(std::move(k), value());
+            v.obj.emplace_back(std::move(k), value(depth + 1));
             skip_ws();
             const char c = get();
             if (c == ',') continue;
@@ -104,14 +109,15 @@ private:
         }
     }
 
-    Json array() {
+    Json array(int depth) {
+        if (depth > maya::kMaxJsonDepth) fail("nested deeper than " + std::to_string(maya::kMaxJsonDepth) + " levels");
         expect('[');
         Json v; v.t = Json::T::Arr;
         skip_ws();
         if (peek() == ']') { ++pos_; return v; }
         for (;;) {
             skip_ws();
-            v.arr.push_back(value());
+            v.arr.push_back(value(depth + 1));
             skip_ws();
             const char c = get();
             if (c == ',') continue;
