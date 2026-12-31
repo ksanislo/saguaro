@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -349,10 +351,16 @@ class Pull(Api):
 
 
 class InstalledListing(Served):
-    """PLAN-serve-key-rights-145 part 2: GET /v1/models keeps the current model first and unchanged; with
-    ?installed=1 the other installed models follow - the exact name a request must use (its config's name), its
-    context limit, whether it reads pictures (from its config; never guessed), loaded or unloaded, and no paths -
-    and whether this server switches by request (load_by_name, pin_model, supervisor)."""
+    """PLAN-serve-capacity-145 step 2 (part 2 of serve-key-rights-145 built its first shape): GET /v1/models keeps
+    the current model first and unchanged; with ?installed=1 EVERY installed model is listed in the contract's
+    entry shape (ref/CHOLLA-API.md) - the loaded one first, one entry per model name under the name a request must
+    send (the config's model_name, never its file's name where they differ), each config's own facts (N1: a config
+    that names no context gets no context_length), the missing ones out, aliases inside their entry - and whether
+    this server switches by request (load_by_name, pin_model, supervisor).  Plain /v1/models is unchanged."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc.model = "glm-5.3-flash"          # (as main() does: the config's own model_name)
 
     def test_without_the_parameter_is_the_current_model_alone(self):
         s, b = self.req("GET", "/v1/models")
@@ -360,33 +368,83 @@ class InstalledListing(Served):
         self.assertEqual([m["id"] for m in b["data"]], [self.svc.model])   # byte for byte as before
         self.assertNotIn("can_switch", b)
 
-    def test_installed_lists_the_other_models(self):
+    def test_installed_lists_every_model_under_its_request_name(self):
         svc = self.svc
-        pictures = glm_cfg(self.d, name="maya-glm-pictures.json")   # a second installed model whose config reads pictures
+        pictures = glm_cfg(self.d, name="maya-glm-pictures.json", model_name="glm-5.3-flash-pictures")
+        twin = glm_cfg(self.d, name="maya-glm-twin.json", model_name="glm-5.3-flash")   # the loaded model's own name
+        hand = self.d / "maya-hand-made.json"      # a config that names no context (N1), its files here
+        hand_pack = self.d / "GLM-5.3-Flash" / "Maya-Hand" / "pack"
+        hand_pack.mkdir(parents=True, exist_ok=True)
+        (hand_pack / "shard.gguf").write_bytes(b"x" * 10)
+        hand.write_text(json.dumps({"exe": "/b/maya", "args": ["--glm-pack", str(hand_pack)],
+                                    "model_name": "Hand-Made-9B"}))
         s, b = self.req("GET", "/v1/models?installed=1")
-        self.assertEqual(s, 200)
+        self.assertEqual(s, 200, b)
         data = b["data"]
-        cur = data[0]
-        self.assertEqual(cur["id"], svc.model)                       # the current model first, unchanged
-        self.assertEqual(cur["status"]["value"], "loaded")
+        cur = data[0]                              # the loaded one first, under its request name, not its file's
+        self.assertEqual((cur["id"], cur["object"], cur["loaded"]), ("glm-5.3-flash", "model", True))
+        self.assertNotIn("maya-maya-m", {m["id"] for m in data})
         by_id = {m["id"]: m for m in data[1:]}
-        # the other installed model, under the name a switch accepts (its config's name), unloaded, no paths
-        other = by_id.get(model_api.public_name(self.other))
-        self.assertIsNotNone(other, sorted(by_id))
-        self.assertEqual((other["object"], other["owned_by"]), ("model", "saguaro"))
-        self.assertEqual(other["status"]["value"], "unloaded")
-        self.assertEqual(other["context_length"], 65536)             # the config's --max-context
-        self.assertEqual(other["meta"]["n_ctx"], 65536)
-        self.assertEqual(other["architecture"]["input_modalities"], ["text"])   # --vision off: no images
-        self.assertEqual(other["architecture"]["output_modalities"], ["text"])
-        for leak in ("file", "path", "folder", "script", "command", "settings", "setup", "choices", "contexts"):
-            self.assertNotIn(leak, other)
-        # a model whose config reads pictures says so; the running model's own config is the current model, listed once
-        pic = by_id.get(model_api.public_name(pictures))
-        self.assertIsNotNone(pic, sorted(by_id))
-        self.assertEqual(pic["architecture"]["input_modalities"], ["text", "image"])
-        self.assertEqual(pic["status"]["value"], "unloaded")
-        self.assertNotIn(model_api.public_name(self.cfg), by_id)
+        self.assertEqual(sorted(by_id), ["Hand-Made-9B", "deepseek-v4.1-flash", "glm-5.3-flash-pictures"])
+        other = by_id["deepseek-v4.1-flash"]       # the other installed model, under its model_name (its stem
+        self.assertEqual((other["loaded"], other["context_length"]), (False, 65536))   # differs from it)
+        self.assertEqual(other["images"], False)   # --vision off: no pictures, from the config, never guessed
+        self.assertEqual(other["slots"], 1)
+        self.assertEqual(by_id["glm-5.3-flash-pictures"]["images"], True)
+        self.assertEqual(by_id["glm-5.3-flash-pictures"]["context_length"], 131072)
+        self.assertNotIn("context_length", by_id["Hand-Made-9B"])   # (N1: the config names none - left out, not
+        self.assertEqual(by_id["Hand-Made-9B"]["loaded"], False)    #  the page's default 32768)
+        for m in data:                             # the twin is the loaded model's name: one entry, and no leaks
+            for leak in ("file", "path", "folder", "script", "command", "settings", "setup", "choices", "contexts",
+                         "static"):
+                self.assertNotIn(leak, m)
+        self.assertEqual(len([m for m in data if m["id"] == "glm-5.3-flash"]), 1)
+
+    def test_a_listed_name_switches_when_a_request_names_it(self):
+        """The plan's round trip: a name from the list in a chat request hits _model_gate's "other" branch - the
+        switch starts (the restart mocked: it never ends this process)."""
+        svc = self.svc
+        svc.model_management = True
+        svc.load_by_name = True
+        os.environ["SAGUARO_RESTART_ON_UPDATE"] = "1"
+        restart = mock.patch.object(Service, "_restart_into")
+        restart.start()
+        self.addCleanup(restart.stop)
+        data = self.req("GET", "/v1/models?installed=1")[1]["data"]
+        self.assertFalse([m for m in data if m["id"] == "deepseek-v4.1-flash"][0]["loaded"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            s, b = self.req("POST", "/v1/chat/completions",
+                            {"model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "hi"}],
+                             "max_tokens": 8, "stream": False})
+        self.assertEqual((s, b["error"]["type"]), (503, "server_error"))
+        self.assertIn("starts again with it", b["error"]["message"])
+        lines = [l for l in buf.getvalue().splitlines() if "model switch:" in l]
+        self.assertEqual(len(lines), 1, buf.getvalue())
+
+    def test_a_key_without_the_right_is_told_so_before_the_switch(self):
+        """N2 (the review of serve-key-rights-145, pinned here): a chat that names another installed model with a
+        key whose "manage" is "none" gets the 403 naming the missing right - before any switch check - and a key
+        with the right passes it."""
+        svc = self.svc
+        svc.model_management = True
+        svc.load_by_name = True
+        svc.api_key = [{"key": "k-none", "manage": "none", "name": "gateway"},
+                       {"key": "k-load", "manage": "all", "name": "operator"}]
+        body = {"model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8, "stream": False}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            s, b = self.req("POST", "/v1/chat/completions", body, {"x-api-key": "k-none"})
+        self.assertEqual(s, 403)
+        self.assertEqual((b["error"]["type"], b["error"]["saguaro_code"]), ("permission_error", "ERR-4"))
+        self.assertNotIn("code", b["error"])               # (ERR-4 carries no OpenAI-compatible code)
+        self.assertIn("may not load, unload or switch models", b["error"]["message"])
+        self.assertIn("manage refusal:", buf.getvalue())
+        self.assertNotIn("k-none", buf.getvalue())          # (the log names the key by its name, never the key)
+        s, b = self.req("POST", "/v1/chat/completions", body, {"x-api-key": "k-load"})
+        self.assertEqual(s, 409)                            # (the "all" key passes the right: the 409 that says
+        self.assertIn("was not started by", b["error"]["message"])   #  this start cannot restart itself)
 
     def test_can_switch_names_the_three_factors(self):
         svc = self.svc

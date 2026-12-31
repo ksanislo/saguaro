@@ -11,6 +11,9 @@ from __future__ import annotations
 import json
 import re
 import statistics
+from pathlib import Path
+
+from serve import model_api
 
 FORMAT = 1        # 1 = the first: a field changing meaning or going away lifts it; new fields may come at any time
 
@@ -62,6 +65,56 @@ def advise_facts(slots_total, per_chat, total, advise, backed=None) -> dict:
         out["slots"] = slots
     if ctx:
         out["context"] = ctx
+    return out
+
+
+# ------------------------------------------------------------------ GET /v1/models?installed=1's entries
+
+
+def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=None, engine_alive=None) -> list:
+    """The ?installed=1 entries (ref/CHOLLA-API.md's shape), one per installed model - the loaded one first, then
+    the most recently used; a config whose files or engine are missing is LEFT OUT; two configs with the same model
+    name are ONE entry (the loaded one, else the most recent - the rows come most recently used first).  "id" is
+    the name a request must send: the config's own model_name, its file's stem only where the config names none -
+    never the file's name where they differ (the plan's pin; match_name takes both, the listing says the one the
+    model card and /capacity's "model" use).  Every figure comes from the config ITSELF (N1: a config that names
+    no context gets no context_length, never the page's default 32768).  Aliases ride in their model's entry,
+    never an entry of their own.  context_advised only where it is lower than context_length: for the loaded row
+    the figure /capacity just computed (loaded_advised - the one source), for the others the config's own rule.
+    "loaded" is the host's model with its engine running - engine_alive False (the idle unload ended it, a load
+    failed) leaves every entry loaded false while the entries themselves stay steady, and the loading page says
+    True (the config being loaded is on its way).  A figure that is not known is LEFT OUT, never guessed."""
+    out, seen = [], set()
+    for r in sorted(rows or (), key=lambda r: (not r.get("running"), -(r.get("used") or 0))):
+        if not r.get("ok"):
+            continue                               # (its engine or model files are not on this PC)
+        st = r.get("static") or {}
+        name = str(r.get("model") or "").strip() or model_api.public_name(Path(r.get("file") or ""))
+        key = model_api.name_key(name)
+        if not key or key in seen:
+            continue                               # (one entry per model name)
+        seen.add(key)
+        e = {"id": name, "object": "model",
+             "loaded": bool(r.get("running")) and engine_alive is not False}
+        aliases = loaded_aliases if r.get("running") else r.get("aliases")
+        aliases = [str(a).strip() for a in (aliases or ())
+                   if str(a or "").strip() and model_api.name_key(a) != key]
+        if aliases:
+            e["aliases"] = aliases
+        ctx = st.get("per_chat")
+        if ctx:
+            e["context_length"] = int(ctx)
+        advised = loaded_advised if r.get("running") else None
+        if advised is None:
+            advised = advise_facts(st.get("slots"), ctx, None, advise).get("context")
+        if ctx and advised and int(advised) < int(ctx):
+            e["context_advised"] = int(advised)
+        if st.get("slots"):
+            e["slots"] = int(st["slots"])
+        e["images"] = bool(st.get("images"))
+        if r.get("quant"):
+            e["quant"] = str(r["quant"])
+        out.append(e)
     return out
 
 

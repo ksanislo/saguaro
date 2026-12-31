@@ -9788,6 +9788,20 @@ def key_list(value) -> list[str]:
     return [e["key"] for e in key_entries(value)]
 
 
+def unmanaged_key_warnings(entries) -> list:
+    """PLAN-serve-key-rights-145 (review N2, pinned here): one warning line per key entry with no "manage" field -
+    it keeps today's rights and may delete models; named by its place or its "name", never the key.  main() prints
+    these at startup; serve/test_capacity.py pins the same lines through a real start."""
+    out = []
+    for n, ent in enumerate(entries, 1):
+        if ent.get("manage") is None:
+            nm = ent.get("name")
+            place = f"api_key entry {n}" + (f" ({nm!r})" if nm else "")
+            out.append(f'[saguaro] warning: {place} has no "manage" right: it may load, unload, switch, download and '
+                       f'delete models and change settings (set "manage": "none", "load" or "all" to restrict it)')
+    return out
+
+
 def parse_allow(value) -> list:
     """The config's "allow" (or --allow / SAGUARO_ALLOW): the client networks the server answers, such as
     "192.168.40.0/22" - a list, or several separated by commas; a bare address is one host.  Missing or empty = every
@@ -10930,27 +10944,20 @@ def make_handler(svc: Service):
                         model["aliases"] = list(svc.aliases)   # id - they are the loaded model's own names
                     data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
                     out = {"object": "list", "data": data if loaded or svc.unloaded else []}
-                    # (PLAN-serve-key-rights-145 part 2: ?installed=1 lists the OTHER installed models after the
-                    #  current one - the exact name a request must use (the config's name, the one find_config and
-                    #  the switch accept), its context limit, whether it reads pictures (from its config; never
-                    #  guessed, so text alone unless the config says images), loaded or unloaded, and no paths.  It
-                    #  also says whether this server switches by request (load_by_name, pin_model, supervisor).
-                    #  model_listing is files only - no card query, no weights read - so this is cheap to poll.
-                    #  Without the parameter the answer above is sent, byte for byte as before.)
+                    # (PLAN-serve-capacity-145 + ref/CHOLLA-API.md: ?installed=1 lists EVERY installed model in
+                    #  the contract's entry shape - the loaded one first, one entry per model name under the name
+                    #  a request must send (the config's model_name, never its file's name where they differ),
+                    #  each config's own facts (N1: a config that names no context gets no context_length), the
+                    #  missing ones out, aliases inside their entry.  The loaded entry's advised context is the
+                    #  one /capacity just computed, so the two answers never disagree.  It is files only - no
+                    #  card query, no weights read - so this is cheap to poll.  Without the parameter the
+                    #  answer above is sent, byte for byte as before.)
                     q_installed = parse_qs(urlsplit(self.path).query).get("installed", [""])[0].lower()
                     if q_installed in ("1", "true", "yes", "on"):
-                        served = model_api.name_key(svc.model)
-                        for e in svc.model_listing():
-                            if e.get("running") or model_api.name_key(e.get("model")) == served:
-                                continue                       # the current model - already first, under its own id
-                            s = e.get("settings") or {}
-                            ctx = s.get("context")
-                            out["data"].append({
-                                "id": model_api.public_name(Path(e["file"])), "object": "model", "owned_by": "saguaro",
-                                "status": {"value": "loaded" if e.get("running") else "unloaded"},
-                                "meta": {"n_ctx": ctx}, "context_length": ctx,
-                                "architecture": {"input_modalities": ["text", "image"] if s.get("images") else ["text"],
-                                                 "output_modalities": ["text"]}})
+                        out["data"] = capacity.installed_entries(
+                            svc.model_listing(), loaded_aliases=svc.aliases, advise=svc.advise,
+                            loaded_advised=(svc.capacity().get("context") or {}).get("advised"),
+                            engine_alive=loaded)
                         out["can_switch"] = {
                             "by_request": bool(getattr(svc, "load_by_name", False))
                                             and not getattr(svc, "pin_model", False)
@@ -12242,6 +12249,7 @@ class LoadState:
         # the engine is not there yet, so the gateway reads the same static facts before and after the load):
         # main sets it from the config before the first connection ({slots, per_chat, images, advise, quant, family}).
         self.static_facts = {}
+        self._listing_cache = None                   # (PLAN-serve-capacity-145: ?installed=1's entries, 2 s - the page and the gateway poll it)
         self.failed_seen = threading.Event()      # a /health that told the supervisor about the failure
         # the crash of a load (P125m phase 2): the engine process's exit code and its last lines, set by fail()
         # when the load died (an EngineStartFailed / qfn's EngineDied carries them); None/[] otherwise.
@@ -12406,6 +12414,24 @@ class LoadState:
         out["queued"] = 0                            # (a request now gets the 503 that says the model is loading)
         out["paused"] = 0
         out["priority_range"] = [0, 9]
+        return out
+
+    def installed_listing(self) -> dict:
+        """GET /v1/models?installed=1 while the engine is not there yet (PLAN-serve-capacity-145): the same
+        entries the running server lists - the config being loaded first, under "loaded": true, the others from
+        their configs - so the gateway's list is steady across the load, the switch and the idle unload and only
+        "loaded" differs.  Files only, cached 2 s while the load runs (the page and the gateway poll it; a failed
+        load is always re-read); a figure that is not known is left out, never guessed."""
+        now = time.time()
+        hit = self._listing_cache
+        if hit and self.status == "loading" and now - hit[0] < 2.0:
+            return hit[1]
+        root = Path(self.config_path).parent if self.config_path else ROOT
+        out = {"object": "list",
+               "data": capacity.installed_entries(models.described(root, self.config_path),
+                                                  advise=(self.static_facts or {}).get("advise"),
+                                                  engine_alive=self.status != "failed")}
+        self._listing_cache = (now, out)
         return out
 
 
@@ -12643,6 +12669,15 @@ def make_loading_handler(state: LoadState):
                 if self._authorized():
                     self._json(200, state.capacity_answer())
                 return
+            if path in ("/v1/models", "/models"):
+                q_installed = parse_qs(urlsplit(self.path).query).get("installed", [""])[0].lower()
+                if q_installed in ("1", "true", "yes", "on"):
+                    # (PLAN-serve-capacity-145: the same entries the running server lists - the config being
+                    #  loaded first, under "loaded": true - so the gateway's list is steady across the load,
+                    #  the switch and the idle unload and only "loaded" differs)
+                    if self._authorized():
+                        self._json(200, state.installed_listing())
+                    return
             if state.switching and path in ("/v1/models", "/models"):
                 # (P125m: a switch keeps the model listing answering: the model asked for, status "loading")
                 if self._authorized():
@@ -14217,13 +14252,9 @@ def main() -> int:
         entries = key_entries(api_key)   # (1.2.5: validate the key objects now - a bad priority/manage is a clear
     except ValueError as e:              #  startup error; PLAN-serve-key-rights-145: the same for a bad "manage")
         raise SystemExit(f"[saguaro] config: {e}")
-    for n, ent in enumerate(entries, 1):     # (PLAN-serve-key-rights-145: one warning line per key with no
-        if ent.get("manage") is None:        #  "manage" field - it keeps today's rights, and may delete models;
-            nm = ent.get("name")             #  named by its name or place, never the key)
-            place = f"api_key entry {n}" + (f" ({nm!r})" if nm else "")
-            print(f'[saguaro] warning: {place} has no "manage" right: it may load, unload, switch, download and '
-                  f'delete models and change settings (set "manage": "none", "load" or "all" to restrict it)',
-                  flush=True)
+    for line in unmanaged_key_warnings(entries):   # (PLAN-serve-key-rights-145: one warning line per key with no
+        print(line, flush=True)                    #  "manage" field - it keeps today's rights, and may delete
+                                                   #  models; named by its name or place, never the key)
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:

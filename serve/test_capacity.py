@@ -9,7 +9,11 @@ not there yet.  Fake engines only: no GPU, no pack, no network.
 from __future__ import annotations
 
 import json
+import os
+import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -22,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import capacity, gpu_map  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (ByteTokenizer, Conversation, LoadState, MockEngine, RequestStat, Service,  # noqa: E402
-                          serve, serve_loading)
+                          serve, serve_loading, unmanaged_key_warnings)
+from serve.test_models import Served  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 KBT = 12672          # a position's K/V bytes, QFN Q8's own figure (the Context panel tests' figure)
@@ -464,6 +469,167 @@ class LoadingCapacity(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+# ------------------------------------------------------------------ ?installed=1 over HTTP (the plan's step 2)
+
+class InstalledList(Served):
+    """?installed=1 over HTTP (PLAN-serve-capacity-145 step 2): the contract's entries - the schema pinned above -
+    the loaded one first under its request name, aliases inside their entry, and the list steady while the model
+    switches or is idle-unloaded (only "loaded" differs).  The round trip of a listed name through _model_gate and
+    the 403 of a "none" key are pinned in serve/test_model_api.py; the loading page's own answer below."""
+
+    def test_the_entries_match_the_contract(self):
+        self.svc.set_aliases(["flashy"])
+        s, b = self.req("GET", "/v1/models?installed=1")
+        self.assertEqual(s, 200)
+        for e in b["data"]:
+            check_entry(e)
+        cur = b["data"][0]
+        self.assertEqual((cur["id"], cur["loaded"]), ("glm-5.3-flash", True))
+        self.assertEqual(cur["aliases"], ["flashy"])                 # (aliases ride in their entry)
+        self.assertNotIn("flashy", {m["id"] for m in b["data"]})     # (... never an entry of their own)
+        ids = {m["id"]: m for m in b["data"]}
+        self.assertEqual(ids["deepseek-v4.1-flash"]["context_length"], 65536)
+        self.assertEqual(ids["deepseek-v4.1-flash"]["images"], False)
+
+    def test_the_list_is_steady_while_the_model_switches_or_unloads(self):
+        before = self.req("GET", "/v1/models?installed=1")[1]["data"]
+        self.svc.model_restart = {"to": "maya-gguf-q8.json", "model": "deepseek-v4.1-flash",
+                                  "why": "switch", "started": time.time()}
+        during = self.req("GET", "/v1/models?installed=1")[1]["data"]
+        self.svc.model_restart = None
+        self.svc.engine.alive = lambda: False            # (the idle unload ended the engine)
+        self.svc.unloaded = True
+        after = self.req("GET", "/v1/models?installed=1")[1]["data"]
+        self.assertEqual([m["id"] for m in before], [m["id"] for m in during])
+        self.assertEqual([m["id"] for m in before], [m["id"] for m in after])
+        self.assertTrue(before[0]["loaded"])
+        self.assertTrue(during[0]["loaded"])          # (the loaded model still says loaded through the switch)
+        self.assertFalse(after[0]["loaded"])            # (only "loaded" differs once the engine is ended)
+
+
+class LoadingInstalledList(unittest.TestCase):
+    """The loading page answers ?installed=1 too (PLAN-serve-capacity-145): the same entries the running server
+    lists - the config being loaded first, under "loaded": true - so the gateway's list is steady across the
+    load, and a failed load leaves nothing loaded."""
+
+    def test_steady_while_the_engine_loads(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            pack = d / "pack"
+            pack.mkdir()
+            (pack / "shard.gguf").write_bytes(b"x" * 10)
+            (d / "maya-target.json").write_text(json.dumps(
+                {"exe": "/b/maya", "args": ["--glm-pack", str(pack), "--max-context", "65536"],
+                 "model_name": "Target-9B"}), encoding="utf-8")
+            (d / "maya-other.json").write_text(json.dumps(
+                {"exe": "/b/maya", "args": ["--glm-pack", str(pack)], "model_name": "Other-8B"}), encoding="utf-8")
+            state = LoadState("Target-9B", api_key="", port=0, config_path=str(d / "maya-target.json"))
+            httpd = serve_loading(state, port=0)
+            try:
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                out = json.loads(urllib.request.urlopen(base + "/v1/models?installed=1", timeout=10).read())
+                for e in out["data"]:
+                    check_entry(e)
+                by_id = {m["id"]: m for m in out["data"]}
+                self.assertEqual(out["data"][0]["id"], "Target-9B")     # (the config being loaded first)
+                self.assertTrue(by_id["Target-9B"]["loaded"])           # (it is on its way)
+                self.assertFalse(by_id["Other-8B"]["loaded"])
+                self.assertEqual(by_id["Target-9B"]["context_length"], 65536)
+                self.assertNotIn("context_length", by_id["Other-8B"])   # (N1: it names none - left out)
+                again = json.loads(urllib.request.urlopen(base + "/v1/models?installed=1", timeout=10).read())
+                self.assertEqual(again["data"], out["data"])            # (the 2 s cache: steady)
+                state.fail(RuntimeError("the engine would not start"))
+                failed = json.loads(urllib.request.urlopen(base + "/v1/models?installed=1", timeout=10).read())
+                self.assertFalse(any(m["loaded"] for m in failed["data"]))   # (a failed load: nothing loaded)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+
+# ------------------------------------------------------------------ N2a: the start warning, through main()
+
+WARN_WRAPPER = '''"""scratch: the real serve.server.main() with the mock engine (the N2a start-warning pin)."""
+import os
+import signal
+import sys
+
+for _name in ("SIGINT", "SIGHUP"):
+    _sig = getattr(signal, _name, None)
+    if _sig is not None:
+        signal.signal(_sig, signal.SIG_DFL)
+
+sys.path.insert(0, os.environ["W20_ROOT"])
+import serve.server as S  # noqa: E402
+
+sys.argv = ["server.py", "--engine", "mock", "--config", os.environ["W20_CFG"], "--port", os.environ["W20_PORT"]]
+sys.exit(S.main())
+'''
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class StartWarning(unittest.TestCase):
+    """N2a (the review of serve-key-rights-145, pinned here): the startup warning for a key with no "manage"
+    right - one line per such key, named by its place or its "name", never the key - through the real main()."""
+
+    def test_the_helper_one_line_per_unmanaged_key(self):
+        lines = unmanaged_key_warnings([
+            {"key": "k-plain", "manage": None, "name": "gateway"},
+            {"key": "k-managed", "manage": "none", "name": "reader"},
+            {"key": "k-nameless", "manage": None, "name": None},
+        ])
+        self.assertEqual(len(lines), 2)
+        self.assertIn('api_key entry 1 (\'gateway\') has no "manage" right', lines[0])
+        self.assertIn('api_key entry 3 has no "manage" right', lines[1])
+        for line in lines:
+            for key in ("k-plain", "k-managed", "k-nameless"):
+                self.assertNotIn(key, line)              # (named by its place or name, never the key)
+
+    def test_the_real_start_prints_them(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg = d / "maya-warn.json"
+            cfg.write_text(json.dumps({"model_name": "Warn Fake 9B",
+                                       "api_key": [{"key": "k-plain", "name": "gateway"},
+                                                   {"key": "k-managed", "manage": "none", "name": "reader"}]}),
+                           encoding="utf-8")
+            wrapper = d / "wrapper.py"
+            wrapper.write_text(WARN_WRAPPER, encoding="utf-8")
+            port = free_port()
+            e = dict(os.environ, W20_ROOT=str(ROOT), W20_CFG=str(cfg), W20_PORT=str(port),
+                     SAGUARO_SERVER_LOG="0", SAGUARO_NOTES_DIR=str(d))
+            e.pop("SAGUARO_SUPERVISOR", None)
+            p = subprocess.Popen([sys.executable, str(wrapper)], env=e, cwd=str(ROOT),
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                end = time.monotonic() + 60
+                while time.monotonic() < end and p.poll() is None:
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                            if r.status == 200:
+                                break
+                    except urllib.error.HTTPError as err:
+                        if err.code != 503:
+                            raise                        # (the page is up and says something else: let it fail)
+                    except (urllib.error.URLError, ConnectionError, TimeoutError):
+                        pass
+                    time.sleep(0.15)
+                p.kill()
+                out = p.communicate(timeout=15)[0]
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=10)
+        self.assertIn('[saguaro] warning: api_key entry 1 (\'gateway\') has no "manage" right', out)
+        self.assertNotIn("entry 2", out)                  # (the managed key: no warning)
+        self.assertNotIn("k-plain", out)                  # (the keys themselves never printed)
+        self.assertNotIn("k-managed", out)
 
 
 if __name__ == "__main__":

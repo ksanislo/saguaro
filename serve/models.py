@@ -1180,6 +1180,22 @@ def needs(cfg: dict) -> dict | None:
             "limits": limits}
 
 
+def config_aliases(cfg: dict) -> list:
+    """A config's "aliases" as names (a list, or one comma-separated string - set_aliases takes both), trimmed,
+    empties out, the model's own name left to the caller.  Pure: [] when the config names none."""
+    al = cfg.get("aliases")
+    if isinstance(al, str):
+        al = al.split(",")
+    if not isinstance(al, (list, tuple)):
+        return []
+    out = []
+    for x in al:
+        x = str(x or "").strip()
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
 def describe(path: Path, running: str | None) -> dict:
     cfg = read(path)
     pack = pack_of(cfg)
@@ -1200,6 +1216,7 @@ def describe(path: Path, running: str | None) -> dict:
     name_pretty, name_quant = maya_quants.display_names(cfg)   # (the two parts a page names with, as /health says them:
                                                                #  the row says the model's name as the header does)
     return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
+            "aliases": config_aliases(cfg),   # (PLAN-serve-capacity-145: ?installed=1 lists them in their entry)
             "quant": quant_label(cfg, path), "model_name_pretty": name_pretty, "model_quant": name_quant,
             "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
@@ -1216,6 +1233,9 @@ def describe(path: Path, running: str | None) -> dict:
                           "qfn": QFN_CONTEXTS, "hy4": HY4_CONTEXTS, "ik2": IK2_CONTEXTS,
                           "ling": LING_CONTEXTS, "glimmer": GLIMMERF.CONTEXTS,
                           "mistral5": NEMOF.CONTEXTS}.get(family(cfg), CONTEXTS)),
+            # (PLAN-serve-capacity-145: what the config ITSELF says with nothing loaded - slots, the context it
+            #  names (None: it names none, N1), pictures; ?installed=1 reads these, never the page's defaults)
+            "static": static_facts(cfg),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": context_range(trained_context_of(cfg), cur.get("context"),
                                            {"deepseek": "ds4", "minimax": "mm3", "hy4": "hy4",
