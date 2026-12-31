@@ -86,7 +86,7 @@ class KeyEntriesRank(unittest.TestCase):
         e = key_entries("k1,k2")
         self.assertTrue(all(x["max_rank"] is None for x in e))
         self.assertEqual(set(key_entries([{"key": "k"}])[0]),
-                         {"key", "priority", "max_priority", "max_rank", "name"})
+                         {"key", "priority", "max_priority", "max_rank", "manage", "name"})
 
     def test_a_bad_ceiling_is_a_startup_error(self):
         for bad in ("high", 3.5, 10, -1, True):
