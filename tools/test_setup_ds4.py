@@ -513,7 +513,9 @@ class Config(unittest.TestCase):
         a = c["args"]
         self.assertEqual(a.count("--dspark"), 1)
         self.assertEqual(a[a.index("--dspark") + 1], "none")
-        self.assertEqual(c["model_name"], maya.DS4_1214_MODEL_NAME)
+        self.assertEqual(c["model_name"], "DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw")   # (model-names-quant-145 item 1:
+                                          #  the model's name on disk with its quant; an EXL3 folder holds no GGUF,
+                                          #  the quant's own names it)
         self.assertEqual(c["installer"]["quant"], maya.DS4_1214)
         plain = self.root / "maya-ds4-nod"
         plain.mkdir()

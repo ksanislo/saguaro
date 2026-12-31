@@ -244,7 +244,10 @@ class Config(unittest.TestCase):
         self.assertEqual(a[a.index("--dspark") + 1], "off")             # (until this PC's speed calibration)
         self.assertEqual(a[a.index("--kv-streaming") + 1], "on")
         self.assertEqual(a[a.index("--max-context") + 1], "131072")
-        self.assertEqual(c["model_name"], "minimax-m3.1-flash")
+        self.assertEqual(c["model_name"], "MM")   # (model-names-quant-145 item 1: an EXL3 folder holds no GGUF,
+                                                  #  the folder's own name is the model's name on disk with its
+                                                  #  quant - this test's folder is "MM", a real one is
+                                                  #  MiniMax-M3.1-Flash-EXL3-3.5bpw; a GGUF quant's stem names it)
         self.assertEqual(maya.config_family(c), "minimax")
 
     def test_no_vision(self):

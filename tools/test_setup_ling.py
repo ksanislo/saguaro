@@ -508,7 +508,8 @@ class Steps(unittest.TestCase):
         self.assertEqual(c1["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
         self.assertEqual(c1["reasoning_effort"], "high")
         self.assertEqual(c1["lib_dirs"], ["/cuda/lib64"])
-        self.assertEqual(c1["model_name"], "ling-3.2-air")
+        self.assertEqual(c1["model_name"], "Ling-3.2-air-Maya-S-IQ2_XXS")   # (model-names-quant-145 item 1: the
+                                             #  GGUF's own name with its quant)
         self.assertEqual(c1["gpu"], [3])
         inst = c1["installer"]
         self.assertEqual((inst["family"], inst["ling_quant"], inst["quant"], inst["drafting"]),
@@ -945,7 +946,7 @@ class Steps(unittest.TestCase):
     def test_bench_knows_it(self):
         _, cfg = self.write(args())
         self.assertEqual(Path(maya.bench_exe(cfg)).name, maya.LING_EXE.name)
-        self.assertEqual(maya.bench_model_name(cfg), "ling-3.2-air Ling-3.2-air-Maya-S")
+        self.assertEqual(maya.bench_model_name(cfg), "Ling-3.2-air-Maya-S-IQ2_XXS Ling-3.2-air-Maya-S")
 
 
 if __name__ == "__main__":
