@@ -354,8 +354,10 @@ config's `SAGUARO_ELASTIC_IDLE=1` and `SAGUARO_ELASTIC_IDLE_S` set it.
 
 **Request priority** (`priority`). A request can say how long it may hold the queue: the body field `"priority"` -
 `"high"`, `"normal"` (the default, today's behaviour) or `"low"` - or the `X-Saguaro-Priority` header, where
-the body wins when a request sends both. Those three are the only accepted names: anything else - `"background"`
-and `"idle"` included - is a 400 that names the three values. Every API takes it:
+the body wins when a request sends both. Since priority-range-145 `priority` and `rank` are the one 0-9 scale:
+the three names are 9 (high), 5 (normal) and 0 (low), and a number anywhere in 0-9 is accepted too, in the body
+or the header. Anything else - `"background"`, `"idle"`, a bool, a fraction, a number outside 0-9 - is a 400 that
+names the field. Every API takes it:
 `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat` and `/api/generate`. The run config's
 `"priority"` is the level a request that says nothing runs at. (OpenAI's `service_tier` is something else and does
 nothing here.) The queue then hands the engine to the highest priority waiting - first come first served inside one
