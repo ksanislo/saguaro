@@ -64,14 +64,16 @@ MODELS = ["", "glm-maya-s", "DeepSeek-V4.1-Flash-1017", "MiniMax-M3.1-Flash", "h
 # before the T40 changes): PLAN-t40-support-141 item 5, "T4 machines' configs unchanged byte for byte".  The two
 # fields a run cannot pin are normalised: the temporary folder's and the fake install's paths ("<tmp>") and the
 # write time ("<time>"); "SAGUARO_HY4_Q4X" is the one key that depends on this machine's CPU (no AVX2: the engine's
-# 4-bit expert copies off) and is dropped from both sides before the comparison.
+# 4-bit expert copies off) and is dropped from both sides before the comparison.  model-names-quant-145 item 1
+# changes exactly one field since then: model_name carries the model's name with its quant (the GGUF's own stem,
+# shard suffix and .gguf off); every other byte is still the plan's base's.
 T4_HY4_CONFIG = {
     "exe": "<tmp>/build/saguaro-hy4",
     "args": ["--pack", "<tmp>/models/Hy4-Flash-Maya-S/pack", "--max-context", "131072", "--tp", "4", "--chunk",
              "2048", "--reserve-gb", "0.5"],
     "cwd": "<tmp>",
     "tokenizer": "<tmp>/models/Hy4-Flash-Maya-S/pack/tokenizer",
-    "model_name": "hy4-flash",
+    "model_name": "Hy4-Flash-Maya-S-IQ2_S",   # (model-names-quant-145 item 1: the GGUF's own name with its quant)
     "gpu": [0, 1, 2, 3],
     "sampling": {"temperature": 0.9, "top_p": 1.0},
     "reasoning_effort": "high",

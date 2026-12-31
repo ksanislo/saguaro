@@ -779,7 +779,8 @@ class TestSetupWiring(unittest.TestCase):
 
     def test_write_config_is_the_host_config_with_the_envelope(self):
         d = self.root / "models" / maya.GLIMMER
-        files = {"model": d / "m.gguf", "drafter": d / "d.gguf"}   # (no mmproj: text only in this release)
+        files = {"model": d / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",   # (the default pack's model file)
+                 "drafter": d / "d.gguf"}   # (no mmproj: text only in this release)
         pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 16.0}]}
         with patch.object(maya, "ROOT", self.root), \
                 patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
@@ -790,7 +791,8 @@ class TestSetupWiring(unittest.TestCase):
         self.assertEqual(cfg["engine"], "model-host")
         self.assertTrue(cfg["exe"].endswith("saguaro-model" + (".exe" if os.name == "nt" else "")))
         self.assertEqual(cfg["family"], "glimmer")
-        self.assertEqual(cfg["model_name"], "Muse-Glimmer-1.5-30B")
+        self.assertEqual(cfg["model_name"], "Muse-Glimmer-1.5-30B-INT4-Q4_K")   # (model-names-quant-145 item 1:
+                                             #  the model file's own name with its quant)
         self.assertEqual(cfg["installer"]["family"], "glimmer")
         self.assertEqual(cfg["installer"]["quant"], GL.default_pack_name())   # (the menu's pack, kept on a setup again)
         self.assertEqual(cfg["tokenizer"], "gguf")
@@ -798,7 +800,7 @@ class TestSetupWiring(unittest.TestCase):
         self.assertEqual(cfg["parallel"], 2)
         self.assertEqual(cfg["draft"], GL.DRAFT)                 # (the DFlash-2 drafter's width, 15)
         self.assertTrue(cfg["mtp_pack"].endswith("d.gguf"))
-        self.assertTrue(cfg["pack"].endswith("m.gguf"))
+        self.assertTrue(cfg["pack"].endswith("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
         self.assertEqual(cfg["devices"], [0])
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 64})

@@ -12218,11 +12218,16 @@ def ds4_config_path(quant: str, model: str = DS4, hip: bool = False, d: Path | N
     base = CN.locate(ROOT, f"ds4{suffix}")
     old = read_json(base) if base.is_file() else {}
     inst = old.get("installer") or {}
-    if inst.get("ds4_quant", "exl3") == quant and inst.get("quant", DS4) == model:
-        return base
+    if not inst or (inst.get("ds4_quant", "exl3") == quant and inst.get("quant", DS4) == model):
+        return base   # (the install's own file: it records this quant and model, or carries no record at all -
+                      #  a hand-made or older config, kept in place as ever)
     stem = model_gguf_stem(d) if d is not None else None
-    rest = re.sub(r"[^a-z0-9_.]+", "-",
-                  re.sub(rf"^{re.escape(model.lower())}-?", "", (stem or quant).lower())).strip("-.")
+    low = (stem or quant).lower()
+    for head in (model.lower(), DS4.lower()):     # (the files' name less the checkpoint's: this model's, or the
+        if low.startswith(head):                  #  sibling's - a folder's GGUFs are the model's own in every real state)
+            low = low[len(head):].lstrip("-")
+            break
+    rest = re.sub(r"[^a-z0-9_.]+", "-", low).strip("-.")
     return CN.locate(ROOT, f"ds4-{model.rsplit('-', 1)[-1]}-{rest or re.sub(r'[^a-z0-9_.]+', '-', quant).strip('-.')}")
 
 
@@ -12244,6 +12249,12 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     # reads it from the config before, so it cannot overwrite a 1214 install's identity with 1017's
     if model is None:
         model = ds4_model_for(a, before)
+        if not (before.get("installer") or {}).get("quant"):
+            # (model-names-quant-145 item 4: the install's config may be a quant's own file now - the family's most
+            #  recent config recording this quant says which model the install runs, as setup_prev_for's does)
+            model = next((c["installer"]["quant"] for c in map(read_json, configs())
+                          if config_family(c) == "deepseek" and (c.get("installer") or {}).get("quant") and
+                          (c.get("installer") or {}).get("ds4_quant", "exl3") == quant), DS4)
     cfg_path = ds4_config_path(quant, model, hip, d)   # (item 4: a quant's own file; the install's own when it
     old = read_json(cfg_path) if cfg_path != base else before   #  records this quant and model)
     # --tp is the tensor-parallel group: two equal GPUs per group (a GPU without an equal neighbour runs
@@ -12671,8 +12682,9 @@ def ernie_config_path(quant: str) -> Path:
     named after the tier: saguaro-ernie55-ernie-s.json."""
     base = CN.locate(ROOT, "ernie55")
     old = read_json(base) if base.is_file() else {}
-    if (old.get("installer") or {}).get("ds4_quant") == quant:
-        return base
+    inst = old.get("installer") or {}
+    if not inst or inst.get("ds4_quant") == quant:
+        return base   # (the install's own file: this tier's, or a config with no record - kept in place as ever)
     rest = re.sub(r"[^a-z0-9_.]+", "-", quant).strip("-.") or "own"
     return CN.locate(ROOT, f"ernie55-{rest}")
 
@@ -18005,15 +18017,14 @@ def ling_config_path(gguf: Path, key: str | None) -> Path:
     file keeps its name: the one file a setup before wrote for any GGUF is adopted while it runs this one."""
     if key is not None:
         return CN.locate(ROOT, Q.config_stem("ling", key))
-    stem = re.sub(r"[^a-z0-9_.]+", "-", re.sub(r"^ling-3[.]2-air-?", "", gguf_stem(gguf).lower())).strip("-.") or "own"
-    own = CN.locate(ROOT, f"ling-3.2-air-{stem}")
-    if own.is_file():
-        return own
     base = CN.locate(ROOT, Q.config_stem("ling", None))
     old = read_json(base) if base.is_file() else {}
-    if old and str(flag_value(old.get("args") or [], "--gguf") or "") == str(gguf):
-        return base
-    return own
+    if not base.is_file():
+        return base   # (a fresh install: the one file's name as ever - a second GGUF gets one of its own)
+    if str(flag_value(old.get("args") or [], "--gguf") or "") == str(gguf):
+        return base   # (the one file a setup before wrote, running this GGUF: kept in place, its name kept)
+    stem = re.sub(r"[^a-z0-9_.]+", "-", re.sub(r"^ling-3[.]2-air-?", "", gguf_stem(gguf).lower())).strip("-.") or "own"
+    return CN.locate(ROOT, f"ling-3.2-air-{stem}")
 
 
 def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
@@ -18698,8 +18709,9 @@ def nemochonk_config_path(geometry: str, pack_name: str | None = None, model_fil
     if pack_name is None or model_file is None:
         return base
     old = read_json(base) if base.is_file() else {}
-    if (old.get("installer") or {}).get("quant") == pack_name:
-        return base
+    inst = old.get("installer") or {}
+    if not inst or inst.get("quant") == pack_name:
+        return base   # (the install's own file: this pack's, or a config with no record - kept in place as ever)
     from tools.nemochonk import setup as NC
     head = (NC.model(geometry)["name"] + "-Preview").lower()
     rest = re.sub(r"[^a-z0-9_.]+", "-",
@@ -18715,8 +18727,9 @@ def glimmer_config_path(pack_name: str | None = None, model_file=None) -> Path:
     if pack_name is None or model_file is None:
         return base
     old = read_json(base) if base.is_file() else {}
-    if (old.get("installer") or {}).get("quant") == pack_name:
-        return base
+    inst = old.get("installer") or {}
+    if not inst or inst.get("quant") == pack_name:
+        return base   # (the install's own file: this pack's, or a config with no record - kept in place as ever)
     from tools.glimmer import setup as GL
     rest = re.sub(r"[^a-z0-9_.]+", "-",
                   re.sub(rf"^{re.escape(GL.NAME.lower())}-?", "", gguf_stem(model_file).lower())).strip("-.")

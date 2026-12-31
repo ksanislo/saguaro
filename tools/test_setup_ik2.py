@@ -558,7 +558,9 @@ class Steps(unittest.TestCase):
         self.assertTrue(slots.is_dir() and slots.name == "slots")
         self.assertEqual(cfg["env"], {"SAGUARO_IK2_ROOM_MB": "1024", "SAGUARO_IK2_WARM": str(maya.IK2_PROFILE)})
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 1.0, "top_p": 1.0}, "high"))
-        self.assertEqual((cfg["model_name"], cfg["gpu"], cfg["tokenizer"]), ("inkling-2-mini", [2], str(tok)))
+        self.assertEqual((cfg["model_name"], cfg["gpu"], cfg["tokenizer"]),
+                         ("Inkling-2-Mini-UD-Q4_K_XL", [2], str(tok)))   # (model-names-quant-145 item 1: the
+                                             #  GGUF's own name with its quant)
         inst = cfg["installer"]
         self.assertEqual((inst["family"], inst["ik2_quant"], inst["cards"], inst["measured"], inst["drafting"]),
                          ("ik2", Q.IK2_QUANT, 1, True, "off"))

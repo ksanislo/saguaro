@@ -659,7 +659,8 @@ class TestSetupWiring(unittest.TestCase):
 
     def test_write_config_is_the_host_config_with_the_envelope(self):
         d = self.root / "models" / "NemoChonk-Nano-95B-A7B"
-        files = {"model": d / "m.gguf", "model_files": [d / "m.gguf"],
+        files = {"model": d / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+                 "model_files": [d / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"],
                  "mmproj": d / "mm.gguf", "mtp": d / "mtp.gguf"}
         pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 16.0}]}
         with patch.object(maya, "ROOT", self.root), \
@@ -671,7 +672,8 @@ class TestSetupWiring(unittest.TestCase):
         self.assertEqual(cfg["engine"], "model-host")
         self.assertTrue(cfg["exe"].endswith("saguaro-model" + (".exe" if os.name == "nt" else "")))
         self.assertEqual(cfg["family"], "nemochonk")             # (the host's registered name)
-        self.assertEqual(cfg["model_name"], "NemoChonk-Nano-95B-A7B")
+        self.assertEqual(cfg["model_name"], "NemoChonk-Nano-95B-A7B-Preview-MXFP4")   # (model-names-quant-145
+                                             #  item 1: the model file's own name with its quant)
         self.assertEqual(cfg["installer"]["family"], "mistral5")  # (the server's family name for it)
         self.assertEqual(cfg["installer"]["nemochonk_geometry"], "nano")
         self.assertEqual(cfg["installer"]["quant"], "mxfp4")
@@ -680,7 +682,7 @@ class TestSetupWiring(unittest.TestCase):
         self.assertEqual(cfg["parallel"], 2)
         self.assertEqual(cfg["draft"], NC.DRAFT)                 # (the MTP head's width, 3)
         self.assertTrue(cfg["mtp_pack"].endswith("mtp.gguf"))
-        self.assertTrue(cfg["pack"].endswith("m.gguf"))
+        self.assertTrue(cfg["pack"].endswith("NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"))
         self.assertEqual(cfg["devices"], [0])
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
