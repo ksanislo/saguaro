@@ -144,6 +144,9 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_BATCH_GDN_GROUPS",
     "SAGUARO_BATCH_GRAPH_LAYOUTS",
     "SAGUARO_BATCH_GROUPS_NV_SERIAL",
+    "SAGUARO_BATCH_SELF_COMMIT",   # (batch family, but --repeatable does not touch it: a one-token window
+                                   # self-commits even on the single slot the mode pins, and apply() neither
+                                   # pins nor refuses the switch - repeatable.hpp, config/options.hpp)
        "SAGUARO_BATCH_TELEMETRY",
     "SAGUARO_BATCH_YIELD_CHUNKS",
     "SAGUARO_BENCH_QMIXED",
