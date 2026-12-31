@@ -85,7 +85,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, status_snapshot, turbo_live, turn_record, vision_scale  # noqa: E402
+from serve import admin, auth, capacity, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, status_snapshot, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
 from serve.families import ds4_pictures, glimmer, glm_pictures, hy4_pictures, ik2_vision, ling_pictures, mistral5, mm3_pictures, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's, Ling's, GLM's, DeepSeek's and Hy4's picture facts)
@@ -4953,6 +4953,23 @@ class Service:
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
+        # PLAN-serve-capacity-145: GET /capacity's own facts.  advise: the owner's "advise" block (main validates
+        # it against config/settings.toml and sets it); static_facts: what the run config says with nothing
+        # loaded ({slots, per_chat, images} - main sets them); speed_facts: the measured per-model figures
+        # ({model: {load_s, write, read, bpt} - the done block and the loads fill them); last_request_end /
+        # engine_ready_at: the two clocks idle_s reads (a poll never resets them); last_error: the last load
+        # failure or engine death, one sentence shared with the log; _card_blocked / _blocked_watch: the
+        # background look at the cards while nothing is loaded (the contract's "blocked").
+        self.advise = None
+        self.static_facts = {}
+        self.speed_facts = {}
+        self.last_request_end = None
+        self.engine_ready_at = time.time()
+        self.last_error = None
+        self._card_blocked = None
+        self._blocked_watch = None
+        self._blocked_stop = threading.Event()             # (PLAN-serve-capacity-145: the card watch's stop)
+        self.blocked_poll_s = 3.0                          # (the contract: "looked at every few seconds in the background")
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.config_path = None                          # the run config (a context change is saved into it)
@@ -5464,8 +5481,8 @@ class Service:
                 print(f"[saguaro] loading the model again after an idle unload {asked_by()} (a minute or so) ...",
                       flush=True)
             else:
-                code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-                words = f"exit code {code}" if code is not None else "exit code not reported yet: it is still ending"
+                words = self._engine_death_words()      # (PLAN-serve-capacity-145: the log line and /capacity's
+                self._note_engine_death(words)          #  error share the one sentence)
                 print(f"[saguaro] the engine had stopped ({words}); starting it again "
                       "(a minute or two) ...", flush=True)
             try:
@@ -5478,6 +5495,8 @@ class Service:
             self._start_failure = None
             self.unloaded = False
             self.stop_why = None                         # (running again: a death from here on is the engine's own)
+            self.last_error = None                       # (PLAN-serve-capacity-145: the engine is back - /capacity's
+            self.engine_ready_at = time.time()           #  error is gone; idle_s counts from here until a request ends)
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
@@ -6026,6 +6045,284 @@ class Service:
     def expires_at(self):
         limit = self.idle_limit()
         return (self.last_request_at or self.started_at) + limit if limit else None
+
+    # ---- PLAN-serve-capacity-145: GET /capacity (the contract is ref/CHOLLA-API.md; the state mapping's table
+    # ---- is in REPORT-serve-capacity-145.md).  Polled every 2 s: no engine round trip, no file reads per call,
+    # ---- no chat text, no slow lock - the engine's last reported figures and the conversation table's counts.
+
+    def _engine_death_words(self) -> str:
+        """The engine's death as one sentence - the log line and /capacity's error share it (one source)."""
+        code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+        return f"exit code {code}" if code is not None else "exit code not reported yet: it is still ending"
+
+    def _note_engine_death(self, words: str) -> None:
+        """/capacity's "error" for a dead engine: set on the FIRST notice of the death (the background watch, a
+        request's restart or the poll itself), kept until the next good load clears it - "at" is then the notice's
+        time, said so in the report.  The caller's log line prints the same words."""
+        if self.last_error is None:
+            self.last_error = {"code": errors.ENGINE_CRASHED.name,
+                               "message": f"the engine had stopped ({words})", "at": time.time()}
+
+    def capacity_state(self) -> tuple:
+        """(state, target, error) - the five states and no others (PLAN-serve-capacity-145): ready, loading,
+        switching, unloaded, failed.  Every state the server and the supervisor know today is mapped here -
+        /health's "updating" and "reloading" are loading, a switch in flight (model_restart) is switching, the
+        engine ended by the idle unload is unloaded, and the engine dead without one is failed with the last
+        error.  The table is in REPORT-serve-capacity-145.md."""
+        if self.updater is not None and self.updater.busy():
+            return "loading", self.model, self.last_error
+        if self.reloading():
+            return "loading", self.model, self.last_error
+        restart = getattr(self, "model_restart", None)
+        if restart:
+            return "switching", restart.get("model") or None, self.last_error
+        eng = self.engine
+        if not hasattr(eng, "alive") or eng.alive():
+            return "ready", None, None
+        if self.unloaded:
+            return "unloaded", None, None
+        self._note_engine_death(self._engine_death_words())
+        return "failed", None, self.last_error
+
+    def _slots_total(self) -> int | None:
+        """Chats at once: the engine's own places when it runs, else the config's (the static fact main sets)."""
+        eng = self.engine
+        if hasattr(eng, "alive") and not eng.alive():
+            return self.static_facts.get("slots")
+        n = max(int(getattr(eng, "multi", 0) or 0), int(getattr(eng, "batch", 0) or 0), 0)
+        return n or self.static_facts.get("slots")
+
+    def _per_chat(self) -> int | None:
+        """One chat's context: the engine's --max-context when it runs, else the config's own (None: neither says)."""
+        eng = self.engine
+        if hasattr(eng, "alive") and eng.alive():
+            n = int(getattr(eng, "max_context", 0) or 0)
+            if n:
+                return n
+        n = self.static_facts.get("per_chat")
+        return int(n) if n else None
+
+    def capacity(self) -> dict:
+        """GET /capacity (PLAN-serve-capacity-145 + ref/CHOLLA-API.md): what this host has loaded and how much
+        it can take.  Field order as the contract lists it; a figure that is not known is left out, never
+        guessed.  The context figures come from the ONE function the Monitor's panel and /metrics read
+        (_engine_context), so the page, the metrics and this answer never disagree."""
+        now = time.time()
+        state, target, err = self.capacity_state()
+        eng = self.engine
+        alive = not hasattr(eng, "alive") or eng.alive()
+        if alive:
+            s = getattr(eng, "load_s", None)      # (the engine's own figure for its last load: the model's load_s)
+            if isinstance(s, (int, float)) and not isinstance(s, bool) and s > 0:
+                self._speed_facts()["load_s"] = s
+        out = {"format": capacity.FORMAT, "version": SAGUARO_VERSION, "started_at": int(self.started_at),
+               "state": state}
+        if alive or state in ("loading", "switching"):
+            out["model"] = self.model
+            if self.model_quant:
+                out["quant"] = self.model_quant
+        out["images"] = self.reads_images
+        if target:
+            out["target"] = target
+        if state in ("loading", "switching"):
+            # (the load in flight: since it started.  eta_s from this machine's earlier loads of this model -
+            #  the speed facts record them; share only where the engine reports it, which here it does not.)
+            since = ((getattr(self, "model_restart", None) or {}).get("started") if state == "switching"
+                     else (self.reload.get("started") if isinstance(self.reload, dict) else None))
+            if since:
+                out["load"] = {"since": int(since)}
+                f = self.speed_facts.get(target or self.model)   # (eta_s from this machine's earlier loads of the
+                prev = (f or {}).get("load_s")                   #  model that is coming; none yet: left out)
+                if prev:
+                    eta = prev - (now - since)
+                    if eta > 0:
+                        out["load"]["eta_s"] = round(eta, 1)
+        if err:
+            out["error"] = err                          # (the last failure, kept until the next good load clears it)
+        held = self._card_blocked             # (once: the watch may clear it in between)
+        if held and state != "ready":
+            out["blocked"] = dict(held)   # (a foreign program holds the cards: any state but ready)
+        with self.status_lock:
+            busy = bool(self.status.get("busy"))
+            waiting = len(self.waiting)
+            queued_all = int(self.status.get("queued") or 0)
+            active = self.active
+            convs = self._convs_list(now)
+        slots_total = self._slots_total()
+        per_chat = self._per_chat()
+        panel = self._engine_context(convs) if alive else None
+        total = panel["capacity"]["tokens"] if panel else None
+        backed = None
+        ub = self._context_unbacked()
+        if ub and ub.get("bytes", 0) > 0 and ub.get("need"):
+            backed = min(1.0, ub["room"] / ub["need"])     # (the fraction of the set context the host can back)
+        adv = capacity.advise_facts(slots_total, per_chat, total, self.advise, backed)
+        slots_out = {}
+        if slots_total:
+            slots_out["total"] = slots_total
+            slots_out["busy"] = active
+            slots_out["advised"] = adv.get("slots", slots_total)
+        ctx_out = {}
+        if per_chat:
+            ctx_out["per_chat"] = per_chat
+        if "context" in adv:
+            ctx_out["advised"] = adv["context"]
+        if panel:
+            ctx_out["total"] = total
+            ctx_out["active"] = panel["active"]["tokens"]
+            ctx_out["kept"] = panel["kept"]["tokens"]
+        if slots_out:
+            out["slots"] = slots_out
+        if ctx_out:
+            out["context"] = ctx_out
+        out["queued"] = waiting
+        out["paused"] = max(0, queued_all - waiting)       # (started, waiting to go on: the queue counts both)
+        if busy or waiting:
+            out["idle_s"] = 0                              # (a request runs or waits: no idle seconds)
+        else:
+            since = self.last_request_end or self.engine_ready_at or self.started_at
+            out["idle_s"] = int(max(0, now - since))
+        if state in ("ready", "loading", "switching"):
+            # (the idle unload's countdown: null = stays loaded; left out while nothing is loaded)
+            exp = self.expires_at()
+            out["unloads_in_s"] = None if exp is None else int(max(0, exp - now))
+        f = self.speed_facts.get(self.model)
+        if f:
+            rt = capacity.median(f["read"])                    # (the loaded model's measured figures, from real
+            if rt:                                             #  work only: the contract leaves them out when
+                out["read_tps"] = round(rt, 1)                 #  nothing measured them yet)
+            wt = capacity.median(f["write"])
+            if wt:
+                out["write_tps"] = round(wt, 1)
+            bpt = capacity.median(f["bpt"])
+            if bpt:
+                out["bytes_per_token"] = round(bpt, 1)
+        out["abilities"] = capacity.abilities_of(self.template, images=self.reads_images,
+                                                 video=isinstance(self.vision, Vision))
+        out["priority_range"] = [0, 9]                     # (the rank counts for running answers: they step aside)
+        hw = self._hardware()
+        if hw:
+            out["hardware"] = hw                           # (the contract's last field: a background reading,
+                                                           #  at most 10 s old - left out when it is not)
+        return out
+
+    def start_blocked_watch(self) -> None:
+        """PLAN-serve-capacity-145: the background card watch behind /capacity's "blocked" - started from serve()
+        and take_over(), one thread per process (the guard, as start_telemetry's)."""
+        if self._blocked_watch is None:
+            self._blocked_stop.clear()
+            self._blocked_watch = threading.Thread(target=self._blocked_watch_loop,
+                                                   name="card-blocked-watch", daemon=True)
+            self._blocked_watch.start()
+
+    def _blocked_watch_loop(self) -> None:
+        while not self._blocked_stop.is_set():
+            self._poll_blocked()
+            self._blocked_stop.wait(self.blocked_poll_s)
+
+    def _poll_blocked(self) -> None:
+        """One look of the watch: the engine running, or the card's memory back - the block lifts; a foreign
+        program still holds the cards while nothing is loaded - /capacity says blocked, since the FIRST notice
+        (the same CardInUse a waiting request's heartbeats carry, MEM-9 / D-038).  Never in a request's path:
+        this runs on the watch's own thread, every few seconds."""
+        try:
+            alive = not hasattr(self.engine, "alive") or self.engine.alive()
+        except Exception:   # noqa: BLE001 - an engine that raises about being alive reads as ended
+            alive = False
+        if alive:
+            self._card_blocked = None
+            return
+        try:
+            self._check_card_room()
+            self._card_blocked = None
+        except CardInUse:
+            if self._card_blocked is None:
+                self._card_blocked = {"reason": CARD_IN_USE, "since": time.time()}
+        except Exception:   # noqa: BLE001 - a reading that fails says nothing, never a block
+            pass
+
+    def _speed_facts(self, model=None) -> dict:
+        """The model's measured figures (PLAN-serve-capacity-145 step 4) - {"load_s", "write", "read", "bpt"}:
+        bounded deques the done block fills and the loads fill, created on first use.  The router's numbers -
+        nothing in Saguaro uses them; in memory only, a restart starts them over (only when known)."""
+        model = model or self.model
+        f = self.speed_facts.get(model)
+        if f is None:
+            f = self.speed_facts[model] = {"load_s": None,
+                                           "write": collections.deque(maxlen=20),
+                                           "read": collections.deque(maxlen=20),
+                                           "bpt": collections.deque(maxlen=50)}
+        return f
+
+    def _note_speeds(self, stat, prompt_n, n, read_n, eng_read, sampling, last) -> None:
+        """PLAN-serve-capacity-145 step 4: this request's figures into the loaded model's speed facts.
+        write_tps: an answer of 200+ tokens that ran ALONE (no other chat decoding beside it, no read beside it),
+        from the engine's own decode clock of the request; read_tps: a real prompt read of 4,096+ tokens,
+        likewise alone, from the engine's own read figure or the server's own span of it; bytes_per_token: the
+        request as sent (prepare's _wire_bytes, pictures not counted) over its prompt tokens - prompts of 1,000+
+        tokens.  A figure the request does not give: nothing recorded (the contract: only when known)."""
+        if not (isinstance(prompt_n, int) and isinstance(n, int)):
+            return
+        alone = not stat.read_shared and stat.shared_max <= 1
+        f = self._speed_facts()
+        dm = (last or {}).get("decode_ms")
+        if n >= 200 and alone and isinstance(dm, (int, float)) and not isinstance(dm, bool) and dm > 0:
+            f["write"].append(n / (dm / 1000.0))
+        rn = read_n if isinstance(read_n, int) else 0
+        if rn >= 4096 and alone:
+            if eng_read and isinstance(eng_read[1], (int, float)) and eng_read[1] > 0:
+                f["read"].append(rn / (eng_read[1] / 1000.0))     # (the engine's own: new tokens over its read's time)
+            elif stat.read_t0 and stat.first_token and stat.first_token > stat.read_t0:
+                f["read"].append(rn / (stat.first_token - stat.read_t0))
+        wb = (sampling or {}).get("_wire_bytes")
+        if prompt_n >= 1000 and isinstance(wb, (int, float)) and not isinstance(wb, bool) and wb > 0:
+            f["bpt"].append(wb / prompt_n)
+
+    def _hardware(self) -> dict | None:
+        """/capacity's "hardware" (the contract): the cards and the RAM as the telemetry's own sampler reads them
+        - a background reading, never one this request's path takes - and never older than 10 s (a stale reading
+        says nothing: the field is left out).  "vram_other": what other programs hold on the card - the card's
+        used bytes minus this server's own engine's and picture encoder's, as NVML's own process list tells them
+        (gpu_map.held_by); left out where our own share is not known (NVML lists no processes - an AMD card's, a
+        pid namespace the server does not share).  A figure that is not known is left out, never guessed."""
+        tele = getattr(self, "telemetry", None)
+        now = getattr(tele, "now", None) or {}
+        at = now.get("sampled_at")
+        if not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - at > 10.0:
+            return None
+        out = {}
+        cards = now.get("vram")
+        if isinstance(cards, list) and cards:
+            listed = {pid for c in cards if isinstance(c, dict) for pid in (c.get("procs") or {})}
+            v = self.vision
+            vproc = getattr(v, "proc", None) if v is not None else None
+            mine = nvml_pids(getattr(getattr(self.engine, "proc", None), "pid", None), listed) \
+                | nvml_pids(getattr(vproc, "pid", None), listed)
+            cl = []
+            for c in cards:
+                if not isinstance(c, dict):
+                    continue
+                used, total = c.get("used"), c.get("total")
+                if not isinstance(used, (int, float)) or isinstance(used, bool) \
+                        or not isinstance(total, (int, float)) or isinstance(total, bool):
+                    continue                       # (a card the sampler cannot read: nothing to say)
+                card = {"vram_total": int(total), "vram_used": int(used)}
+                if c.get("name"):
+                    card["name"] = str(c["name"])
+                procs = c.get("procs") if isinstance(c.get("procs"), dict) else None
+                if procs:
+                    ours = gpu_map.held_by(procs, mine)
+                    if ours is not None:
+                        card["vram_other"] = max(0, int(used) - int(ours))
+                cl.append(card)                  # (total and used are known: the card is worth saying)
+            if cl:
+                out["cards"] = cl
+        rt, ru = now.get("ram_total"), now.get("ram_used")
+        if isinstance(rt, (int, float)) and not isinstance(rt, bool) and rt > 0 \
+                and isinstance(ru, (int, float)) and not isinstance(ru, bool):
+            out["ram_total"] = int(rt)
+            out["ram_available"] = int(max(0, rt - ru))
+        return out or None
 
     def delete_leftover(self, path) -> dict:
         """The Models page's files no model uses: one deleted (models.delete_leftover)."""
@@ -6865,6 +7162,12 @@ class Service:
         win = info.get("kv_resident") if isinstance(info.get("kv_resident"), (int, float)) else 0
         stream = 0 < win < max_ctx                         # (the "Now" rows' split, the same rule)
         used = vram_pos = ram_pos = 0
+        # PLAN-serve-capacity-145: the gateway's two figures out of the same rows - ACTIVE: chats answering or
+        # being read now (a row with a turn; a chat in the middle of its hand-over is in a slot, so it counts
+        # here); KEPT-IDLE: idle rows the engine still holds (its slot not given back), which make way when room
+        # is needed.  Together with the parked positions below they are the answer's context.kept; no token is
+        # counted twice (used = active + kept-idle, and free = capacity - active - kept).
+        active = kept_idle = 0
         for e in convs:
             # PLAN-context-panel-held: a row the engine holds now counts - a turn in a slot, or an idle row whose
             # slot it has not given back (BIDLE).  The rows built without the figure keep the 1.3.6 reading: the
@@ -6876,6 +7179,10 @@ class Service:
                 continue                                   # (not what the engine holds now)
             n = int(e.get("context_used") or 0)
             used += n
+            if e.get("state") == "idle":
+                kept_idle += n
+            else:
+                active += n
             if stream:
                 vram_pos += min(n, int(win))
                 ram_pos += max(0, n - int(win))
@@ -6892,6 +7199,9 @@ class Service:
             used = int(used * keep)
             vram_pos = int(vram_pos * keep)
             ram_pos = used - vram_pos                       # (one floor: the split still sums to used)
+            active = int(active * keep)
+            kept_idle = used - active                       # (one floor for the gateway's two as well: they
+                                                            #  still sum to used, never a token apart)
         fc_bytes = self._session_file_cache()               # (PLAN-context-panel-held: the OS page cache's share
         #  of the saved conversations' folder - None where there is nothing to measure)
         ub = self._context_unbacked()                       # (PLAN-ctx-bar-unbacked: the bar's red tail)
@@ -6903,6 +7213,13 @@ class Service:
                 "parked": {"bytes": parked, **({"tokens": parked_tok} if parked and parked_tok is not None else {}),
                            **({"conversations": parked_n} if parked_n is not None else {}),
                            **({"budget_bytes": park_budget} if park_budget is not None else {})},
+                # PLAN-serve-capacity-145: the gateway's two figures (GET /capacity's context.active / context.kept,
+                # out of these same rows): ACTIVE - chats answering or being read now; KEPT - idle chats still in
+                # VRAM / RAM that make way when room is needed (the held idle rows plus the engine's parked
+                # positions).  active + kept = used + parked_tok, and free = capacity - active - kept: no token
+                # counted twice.
+                "active": {"tokens": active},
+                "kept": {"tokens": kept_idle + (parked_tok or 0)},
                 # PLAN-context-panel-held: the saved conversations' session files in the OS page cache - the OS
                 # holds that context in RAM (a restore reads it from there), separately labelled from the engine's
                 # own park, and never counted against capacity (the OS can drop it any moment).  Absent when
@@ -7383,6 +7700,10 @@ class Service:
         # the reply's opening: the tokens the generation prompt (and a thinking-off close or a forced call) adds
         # (not DeepSeek: maya-ds4 has no gt= key, so its prompts skip this second render)
         given["_gen_tail"] = 0
+        if len(ids) >= 1000:
+            # (PLAN-serve-capacity-145 step 4: bytes_per_token's numerator - the request's messages and tools as
+            #  sent, pictures not counted.  Only prompts of 1,000+ tokens count, so small prompts pay nothing.)
+            given["_wire_bytes"] = capacity.wire_prompt_bytes(asked, tools)
         try:
             if not getattr(self.template, "deepseek", False):
                 bare = self.render_ids(messages, tools, {**kwargs, "add_generation_prompt": False}, "")
@@ -8320,7 +8641,10 @@ class Service:
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
-                print("[saguaro] the engine had stopped; starting it again (a minute or two) ...", flush=True)
+                words = self._engine_death_words()      # (PLAN-serve-capacity-145: one sentence, as ensure_engine's)
+                self._note_engine_death(words)
+                print(f"[saguaro] the engine had stopped ({words}); starting it again (a minute or two) ...",
+                      flush=True)
                 self.restart_engine()
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced, len(ids))   # (the thinking budget counts from where it got to;
@@ -9107,6 +9431,8 @@ class Service:
             book = None                                 # (the savings' count: add() below queues it for the ledger's
                                                          #  writer thread - a slow disk never waits on this request)
             with self.status_lock:
+                self.last_request_end = time.time()     # (PLAN-serve-capacity-145: idle_s counts from a request's
+                #  end - set here, not only on the counted DONE path, so a cut or errored request ends the idle too)
                 stat.at_engine = False
                 self.waiting.discard(stat)
                 self.current_requests.discard(stat)
@@ -9163,6 +9489,9 @@ class Service:
                         "turbo": dict(stat.turbo) if stat.turbo else None,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
+                    self._note_speeds(stat, len(ids), n, read_n, eng_read, sampling, last)
+                    # (PLAN-serve-capacity-145 step 4: this request's figures into the model's speed facts -
+                    #  the router's numbers; a figure the request does not give records nothing)
                     self._turn_record(stat, ids, n, finish, turn_err, last, read_n, eng_read, time.time())
                     t = self.totals
                     # (PLAN-f8: no peak is recorded here - the peaks are the highest per-second samples seen,
@@ -9419,6 +9748,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                                              guard=svc._loop_guard_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
+        sampling["_wire_bytes"] = kw.get("_wire_bytes")       # (PLAN-serve-capacity-145 step 4: bytes_per_token)
         if kw.get("_gen_tail"):                            # (PLAN-port-conv-reuse: every round re-renders - the
             sampling["_gen_tail"] = kw["_gen_tail"]        #  reply's opening and the turn's messages are this
         if kw.get("_turn") is not None:                    #  round's, not the first one's: the engine must
@@ -9966,6 +10296,20 @@ def key_list(value) -> list[str]:
     list in the config ("api_key": ["k1", "k2"], for a key that contains a comma); an object entry (see key_entries)
     contributes just its "key"."""
     return [e["key"] for e in key_entries(value)]
+
+
+def unmanaged_key_warnings(entries) -> list:
+    """PLAN-serve-key-rights-145 (review N2, pinned here): one warning line per key entry with no "manage" field -
+    it keeps today's rights and may delete models; named by its place or its "name", never the key.  main() prints
+    these at startup; serve/test_capacity.py pins the same lines through a real start."""
+    out = []
+    for n, ent in enumerate(entries, 1):
+        if ent.get("manage") is None:
+            nm = ent.get("name")
+            place = f"api_key entry {n}" + (f" ({nm!r})" if nm else "")
+            out.append(f'[saguaro] warning: {place} has no "manage" right: it may load, unload, switch, download and '
+                       f'delete models and change settings (set "manage": "none", "load" or "all" to restrict it)')
+    return out
 
 
 def parse_allow(value) -> list:
@@ -10649,7 +10993,8 @@ def make_handler(svc: Service):
                                                  guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
-            oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+            oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
+                    "_wire_bytes": kw.get("_wire_bytes")}      # (step 4: bytes_per_token's numerator)
             if kw.get("_gen_tail"):
                 oreq = {**oreq, "_gen_tail": kw["_gen_tail"]}
             if kw.get("_img_keys"):                         # (the pictures' keys, as in run_with_mcp)
@@ -11053,33 +11398,44 @@ def make_handler(svc: Service):
                     return
                 # fast-status-145: the body is built by Service.status_payload (live or by the snapshot)
                 self._json(200, snap["status"] if snap else svc.status_payload())
+            elif path == "/capacity":
+                # (PLAN-serve-capacity-145: the gateway's poll - what this host has loaded and how much it can
+                #  take.  Any key of any right, like /slots and /status; HEAD answers it too, do_HEAD below.)
+                if self._authorized():
+                    try:
+                        self._json(200, (snap or {}).get("capacity") or svc.capacity())
+                    except Exception:   # (said in the log - the handler's own traceback goes to a pipe nobody reads)
+                        print("[saguaro] /capacity failed:\n" + traceback.format_exc(), flush=True)
+                        raise
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
                     # fast-status-145: the body is built by Service.models_payload (live or by the snapshot; a copy,
                     # the snapshot's own is never changed)
                     out = snap["models"] if snap else svc.models_payload()
                     out = {**out, "data": list(out["data"])}
-                    # (PLAN-serve-key-rights-145 part 2: ?installed=1 lists the OTHER installed models after the
-                    #  current one - the exact name a request must use (the config's name, the one find_config and
-                    #  the switch accept), its context limit, whether it reads pictures (from its config; never
-                    #  guessed, so text alone unless the config says images), loaded or unloaded, and no paths.  It
-                    #  also says whether this server switches by request (load_by_name, pin_model, supervisor).
-                    #  model_listing is files only - no card query, no weights read - so this is cheap to poll.
-                    #  Without the parameter the answer above is sent, byte for byte as before.)
+                    loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
+                    # (PLAN-serve-capacity-145 + ref/CHOLLA-API.md: ?installed=1 lists EVERY installed model in
+                    #  the contract's entry shape - the loaded one first, one entry per model name under the name
+                    #  a request must send (the config's model_name, never its file's name where they differ),
+                    #  each config's own facts (N1: a config that names no context gets no context_length), the
+                    #  missing ones out, aliases inside their entry.  The loaded entry's advised context is the
+                    #  one /capacity just computed, so the two answers never disagree.  The branch is no longer
+                    #  files only: it shares /capacity's answer - the engine's last reported figures, the
+                    #  telemetry's background reading and the live RAM figure, no engine round trip, no weights
+                    #  read and no card query in the request path (the card watch is its own thread) - so this
+                    #  is still cheap to poll.  Without the parameter the answer above is sent, byte for byte
+                    #  as before.)
                     q_installed = parse_qs(urlsplit(self.path).query).get("installed", [""])[0].lower()
                     if q_installed in ("1", "true", "yes", "on"):
-                        served = model_api.name_key(svc.model)
-                        for e in svc.model_listing():
-                            if e.get("running") or model_api.name_key(e.get("model")) == served:
-                                continue                       # the current model - already first, under its own id
-                            s = e.get("settings") or {}
-                            ctx = s.get("context")
-                            out["data"].append({
-                                "id": model_api.public_name(Path(e["file"])), "object": "model", "owned_by": "saguaro",
-                                "status": {"value": "loaded" if e.get("running") else "unloaded"},
-                                "meta": {"n_ctx": ctx}, "context_length": ctx,
-                                "architecture": {"input_modalities": ["text", "image"] if s.get("images") else ["text"],
-                                                 "output_modalities": ["text"]}})
+                        cap = (snap or {}).get("capacity") or svc.capacity()
+                        out["data"] = capacity.installed_entries(
+                            snap["listing"] if (snap or {}).get("listing") is not None else svc.model_listing(),
+                            loaded_aliases=svc.aliases,
+                            advise=svc.advise,
+                            loaded_advised=(cap.get("context") or {}).get("advised"),
+                            engine_alive=loaded,
+                            error=cap.get("error") if cap.get("state") == "failed" else None,
+                            abilities=cap.get("abilities"), speeds=svc.speed_facts)
                         out["can_switch"] = {
                             "by_request": bool(getattr(svc, "load_by_name", False))
                                             and not getattr(svc, "pin_model", False)
@@ -11103,6 +11459,27 @@ def make_handler(svc: Service):
                     self._job_get()
             else:
                 self._err(errors.NOT_FOUND, "not found")
+
+        def do_HEAD(self):
+            # (PLAN-serve-capacity-145: HEAD /capacity - the gateway may poll with HEAD; the answer's length is
+            #  the body's, the body itself never goes.  HEAD/GET only, as the contract says; every other path
+            #  keeps the base class's 501.)
+            path = self.path.split("?")[0].rstrip("/")
+            if path != "/capacity":
+                self.send_response(501)
+                self.end_headers()
+                return
+            if not self._authorized():
+                return                                    # (the 401 went out with _authorized)
+            try:
+                body = json.dumps(svc.capacity(), ensure_ascii=False).encode()
+            except Exception:   # (said in the log, as do_GET's is)
+                print("[saguaro] /capacity failed:\n" + traceback.format_exc(), flush=True)
+                raise
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
 
         def _foreign_page(self) -> bool:
             """A browser page on another site (its Origin neither this server nor in cors_origins): it can post a
@@ -11836,6 +12213,7 @@ def make_handler(svc: Service):
                     sampling["_prefill"] = kw["_prefill"]
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
+                sampling["_wire_bytes"] = kw.get("_wire_bytes")   # (PLAN-serve-capacity-145 step 4)
                 if kw.get("_gen_tail"):
                     sampling["_gen_tail"] = kw["_gen_tail"]
                 if kw.get("_img_keys"):                     # (the pictures' keys, as in run_with_mcp)
@@ -11893,6 +12271,7 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
+            req = {**req, "_wire_bytes": kw.get("_wire_bytes")}   # (PLAN-serve-capacity-145 step 4)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):                            # the reply's opening (gt=)
                 req = {**req, "_gen_tail": kw["_gen_tail"]}
@@ -12011,6 +12390,7 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
+            req = {**req, "_wire_bytes": kw.get("_wire_bytes")}   # (PLAN-serve-capacity-145 step 4)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):                            # the reply's opening (gt=)
                 req = {**req, "_gen_tail": kw["_gen_tail"]}
@@ -12239,6 +12619,7 @@ def start_heap_trim() -> threading.Thread | None:
 def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPServer:
     svc.start_telemetry()
     start_status_snapshot(svc)   # (fast-status-145: the status routes read the background snapshot)
+    svc.start_blocked_watch()              # (PLAN-serve-capacity-145: /capacity's "blocked", looked at in the background)
     httpd = Server((host, port), make_handler(svc))
     httpd.allow = list(allow)
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
@@ -12355,6 +12736,13 @@ class LoadState:
         self.family = family or ""                # the engine's family: which milestone table its log lines read by
         self.t0 = time.time()
         self.status, self.error = "loading", None
+        self.failed_at = None                        # (PLAN-serve-capacity-145: when the load failed - /capacity's error.at)
+        self.failed_code = None                      # (PLAN-serve-capacity-145: its error's code, ERR-12 / ERR-14, None when neither)
+        # PLAN-serve-capacity-145: what the run config says (GET /capacity and ?installed=1 answer from here while
+        # the engine is not there yet, so the gateway reads the same static facts before and after the load):
+        # main sets it from the config before the first connection ({slots, per_chat, images, advise, quant, family}).
+        self.static_facts = {}
+        self._listing_cache = None                   # (PLAN-serve-capacity-145: ?installed=1's entries, 2 s - the page and the gateway poll it)
         self.failed_seen = threading.Event()      # a /health that told the supervisor about the failure
         # the crash of a load (P125m phase 2): the engine process's exit code and its last lines, set by fail()
         # when the load died (an EngineStartFailed / qfn's EngineDied carries them); None/[] otherwise.
@@ -12382,6 +12770,7 @@ class LoadState:
         draws with the code, the engine's ~20 lines and the two ways out; a config error (no engine died) stays the
         plain error page."""
         self.status, self.error = "failed", str(error) or type(error).__name__
+        self.failed_at = time.time()                  # (PLAN-serve-capacity-145: /capacity's error.at - the last failed try)
         if way_back:
             self.error += f".  {way_back}"
         code = getattr(error, "exit_code", None)
@@ -12390,6 +12779,11 @@ class LoadState:
         if self.exit_code is not None and not lines:
             lines = engine_log_tail(self.log_path, self.log_start)   # (died but attached no lines: its log has them)
         self.crash_lines = lines[-20:]
+        # PLAN-serve-capacity-145: /capacity's error code for this failure - the engine's own crash is ERR-14, a
+        # config the schema refuses is ERR-12; anything else (no engine died, no schema problem) says no code
+        self.failed_code = (errors.ENGINE_CRASHED.name if (self.exit_code is not None or self.crash_lines)
+                            else errors.CONFIG_INVALID.name if isinstance(error, settings_schema.SettingsError)
+                            else None)
 
     @property
     def crashed(self) -> bool:
@@ -12507,6 +12901,75 @@ class LoadState:
         routes still answer 503 + Retry-After until it is ready."""
         return {"object": "list", "data": [{"id": self.model, "object": "model", "owned_by": "saguaro",
                                             "created": int(self.t0), "status": {"value": "loading"}}]}
+
+    def error_answer(self) -> dict | None:
+        """/capacity's and the installed entries' "error" for a failed load - the one source: the message and
+        when it failed, the code when the engine died (ERR-14) or the config is invalid (ERR-12), no code when
+        neither.  None while the load runs or went well."""
+        if self.status != "failed":
+            return None
+        err = {"message": self.error, "at": self.failed_at or time.time()}
+        if self.failed_code:
+            err = {"code": self.failed_code, **err}
+        return err
+
+    def capacity_answer(self) -> dict:
+        """GET /capacity while the engine is not there yet (PLAN-serve-capacity-145): the honest state - loading,
+        switching or failed - with the static facts from the config (main sets static_facts before the first
+        connection), so the gateway places from the same numbers the running server will say after the load.  A
+        figure that is not known is left out, never guessed; never a 500 under a supervisor or mid-switch."""
+        state = "failed" if self.status == "failed" else ("switching" if self.switching else "loading")
+        facts = self.static_facts or {}
+        out = {"format": capacity.FORMAT, "version": SAGUARO_VERSION, "started_at": int(self.t0),
+               "state": state, "images": bool(facts.get("images"))}
+        if state in ("loading", "switching") and self.model:
+            out["target"] = self.model
+        if state in ("loading", "switching"):
+            # (the load in flight: since this start began.  share only where the engine reports it - its own log
+            #  lines through the family's milestone table, the last value read; eta_s from this machine's earlier
+            #  loads, which the speed facts record per model once a load has completed.)
+            load = {"since": int(self.t0)}
+            if self.pct is not None:
+                load["share"] = min(1.0, max(0.0, self.pct / 100.0))
+            out["load"] = load
+        err = self.error_answer()
+        if err:
+            out["error"] = err
+        slots = capacity.valid_int(facts.get("slots"))
+        per_chat = capacity.valid_int(facts.get("per_chat"))
+        adv = capacity.advise_facts(slots, per_chat, None, facts.get("advise"))
+        if slots:
+            out["slots"] = {"total": slots, "busy": 0, "advised": adv.get("slots", slots)}
+        ctx = {}
+        if per_chat:
+            ctx["per_chat"] = per_chat
+        if "context" in adv:
+            ctx["advised"] = adv["context"]
+        if ctx:
+            out["context"] = ctx
+        out["queued"] = 0                            # (a request now gets the 503 that says the model is loading)
+        out["paused"] = 0
+        out["priority_range"] = [0, 9]
+        return out
+
+    def installed_listing(self) -> dict:
+        """GET /v1/models?installed=1 while the engine is not there yet (PLAN-serve-capacity-145): the same
+        entries the running server lists - the config being loaded first, under "loaded": true, the others from
+        their configs - so the gateway's list is steady across the load, the switch and the idle unload and only
+        "loaded" differs.  Files only, cached 2 s while the load runs (the page and the gateway poll it; a failed
+        load is always re-read); a figure that is not known is left out, never guessed."""
+        now = time.time()
+        hit = self._listing_cache
+        if hit and self.status == "loading" and now - hit[0] < 2.0:
+            return hit[1]
+        root = Path(self.config_path).parent if self.config_path else ROOT
+        out = {"object": "list",
+               "data": capacity.installed_entries(models.described(root, self.config_path),
+                                                  advise=(self.static_facts or {}).get("advise"),
+                                                  engine_alive=self.status != "failed",
+                                                  error=self.error_answer())}
+        self._listing_cache = (now, out)
+        return out
 
 
 def notes_dir() -> Path:
@@ -12737,6 +13200,21 @@ def make_loading_handler(state: LoadState):
                     # every one after it a closed port).  The failed page answers until it ends.
                     state.failed_seen.set()
                 return
+            if path == "/capacity":
+                # (PLAN-serve-capacity-145: the gateway's poll answers while the engine is not there yet too -
+                #  the honest state (loading / switching / failed) with the config's static facts)
+                if self._authorized():
+                    self._json(200, state.capacity_answer())
+                return
+            if path in ("/v1/models", "/models"):
+                q_installed = parse_qs(urlsplit(self.path).query).get("installed", [""])[0].lower()
+                if q_installed in ("1", "true", "yes", "on"):
+                    # (PLAN-serve-capacity-145: the same entries the running server lists - the config being
+                    #  loaded first, under "loaded": true - so the gateway's list is steady across the load,
+                    #  the switch and the idle unload and only "loaded" differs)
+                    if self._authorized():
+                        self._json(200, state.installed_listing())
+                    return
             if state.switching and path in ("/v1/models", "/models"):
                 # (P125m: a switch keeps the model listing answering: the model asked for, status "loading")
                 if self._authorized():
@@ -12744,6 +13222,23 @@ def make_loading_handler(state: LoadState):
                 return
             if self._authorized():
                 self._loading()
+
+        def do_HEAD(self):
+            # (PLAN-serve-capacity-145: HEAD /capacity while the load runs, as the real handler answers it.
+            #  The refusal returns, as the real handler's do_HEAD does: _authorized() has sent the 401, and a
+            #  501 after it would leave a stray status line on the connection.)
+            path = self.path.split("?")[0].rstrip("/")
+            if path != "/capacity":
+                self.send_response(501)
+                self.end_headers()
+                return
+            if not self._authorized():
+                return                                    # (the 401 went out with _authorized)
+            body = json.dumps(state.capacity_answer(), ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
 
         def do_POST(self):
             path = self.path.split("?")[0].rstrip("/")
@@ -12812,6 +13307,7 @@ def take_over(httpd, svc) -> None:
     if stop is not None:
         stop()
     start_status_snapshot(svc)   # (fast-status-145: the status routes read the background snapshot)
+    svc.start_blocked_watch()              # (PLAN-serve-capacity-145: /capacity's "blocked", looked at in the background)
     svc.listen = (httpd.server_address[0], httpd.server_address[1])   # (the dashboard's Port setting starts from it)
     svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
@@ -13987,6 +14483,19 @@ def main() -> int:
                            family=maya_quants.family_of(cfg) if cfg and kind != "mock" else "",   # (P125m: whose
                            config_path=str(Path(a.config).resolve()) if a.config else None)   # (milestones its log has)
     load_state.engine_exe = cfg.get("exe")
+    # PLAN-serve-capacity-145: the owner's "advise" block, validated against config/settings.toml like the
+    # config's other keys - a block that is not that shape is ignored with one log line, never a refusal (the
+    # advice is a hint to the gateway; the real values are the real values whatever it says).  The static facts
+    # (slots, per_chat, images) ride the loading page's /capacity and ?installed=1 from the first second.
+    adv = cfg.get("advise")
+    if adv is not None:
+        probs = (settings_schema.validate({"advise": adv}) if isinstance(adv, dict)
+                 else [settings_schema.Problem("advise", "type", "CFG-1", "expected a table")])
+        if probs:
+            print(f"[saguaro] config: {'; '.join(p.message for p in probs)} - the \"advise\" block is ignored",
+                  flush=True)
+            adv = None
+    load_state.static_facts = {**models.static_facts(cfg), "advise": adv}
     try:
         httpd = serve_loading(load_state, host=a.host, port=a.port, allow=allow)
     except OSError:
@@ -14200,6 +14709,10 @@ def main() -> int:
                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+    # PLAN-serve-capacity-145: GET /capacity's advice (validated above) and the config's own static facts
+    # (slots, per_chat, images - also there with nothing loaded)
+    svc.advise = adv
+    svc.static_facts = models.static_facts(cfg)
     # P3 item 10 (MEM-13): the vision loan the load planned - the stored peak at the tower's maximum input - and the
     # vision-memory.json entry an overrun raises, so _vision_overrun can count, absorb (VOVER) and re-plan it.  The
     # loan and the peak key are read from the NORMALIZED config (the line branch's vision_plan output: on the
@@ -14304,13 +14817,9 @@ def main() -> int:
         entries = key_entries(api_key)   # (1.2.5: validate the key objects now - a bad priority/manage is a clear
     except ValueError as e:              #  startup error; PLAN-serve-key-rights-145: the same for a bad "manage")
         raise SystemExit(f"[saguaro] config: {e}")
-    for n, ent in enumerate(entries, 1):     # (PLAN-serve-key-rights-145: one warning line per key with no
-        if ent.get("manage") is None:        #  "manage" field - it keeps today's rights, and may delete models;
-            nm = ent.get("name")             #  named by its name or place, never the key)
-            place = f"api_key entry {n}" + (f" ({nm!r})" if nm else "")
-            print(f'[saguaro] warning: {place} has no "manage" right: it may load, unload, switch, download and '
-                  f'delete models and change settings (set "manage": "none", "load" or "all" to restrict it)',
-                  flush=True)
+    for line in unmanaged_key_warnings(entries):   # (PLAN-serve-key-rights-145: one warning line per key with no
+        print(line, flush=True)                    #  "manage" field - it keeps today's rights, and may delete
+                                                   #  models; named by its name or place, never the key)
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:

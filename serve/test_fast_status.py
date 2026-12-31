@@ -30,7 +30,7 @@ from serve import server as SV  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 
 TEMPLATE = Path(__file__).resolve().parent / "chat_template.jinja"
-ROUTES = ["/health", "/status", "/slots", "/v1/models", "/metrics", "/v1/models?installed=1"]
+ROUTES = ["/health", "/capacity", "/status", "/slots", "/v1/models", "/metrics", "/v1/models?installed=1"]
 CALLS = 200            # the plan's count: 200 calls of each route in every scenario
 LIMIT_MS = 200.0       # ref/CHOLLA-API.md: under 200 ms in any state
 BUSY_LIMIT_MS = 400.0  # the plan allows 400 on a busy test machine

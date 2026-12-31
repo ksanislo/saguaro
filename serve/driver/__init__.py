@@ -163,11 +163,16 @@ def hold_gate(svc, cfg=None):
 
 def _restart_into(svc, p: Path, why: str):
     settings_gate(svc, p)
-    hold_gate(svc, models.read(p) or {})          # (review H2.3: before the note and the exit, not after)
+    cfg = models.read(p) or {}                     # (review H2.3: before the note and the exit, not after)
+    hold_gate(svc, cfg)
+    from serve import model_api                    # (PLAN-serve-capacity-145: the target's name, as public_name says it)
     _, port = getattr(svc, "listen", None) or ("127.0.0.1", None)
     note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time()}
     (svc.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
-    svc.model_restart = {"to": p.name, "why": why, "started": time.time()}
+    # "model": the name a request must send (the config's model_name, not the file's stem where they differ),
+    # so /capacity's "target" during the switch is the very name the new server answers under
+    svc.model_restart = {"to": p.name, "model": cfg.get("model_name") or model_api.public_name(p),
+                         "why": why, "started": time.time()}
     threading.Thread(target=svc._restart_for_models, args=(p.name, why), daemon=True).start()
 
 

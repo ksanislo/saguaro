@@ -67,6 +67,14 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `--gguf-dir` / `--model-dir` folder is no longer ignored: its files are used in place when they are the ones, else
   the setup refuses naming what is missing. And a file the setup cannot write a config for yet says so before the
   download question, not after.
+- **`GET /capacity`: what this host has loaded and how much it can take, in one answer a gateway places work
+  from.** The state (ready, loading, switching, unloaded, failed), the slots and the context behind them, the
+  queue and the paused answers, the idle and unload countdown, the loaded model's measured speeds, the cards'
+  memory - what other programs hold included - and the RAM. A figure that is not known is left out, never
+  guessed, and a load that waits because another program holds the cards says so. `GET /v1/models?installed=1`
+  lists every installed model in the same shape - the exact name a request must send, its aliases, context and
+  slots, what it can do, its size on disk and its measured figures - steady while the model loads, switches or is
+  idle-unloaded. Saguaro never chooses a model on its own: the choice stays with the caller.
 
 ### Saguaro 1.4.4 (2026-12-30)
 

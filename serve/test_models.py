@@ -840,6 +840,8 @@ class Served(unittest.TestCase):
     def tearDown(self):
         self.gpus.stop()
         os.environ.pop("SAGUARO_RESTART_ON_UPDATE", None)
+        self.svc._blocked_stop.set()            # (PLAN-serve-capacity-145: the card watch's thread stops with the
+        self.svc._blocked_watch.join(timeout=5)   #  server it watches)
         self.httpd.shutdown()
         self.httpd.server_close()
         self.tmp.cleanup()

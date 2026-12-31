@@ -1170,6 +1170,8 @@ class Telemetry:
 
     def sample(self):
         s = {}
+        s["sampled_at"] = time.time()          # (PLAN-serve-capacity-145: /capacity's "hardware" must be at most
+                                                #  10 s old - the reading's own clock, never this read's time)
         reads = self._gpu_reads()
         if reads:
             g = {k: v for k, v in reads[0][1].items() if k != "procs"}

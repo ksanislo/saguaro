@@ -278,6 +278,7 @@ KEY_PINS = {
         "installer": X(DESC),
     },
     "serve/models.py": {
+        "aliases": K("aliases"),
         "arch": X(DESC),
         "args": X(ENGINE_ARGS),
         "backend": K("backend"),
@@ -435,6 +436,7 @@ KEY_PINS = {
         "pin_model": K("pin_model"),
         "priority": K("priority"),
         "priority_idle_s": K("priority_idle_s"),
+        "advise": K("advise"),
         "rank_ceiling": K("rank_ceiling"),
         "reasoning_budget_tokens": K("thinking_budget"),
         "reasoning_effort": K("reasoning_effort"),

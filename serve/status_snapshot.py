@@ -61,8 +61,15 @@ class StatusSnapshot:
                             status=self.svc.status_payload(),
                             slots=self.svc.slots_payload(),
                             models=self.svc.models_payload())
+                cap = getattr(self.svc, "capacity", None)
+                try:
+                    snap["capacity"] = cap() if cap else None
+                except Exception:  # noqa: BLE001 - the other answers go on; the route builds this one live and logs it
+                    snap["capacity"] = None
                 if n % METRICS_EVERY == 0:
                     snap["metrics"] = self.svc.metrics()
+                    listing = getattr(self.svc, "model_listing", None)
+                    snap["listing"] = listing() if listing else None    # (it reads every config: not per request)
                 self._snap = snap
                 self._failed = False
             except Exception as e:  # noqa: BLE001 - a failed refresh keeps the last snapshot; never kill the thread

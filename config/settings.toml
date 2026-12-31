@@ -364,6 +364,26 @@ replaces = ["--idle-unload", "idle_unload_s"]
 rule = "MEM-10"
 doc = "Unload the model after this many seconds without requests, so other programs can use the GPU memory and the RAM (MEM-10); the next request loads it again; 0: never (the default)."
 
+[settings.advise]
+type = "table"
+env = false
+rule = "CFG-1"
+doc = "The owner's context advice for the gateway (GET /capacity's slots.advised and context.advised): what the gateway may place here at once, and the context per chat it places with (CFG-1).  Never above the real values - a figure above them is the real one - and a block that is not this shape is ignored with one log line."
+
+[settings.advise.slots]
+type = "int"
+min = 1
+env = false
+rule = "CFG-1"
+doc = "The chats at once the gateway should place here (GET /capacity's slots.advised); above the engine's real slot count the real count is said; absent: the real count."
+
+[settings.advise.context]
+type = "int"
+min = 1
+env = false
+rule = "CFG-1"
+doc = "The context per chat the gateway should place with (GET /capacity's context.advised); above what the real values allow what they allow is said, and the host cannot back the set context lowers it to what it can back; absent: the largest context one chat gets when slots.advised chats have it at once."
+
 [settings.slot_save_path]
 type = "string"
 default = ""
