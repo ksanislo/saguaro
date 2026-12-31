@@ -11,6 +11,17 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.5 (not released)
+
+- **`GET /capacity`: what this host has loaded and how much it can take, in one answer a gateway places work
+  from.** The state (ready, loading, switching, unloaded, failed), the slots and the context behind them, the
+  queue and the paused answers, the idle and unload countdown, the loaded model's measured speeds, the cards'
+  memory - what other programs hold included - and the RAM. A figure that is not known is left out, never
+  guessed, and a load that waits because another program holds the cards says so. `GET /v1/models?installed=1`
+  lists every installed model in the same shape - the exact name a request must send, its aliases, context and
+  slots, what it can do, its size on disk and its measured figures - steady while the model loads, switches or is
+  idle-unloaded. Saguaro never chooses a model on its own: the choice stays with the caller.
+
 ### Saguaro 1.4.4 (2026-12-30)
 
 Fixes since 1.4.3, mostly on the model host (Muse Glimmer, NemoChonk and Qwen on Linux) and in the saved chats,

@@ -266,8 +266,9 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | GET | `/metrics/turns` | the per-turn records, JSON, schema 1: `?since=<unix seconds>&limit=<n>` - see [Per-turn records](#per-turn-records) |
 | GET | `/metrics/prometheus` | the same in Prometheus text |
 | GET | `/v1/status` | what this server is and does, in llama.cpp's names (model, window, dialects, activity, the last request's timings) |
-| GET | `/models` | the loaded model as OpenAI's list: id, `context_length`, modalities; `?installed=1` lists the other installed models after it - the exact name a request must use to switch to one, its context and modalities, loaded or not - and `can_switch`, whether this server switches by request |
+| GET | `/models` | the loaded model as OpenAI's list: id, `context_length`, modalities; `?installed=1` lists every installed model in one entry shape - the exact name a request must send, its aliases inside their entry, its context and slots, what it can do (pictures, tools, thinking), its size on disk, its measured speeds and the last load's error, loaded or not, steady across a load, a switch and an idle unload - and `can_switch`, whether this server switches by request |
 | GET | `/v1/models` | the same listing under its `/v1` name |
+| GET | `/capacity` | what this host has loaded and how much it can take, in one answer a gateway places work from: the state (ready / loading / switching / unloaded / failed), the slots and the context behind them, the queue and the paused answers, the idle and unload countdown, the loaded model's measured speeds, the cards' memory - what other programs hold included - and the RAM. A figure that is not known is left out, never guessed; a load that waits because another program holds the cards says so (`blocked`) |
 | GET | `/props` | llama.cpp's props: default generation params, slots, the chat template |
 | GET | `/slots` | llama.cpp's slots: one row per parallel conversation |
 | POST | `/slots/{id}` | with the key, llama.cpp's disk-session API: `id` is `0` or `auto`, `?action=save` or `?action=restore` and `{"filename": NAME}` write or read back the conversation the engine holds under `--slot-save-path` (a 501 without the flag, on an engine without session files, or with parallel requests - `--batch`; 503 while a request runs, the next request restarts a ended engine). The answer carries `n_saved` or `n_restored`, the bytes and the timing |
@@ -280,6 +281,9 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | GET | `/v1/strata/stream` | the web app's answer it reconnects to: `?id=`, `?from=` (chunk index) |
 | POST | `/v1/strata/cancel` | **own page** stops such a running answer: `{"id": ...}` |
 | POST | `/v1/cache/clear` | empties this server's conversation cache while the engine runs (off without `SAGUARO_CACHE_CLEAR_API=1`, a 501 naming it): the Conversations rows and the sessions' records go, a row with a turn running stays and is counted; the answer carries what was cleared, what stayed in flight and what the engine still held |
+
+**Saguaro never chooses a model on its own**: it swaps only when a request or `/models/load` names another one.
+`/capacity` and `?installed=1` say what is loaded and what is installed - the choice stays with the caller.
 
 ### Per-turn records
 
