@@ -91,6 +91,9 @@ class WaitLines(unittest.TestCase):
     def waiting_lines(self, lines):
         return [l for l in lines if l.startswith(": saguaro waiting started=")]
 
+    def running_lines(self, lines):
+        return [l for l in lines if l.startswith(": saguaro running")]
+
     def test_a_queued_chat_stream_says_waiting_started_false(self):
         body = lambda: {"stream": True, "messages": [{"role": "user", "content": "wait one"}]}
         plain = self.stream("/v1/chat/completions", body())
@@ -102,7 +105,16 @@ class WaitLines(unittest.TestCase):
         text = lambda ls: "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "")
                                   for l in ls if l.startswith("data: ") and l[6:] != "[DONE]")
         self.assertEqual(text(lines), text(plain))        # the answer text is unchanged
-        self.assertNotIn(": saguaro running", lines)      # (step 2 adds it; not yet)
+        running = self.running_lines(lines)
+        self.assertEqual(len(running), 1)                 # step 2: it started - said once ...
+        last_wait = max(i for i, l in enumerate(lines) if l.startswith(": saguaro waiting"))
+        self.assertGreater(lines.index(running[0]), last_wait)   # ... after the wait it ended, ...
+        # ... and before the first chunk of the answer itself (the role chunk's empty content comes first,
+        # before the queue - it is the stream's first line, as it always was)
+        first_word = next(i for i, l in enumerate(lines)
+                          if l.startswith("data: ") and l[6:] != "[DONE]"
+                          and json.loads(l[6:])["choices"][0]["delta"].get("content"))
+        self.assertLess(lines.index(running[0]), first_word)
 
     def test_a_queued_anthropic_stream_says_waiting_started_false(self):
         body = lambda: {"max_tokens": 256, "stream": True,
@@ -111,6 +123,7 @@ class WaitLines(unittest.TestCase):
         waiting = self.waiting_lines(lines)
         self.assertTrue(all(l.startswith(": saguaro waiting started=false; ") for l in waiting))
         self.assertGreaterEqual(len(waiting), 2)
+        self.assertEqual(len(self.running_lines(lines)), 1)   # and the one running line when it started
 
     def test_a_queued_responses_stream_says_waiting_started_false(self):
         body = lambda: {"input": "wait one", "stream": True}
@@ -118,6 +131,21 @@ class WaitLines(unittest.TestCase):
         waiting = self.waiting_lines(lines)
         self.assertTrue(all(l.startswith(": saguaro waiting started=false; ") for l in waiting))
         self.assertGreaterEqual(len(waiting), 2)
+        self.assertEqual(len(self.running_lines(lines)), 1)
+
+    def test_a_request_that_never_waits_has_no_saguaro_lines(self):
+        # (step 4's framing rule, checked here too): alone on an idle server the stream is the pre-wait-lines
+        # one - the plain ": keep-alive" comments, no waiting line, no running line
+        body = {"stream": True, "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [{"role": "user", "content": "wait one"}]}
+        lines = self.stream("/v1/chat/completions", body)
+        self.assertEqual(self.waiting_lines(lines), [])
+        self.assertEqual(self.running_lines(lines), [])
+        comments = [l for l in lines if l.startswith(":")]
+        self.assertTrue(all(l == ": keep-alive" for l in comments))
+        text = "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "")
+                       for l in lines if l.startswith("data: ") and l[6:] != "[DONE]")
+        self.assertEqual(text, self.WAIT)
 
     def test_the_ollama_stream_gets_no_waiting_lines(self):
         self.svc.model_management = True                 # (/api/chat is gated on model management)
@@ -130,10 +158,10 @@ class WaitLines(unittest.TestCase):
 
     def test_a_paused_stream_says_waiting_started_true(self):
         # a low answer streaming is cut for a high one: while it waits in the line again its stream says
-        # started=true (it has written tokens), and it goes on after - the same answer text.  (The request
-        # asks no thinking: the scripted answer is plain text, and a plain answer under the thinking template
-        # ends as the thinking's note - the paused and the plain run would carry the same note either way,
-        # but the real text proves the resume lost and repeated nothing.)
+        # started=true (it has written tokens), and it goes on after - ": saguaro running" once, and the
+        # same answer text.  (The request asks no thinking: the scripted answer is plain text, and a plain
+        # answer under the thinking template ends as the thinking's note - the real text proves the resume
+        # lost and repeated nothing.)
         box = {}
 
         def low():
@@ -156,6 +184,10 @@ class WaitLines(unittest.TestCase):
         waiting = self.waiting_lines(lines)
         self.assertTrue(all(l.startswith(": saguaro waiting started=true; ") for l in waiting))
         self.assertTrue(waiting)                          # the pause was seen: at least one line
+        running = self.running_lines(lines)
+        self.assertEqual(len(running), 1)                 # it went on - said once ...
+        last_wait = max(i for i, l in enumerate(lines) if l.startswith(": saguaro waiting"))
+        self.assertGreater(lines.index(running[0]), last_wait)   # ... after the pause it came out of, ...
         text = "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "")
                        for l in lines if l.startswith("data: ") and l[6:] != "[DONE]")
         self.assertEqual(text, LONG)                      # paused, continued, nothing lost or repeated
