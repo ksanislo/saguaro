@@ -55,6 +55,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   address and the port.
 - **A full folder of saved chats no longer refuses the newest ones.** On a PC with more RAM than the folder's limit the
   chat used last could never be saved once the folder was full; now the chats used longest ago make room for it.
+- **A question gets its first word sooner while long texts are read.** On the shared engine the reads now go by the
+  request's priority: a lower one's long read pauses at its next piece until the higher one has its first word (4 x T4,
+  two 68K reads and 11 answers running: 4.6 s -> 2.7 s). `SAGUARO_HOST_RANK_READS=0` turns it off.
 - **`--quant` finds our own files, and the setup never downloads without being told to.** A name of one of the family's
   own quants - in any case (`UD-Q4_K_XL`), or as `publisher:<name>` where our pins are that maker's - now takes the
   family's own path: the pinned revision, never the catalog's newer upload of the same name (on 12-30 that mismatch
