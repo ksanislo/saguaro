@@ -111,7 +111,7 @@ class StartKeyText(unittest.TestCase):
         os.environ["SAGUARO_API_KEY"] = "k-env"
         self.assertEqual(auth.resolve_api_key("", {"api_key": "k-cfg"}), "k-env")   # (the env before the config's)
         self.assertEqual(auth.resolve_api_key("k-flag", {"api_key": "k-cfg"}), "k-flag")   # (the flag's own)
-        del os.environ["SAGUARO_API_KEY"]
+        os.environ.pop("SAGUARO_API_KEY", None)                # (setUp's shape: the lint reads del's environ["X"] as a read)
         self.assertEqual(auth.resolve_api_key("", None), "")                  # (no config: no key)
 
     # ---- the start text's lines -----------------------------------------------------------------------
