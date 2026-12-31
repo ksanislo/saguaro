@@ -5578,8 +5578,16 @@ class Service:
         a heartbeat every QUEUE_PING_S carrying the reason ("card in use by another program"), and the load starts
         by itself when the memory frees.  The client's own deadline (SCHED-11: X-Saguaro-Max-Wait / max_wait_s, the
         queue wait's deadline) ends the wait as wait_expired (ERR-10); without one there is none.  Every other
-        start failure keeps today's F2 shape (a clean 503 with the reason)."""
+        start failure keeps today's F2 shape (a clean 503 with the reason).
+
+        PLAN start-waits-for-cards-145 item 2: the wait is not without end either.  When the card is still held after
+        CARD_WAIT_S (the server's own bound, where the client set no earlier deadline), the failure is remembered -
+        F2, as a dead engine's - with the holder named, and the request ends as the clean 503 "trying again in about
+        START_RETRY_S s": the next request tries again once that has passed (by then the memory may have freed), so
+        a card a program holds for good is a retry, never a dead end.  CARD_WAIT_S = 0 lifts the bound (the wait then
+        ends only on the client's own deadline or cancel, as before this card)."""
         said = False
+        waited_from = None
         while True:
             try:
                 self.ensure_engine()
@@ -5592,6 +5600,12 @@ class Service:
                 deadline = getattr(cancel, "_strata_queue_deadline", None) if cancel is not None else None
                 if deadline is not None and time.monotonic() >= deadline:
                     raise WaitExpired("the inference queue wait deadline expired; retry later") from None
+                if waited_from is None:
+                    waited_from = time.monotonic()
+                if CARD_WAIT_S and time.monotonic() - waited_from >= CARD_WAIT_S:
+                    why = " ".join(str(e).split())       # (the holder's words _check_card_room named)
+                    self._start_failure = (time.monotonic(), why)   # (F2: the next request tries again after START_RETRY_S)
+                    raise EngineDied(f"the engine did not start ({why}); trying again in about {START_RETRY_S:.0f} s") from None
                 if not said:
                     said = True
                     stat.had_to_wait = True             # (R122's mark: it waits for the model - the non-streaming

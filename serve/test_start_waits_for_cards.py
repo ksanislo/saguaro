@@ -19,6 +19,7 @@ import contextlib
 import io
 import json
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -200,6 +201,71 @@ class StartWaits(unittest.TestCase):
     def test_a_mock_asks_nothing(self):
         self.assertIsNone(start_plan_query("mock", {"exe": "/i/engine"}, None))
         self.assertIsNone(start_plan_query("host", {}, None))
+
+    # ---- the reload path's wait is bounded too (item 2 on a request's load) ------------------------------
+
+    def test_the_requests_wait_is_bounded_and_the_failure_is_remembered_f2(self):
+        """(item 2 on the reload path: a request that waits for a held card does not wait for ever.  After
+        CARD_WAIT_S - the server's own bound, the client having set no earlier deadline - it ends as the clean 503
+        "trying again in about START_RETRY_S s", and the failure is remembered (F2, as a dead engine's) with the
+        holder named: the next request tries again once that has passed, so a card held for good is a retry, never a
+        dead end.  ensure_engine stands in for the start (it finds the card held every time)."""
+        svc = SV.Service.__new__(SV.Service)              # (the bound's logic alone: no engine, no telemetry needed)
+        svc.stopping = False
+        svc._start_failure = None
+        held = CardInUse(f"card 0 has 1024 MiB free and the load needs 8192 MiB of it, held by pid 4242 (16384 MiB): "
+                         f"{CARD_IN_USE}")
+        calls = []
+
+        def ensure():
+            calls.append(1)
+            raise held
+
+        svc.ensure_engine = ensure
+        stat = mock.Mock()
+        with mock.patch.object(SV, "CARD_WAIT_S", 0.15), mock.patch.object(SV, "queue_ping_seconds", lambda: 0.05):
+            with self.assertRaises(SV.EngineDied) as ctx:
+                for _ in svc._ensure_engine(None, stat):
+                    pass
+        self.assertIn("held by pid 4242", str(ctx.exception), "the 503 names the holder")
+        self.assertIn("trying again in about", str(ctx.exception), "... and that a request tries again (F2)")
+        self.assertIsNotNone(svc._start_failure, "the failure is remembered (F2)")
+        self.assertIn("held by pid 4242", svc._start_failure[1], "... with the holder named")
+        self.assertGreater(len(calls), 1, "it waited and looked more than once before the bound")
+
+    def test_the_wait_lifts_when_CARD_WAIT_S_is_zero(self):
+        """(CARD_WAIT_S = 0 lifts the bound: the wait ends only on the client's own deadline or cancel, as before
+        this card - the heartbeat keeps coming, no EngineDied of its own.)"""
+        svc = SV.Service.__new__(SV.Service)
+        svc.stopping = False
+        svc._start_failure = None
+        held = CardInUse(f"card 0 has 1024 MiB free: {CARD_IN_USE}")
+
+        def ensure():
+            raise held
+
+        svc.ensure_engine = ensure
+        cancel = threading.Event()
+        stat = mock.Mock()
+        got = []
+
+        def run():
+            with mock.patch.object(SV, "CARD_WAIT_S", 0), mock.patch.object(SV, "queue_ping_seconds", lambda: 0.02):
+                try:
+                    for item in svc._ensure_engine(cancel, stat):
+                        got.append(item)
+                        if len(got) >= 3:                 # (enough heartbeats: the bound would have fired long before)
+                            cancel.set()
+                except SV.EngineDied:
+                    got.append("died")
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(5)
+        self.assertFalse(th.is_alive())
+        self.assertNotIn("died", got, "no EngineDied of its own: the bound is lifted")
+        self.assertTrue(any(k == "wait" for k, _ in got), "the heartbeat keeps coming")
+        self.assertIsNone(svc._start_failure, "nothing remembered: the wait ended on the cancel, not a failure")
 
 
 if __name__ == "__main__":
