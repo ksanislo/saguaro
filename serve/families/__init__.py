@@ -5,9 +5,10 @@ The family work that is no family's - the prompt rendering and tokenizing every 
 functions of the Service: `render_ids` (the template rendered for messages and tools and tokenized, the
 special literals of the vocabulary kept as text), `chat_prompt` (a request's template messages, tools and
 kwargs as prepare() gets them), `tokenize` / `detokenize` (the /tokenize and /detokenize endpoints),
-`count_tokens` (the context meter's count), `collapse` (the loop guard's conversation collapse) and
-`opens_thinking` (whether a rendered prompt ends in an open thinking block).  serve/server.py's Service
-methods are the thin delegators - move-only, no behaviour changed.
+`count_tokens` (the context meter's count), `anthropic_prompt` / `count_tokens_anthropic` (the same over an
+Anthropic Messages request: POST /v1/messages/count_tokens), `collapse` (the loop guard's conversation
+collapse) and `opens_thinking` (whether a rendered prompt ends in an open thinking block).  serve/server.py's
+Service methods are the thin delegators - move-only, no behaviour changed.
 
 The family-specific pieces live beside this in their own files (serve/families/qwen.py,
 serve/families/qwen4.py); `prepare` stays serve/server.py's for now (the p3 branches edit it).
@@ -19,8 +20,8 @@ from __future__ import annotations
 import jinja2
 
 from serve import loop_guard, mm3_vision
-from serve.frontend import (deepseek_effort_kwargs, deepseek_images, effort_kwargs, mark_literals, media_of,
-                            openai_to_messages, unmark_literals)
+from serve.frontend import (anthropic_to_messages, deepseek_effort_kwargs, deepseek_images, effort_kwargs,
+                            mark_literals, media_of, openai_to_messages, unmark_literals)
 
 
 def render_ids(svc, messages, tools, kwargs, suffix="") -> list[int]:
@@ -100,8 +101,15 @@ def count_tokens(svc, req: dict) -> dict:
     """POST /api/tokens: how many tokens this chat request's prompt takes - the same template, thinking level,
     tools and tokenizer as prepare(), with nothing run (no image encoder: a picture or a video counts as its
     marker, so the count is approximate then).  The web app's context meter."""
+    return counted(svc, *svc.chat_prompt(req))
+
+
+def counted(svc, messages, tools, kw) -> dict:
+    """The count itself, over a request's template messages, tools and kwargs as chat_prompt or anthropic_prompt
+    parsed them: rendered and tokenized as prepare() renders them, with nothing run (no image encoder: a picture
+    or a video counts as its marker, so the count is approximate then - unless the engine's own vision tower
+    knows the picture's real span)."""
     from serve.server import ENGINE_VISION   # (it stays serve/server.py's; lazy: it imports this module)
-    messages, tools, kw = svc.chat_prompt(req)
     if getattr(svc.template, "deepseek", False) or isinstance(svc.vision, mm3_vision.Vision):
         # (DeepSeek, MiniMax: the engine's own vision tower - a picture's span is its resize's)
         sources = (deepseek_images(messages) if getattr(svc.template, "deepseek", False)
@@ -118,6 +126,30 @@ def count_tokens(svc, req: dict) -> dict:
     media = media_of(messages)
     return {"tokens": len(svc.render_ids(messages, tools, kw)), "images": len(media),
             "approximate": bool(media), "max_context": svc.engine.max_context}
+
+
+def anthropic_prompt(svc, req: dict):
+    """An Anthropic Messages request's template messages, tools and kwargs as /v1/messages' own route's prepare()
+    gets them (frontend.anthropic_to_messages; a required call's thinking off, the run config's thinking level),
+    for measuring its prompt without running it.  No MCP tools: that route adds none."""
+    messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False),
+                                                inkling=getattr(svc.template, "inkling", False),
+                                                glimmer=getattr(svc.template, "glimmer", False),
+                                                mistral5=getattr(svc.template, "mistral5", False))
+    force = kw.get("_force_tool")
+    kw = {k: v for k, v in kw.items() if k != "_force_tool"}
+    if force is not None and tools:
+        kw["enable_thinking"] = False
+    if svc.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
+        kw = {**kw, **(deepseek_effort_kwargs(svc.default_effort) if getattr(svc.template, "deepseek", False)
+                              else effort_kwargs(svc.default_effort))}
+    return messages, tools, kw
+
+
+def count_tokens_anthropic(svc, req: dict) -> dict:
+    """POST /v1/messages/count_tokens (Anthropic's counter): {"input_tokens": n} - the same template as the real
+    /v1/messages request renders (anthropic_prompt), nothing run, a picture by its real size where known."""
+    return {"input_tokens": counted(svc, *anthropic_prompt(svc, req))["tokens"]}
 
 
 def collapse(svc, messages):

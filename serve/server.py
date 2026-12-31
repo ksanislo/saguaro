@@ -7446,6 +7446,10 @@ class Service:
     def count_tokens(self, req: dict) -> dict:
         return families.count_tokens(self, req)  # (serve/families/: POST /api/tokens, the context meter)
 
+    def count_tokens_anthropic(self, req: dict) -> dict:
+        # (serve/families/: POST /v1/messages/count_tokens - Anthropic's counter, the same count)
+        return families.count_tokens_anthropic(self, req)
+
     @staticmethod
     def _say_malformed(parser):
         """A tool call the parser could not read (it went out as text, or as an incomplete call: OutputParser): the
@@ -11029,6 +11033,11 @@ def make_handler(svc: Service):
                                req.get("model"))
                 if path == "/api/tokens":                    # the context meter: a prompt's size, nothing run
                     self._json(200, svc.count_tokens(req))
+                    return
+                if path == "/v1/messages/count_tokens":      # (request-facts-145 step 3: Anthropic's counter -
+                    #  its body in, {"input_tokens": n} out, the door's key /v1/messages' own; nothing runs, so
+                    #  nothing is waited for either: a request in flight holds the engine, the counter answers)
+                    self._json(200, svc.count_tokens_anthropic(req))
                     return
                 if path == "/tokenize":                      # llama.cpp's and vLLM's: a text's or a prompt's ids
                     self._json(200, svc.tokenize(req))

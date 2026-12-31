@@ -146,6 +146,7 @@ starting, every route but the page's files and `/health` answers 503 `the model 
 | DELETE | `/v1/responses/{id}` | forgets it: `{"id", "object": "response.deleted", "deleted": true}` |
 | POST | `/v1/responses/{id}/cancel` | cancels a background response (400 for one that is not background) |
 | POST | `/v1/messages` | Anthropic Messages (Claude Code); a `?beta=true` suffix is ignored; `stream: true` answers SSE events |
+| POST | `/v1/messages/count_tokens` | Anthropic's counter: an Anthropic Messages body, `{"input_tokens": n}` - the same template as the real request renders, nothing run, no engine waited for |
 
 A stored response belongs to the key that created it (without a key: one shared `public` owner), and responses
 are stored only when the request says `"store": true`.

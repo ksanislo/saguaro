@@ -119,6 +119,8 @@ ROUTES = (
      200, True),
     ("POST", "/v1/responses", "key", {"model": "x", "input": "hi"}, None, False),   # the full pipeline: keyless 401 only
     ("POST", "/v1/messages", "key", {"model": "x", "messages": []}, None, False),
+    ("POST", "/v1/messages/count_tokens", "key", {"model": "x", "messages": [{"role": "user", "content": "hi"}]},
+     200, True),                                             # Anthropic's counter: nothing runs, the count itself
     # ---- DELETE (the door: no foreign Origin first, then the key) --------------------------
     ("DELETE", "/v1/responses/no-such-response", "key", {}, 404, True),
     ("DELETE", "/api/delete", "key", {"model": "no-such-model-xyz"}, 404, True),

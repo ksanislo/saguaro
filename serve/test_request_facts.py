@@ -4,7 +4,17 @@ Step 1: the too-long refusal (400 context_length_exceeded) carries the request's
 "prompt_tokens", "max_tokens" (as asked; left out when the request names none) and "limit" (the most prompt +
 max_tokens may be) - on every answer path.  The refusal comes before anything is read or queued: also for a
 request that arrives while the model is unloaded or loading, a known context refuses it at once - no load
-started, no wait taken.  Against the mock engine, CPU only, no GPU, no pack.
+started, no wait taken.
+
+Step 2: every 5xx - however built - and every stream's error event carry the request's own "started" fact:
+false while no token of the prompt is read and none written, true from the first one read or written, unknown
+= true.
+
+Step 3: POST /v1/messages/count_tokens - Anthropic's counter on families.count_tokens: an Anthropic Messages
+body in, {"input_tokens": n} out, the same template as the real /v1/messages request renders, the door's key
+/v1/messages' own, and nothing waited for: a request in flight holds the engine, the counter answers anyway.
+
+Against the mock engine, CPU only, no GPU, no pack.
 
     python -m unittest serve.test_request_facts -v
 """
@@ -69,9 +79,9 @@ class ServedFacts(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
 
-    def post(self, path, body, timeout=15):
+    def post(self, path, body, timeout=15, headers=None):
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json", **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, json.loads(r.read())
@@ -382,6 +392,97 @@ class StartedUnit(unittest.TestCase):
         body = {"choices": []}
         self.assertIs(errors_mod.stamp_started(body, status=503, started=False), body)
         self.assertNotIn("started", body)
+
+
+class CountTokensAnthropic(ServedFacts):
+    """Step 3: POST /v1/messages/count_tokens - Anthropic's counter: an Anthropic Messages body in,
+    {"input_tokens": n} out, the same template as the real /v1/messages request renders; the door's key is
+    /v1/messages' own."""
+
+    def test_the_count_is_the_real_prompt(self):
+        from serve.frontend import anthropic_to_messages
+        body = {"model": self.svc.model, "system": "Be brief.",
+                "messages": [{"role": "user", "content": "hello there"},
+                             {"role": "assistant", "content": "Hi! How can I help?"},
+                             {"role": "user", "content": [{"type": "text", "text": "count me"}]}]}
+        s, b = self.post("/v1/messages/count_tokens", body)
+        m, tools, kw = anthropic_to_messages(body)
+        ids, _, _ = self.svc.prepare(m, tools, kw)
+        self.assertEqual((s, b), (200, {"input_tokens": len(ids)}))
+
+    def test_the_same_prompt_counts_the_same_on_both_routes(self):
+        msgs = [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": "Hi!"}]
+        s1, b1 = self.post("/v1/messages/count_tokens", {"model": self.svc.model, "messages": msgs})
+        s2, b2 = self.post("/api/tokens", {"messages": msgs})
+        self.assertEqual((s1, s2), (200, 200))
+        self.assertEqual(b1, {"input_tokens": b2["tokens"]})
+
+    def test_blocks_and_a_system_message_count_what_they_say(self):
+        base = {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}]}
+        s1, b1 = self.post("/v1/messages/count_tokens", base)
+        s2, b2 = self.post("/v1/messages/count_tokens",
+                           {"model": self.svc.model,
+                            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]})
+        self.assertEqual((s1, s2), (200, 200))
+        self.assertEqual(b1, b2)                                 # (the same words as blocks are the same words)
+        s3, b3 = self.post("/v1/messages/count_tokens", {"system": "Be brief.", **base})
+        self.assertGreater(b3["input_tokens"], b1["input_tokens"])
+
+    def test_the_key_is_the_messages_route(self):
+        body = {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}]}
+        self.svc.api_key = "s3cret"
+        try:
+            s, b = self.post("/v1/messages/count_tokens", body)
+            self.assertEqual((s, b["error"]["saguaro_code"]), (401, "ERR-3"))
+            s, b = self.post("/v1/messages/count_tokens", body, headers={"Authorization": "Bearer s3cret"})
+            self.assertEqual((s, sorted(b)), (200, ["input_tokens"]))
+            s, b = self.post("/v1/messages", {"model": self.svc.model, "messages": []})   # (the same door)
+            self.assertEqual((s, b["error"]["saguaro_code"]), (401, "ERR-3"))
+        finally:
+            self.svc.api_key = ""
+
+    def test_a_body_that_is_not_a_conversation_is_a_400(self):
+        s, b = self.post("/v1/messages/count_tokens", {"model": self.svc.model, "messages": "hi"})
+        self.assertEqual((s, b["error"]["saguaro_code"]), (400, "ERR-2"))
+        s, b = self.post("/v1/messages/count_tokens", {"model": self.svc.model})   # (nothing to count: the template's own refusal)
+        self.assertEqual((s, b["error"]["saguaro_code"]), (400, "ERR-2"))
+
+    def test_it_counts_while_the_model_is_not_ready(self):
+        self.engine.max_context = 0                              # (a start under way has not reported its context)
+        self.engine.known_ctx = CTX
+        self.engine.starting = True
+        s, b = self.post("/v1/messages/count_tokens",
+                         {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}]}, timeout=10)
+        self.assertEqual((s, b["input_tokens"] > 0), (200, True))   # (the counter needs no engine: it answers at once)
+
+
+class CountedWhileHeld(ServedFacts):
+    """Step 3: the counter never waits - with the engine held by a request in flight it answers at once, taking
+    no place in the line."""
+
+    engine_cls = HoldingEngine
+
+    def test_counted_while_a_request_holds_the_engine(self):
+        done = {}
+
+        def hold():
+            done["r1"] = self.post("/v1/chat/completions",
+                                   {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}],
+                                    "max_tokens": 8})
+        t = threading.Thread(target=hold)
+        t.start()
+        self.assertTrue(self.engine.held.wait(5), "the first request should hold the engine")
+        try:
+            s, b = self.post("/v1/messages/count_tokens",
+                             {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}]}, timeout=10)
+            self.assertEqual((s, b["input_tokens"] > 0), (200, True))
+            # the holder is still holding: the counter was answered without waiting for it, and never queued
+            self.assertFalse(self.engine.release.is_set())
+            self.assertEqual(self.queued(), 0)
+        finally:
+            self.engine.release.set()
+            t.join(10)
+        self.assertEqual(done["r1"][0], 200, done["r1"])         # the holder answered once released
 
 
 if __name__ == "__main__":
