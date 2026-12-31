@@ -9532,6 +9532,21 @@ class Service:
                 # counted branch's own figures and are only read there (the conditional names are never evaluated
                 # when counted is false); the read's pair is the stat's either way, so a request that died mid-read
                 # still says what the engine had read of it.
+                # PLAN-request-list-145 step 3: where this request's reused prefix came from, as the engine said it -
+                # its own ctx_source= line for this admission (serve/qfn_engine.py's last_ctx: gpu / ram / disk /
+                # none), which is emitted AT the admission, before the read, so it stands even when no DONE follows.
+                # Attributed HERE and only here, where this request's own prompt is in hand, and only to a report that
+                # can only be this request's: one that is new (not the one before it), made after the engine took it
+                # and before it ended, and for THIS prompt.  Anything else - a report from before the take, from after
+                # the end, for another prompt, or the engine's own "none" (nothing was reused) - says nothing about
+                # this request, so reused_from stays LEFT OUT rather than guessed (the contract's rule, and the
+                # plan's: leave it out if the engine does not say it, never estimate).  The one case the guards cannot
+                # settle is a second request admitted in between with exactly this prompt's token count; REPORT says so.
+                ctx = getattr(self.engine, "last_ctx", None)
+                if stat.started and isinstance(ctx, dict) and ctx is not ctx0 \
+                        and stat.started <= (ctx.get("at") or 0) <= time.time() \
+                        and ctx.get("prompt") == len(ids):
+                    stat.reused_from = {"gpu": "card", "ram": "ram", "disk": "file"}.get(ctx.get("source"))
                 self._req_row_add(self._req_ended_row(
                     stat, n, finish, turn_exc, last if counted else {}, read_n if counted else None,
                     getattr(stat, "read_engine", None), time.time(), called, counted))
