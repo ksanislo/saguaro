@@ -189,7 +189,11 @@ a wait for a card another program holds: an unloaded model's load starts at once
 `loop_guard`, the lossy `turbo` extra-body field ([SETTINGS.md](SETTINGS.md)), and `strata_tune`: engine settings for
 this request only, for A/B tests without a restart - on a layer split's QFN / Qwen4 engine `{"prefill_pipe": R}`
 plans this prompt's chunks by R ([SETTINGS.md](SETTINGS.md), `--prefill-pipe`). A non-streaming answer that has
-to wait for the model is padded with spaces before its JSON, so patient clients keep the connection.
+to wait for the model is padded with spaces before its JSON, so patient clients keep the connection. While a
+streamed request waits for the model, its stream's keep-alive comments are waiting lines instead: `: saguaro waiting
+started=false` while no prompt token is read - another machine may still take the request - and `started=true` once
+the first token is read or written, with `: saguaro running` riding once when it starts or goes on. A client that
+ignores SSE comments sees nothing change, and the Ollama streams, which carry no comments, are left as they are.
 
 `chat_template_kwargs` also takes `preserve_thinking` - which past answers' thinking the prompt keeps. `false`
 leaves out every past turn's reasoning but the last user message's on and after, `"none"` every past turn's (for
