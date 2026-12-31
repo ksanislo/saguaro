@@ -7481,11 +7481,12 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
     """The download a catalog-only leaf means - tree_leaf_setup's body, shared with the in-flow pick (tree_route):
     under --preview (and --check) the download is said, never done - the preview's contract is "no download, no
     change" (REVIEW-RESULT F3; it runs before run_preview's fetch / models_folder patches, so it must not reach
-    tree_download or models_folder at all) and --check checks only; a --gguf-dir / --model-dir folder is looked
-    in first (PLAN item 3: its files are used in place when they are the ones, else the setup refuses naming what
-    is missing - the option is never ignored); otherwise the setup ASKS before it downloads,
-    as offer_download does (PLAN-quant-no-surprise-download-145 item 2): the size, the folder and the free space
-    are in the question, --yes answers it no and --download-model answers it yes; without a yes the setup ends
+    tree_download or models_folder at all) and --check checks only - with --gguf-dir / --model-dir given the line
+    says the real run would look in that folder first (REVIEW-RESULT N2), not into the models folder; a --gguf-dir
+    / --model-dir folder is looked in first (PLAN item 3: its files are used in place when they are the ones, else
+    the setup refuses naming what is missing - the option is never ignored); otherwise the setup ASKS before it
+    downloads, as offer_download does (PLAN-quant-no-surprise-download-145 item 2): the size, the folder and the
+    free space are in the question, --yes answers it no and --download-model answers it yes; without a yes the setup ends
     with the command that would download it.  The open item - the family's pack / config wiring for the file is
     not written yet, so the file lands and the setup ends there - is said BEFORE the question, not after (PLAN
     item 4).  With the yes the file and the companions the pick carries go into
@@ -7494,9 +7495,16 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
     in the lines ("--quant <leaf>" from --quant, the leaf alone from a menu's pick)."""
     plan = QT.fetch_plan(model_id, leaf)
     said = "preview" if getattr(a, "preview", False) else "check"
+    given = getattr(a, "gguf_dir", None) or getattr(a, "model_dir", None)
     if getattr(a, "preview", False) or getattr(a, "check", False):
         say(f"{label}: {plan['repo']}" if plan else f"{label}")
-        if plan:
+        if plan and given:
+            # (REVIEW-RESULT N2: the real run looks in the given folder first - the line says that, not a
+            #  download into the models folder the option keeps away)
+            say(f"  {said}: --gguf-dir / --model-dir names {given}, so the real run would look in that folder "
+                "first - the files used in place when they are the ones, else a plain refusal naming what is "
+                "missing; nothing is fetched, written or checked here")
+        elif plan:
             n = len(plan["files"]) + len(plan["companions"])
             say(f"  {said}: would download {leaf}'s {n} file(s), about {plan['total_gb']:.0f} GB with the "
                 "companions the pick carries, into the models folder - nothing is fetched, written or checked here")
@@ -7508,7 +7516,6 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
         return
     # (item 3: --gguf-dir / --model-dir given and the pick is a published file - the option is never ignored: the
     #  files there are used in place when they are the ones, else a plain refusal naming what is missing)
-    given = getattr(a, "gguf_dir", None) or getattr(a, "model_dir", None)
     if plan and given:
         src = Path(given).expanduser().resolve()
         if src.is_file():

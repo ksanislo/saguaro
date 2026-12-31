@@ -194,6 +194,40 @@ class TreeLeafSetupPreview(unittest.TestCase):
             for n, fn in orig.items():
                 setattr(maya, n, fn)
 
+    def test_preview_with_a_given_dir_says_the_real_run_would_look_there_first(self):
+        # (REVIEW-RESULT N2: the given-dir block (PLAN item 3) runs after this guard, so the preview's line would
+        #  say a download into the models folder where the real run looks in --gguf-dir / --model-dir first - the
+        #  line says what the real run would do: the files used in place when they are the ones, else a refusal)
+        lines = []
+
+        def boom(*a, **k):
+            raise AssertionError("nothing may be downloaded, fetched or written under --preview, given dir or not")
+
+        names = ("tree_download", "fetch", "fetch_files", "say", "ok", "models_folder")
+        orig = {n: getattr(maya, n) for n in names}
+        maya.tree_download = boom
+        maya.fetch = boom
+        maya.fetch_files = boom
+        maya.models_folder = boom                     # (the given folder stands in for it: not reached)
+        maya.say = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.ok = lambda *a: lines.append(" ".join(map(str, a)))
+        try:
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                a = _A(preview=True, backend="cuda")
+                a.gguf_dir = td
+                a._tree_leaf = ("glm", self.LEAF)
+                rc = maya.tree_leaf_setup(a)
+            self.assertEqual(rc, 0)
+            text = "\n".join(lines)
+            self.assertIn(td, text)
+            self.assertIn("used in place", text)
+            self.assertIn("refusal", text)
+            self.assertNotIn("would download", text)  # (the models folder's download is not what the run would do)
+        finally:
+            for n, fn in orig.items():
+                setattr(maya, n, fn)
+
     def test_without_preview_routes_to_tree_download(self):
         # (the real path is unchanged - with the yes item 2's question asks for: --download-model answers it yes)
         import tempfile
