@@ -43,6 +43,11 @@ Back to the [README](../README.md).
   takes its level's (high 8, normal 5, low 2, under the same ceiling); the levels keep their own step-aside
   behaviour. Running answers share speed by rank only with `SAGUARO_RANK_SHARE=1`.
   Details and an example: [SETTINGS.md](SETTINGS.md).
+- **Key rights:** an `api_key` entry's object can carry a `"manage"` right - what the key may do beyond chat and
+  reads: `"none"` (no model management at all), `"load"` (load, unload, switch), `"all"` (download, delete and
+  settings too). An entry with no `"manage"` field keeps today's rights and draws one startup warning naming the
+  entry; a route the right does not cover is refused 403 `permission_error` naming what is missing, and the log
+  has one line with the key's `name` or its hash - never the key. Details: [SETTINGS.md](SETTINGS.md).
 - **Responses API:** `/v1/responses` supports text/image conversations, streaming, function tool calls,
   schema-validated output, background tasks with cancellation/replay, and optional shared in-memory history
   (`store:true`, `previous_response_id`). Responses are not stored by default. Options and limits:
@@ -133,8 +138,9 @@ answered only for Saguaro's own page and only with an `application/json` body (e
 `invalid_request_error` naming what in the body could not be read, 404, 409 (busy, or refused while a supervisor
 owns the models), 413 (a body over `SAGUARO_MAX_BODY_MIB`), 500 (a non-stream response whose run failed - GETting
 a stored one that failed is a 200 of the stored body), and 503 with a `Retry-After` while the model loads,
-switches models or updates. While a **loading** page's engine is still
-starting, every route but the page's files and `/health` answers 503 `the model is loading`.
+switches models or updates. A 503 for an engine that crashed carries the code `engine_crashed` of its own (the
+message still says the next request restarts it), so a client can tell a crash from a load. While a **loading**
+page's engine is still starting, every route but the page's files and `/health` answers 503 `the model is loading`.
 
 ### The chat APIs
 
@@ -260,7 +266,7 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | GET | `/metrics/turns` | the per-turn records, JSON, schema 1: `?since=<unix seconds>&limit=<n>` - see [Per-turn records](#per-turn-records) |
 | GET | `/metrics/prometheus` | the same in Prometheus text |
 | GET | `/v1/status` | what this server is and does, in llama.cpp's names (model, window, dialects, activity, the last request's timings) |
-| GET | `/models` | the loaded model as OpenAI's list: id, `context_length`, modalities |
+| GET | `/models` | the loaded model as OpenAI's list: id, `context_length`, modalities; `?installed=1` lists the other installed models after it - the exact name a request must use to switch to one, its context and modalities, loaded or not - and `can_switch`, whether this server switches by request |
 | GET | `/v1/models` | the same listing under its `/v1` name |
 | GET | `/props` | llama.cpp's props: default generation params, slots, the chat template |
 | GET | `/slots` | llama.cpp's slots: one row per parallel conversation |

@@ -777,10 +777,10 @@ def _wait_drain(baseline, grace=DRAIN_S):
 
 
 def check_death(failures, label, res, ep, stream):
-    """The engine died mid-answer: the non-stream 503 ERR-7, or the stream's own error - then the stream still
-    ends as its API says."""
+    """The engine died mid-answer: the non-stream 503 ERR-14 (engine_crashed), or the stream's own error - then
+    the stream still ends as its API says."""
     if not stream:
-        check_envelope(failures, label, res, 503, "ERR-7", contains="the next request restarts it")
+        check_envelope(failures, label, res, 503, "ERR-14", contains="the next request restarts it")
         return
     text = res.body.decode(errors="replace")
     if ep == "/v1/chat/completions":

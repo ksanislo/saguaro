@@ -8,6 +8,11 @@ process and Saguaro starts again with the other model; the port keeps answering 
 * against a real serve.server.main() run (the mock engine, slow, SAGUARO_SWITCH=1 - the env saguaro.py sets for
   the second half of a switch): the switch keeps /v1/models and the chat API answering, before the new model is
   ready and after;
+* the old server's own window - from the switch's first answer to the process's end (driver._restart_for_models:
+  the 0.5 s, the FIFO drain, close_for_restart, os._exit): the loaded model keeps answering, a second request for
+  the other model is told to wait (503, Retry-After: 30) and starts no second restart, /api/ps names the model
+  loading - and a request queued behind the restart's held FIFO gets no answer at all (SwitchWindow,
+  PLAN-serve-key-rights-145 part 3);
 * the page itself (Node, as test_starting's page tests): switchingView's words, a booted app noticing the switch
   from a failed poll (probeSwitch / watchSwitch), sending waiting with the bar, and the app returning to normal
   (reload) when /health answers 200 again.
@@ -22,17 +27,23 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.server import LoadState, serve_loading  # noqa: E402
+from serve import model_api  # noqa: E402
+from serve.server import LoadState, Service, serve_loading  # noqa: E402
 from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs for the page's modules)
+from serve.test_models import Served  # noqa: E402  (the mock-engine server, with another model's config beside it)
 from serve.test_starting import LOADING, WRAPPER, free_port, real_wait_s, req, wait_gone  # noqa: E402  (the mock-engine child
 #  wrapper; LOADING: the loading gate's one ERR-7 envelope of serve/errors.py, pinned here too - the review's F1)
+
+GOOD = [{"role": "user", "content": "hi"}]
 
 
 class StartingSwitch(unittest.TestCase):
@@ -164,6 +175,81 @@ class SwitchStart(unittest.TestCase):
         self.assertIn("mock engine", json.loads(b)["choices"][0]["message"]["content"])
         p.send_signal(15)
         self.assertIn(wait_gone(p, 20), (0, 143, -15))
+
+
+class SwitchWindow(Served):
+    """The old server's own window (PLAN-serve-key-rights-145 part 3): from the switch's first answer to the end of
+    the process - driver._restart_for_models' 0.5 s, the FIFO drain, close_for_restart, os._exit - and what a request
+    that arrives in it gets.  The switch is faked the way test_switch_who's does (the real _restart_into ends this
+    process): svc.model_restart is set by hand and Service._restart_into mocked, so nothing here can end the run.
+    The new server's half of the window - the loading answers under SAGUARO_SWITCH=1 - is StartingSwitch's and
+    SwitchStart's above."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc.model_management = True
+        self.svc.load_by_name = True
+        os.environ["SAGUARO_RESTART_ON_UPDATE"] = "1"
+        restart = mock.patch.object(Service, "_restart_into")
+        self.restart_into = restart.start()          # (the mock that stands in for it)
+        self.addCleanup(restart.stop)
+        self.run_name = model_api.public_name(self.cfg)
+        self.other_public = model_api.public_name(self.other)
+        self.svc.model_restart = {"to": self.other.name, "why": "switch", "started": time.time()}
+
+    def test_the_loaded_model_keeps_answering_while_the_server_starts_again(self):
+        s, b = self.req("POST", "/v1/chat/completions",
+                        {"model": self.run_name, "messages": GOOD, "stream": False, "max_tokens": 8})
+        self.assertEqual(s, 200)                        # (the window's first want: running answers end first - the
+        self.restart_into.assert_not_called()           #  loaded model keeps answering, no second restart starts)
+        s, b = self.req("GET", "/health")
+        self.assertEqual((s, b["status"]), (200, "ok"))    # (the old server's /health says nothing of the switch
+        self.assertNotIn("switch", b)                      #  coming: "ok" right up to the ended process)
+
+    def test_a_second_request_for_the_other_model_is_told_to_wait_and_starts_no_restart(self):
+        s, hd, raw = req(self.base, "POST", "/v1/chat/completions",
+                         {"model": self.other_public, "messages": GOOD, "stream": False, "max_tokens": 8})
+        j = json.loads(raw)
+        self.assertEqual((s, hd.get("Retry-After")), (503, "30"))
+        self.assertEqual((j["error"]["code"], j["error"]["saguaro_code"]), ("model_loading", "ERR-7"))
+        self.assertEqual(j["error"]["loading"], self.other_public + ":latest")
+        self.assertIn(self.other_public, j["error"]["message"])
+        self.restart_into.assert_not_called()           # (the switch under way is not started a second time)
+
+    def test_a_request_queued_behind_the_restart_gets_no_answer_at_all(self):
+        got = []
+
+        def fire():
+            try:
+                got.append(req(self.base, "POST", "/v1/chat/completions",
+                               {"model": self.run_name, "messages": GOOD, "stream": False, "max_tokens": 8},
+                               timeout=2))
+            except BaseException as e:                  # noqa: BLE001 - the point: what the client's wait ends with
+                got.append(e)
+
+        held = self.svc.fifo.acquire(blocking=False)    # (the restart thread's place: driver's "with svc.fifo")
+        self.assertTrue(held)
+        self.svc.stopping = True                        # (close_for_restart, under that held place)
+        self.svc.stop_why = f"the server switches to {self.other_public}"
+        t = threading.Thread(target=fire, daemon=True)
+        t.start()
+        t.join(8)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(got), 1)
+        self.assertNotIsInstance(got[0], tuple)                  # (no HTTP answer came)
+        self.assertNotIsInstance(got[0], urllib.error.HTTPError)
+        self.assertIsInstance(got[0], (TimeoutError, OSError))   # (the client's own timeout ended the wait)
+        # (it waited in the queue: the wait loop reads cancel and the client's deadline only, never the stopping -
+        #  in production os._exit ends the process with it still there, and the connection dies with it)
+        self.assertGreaterEqual(self.svc.status["queued"], 1)
+        # (The FIFO stays held and the thread blocked on purpose: that is the gap this test shows.  The thread is
+        #  a daemon and the Service goes with tearDown.)
+
+    def test_api_ps_names_the_model_that_is_loading(self):
+        s, b = self.req("GET", "/api/ps")
+        self.assertEqual(s, 200)
+        self.assertEqual(b["loading"]["model"], self.other_public + ":latest")
+        self.assertIn("since", b["loading"])
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")

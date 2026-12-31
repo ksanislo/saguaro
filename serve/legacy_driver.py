@@ -20,7 +20,7 @@ The mapping (wire/schema.toml's `line` notes are the text forms this reads):
 
 The failures carry the closed set's kind, so errors.from_exception() - the one conversion - answers them
 with the one envelope: an ERR mid-request is ERR-9 (engine_fault, the stream's error event, the answer
-today's StreamJob gives one); a crash before any output is ERR-7 (model_loading, retryable - nothing was
+today's StreamJob gives one); a crash before any output is ERR-14 (engine_crashed, retryable - nothing was
 lost, the next request restarts the engine); a crash after output started is ERR-9.
 
 What the mapping does not say:
@@ -70,13 +70,13 @@ class EngineErr(ValueError):
 class LegacyDied(RuntimeError):
     """The engine ended mid-request (its output closed, or a write found it gone).  The kind says what the
     client may do: ERR-9 engine_fault once output started (the answer is lost; the next request restarts
-    the engine), ERR-7 model_loading before it (nothing was lost; retryable - the next request starts the
+    the engine), ERR-14 engine_crashed before it (nothing was lost; retryable - the next request starts the
     engine again)."""
 
     def __init__(self, msg: str, started: bool = False):
         super().__init__(msg)
         self.started = started
-        self.kind = errors.ENGINE_FAULT if started else errors.MODEL_LOADING
+        self.kind = errors.ENGINE_FAULT if started else errors.ENGINE_CRASHED
 
 
 def map_line(line: str, multi: bool = False):
@@ -474,7 +474,7 @@ class LegacyDriver:
         Ranks degrade to arrival order - a legacy engine admits none by rank (P5 item 4's ranks do not
         reach it), so a request keeps the place it arrived in whatever its rank, and the log says the
         engine has no rank support once per connection, not once per request.  Returns the arrival number.
-        A gone pipe is LegacyDied (ERR-7: nothing was lost, the next request starts the engine again)."""
+        A gone pipe is LegacyDied (ERR-14: nothing was lost, the next request starts the engine again)."""
         self._note_ranks(rank)
         with self._arrived_lock:
             self.arrived += 1

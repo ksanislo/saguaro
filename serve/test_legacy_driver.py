@@ -343,7 +343,7 @@ class EngineCrashEarly(DriverCase):
             list(self.driver.generate([5], 3, {}, threading.Event()))
         e = cm.exception
         self.assertFalse(e.started)
-        self.assertEqual(errors.from_exception(e)["error"]["saguaro_code"], "ERR-7")   # (retryable: 503)
+        self.assertEqual(errors.from_exception(e)["error"]["saguaro_code"], "ERR-14")  # (retryable: 503)
         self.assertEqual(errors.status_of(e.kind), 503)
         self.assertTrue(self.driver.ended)
 

@@ -18,7 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import model_api, model_pull  # noqa: E402
 from serve.server import Service  # noqa: E402
-from serve.test_models import Served, glm_quant  # noqa: E402
+from serve.test_models import Served, glm_quant, glm_cfg  # noqa: E402
 
 
 class Pure(unittest.TestCase):
@@ -346,6 +346,69 @@ class Pull(Api):
                             "quant": "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ2_S"})
         self.assertEqual(s, 400, body)
         self.assertIn("IQ1_M", body["error"]["message"])
+
+
+class InstalledListing(Served):
+    """PLAN-serve-key-rights-145 part 2: GET /v1/models keeps the current model first and unchanged; with
+    ?installed=1 the other installed models follow - the exact name a request must use (its config's name), its
+    context limit, whether it reads pictures (from its config; never guessed), loaded or unloaded, and no paths -
+    and whether this server switches by request (load_by_name, pin_model, supervisor)."""
+
+    def test_without_the_parameter_is_the_current_model_alone(self):
+        s, b = self.req("GET", "/v1/models")
+        self.assertEqual(s, 200)
+        self.assertEqual([m["id"] for m in b["data"]], [self.svc.model])   # byte for byte as before
+        self.assertNotIn("can_switch", b)
+
+    def test_installed_lists_the_other_models(self):
+        svc = self.svc
+        pictures = glm_cfg(self.d, name="maya-glm-pictures.json")   # a second installed model whose config reads pictures
+        s, b = self.req("GET", "/v1/models?installed=1")
+        self.assertEqual(s, 200)
+        data = b["data"]
+        cur = data[0]
+        self.assertEqual(cur["id"], svc.model)                       # the current model first, unchanged
+        self.assertEqual(cur["status"]["value"], "loaded")
+        by_id = {m["id"]: m for m in data[1:]}
+        # the other installed model, under the name a switch accepts (its config's name), unloaded, no paths
+        other = by_id.get(model_api.public_name(self.other))
+        self.assertIsNotNone(other, sorted(by_id))
+        self.assertEqual((other["object"], other["owned_by"]), ("model", "saguaro"))
+        self.assertEqual(other["status"]["value"], "unloaded")
+        self.assertEqual(other["context_length"], 65536)             # the config's --max-context
+        self.assertEqual(other["meta"]["n_ctx"], 65536)
+        self.assertEqual(other["architecture"]["input_modalities"], ["text"])   # --vision off: no images
+        self.assertEqual(other["architecture"]["output_modalities"], ["text"])
+        for leak in ("file", "path", "folder", "script", "command", "settings", "setup", "choices", "contexts"):
+            self.assertNotIn(leak, other)
+        # a model whose config reads pictures says so; the running model's own config is the current model, listed once
+        pic = by_id.get(model_api.public_name(pictures))
+        self.assertIsNotNone(pic, sorted(by_id))
+        self.assertEqual(pic["architecture"]["input_modalities"], ["text", "image"])
+        self.assertEqual(pic["status"]["value"], "unloaded")
+        self.assertNotIn(model_api.public_name(self.cfg), by_id)
+
+    def test_can_switch_names_the_three_factors(self):
+        svc = self.svc
+        s, b = self.req("GET", "/v1/models?installed=1")
+        self.assertEqual(b["can_switch"], {"by_request": False, "load_by_name": False,
+                                           "pin_model": False, "supervisor": None})
+        svc.load_by_name = True                       # load-by-name on: this server switches by request
+        try:
+            self.assertTrue(self.req("GET", "/v1/models?installed=1")[1]["can_switch"]["by_request"])
+            svc.pin_model = True                      # pinned: it does not, though load-by-name is on
+            out = self.req("GET", "/v1/models?installed=1")[1]["can_switch"]
+            self.assertFalse(out["by_request"])
+            self.assertTrue(out["pin_model"])
+        finally:
+            svc.load_by_name = svc.pin_model = False
+        svc.load_by_name, svc.supervisor = True, "llama-swap"   # a supervisor owns the switches: it does not
+        try:
+            out = self.req("GET", "/v1/models?installed=1")[1]["can_switch"]
+            self.assertFalse(out["by_request"])
+            self.assertEqual(out["supervisor"], "llama-swap")
+        finally:
+            svc.load_by_name, svc.supervisor = False, None
 
 
 if __name__ == "__main__":

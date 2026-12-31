@@ -16,12 +16,20 @@ FairLock stays serve/server.py's (the plan's note: P5 replaces it), and so do th
 (key_entries / key_list - the checks here take the parsed entries) and the loading handler's own
 check: this module is the running handler's checks, not every mention of a key.
 
+`manage_level` / `manage_allows` (PLAN-serve-key-rights-145 part 1) are the key's rights for managing
+models: an entry's "manage" field is "none", "load" or "all" (or absent - today's rights, every
+management route).  serve/server.py's key_entries validates the field at startup; the handler's
+_manage_need asks manage_allows and refuses with a 403 when a key lacks the right a route needs.
+
 CPU only; no GPU, no engine, no card.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+
+# the three rights a key entry's "manage" may name, weakest first (PLAN-serve-key-rights-145)
+MANAGE_LEVELS = ("none", "load", "all")
 
 
 def check_key(headers, entries):
@@ -36,6 +44,24 @@ def check_key(headers, entries):
             if hmac.compare_digest(given.encode(), e["key"].encode()):
                 return e
     return None
+
+
+def manage_level(entry):
+    """The entry's "manage" right (PLAN-serve-key-rights-145): "none", "load" or "all", or None when the
+    entry carries no "manage" field - today's rights, every management route.  serve/server.py's key_entries
+    validates the field at startup (a bad value is a startup error naming the entry, never the key)."""
+    return (entry or {}).get("manage")
+
+
+def manage_allows(entry, need) -> bool:
+    """Whether a key entry may do a management action of level `need` - "load" (load, unload, switch) or
+    "all" (download, delete, settings too).  An entry with no "manage" field keeps today's rights (allowed),
+    and so does "all"; "load" allows "load" but not "all"; "none" allows nothing.  With no key set the
+    handler never asks (there is no entry), so this is only reached for a request that presented a key."""
+    lvl = manage_level(entry)
+    if lvl is None or lvl == "all":
+        return True
+    return lvl == need
 
 
 def response_owner(headers, has_key):
