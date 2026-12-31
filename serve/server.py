@@ -8245,7 +8245,9 @@ class Service:
         counted, my_started, my_first, queued = False, time.time(), None, False
         turn_err = None                                 # (the turn record's error: what ended the turn, if anything)
         stat = RequestStat()                            # this request's live figures
-        stat.spec_off = request_spec_off(sampling)
+        if cancel is not None:                          # (request-facts-145 step 2: the handler answers this
+            cancel._saguaro_stat = stat                 #  request's 5xx with the "started" fact read off the
+        stat.spec_off = request_spec_off(sampling)      #  request's OWN state - the cancel it shares with _answer)
         stat.turbo = turbo_live.turbo_of(sampling)      # (the Monitor's Turbo badge shows its options)
         stat.id, stat.api = next(self._req_ids), (sampling or {}).get("_api")
         stat.key_name = (sampling or {}).get("_key_name")   # (1.2.5: the key's name beside its priority in the Monitor)
@@ -9375,17 +9377,24 @@ class StreamJob:
             self.items.append(c)
             self.cv.notify_all()
 
+    def _started(self):
+        """request-facts-145 step 2: this job's "started" fact for its error event - the request's OWN state, the
+        RequestStat Service._answer put on the cancel this job shares with it (read_pos / first_token)."""
+        stat = getattr(self.cancel, "_saguaro_stat", None)
+        return True if stat is None else bool(stat.read_pos > 0 or stat.first_token is not None)
+
     def _run(self, chunks):
         try:
             for c in chunks:
                 if c is not None:                      # heartbeats: each reader writes its own
                     self._add(c)
         except EngineDied as e:
-            self._add(errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it"))
+            err = errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it")
+            self._add(errors.stamp_started(err, started=self._started()))   # (request-facts-145 step 2)
         except Exception as e:  # noqa: BLE001 - the engine's ERR after the stream started, or anything else
-            self._add(errors.from_exception(e, default=errors.ENGINE_FAULT))   # (the one conversion; a
-                                                                                #  WaitExpired's wait_expired code
-                                                                                #  with it, ERR-10)
+            # (the one conversion; a WaitExpired's wait_expired code with it, ERR-10)
+            err = errors.from_exception(e, default=errors.ENGINE_FAULT)
+            self._add(errors.stamp_started(err, started=self._started()))   # (request-facts-145 step 2)
         finally:
             with self.cv:
                 self.done, self.ended = True, time.time()
@@ -9761,6 +9770,9 @@ def make_handler(svc: Service):
             return self.rfile.read(length)
 
         def _json(self, code, obj, retry_after=None):
+            if code is not None and code >= 500:         # (request-facts-145 step 2: every 5xx - however built,
+                errors.stamp_started(obj, status=code,   #  _err / _fail / _shutdown_503 / a site's own - carries
+                                     started=self._request_started())   #  this request's own "started" fact)
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             if retry_after:
@@ -9779,6 +9791,21 @@ def make_handler(svc: Service):
             self._json(status if status is not None else errors.status_of(k),
                        errors.envelope(k, message, **extra),
                        retry_after=retry_after if retry_after is not None else errors.retry_after_of(k))
+
+        def _request_started(self):
+            """request-facts-145 step 2 (CHOLLA-API "Errors"): this request's "started" fact for its 5xx and its
+            stream's error event - True from the first prompt token read or the first answer token written (it has
+            committed to this host), False while nothing has been read or written (another host may take it).  None
+            when there is no request to speak of (a 5xx off the inference routes): unknown, and the contract says
+            unknown is True.  The state is the request's OWN - the RequestStat Service._answer put on the cancel this
+            route shares with it (`_saguaro_stat`): read_pos is the prompt read, first_token the answer begun."""
+            cancel = getattr(self, "_req_cancel", None)
+            if cancel is None:
+                return None                             # (not an inference request: unknown)
+            stat = getattr(cancel, "_saguaro_stat", None)
+            if stat is None:
+                return False                            # (reached a route, but the engine never read a token)
+            return bool(stat.read_pos > 0 or stat.first_token is not None)
 
         def _who(self) -> str:
             """F6: the client behind this request, for the switch and unload log lines - its address, and its
@@ -10300,7 +10327,8 @@ def make_handler(svc: Service):
             # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
             #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
             cancel = threading.Event()
-            watch_client(self, cancel)
+            self._req_cancel = cancel                   # (request-facts-145 step 2: this request's 5xx and its
+            watch_client(self, cancel)                  #  stream's error event carry "started" off its own state)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
                                                  guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -10352,7 +10380,10 @@ def make_handler(svc: Service):
                 chunks.close()
             except EngineDied as e:
                 if self.answer_started:
-                    line(errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it"))
+                    err = errors.envelope(errors.ENGINE_FAULT, f"{e}; the next request restarts it")
+                    errors.stamp_started(err, kind=errors.ENGINE_FAULT,     # (request-facts-145 step 2: the
+                                         started=self._request_started())   #  stream's error event carries it)
+                    line(err)
                 else:
                     self._err(errors.MODEL_LOADING, f"{e}; the next request restarts it")
             finally:
@@ -11480,7 +11511,8 @@ def make_handler(svc: Service):
                     return self._background_stream(owner, out["id"])
                 return self._json(200, out)
             cancel = threading.Event()
-            watch_client(self, cancel)
+            self._req_cancel = cancel                   # (request-facts-145 step 2: this request's 5xx and its
+            watch_client(self, cancel)                  #  stream's error event carry "started" off its own state)
             events = self._response_work(req, sampling, history, validation, owner, cancel)
             try:
                 if not req.get("stream"):
@@ -11571,6 +11603,7 @@ def make_handler(svc: Service):
             # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
             #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
             cancel = threading.Event()
+            self._req_cancel = cancel                   # (request-facts-145 step 2: "started" for this request's 5xx)
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
@@ -11622,12 +11655,17 @@ def make_handler(svc: Service):
                 # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
                 why = str(e) if svc.stopping else f"{e}; the next request restarts it"
                 err = errors.envelope(errors.ENGINE_FAULT, why)
+                errors.stamp_started(err, kind=errors.ENGINE_FAULT,     # (request-facts-145 step 2: the stream's
+                                     started=self._request_started())   #  error event carries "started" too)
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except WaitExpired as e:                          # ERR-10: the client's deadline ran out mid-stream
                 err = errors.from_exception(e)                 # (the headers are sent, so it rides the stream,
+                errors.stamp_started(err, kind=errors.WAIT_EXPIRED,     # (request-facts-145 step 2:
+                                     started=self._request_started())   #  "started" rides the error event too)
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")   #  code and all)
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = errors.envelope(errors.ENGINE_FAULT, str(e))   # headers are sent, so no 400 now
+                errors.stamp_started(err, kind=errors.ENGINE_FAULT, started=self._request_started())
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
         def _stream_job(self, job: StreamJob, n: int):
@@ -11690,6 +11728,7 @@ def make_handler(svc: Service):
             # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
             #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
             cancel = threading.Event()
+            self._req_cancel = cancel                   # (request-facts-145 step 2: "started" for this request's 5xx)
             watch_client(self, cancel)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
                                                  guard=svc._loop_guard_on(req))
@@ -11728,12 +11767,15 @@ def make_handler(svc: Service):
                 # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
                 why = str(e) if svc.stopping else f"{e}; the next request restarts it"
                 err = {"type": "error", "error": {"type": "api_error", "message": why}}
+                errors.stamp_started(err, kind=errors.ENGINE_FAULT, started=self._request_started())   # (step 2)
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except WaitExpired as e:                          # ERR-10: the client's deadline ran out mid-stream
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+                errors.stamp_started(err, kind=errors.WAIT_EXPIRED, started=self._request_started())   # (step 2)
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+                errors.stamp_started(err, kind=errors.ENGINE_FAULT, started=self._request_started())   # (step 2)
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
 
     return Handler
@@ -12286,6 +12328,9 @@ def make_loading_handler(state: LoadState):
             pass
 
         def _json(self, code, obj, retry_after=None):
+            if code is not None and code >= 500:         # (request-facts-145 step 2: every 5xx carries "started";
+                errors.stamp_started(obj, status=code,   #  here the engine is still loading, so nothing of any
+                                     started=False)      #  prompt has been read - another host may take it)
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             if retry_after:

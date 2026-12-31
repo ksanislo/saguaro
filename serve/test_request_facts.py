@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import errors as errors_mod  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (CTX_SLACK, ByteTokenizer, ContextOverflow, MockEngine, Service,  # noqa: E402
+from serve.server import (CTX_SLACK, ByteTokenizer, ContextOverflow, EngineDied, MockEngine, Service,  # noqa: E402
                           serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -233,6 +233,155 @@ class RefusedWhileNotReady(ServedFacts):
                           "max_tokens": 8}, timeout=10)
         self.assertEqual(s, 503, b)
         self.assertIn("starting", b["error"]["message"])
+
+
+class DyingEngine(MockEngine):
+    """A mock engine that dies where the test says - before the read starts, mid-read (after reporting the read
+    the way a PP line does), or mid-answer (after the answer's tokens).  request-facts-145 step 2: the "started"
+    fact a 5xx carries tells which of these the request was cut at."""
+
+    dies_at = "before_read"
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._tls = threading.local()          # (the read hooks Service._answer installs land here)
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        if self.dies_at == "before_read":
+            raise EngineDied("the engine died before the read")
+        if self.dies_at == "during_read":
+            on_read = getattr(self._tls, "on_read", None)
+            if on_read is not None:
+                on_read(len(ids))              # the prompt read, as the drivers' PP lines report it
+            raise EngineDied("the engine died mid-read")
+        for t in self.script[:-1]:             # the answer's own tokens (its end token left out)...
+            yield t
+        raise EngineDied("the engine died mid-answer")
+
+
+class StartedFacts(ServedFacts):
+    """Every 5xx carries the request's own "started" fact (CHOLLA-API "Errors"): false while nothing of the prompt
+    is read and nothing written (another host may take it), true from the first token read or written."""
+
+    engine_cls = DyingEngine
+
+    def started_503(self, dies_at):
+        self.engine.dies_at = dies_at
+        # max_tokens well over the script's length: the slice's own cap never stops the engine before it dies
+        s, b = self.post("/v1/chat/completions",
+                         {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}],
+                          "max_tokens": 100}, timeout=10)
+        self.assertEqual(s, 503, b)
+        self.assertEqual(b["error"]["saguaro_code"], "ERR-7")
+        return b["error"]["started"]
+
+    def test_dies_before_the_read_is_not_started(self):
+        self.assertIs(self.started_503("before_read"), False)
+
+    def test_dies_mid_read_is_started(self):
+        self.assertIs(self.started_503("during_read"), True)
+
+    def test_dies_mid_answer_is_started(self):
+        self.assertIs(self.started_503("during_answer"), True)
+
+
+class StartedWhileLoading(ServedFacts):
+    """A request that arrives while the model is loading gets the retryable 503 with "started": false - nothing of
+    its prompt has been read, so another host may take it."""
+
+    def test_loading_503_is_not_started(self):
+        self.engine.max_context = 0                                # (a start under way has not reported its context)
+        self.engine.known_ctx = CTX                                # (the last known one still sizes the request)
+        self.engine.starting = True
+        s, b = self.post("/v1/chat/completions",
+                         {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}],
+                          "max_tokens": 8}, timeout=10)
+        self.assertEqual(s, 503, b)
+        self.assertIn("starting", b["error"]["message"])
+        self.assertIs(b["error"]["started"], False)                # (the engine never read a token of it)
+
+
+class StartedWaitExpired(ServedFacts):
+    """A request whose own deadline (max_wait_s) runs out while it waits for the engine gets the retryable
+    wait_expired 503 (ERR-10) - and it never read a token of its prompt, so "started" is false."""
+
+    engine_cls = HoldingEngine
+
+    def test_wait_expired_503_is_not_started(self):
+        done = {}
+
+        def hold():
+            done["r1"] = self.post("/v1/chat/completions",
+                                   {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}],
+                                    "max_tokens": 8})
+        t = threading.Thread(target=hold)
+        t.start()
+        self.assertTrue(self.engine.held.wait(5), "the first request should hold the engine")
+        try:
+            s, b = self.post("/v1/chat/completions",
+                             {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}],
+                              "max_tokens": 8, "max_wait_s": 0.5}, timeout=15)
+            self.assertEqual(s, 503, b)
+            self.assertEqual(b["error"]["saguaro_code"], "ERR-10")
+            self.assertIs(b["error"]["started"], False)        # (it waited in the line: never read a token)
+        finally:
+            self.engine.release.set()
+            t.join(10)
+
+
+class StartedWhileStopping(ServedFacts):
+    """A request the server's stop cuts - still waiting, the engine never read for it - gets the retryable 503
+    that says the server is shutting down, with "started": false (another host may take it)."""
+
+    def test_stopping_503_is_not_started(self):
+        self.svc.stopping = True
+        self.svc.stop_why = "the server is shutting down"
+        s, b = self.post("/v1/chat/completions",
+                         {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}],
+                          "max_tokens": 8}, timeout=10)
+        self.assertEqual(s, 503, b)
+        self.assertEqual(b["error"]["saguaro_code"], "ERR-7")
+        self.assertIs(b["error"]["started"], False)            # (the stop cut it before the engine read it)
+
+
+class StartedUnit(unittest.TestCase):
+    """errors.stamp_started - the one place that puts the "started" fact on a 5xx (CHOLLA-API "Errors")."""
+
+    def test_a_5xx_status_stamps_it(self):
+        body = errors_mod.envelope(errors_mod.MODEL_LOADING, "x")
+        errors_mod.stamp_started(body, status=503, started=False)
+        self.assertIs(body["error"]["started"], False)
+        errors_mod.stamp_started(body, status=503, started=True)
+        self.assertIs(body["error"]["started"], True)
+
+    def test_unknown_is_true(self):
+        body = errors_mod.envelope(errors_mod.MODEL_LOADING, "x")
+        errors_mod.stamp_started(body, status=503)                 # started not given: unknown
+        self.assertIs(body["error"]["started"], True)
+
+    def test_a_4xx_is_left_alone(self):
+        body = errors_mod.envelope(errors_mod.INVALID_REQUEST, "x")
+        errors_mod.stamp_started(body, status=400, started=False)
+        self.assertNotIn("started", body["error"])                 # (the field belongs to 5xx alone)
+
+    def test_a_stream_event_is_told_by_its_kind(self):
+        # (a stream's error event: the HTTP status is already out (200), the error is 5xx by its kind alone)
+        body = errors_mod.envelope(errors_mod.ENGINE_FAULT, "x")
+        errors_mod.stamp_started(body, kind=errors_mod.ENGINE_FAULT, started=False)
+        self.assertIs(body["error"]["started"], False)
+
+    def test_the_kind_is_read_off_the_envelope_when_none_is_given(self):
+        body = errors_mod.envelope(errors_mod.WAIT_EXPIRED, "x")   # (saguaro_code ERR-10, a 5xx)
+        errors_mod.stamp_started(body, started=False)
+        self.assertIs(body["error"]["started"], False)
+        ok = errors_mod.envelope(errors_mod.CONTEXT_LENGTH_EXCEEDED, "x")   # (ERR-1, a 400)
+        errors_mod.stamp_started(ok, started=False)
+        self.assertNotIn("started", ok["error"])
+
+    def test_a_body_with_no_error_object_is_returned_as_is(self):
+        body = {"choices": []}
+        self.assertIs(errors_mod.stamp_started(body, status=503, started=False), body)
+        self.assertNotIn("started", body)
 
 
 if __name__ == "__main__":
