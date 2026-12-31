@@ -28,7 +28,7 @@
 #include <set>
 
 #if defined(SAGUARO_MEM_HIP_VMM)
-#include "saguaro/mem/hip_settle.hpp"
+#include "saguaro/core/hip_settle.hpp"
 #endif
 
 namespace saguaro::mem {

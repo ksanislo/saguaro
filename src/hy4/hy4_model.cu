@@ -67,7 +67,7 @@
 #include <type_traits>
 
 #if defined(MAYA_USE_HIP)
-#include "saguaro/mem/hip_settle.hpp"
+#include "saguaro/core/hip_settle.hpp"
 #endif
 
 namespace hy4 {

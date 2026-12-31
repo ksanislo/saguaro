@@ -42,7 +42,7 @@
 #if defined(MAYA_USE_HIP) || defined(SAGUARO_USE_HIP)
 #include <hip/hip_runtime.h>
 
-#include "saguaro/mem/hip_settle.hpp"
+#include "saguaro/core/hip_settle.hpp"
 #include <hip/hip_version.h>
 #else
 #include <cuda_runtime.h>
