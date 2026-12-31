@@ -22,7 +22,7 @@ AGE_STEP_S = 60.0         # SCHED-5: a waiting request's effective rank rises by
 AGE_CAP = 3               # D-018: ... capped at base + 3 ...
 AGE_RANK_MAX = RANK_MAX   # ... and at 9; rank 0 never ages
 IDLE_GRACE_DEFAULT = 5.0  # SCHED-8: the rank-0 idle rule's grace, today's SAGUARO_PRIORITY_IDLE_S
-LEGACY_RANKS = {"low": 2, "normal": 5, "high": 8}   # D-018: the old classes map to these ranks
+LEGACY_RANKS = {"low": 0, "normal": 5, "high": 9}   # priority-range-145: the old classes map to the one 0-9 scale
 
 
 def parse_rank(value, field: str = "rank") -> int:

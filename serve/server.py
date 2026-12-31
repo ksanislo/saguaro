@@ -461,17 +461,34 @@ class MockEngine:
 # R122: the queue priorities (a request's "priority" field, its X-Saguaro-Priority header, the config's
 # "priority"): a person's question steps an agent's long answer aside at once and runs first.  Everything
 # without one is normal, so an old client's order is exactly the plain FIFO it always was.
-PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW = 2, 1, 0
+PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW = 9, 5, 0
 PRIORITY_NAMES = {PRIORITY_HIGH: "high", PRIORITY_NORMAL: "normal", PRIORITY_LOW: "low"}
+# serve-capacity-145: priority and rank are the ONE 0-9 scale (ref/CHOLLA-API.md "Priority 0 to 9"); there is no
+# GET /capacity in this base, so the range lives here as the constant the contract names.
+PRIORITY_RANGE = [ranks.RANK_MIN, ranks.RANK_MAX]
 
 
 def priority_level(value, field="priority") -> int:
-    """One of "high" / "normal" / "low" as its level, or a ValueError naming the field (a 400).  Exactly the
-    three (Ken's ONE name): "background" and "idle" are refused like any other wrong value."""
+    """One of "high" / "normal" / "low" or a number 0-9 as its level, or a ValueError naming the field (a 400).
+    The words are the levels (low 0, normal 5, high 9); a number anywhere in 0-9 is that level (priority-range-
+    145: priority and rank are the one scale).  "background", "idle", a bool, a fraction and anything outside
+    0-9 are refused like any other wrong value (Ken's ONE name)."""
     if isinstance(value, str) and value.strip().lower() in PRIORITY_NAMES.values():
         return {"high": PRIORITY_HIGH, "normal": PRIORITY_NORMAL, "low": PRIORITY_LOW}[
             value.strip().lower()]
-    raise ValueError(f'{field}: "high", "normal" or "low"')
+    try:
+        return ranks.parse_rank(value, field)
+    except ValueError:
+        raise ValueError(f'{field}: "high", "normal" or "low", or a number 0-9') from None
+
+
+def prio_name(level: int) -> str:
+    """The word for a queue level - the three names at their numbers (0 low, 5 normal, 9 high), the nearer band
+    for the numbers between (0-2 low, 3-6 normal, 7-9 high) - so a log line or the Monitor can say any level."""
+    name = PRIORITY_NAMES.get(level)
+    if name is not None:
+        return name
+    return "low" if level <= 2 else ("high" if level >= 7 else "normal")
 
 
 # P4 step 1: a model id may carry the queue level instead of the request body, for the agents that cannot set a
@@ -4927,7 +4944,7 @@ class Service:
         if ceiling is None:
             ceiling = self.rank_ceiling
         if want is None:
-            rank = ranks.LEGACY_RANKS[PRIORITY_NAMES.get(level, "normal")]   # (rank-share-141: the level's rank)
+            rank = level   # (priority-range-145: priority and rank are the one 0-9 scale - the level IS the rank)
         else:
             rank = ranks.parse_rank(want, where)
         if rank > ceiling:
@@ -6478,7 +6495,7 @@ class Service:
             #  else the running turn's (the request's own level, which its next turn also gets), else none ("–":
             #  idle with no override).  priority_set: the row's level was set here, not read off a request - the
             #  control's "set here" dot; it sticks while the row is in the cache and is gone with it
-            e["priority"] = (PRIORITY_NAMES[c.priority] if c.priority is not None
+            e["priority"] = (prio_name(c.priority) if c.priority is not None
                              else st.priority if st is not None else None)
             e["priority_set"] = c.priority is not None
             if st is not None:
@@ -7733,7 +7750,7 @@ class Service:
                             #        0 stands - the line said "0 of 59,903 reused" for a read that reused 45,312:
                             #        under --batch a 0 waits for the first token)
                         elif isinstance(kept, int) and 0 <= kept <= resume_note:
-                            print(f"[saguaro] priority: the {PRIORITY_NAMES[prio]} prompt read continued: "
+                            print(f"[saguaro] priority: the {prio_name(prio)} prompt read continued: "
                                   f"{kept:,} of {resume_note:,} tokens reused", flush=True)
                             resume_note = None
                         elif t is not None or getattr(self.engine, "progress", None) is not None:
@@ -7744,7 +7761,7 @@ class Service:
                             #  read - the card run logged "continues from where the engine kept it" while its
                             #  first PP reported reuse 0 - and "continues" is only ever claimed once the read
                             #  has actually started reporting
-                            print(f"[saguaro] priority: the {PRIORITY_NAMES[prio]} prompt read continues "
+                            print(f"[saguaro] priority: the {prio_name(prio)} prompt read continues "
                                   f"from where the engine kept it", flush=True)
                             resume_note = None
                     if guard is None:
@@ -7794,7 +7811,7 @@ class Service:
                             if pos and pos[0] < pos[1] and self.fifo.step_aside(prio):
                                 # (the decision held; the last waiter can still have left the line by now -
                                 #  name the highest level that runs or waits, or this request's own one)
-                                claimed, preempt = True, PRIORITY_NAMES[self.fifo.highest_active() or prio]
+                                claimed, preempt = True, prio_name(self.fifo.highest_active() or prio)
                                 if getattr(self.engine, "can_pause", False):
                                     self.engine.pause()   # (GLM, multi or solo: the state with what it read stays)
                                     pausing = True
@@ -7836,7 +7853,7 @@ class Service:
                         # (the decision held; the last waiter can still have left the line by now - name the
                         #  highest level that runs or waits (the normal this low one steps aside for is RUNNING,
                         #  not waiting), or this request's own level rather than crash)
-                        claimed, preempt = True, PRIORITY_NAMES[self.fifo.highest_active() or prio]
+                        claimed, preempt = True, prio_name(self.fifo.highest_active() or prio)
                         if getattr(self.engine, "can_pause", False):
                             self.engine.pause(keep=len(cur) == len(ids))   # its first slice (as a fair slice's)
                             pausing = True
@@ -7970,7 +7987,7 @@ class Service:
                     if lp is not None and isinstance(lp.get("paused_layer"), int):
                         where += (f", inside chunk {lp.get('paused_chunk', -1)} at layer {lp['paused_layer']}"
                                   f" (the chunk from token {lp.get('paused_at', -1):,})")
-                print(f"[saguaro] priority: a {PRIORITY_NAMES[prio]} "
+                print(f"[saguaro] priority: a {prio_name(prio)} "
                       f"{where} for a {preempt}-priority request ({waiting} waiting)", flush=True)
             else:
                 print(f"[saguaro] fair slice: {len(produced)} tokens written, the engine goes to the next request "
@@ -7986,7 +8003,7 @@ class Service:
                             # R122: a long pause says so once - the request is never ended or promoted for waiting,
                             # it ends only when its client goes away, asks to stop, or the server stops
                             noted = True
-                            print(f"[saguaro] priority: a {PRIORITY_NAMES[prio]} "
+                            print(f"[saguaro] priority: a {prio_name(prio)} "
                                   f"{'answer' if produced else 'prompt read'} has been paused for "
                                   f"{int(waited // 60)} min", flush=True)
                     yield None                          # keeps the client's watchdog calm while queued again
@@ -7999,7 +8016,7 @@ class Service:
             if preempt:                                 # R122: its turn again - the answer goes on from exactly the
                 stat.paused_for_priority = False        #  token it reached, nothing the engine holds re-read.
                 if produced:
-                    print(f"[saguaro] priority: the {PRIORITY_NAMES[prio]} answer continues", flush=True)
+                    print(f"[saguaro] priority: the {prio_name(prio)} answer continues", flush=True)
                 else:
                     # P124b: a resumed READ used to say "continues from where the engine kept it" whether the engine
                     # had kept it or not - mortar's switch to another conversation had quietly dropped the partial
@@ -8226,7 +8243,7 @@ class Service:
                 prio = cp
                 srv_queue.level_rank(stat, prio)
             stat.prio = stat.fifo_prio = prio           # (its decisions and its FIFO claim start at one level;
-            stat.priority = PRIORITY_NAMES[prio]        #  a set mid-answer moves them again, at the pause points)
+            stat.priority = prio_name(prio)        #  a set mid-answer moves them again, at the pause points)
             self.status["queued"] += 1
             self.waiting.add(stat)                      # (the Monitor's "Now": queued until its turn comes)
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
@@ -8876,7 +8893,7 @@ class Service:
                     # P4-wire (F3): the prio= tag is behind SAGUARO_PRIORITY_READS - off, the done: line is exactly
                     # the base's (no tag), so the OFF path is byte-identical; one print either way (the line's
                     # stdout interleaving is unchanged).
-                    _p_suffix = f" prio={PRIORITY_NAMES[request_priority(sampling)]}" if priority_reads_on() else ""
+                    _p_suffix = f" prio={prio_name(request_priority(sampling))}" if priority_reads_on() else ""
                     print(f"[saguaro] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                           f"({finish}, cancel={cancel.is_set()}){hit_msg}{_p_suffix}", flush=True)
                     if priority_reads_on() and now - self._prio_log_t >= 30.0:   # (P4: the tally split by priority,
@@ -13933,7 +13950,7 @@ def main() -> int:
         print("[saguaro] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.priority_default = priority_setting(cfg)        # (R122: "priority": the level a request without one runs at)
     if svc.priority_default is not None:
-        print(f"[saguaro] request priority when a request names none: {PRIORITY_NAMES[svc.priority_default]}",
+        print(f"[saguaro] request priority when a request names none: {prio_name(svc.priority_default)}",
               flush=True)
     rank_ceiling = rank_ceiling_setting(cfg)            # (P5 item 4, SCHED-4: "rank_ceiling" - the principal's
     if rank_ceiling is not None:                        #  ceiling a request's rank is capped at; None = the 5)

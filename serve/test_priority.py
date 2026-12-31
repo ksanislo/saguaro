@@ -2341,9 +2341,21 @@ class RequestFields(Env):
         s, b = self.post("/v1/chat/completions", {**chat, "priority": "urgent"})
         self.assertEqual(s, 400)
         self.assertIn('priority: "high", "normal" or "low"', json.loads(b)["error"]["message"])
-        s, b = self.post("/v1/chat/completions", chat, {"X-Saguaro-Priority": "5"})
-        self.assertEqual(s, 400)
+        s, b = self.post("/v1/chat/completions", chat, {"X-Saguaro-Priority": "10"})   # (a number now; 10 is out
+        self.assertEqual(s, 400)                                      #  of 0-9, so still a bad value, a 400)
         self.assertIn("X-Saguaro-Priority", json.loads(b)["error"]["message"])
+
+    def test_a_number_is_accepted_as_the_level(self):
+        # (priority-range-145: priority and rank are the one 0-9 scale - a number anywhere in 0-9 is the level,
+        #  in the body or the header, and the three words still name 0 / 5 / 9)
+        svc = self.svc
+        for v, want in ((7, 7), ("7", 7), (0, 0), (9, 9), ("high", 9), ("normal", 5), ("low", 0)):
+            req = {"messages": [], "priority": v}
+            svc.check_request(req)
+            self.assertEqual(req["_priority"], want, repr(v))
+        req = {"messages": [], "_priority_header": "8"}
+        svc.check_request(req)
+        self.assertEqual(req["_priority"], 8)
 
     def test_the_body_wins_the_header_loses_and_the_config_default_applies(self):
         svc = self.svc
@@ -2366,7 +2378,7 @@ class RequestFields(Env):
             self.assertEqual(req["_priority"], PRIORITY_HIGH)      # a request still overrides the config
         finally:
             svc.priority_default = None
-        for bad in ("urgent", "background", "idle", 5, True, {"p": 1}):    # the old names: refused like any
+        for bad in ("urgent", "background", "idle", 10, True, {"p": 1}):   # the old names: refused like any
             with self.assertRaises(ValueError, msg=repr(bad)):             #  other wrong value (ONE name)
                 svc.check_request({"messages": [], "priority": bad})
 

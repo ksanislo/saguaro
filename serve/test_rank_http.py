@@ -136,10 +136,10 @@ class RankHttp(unittest.TestCase):
             self.assertEqual(self.engine.calls[-1].get("_rank"), 5, path)
 
     def test_a_level_names_the_rank_when_the_request_does_not(self):
-        self.assertEqual(self.rank_of({"priority": "low"}), 2)
-        self.assertEqual(self.rank_of({"priority": "high"}), 5)              # (8, kept to the default ceiling)
+        self.assertEqual(self.rank_of({"priority": "low"}), 0)
+        self.assertEqual(self.rank_of({"priority": "high"}), 5)              # (9, kept to the default ceiling)
         self.svc.rank_ceiling = 9
-        self.assertEqual(self.rank_of({"priority": "high"}), 8)
+        self.assertEqual(self.rank_of({"priority": "high"}), 9)
         self.assertEqual(self.rank_of({"priority": "high", "rank": 2}, headers={"X-Saguaro-Rank": "4"}), 2)
 
 

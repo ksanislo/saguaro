@@ -87,9 +87,9 @@ def note_priority_cap(svc, label, asked, cap, what="priority"):
     level it was kept to - never the key itself (`label` is the key's name, or a short hash when it has none).
     `what` (W3): "priority" for a request's own level, "conversation priority" for the Monitor's control on a
     conversation - the same rule and the same once-per-key line, said about the right thing."""
-    from serve.server import PRIORITY_NAMES      # (it stays serve/server.py's; lazy: it imports this module)
+    from serve.server import prio_name      # (it stays serve/server.py's; lazy: it imports this module)
     if label is None or label in svc._cap_said:
         return
     svc._cap_said.add(label)
-    print(f"[saguaro] key '{label}': {what} {PRIORITY_NAMES[asked]} asked, {PRIORITY_NAMES[cap]} allowed",
+    print(f"[saguaro] key '{label}': {what} {prio_name(asked)} asked, {prio_name(cap)} allowed",
           flush=True)

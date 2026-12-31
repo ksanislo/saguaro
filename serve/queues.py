@@ -68,10 +68,10 @@ def start_queue_watch(svc):
 
 
 def level_rank(stat, level: int) -> None:
-    """A turn's queue level moved: its rank with it, under the caller's ceiling - unless the client named the rank."""
-    from serve.server import PRIORITY_NAMES
+    """A turn's queue level moved: its rank with it, under the caller's ceiling - unless the client named the rank.
+    (priority-range-145: priority and rank are the one 0-9 scale, so the level IS the rank.)"""
     if stat.rank_cap is not None:
-        stat.rank = ranks.clamp_rank(ranks.LEGACY_RANKS[PRIORITY_NAMES[level]], stat.rank_cap)
+        stat.rank = ranks.clamp_rank(level, stat.rank_cap)
 
 
 def set_conv_priority(svc, cid, value, ceiling=None, key_label=None) -> dict | None:
@@ -89,7 +89,7 @@ def set_conv_priority(svc, cid, value, ceiling=None, key_label=None) -> dict | N
     again as usual.  Exactly the three names, anything else a ValueError naming the field (a 400); an id the
     Monitor does not show: None (a 404).  Returns the row's new level - the level it was ALLOWED, which
     /metrics carries back to the control - plus "capped" when the ceiling held the ask down."""
-    from serve.server import PRIORITY_NAMES, priority_level
+    from serve.server import prio_name, priority_level
     #  (the priority helpers live in serve/server.py; server.py imports this module, so the read cannot be at the top)
     p = priority_level(value)
     capped = ceiling is not None and p > ceiling
@@ -113,7 +113,7 @@ def set_conv_priority(svc, cid, value, ceiling=None, key_label=None) -> dict | N
         turns = [st for st in list(svc.waiting) + list(svc.running) if st.conv is c]
         for st in turns:
             st.prio = p
-            st.priority = PRIORITY_NAMES[p]
+            st.priority = prio_name(p)
             level_rank(st, p)           # (read at the turn's next engine call)
     # (W3) and the place each waiting turn stands in: an entry still in the line moves to the new level,
     #  which is the reordering the control asks for; one already granted is its runner's own to move, at
@@ -123,7 +123,7 @@ def set_conv_priority(svc, cid, value, ceiling=None, key_label=None) -> dict | N
     for st in turns:
         if svc.fifo.regrade_queued(st, p):
             st.fifo_prio = p
-    out = {"id": c.id, "priority": PRIORITY_NAMES[p], "priority_set": True}
+    out = {"id": c.id, "priority": prio_name(p), "priority_set": True}
     if capped:
         out["capped"] = True
     return out
