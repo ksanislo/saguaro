@@ -639,12 +639,22 @@ class Steps(unittest.TestCase):
         from serve import host_copies as HC, models as M
         self.assertEqual([c["gpu"] for c in HC.copy_configs(cfg, cfg["gpu"], {0, 1, 2, 3})], [[0, 1], [2, 3]])
         self.assertEqual(M.family(cfg), "ik2")
+        keep = self.root / "var" / "models" / d.name / "slots"     # (each copy its folder in it: a restart keeps chats)
+        self.assertEqual((cfg["session_dir"], keep.is_dir()), (str(keep), True))
+        self.assertEqual([c["session_dir"] for c in HC.copy_configs(cfg, cfg["gpu"], {0, 1, 2, 3})],
+                         [str(keep / "copy-0"), str(keep / "copy-1")])
         cfg["env"]["MINE"] = "1"                               # (a setup again keeps this file's own env)
         path.write_text(json.dumps(cfg), encoding="utf-8")
         _, cfg = write(vision=None)
         self.assertEqual((cfg["env"]["MINE"], cfg["api_key"]), ("1", "k"))
         self.assertNotIn("vision_exe", cfg)
         self.assertNotIn("mmproj", cfg)
+        cfg["session_dir"] = "/mine"                           # (a folder of the user's own stays)
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertEqual(write()[1]["session_dir"], "/mine")
+        self.assertEqual(write(args(env=["SAGUARO_IK2_SLOT_DIR=/asked"]))[1]["session_dir"], "/asked")
+        path.unlink()
+        self.assertNotIn("session_dir", write(args(session_saves="off"))[1])
 
     def test_pictures_without_their_reader_are_said(self):
         from tools import config_values as CV

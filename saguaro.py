@@ -17442,6 +17442,11 @@ def write_config_ik2_copies(a, meta: dict, gguf: Path, tok: Path, ctx: int, par:
     kept = [k for k in ("host", "api_key", "cors_origins", "mcp_servers") if old.get(k) is not None]
     cfg.update({k: old[k] for k in kept})
     env = merge_env({"SAGUARO_IK2_KV": IK2F.PAIR_KV}, own.get("env") if own else {}, parse_env(a.env))
+    saves = {"session_dir": own["session_dir"]} if own and own.get("session_dir") else {}
+    if env.get("SAGUARO_IK2_SLOT_DIR"):                # (--env's folder: the host's own setting for it)
+        saves["session_dir"] = env.pop("SAGUARO_IK2_SLOT_DIR")
+    kept_conversations(a, saves, d, old, "session_dir")   # (a folder per copy in it: a restart keeps the chats)
+    cfg.update(saves)
     if env:
         cfg["env"] = env
     if a.host:
