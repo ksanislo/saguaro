@@ -486,6 +486,9 @@ KEY_PINS = {
         "vram_elastic": K("vram_elastic"),
     },
     "tools/config_values.py": {               # (where both kinds of config keep the same values)
+        "family": X(IDENTITY),
+        "mmproj": X(DESC),
+        "vision_exe": X(VISION_EXE),
         "args": X(ENGINE_ARGS),
         "copies": X(DESC),
         "devices": X(DESC),
