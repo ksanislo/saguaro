@@ -1000,5 +1000,75 @@ class ChooseModelTree(unittest.TestCase):
         self.assertTrue(any("not taken on this PC" in w and "NVIDIA GPUs only" in w for w in warned), warned)
 
 
+class QuantOptionOwnNames(unittest.TestCase):
+    """PLAN-quant-no-surprise-download-145 item 1: a name that is one of the family's own quants - any case
+    ("UD-Q4_K_XL"), also "unsloth:UD-Q4_K_XL" where our pinned files are unsloth's - takes the family's own path
+    (quant_option sets the flow's quant flag; tree_leaf_is_flow says flow; tree_route answers as the flow key).
+    The pinned revision and the maker's newest one may differ - the catalog carries the repo's newer publish of
+    the same repo - the name still means ours.  Checked over EVERY own quant of EVERY family: the own branches of
+    QT.TABLES, the publishers read from each family's pin manifest (own_pin_owner)."""
+
+    # the tree's model id, the family's --model name (family_of_model reads it) and the flag quant_option_own sets
+    FAMILIES = {
+        "glm": ("Maya-S24", "model"),
+        "ds4-1017": (maya.DS4, "ds4_quant"),
+        "ds4-1214": (maya.DS4_1214, "ds4_quant"),
+        "mm3": (maya.MM3, "mm3_quant"),
+        "qfn": (maya.QFN, "qfn_quant"),
+        "qwen4": (maya.QWEN4, "qwen4_key"),
+        "ik2": (maya.IK2, "ik2_quant"),
+        "glimmer": (maya.GLIMMER, "_tree_pack"),
+        "nemochonk": (maya.NEMOCHONK, "_tree_pack"),
+    }
+
+    def _route(self, model_id, spec):
+        model, flag = self.FAMILIES[model_id]
+        a = _A(model=model)
+        a.quant = spec
+        why = maya.quant_option(a)
+        self.assertIsNone(why, why)
+        self.assertFalse(getattr(a, "_tree_leaf", None), f"{model_id} --quant {spec}: a catalog path, not the own")
+        return getattr(a, flag, None)
+
+    def test_every_own_quant_of_every_family_takes_the_own_path(self):
+        for model_id, (model, _flag) in self.FAMILIES.items():
+            t = QT.table(model_id)
+            self.assertIsNotNone(t, model_id)
+            for _maker, files in t["own"]:
+                for leaf, shown, _gb, _blurb in files:
+                    forms = [leaf, leaf.upper(), leaf.lower(), shown, shown.upper(), shown.lower()]
+                    owner = maya.own_pin_owner(model_id, leaf)
+                    self.assertIsNotNone(owner, f"{model_id}/{leaf}: no pinned maker read")
+                    forms += [f"{owner}:{leaf}", f"{owner}:{shown}", f"{owner}:{leaf.upper()}"]
+                    want_key = f"{maya.qwen4_covered_model('qwen4')}-{leaf}" if model_id == "qwen4" else leaf
+                    for spec in dict.fromkeys(forms):
+                        with self.subTest(model_id=model_id, spec=spec):
+                            self.assertEqual(self._route(model_id, spec), want_key)
+                            self.assertTrue(maya.tree_leaf_is_flow(model_id, spec), spec)
+                            self.assertEqual(maya.tree_route(_A(model=model), model_id, spec), leaf)
+
+    def test_the_mangonel_command_takes_the_own_path(self):
+        # (12-30 on mangonel with 1.4.4-rc1: --model qwen3.8-flash-next --quant UD-Q4_K_XL --gguf-dir <the four
+        #  pinned shards> started a 115 GB download of the catalog's newer unsloth upload and would have ended
+        #  without a config; UD-Q4_K_XL is the family's own quant - the pinned revision's - and takes the flow)
+        a = _A(model="qwen3.8-flash-next")
+        a.quant = "UD-Q4_K_XL"
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual(a.model, maya.QFN)
+        self.assertIsNone(maya.quant_option(a))
+        self.assertEqual(a.qfn_quant, "ud-q4_k_xl")
+        self.assertFalse(getattr(a, "_tree_leaf", None))
+
+    def test_a_publisher_form_where_the_pin_is_another_makers_is_not_own(self):
+        # (the mirror image: qwen4's own Q8_0 is ggml-org's - "unsloth:Q8_0" is the catalog's unsloth file, not
+        #  ours, and keeps the catalog's path: the publisher form answers only where our pins are that maker's)
+        a = _A(model=maya.QWEN4)
+        a.quant = "unsloth:Q8_0"
+        self.assertIsNone(maya.quant_option(a))
+        self.assertFalse(getattr(a, "qwen4_key", None))
+        self.assertEqual(getattr(a, "_tree_leaf", None), ("qwen4", "unsloth/Qwen4-35B-A3B-GGUF:Q8_0"))
+        self.assertFalse(maya.tree_leaf_is_flow("qwen4", "unsloth:Q8_0"))
+
+
 if __name__ == "__main__":
     unittest.main()

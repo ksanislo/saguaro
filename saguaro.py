@@ -7304,7 +7304,87 @@ def tree_leaf_is_flow(model_id: str, leaf: str) -> bool:
             f = next((x for x in b.files if x.leaf == leaf), None)
             if f is not None:
                 break
-    return f is not None and f.kind in ("own", "alias")
+    if f is not None and f.kind in ("own", "alias"):
+        return True
+    return own_quant_leaf(model_id, leaf) is not None   # (PLAN item 1: a name of the family's own quant - any case,
+                                                         #  "publisher:<name>" where our pinned files are that
+                                                         #  maker's - is the flow's own leaf, not a catalog file)
+
+
+def own_pin_owner(model_id: str, leaf: str) -> str | None:
+    """The Hugging Face maker (the repo's owner, lower-cased) of the files the setup pins for the family's own quant
+    - PLAN item 1's "publisher:<quant>" form answers only where our pinned files are that maker's.  Read from the
+    family's own pin manifest, never from the catalog: the catalog's same-named entry can be the maker's newer
+    publish of the repo at another revision (the pinned revision and the newest one may differ, the name still
+    means ours).  None where the pin cannot be read - the form then never routes to the own path."""
+    try:
+        if model_id == "glm":
+            repo = (MODELS.get(leaf) or {}).get("repo") or ""
+        elif model_id in ("ds4-1017", "ds4-1214"):
+            man = read_json(DS4_GGUF_MANIFEST)          # (the maya / abliterated sections are the top level's for
+            if leaf in DS4_MAYA:                        #  both checkpoints - 1214's own section names no Maya files)
+                repo = (man.get("maya") or {}).get("repo") or ""
+            elif leaf in DS4_ABL:
+                repo = (man.get("abliterated") or {}).get("repo") or ""
+            elif leaf == "exl3":
+                repo = read_json(DS4_MANIFEST).get("repo") or ""
+            else:
+                repo = ""
+        elif model_id == "mm3":
+            man = read_json(MM3_GGUF_MANIFEST if leaf in ("gguf-xs", "gguf-s") else MM3_MANIFEST)
+            repo = man.get("repo") or ""
+        elif model_id == "qfn":
+            man = read_json(QFN_MANIFEST)
+            repo = ((man.get("quants") or {}).get(leaf) or {}).get("repo") or man.get("repo") or ""
+        elif model_id == "qwen4":
+            repo = ""
+            for e in (Q.qwen4_catalog().get("models") or {}).values():
+                repo = ((e.get("quants") or {}).get(leaf) or {}).get("repo") or (e.get("gguf") or {}).get("repo") or ""
+                if repo:
+                    break
+        elif model_id == "ik2":
+            man = read_json(IK2_MANIFEST)
+            st = man.get("strata") or {}
+            repo = (st.get("repo") if leaf in (st.get("packs") or {}) else man.get("repo")) or ""
+        elif model_id in ("glimmer", "nemochonk"):
+            cat = read_json(ROOT / "tools" / model_id / "models.json")
+            groups = [cat] if model_id == "glimmer" else list((cat.get("models") or {}).values())
+            repo = ""
+            for g in groups:
+                repo = next((f.get("repo") for f in ((g.get("packs") or {}).get(leaf) or {}).get("files") or []
+                             if f.get("repo")), "")
+                if repo:
+                    break
+        else:
+            return None
+        return repo.split("/")[0].lower() or None
+    except (OSError, ValueError, AttributeError, TypeError, SystemExit):  # noqa: BLE001 - an unreadable pin: none
+        return None
+
+
+def own_quant_leaf(model_id: str, spec: str) -> str | None:
+    """The family flow's own quant key a --quant-style spec names (PLAN item 1: the name still means ours).  Any
+    case, the flow key itself ("ud-q4_k_xl"), the quant as shown ("UD-Q4_K_XL"), or "publisher:<name>" where the
+    files the setup pins for that own quant are the publisher's ("unsloth:UD-Q4_K_XL"; the catalog's same-named
+    entry may be the maker's newer publish at another revision - that file is NOT what the name means here).
+    None when no own quant answers it (the tree's own resolution stands)."""
+    t = QT.table(model_id)
+    if not t or not spec:
+        return None
+    s = str(spec).strip().lower()
+    own = [(leaf, shown) for _maker, files in (t.get("own") or []) for leaf, shown, _gb, _blurb in files]
+    for leaf, shown in own:
+        if s == leaf.lower() or s == shown.lower():
+            return leaf
+    if s.count(":") == 1:
+        pub, _, name = s.partition(":")
+        for leaf, shown in own:
+            if name not in (leaf.lower(), shown.lower()):
+                continue
+            owner = own_pin_owner(model_id, leaf)
+            if owner and owner == pub:
+                return leaf
+    return None
 
 
 # The families whose model has a file tree (the nine catalogs; hy4 / ling / ERNIE have none - their menus stand).
@@ -7324,13 +7404,39 @@ def family_of_model(a) -> str | None:
             IK2: "ik2", GLIMMER: "glimmer", NEMOCHONK: "nemochonk"}.get(m)
 
 
+def quant_option_own(a, family: str, key: str) -> None:
+    """--quant named the family flow's own quant (its own branch's key, an alias's flow key, or a name of it under
+    PLAN item 1's rule): set that flow's quant flag, so the existing tested download / pack / config path runs
+    unchanged - the --gguf-dir / --model-dir the flow itself honours with it."""
+    if family == "glm":
+        a.model = key                                  # (GLM's leaf is a MODELS key: the model IS the quant)
+    elif family == "deepseek":
+        a.ds4_quant = key
+    elif family == "minimax":
+        a.mm3_quant = key
+    elif family == "qfn":
+        a.qfn_quant = key
+    elif family == "qwen4":
+        # (qwen4_choice's key is a "<model>-<quant>" pair - Q.qwen4_split reads it; the tree's flow key is
+        #  the quant part, and the model is the one the tree's catalog covers - qwen4_covered_model)
+        m = qwen4_covered_model("qwen4")
+        a.qwen4_key = f"{m}-{key}" if m else key
+    elif family == "ik2":
+        a.ik2_quant = key
+    else:                                              # glimmer / nemochonk: the pack the flow's menu offers
+        a._tree_pack = key
+
+
 def quant_option(a) -> str | None:
     """--quant as typed -> the model's tree leaf, routed in place (PLAN item 1: --quant names any leaf directly).
     The leaf is resolved against the family --model names; a leaf that is the family flow's own quant (its own
     branch's key, or a catalog file the alias maps to a flow key) is set as that flow's quant flag, so the existing
-    tested download / pack / config path runs unchanged.  A catalog leaf the setup does not yet pack is recorded on
-    a._tree_leaf for the download step (tree_download) and the setup says plainly the pack / config wiring is an
-    open item.  --yes is not needed here: --quant already names the leaf.  Returns an error string, or None."""
+    tested download / pack / config path runs unchanged.  A name of one of the family's own quants takes the own
+    path under PLAN item 1's rule too - any case ("UD-Q4_K_XL"), or "publisher:<name>" where the files the setup
+    pins for that quant are the publisher's: the pinned revision and the maker's newest one may differ, the name
+    still means ours.  A catalog leaf the setup does not yet pack is recorded on a._tree_leaf for the download step
+    (tree_download) and the setup says plainly the pack / config wiring is an open item.  --yes is not needed here:
+    --quant already names the leaf.  Returns an error string, or None."""
     leaf = getattr(a, "quant", None)
     if not leaf:
         return None
@@ -7339,6 +7445,10 @@ def quant_option(a) -> str | None:
         return (f"--quant {leaf}: --model must name a model with a file tree - {', '.join(TREE_FAMILIES)} "
                 "(Hy4, Ling and ERNIE have no tree; --model-dir / --gguf-dir name a file of your own)")
     model_id = tree_model_id(a, family)
+    own = own_quant_leaf(model_id, leaf)               # (PLAN item 1: a name of an own quant is the flow's own
+    if own is not None:                                #  leaf - the catalog's newer publish of the repo never
+        quant_option_own(a, family, own)               #  takes it from the name)
+        return None
     resolved = QT.resolve(model_id, leaf)
     if resolved is None:
         tree = QT.build(model_id, None, None)
@@ -7347,23 +7457,7 @@ def quant_option(a) -> str | None:
         return (f"--quant {leaf}: not a file of {model_id}'s tree - one of " + ", ".join(leaves[:14]) +
                 (" ..." if len(leaves) > 14 else "") + f", or a name of your own with --model-dir / --gguf-dir")
     if tree_leaf_is_flow(model_id, resolved):
-        if family == "glm":
-            a.model = resolved                         # (GLM's leaf is a MODELS key: the model IS the quant)
-        elif family == "deepseek":
-            a.ds4_quant = resolved
-        elif family == "minimax":
-            a.mm3_quant = resolved
-        elif family == "qfn":
-            a.qfn_quant = resolved
-        elif family == "qwen4":
-            # (qwen4_choice's key is a "<model>-<quant>" pair - Q.qwen4_split reads it; the tree's flow key is
-            #  the quant part, and the model is the one the tree's catalog covers - qwen4_covered_model)
-            m = qwen4_covered_model("qwen4")
-            a.qwen4_key = f"{m}-{resolved}" if m else resolved
-        elif family == "ik2":
-            a.ik2_quant = resolved
-        else:                                          # glimmer / nemochonk: the pack the flow's menu offers
-            a._tree_pack = resolved
+        quant_option_own(a, family, resolved)
         return None
     a._tree_leaf = (model_id, resolved)                # (a published file the setup does not yet pack)
     return None
@@ -7419,10 +7513,15 @@ def tree_leaf_setup(a) -> int:
 def tree_route(a, model_id: str, leaf: str) -> str:
     """A tree pick into the family's path (PLAN item 1's routing - the one --quant reads too, quant_option): a leaf
     that is the family flow's own quant (its "own" branch's key, or a catalog file the alias maps to a flow key)
-    returns as the flow key, unchanged - the family's tested download / pack / config path runs.  A catalog file
+    returns as the flow key, unchanged - the family's tested download / pack / config path runs; a name of an own
+    quant under PLAN item 1's rule (any case, "publisher:<name>" where our pins are that maker's) answers as the
+    flow's own key.  A catalog file
     the setup does not yet pack is downloaded with the companions the pick carries (tree_download) and the
     open-item note is said - under --preview / --check said, never done - and the setup ends there (SystemExit 0,
     as --quant's tree_leaf_setup does): there is no config to write for a file the setup does not pack yet."""
+    own = own_quant_leaf(model_id, leaf)               # (PLAN item 1: a name of an own quant answers as the
+    if own is not None:                                #  flow's own key - the flow gets its own leaf, not the
+        return own                                     #  name as typed)
     if tree_leaf_is_flow(model_id, leaf):
         return leaf
     tree_leaf_take(a, model_id, leaf, leaf)
