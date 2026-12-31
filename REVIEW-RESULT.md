@@ -1,251 +1,229 @@
-# REVIEW-RESULT: quant-kernels-one-145 (the shared quant kernels merge)
+# REVIEW-RESULT: mm3-exl3-145 (MiniMax's EXL3 device kernels and dense GEMV: one source for all families)
 
 MERGE-WITH-NITS
 
-`git diff a13b49abf21a212ceab3eb2979c13bb91e326247..HEAD` (78 files, +1251/-5851: the 14 shared quant files
-moved `src/ds4` + `src/hy4/ds4` -> `src/kernels` under family-free names, the two `iq.cu` / `iq_cpu.cpp` /
-`gguf_cpu` copies merged into one behind `DS4_IQ_MIN_FORMS`, every consumer and build path rewired, `src/hy4/ds4`
-deleted, the report) read against `PLAN-quant-kernels-one-145.md` and `REPORT-quant-kernels-one-145.md`, and
-re-run here CPU-only with no GPU of any kind. No correctness bug found. Behaviour with the feature off is
-unchanged: the minimum-rounding forms are fenced out by the preprocessor for every build that does not set the
-flag, the `MF=-1` instantiation is the pre-merge ds4 body term for term, the census removes no kernel name from
-any engine, and the 13 baseline CPU tests pass one at a time exactly as at the base. Every gate the plan names
-was re-executed in this worktree - the CUDA build of all six engines with the four merged TUs touched first so
-it is a fresh compile, the HIP syntax check of the changed files through the configure's own database, the two
-tool modules, both env gates - rather than taken on the report's word. The findings are report-accuracy and
-comment defects, none of which changes a bit: the report's row 1 calls hy4's `SWITCH_EXP` dispatch "inert for
-ling" on a reason that is factually wrong (ling reaches the six changed sites and its loader accepts the types
-the switch adds - F1 below), the report cites the CPU tests as proof of a device-kernel claim they cannot
-prove (F2), and a CMake comment says `DS4_IQ_MIN_FORMS` is off for `saguaro-ik2` where the file defines it
-(inertly - F3). The side taken on every row follows the plan's rule; nothing is unpushed-but-blocked, nothing
-weakened, no lock nested.
+`git diff f887960a1cedf49ae70bd99384fa1c9a0e0e32e8..HEAD` (22 files, +556/-4078: `src/mm3/mm3_exl3.cu`/`.hpp`
+3,258 lines and `src/mm3/mm3_gv.cu`/`.cuh` 528 deleted, the shared `src/kernels/cuda/exl3.cu`/`exl3.hpp` gaining
+`act`/`swiglu_oai`/the WM70 token path, every mm3 caller rewired to `maya::kernels::exl3`, the two mm3 tests
+re-pointed) read against PLAN-mm3-exl3-145.md and REPORT-mm3-exl3-145.md, and re-run here CPU-only with no GPU of
+any kind. No correctness bug found on the no-GPU surface; every gate the plan names re-executed in this worktree
+rather than taken on the report's word - the HIP `-fsyntax-only` of the 16 database entries of the 8 changed CUDA
+sources 16/16 rc 0 for gfx1201 (scratch/review/hip-changed.log), the CUDA build of the changed targets with every
+changed TU's object deleted first so it is a fresh compile (nvcc 13.1, arch 75, -j6 nice, rc 0: maya_kernels,
+maya-mm3, mm3_exl3_test, mm3_gguf_test, plus the saguaro-model relink; 83 warning lines, all the pre-existing
+categories in unmodified regions), the CPU build incremental rc 0 and the four registered mm3 CPU tests run one at
+a time 4/4, check_env_ban rc 1 on the one site verified pre-existing at the base, both settings-doc generators
+--check rc 0. Three MEDIUM findings, all disclosed by the report with owed card runs or a manager call, none a
+missing plan item; five nits. The feature-OFF paths verified term for term; D-069 clean; no locks/threads/stdout
+changes; the generated `serve/qfn_engine.py` untouched (no serve/ or app/ file in the diff); no test weakened.
 
-## What I re-ran here (no card; every log under `scratch/`)
+## What I re-ran (no GPU of any kind)
 
-- **CUDA build of the changed targets** (`scratch/build-base`, the cache verified: nvcc
-  `/usr/local/cuda-13.1/bin/nvcc`, `CMAKE_CUDA_ARCHITECTURES=75`, tests off). I touched
-  `src/kernels/{iq.cu,iq_cpu.cpp,gguf_cpu.cpp,lt.cu}` first and rebuilt
-  `saguaro-model maya-ds4 saguaro-ling saguaro-ik2 maya-mm3 maya-hy4` with `nice -n 10 ninja -j 6`:
-  **rc 0**, 32 steps, all four merged TUs recompiled across the six engines, **zero warnings from any merged
-  file** (`scratch/rev-engines-build.log`, `scratch/rev-engines-rebuild.log`; the coder's full log
-  `scratch/step2-engines-build.log` agrees - its warnings are the pre-existing ones in files this branch does
-  not touch).
-- **HIP syntax check of the changed files** (`scratch/rev-hip-syntax.log`, script `scratch/hip_select_check.py`):
-  through the one-time configure's 757-entry `compile_commands.json` (`scratch/hip-syntax/configure`,
-  `CMAKE_HIP_COMPILER` `/data/llm/toolchains/rocm-7.1-syntax/llvm/bin/clang++`, `MAYA_GGML_DIR`
-  `llama.cpp-3cf03257`, `MAYA_BUILD_TESTS=OFF`), the 58 changed C-family files select **89 TUs, 89 of 89 rc 0**
-  for gfx1201, 0 errors. `src/ds4/ds4_ernie_rx.cu` (one include line changed; no database entry - it is built
-  only by `tools/ds4/build_ernie_rx.sh`) I checked directly with that script's own flags under the syntax
-  toolchain: **rc 0, 0 errors** (`scratch/rev-ernie-rx-hip.log`); its 26 `nodiscard`/`-Wunused-result` warnings
-  are all pre-existing, on lines the branch does not touch (the file's only change is the include at :19). The
-  668-file full sweep was **not** run; it stays the manager's, as the prep left it.
-- **The 13 baseline CPU tests, one at a time** (`scratch/rev-cpu-tests.txt`): `ds4_iq_host_test`,
-  `ds4_iq512_rows`, `ds4_iq512_rows_default`, `ds4_iq_avx1_rows`, `ds4_iq_avx1_rows_default`, `ds4_mx_rows`,
-  `ds4_q6k_mmv_test`, `ds4_cpu_prepare_rows_test`, `ds4_cpu_prepare_stub_test`, `hy4_lane_concurrent_test`,
-  `ling_gu_clamp_test`, `ling_unit_test`, `ling_mv_heads_test` - **13/13 passed**, matching
-  `scratch/baseline-tests.txt` and `scratch/after-merge-tests.txt`.
-- **The tool modules the report names**, one at a time: `tools.test_changed` **11 OK**
-  (`scratch/rev-test-changed.log`), `tools.test_check_pre75` **11 OK** (`scratch/rev-test-pre75.log`) - their
-  fixture paths repointed to `src/kernels/`, assertions unchanged, and the Pascal trap-guard test still pins
-  the `__CUDA_ARCH__ < 700 __trap();` shape in `src/kernels/iq.cu`.
-- **`tools/check_env_ban.py`**: **rc 1**, one site, `tools/gate/small_ram.py:677` reading
-  `SAGUARO_IK2_SLOT_DIR`. **Verified pre-existing at the base, as the report claims**: the pair is absent from
-  the base's allowlist (0 `small_ram.py` lines at `a13b49abf2`, and the same 0 at HEAD), the read is present at
-  the base, and `tools/gate/small_ram.py` is unchanged base..HEAD (`scratch/rev-check-env-ban.log`). The
-  allowlist is consistent with the tree otherwise: 274 `src/kernels` pairs, 0 `src/hy4/ds4`, all 23 `iq.cu` and
-  11 `iq_cpu.cpp` env names listed.
-- **`tools/gen_env_switch_table.py --check`**: **rc 0** (`scratch/rev-gen-env.log`).
-- **The census, verified against the report's table** (`scratch/census-before.json` vs `scratch/census-after-merge.json`):
-  **no kernel name removed from any engine**; maya-ds4/mm3/ling each gain exactly the 5 mv_heads-cluster
-  definitions (`mv_kernel_w`, `mv_heads_kernel`, `mv_heads_reg_kernel`, `mv_heads_rows_kernel`, `mv_reg_kernel`),
-  maya-hy4 gains `mv_kernel_w` + `q6k_mmv_kernel`, saguaro-ik2 is identical (185 -> 185), saguaro-model loses 5
-  inputs and 14 kernel definitions to the deduplicated copy with only `mv_kernel_w` added by name.
-- **The plan's line measure, recomputed on disk at HEAD**: `src/ds4` 57,204 / `src/hy4` 27,573 /
-  `src/kernels` 61,269 - the report's on-disk figures exactly; `scratch/lines-step2-summary.txt`'s ninja-input
-  totals (118,118 -> 113,802, 568 -> 558 sources) reconcile with it.
-- **The move's integrity**: 14 files moved (13 git renames at 84-99% similarity plus `cpu_prepare_rows.hpp`, a
-  same-blob move - `3da0cbb5` at both ends), `src/ds4` 78 -> 64 tree entries (exactly the 14), `src/hy4/ds4`
-  0 entries at HEAD, **no stale include or build path anywhere** (grep over `src/`, `tests/`, `engines/`,
-  `app/`, `CMakeLists.txt`, `.github/`: no `#include` of any `ds4_iq*`/`ds4_gguf_cpu*`/`ds4_lt*`/`ds4_q6k*`/
-  `ds4_par_exp*`/`ds4_mx_kern*`/`ds4_iq512*`/`ds4_iq1_codes*`/`ds4_cpu_prepare*`/`ling_ds4_compat*` and no
-  `hy4/ds4` reference survives; the only old-name hits are prose comments), no forwarding header, nothing left
-  behind.
+- **HIP syntax of the changed files — 16/16 rc 0 for gfx1201.** The step-4 configure's database
+  (scratch/hip-syntax/configure/compile_commands.json, 757 entries, verified current with HEAD: the mm3_engine
+  entry carries EXL3_WM70_TOKENS + MAYA_DS4_IQ_ONLY, no mm3_exl3.cu/mm3_gv.cu entries) gives 16 entries for the 8
+  changed CUDA sources - exl3.cu x2, exl3_legacy.cu x2, iq.cu x6, mm3_model/mm3_tp/mm3_dspark/mm3_gguf/mm3_kernels
+  (x2) - each run with its recorded flags turned into `-fsyntax-only` exactly as tools/hip_syntax_check.py's sweep
+  does (scratch/review/hip_changed.py, log scratch/review/hip-changed.log): 16 of 16 clean. The full 668-file
+  sweep left to the manager. The changed headers (include/saguaro/kernels/exl3.hpp, src/mm3/mm3_gguf.cuh,
+  mm3_kernels.cuh, mm3_dspark.hpp) are covered transitively through those TUs; models/mm3/mm3_spec.hpp is a
+  comment-only host-side change with no HIP part; the two changed test programs have no database entry (the HIP
+  configure builds no test targets) and compile the same changed sources, which are covered. Files with no HIP
+  part: config/names.csv, CMakeLists.txt, tools/test_hip_compat.py (comment only), REPORT/PLAN - stated, not
+  deferred.
+- **CUDA build of the changed targets — rc 0, fresh compile.** In scratch/build-cuda (the existing configure:
+  nvcc /usr/local/cuda-13.1/bin/nvcc, CMAKE_CUDA_ARCHITECTURES=75, MAYA_ENABLE_CUDA=ON, MAYA_BUILD_TESTS=ON) I
+  deleted the objects of every changed TU (exl3.cu, exl3_legacy.cu, iq.cu, mm3_model.cu, mm3_tp.cu, mm3_dspark.cu,
+  mm3_gguf.cu, mm3_kernels.cu across maya_kernels/mm3_engine/mm3_exl3_test/mm3_gguf_test) and rebuilt
+  `maya_kernels maya-mm3 mm3_exl3_test mm3_gguf_test` -j6 nice -n 10: rc 0 (scratch/review/build-cuda-review.log),
+  then `saguaro-model` relinks rc 0 against the fresh libmaya_kernels.a (scratch/review/build-saguaro-model.log,
+  a 90 MB ELF). 83 warning lines, every one a pre-existing category in a region the diff does not touch: #177-D
+  x52 (exl3.cu's WmmaSmem::kUnion/wmma_shape/wmma_rows/block_out_r - the same set maya_kernels emits at the base,
+  now in four fresh TUs), #128-D x8 (mm3_kernels.cu:1064/1213), #3012-D x6 (mm3_os.hpp), #225-D x2
+  (mm3_tp.cu:1342); the diff's mm3_kernels.cu hunk is one comment line (:200) and its mm3_tp.cu hunks are the
+  include (:25) and the x3 alias (:41), neither near a warning. `nm libmm3_engine.a`: 0 blas_enable/blas_wanted/
+  blas_bytes/hbounds symbols - the report's step-3 claim confirmed.
+- **CPU build + the mm3 CPU tests — rc 0, 4/4.** `cmake --build scratch/build-cpu -j6` rc 0 at [100%] (up to date
+  with HEAD; scratch/review/build-cpu-recheck.log). The four registered mm3 CPU tests, one at a time:
+  mm3_spec_test 418 checks 0 failed, mm3_stages_test 0 failed, mm3_serve_wire_test ALL PASSED, mm3_state_gate_test
+  ok (logs scratch/review/mm3_*.log). The full ctest was not re-run here: the coder's step-4 run
+  (scratch/ctest-step4.log, 289/290 after the 12 EXCLUDE_FROM_ALL programs are built by name and re-run 12/12,
+  scratch/ctest-excluded.log) is consistent with what I verified - the one failure, host_e2e_py's
+  test_a_host_that_ends_before_its_hello_says_why, is pure Python over serve/model_host.py, and
+  `git diff --name-only base..HEAD -- serve/ app/` is empty, so the test and the code under it are byte-identical
+  to the base and cannot be a regression from this branch.
+- **Step-4 gates.** tools/check_env_ban.py rc 1 - the one hit tools/gate/small_ram.py:677 SAGUARO_IK2_SLOT_DIR, a
+  file this plan does not touch, the base red recorded at the quant-kernels review (f887960a1c); gen_settings_doc.py
+  --check rc 0; gen_env_switch_table.py --check rc 0 (logs scratch/review/*.log).
+- **Line counts (plan line 10's measure).** The base blobs: mm3_exl3.cu 3,016 + mm3_exl3.hpp 242 + mm3_gv.cu 479 +
+  mm3_gv.cuh 49 = 3,786 deleted lines, exactly the report's table; src/mm3 at HEAD 22,530 tracked lines, the
+  report's figure.
 
-## Correctness, read term for term
+## Correctness review of the change itself
 
-- **The feature-off paths are byte-identical.** The minimum/maximum rounding forms sit under the file's existing
-  fence `#if defined(MAYA_USE_HIP) && !DS4_IQ_STRICT_FP && defined(DS4_IQ_MIN_FORMS)` (`src/kernels/iq.cu:522`)
-  and their dispatch is guarded `if constexpr (... && MF >= 0)`, so every CUDA build (no `MAYA_USE_HIP`) and
-  ling's HIP build (the flag off - `CMakeLists.txt:2465-2470` takes it off `ling_engine`,
-  `ling_mixed_gu_test`, `ling_mv_heads_parity_test`) preprocesses them out entirely. The `MF=-1` instantiation
-  of `sub_dot`/`sub_dot_s` is the pre-merge ds4 body term for term (I diffed the merged file's MF=-1 path
-  against `a13b49abf2:src/ds4/ds4_iq.cu`), and the merged file keeps all 74 hy4-base and 59 ds4-base function
-  names and all 23 env names. `tc_rows_mult` and `mv_kernel_w`'s bodies are byte-identical to hy4's base
-  (name and the `WIDE` parameter aside).
-- **The dispatch change, and where it is not inert.** The six expert sites (LG_/LD_/GU_/DN_/SG_/SD_) take hy4's
-  `DS4_IQ_SWITCH_EXP` (`src/kernels/iq.cu:2171,2179,2793,2802,3312,3341`), which adds `kQ6_K`/`kQ8_0` cases to
-  the plain switch the base ds4 copy used at its own six sites (`a13b49abf2:src/ds4/ds4_iq.cu:2023,2031,2164,
-  2173,2683,2712`). Inert for ds4 and mm3 as the report says - both gate expert load through `iq::supported`
-  (`src/kernels/iq.cu:2717`, which excludes Q6_K/Q8_0) at `src/ds4/ds4_gguf.cu:1704` and
-  `src/mm3/mm3_gguf.cu:286/312`, so the added cases are unreachable there. **Not inert for ling** - finding F1.
-- **`DS4_IQ_MIN_FORMS` placement.** Off for the three ling targets that compile the merged `iq.cu` (the flag
-  would wake the MF forms in their HIP builds - step 3's same-bits rule), on for maya-hy4, `hy4_lane_bench`,
-  `hy4_experts_test`, `hy4_lane_concurrent_test` (the flag's users), and on `saguaro-ik2`/`ik2_off_test`
-  inertly. I verified the inertness two ways: the flag is read by `src/kernels/iq.cu` and **no other file in
-  `src/`** (grep), and neither ik2 target compiles `iq.cu` (`saguaro-ik2`'s sources are `ik2_main.cu`,
-  `ik2_draft.cu`, `ik2_cpu.cpp`, `ik2_lane.cpp`, `hy4_lane.cpp`, `iq_cpu.cpp`, `gguf_cpu.cpp` over the
-  `ik2_kernels` library; the census agrees - 185 -> 185 kernels, no name change). The report's row 10 states
-  this correctly; the CMake comment does not (F3).
-- **Locks: no nested acquire of a non-reentrant lock.** `g_lmu` is acquired once, in `light_buf`
-  (`src/kernels/iq.cu:2076-2092`); the `g_give_way` callback takes hy4's `give_mu` and the give-way path
-  reaches `Impl::give_way` taking `give_mu` directly, so the order `g_lmu` -> `give_mu` is one-directional and
-  no callback re-enters `light_buf`. The whole mechanism is ported verbatim from `src/hy4/ds4` where it runs
-  today; the merge adds no new lock and no new acquisition order. The ported statics (`tc_rows_mult`'s
-  `known[64]`, `mv_rows`'s `known[64]`, `mv_reg_go`'s per-device split array) are zero-initialised aggregates
-  read/written under their own atomics - no dynamic-init race.
-- **Threads and stdout line interleaving.** No new thread anywhere in the diff (grep: no `std::thread`/
-  `std::async`/`pthread` added). The only stderr writes the merged file adds over hy4's base are ds4's
-  pre-existing one-shot Q6_K mmv notices (`src/kernels/iq.cu:1608,1611` - opt-in `SAGUARO_DS4_Q6K_MMV`, each a
-  single whole-line `fprintf`), now also compiled into hy4's build; ds4 has printed them since forever.
-- **A generated file changed only through its source.** `serve/qfn_engine.py` is untouched - the diff carries 0
-  files under `serve/`.
-- **The tests really exercise the change, and none was weakened.** I read all 17 changed test/bench files: every
-  change is an include path, a comment, or a fixture path repoint - no assertion added-then-dropped, no
-  "answered" case turned into a skip. The Pascal trap-guard test (`tools/test_check_pre75.py`) still removes the
-  `__trap()` shape and demands the compile fail without it; `ling_mv_heads_parity_test` still pins `iq::mv_heads`
-  bit-for-bit against the hand-built jobs, now against the shared `mv_heads_kernel` family instead of ling's
-  deleted compat wrapper; `ling_gu_clamp_test` still builds `iq_cpu.cpp` with `MAYA_LING_SWIGLU` and checks the
-  clamp against ggml-cpu's dot bit for bit.
-- **hy4's default-on rows now also serve the other engines' CUDA builds.** `dn_rw4`, `ne56`, `mv8`/`mv56`,
-  `q8_wide`/`decode_q8_wide`, `mv_reg` and `set_tc_kernel`'s RM default are hy4's newer tuning rows, ported per
-  the plan's "newer rows win" and default-on with an env switch each (all in the allowlist). The CUDA builds
-  (arch 75 here) do not take the gfx11-only RM default (`tc_rows_mult` returns 1 on CUDA - `iq.cu:2033`); the
-  rest fire on shape/type gates the other engines' experts reach. Bits are argued identical in the code
-  comments (int-add associativity for the RW rows; `decode_q8_wide` is `decode<kQ8_0>`'s same arithmetic) and
-  the card run's parity tests exercise the merged kernels bit-for-bit where their shapes reach the arms. This
-  is a consequence of the one-source merge the plan mandated, not a separate change - disclosed so the manager
-  sees it is not hy4-only in effect.
-- **No paths outside the repo, no secrets.** No absolute path and no key/token appears in any added line of the
-  diff (the toolchain paths appear only in the configure's own arguments and this review's logs).
-- **D-069 clean.** No decision keys on a card's product name: every card-keyed decision reads the ISA
-  generation - `gcnArchName` prefixes (`iq.cu:1782-1783`, `:2033`, `:2589`) and the `__gfx1100__`/`__gfx1101__`
-  compile fences (`:27`) - which are hy4's existing rows ported verbatim, not new. "V100" appears in comments
-  recording measurements only.
-- **Licence headers kept.** No moved file carried a standalone Copyright/SPDX line at the base (I checked all
-  14 against `a13b49abf2`), and the attribution that does exist survives: `src/kernels/iq.cu:2`'s ggml MIT /
-  llama.cpp `vecdotq.cuh` note, unchanged.
+- **swigluoai (step 1).** kSwigluAlpha = 1.702f (include/saguaro/kernels/exl3.hpp:36); `act` on MoeArgs/WinArgs/
+  SetArgs defaulting to 0 (exl3.hpp:133/163/196); swiglu_oai (src/kernels/cuda/exl3.cu:1013-1019) is term for term
+  the deleted mm3_exl3.cu's swiglu_rows_kernel body (clamp, then g/(1+exp(-alpha g))*(u+1) with the same
+  __fmul_rn/__fdiv_rn/__fadd_rn/expf); the 4-argument swiglu (exl3.cu:1021-1022) dispatches on act, and all 11
+  swiglu call sites pass a.act (exl3.cu:1105/1234/1296/1313/1480/1552/2000/2146/2218/2617/2637 - counted, not
+  taken on the report's word), so act = 0 is the 3-argument swiglu every family uses today and act = 1 is
+  MiniMax's. The WMMA set body routes through set_rows_w, which passes a.act (exl3.cu:2617/2637), so the pre-sm_80
+  set path picks the activation too. The mm3 callers set act = 1 (mm3_model.cu:3586/4006/4122/4139/4372 and the
+  window's win_args at :3586), and the GGUF experts keep their own swigluoai through iq (mm3_gguf.cu:250's
+  `ia.act = iq::kActOai`, unchanged).
+- **WM70 token path (step 1).** EXL3_WM70_TOKENS is defined on the three mm3 targets only
+  (CMakeLists.txt:1924/2047/2061); under it EXL3_LEGACY/EXL3_LEGACY_MOE become no-ops (exl3.cu:53-57) and
+  use_legacy() says false on every GPU (exl3.cu:3068-3070), so v1.1.8's kernels never decode for mm3. EXL3_WM70
+  itself (exl3.cu:430-432) is fenced to !MAYA_USE_HIP and __CUDA_ARCH__ 700-799 - an ISA-generation fence, not a
+  product name (D-069 clean). The block_gemv WM70 branch (exl3.cu:684-687/724-738/783-785) is the deleted
+  mm3_exl3.cu's branch with one deviation I checked line by line (F6 below): the per-slice decode into the
+  per-warp wt tile, the 16x16x16 wmma with A row-major from wt at ldm 2*kWtP and B col-major from the chunk
+  buffer at ldm kCols, the col-major store into out. I verified the fragment geometry: wt's 16 rows at kWtP = 12
+  words (ldm 24 halves, a multiple of 8, 16-byte aligned; row 15's read ends at word 188 of the warp's 192),
+  the store's 16x16 column-major write lands at out[n*kCols + warp*16 + o] exactly where the consumers read
+  (epilogue at exl3.cu:891/915 reads out rows < nc), and both chunk buffers fit xb's 2*16*kCols halves. The
+  __syncwarp() pair (exl3.cu:730/738) is correct for the per-warp wt scratch: the lanes' distributed writes are
+  complete before the warp-collective load, and the tile is not overwritten until the mma has consumed it.
+- **The GGUF hand-off (step 3).** The kFmtGG dispatch that lived inside the deleted mm3_exl3.cu's mv/moe_gate_up/
+  moe_down/win_experts/set_gate_up/gemm_rows now lives in mm3_model.cu's per-call either-ternaries
+  (:71-105) and mm3_dspark.cu:526-529, in the ds4 engine's shape - not a wrapper, not a second copy. mv_either's
+  split is the deleted mm3_exl3.cu:2160-2168's own split moved out (same gj/ej batching, gg::mv first then the
+  EXL3 recursion). The mv_cols/mv_split GGUF special cases (old mm3_exl3.cu:2121/2129: 1 / kMaxMvCols) are the
+  call-site ternaries at mm3_model.cu:4800/4942 and mm3_dspark.cu:526. mm3_tp.cu's three head mv sites keep their
+  bare x3::mv - correct there: upload_slice (mm3_tp.cu:470-498) only ever produces fmt-0 EXL3 Mats (it refuses
+  anything x3::supported does not cover, and the base's mm3_tp.cu carried no kFmtGG handling either), so --tp
+  remains EXL3-pack-only exactly as before.
+- **set_gate_up's x16.** The new gg::set_gate_up takes x16 as a parameter (mm3_gguf.cuh:52-53, mm3_gguf.cu:486/498)
+  where the old one read SetArgs::x16; the engine passes it only for GGUF (mm3_model.cu:4375's
+  `gguf ? c.xn16 : nullptr`), which is what the old code did (`sa.x16 = c.xn16` under `if (gguf)`), and the old
+  EXL3 set path never read sa.x16 (I checked every x16 use in the base blob: the blas path rotates from F32 x, and
+  the only other reader was the GGUF dispatch). Behaviour preserved.
+- **Step 2's swap.** mm3::gg::mv's gv fast path is out (mm3_gguf.cu:319-360): the validation, the same-activation
+  reuse and the iq::MvJob filling are unchanged; q8s_kernel/q8s and Scratch::ms are removed as dead (their only
+  reader was the gv path - grepped). The rounding is the same q/d either way (the deleted q8s_kernel and the kept
+  q8_kernel share sc = am/127, qi = __float2int_rn(v/sc), d = sc term for term), and iq::mv computes the
+  activation sums in its own kernel, so a job mm3_gv covered gets bit-identical output and one it did not cover
+  already took iq::mv. The equivalence is argued, not device-tested here - no CPU or host-compiled test ever
+  covered mm3_gv's device rows (the removed test_gv was a device test), so plan step 2's "where one exists" clause
+  is vacuous for it; the card run is owed (report item 6) and I list it below.
+- **Feature OFF is unchanged, term for term.** For every maya_kernels consumer (GLM, ds4, nemochonk, glimmer):
+  act defaults to 0, so all 11 call sites take the 3-argument swiglu - the same expression as before (exl3.cu:
+  1004-1009 vs the base); EXL3_WM70_TOKENS undefined leaves EXL3_LEGACY/EXL3_LEGACY_MOE/use_legacy textually
+  unchanged (exl3.cu:59-66, 3068-3081); the WM70 BlockSmem/block_gemv branches are fenced by
+  `#if defined(EXL3_WM70)` (exl3.cu:614-624, 684-687, 724-738, 783-785) which requires the flag; kWtP moved from
+  the prompt-WMMA section to the top with identical values (exl3.cu:431-438 vs the base :2248-2253); dot4_acc/
+  mma_f32 are re-fenced so no configuration grows an unused-function warning (exl3.cu:454-462). On HIP,
+  use_legacy() returned false before and after (exl3.cu:3068) and EXL3_WM70 requires !MAYA_USE_HIP, so the HIP
+  behaviour is identical even though the mm3 targets define the flag there too. Verified by reading plus the
+  16/16 HIP pass and the arch-75 CUDA build (maya_kernels compiles the unchanged-off exl3.cu clean).
+- **Locks/threads/stdout.** No new lock, thread or stdout write. mv_either and the either-ternaries are pure
+  host-side splitters on one stream. The only device-side synchronisation additions are the two __syncwarp() calls
+  in the WM70 branch (correct, above); no nested acquire of a non-reentrant lock anywhere in the diff.
+- **Tests really exercise the change; none weakened.** mm3_exl3_test now sets act = 1 in every routed-expert case
+  (tests/mm3_exl3_test.cu:307/549/655/693/904/907/1681/1710/1795), so the shared file's swigluoai is exercised
+  through moe_gate_up/moe_down/set_gate_up/set_down/win_experts and the mixed layouts; test_set is still called
+  (:1866/1900-1902) - only the blas host_bounds cases went with the blas path. mm3_gguf_test's test_dense now
+  exercises gg::mv (the iq::mv path) against the double reference (tests/mm3_gguf_test.cu:233) and the expert
+  tests call gg:: directly (:381-382/456/498-501). test_gv was removed with its subject (mm3_gv), not weakened:
+  every removed test line compared mm3_gv against ds4_iq's mv or q8s, and test_dense's reference comparison stays.
+  GLM's parity test tests/exl3_test.cu is not in the diff - unchanged, as the plan requires; "passes" needs a card
+  and is owed below.
+- **Generated files / registry.** serve/qfn_engine.py untouched (no serve/ or app/ file in the diff). config/
+  names.csv loses exactly the 3 orphaned rows (SAGUARO_MM3_EXL3_BLAS_ROWS, SAGUARO_MM3_EXL3_WM70, SAGUARO_MM3_GV -
+  all three reads were in the deleted files); my tree-wide grep over src/ models/ tests/ serve/ tools/ config/
+  CMakeLists.txt finds no stale reference to any of the three outside scratch/ and the report. The remaining
+  names_check rc 1 (63 problems) is the report's pre-existing batch-lag claim on untouched families; names.csv is
+  not a CI gate and the plan does not name it.
+- **No paths outside the repo, no secrets.** The added lines carry no /data, /opt or /tmp path and no credential
+  (grepped the diff); the only outside-root paths in the tree are the toolchain pins the build system already
+  carries.
 
-## Plan conformance
+## Plan conformance (every numbered item the PLAN requires)
 
-Every numbered item `PLAN-quant-kernels-one-145.md` requires, each marked done with the commit that carries it
-(the plan names no PLAN-UPDATE or RCA as binding; it points at `ref/RULES.md`, `ref/PORTS.md` and the two maps,
-all read):
+| # | Item (PLAN-mm3-exl3-145.md) | Status |
+|---|---|---|
+| 1 | swigluoai as an activation of the shared exl3 (picked by the routed experts); the WM70 path in the shared file for cards below sm_80, not chosen for other families until measured | **done** - `5960624ee1`: kSwigluAlpha/exl3.hpp:36, act exl3.hpp:133/163/196, swiglu_oai exl3.cu:1013-1019 term for term the deleted kernel's body, all 11 call sites pass a.act, EXL3_WM70_TOKENS on the three mm3 targets only (CMakeLists.txt:1924/2047/2061), the WM70 tile branch ported into block_gemv (exl3.cu:724-738) with use_legacy() false under the flag (exl3.cu:3068); re-verified here: HIP 16/16, CUDA arch-75 fresh rc 0 |
+| 2 | mm3_gv's rows come from the shared iq source; re-point mm3_exl3_test and mm3_gguf_test; every row bit-equal to the old kernel's in a CPU or host-compiled test where one exists | **done** - `cf2262a5d8`: the gv fast path out of mm3::gg::mv (mm3_gguf.cu:319-360), every job to iq::mv, q8s/Scratch::ms dead code out, mm3_gguf_test re-pointed (test_dense over gg::mv, :233). The bit-equality clause: no CPU or host-compiled test of mm3_gv's device rows ever existed (the removed test_gv was a device test), so there is nothing to re-point there; the equivalence rests on the identical q/d rounding and iq::mv's in-kernel sums and is owed as a card run (report item 6, restated below) |
+| 3 | Delete mm3_exl3.cu/.hpp and mm3_gv.cu/.cuh. GLM's exl3 parity test stays unchanged and passes | **done** - `4d293eef23` (mm3_gv.cu/.cuh, 528) + `5c9195e7de` (mm3_exl3.cu/.hpp, 3,258; callers rewired to maya::kernels::exl3; the kFmtGG glue to the call-site ternaries). The two-commit split is the plan's line 9 ("say the exact dependency and do the largest part that deletes code") - the dependency is stated in 4d293eef23's message and the glue's home is the map's booked open question (MAP-mm3.md:164-166). tests/exl3_test.cu unchanged (not in the diff); "passes" needs a card - owed below (run 2) |
+| 4 | CPU build + ctest, CUDA build of saguaro-model and the old program (arch 75), HIP syntax of every changed file, tools/check_env_ban.py, settings docs regenerated. No GPU use of any kind | **done** - `04c4822d55`, and re-run here: CPU build rc 0 + the 4 mm3 CPU tests 4/4; saguaro-model + maya-mm3 + mm3_exl3_test + mm3_gguf_test CUDA arch-75 rc 0 with fresh compiles of every changed TU; HIP 16/16 of the changed files; check_env_ban rc 1 on the one pre-existing base red (small_ram.py:677, verified untouched by this plan); gen_settings_doc --check and gen_env_switch_table --check rc 0. The full ctest is the coder's log (289/290, the 12 EXCLUDE_FROM_ALL built by name 12/12, the one host_e2e_py failure in serve/ code byte-identical to the base - git diff --name-only serve/ app/ empty) |
+| paper | One commit per step; a step deletes the old code in the same commit that replaces it; the old program still builds until its switch-over; REPORT with old lines before/after and the card runs owed | **done** - 5 commits (5960624ee1, cf2262a5d8, 4d293eef23, 5c9195e7de, 04c4822d55), each the plan's step or its stated half; each deletion commit drops the replaced code with its replacement in the same step (step 2 removes mm3_gv's last consumers and its build entry together; step 3 deletes both families); maya-mm3 builds at every step (scratch/build-step2.log, build-step3.log); REPORT-mm3-exl3-145.md carries the line counts (verified above) and the owed card runs |
 
-| # | Plan item | Status |
-|---|-----------|--------|
-| 1 | MOVE (git mv, history kept) the shared quant files from `src/ds4` to `src/kernels`, family-free names, every CMake target and include follows, no forwarding header, no copy left behind; what is DeepSeek's alone stays | done - `c9a8815339`; 14 files moved (13 renames + the same-blob `cpu_prepare_rows.hpp`), `src/ds4` 78 -> 64 entries, no stale include or build path anywhere (verified above), `ds4_gguf.cu/.cuh`, `ds4_os.hpp`, `ds4_pdl.cuh` and friends stay |
-| 2 | Hy4 uses the same files; the minimum/maximum forms become ONE compile flag; list every other difference in the report and say which side is right and why; delete `src/hy4/ds4` | done - `cab5bd3b90`; the flag is `DS4_IQ_MIN_FORMS`, `src/hy4/ds4` is deleted (0 entries), the report's ten-row table lists the differences with the side and why per row - the side is right on every row (the plan's newer-rows-wins rule), row 1's "why" for ling carries the false claim at F1 below |
-| 3 | Same maths, same bits for ds4, mm3, ling, ik2: the parity tests pass before and after; compare the compiled kernels' names and count per engine before/after | done - evidence in `1f477ff7ec` and re-verified here: the census moves only additively or deduplicating (no name removed, ik2 identical), the 13/13 CPU tests pass one at a time as at the base, the MF=-1 body is term-for-term the pre-merge ds4 body; `iq_parity`/`s_gemv_parity` and the 25 registered GPU parity tests are card-machine targets, listed for the manager below, unrun here as the brief directs |
-| 4 | CPU build + ctest; CUDA build of the six engines (arch 75); HIP syntax of every file that changed or includes a changed one; `tools/check_env_ban.py`; licence headers kept | done - all re-run here: the six engines fresh rc 0 with no warning from a merged file, HIP syntax 89/89 + ernie_rx rc 0, `check_env_ban` green but for the one base red (verified pre-existing), `gen_env_switch_table --check` rc 0, licence notes kept; the full ctest triage (299/370 recorded, the 68 GPU-dependent failures "no CUDA-capable device") is the coder's, consistent with this box having no device |
-| 5 | One commit per step; `REPORT-quant-kernels-one-145.md` with the old lines before/after (`ninja -t inputs saguaro-model`), the step-2 differences, the card runs still owed | done - `1f477ff7ec`; the line figures reconcile with my on-disk recomputation, the ten-row difference table is there (F1/F2 are its two defects), the card-run list is complete and I restate it below with one addition |
-
-Nothing is unaccounted for: all 78 diff files are covered above, all four plan steps plus the report
-requirement are done on commits, and the only work left is the manager's card runs - which the brief itself
-assigns to the manager ("list GPU tests owed for the manager"), not a coder deferral.
-
-Rules checked: none touched (`plans/arch-next/SPEC-saguaro.md` absent, verified); `ref/RULES.md` checked
-instead - its 12-28 addition (new `SAGUARO_*` reads allowlisted: the 15 arriving pairs are in
-`config/env_reads_allow.txt`, `gen_env_switch_table.py --check` rc 0, `serve/` reads no new setting) and its
-"task papers are never committed into the branch's tree" line (F6, the disclosed standing pattern); and the
-brief's D-069 (no decision by a card's product name), clean above. `tools/review_lint.py` run on this file: OK.
+Nothing missing, nothing deferred by the coder. The plan's binding references (ref/RULES.md, ref/PORTS.md,
+ref/MAP-mm3.md §3 step 1 and §2.1) are followed: the merge is the map's step-1 territory, the glue's home is the
+map's booked coordination question, and no card product name decides anything (D-069 clean - every arch decision
+reads __CUDA_ARCH__; T4/V100/RTX 20/P40 appear in comments only).
 
 ## Findings by severity
 
-- **F1 (MEDIUM, report accuracy - read before the card run): the report's row 1 says the `SWITCH_EXP` form is
-  "inert for ling because it calls only `iq::mv`/`iq::mv_heads`". That is false, and the change is a real
-  (strictly more permissive) behaviour change for ling.** `src/ling/ling_model.cu` calls `iq::gate_up` at
-  `:4262`, `:4287`, `:4345`, `iq::down` at `:4267`, `:4292`, `:4350`, `iq::set_gate_up` at `:5220` and
-  `iq::set_down` at `:5229` - the GU_/DN_/SG_/SD_ sites the merge switched to `SWITCH_EXP`
-  (`src/kernels/iq.cu:2793,2802,3312,3341`). And ling's loader accepts Q6_K/Q8_0 experts: `:1750-1751` gates on
-  `iq::expert_supported`/`iq::down_supported`, which are `t == kQ6_K || t == kQ8_0 || supported(t)`
-  (`src/kernels/iq.cu:2718-2719`) - unlike `supported()` at `:2717` that ds4/mm3 gate through. So at the base a
-  same-type Q6_K/Q8_0 ling expert loaded and then failed at runtime ("moe: gate_up failed", because the base
-  ds4 copy's GU_/DN_/SG_/SD_ sites used the plain switch), and after the merge it dispatches. (Ling's
-  mixed-type Q6_K/Q8_0 already worked at the base - the split GS2_/GS3_ sites used `SWITCH_EXP` there too - and
-  ds4/mm3 are genuinely inert, the report's claim for them being right.) The side taken is correct under the
-  plan's rule and the direction adds only previously-erroring configurations; no type that worked at the base
-  changes bits. But the report tells the manager the change cannot reach ling, and the card-run list consequently
-  carries no check for this path. **Action for the manager**: correct row 1's ling clause (the commit message
-  `cab5bd3b90` repeats the claim - history is immutable, the report is the fixable artefact), and either add a
-  ling same-type Q6_K/Q8_0 expert check to the card runs or confirm no Ling GGUF ships such experts. Not
-  FIX-FIRST: no plan item is unaccounted for, nothing is weakened, and the code change itself is safe and
-  plan-directed - this is the report misleading about it.
-- **F2 (LOW, report evidence misattributed): row 2 says the MF=-1 bits are "proven by the 13/13 CPU tests
-  below". None of the 13 compiles `src/kernels/iq.cu`** - they are CPU-lane and host tests (`iq_cpu.cpp`,
-  `gguf_cpu.hpp`, `iq1_codes.hpp`, `q6k_mmv.hpp` on the host); the only targets that compile `iq.cu` are the
-  card-run tests and benches. The claim itself is true and I proved it differently: the MF code is fenced out by
-  the preprocessor for every build without the flag, the MF=-1 body is term-for-term the pre-merge ds4 body, and
-  the census removes no kernel name. The 13/13 proves the CPU rows' bits (row 7's claim), not the device
-  kernels'. One clause to re-point at the right evidence.
-- **F3 (LOW, comment contradicts the code): `CMakeLists.txt:2465-2469` says "No DS4_IQ_MIN_FORMS here or for
-  saguaro-ik2", but `saguaro-ik2` (`:2221`) and `ik2_off_test` (`:2351`) still define it.** No behavioural
-  effect - I verified the flag is read only by `src/kernels/iq.cu` and neither ik2 target compiles `iq.cu`
-  (above, and the census) - and the report's row 10 states it correctly ("inertly ... saguaro-ik2 and
-  ik2_off_test"). The comment also overstates the risk for ik2 ("the merged `iq.cu` would wake the minimum forms
-  on their HIP builds" - ik2 never compiles `iq.cu`, so it cannot). Fix the comment (or drop the flag from the
-  two ik2 targets); either way no bit changes. Worth doing so a future maintainer does not trust the comment
-  and add `iq.cu` to ik2's sources believing the flag is already off.
-- **F4 (NIT): the report's ernie_rx sentence says "the one `nodiscard` warning is pre-existing" - the log
-  carries 26** (`scratch/step2-ernie-rx-hip.log` and my `scratch/rev-ernie-rx-hip.log` agree: 26
-  `-Wunused-result`), all pre-existing on lines the branch does not touch. The count is wrong; the conclusion is
-  right.
-- **F5 (NIT): `CMakeLists.txt:1699`'s comment still says "ds4_lt.cu"** - the file is `src/kernels/lt.cu` now.
-- **F6 (NIT, disclosed by the coder): `REPORT-quant-kernels-one-145.md` is committed into the tree** (`1f477ff7ec`,
-  named-path `-f` past the shared git-dir exclude) against `ref/RULES.md`'s "never committed into the branch's
-  tree" line, as the standing pattern the prep followed (`REPORT-int-145-prep.md` and `REVIEW-RESULT.md` are
-  tracked the same way). The report discloses it and names the house answer - the manager's merge drops it, as
-  it did for the prep's papers. Recorded so the merge does so.
+- **F1 MEDIUM (disclosed; the manager's next-fix book, RULES.md 12-29's "a loss found in the port is the next
+  thing to fix").** The EXL3 cuBLAS FP16 prompt path for the busy matrices before sm_80 is dropped: the deleted
+  mm3_exl3.cu carried BlasCtx/gemm16/blas_rows_mat/blas_enable/blas_bytes/blas_wanted and the SetArgs::hbounds/
+  x16 wiring (base :2517-2702, :2697-2704), and the shared exl3 has no blas API (exl3.hpp:48). The GGUF path
+  keeps mm3::gg::gemm_rows' cuBLAS; the EXL3 pack's pre-sm_80 prompt now runs the WMMA_V70 tiles alone
+  (exl3.cu:2278-2280, :3679-3720). Not a missing plan item - step 1 names swigluoai and WM70 only, and step 3
+  requires the file gone (plan line 8: no wrapper, no second copy) - and the report discloses it (finding 1) with
+  the T4/V100 prompt-path run owed. On a T4 the busy-expert prompt rows lose their FP16-GEMM route; whether that
+  is a measured loss is exactly the owed card run (report item 5).
+- **F2 MEDIUM (disclosed; manager call).** The EXL3 path's 120 s win_wait give-up is lost: the deleted
+  mm3_exl3.cu's win_wait_kernel had win_wait_limit() (120 s) and the g_win_timeouts counter (base :1022-1047,
+  :2427, :2137-2144), while the shared exl3's win_wait_kernel (exl3.cu:1578, launched :3500) waits with no limit -
+  a host that never answers now leaves the GPU spinning forever on the EXL3 pack's decode path (the mm3_gguf.cu
+  GGUF path keeps its own 120 s give-up, mm3_gguf.cu:157-186). The report discloses it (finding 3) and books the
+  reintroduction as owed item 7. The ds4 shape the plan says to copy has no give-up either, so this is the shared
+  file's behaviour, but on mm3's own card runs a hung host is a louder failure than before; the manager should
+  decide whether the give-up returns.
+- **F3 MEDIUM (disclosed; coordination - must not ship enabled).** Double-exl3: with SAGUARO_HOST_MM3=ON,
+  mm3_engine compiles exl3.cu with EXL3_WM70_TOKENS (CMakeLists.txt:1924) while maya_kernels compiles the same
+  file without it, and nemochonk/glimmer PUBLIC-link maya_kernels - so a host build putting mm3 beside either
+  would link two differently-compiled copies of maya::kernels::exl3 into one binary; whichever archive the linker
+  satisfies the symbols from decides whether mm3's T4 decode keeps the WM70 token path (the exl3_legacy fallback's
+  measured 4.9 -> 4.4 tok/s V100 regression, exl3.cu:20-21). The standard saguaro-model build has
+  SAGUARO_HOST_MM3=OFF (my relink here is clean, no duplicate symbols) and CI builds that config, so nothing
+  shipped breaks; MAP-mm3.md:164-166 books the merge as coordination. The report discloses it (finding 5); it must
+  be resolved before any host build enables mm3 beside a maya_kernels consumer.
+- **F4 LOW (disclosed).** The MM3_EXL3_WM70 runtime A/B toggle is gone - WM70 is compile-time only now
+  (EXL3_WM70_TOKENS); the shared file's prompt wmma path keeps SAGUARO_EXL3_WMMA (exl3.cu:2245-2246's note) but
+  the token path has no runtime arm. Report finding 2 + owed item 7.
+- **F5 LOW (disclosed).** Step 2's un-adopted reads: mm3_gv read Q4_K/Q5_K weights with 16-byte uint4 loads,
+  shared-memory staging and a prefetch, where iq::mv's Q4_K path reads with ld4 - adopting them is a cross-family
+  change the plan does not call for, left as a future measured task, and the report books the measure as owed item
+  6. A decode-speed regression on T4 is possible and unmeasured until that run.
+- **F6 NIT.** The WM70 port is not quite verbatim, in a way I verified benign: the deleted file's chunk ping-pong
+  used (q & 1) * (kTokB * kCols) = 16*kCols (fully separate buffers, base :439); the new block_gemv uses
+  (q & 1) * (Tokens * kCols) = 8*kCols (exl3.cu:694), so chunk q+1's valid rows 0..7 land in the region chunk q's
+  B load reads as its stale rows 8..15. Benign because chunk_store writes one row per warp (8 warps: rows 0..7
+  only), nc never exceeds kTok = 8 (mv's units are capped at run = kTok, exl3.cu:2743's caller builds them; the
+  win kernels' Tok <= 8), B's columns 8..15 are stale by construction and D's columns 8..15 are never read (the
+  consumers read out's rows < nc, exl3.cu:891/915), and both buffers fit xb's 2*16*kCols halves; the barrier
+  structure makes the overlap unobservable on the valid rows. Worth a line in the report's "verbatim" claim, and
+  the T4 decode run covers it.
+- **F7 NIT.** models/mm3/mm3_spec.hpp:320 still reserves 160 MB of EXL3 scratch ("conservative headroom") now
+  that its only consumer (blas_enable's 160 MB) is gone; the shared exl3's prepare() takes its own per-stream
+  scratch (exl3.cu:3189). Harmless over-reservation with an updated comment; the load accounting could drop it in
+  a later pass.
+- **F8 NIT (disclosed; the standing pattern).** ref/RULES.md's 12-28 rule says REPORT-/REVIEW-RESULT-/PLAN- files
+  are never committed into the branch's tree, yet REPORT-mm3-exl3-145.md is committed (the commit message discloses
+  it as "the standing pattern", as every prior integration did, and tools/test_repo_tidy.py is red at the tip over
+  it); the manager's merge drops it. My REVIEW-RESULT.md follows the same named-path pattern.
 
-## The card runs the manager still owes (none run here)
+## Card runs owed to the manager (unrun here - no GPU of any kind: no GPU test binary, no engine, no nvidia-smi/
+## rocm-smi load)
 
-Restated from `REPORT-quant-kernels-one-145.md:181-197`, unrun in this review - no GPU test binary, no engine
-start, no `nvidia-smi` or `rocm-smi` load:
+The report's eight, restated and confirmed against the diff: 1. T4 (sm_75) decode against today's - the headline
+parity/perf run for the unified source (also covers F6's stride and F5's reads); 2. GLM parity - tests/exl3_test.cu
+(unchanged) must pass, the shared exl3.cu it exercises having changed in step 1 (act = 0 off for GLM); 3. the
+act = 1 swigluoai bits through mm3_exl3_test / mm3_gguf_test on a card; 4. the WM70 token path on sm_70/75
+(T4/V100) instead of the exl3_legacy fallback; 5. the dropped EXL3 cuBLAS FP16 prompt path (F1) - no regression on
+the pre-sm_80 prompt path; 6. step 2's dense GEMV reads (F5) - test_dense over the iq::mv path and T4 decode;
+7. the MM3_EXL3_WM70 runtime toggle and the win_wait give-up (F2/F4) - if either is still wanted, reintroduce it
+deliberately; 8. the double-exl3 coordination (F3) - resolve before any host build enables mm3 beside a
+maya_kernels consumer. Plus the manager's own full HIP sweep (the 668-file run this review deliberately did not
+repeat) and the 668-entry database is current with HEAD as verified here.
 
-1. `iq_parity` and `s_gemv_parity` - the plan's step-3 parity tests, card-machine targets; the CPU-side parity
-   evidence is the 13/13 above.
-2. The 25 registered GPU parity tests (iq1_s_parity, the glm/mm3/nemochonk/glimmer families,
-   sampler/quantize_act/router/elementwise/kv_q4) - they failed here only for the absent device.
-3. `hy4_experts_test` with `HY4_EXPERTS_K` - the MF minimum-form bits, the flag's actual users; the `-1`
-   instantiation is proven bit-identical to the pre-merge ds4 body, the MF-on bits need hy4's card.
-4. `ling_mv_heads_parity_test` and `ling_mixed_gu_test` - ling's mv_heads and gu paths on hardware.
-5. `ds4_gguf_test` - the ds4 engine's GGUF path (with `mm3_gguf_test`, the mm3 engine's).
-6. hy4's perf deltas: the newer R-row mv/gu/dn bodies now serve hy4's experts; ds4's `PAIR` now applies to
-   hy4's IQ2_XXS/IQ3_XXS experts; hy4's dropped non-wide NC 5/6/8 ladder leaves 5/6/7-row non-wide counts on
-   the general path.
-7. `libmaya_ds4_ernie_rx.so` on the AMD helper GPU (`tools/ds4/build_ernie_rx.sh`; its source is
-   syntax-checked here, rc 0).
-8. The full HIP sweep (668 files) - left to the manager by the prep; this branch covers its changed-file scope
-   (89 compiles, all rc 0).
-9. **Added by this review (F1)**: a ling same-type Q6_K/Q8_0 routed-expert check on hardware - the loader
-   accepts the types (`src/ling/ling_model.cu:1750-1751`), the merged `SWITCH_EXP` sites now dispatch them, and
-   no existing card-run item covers that combination; or the manager's confirmation that no Ling GGUF ships such
-   experts, which makes the path unreachable and F1 report-only.
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent, verified); ref/RULES.md 1.4.1 + the 12-28
+addition and the brief's D-069 checked instead; review_lint OK.
 
-## Disclosures
-
-- I wrote and committed `REVIEW-RESULT.md` only (named-path `-f` past the shared git-dir exclude, the standing
-  pattern the prep's review followed and the manager's merge drops); no code, no test and no plan/report file
-  was edited. `scratch/` holds every log and the two scripts I wrote (`scratch/hip_select_check.py` predates me
-  - the coder's - and `scratch/rev-*` is all mine).
-- One reviewer-side artefact outside the worktree, disclosed: an earlier verification command of mine redirected
-  a base-file extraction to `/tmp/x` (`git show a13b49abf2:src/ds4/ds4_q6k_mmv.hpp > /tmp/x`). The file is the
-  repo's own base content, no secret; I left it untouched because deleting it would be another out-of-worktree
-  write. It is not part of the tree or the diff.
-- Relative paths only throughout; the only absolute paths are the ones the brief names (the nvcc install, the
-  ROCm and llama.cpp syntax toolchains, as the builds' own arguments). No `cd` out of the worktree, no
-  `git stash`, no `pkill -f`/`pgrep -f`, no sub-agents, no questions asked. Test modules run one at a time.
-- I touched the four merged TUs before the engine rebuild so the CUDA result is a fresh compile of the merge and
-  not a relink of the coder's objects; the HIP run re-resolved the include graph over the configure's own
-  database rather than reusing the coder's selection blindly (same 89 TUs, same rc 0).
-- No GPU of any kind was used at any point: no GPU test binary executed, no engine started, no `nvidia-smi` or
-  `rocm-smi` load.
+REVIEW-RESULT.md the only file written and committed (named-path add past the shared git-dir exclude, the
+standing pattern); no code edited; scratch/ for every log and the two review scripts (scratch/review/); relative
+paths only; no cd out, no git stash, no pkill -f or pgrep -f; no sub-agents; test modules one at a time; no
+Co-Authored-By, Claude-Session or Assisted-by lines; no git add -A; nothing pushed (the manager's job).
