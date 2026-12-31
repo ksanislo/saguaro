@@ -422,7 +422,7 @@ class PlanAtLoadPins(unittest.TestCase):
         shortfall rides in /metrics, among the engine's INFO facts) and pin_failed: true when a dedicated
         pin failed.  Absent until the engine says it (an older engine's, or a load that has not planned
         yet)."""
-        self.assertIn('over_alloc = (getattr(svc.engine, "info", None) or {}).get("over_allocated")', self.server)
+        self.assertIn('over_alloc = (getattr(self.engine, "info", None) or {}).get("over_allocated")', self.server)
         self.assertIn('**({"overallocated": True} if over_alloc else {}),', self.server)
         self.assertIn('**({"pin_failed": True} if pin_failed else {}),', self.server)
 
