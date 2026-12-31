@@ -13,6 +13,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.5 (not released)
 
+- **Windows: the shared engine builds with Microsoft's compiler, and a chat no longer ends before its first word.** One helper
+  could not be compiled there (#75), and the engine read its input as text, so a chat's bytes could end it (#77). Thanks to
+  Maro-Valenday, who found both causes.
 - **A model's name in a config says which quant it is.** A new setup writes the model's own name with its quant -
   `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS`, `Ling-3.2-air-Maya-S-IQ2_XXS`, `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL` -
   where it wrote the plain family name, so two quants of one model can sit beside each other in one Saguaro and a

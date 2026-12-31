@@ -36,7 +36,7 @@ struct Config {
 };
 // 1 / sqrt(dim) in f32.  Exact for the dims this family runs (64 -> 0.125, 256 -> 0.0625), which is why the
 // reference's `dot / sqrt(dim)` and the kernel's `dot * scale` agree to the sums' own rounding.
-inline constexpr float mqa_scale(int dim) { return 1.0f / std::sqrt((float) dim); }
+inline float mqa_scale(int dim) { return 1.0f / std::sqrt((float) dim); }
 inline constexpr Config kMqaNano{16, 256, 0.0625f, 2048};
 inline constexpr Config kMqaFlash{32, 256, 0.0625f, 2048};
 

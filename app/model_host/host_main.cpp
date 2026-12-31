@@ -20,6 +20,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <unistd.h>
 #endif
@@ -943,6 +945,13 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     }
 
     // ---- the wire 3 session
+#if defined(_WIN32)
+    // (#77) frames are bytes: in text mode the C library drops a CR before an LF and takes 0x1A for the end
+    if (_setmode(0, _O_BINARY) == -1) {
+        std::fprintf(stderr, "saguaro-model: stdin cannot be read as binary data\n");
+        return 1;
+    }
+#endif
     serve::FrameIO io(0, maya::platform::protocol_fd());
     serve::EngineServer es(io);
     // (host-pictures-141 step 1: the family is described before the handshake so the announcement
