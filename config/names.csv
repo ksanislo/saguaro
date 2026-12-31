@@ -292,8 +292,8 @@ SAGUARO_DS4_ERNIE_RX_MIB,src/ds4/ds4_model.cu:28186,9216,its experts' budget on 
 SAGUARO_DS4_ERNIE_SYNC,src/ds4/ds4_model.cu:28807,off (0),ERNIE-5.5-Flash: `1` waits for the GPU at each decoded layer's end (as before; a check),TUNING
 SAGUARO_DS4_EXL3_DIRECT_SWAPS,src/ds4/ds4_model.cu:15242,0,undocumented,TUNING
 SAGUARO_DS4_EXL3_LEND,src/ds4/ds4_model.cu:3408,off,"`1` (opt-in until a DeepSeek EXL3 pack has run it on our machines; never on one GPU, where lent buffers gave wrong answers): an EXL3 pack (its CPU-lane experts copied into RAM) with the expert cache on, on two GPUs or more: every GPU lends ...",TUNING
-SAGUARO_DS4_EXL3_MV1,src/kernels/cuda/exl3.cu:2799,unset,if defined(MAYA_USE_HIP) A one-row batch needs only one row of accumulators/scratch. Keep the input-split planner and reduction order unchanged; a mixed/multi-row batch always uses the generic kernel. Enabled by default on HIP ...,TUNING
-SAGUARO_DS4_EXL3_NT,src/kernels/cuda/exl3.cu:2784;src/kernels/cuda/exl3.cu:2785,0,"if defined(MAYA_USE_HIP) DS4_EXL3_NT<dev>, else DS4_EXL3_NT (opt-in, AMD): which decode kernels of the current device read their weight tiles",TUNING
+SAGUARO_DS4_EXL3_MV1,src/kernels/cuda/exl3.cu:2877,unset,if defined(MAYA_USE_HIP) A one-row batch needs only one row of accumulators/scratch. Keep the input-split planner and reduction order unchanged; a mixed/multi-row batch always uses the generic kernel. Enabled by default on HIP ...,TUNING
+SAGUARO_DS4_EXL3_NT,src/kernels/cuda/exl3.cu:2862;src/kernels/cuda/exl3.cu:2863,0,"if defined(MAYA_USE_HIP) DS4_EXL3_NT<dev>, else DS4_EXL3_NT (opt-in, AMD): which decode kernels of the current device read their weight tiles",TUNING
 SAGUARO_DS4_EXL3_PACKED_HOST,src/ds4/ds4_model.cu:9914,unset,undocumented,TUNING
 SAGUARO_DS4_EXPERT_MMQ,src/kernels/iq.cu:2852,unset (off),`1`: use the existing GLM q8_1/int8 MMQ path for supported DeepSeek IQ expert prompt sets of at least 32 rows; other sets keep the existing path. HIP only.,TUNING
 SAGUARO_DS4_EXPERT_MMQ_MIN,src/kernels/iq.cu:2877,0,"the rows an expert needs to take MMQ; the set's others stay on the light kernels and the tiles, after it. SAGUARO_DS4_EXPERT_MMQ_MIN sets it (1: every expert of the set); unset: 32 for IQ1_S, every expert for the other types",TUNING
@@ -608,12 +608,12 @@ SAGUARO_EXCHANGE_ROTATE,engines/qfn/src/core/expert_source.cpp:4710;engines/qfn/
 SAGUARO_EXIT_SAVE,engines/qfn/src/program/generate.cpp:2112;serve/qfn_host.py:320,on,save-tuning: the exit save - at the engine's end the current conversation is written and everything queued lands (today). `0`: the engine ends without writing the current conversation - what is on disk is what the last turn (or park) left ...,TUNING
 SAGUARO_EXIT_SAVE_S,include/saguaro/program/exit_save.hpp:86,unset,The exit save under way: made at QUIT with what is left to write; says the budget (the INFO line for the server,TUNING
 SAGUARO_EXL3_GU_SPLIT,src/kernels/cuda/exl3_legacy.cu:1023,on,"EXL3 packs' decode on the `legacy` kernels (V100, T4, RTX 20): a routed expert's gate and up in blocks of their own, the second of a pair taking both through the swiglu - instead of one block per expert and 128 outputs through both in turn ...",TUNING
-SAGUARO_EXL3_HIP_SCALAR_DOWN_MIN_ROWS,src/kernels/cuda/exl3.cu:2709;src/kernels/cuda/exl3.cu:2710,`128`,"with `auto`: below this many maximum rows, down uses 12; otherwise 24",TUNING
-SAGUARO_EXL3_HIP_SCALAR_GU_MIN_ROWS,src/kernels/cuda/exl3.cu:2707;src/kernels/cuda/exl3.cu:2708,`48`,"with `auto`: below this many maximum rows, gate/up uses original 8; otherwise 12",TUNING
-SAGUARO_EXL3_HIP_SCALAR_ROWS,src/kernels/cuda/exl3.cu:2702;src/kernels/cuda/exl3.cu:2703;tests/exl3_test.cu:549,`0` (original 8),"`8`, `12`, `16`, `24`, or `auto`; invalid values retain the original path. `auto` chooses one tile per dispatched expert batch from its maximum routed-row count, without extra GPU readback",TUNING
+SAGUARO_EXL3_HIP_SCALAR_DOWN_MIN_ROWS,src/kernels/cuda/exl3.cu:2787;src/kernels/cuda/exl3.cu:2788,`128`,"with `auto`: below this many maximum rows, down uses 12; otherwise 24",TUNING
+SAGUARO_EXL3_HIP_SCALAR_GU_MIN_ROWS,src/kernels/cuda/exl3.cu:2785;src/kernels/cuda/exl3.cu:2786,`48`,"with `auto`: below this many maximum rows, gate/up uses original 8; otherwise 12",TUNING
+SAGUARO_EXL3_HIP_SCALAR_ROWS,src/kernels/cuda/exl3.cu:2780;src/kernels/cuda/exl3.cu:2781;tests/exl3_test.cu:549,`0` (original 8),"`8`, `12`, `16`, `24`, or `auto`; invalid values retain the original path. `auto` chooses one tile per dispatched expert batch from its maximum routed-row count, without extra GPU readback",TUNING
 SAGUARO_EXL3_NO_VBMI2,src/kernels/cpu/exl3_cpu.cpp:1125,off,`1`: disables the specialized AVX-512 VNNI + VBMI2 (`vpshrdvd` / `vpermt2d`) unpack kernel for EXL3 `K=4` (`K2=8`) rows (`exl3_cpu_rows_acc*`) and falls back to the generic AVX-512 VNNI path. The VBMI2 path executes FMAs in exact `r=0..15` ...,TUNING
-SAGUARO_EXL3_WIN_TOK,src/kernels/cuda/exl3.cu:2827,off,"`1`: on CUDA, EXL3 verify-window expert kernels (`RunWin` / `RunWinDown`) specialize tile count to `2` when `T <= 2` and `4` when `T <= 4` (matching HIP's `win_tok`) instead of always launching `Tokens=8`; same per-token MMA arithmetic and ...",TUNING
-SAGUARO_EXL3_WMMA,src/kernels/cuda/exl3.cu:3466,"on (NVIDIA sm_7x: V100, T4, RTX 20)","EXL3 packs' prompts on GPUs before the RTX 30: the light experts (`SAGUARO_GLM_EXL3_MMA_ROWS`) on the tensor cores - the matrix-core prompt kernel (as on RDNA 3) on wmma's 16x16x16 FP16 product with F32 sums, each weight tile decoded once ...",TUNING
+SAGUARO_EXL3_WIN_TOK,src/kernels/cuda/exl3.cu:2905,off,"`1`: on CUDA, EXL3 verify-window expert kernels (`RunWin` / `RunWinDown`) specialize tile count to `2` when `T <= 2` and `4` when `T <= 4` (matching HIP's `win_tok`) instead of always launching `Tokens=8`; same per-token MMA arithmetic and ...",TUNING
+SAGUARO_EXL3_WMMA,src/kernels/cuda/exl3.cu:3547,"on (NVIDIA sm_7x: V100, T4, RTX 20)","EXL3 packs' prompts on GPUs before the RTX 30: the light experts (`SAGUARO_GLM_EXL3_MMA_ROWS`) on the tensor cores - the matrix-core prompt kernel (as on RDNA 3) on wmma's 16x16x16 FP16 product with F32 sums, each weight tile decoded once ...",TUNING
 SAGUARO_EXPDEC,engines/qfn/src/kernels/cuda/iq_kernels.cu:4258,unset,"read at first use (not at load), so a per-architecture default set at start (nv_defaults.hpp) is seen; native_expert_set_expdec overrides",TUNING
 SAGUARO_EXPDEC_D20,engines/qfn/src/kernels/cuda/iq_kernels.cu:4262,0,"1: EXPDEC also for the IQ4_NL down (bench: no gain, default kernel)",TUNING
 SAGUARO_EXPDEC_DOWN,engines/qfn/src/kernels/cuda/iq_kernels.cu:4266,0,1: EXPDEC for the down too (Q2_0; IQ4_NL with _D20). Default 0: in the engine (nsys of a 131k decode) the Q2_0 down,TUNING
@@ -819,7 +819,7 @@ SAGUARO_GLM_ELASTIC_STEP,src/core/glm_multi.cu:408,unset,"if defined(GLM_VMM_HER
 SAGUARO_GLM_ELASTIC_ZERO,src/core/glm_multi.cu:209,unset,"(glm-hip-elastic-700) SAGUARO_GLM_ELASTIC_ZERO: the zeroing fill's bisect switch, ON by default on the house",TUNING
 SAGUARO_GLM_EMB_PROBE,src/core/glm_model.cu:1821,unset,undocumented,TUNING
 SAGUARO_GLM_EVEN_GROUPS,src/program/generate.cpp:3267,0,"With `SAGUARO_GLM_SPLIT_ROWS` = k: `1` cuts the running requests into max(2, ceil(n / k)) groups of near-equal size (k at most) instead of filling groups of k in turn, so k or fewer requests no longer make one group that leaves every GPU ...",TUNING
-SAGUARO_GLM_EXL3_DECODE,src/kernels/cuda/exl3.cu:3001,by GPU,"EXL3 packs' decode kernels: RTX 30 and newer decode each tile on the tensor cores (`new`); NVIDIA GPUs before them (V100, T4, RTX 20) keep v1.1.8's kernels (`legacy`), which decode about 10% faster there than the new ones on the CUDA ...",TUNING
+SAGUARO_GLM_EXL3_DECODE,src/kernels/cuda/exl3.cu:3080,by GPU,"EXL3 packs' decode kernels: RTX 30 and newer decode each tile on the tensor cores (`new`); NVIDIA GPUs before them (V100, T4, RTX 20) keep v1.1.8's kernels (`legacy`), which decode about 10% faster there than the new ones on the CUDA ...",TUNING
 SAGUARO_GLM_EXL3_MMA_ROWS,src/core/glm_prefill.cu:571,64,"EXL3 packs' prompts: an expert routed at most this many of a chunk's tokens runs in tensor-core kernels that decode its trellis as they go (RTX 30 and newer; V100, T4 and RTX 20 through `SAGUARO_EXL3_WMMA`); a busier one is decoded to FP16 ...",TUNING
 SAGUARO_GLM_EXL3_MMA_ROWS_SHORT,src/core/glm_prefill.cu:576,unset (off),"`<rows>[,<max chunk tokens>]`: in a prompt chunk of up to `<max chunk tokens>` (4096) an EXL3 expert routed up to `<rows>` of the chunk's tokens goes through the tensor-core kernels instead of being reconstructed to FP16 for cuBLAS; longer ...",TUNING
 SAGUARO_GLM_EXL3_ROT,src/core/glm_prefill.cu:488,1,"EXL3 packs' prompts, an expert through cuBLAS (A/B): its rows take the input and output rotations and its weight is only decoded to FP16 (`x W = H(H(x * suh) W') * svh`, as in decode); `0` = the weight rotated and scaled to FP16 instead ...",TUNING
@@ -1797,69 +1797,66 @@ SAGUARO_MM3_ATTN_TC,src/mm3/mm3_kernels.cu:2785,unset,"(a prompt's queries over 
 SAGUARO_MM3_ATTN_TC_CHECK,src/mm3/mm3_kernels.cu:2793,unset,"(a prompt's queries over int8 K and V, unsplit: the tensor-core kernel - SAGUARO_MM3_ATTN_TC=0: the CUDA cores')",DEBUG
 SAGUARO_MM3_ATTN_WIDE,src/mm3/mm3_kernels.cu:2775,unset,(a decode token's or window's few queries: the wide kernel - the same bits; SAGUARO_MM3_ATTN_WIDE=0: the other),TUNING
 SAGUARO_MM3_CONF,src/mm3/mm3_main.cpp:3073,unset,(debugging: each round's confidences),TUNING
-SAGUARO_MM3_DECODE_HELP,src/mm3/mm3_model.cu:4037,unset,SAGUARO_MM3_DECODE_HELP=1: the card beside d (its NUMA node) stages and computes some of them over its own link,TUNING
+SAGUARO_MM3_DECODE_HELP,src/mm3/mm3_model.cu:4075,unset,SAGUARO_MM3_DECODE_HELP=1: the card beside d (its NUMA node) stages and computes some of them over its own link,TUNING
 SAGUARO_MM3_DEV_LOGITS,models/mm3/mm3_spec.hpp:210,unset,"(mm3-joined-144 step 4, unit 8, SAGUARO_MM3_DEV_LOGITS=1) The logits window stays on the head's card: the placement says so, the host puts its window (and its picker) there, and the engine's copy stays card to card (mm3_model.cu's chunk_). ...",TUNING
-SAGUARO_MM3_DIRECT,src/mm3/mm3_model.cu:1599,"AMD `1`, NVIDIA `0`","the experts the pool leaves to the model's files read unbuffered (O_DIRECT, Linux) into pinned blobs (staging) or the CPU lane's own; `0`: through the file mapping and the page cache. On an RX 9070 XT with 91 GB of RAM and Maya-S (a third ...",TUNING
-SAGUARO_MM3_DSPARK_FC16,src/mm3/mm3_dspark.cu:312,unset,undocumented,TUNING
-SAGUARO_MM3_DUMP_HS,src/mm3/mm3_model.cu:3168;src/mm3/mm3_model.cu:4906,unset,"(debugging: every layer's residual stream, F32 rows)",DEBUG
-SAGUARO_MM3_DUMP_KEPT,src/mm3/mm3_model.cu:4431,unset,"(debugging: the kept blocks, int32 records)",DEBUG
-SAGUARO_MM3_DUMP_ROUTER,src/mm3/mm3_model.cu:2058,unset,"header: layer, T, dim, n_exp (int32); then xn, logits",DEBUG
-SAGUARO_MM3_ELASTIC,src/mm3/mm3_model.cu:2305,on from `32768`,"elastic index keys: each conversation's index cache is a virtual-memory range, `32768` positions' rows mapped at the load and more taken from the coldest resident experts as it grows (a context not in use costs no VRAM; the same tokens) ...",TUNING
-SAGUARO_MM3_ELASTIC_MIN_FREE_MB,src/mm3/mm3_model.cu:2319,unset,undocumented,TUNING
-SAGUARO_MM3_ELASTIC_SLACK_MB,src/mm3/mm3_model.cu:3225,unset,undocumented,TUNING
-SAGUARO_MM3_EXL3_BLAS_ROWS,src/mm3/mm3_exl3.cu:2539,unset,undocumented,TUNING
-SAGUARO_MM3_EXL3_WM70,src/mm3/mm3_exl3.cu:2502,unset,"if !defined(MAYA_USE_HIP) Volta / Turing (cc 7.x): the prompt path's tile kernels on the tensor cores (EXL3_WM70: wmma_set_kernel, wm_rows_kernel) - cached a device; MM3_EXL3_WM70=0: the CUDA cores' portable kernels instead (A/B)",TUNING
-SAGUARO_MM3_FILE_EVICT,src/mm3/mm3_model.cu:1577,"AMD `1`, NVIDIA `0`","the experts the pool leaves to the model's files dropped from the page cache once read (a staging copy assembled, the CPU lane's sums done), so the cache never crowds out the pinned pool; it also drives the multi-reader file reads ...",TUNING
-SAGUARO_MM3_FILE_READERS,src/mm3/mm3_model.cu:1736,`8`,with `SAGUARO_MM3_DIRECT` and `SAGUARO_MM3_FILE_EVICT` (off with `FILE_EVICT=0`): the threads that read a prompt pass's or the CPU lane's file experts side by side; `0`: one at a time,TUNING
-SAGUARO_MM3_GRAPH,src/mm3/mm3_model.cu:3142,`1`,decode on one GPU with every MoE layer host-free: a token's and a verify window's forward replayed as one graph (the same tokens); `0`: launched kernel by kernel,TUNING
-SAGUARO_MM3_GV,src/mm3/mm3_gv.cu:422,unset,undocumented,TUNING
-SAGUARO_MM3_HOP_EVENTS,src/mm3/mm3_model.cu:4612,unset,"a forward's residual rows from GPU a's stream to b's (dst on b): b's stream waits on a's work there through an event, the host goes on enqueueing (CUDA; HIP - whose queued work Windows submits only at a host wait - and ...",TUNING
-SAGUARO_MM3_HOST_FREE,src/mm3/mm3_model.cu:3115,`1`,"decode: a layer whose routed experts are all in VRAM plans them on the GPU, so a token or a verify window runs without waiting for the host at each layer; `0`: the host plans every layer (the same tokens)",TUNING
-SAGUARO_MM3_HOST_STAGE,src/mm3/mm3_model.cu:3155,`0`,"several GPUs: `1` hands the activations between GPUs over through pinned host memory on every pair (by default a pair copies peer to peer only where the driver offers it, the IOMMU translates neither GPU and a test copy at load arrives ...",TUNING
+SAGUARO_MM3_DIRECT,src/mm3/mm3_model.cu:1641,"AMD `1`, NVIDIA `0`","the experts the pool leaves to the model's files read unbuffered (O_DIRECT, Linux) into pinned blobs (staging) or the CPU lane's own; `0`: through the file mapping and the page cache. On an RX 9070 XT with 91 GB of RAM and Maya-S (a third ...",TUNING
+SAGUARO_MM3_DSPARK_FC16,src/mm3/mm3_dspark.cu:313,unset,undocumented,TUNING
+SAGUARO_MM3_DUMP_HS,src/mm3/mm3_model.cu:3204;src/mm3/mm3_model.cu:4945,unset,"(debugging: every layer's residual stream, F32 rows)",DEBUG
+SAGUARO_MM3_DUMP_KEPT,src/mm3/mm3_model.cu:4470,unset,"(debugging: the kept blocks, int32 records)",DEBUG
+SAGUARO_MM3_DUMP_ROUTER,src/mm3/mm3_model.cu:2100,unset,"header: layer, T, dim, n_exp (int32); then xn, logits",DEBUG
+SAGUARO_MM3_ELASTIC,src/mm3/mm3_model.cu:2346,on from `32768`,"elastic index keys: each conversation's index cache is a virtual-memory range, `32768` positions' rows mapped at the load and more taken from the coldest resident experts as it grows (a context not in use costs no VRAM; the same tokens) ...",TUNING
+SAGUARO_MM3_ELASTIC_MIN_FREE_MB,src/mm3/mm3_model.cu:2360,unset,undocumented,TUNING
+SAGUARO_MM3_ELASTIC_SLACK_MB,src/mm3/mm3_model.cu:3261,unset,undocumented,TUNING
+SAGUARO_MM3_FILE_EVICT,src/mm3/mm3_model.cu:1619,"AMD `1`, NVIDIA `0`","the experts the pool leaves to the model's files dropped from the page cache once read (a staging copy assembled, the CPU lane's sums done), so the cache never crowds out the pinned pool; it also drives the multi-reader file reads ...",TUNING
+SAGUARO_MM3_FILE_READERS,src/mm3/mm3_model.cu:1778,`8`,with `SAGUARO_MM3_DIRECT` and `SAGUARO_MM3_FILE_EVICT` (off with `FILE_EVICT=0`): the threads that read a prompt pass's or the CPU lane's file experts side by side; `0`: one at a time,TUNING
+SAGUARO_MM3_GRAPH,src/mm3/mm3_model.cu:3178,`1`,decode on one GPU with every MoE layer host-free: a token's and a verify window's forward replayed as one graph (the same tokens); `0`: launched kernel by kernel,TUNING
+SAGUARO_MM3_HOP_EVENTS,src/mm3/mm3_model.cu:4651,unset,"a forward's residual rows from GPU a's stream to b's (dst on b): b's stream waits on a's work there through an event, the host goes on enqueueing (CUDA; HIP - whose queued work Windows submits only at a host wait - and ...",TUNING
+SAGUARO_MM3_HOST_FREE,src/mm3/mm3_model.cu:3151,`1`,"decode: a layer whose routed experts are all in VRAM plans them on the GPU, so a token or a verify window runs without waiting for the host at each layer; `0`: the host plans every layer (the same tokens)",TUNING
+SAGUARO_MM3_HOST_STAGE,src/mm3/mm3_model.cu:3191,`0`,"several GPUs: `1` hands the activations between GPUs over through pinned host memory on every pair (by default a pair copies peer to peer only where the driver offers it, the IOMMU translates neither GPU and a test copy at load arrives ...",TUNING
 SAGUARO_MM3_IC_CHECK,src/mm3/mm3_kernels.cu:2402,unset,undocumented,DEBUG
-SAGUARO_MM3_IC_STREAM,models/mm3/mm3_spec.hpp:237;src/mm3/mm3_model.cu:605;src/mm3/mm3_model.cu:2120;src/mm3/mm3_model.cu:2160;src/mm3/mm3_model.cu:2314,unset,the index cache's VRAM rows a layer: all (o.max_ctx) unless SAGUARO_MM3_IC_STREAM=<positions> tiers it,TUNING
+SAGUARO_MM3_IC_STREAM,models/mm3/mm3_spec.hpp:237;src/mm3/mm3_model.cu:647;src/mm3/mm3_model.cu:2161;src/mm3/mm3_model.cu:2201;src/mm3/mm3_model.cu:2355,unset,the index cache's VRAM rows a layer: all (o.max_ctx) unless SAGUARO_MM3_IC_STREAM=<positions> tiers it,TUNING
 SAGUARO_MM3_INDEX_GROWS,models/mm3/mm3_spec.hpp:159,unset,"(mm3-index-elastic-145, SAGUARO_MM3_INDEX_GROWS=1) The sparse attention's index keys grow with the conversation instead of being kept for the whole context: the plan books the index part's card share at the load's cells only ...",TUNING
-SAGUARO_MM3_IQ_Q8K,src/mm3/mm3_gguf.cu:152,`1`,"GGUF quants: the routed experts' inputs rounded as the CPU lane rounds them (a scale every 256 values), so an expert gives the same sums on the GPU and the CPU; `0`: a scale every 32",TUNING
-SAGUARO_MM3_KV_GATHER,src/mm3/mm3_model.cu:827,unset,"(an idle engine) experts back into the regions while VRAM is free past the floor, the most routed first - for at most budget_s seconds; true: more to give SAGUARO_MM3_KV_GATHER: 1 (default) on, 0 off, 2 every other prompt chunk (a speed ...",TUNING
-SAGUARO_MM3_KV_GATHER_CHECK,src/mm3/mm3_model.cu:4449,unset,undocumented,DEBUG
-SAGUARO_MM3_KV_HOST_ELASTIC,src/mm3/mm3_model.cu:540,on,"KV streaming's host cache is one address range for the whole context whose pages are pinned per conversation as it grows (the start costs one step of RAM, not `--max-context`'s GB, and the RAM does not cap the context at the load; the same ...",TUNING
-SAGUARO_MM3_KV_HOST_STEP,src/mm3/mm3_model.cu:596,`32768`,positions of the host K / V a conversation pins at a grow (its second step doubles what it holds; a trim gives whole steps back),TUNING
+SAGUARO_MM3_IQ_Q8K,src/mm3/mm3_gguf.cu:120,`1`,"GGUF quants: the routed experts' inputs rounded as the CPU lane rounds them (a scale every 256 values), so an expert gives the same sums on the GPU and the CPU; `0`: a scale every 32",TUNING
+SAGUARO_MM3_KV_GATHER,src/mm3/mm3_model.cu:869,unset,"(an idle engine) experts back into the regions while VRAM is free past the floor, the most routed first - for at most budget_s seconds; true: more to give SAGUARO_MM3_KV_GATHER: 1 (default) on, 0 off, 2 every other prompt chunk (a speed ...",TUNING
+SAGUARO_MM3_KV_GATHER_CHECK,src/mm3/mm3_model.cu:4488,unset,undocumented,DEBUG
+SAGUARO_MM3_KV_HOST_ELASTIC,src/mm3/mm3_model.cu:582,on,"KV streaming's host cache is one address range for the whole context whose pages are pinned per conversation as it grows (the start costs one step of RAM, not `--max-context`'s GB, and the RAM does not cap the context at the load; the same ...",TUNING
+SAGUARO_MM3_KV_HOST_STEP,src/mm3/mm3_model.cu:638,`32768`,positions of the host K / V a conversation pins at a grow (its second step doubles what it holds; a trim gives whole steps back),TUNING
 SAGUARO_MM3_LANE_FREE,src/mm3/mm3_cpu.cpp:159,`2`,"without `--cpu-threads`, on a CPU without SMT siblings free (a VM's vCPUs, a CPU without SMT): the cores the CPU lane leaves to the engine's other threads and the OS; `0`: every core, as before",TUNING
 SAGUARO_MM3_LANE_OLD,src/mm3/mm3_cpu.cpp:60,unset,(the four phases with a barrier each),TUNING
 SAGUARO_MM3_LANE_PROF,src/mm3/mm3_cpu.cpp:59,unset,"(MM3_LANE_PROF: run_multi's time by phase, printed at the end)",DEBUG
-SAGUARO_MM3_LANE_SPLIT,src/mm3/mm3_model.cu:1828,unset,undocumented,TUNING
-SAGUARO_MM3_LATE_FILE,src/mm3/mm3_model.cu:2829,unset,undocumented,KEEP-SETTING
-SAGUARO_MM3_LATE_MB,src/mm3/mm3_model.cu:2829,unset,undocumented,TUNING
-SAGUARO_MM3_LOAD_DROP_PAGES,src/mm3/mm3_model.cu:1781,unset,undocumented,TUNING
+SAGUARO_MM3_LANE_SPLIT,src/mm3/mm3_model.cu:1870,unset,undocumented,TUNING
+SAGUARO_MM3_LATE_FILE,src/mm3/mm3_model.cu:2865,unset,undocumented,KEEP-SETTING
+SAGUARO_MM3_LATE_MB,src/mm3/mm3_model.cu:2865,unset,undocumented,TUNING
+SAGUARO_MM3_LOAD_DROP_PAGES,src/mm3/mm3_model.cu:1823,unset,undocumented,TUNING
 SAGUARO_MM3_LOOKUP_TRUST,src/mm3/mm3_main.cpp:974,unset,undocumented,TUNING
-SAGUARO_MM3_LT_STORE,src/mm3/mm3_model.cu:2250,the pack's `lt-picks.txt`,where hipBLASLt's measured kernels are kept,TUNING
+SAGUARO_MM3_LT_STORE,src/mm3/mm3_model.cu:2291,the pack's `lt-picks.txt`,where hipBLASLt's measured kernels are kept,TUNING
 SAGUARO_MM3_MIN_CC,saguaro.py:367,-,"testing only: `70` lets the setup take GPUs before RTX 30 / A100 (a V100), with a warning",TUNING
-SAGUARO_MM3_MISS_STATS,src/mm3/mm3_model.cu:1364,unset,undocumented,DEBUG
+SAGUARO_MM3_MISS_STATS,src/mm3/mm3_model.cu:1406,unset,undocumented,DEBUG
 SAGUARO_MM3_MSA_TOK,src/mm3/mm3_kernels.cu:2471,unset,"(a token: a block a key block - SAGUARO_MM3_MSA_TOK=0: the tiles below for it too, the same bits)",TUNING
 SAGUARO_MM3_MSA_WIDE,src/mm3/mm3_kernels.cu:2457,unset,a prompt's (SAGUARO_MM3_MSA_WIDE=0: the token kernel for them too - the same bits either way),TUNING
 SAGUARO_MM3_MXC,src/mm3/mm3_kernels.cu:3084,unset,"(up to 8 rows - a proposal's block, a verify window's context: mxc_kernel, CUDA - measured on the V100s; HIP and SAGUARO_MM3_MXC=0: the kernel below)",TUNING
 SAGUARO_MM3_NSYS,src/mm3/mm3_main.cpp:3060;src/mm3/mm3_main.cpp:3128,unset,(profiling: rounds 20 .. 20 + N under nsys's capture),DEBUG
-SAGUARO_MM3_NUMA_POOL,src/mm3/mm3_model.cu:3029,unset,(SAGUARO_MM3_NUMA_POOL=1: one pool a node - the first nw candidates by their layer's card's node),TUNING
+SAGUARO_MM3_NUMA_POOL,src/mm3/mm3_model.cu:3065,unset,(SAGUARO_MM3_NUMA_POOL=1: one pool a node - the first nw candidates by their layer's card's node),TUNING
 SAGUARO_MM3_PARK_MB,src/mm3/mm3_main.cpp:633,unset,"---- the park worker (S7): the copy off the serve thread, out of the pool, into files written behind it the pool's size: SAGUARO_MM3_PARK_MB MiB; else a quarter of the RAM the engine keeps pinned for its",TUNING
-SAGUARO_MM3_PAR_STREAM,src/mm3/mm3_model.cu:2219,unset,undocumented,TUNING
-SAGUARO_MM3_PEER,src/mm3/mm3_model.cu:3156,unset,"(several GPUs: the copies between them - runtime/exec's card copy (exec::CardCopy): a peer copy only where the driver offers it, the IOMMU translates neither GPU and a test copy arrives intact, else through host memory; every pair a tested ...",TUNING
+SAGUARO_MM3_PAR_STREAM,src/mm3/mm3_model.cu:2260,unset,undocumented,TUNING
+SAGUARO_MM3_PEER,src/mm3/mm3_model.cu:3192,unset,"(several GPUs: the copies between them - runtime/exec's card copy (exec::CardCopy): a peer copy only where the driver offers it, the IOMMU translates neither GPU and a test copy arrives intact, else through host memory; every pair a tested ...",TUNING
 SAGUARO_MM3_PIPE,src/mm3/mm3_main.cpp:1732,`1`,"`--parallel` on a layer split: the GPUs as a pipeline (each holds a different group of the running conversations, the same tokens); `0`: all of them through the GPUs together, one GPU at a time",TUNING
-SAGUARO_MM3_PROF,src/mm3/mm3_dspark.cu:42;src/mm3/mm3_model.cu:3310,off,"debugging: `1` each forward's GPU time by part (events), `2` the same with the host waiting at each part (AMD), and the DSpark proposals' parts",DEBUG
-SAGUARO_MM3_PROF_EACH,src/mm3/mm3_model.cu:1313,unset,(each prompt chunk's own line),DEBUG
+SAGUARO_MM3_PROF,src/mm3/mm3_dspark.cu:43;src/mm3/mm3_model.cu:3346,off,"debugging: `1` each forward's GPU time by part (events), `2` the same with the host waiting at each part (AMD), and the DSpark proposals' parts",DEBUG
+SAGUARO_MM3_PROF_EACH,src/mm3/mm3_model.cu:1355,unset,(each prompt chunk's own line),DEBUG
 SAGUARO_MM3_PROMOTE,src/mm3/mm3_tp.cu:601,-,"debugging: the expert cache's promotion rule with `--tp` (`threshold,pending,decay`)",TUNING
-SAGUARO_MM3_RAM_GB,src/mm3/mm3_model.cu:3003,unset (the pool as big as the RAM allows),"the pinned pool at most this many GB (the setup's ""How much RAM can Saguaro use?""); the experts left out are read from the model's files",TUNING
-SAGUARO_MM3_RAM_HEADROOM_GB,src/mm3/mm3_model.cu:1930,AMD `16`; NVIDIA a tenth of the RAM (4-16),the RAM left to the OS beside the pinned pool and KV streaming's host cache,TUNING
-SAGUARO_MM3_READ_HELP,src/mm3/mm3_model.cu:4172,unset,"the routed experts of layer l for this chunk: top [T][K] on the host -> y rows (by the sorted rows' order) and invrow; a pass over the resident experts (by resident slot), then one a batch of the staged experts (by staging slot: an expert ...",TUNING
-SAGUARO_MM3_SIDE,src/mm3/mm3_model.cu:2285,unset,undocumented,TUNING
-SAGUARO_MM3_SLOTS_FIT,src/mm3/mm3_model.cu:2805,unset,"every expert of this GPU's layers in VRAM when its staging slots give way to them: then the slots are only a prompt's and a picture's fallback (nothing is staged: every MoE layer host-free) - a few kept (kMinSlots), the rest of their ...",TUNING
+SAGUARO_MM3_RAM_GB,src/mm3/mm3_model.cu:3039,unset (the pool as big as the RAM allows),"the pinned pool at most this many GB (the setup's ""How much RAM can Saguaro use?""); the experts left out are read from the model's files",TUNING
+SAGUARO_MM3_RAM_HEADROOM_GB,src/mm3/mm3_model.cu:1972,AMD `16`; NVIDIA a tenth of the RAM (4-16),the RAM left to the OS beside the pinned pool and KV streaming's host cache,TUNING
+SAGUARO_MM3_READ_HELP,src/mm3/mm3_model.cu:4212,unset,"the routed experts of layer l for this chunk: top [T][K] on the host -> y rows (by the sorted rows' order) and invrow; a pass over the resident experts (by resident slot), then one a batch of the staged experts (by staging slot: an expert ...",TUNING
+SAGUARO_MM3_SIDE,src/mm3/mm3_model.cu:2326,unset,undocumented,TUNING
+SAGUARO_MM3_SLOTS_FIT,src/mm3/mm3_model.cu:2841,unset,"every expert of this GPU's layers in VRAM when its staging slots give way to them: then the slots are only a prompt's and a picture's fallback (nothing is staged: every MoE layer host-free) - a few kept (kMinSlots), the rest of their ...",TUNING
 SAGUARO_MM3_SLOT_DAYS,src/mm3/mm3_main.cpp:519,unset,undocumented,TUNING
 SAGUARO_MM3_SLOT_DIR,src/mm3/mm3_main.cpp:958;src/mm3/mm3_main.cpp:1487,unset,undocumented,KEEP-SETTING
 SAGUARO_MM3_SLOT_GB,src/mm3/mm3_main.cpp:518,unset,"(auto: the disk decides, a number caps, 0: none)",TUNING
 SAGUARO_MM3_SLOT_MIN,src/mm3/mm3_main.cpp:517,unset,undocumented,TUNING
-SAGUARO_MM3_SPLIT_OLD,src/mm3/mm3_model.cu:2332,unset,"the layers over the GPUs by what each needs against each GPU's free memory: a layer's dense weights, its routed experts and its caches, the last GPU's room less the output head (and the DSpark draft) - so every GPU keeps about the same ...",TUNING
+SAGUARO_MM3_SPLIT_OLD,src/mm3/mm3_model.cu:2373,unset,"the layers over the GPUs by what each needs against each GPU's free memory: a layer's dense weights, its routed experts and its caches, the last GPU's room less the output head (and the DSpark draft) - so every GPU keeps about the same ...",TUNING
 SAGUARO_MM3_STAGES,models/mm3/mm3_spec.hpp:220,unset,"(mm3-stages-144 unit 6, SAGUARO_MM3_STAGES=1) Several stages at once and a read beside the steps: the host's lanes over the engine's pipe_tick (models/mm3/mm3_stages.hpp's StagesDrive), the prompt read through read_begin /",TUNING
-SAGUARO_MM3_STAGE_MB,src/mm3/mm3_model.cu:3157,unset,"(several GPUs: the copies between them - runtime/exec's card copy (exec::CardCopy): a peer copy only where the driver offers it, the IOMMU translates neither GPU and a test copy arrives intact, else through host memory; every pair a tested ...",TUNING
-SAGUARO_MM3_STAGE_OVERLAP,src/mm3/mm3_model.cu:4229,unset,SAGUARO_MM3_STAGE_OVERLAP=1 (a prompt's chunk): the staging slots in two halves - a pass's copies (on the copy,TUNING
+SAGUARO_MM3_STAGE_MB,src/mm3/mm3_model.cu:3193,unset,"(several GPUs: the copies between them - runtime/exec's card copy (exec::CardCopy): a peer copy only where the driver offers it, the IOMMU translates neither GPU and a test copy arrives intact, else through host memory; every pair a tested ...",TUNING
+SAGUARO_MM3_STAGE_OVERLAP,src/mm3/mm3_model.cu:4269,unset,SAGUARO_MM3_STAGE_OVERLAP=1 (a prompt's chunk): the staging slots in two halves - a pass's copies (on the copy,TUNING
 SAGUARO_MM3_STRESS,src/mm3/mm3_main.cpp:3012,unset,"(debugging, MM3_STRESS=N [MM3_STRESS_T=T]: one verify window's forward N more times - its logits may not change)",TUNING
 SAGUARO_MM3_STRESS_T,src/mm3/mm3_main.cpp:3014,unset,"(debugging, MM3_STRESS=N [MM3_STRESS_T=T]: one verify window's forward N more times - its logits may not change)",TUNING
 SAGUARO_MM3_TEMPLATE,serve/test_minimax_frontend.py:24,unset,undocumented,DEBUG
@@ -1869,7 +1866,7 @@ SAGUARO_MM3_TOPK,src/mm3/mm3_geo.hpp:26,the model's,debugging only: routes each 
 SAGUARO_MM3_TP_EXTRA,src/mm3/mm3_tp.cu:1255,unset,"(#556) each member's own room for its slices of more experts: a group's members hold the same experts in VRAM - as many as its tightest member's room takes - so what one member holds alone (the head member: the output head, the DSpark ...",TUNING
 SAGUARO_MM3_TP_PROF,src/mm3/mm3_tp.cu:370,unset,"(MM3_TP_PROF: where a window's host time goes, printed at the end)",DEBUG
 SAGUARO_MM3_TP_TRACE,src/mm3/mm3_tp.cu:2545,unset,undocumented,DEBUG
-SAGUARO_MM3_TP_WINDOWS,src/mm3/mm3_model.cu:5180,unset,"if defined(_WIN32) Windows: the tensor-parallel path's host waits on the GPUs' counters depend on its launches being submitted as they are enqueued, which the WDDM driver batches - the layer split there (SAGUARO_MM3_TP_WINDOWS=1: try it ...",TUNING
+SAGUARO_MM3_TP_WINDOWS,src/mm3/mm3_model.cu:5219,unset,"if defined(_WIN32) Windows: the tensor-parallel path's host waits on the GPUs' counters depend on its launches being submitted as they are enqueued, which the WDDM driver batches - the layer split there (SAGUARO_MM3_TP_WINDOWS=1: try it ...",TUNING
 SAGUARO_MM3_VISION_F16,src/mm3/mm3_vision.cu:328,unset,undocumented,TUNING
 SAGUARO_MM3_VISION_LEND,src/mm3/mm3_main.cpp:2777;src/mm3/mm3_vision.cu:520,unset,(1: the lender's room even when there is free memory - a test),TUNING
 SAGUARO_MM3_WIN_SUBMIT,src/mm3/mm3_kernels.cu:2863,`1`,Windows + AMD: each layer's queued work started as it is enqueued (the driver otherwise waits for the host); `0`: off,TUNING

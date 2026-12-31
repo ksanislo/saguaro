@@ -877,7 +877,7 @@ __device__ __forceinline__ float swiglu(float gv, float uv, float limit) {   // 
     return fmul_no_fma(__fdiv_rn(gv, fadd_no_fma(1.0f, expf(-gv))), uv);
 }
 #endif
-// MiniMax-M3.1's swigluoai (mm3_exl3.cu's: the same operations)
+// MiniMax-M3.1's swigluoai (the shared exl3.cu's: the same operations)
 __device__ __forceinline__ float swigluoai(float gv, float uv, float limit) {
     if (limit > 0.0f) {
         gv = fminf(gv, limit);

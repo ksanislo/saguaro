@@ -197,7 +197,7 @@ __device__ float norm_rope(float x, const float* w1, int pos, int n_rot, const f
 
 // ---------------------------------------------------------------- the K / V caches' rows (mm3_kernels.cuh: KvQ)
 // the 128-point Sylvester transform over sqrt(128) of the 128 values a warp holds 4 per lane (value lane * 4 + i) -
-// mm3_exl3.cu's had128
+// the shared exl3.cu's had128
 __device__ __forceinline__ void had128w(float* v, int lane) {
     const float s0 = v[0] + v[1], d0 = v[0] - v[1], s1 = v[2] + v[3], d1 = v[2] - v[3];
     v[0] = s0 + s1;

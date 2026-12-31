@@ -31,6 +31,10 @@ namespace maya::kernels::exl3 {
 /// The weight type the engine's MvJob / WSlot carry for EXL3: their weight pointer is a (host) const Mat*.
 constexpr int kTypeEXL3 = 200;
 
+/// MiniMax-M3.1-Flash's swiglu_alpha (its config's; the engine refuses another) - the routed experts of a pack of
+/// that model pick it as their activation (MoeArgs / WinArgs / SetArgs' act).
+constexpr float kSwigluAlpha = 1.702f;
+
 /// One EXL3 matrix, or a column range of one (a view: trellis/svh advanced to its first column, ld the row stride).
 struct Mat {
     const uint32_t* trellis = nullptr;   // device; 4-byte aligned
@@ -102,8 +106,9 @@ struct ExpertLayout {
     int gg_type[3] = {0, 0, 0};   // fmt 2: each role's ggml type (0: MXFP4; maya-ds4's expert_type)
 };
 /// The routed experts of one token (the engine's device plan: plan_ptr[i] = the blob in VRAM, 0 = not on the device;
-/// plan_w[i] its weight).  gate/up over x (n_embd F32) -> clamped swiglu -> h (F32 [k][n_ff], scratch the caller
-/// owns), then down over h, the weighted sum in plan order, + cpu_part when *cpu_flag, + sh_out when given -> out.
+/// plan_w[i] its weight).  gate/up over x (n_embd F32) -> the activation (act: 0 the clamped swiglu, 1 MiniMax's
+/// swigluoai) -> h (F32 [k][n_ff], scratch the caller owns), then down over h, the weighted sum in plan order,
+/// + cpu_part when *cpu_flag, + sh_out when given -> out.
 /// A mixed-precision quant's layer (the experts of one layer at different K, gate / up / down of one expert
 /// too): its experts in classes, class c's blobs in VRAM within [lo[c], hi[c]) with the layout lay[c].  n == 0: one
 /// layout for the layer (the args' lay), as before.  The kernels pick each expert's class by its blob's address; a
@@ -125,6 +130,7 @@ struct MoeArgs {
     MixedLayouts mix;     // (n > 0: the experts' layouts by class - lay is not used)
     int k = 8, n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;   // 0: no clamp
+    int act = 0;          // the gate / up's activation: 0 the clamped swiglu, 1 MiniMax's swigluoai (kSwigluAlpha)
 };
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
@@ -154,6 +160,7 @@ struct WinArgs {
     MixedLayouts mix;     // (n > 0: the experts' layouts by class - lay is not used)
     int T = 0, k = 8, n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;
+    int act = 0;          // (MoeArgs') the gate / up's activation: 0 the clamped swiglu, 1 swigluoai
     // (given) the combine first waits on the device until *wait_ptr == wait_val (the host's answer to the CPU lane's
     // part arrives while the device computes the experts); cpu_flag may be null (no CPU part)
     const unsigned* wait_ptr = nullptr;
@@ -186,10 +193,12 @@ struct SetArgs {
     int max_rows = 0;   // the most rows one expert of the set has
     int n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;
+    int act = 0;        // the gate / up's activation: 0 the clamped swiglu, 1 MiniMax's swigluoai (kSwigluAlpha)
     int skip_ge = 0;    // (ds4's low-bit GGUF experts) > 0: experts of at least this many rows are the caller's (FP16 GEMMs)
     float* graw = nullptr;   // (ds4's low-bit GGUF experts, gate and up of different types) [set rows][n_ff] F32 scratch
 };
-/// h[local row] = FP16 clamped swiglu of gate and up over x[row_idx[local row]] (F32 rows, ldx floats apart).
+/// h[local row] = FP16 (act's activation: 0 the clamped swiglu, 1 MiniMax's swigluoai) of gate and up over
+/// x[row_idx[local row]] (F32 rows, ldx floats apart).
 void set_gate_up(const SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh, cudaStream_t s);
 /// y[local row] = down(h[local row]) (F32 rows, ldy floats apart).
 void set_down(const SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);

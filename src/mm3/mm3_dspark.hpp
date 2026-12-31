@@ -24,7 +24,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
-#include "mm3_exl3.hpp"
+#include "saguaro/kernels/exl3.hpp"
 #include "mm3_kernels.cuh"
 #include "mm3_pack.hpp"
 #include "mm3_state_gate.hpp"
@@ -60,7 +60,7 @@ public:
     /// per call with bind_ring() - load() allocates none of its own (plan_bytes leaves them out), and propose() reads
     /// the whole window (the conversation's part holds only rows its own feeds wrote, so the valid-run truncation
     /// state_save / state_load keep for the saved-chat path does not apply here).
-    bool load(const Pack& pk, int dev, cudaStream_t s, cublasHandle_t blas, const maya::mm3::exl3::Mat* head,
+    bool load(const Pack& pk, int dev, cudaStream_t s, cublasHandle_t blas, const maya::kernels::exl3::Mat* head,
               const uint16_t* emb, int max_rows, bool external_ring, std::string& err);
     /// (external_ring) Point every draft layer's ring rows at one conversation's ring - `base` the state part's
     /// device memory, `bytes` its size (DraftRing::bytes).  A host-side repoint: the kernels' arguments are taken at

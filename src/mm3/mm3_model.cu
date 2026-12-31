@@ -41,7 +41,7 @@
 #include "mm3_cpu.hpp"
 #include "mm3_env.hpp"
 #include "mm3_dspark.hpp"
-#include "mm3_exl3.hpp"
+#include "saguaro/kernels/exl3.hpp"
 #include "mm3_geo.hpp"
 #include "mm3_gguf.cuh"
 #include "mm3_gguf_host.hpp"
@@ -68,8 +68,50 @@
 #include "saguaro_qfn/platform/numa.hpp"
 
 namespace mm3 {
-namespace x3 = maya::mm3::exl3;
+namespace x3 = maya::kernels::exl3;
 namespace ex = saguaro::experts;   // (mm3-experts-145 step 1: the shared residency - the give-way's policy; mm3-promote-145 step 2: the lane's split, the headroom reading)
+
+namespace {
+// (The pack's matrices are the shared EXL3 kernels' or a GGUF's: each entry hands a GGUF's to mm3_gguf.cu's rows and
+//  an EXL3's to the shared exl3's - the format dispatch the engine does itself, as ds4's model does.)
+bool mv_either(const x3::MvJob* jobs, int n, cudaStream_t s) {
+    x3::MvJob gj[x3::kMaxMvJobs], ej[x3::kMaxMvJobs];
+    int ng = 0, ne = 0;
+    for (int i = 0; i < n; ++i) {
+        if (jobs[i].m != nullptr && jobs[i].m->fmt == gg::kFmtGG) gj[ng++] = jobs[i];
+        else ej[ne++] = jobs[i];
+    }
+    if (ng == 0) return x3::mv(jobs, n, s);
+    if (!gg::mv(gj, ng, s)) return false;
+    return ne == 0 || x3::mv(ej, ne, s);
+}
+void moe_gate_up_either(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s) {
+    if (a.lay.fmt == gg::kFmtGG) gg::moe_gate_up(a, x, h, s);
+    else x3::moe_gate_up(a, x, h, s);
+}
+void moe_down_either(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
+    if (a.lay.fmt == gg::kFmtGG) gg::moe_down(a, h, sh_out, out, s);
+    else x3::moe_down(a, h, sh_out, out, s);
+}
+bool win_experts_either(const x3::WinArgs& a, cudaStream_t s) {
+    return a.lay.fmt == gg::kFmtGG ? gg::win_experts(a, s) : x3::win_experts(a, s);
+}
+void set_gate_up_either(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
+                        cudaStream_t s, const uint16_t* x16 = nullptr) {
+    if (a.lay.fmt == gg::kFmtGG) gg::set_gate_up(a, x, ldx, row_idx, h16, ldh, s, x16);
+    else x3::set_gate_up(a, x, ldx, row_idx, h16, ldh, s);
+}
+void set_down_either(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s) {
+    if (a.lay.fmt == gg::kFmtGG) gg::set_down(a, h16, ldh, y, ldy, s);
+    else x3::set_down(a, h16, ldh, y, ldy, s);
+}
+void gemm_rows_either(const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta,
+                      cudaStream_t s) {
+    if (m.fmt == gg::kFmtGG) gg::gemm_rows(m, x16, ldx, rows, y, ldy, beta, s);
+    else x3::gemm_rows(m, x16, ldx, rows, y, ldy, beta, s);
+}
+int launch_errors_either() { return x3::launch_errors() + gg::launch_errors(); }
+}  // namespace
 
 #define CK(call)                                                                       \
     do {                                                                               \
@@ -2112,7 +2154,6 @@ struct Model::Impl {
             // (the vision tower: no room - it stays in host memory, a picture's room lent by the staging slots)
             if (gguf) b += (double) gg::scratch_bytes();   // (the GGUF kernels' activations, FP16 bands, cuBLAS)
             if (gguf) b += 4.0 * g.ix_heads * g.ix_dim * g.dim;   // (wtmp: a Q8_0 indexer projection in F32)
-            else if (x3::blas_wanted()) b += 0.2 * GB;
             return b;
         };
         auto kv_of = [&](size_t di, int ctx, int ring) {   // (--parallel: a cache for each conversation)
@@ -2418,17 +2459,12 @@ struct Model::Impl {
                 if (!A(d.abl_r, abl_dir.size())) return false;
                 CK(cudaMemcpy(d.abl_r, abl_dir.data(), abl_dir.size() * 4, cudaMemcpyHostToDevice));
             }
-            // before sm_80 (V100, T4, RTX 20): the prompt path's busy matrices as cuBLAS FP16 GEMMs over their decoded
-            // weights - a handle and 160 MB of scratch for this GPU's stream (none: the tensor-core tiles take them)
             if (gguf) {   // (a GGUF's kernels: their activations' rows, FP16 weight bands and cuBLAS, before the weights)
                 if (!gg::prepare(d.s)) {
                     err = "CUDA" + std::to_string(dv) + ": the GGUF kernels' scratch did not fit";
                     return false;
                 }
                 acct[dv][kAAct] += gg::scratch_bytes();
-            } else if (x3::blas_wanted()) {
-                if (x3::blas_enable(d.s, 160)) acct[dv][kAAct] += x3::blas_bytes(d.s);
-                else info.push_back("CUDA" + std::to_string(dv) + ": no VRAM for the prompt path's FP16 GEMMs (tiles instead)");
             }
             for (int li : d.layers) {
                 Layer& l = L[(size_t) li];
@@ -3455,7 +3491,7 @@ struct Model::Impl {
         }
         const x3::MvJob qkv[3] = {job(l.q, d.xn, g.dim, d.q, Q), job(l.k, d.xn, g.dim, d.k, KV),
                                   job(l.v, d.xn, g.dim, d.v, KV)};
-        if (!x3::mv(qkv, 3, d.s)) {
+        if (!mv_either(qkv, 3, d.s)) {
             join(d);
             err = "mv q/k/v (window)";
             return false;
@@ -3485,7 +3521,7 @@ struct Model::Impl {
             }
         pmark(d, kPAttn);
         const x3::MvJob oj = job(l.o, d.att, Q, d.ao, g.dim);
-        if (!x3::mv(&oj, 1, d.s)) {
+        if (!mv_either(&oj, 1, d.s)) {
             err = "mv o (window)";
             return false;
         }
@@ -3495,13 +3531,13 @@ struct Model::Impl {
         pmark(d, kPOut);
         if (!l.moe) {
             const x3::MvJob gu[2] = {job(l.mg, d.xn, g.dim, d.g, g.ff_dense), job(l.mu, d.xn, g.dim, d.u, g.ff_dense)};
-            if (!x3::mv(gu, 2, d.s)) {
+            if (!mv_either(gu, 2, d.s)) {
                 err = "mv dense gate/up (window)";
                 return false;
             }
             k::swigluoai(d.g, d.u, (size_t) T * g.ff_dense, g.alpha, g.limit, d.g, nullptr, d.s);
             const x3::MvJob dj = job(l.md, d.g, g.ff_dense, d.ao, g.dim);
-            if (!x3::mv(&dj, 1, d.s)) {
+            if (!mv_either(&dj, 1, d.s)) {
                 err = "mv dense down (window)";
                 return false;
             }
@@ -3516,14 +3552,14 @@ struct Model::Impl {
             k::route(d.logit, l.bias, T, g.n_exp, g.k_exp, d.top, d.w, xs, d.turbo_d, turbo_rows(T));
         }
         const x3::MvJob sgu[2] = {job(l.sg, d.xn, g.dim, d.g, g.ff_shared), job(l.su, d.xn, g.dim, d.u, g.ff_shared)};
-        if (!x3::mv(sgu, 2, d.s)) {
+        if (!mv_either(sgu, 2, d.s)) {
             join(d);
             err = "mv shared gate/up (window)";
             return false;
         }
         k::swigluoai(d.g, d.u, (size_t) T * g.ff_shared, g.alpha, g.limit, d.g, nullptr, d.s);
         const x3::MvJob sdj = job(l.sd, d.g, g.ff_shared, d.sh, g.dim);
-        if (!x3::mv(&sdj, 1, d.s)) {
+        if (!mv_either(&sdj, 1, d.s)) {
             join(d);
             err = "mv shared down (window)";
             return false;
@@ -3568,6 +3604,7 @@ struct Model::Impl {
             a.n_embd = g.dim;
             a.n_ff = g.ff;
             a.limit = g.limit;
+            a.act = 1;
             return a;
         };
         if (l.hf) {   // host-free: the plan and its grouping made on the device (the host's values), nothing waited for
@@ -3580,7 +3617,7 @@ struct Model::Impl {
                 return false;
             }
             st.profiled += (long) T * g.k_exp;
-            if (!x3::win_experts(win_args(), d.s)) {
+            if (!win_experts_either(win_args(), d.s)) {
                 err = "win_experts";
                 return false;
             }
@@ -3695,7 +3732,7 @@ struct Model::Impl {
             a.wait_ptr = wait_word;
             a.wait_val = ++d.win_wait;
         }
-        if (!x3::win_experts(a, d.s)) {
+        if (!win_experts_either(a, d.s)) {
             if (with_cpu) *(volatile unsigned*) wait_word = d.win_wait;   // (never leave the device waiting)
             err = "win_experts";
             return false;
@@ -3913,7 +3950,7 @@ struct Model::Impl {
             k::select_blocks(d.bs, d.pos, 1, g.ix_heads, nblk, g.blk, g.topk, d.kept, xs);
         }
         const x3::MvJob qkv[3] = {job(l.q, d.xn, d.q), job(l.k, d.xn, d.k), job(l.v, d.xn, d.v)};
-        if (!x3::mv(qkv, 3, d.s)) {
+        if (!mv_either(qkv, 3, d.s)) {
             join(d, !l.hf);
             err = "mv q/k/v";
             return false;
@@ -3927,7 +3964,7 @@ struct Model::Impl {
                        d.att, d.s, l.kvq, l.kvh, attn_splits, d.attp);
         pmark(d, kPAttn);
         const x3::MvJob oj = job(l.o, d.att, d.ao);
-        if (!x3::mv(&oj, 1, d.s)) {
+        if (!mv_either(&oj, 1, d.s)) {
             err = "mv o";
             return false;
         }
@@ -3937,13 +3974,13 @@ struct Model::Impl {
         pmark(d, kPOut);
         if (!l.moe) {
             const x3::MvJob gu[2] = {job(l.mg, d.xn, d.g), job(l.mu, d.xn, d.u)};
-            if (!x3::mv(gu, 2, d.s)) {
+            if (!mv_either(gu, 2, d.s)) {
                 err = "mv dense gate/up";
                 return false;
             }
             k::swigluoai(d.g, d.u, (size_t) g.ff_dense, g.alpha, g.limit, d.g, nullptr, d.s);
             const x3::MvJob dj = job(l.md, d.g, d.ao);
-            if (!x3::mv(&dj, 1, d.s)) {
+            if (!mv_either(&dj, 1, d.s)) {
                 err = "mv dense down";
                 return false;
             }
@@ -3960,14 +3997,14 @@ struct Model::Impl {
         }
         // the shared expert into sh (while the router's answer comes back)
         const x3::MvJob sgu[2] = {job(l.sg, d.xn, d.g), job(l.su, d.xn, d.u)};
-        if (!x3::mv(sgu, 2, d.s)) {
+        if (!mv_either(sgu, 2, d.s)) {
             join(d, !l.hf);
             err = "mv shared gate/up";
             return false;
         }
         k::swigluoai(d.g, d.u, (size_t) g.ff_shared, g.alpha, g.limit, d.g, nullptr, d.s);
         const x3::MvJob sdj = job(l.sd, d.g, d.sh);
-        if (!x3::mv(&sdj, 1, d.s)) {
+        if (!mv_either(&sdj, 1, d.s)) {
             join(d, !l.hf);
             err = "mv shared down";
             return false;
@@ -3990,8 +4027,9 @@ struct Model::Impl {
             a.n_embd = g.dim;
             a.n_ff = g.ff;
             a.limit = g.limit;
-            x3::moe_gate_up(a, d.xn, nullptr, d.s);
-            x3::moe_down(a, nullptr, d.sh, d.out, d.s);
+            a.act = 1;
+            moe_gate_up_either(a, d.xn, nullptr, d.s);
+            moe_down_either(a, nullptr, d.sh, d.out, d.s);
             ablate(d, d.out, 1);
             k::add(d.h, d.out, (size_t) g.dim, d.s);
             pmark(d, kPExperts);
@@ -4108,8 +4146,9 @@ struct Model::Impl {
             ha.n_embd = g.dim;
             ha.n_ff = g.ff;
             ha.limit = g.limit;
-            x3::moe_gate_up(ha, c.xn, nullptr, c.s);
-            x3::moe_down(ha, nullptr, nullptr, c.out, c.s);
+            ha.act = 1;
+            moe_gate_up_either(ha, c.xn, nullptr, c.s);
+            moe_down_either(ha, nullptr, nullptr, c.out, c.s);
             CK(cudaMemcpyAsync(c.xh_h, c.out, (size_t) g.dim * 4, cudaMemcpyDeviceToHost, c.s));
             CK(cudaEventRecord(helper_event(c), c.s));
             CK(cudaSetDevice(d.id));
@@ -4124,7 +4163,8 @@ struct Model::Impl {
         a.n_embd = g.dim;
         a.n_ff = g.ff;
         a.limit = g.limit;
-        x3::moe_gate_up(a, d.xn, nullptr, d.s);
+        a.act = 1;
+        moe_gate_up_either(a, d.xn, nullptr, d.s);
         if (lane) {   // the CPU lane's part while the GPU runs the others' gate / up
             float* part = d.xh_h + g.dim;
             int flag = 0;
@@ -4152,7 +4192,7 @@ struct Model::Impl {
             a.cpu_part = d.cpu_d;
             a.cpu_flag = (const int*) (d.cpu_d + g.dim);
         }
-        x3::moe_down(a, nullptr, d.sh, d.out, d.s);
+        moe_down_either(a, nullptr, d.sh, d.out, d.s);
         ablate(d, d.out, 1);
         k::add(d.h, d.out, (size_t) g.dim, d.s);
         pmark(d, kPExperts);
@@ -4356,14 +4396,13 @@ struct Model::Impl {
             sa.n_embd = g.dim;
             sa.n_ff = g.ff;
             sa.limit = g.limit;
-            sa.hbounds = p.bounds.data();   // (before sm_80: the busy experts through the FP16 GEMM)
-            if (gguf) {   // (the rows also as FP16 - rms' xn16 - and the gate's sums of a layer whose gate and up differ
-                          //  in type in this pass's own y rows, which its down writes only after them)
-                sa.x16 = c.xn16;
+            sa.act = 1;
+            if (gguf) {   // (the gate's sums of a layer whose gate and up differ in type in this pass's own y rows,
+                          //  which its down writes only after them)
                 sa.graw = c.y + (size_t) p.row0 * g.dim;
             }
-            x3::set_gate_up(sa, c.xn, g.dim, c.rowidx + p.row0, c.h16, g.ff, c.s);
-            x3::set_down(sa, c.h16, g.ff, c.y + (size_t) p.row0 * g.dim, g.dim, c.s);
+            set_gate_up_either(sa, c.xn, g.dim, c.rowidx + p.row0, c.h16, g.ff, c.s, gguf ? c.xn16 : nullptr);
+            set_down_either(sa, c.h16, g.ff, c.y + (size_t) p.row0 * g.dim, g.dim, c.s);
             if (&c != &d) CK(cudaSetDevice(d.id));
             if (ov) {   // (stream order keeps the bounds and h16 of the next pass after this one; the host keeps p.bounds
                         //  until the end - a staged pass's half is free once its event is passed)
@@ -4396,18 +4435,18 @@ struct Model::Impl {
         // add - the same sum of the product and h (projected first: ablate)
         const auto gemm_acc = [&](const x3::Mat& m, const uint16_t* x16, int ldx) {
             if ((gguf && gg::gemm_backend() == 1) || abl_any(d, T)) {
-                x3::gemm_rows(m, x16, ldx, T, d.ao, g.dim, 0.0f, d.s);
+                gemm_rows_either(m, x16, ldx, T, d.ao, g.dim, 0.0f, d.s);
                 ablate(d, d.ao, T);
                 k::add(d.h, d.ao, (size_t) T * g.dim, d.s);
             } else {
-                x3::gemm_rows(m, x16, ldx, T, d.h, g.dim, 1.0f, d.s);
+                gemm_rows_either(m, x16, ldx, T, d.h, g.dim, 1.0f, d.s);
             }
         };
         // attention
         k::rms(d.h, l.in1, T, g.dim, g.eps, d.xn, d.xn16, d.s);
-        x3::gemm_rows(l.q, d.xn16, g.dim, T, d.q, g.n_head * g.hd, 0.0f, d.s);
-        x3::gemm_rows(l.k, d.xn16, g.dim, T, d.k, g.n_kv * g.hd, 0.0f, d.s);
-        x3::gemm_rows(l.v, d.xn16, g.dim, T, d.v, g.n_kv * g.hd, 0.0f, d.s);
+        gemm_rows_either(l.q, d.xn16, g.dim, T, d.q, g.n_head * g.hd, 0.0f, d.s);
+        gemm_rows_either(l.k, d.xn16, g.dim, T, d.k, g.n_kv * g.hd, 0.0f, d.s);
+        gemm_rows_either(l.v, d.xn16, g.dim, T, d.v, g.n_kv * g.hd, 0.0f, d.s);
         k::qk_norm_rope(d.q, d.k, d.v, l.qn1, l.kn1, d.pos, T, g.n_head, g.n_kv, g.hd, g.n_rot, inv_dev[(size_t) di],
                         g.eps, l.kc, l.vc, d.s, 0, l.kvq, l.kvh);
         pmark(d, kPAttnIn);
@@ -4478,8 +4517,8 @@ struct Model::Impl {
         k::rms(d.h, l.post1, T, g.dim, g.eps, d.xn, d.xn16, d.s);
         pmark(d, kPOut);
         if (!l.moe) {
-            x3::gemm_rows(l.mg, d.xn16, g.dim, T, d.g, g.ff_dense, 0.0f, d.s);
-            x3::gemm_rows(l.mu, d.xn16, g.dim, T, d.u, g.ff_dense, 0.0f, d.s);
+            gemm_rows_either(l.mg, d.xn16, g.dim, T, d.g, g.ff_dense, 0.0f, d.s);
+            gemm_rows_either(l.mu, d.xn16, g.dim, T, d.u, g.ff_dense, 0.0f, d.s);
             k::swigluoai(d.g, d.u, (size_t) T * g.ff_dense, g.alpha, g.limit, nullptr, d.h16, d.s);
             gemm_acc(l.md, d.h16, g.ff_dense);   // h += mlp
             pmark(d, kPDense);
@@ -4490,10 +4529,10 @@ struct Model::Impl {
         k::route(d.logit, l.bias, T, g.n_exp, g.k_exp, d.top, d.w, d.s);
         pmark(d, kPRouter);
         // the shared expert into sh
-        x3::gemm_rows(l.sg, d.xn16, g.dim, T, d.g, g.ff_shared, 0.0f, d.s);
-        x3::gemm_rows(l.su, d.xn16, g.dim, T, d.u, g.ff_shared, 0.0f, d.s);
+        gemm_rows_either(l.sg, d.xn16, g.dim, T, d.g, g.ff_shared, 0.0f, d.s);
+        gemm_rows_either(l.su, d.xn16, g.dim, T, d.u, g.ff_shared, 0.0f, d.s);
         k::swigluoai(d.g, d.u, (size_t) T * g.ff_shared, g.alpha, g.limit, nullptr, d.h16, d.s);
-        x3::gemm_rows(l.sd, d.h16, g.ff_shared, T, d.sh, g.dim, 0.0f, d.s);
+        gemm_rows_either(l.sd, d.h16, g.ff_shared, T, d.sh, g.dim, 0.0f, d.s);
         pmark(d, kPRoute);
         CK(cudaMemcpyAsync(d.top_h, d.top, (size_t) T * g.k_exp * 4, cudaMemcpyDeviceToHost, d.s));
         CK(cudaStreamSynchronize(d.s));
@@ -4789,7 +4828,7 @@ struct Model::Impl {
         if (RL > 0) {   // (the last GPU's group: the head's GEMV, as a token's)
             CK(cudaSetDevice(hd.id));
             k::rms(hd.h, norm1, RL, g.dim, g.eps, hd.xn, hd.xn16, hd.s);
-            const int cols = std::max(1, x3::mv_cols(head));
+            const int cols = head.fmt == gg::kFmtGG ? x3::kMaxMvCols : std::max(1, x3::mv_cols(head));
             for (int c0 = 0; c0 < RL; c0 += cols) {
                 x3::MvJob j;
                 j.m = &head;
@@ -4798,7 +4837,7 @@ struct Model::Impl {
                 j.ncol = std::min(cols, RL - c0);
                 j.xf_cs = (size_t) g.dim;
                 j.y_cs = (size_t) g.vocab;
-                if (!x3::mv(&j, 1, hd.s)) {
+                if (!mv_either(&j, 1, hd.s)) {
                     err = "mv head";
                     return false;
                 }
@@ -4809,7 +4848,7 @@ struct Model::Impl {
             CK(cudaSetDevice(d.id));
             CK(cudaStreamSynchronize(d.s));
         }
-        if (const int e = x3::launch_errors()) {
+        if (const int e = launch_errors_either()) {
             err = "EXL3 launch errors: " + std::to_string(e);
             return false;
         }
@@ -4915,7 +4954,7 @@ struct Model::Impl {
                 }
                 if (o.verbose) {
                     CK(cudaStreamSynchronize(D[(size_t) dv].s));
-                    const int e = x3::launch_errors();
+                    const int e = launch_errors_either();
                     if (e) {
                         err = "EXL3 launch errors: " + std::to_string(e);
                         return false;
@@ -4932,7 +4971,7 @@ struct Model::Impl {
             const float* last = hd.h + (size_t) (T - want) * g.dim;
             k::rms(last, norm1, want, g.dim, g.eps, hd.xn, hd.xn16, hd.s);
             if (fast_head) {
-                const int cols = std::max(1, x3::mv_cols(head));   // (the split partials' scratch: ~5 rows a pass)
+                const int cols = head.fmt == gg::kFmtGG ? x3::kMaxMvCols : std::max(1, x3::mv_cols(head));   // (the split partials' scratch: ~5 rows a pass)
                 for (int c0 = 0; c0 < want; c0 += cols) {
                     x3::MvJob j;
                     j.m = &head;
@@ -4941,7 +4980,7 @@ struct Model::Impl {
                     j.ncol = std::min(cols, want - c0);
                     j.xf_cs = (size_t) g.dim;
                     j.y_cs = (size_t) g.vocab;
-                    if (!x3::mv(&j, 1, hd.s)) {
+                    if (!mv_either(&j, 1, hd.s)) {
                         err = "mv head";
                         return false;
                     }
@@ -4970,7 +5009,7 @@ struct Model::Impl {
             // the head's output kHeadRows rows at a time
             for (int r0 = 0; r0 < want; r0 += kHeadRows) {
                 const int nr = std::min<int>(kHeadRows, want - r0);
-                x3::gemm_rows(head, hd.xn16 + (size_t) r0 * g.dim, g.dim, nr, hd.lg, g.vocab, 0.0f, hd.s);
+                gemm_rows_either(head, hd.xn16 + (size_t) r0 * g.dim, g.dim, nr, hd.lg, g.vocab, 0.0f, hd.s);
                 CK(cudaMemcpyAsync(logits_dev ? logits + (size_t) r0 * g.vocab : (void*) hd.lg_h, hd.lg,
                                    (size_t) nr * g.vocab * 4, kind, hd.s));
                 if (!logits_dev) {
@@ -4984,7 +5023,7 @@ struct Model::Impl {
             CK(cudaSetDevice(d.id));
             CK(cudaStreamSynchronize(d.s));
         }
-        const int e = x3::launch_errors();
+        const int e = launch_errors_either();
         if (e) {
             err = "EXL3 launch errors: " + std::to_string(e);
             return false;

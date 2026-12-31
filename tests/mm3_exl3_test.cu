@@ -1,6 +1,6 @@
-// tests/mm3_exl3_test.cu - maya-mm3's EXL3 device kernels (src/mm3/mm3_exl3.cu: MiniMax-M3.1's swigluoai in the
-// routed experts; before sm_80 the tiles on Volta / Turing's tensor cores and the prompt path's busy matrices through
-// cuBLAS' FP16 GEMMs) against the scalar CPU reference - tests/exl3_test.cu's cases and tolerances for the shared
+// tests/mm3_exl3_test.cu - maya-mm3's EXL3 device kernels (the shared src/kernels/cuda/exl3.cu: MiniMax-M3.1's
+// swigluoai in the routed experts; before sm_80 the tiles on Volta / Turing's tensor cores) against the scalar CPU
+// reference - tests/exl3_test.cu's cases and tolerances for the shared
 // kernels, the same API (no model needed: any trellis bit pattern is a valid encoding, so the matrices are random
 // words).  Covers K 1..8 and the three codebooks, the input
 // split (k > 4096 and the occupancy split), column views, q8_1 input, the routed experts with a skipped plan entry,
@@ -12,7 +12,7 @@
 //   exl3_test --expect <dir>      a model's matrices against exllamav3's decode of them (the tool's --model files)
 #include "saguaro/kernels/cpu/exl3_cpu.hpp"
 #include "saguaro/kernels/cpu/exl3_ref.hpp"
-#include "mm3_exl3.hpp"
+#include "saguaro/kernels/exl3.hpp"
 #include "saguaro/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-namespace ex = maya::mm3::exl3;
+namespace ex = maya::kernels::exl3;
 namespace cpu = maya::kernels::cpu;
 using maya::kernels::f16_from_f32;
 using maya::kernels::f32_from_f16;
@@ -304,6 +304,7 @@ void test_moe(int k2, int cb, int kd = 0) {
     a.n_embd = E;
     a.n_ff = F;
     a.limit = limit;
+    a.act = 1;
     for (int rep = 0; rep < 2; ++rep) {
         ex::moe_gate_up(a, d_x, nullptr, 0);
         ex::moe_down(a, nullptr, d_sh, d_out, 0);
@@ -488,7 +489,7 @@ void test_gemm_rows(int k, int n, int k2, int cb, int rows) {   // (every GPU: b
 }
 
 // the prompt path's expert set: 3 experts (rows 37, 0, 70) through set_gate_up and set_down against the reference
-void test_set(int k2, int cb, int kd = 0, bool host_bounds = false) {
+void test_set(int k2, int cb, int kd = 0) {
     if (kd <= 0) kd = k2;   // (every GPU: before sm_80 the portable kernels)
     const int E = 512, F = 256, T = 64;
     const float limit = 1.5f;
@@ -545,7 +546,7 @@ void test_set(int k2, int cb, int kd = 0, bool host_bounds = false) {
     sa.n_embd = E;
     sa.n_ff = F;
     sa.limit = limit;
-    if (host_bounds) sa.hbounds = bounds.data();   // (before sm_80 with blas_enable: expert 2's 70 rows the FP16 GEMM's)
+    sa.act = 1;
     ex::set_gate_up(sa, d_x, E, d_rows, d_h, F, 0);
     ex::set_down(sa, d_h, F, d_out, E, 0);
     CK(cudaDeviceSynchronize());
@@ -568,8 +569,7 @@ void test_set(int k2, int cb, int kd = 0, bool host_bounds = false) {
                          ref.data() + (size_t) r * E);
         }
     }
-    close(("set K" + kname3(k2, kd) + " cb" + std::to_string(cb) + " (3 experts, 107 rows)" +
-           (host_bounds ? " busy: FP16 GEMM" : "")).c_str(),
+    close(("set K" + kname3(k2, kd) + " cb" + std::to_string(cb) + " (3 experts, 107 rows)").c_str(),
           host_copy(d_out, ref.size()), ref, 3e-3);
 }
 
@@ -652,6 +652,7 @@ void test_mixed(int cb) {
         ma.n_embd = E;
         ma.n_ff = F;
         ma.limit = limit;
+        ma.act = 1;
         ex::moe_gate_up(ma, d_x, nullptr, 0);
         ex::moe_down(ma, nullptr, nullptr, d_out, 0);
         CK(cudaDeviceSynchronize());
@@ -689,6 +690,7 @@ void test_mixed(int cb) {
         sa.n_embd = E;
         sa.n_ff = F;
         sa.limit = limit;
+        sa.act = 1;
         ex::set_gate_up(sa, d_x, E, d_rows, d_h, F, 0);
         ex::set_down(sa, d_h, F, d_out, E, 0);
         CK(cudaDeviceSynchronize());
@@ -875,6 +877,7 @@ void test_win(int k2, int cb, int T, int kd = 0, bool mixed = false) {
         a.n_embd = E;
         a.n_ff = F;
         a.limit = limit;
+        a.act = 1;
         ex::moe_gate_up(a, d_x + (size_t) t * E, nullptr, 0);
         ex::moe_down(a, nullptr, d_sh + (size_t) t * E, d_o1 + (size_t) t * E, 0);
     }
@@ -901,6 +904,7 @@ void test_win(int k2, int cb, int T, int kd = 0, bool mixed = false) {
     w.n_embd = E;
     w.n_ff = F;
     w.limit = limit;
+    w.act = 1;
     if (!ex::win_experts(w, 0)) ++g_fail;
     CK(cudaDeviceSynchronize());
     const std::vector<float> a = host_copy(d_o1, (size_t) T * E), b = host_copy(d_on, (size_t) T * E);
@@ -1674,6 +1678,7 @@ void bench_mm3() {
     ma.n_embd = E;
     ma.n_ff = F;
     ma.limit = 7.0f;
+    ma.act = 1;
     const float ms_moe = time_ms([&] {
         ex::moe_gate_up(ma, d_x, nullptr, 0);
         ex::moe_down(ma, nullptr, nullptr, d_y, 0);
@@ -1702,12 +1707,12 @@ void bench_mm3() {
     sa.lay = lay;
     sa.n_exp = nE;
     sa.bounds = d_bounds;
-    sa.hbounds = bounds.data();
     sa.row0 = 0;
     sa.max_rows = 224;
     sa.n_embd = E;
     sa.n_ff = F;
     sa.limit = 7.0f;
+    sa.act = 1;
     const float ms_set = time_ms([&] {
         ex::set_gate_up(sa, d_xs, E, d_rows, d_h, F, 0);
         ex::set_down(sa, d_h, F, d_out, E, 0);
@@ -1787,6 +1792,7 @@ void bench_moe() {
         ma.n_embd = E;
         ma.n_ff = F;
         ma.limit = 10.0f;
+        ma.act = 1;
         const bool uniform = ks == k1;
         float one = -1;
         if (uniform) {   // (all K 1: also through the one-layout kernels, every expert at its own address)
@@ -1819,7 +1825,6 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench-mm3") {
-            ex::blas_enable(0, 160);
             bench_mm3();
             std::printf("mm3_exl3_test: %d launch errors\n", ex::launch_errors());
             return ex::launch_errors() ? 1 : 0;
@@ -1915,28 +1920,10 @@ int main(int argc, char** argv) {
     test_cpu_exact(592, 256, 5);
     // a half-integer K with another codebook is no bitrate exllamav3 writes: refused, nothing launched
     test_refuse_half_non_mul1();
-    // the prompt path's FP16 GEMMs (before sm_80: cuBLAS over the decoded weights for rows >= 64, its scratch on stream
-    // 0; sm_80 and later: the tensor-core tiles as above), and the busy experts of a set
-#if !defined(MAYA_USE_HIP)
-    if (!ex::blas_enable(0, 8)) {   // (8 MB: the dense cases below take column pieces)
-        std::printf("  %-44s FAIL\n", "blas_enable");
-        ++g_fail;
-    }
-#else
-    // (AMD: no cuBLAS-style FP16 GEMM path - the prompt path's HIP kernels take every row, as the shared exl3.cu's;
-    //  blas_enable says so and the engine never asks, blas_wanted() being false)
-    if (ex::blas_enable(0, 8) || ex::blas_wanted()) {
-        std::printf("  %-44s FAIL\n", "blas_enable (none on HIP)");
-        ++g_fail;
-    }
-#endif
-    std::printf("  (FP16 GEMM path %s on this GPU)\n", ex::blas_wanted() ? "used" : "not used");
     for (int k2 : {4, 7, 8}) test_gemm_rows(512, 384, k2, 2, 200);
     test_gemm_rows(6144, 1024, 7, 2, 130);    // (MiniMax's widths)
     test_gemm_rows(8192, 1024, 7, 2, 70);     // (o_proj's inputs)
     test_gemm_rows(1024, 128, 8, 0, 64);
-    for (int k2 : {4, 7}) test_set(k2, 2, 0, true);
-    test_set(7, 2, 10, true);
     std::printf("mm3_exl3_test: %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail,
                 ex::launch_errors());
     return g_fail || ex::launch_errors() ? 1 : 0;

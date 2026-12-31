@@ -156,7 +156,7 @@ class HipCompat(unittest.TestCase):
 
     def test_dangling_header_variable_decl_suppresses(self):
         # a header's variable / member declaration IS the same name for the same thing wherever it is
-        # declared, so it suppresses the .cu's CUDA-only candidate (the exl3 / mm3_exl3 SetArgs case)
+        # declared, so it suppresses the .cu's CUDA-only candidate (the exl3 SetArgs case)
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             (root / "include").mkdir()

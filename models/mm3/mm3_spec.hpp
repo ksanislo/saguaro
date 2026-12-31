@@ -317,7 +317,7 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
             d.work_bytes += ::mm3::draft_plan_bytes(sh.pk, T, true) + ::mm3::draft_taps_bytes(sh.pk, T);
         d.read_bytes = gather_bytes(g, gather_blocks(cfg, ctx, g.blk), ctx);
         d.work_bytes += d.read_bytes;
-        d.scratch_bytes = sh.gguf ? ::mm3::gg::scratch_bytes() : (160ull << 20);   // (EXL3: x3::blas_enable's 160 MB)
+        d.scratch_bytes = sh.gguf ? ::mm3::gg::scratch_bytes() : (160ull << 20);   // (EXL3: conservative headroom; the shared exl3's prepare() takes its own per-stream scratch)
         d.slack_bytes = (big + 40 + (uint64_t) moe) * kPage;   // (big matrices, ~40 buffers, each layer's expert region)
         d.host_bytes = 4 * blob + (uint64_t) T * g.dim * 4 + (last ? 32ull * g.vocab * 4 : 0) + (16ull << 20);
         if (moe) {
