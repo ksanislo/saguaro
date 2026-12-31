@@ -418,6 +418,14 @@ you and a low, capped key for agents:
  {"key": "k-for-agents", "priority": "low", "max_priority": "low", "name": "agents"}]
 ```
 
+**A key's own rights** (PLAN-serve-key-rights-145). The same object may carry a `"manage"` right - what the key
+may do on the server's model-management and settings routes: `"none"` (chat and reads only - no load, unload,
+switch, settings, download or delete, by any route), `"load"` (load, unload and switch too), `"all"` (everything:
+download, delete and settings included). The field is optional: an entry without it keeps today's rights and draws
+one startup warning naming the entry (by its `name` or its place in the list, never the key), and a bad value is a
+clear startup error that names the entry the same way. A route the right does not cover is refused 403
+`permission_error` naming what is missing, with one log line carrying the key's `name` or its hash - never the key.
+
 **A conversation's own priority** (the Monitor's and the chat's control). `POST /api/conversations/<id>/priority`
 with `{"priority": "high" | "normal" | "low"}` - the same three names, and anything else the same 400 that names
 them; an API key when the server has one, a 404 for an id the Monitor does not show - sets the queue level of
@@ -2521,7 +2529,7 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_QFN_PREFETCH` | off (opt-in) | X2: decode copies the next layers' likely experts over the idle link into the Foresight ring while ONE conversation decodes (exact on and off); `SAGUARO_QFN_PF_RING` slots a layer (2), `SAGUARO_QFN_PF_AHEAD` layers deep (1), `SAGUARO_QFN_PF_LANE=0` guesses from the router's picks and the profile heat instead of the CPU lane's plan on one card |
 | `SAGUARO_PREFILL_HELP_MULTI` | off (opt-in) | X4: on a layer split the idle neighbour card streams and computes a share of a multi-chunk read's experts (its own, batched or queued reads); one INFO line names whether it runs and why not |
 | `SAGUARO_YARN_ELASTIC` | on for a YaRN config since PA9 (`0`: off) | with `--rope-scaling yarn`, the native rope and indexer kernels and INT8/K8V4/FP16 K without a rotation: a conversation runs plain RoPE until a request of it passes `--yarn-orig-ctx` tokens (`SAGUARO_YARN_ELASTIC_THR` overrides), then reads the YaRN table - short chats never feel the extension, so their tokens differ from the always-YaRN run's by design. The setup wrote `=1` on every config; since PA9 the engine itself defaults it for a YaRN config (a none/linear rope run is not told about it unless `=1` asks) |
-| `SAGUARO_API_KEY` | unset (no key; a warning on a network-reachable server) | the keys the server accepts, several comma-separated; the config's `"api_key"` is the same (only the config can give a key a priority - see *A key's own priority* above) |
+| `SAGUARO_API_KEY` | unset (no key; a warning on a network-reachable server) | the keys the server accepts, several comma-separated; the config's `"api_key"` is the same (only the config can give a key a priority or a `"manage"` right - see *A key's own priority* and *A key's own rights* above) |
 | `SAGUARO_ALLOW` | unset (every client `--host` reaches) | the client networks the server answers (CIDR or addresses, comma-separated); the config's `"allow"` and `--allow` say the same. Loopback is always let in |
 | `SAGUARO_ENGINE_READY_S` | 900 | how long an engine start may take before the server ends it (the next request tries again); 0 waits for ever, as before. The config's `"engine_ready_s"` sets the same |
 | `SAGUARO_VISION_READY_S` / `SAGUARO_VISION_ENCODE_S` | 300 | the picture encoder's start wait and its wait for one picture, same rule |
@@ -2735,7 +2743,7 @@ the engine's one start line names the choice and its figures. The same tokens ei
 | `"tokenizer"` | the pack's tokenizer | the folder with the `tokenizer.json` the server encodes prompts with |
 | `"host"` | 127.0.0.1 | the address to listen on |
 | `"port"` | 8080 | the port to listen on; `--port` wins over it. Settings > Network saves a new port here, and it applies at once when the server was started by `saguaro.py` (`SAGUARO_RESTART_ON_UPDATE` above), else at the next start |
-| `"api_key"` | unset: no key | the keys the server accepts (comma-separated or a list); empty but present warns. A list entry may also be an object `{"key": "...", "priority": "low", "max_priority": "low", "max_rank": 2, "name": "agents"}` giving that key's requests a default level, a priority ceiling, a rank ceiling (see *Request rank* above) and a label - see *A key's own priority* above |
+| `"api_key"` | unset: no key | the keys the server accepts (comma-separated or a list); empty but present warns. A list entry may also be an object `{"key": "...", "priority": "low", "max_priority": "low", "max_rank": 2, "manage": "load", "name": "agents"}` giving that key's requests a default level, a priority ceiling, a rank ceiling (see *Request rank* above), a `"manage"` right on the management routes (see *A key's own rights* above) and a label - see *A key's own priority* above |
 | `"cors_origins"` | unset | origins allowed CORS on `/v1/*` (a wildcard is said as a warning without an API key) |
 | `"allow"` | unset: every client | the client networks the server answers, e.g. `"192.168.40.0/22"` (a list, or comma-separated; a bare address is one host). Others are closed before a byte is read and logged once; this PC (loopback) is always let in. Behind a proxy on the same PC (llama-swap) every client is loopback - filter there instead. Also `--allow` / `SAGUARO_ALLOW`; `./saguaro.sh --setup --allow 192.168.40.0/22` (or a start with `--allow`) writes it here and a setup again keeps it (`--allow ''`: every client). Settings > Network shows and saves it: a change is validated the same way and new connections follow it at once, no restart |
 | `"priority_idle_s"` | unset: 5 | the low-priority idle grace, seconds: the same as `SAGUARO_PRIORITY_IDLE_S` (see Request priority above; `0` = no grace). Settings > Network shows and saves it; it applies at once, and the environment variable or this config's `"env"` entry keep the lead at the next start |
