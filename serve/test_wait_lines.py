@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import socket
 import string
 import sys
 import threading
@@ -191,6 +192,64 @@ class WaitLines(unittest.TestCase):
         text = "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "")
                        for l in lines if l.startswith("data: ") and l[6:] != "[DONE]")
         self.assertEqual(text, LONG)                      # paused, continued, nothing lost or repeated
+
+    def test_wait_event_s_still_pads_a_waiting_stream(self):
+        # (wait-lines-145 step 4): SAGUARO_WAIT_EVENT_S (0.3 in setUp) still pads a stream that waits -
+        # R122's empty event after the beat - and still only for a request that waited: the plain stream's
+        # chunks all carry a delta, the queued stream's waits carry empty ones.
+        body = lambda: {"stream": True, "messages": [{"role": "user", "content": "wait one"}]}
+        empties = lambda ls: sum(1 for l in ls if l.startswith("data: ") and l[6:] != "[DONE]"
+                                 and json.loads(l[6:])["choices"][0] == {"index": 0, "delta": {},
+                                                                         "finish_reason": None})
+        plain = self.stream("/v1/chat/completions", body())
+        self.assertEqual(empties(plain), 0)
+        lines = self.blocked(lambda: self.stream("/v1/chat/completions", body()))
+        self.assertGreaterEqual(empties(lines), 1)        # the wait ran ~1.5 s: several 0.3 s pads fit
+
+    def test_wait_space_s_still_pads_a_waiting_non_stream(self):
+        # (wait-lines-145 step 4): SAGUARO_WAIT_SPACE_S (0.3 in setUp) still starts a waiting non-streaming
+        # request's padding - the 200 and headers go out, a space every SAGUARO_WAIT_EVENT_S until the JSON -
+        # and a request that never waits still answers whole: the JSON, no spaces, as before R122.
+        body = {"stream": False, "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [{"role": "user", "content": "wait one"}]}
+        plain = self.post("/v1/chat/completions", body)
+        self.assertEqual(plain[0], 200)
+        self.assertFalse(plain[1].startswith(b" "))      # never waited: the JSON whole, no spaces
+        json.loads(plain[1])
+        status, out = self.blocked(lambda: self.post("/v1/chat/completions", body))
+        self.assertEqual(status, 200)
+        self.assertTrue(out.startswith(b" "),            # waited past SAGUARO_WAIT_SPACE_S: spaces first ...
+                        "the wait's spaces came before the JSON")
+        self.assertEqual(json.loads(out)["choices"][0]["message"]["content"], self.WAIT)   # ... and the answer
+
+    def test_a_client_that_leaves_leaves_the_line_at_once(self):
+        # (wait-lines-145 step 4): a client that closes its connection while its request waits in the FIFO is
+        # noticed (the watch's 0.5 s poll, or the next write's broken pipe) and the request gives its place
+        # back at once - the line is empty while the engine is still the blocker's: it left the line, it did
+        # not stay in it for its turn.
+        a = threading.Thread(target=self.post,
+                             args=("/v1/chat/completions", {"stream": False,
+                                                             "messages": [{"role": "user", "content": "block one"}]}))
+        a.start()
+        wait_while(lambda: not self.svc.current_requests, "the blocker to register")
+        time.sleep(0.1)
+        s = socket.create_connection(("127.0.0.1", self.httpd.server_address[1]), timeout=30)
+        body = json.dumps({"stream": True, "messages": [{"role": "user", "content": "wait one"}]}).encode()
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  b"Content-Type: application/json\r\nContent-Length: " + str(len(body)).encode() +
+                  b"\r\n\r\n" + body)
+        f = s.makefile("rb")
+        saw = False
+        for raw in f:
+            if raw.startswith(b": saguaro waiting"):
+                saw = True
+                break
+        f.close()
+        s.close()
+        self.assertTrue(saw, "the stream was in the line: its first waiting line came")
+        wait_while(lambda: bool(self.svc.waiting), "the line to lose the left request", timeout=10)
+        self.assertTrue(self.svc.current_requests)       # the engine is still the blocker's: it left at once
+        a.join(60)
 
 
 if __name__ == "__main__":
