@@ -5923,6 +5923,10 @@ class Service:
         state, target, err = self.capacity_state()
         eng = self.engine
         alive = not hasattr(eng, "alive") or eng.alive()
+        if alive:
+            s = getattr(eng, "load_s", None)      # (the engine's own figure for its last load: the model's load_s)
+            if isinstance(s, (int, float)) and not isinstance(s, bool) and s > 0:
+                self._speed_facts()["load_s"] = s
         out = {"format": capacity.FORMAT, "version": SAGUARO_VERSION, "started_at": int(self.started_at),
                "state": state}
         if alive or state in ("loading", "switching"):
@@ -5933,12 +5937,18 @@ class Service:
         if target:
             out["target"] = target
         if state in ("loading", "switching"):
-            # (the load in flight: since it started.  eta_s comes from this machine's earlier loads - the speed
-            #  facts record them per model; share only where the engine reports it, which here it does not.)
+            # (the load in flight: since it started.  eta_s from this machine's earlier loads of this model -
+            #  the speed facts record them; share only where the engine reports it, which here it does not.)
             since = ((getattr(self, "model_restart", None) or {}).get("started") if state == "switching"
                      else (self.reload.get("started") if isinstance(self.reload, dict) else None))
             if since:
                 out["load"] = {"since": int(since)}
+                f = self.speed_facts.get(target or self.model)   # (eta_s from this machine's earlier loads of the
+                prev = (f or {}).get("load_s")                   #  model that is coming; none yet: left out)
+                if prev:
+                    eta = prev - (now - since)
+                    if eta > 0:
+                        out["load"]["eta_s"] = round(eta, 1)
         if err:
             out["error"] = err                          # (the last failure, kept until the next good load clears it)
         if self._card_blocked and state != "ready":
@@ -5987,6 +5997,17 @@ class Service:
             # (the idle unload's countdown: null = stays loaded; left out while nothing is loaded)
             exp = self.expires_at()
             out["unloads_in_s"] = None if exp is None else int(max(0, exp - now))
+        f = self.speed_facts.get(self.model)
+        if f:
+            rt = capacity.median(f["read"])                    # (the loaded model's measured figures, from real
+            if rt:                                             #  work only: the contract leaves them out when
+                out["read_tps"] = round(rt, 1)                 #  nothing measured them yet)
+            wt = capacity.median(f["write"])
+            if wt:
+                out["write_tps"] = round(wt, 1)
+            bpt = capacity.median(f["bpt"])
+            if bpt:
+                out["bytes_per_token"] = round(bpt, 1)
         out["abilities"] = capacity.abilities_of(self.template, images=self.reads_images,
                                                  video=isinstance(self.vision, Vision))
         out["priority_range"] = [0, 9]                     # (the rank counts for running answers: they step aside)
@@ -6026,6 +6047,43 @@ class Service:
                 self._card_blocked = {"reason": CARD_IN_USE, "since": time.time()}
         except Exception:   # noqa: BLE001 - a reading that fails says nothing, never a block
             pass
+
+    def _speed_facts(self, model=None) -> dict:
+        """The model's measured figures (PLAN-serve-capacity-145 step 4) - {"load_s", "write", "read", "bpt"}:
+        bounded deques the done block fills and the loads fill, created on first use.  The router's numbers -
+        nothing in Saguaro uses them; in memory only, a restart starts them over (only when known)."""
+        model = model or self.model
+        f = self.speed_facts.get(model)
+        if f is None:
+            f = self.speed_facts[model] = {"load_s": None,
+                                           "write": collections.deque(maxlen=20),
+                                           "read": collections.deque(maxlen=20),
+                                           "bpt": collections.deque(maxlen=50)}
+        return f
+
+    def _note_speeds(self, stat, prompt_n, n, read_n, eng_read, sampling, last) -> None:
+        """PLAN-serve-capacity-145 step 4: this request's figures into the loaded model's speed facts.
+        write_tps: an answer of 200+ tokens that ran ALONE (no other chat decoding beside it, no read beside it),
+        from the engine's own decode clock of the request; read_tps: a real prompt read of 4,096+ tokens,
+        likewise alone, from the engine's own read figure or the server's own span of it; bytes_per_token: the
+        request as sent (prepare's _wire_bytes, pictures not counted) over its prompt tokens - prompts of 1,000+
+        tokens.  A figure the request does not give: nothing recorded (the contract: only when known)."""
+        if not (isinstance(prompt_n, int) and isinstance(n, int)):
+            return
+        alone = not stat.read_shared and stat.shared_max <= 1
+        f = self._speed_facts()
+        dm = (last or {}).get("decode_ms")
+        if n >= 200 and alone and isinstance(dm, (int, float)) and not isinstance(dm, bool) and dm > 0:
+            f["write"].append(n / (dm / 1000.0))
+        rn = read_n if isinstance(read_n, int) else 0
+        if rn >= 4096 and alone:
+            if eng_read and isinstance(eng_read[1], (int, float)) and eng_read[1] > 0:
+                f["read"].append(rn / (eng_read[1] / 1000.0))     # (the engine's own: new tokens over its read's time)
+            elif stat.read_t0 and stat.first_token and stat.first_token > stat.read_t0:
+                f["read"].append(rn / (stat.first_token - stat.read_t0))
+        wb = (sampling or {}).get("_wire_bytes")
+        if prompt_n >= 1000 and isinstance(wb, (int, float)) and not isinstance(wb, bool) and wb > 0:
+            f["bpt"].append(wb / prompt_n)
 
     def delete_leftover(self, path) -> dict:
         """The Models page's files no model uses: one deleted (models.delete_leftover)."""
@@ -7294,6 +7352,10 @@ class Service:
         # the reply's opening: the tokens the generation prompt (and a thinking-off close or a forced call) adds
         # (not DeepSeek: maya-ds4 has no gt= key, so its prompts skip this second render)
         given["_gen_tail"] = 0
+        if len(ids) >= 1000:
+            # (PLAN-serve-capacity-145 step 4: bytes_per_token's numerator - the request's messages and tools as
+            #  sent, pictures not counted.  Only prompts of 1,000+ tokens count, so small prompts pay nothing.)
+            given["_wire_bytes"] = capacity.wire_prompt_bytes(asked, tools)
         try:
             if not getattr(self.template, "deepseek", False):
                 bare = self.render_ids(messages, tools, {**kwargs, "add_generation_prompt": False}, "")
@@ -9046,6 +9108,9 @@ class Service:
                         "turbo": dict(stat.turbo) if stat.turbo else None,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
+                    self._note_speeds(stat, len(ids), n, read_n, eng_read, sampling, last)
+                    # (PLAN-serve-capacity-145 step 4: this request's figures into the model's speed facts -
+                    #  the router's numbers; a figure the request does not give records nothing)
                     self._turn_record(stat, ids, n, finish, turn_err, last, read_n, eng_read, time.time())
                     t = self.totals
                     # (PLAN-f8: no peak is recorded here - the peaks are the highest per-second samples seen,
@@ -9302,6 +9367,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                                              guard=svc._loop_guard_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
+        sampling["_wire_bytes"] = kw.get("_wire_bytes")       # (PLAN-serve-capacity-145 step 4: bytes_per_token)
         if kw.get("_gen_tail"):                            # (PLAN-port-conv-reuse: every round re-renders - the
             sampling["_gen_tail"] = kw["_gen_tail"]        #  reply's opening and the turn's messages are this
         if kw.get("_turn") is not None:                    #  round's, not the first one's: the engine must
@@ -10498,7 +10564,8 @@ def make_handler(svc: Service):
                                                  guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
-            oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
+            oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
+                    "_wire_bytes": kw.get("_wire_bytes")}      # (step 4: bytes_per_token's numerator)
             if kw.get("_gen_tail"):
                 oreq = {**oreq, "_gen_tail": kw["_gen_tail"]}
             if kw.get("_img_keys"):                         # (the pictures' keys, as in run_with_mcp)
@@ -11009,7 +11076,8 @@ def make_handler(svc: Service):
                             svc.model_listing(), loaded_aliases=svc.aliases, advise=svc.advise,
                             loaded_advised=(cap.get("context") or {}).get("advised"),
                             engine_alive=loaded,
-                            error=cap.get("error") if cap.get("state") == "failed" else None)
+                            error=cap.get("error") if cap.get("state") == "failed" else None,
+                            abilities=cap.get("abilities"), speeds=svc.speed_facts)
                         out["can_switch"] = {
                             "by_request": bool(getattr(svc, "load_by_name", False))
                                             and not getattr(svc, "pin_model", False)
@@ -11794,6 +11862,7 @@ def make_handler(svc: Service):
                     sampling["_prefill"] = kw["_prefill"]
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
+                sampling["_wire_bytes"] = kw.get("_wire_bytes")   # (PLAN-serve-capacity-145 step 4)
                 if kw.get("_gen_tail"):
                     sampling["_gen_tail"] = kw["_gen_tail"]
                 if kw.get("_img_keys"):                     # (the pictures' keys, as in run_with_mcp)
@@ -11851,6 +11920,7 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
+            req = {**req, "_wire_bytes": kw.get("_wire_bytes")}   # (PLAN-serve-capacity-145 step 4)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):                            # the reply's opening (gt=)
                 req = {**req, "_gen_tail": kw["_gen_tail"]}
@@ -11969,6 +12039,7 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
+            req = {**req, "_wire_bytes": kw.get("_wire_bytes")}   # (PLAN-serve-capacity-145 step 4)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):                            # the reply's opening (gt=)
                 req = {**req, "_gen_tail": kw["_gen_tail"]}

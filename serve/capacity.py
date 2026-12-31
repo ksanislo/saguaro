@@ -72,7 +72,7 @@ def advise_facts(slots_total, per_chat, total, advise, backed=None) -> dict:
 
 
 def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=None, engine_alive=None,
-                      error=None) -> list:
+                      error=None, abilities=None, speeds=None) -> list:
     """The ?installed=1 entries (ref/CHOLLA-API.md's shape), one per installed model - the loaded one first, then
     the most recently used; a config whose files or engine are missing is LEFT OUT; two configs with the same model
     name are ONE entry (the loaded one, else the most recent - the rows come most recently used first).  "id" is
@@ -85,8 +85,11 @@ def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=Non
     "loaded" is the host's model with its engine running - engine_alive False (the idle unload ended it, a load
     failed) leaves every entry loaded false while the entries themselves stay steady, and the loading page says
     True (the config being loaded is on its way).  "error" (the last load's failure, the one source /capacity's
-    error comes from) rides on the host's model's entry and is gone after the next good load.  A figure that is
-    not known is LEFT OUT, never guessed."""
+    error comes from) rides on the host's model's entry and is gone after the next good load.  "abilities": the
+    loaded model's own (the full dict /capacity just answered - the one source), the others what their config
+    alone says (images).  The measured figures (load_s, read_tps, write_tps, bytes_per_token) ride on their
+    model's entry from `speeds` - {model name: {"load_s", "write", "read", "bpt"}} the server's per-model facts -
+    only where known.  A figure that is not known is LEFT OUT, never guessed."""
     out, seen = [], set()
     for r in sorted(rows or (), key=lambda r: (not r.get("running"), -(r.get("used") or 0))):
         if not r.get("ok"):
@@ -117,6 +120,22 @@ def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=Non
         e["images"] = bool(st.get("images"))
         if r.get("quant"):
             e["quant"] = str(r["quant"])
+        ab = abilities if r.get("running") and abilities else static_abilities(st.get("images"))
+        if ab:
+            e["abilities"] = dict(ab)
+        f = (speeds or {}).get(name)
+        if f:
+            if f.get("load_s"):
+                e["load_s"] = f["load_s"]
+            rt = median(f.get("read") or ())
+            if rt:
+                e["read_tps"] = round(rt, 1)
+            wt = median(f.get("write") or ())
+            if wt:
+                e["write_tps"] = round(wt, 1)
+            bpt = median(f.get("bpt") or ())
+            if bpt:
+                e["bytes_per_token"] = round(bpt, 1)
         if error and r.get("running"):
             e["error"] = dict(error)           # (the host's model: the last load's failure, gone after a good load)
         out.append(e)

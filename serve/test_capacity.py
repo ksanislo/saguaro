@@ -21,13 +21,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import capacity, gpu_map  # noqa: E402
+from serve import capacity, gpu_map, models as M  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (CARD_IN_USE, ByteTokenizer, CardInUse, Conversation, LoadState, MockEngine,  # noqa: E402
                           RequestStat, Service, serve, serve_loading, unmanaged_key_warnings)
-from serve.test_models import Served  # noqa: E402
+from serve.test_models import Served, glm_cfg  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 KBT = 12672          # a position's K/V bytes, QFN Q8's own figure (the Context panel tests' figure)
@@ -420,6 +421,65 @@ class CapacityAnswer(unittest.TestCase):
             svc._blocked_watch.join(timeout=5)
             self.assertFalse(svc._blocked_watch.is_alive())
 
+    def test_note_speeds_records_only_what_the_request_gives(self):
+        """The done block's figures (PLAN-serve-capacity-145 step 4): write_tps from a 200+ token answer that ran
+        alone, read_tps from a real 4,096+ token read (the engine's own figure, else the server's own span),
+        bytes_per_token from the request as sent - a figure the request does not gives records nothing."""
+        svc = self.svc()
+        stat = RequestStat()
+        stat.read_shared, stat.shared_max = False, 1
+        stat.read_t0, stat.first_token = 100.0, 102.0
+        # (a short answer and a small prompt: nothing recorded)
+        svc._note_speeds(stat, 500, 100, 500, None, {}, {"decode_ms": 1000})
+        f = svc.speed_facts[svc.model]
+        self.assertEqual((list(f["write"]), list(f["read"]), list(f["bpt"])), ([], [], []))
+        # (a 250-token answer over 5 s of decode, a 5,000-token read over the engine's 2.5 s, 7,000 wire bytes
+        #  over 5,000 prompt tokens: all three)
+        svc._note_speeds(stat, 5000, 250, 5000, (5000, 2500), {"_wire_bytes": 7000}, {"decode_ms": 5000})
+        self.assertEqual(list(f["write"]), [50.0])
+        self.assertEqual(list(f["read"]), [2000.0])
+        self.assertEqual(list(f["bpt"]), [1.4])
+        # (another chat decoding beside it: nothing - the rates would be a shared clock's)
+        stat.shared_max = 2
+        svc._note_speeds(stat, 5000, 250, 5000, (5000, 2500), {"_wire_bytes": 7000}, {"decode_ms": 5000})
+        self.assertEqual(len(f["write"]), 1)
+        # (the server's own span when the engine reports no read figure of its own)
+        stat.shared_max, stat.read_shared = 1, False
+        svc._note_speeds(stat, 5000, 10, 5000, None, {}, {})
+        self.assertEqual(list(f["read"]), [2000.0, 2500.0])       # (5,000 over 102 - 100 = 2 s)
+        # (bounded: the last 20 writes, the last 50 prompts)
+        for _ in range(30):
+            svc._note_speeds(stat, 5000, 250, 0, None, {}, {"decode_ms": 5000})
+        self.assertEqual(len(f["write"]), 20)
+
+    def test_the_measured_figures_only_when_known(self):
+        svc = self.svc()
+        out = check_capacity(svc.capacity())
+        for k in ("read_tps", "write_tps", "bytes_per_token"):
+            self.assertNotIn(k, out)                              # (nothing measured yet: left out)
+        f = svc._speed_facts()
+        f["write"].append(48.0)
+        f["read"].append(1900.0)
+        f["bpt"].append(3.9)
+        out = check_capacity(svc.capacity())
+        self.assertEqual((out["write_tps"], out["read_tps"], out["bytes_per_token"]), (48.0, 1900.0, 3.9))
+
+    def test_eta_s_from_an_earlier_load_of_the_model(self):
+        svc = self.svc()
+        svc._speed_facts()["load_s"] = 60.0                       # (this machine loaded this model in 60 s)
+        t = time.time()
+        svc.model_restart = {"to": "other.json", "model": "Test-Model-30B-A3B", "why": "switch", "started": t - 10}
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "switching")
+        self.assertAlmostEqual(out["load"]["eta_s"], 50.0, delta=2)
+        svc.model_restart = {"to": "x.json", "model": "Other-Model-8B", "why": "switch", "started": t - 10}
+        out = check_capacity(svc.capacity())
+        self.assertNotIn("eta_s", out["load"])                    # (no earlier load of the model that is coming)
+        svc.model_restart = None
+        svc.reload = {"state": "running", "from": CTX, "to": CTX // 2, "started": t - 30}
+        out = check_capacity(svc.capacity())
+        self.assertAlmostEqual(out["load"]["eta_s"], 30.0, delta=2)   # (a context reload: the same model)
+
 
 # ------------------------------------------------------------------ over HTTP: the route, the key, HEAD
 
@@ -607,6 +667,31 @@ class InstalledList(Served):
         self.assertNotIn("error", data[0])
         self.assertTrue(data[0]["loaded"])
 
+    def test_the_loaded_entry_carries_the_measured_figures(self):
+        self.svc.model = "glm-5.3-flash"                    # (what main sets: the config's own model_name)
+        s, b = self.req("GET", "/v1/models?installed=1")
+        cur = b["data"][0]
+        cap = self.req("GET", "/capacity")[1]
+        self.assertEqual(cur["abilities"], cap["abilities"])    # (the loaded model's own: /capacity's one source)
+        self.assertIn("thinking", cur["abilities"])
+        other = [m for m in b["data"] if m["id"] != "glm-5.3-flash"][0]
+        self.assertEqual(other["abilities"], {"images": False})  # (the others: what their config alone says)
+        for k in ("load_s", "read_tps", "write_tps", "bytes_per_token"):
+            self.assertNotIn(k, other)                          # (nothing measured of them: left out)
+        f = self.svc._speed_facts("glm-5.3-flash")
+        f["load_s"] = 42.0
+        f["write"].append(48.0)
+        f["read"].append(1900.0)
+        f["bpt"].append(3.9)
+        s, b = self.req("GET", "/v1/models?installed=1")
+        cur = [m for m in b["data"] if m["id"] == "glm-5.3-flash"][0]
+        check_entry(cur)
+        self.assertEqual((cur["load_s"], cur["write_tps"], cur["read_tps"], cur["bytes_per_token"]),
+                         (42.0, 48.0, 1900.0, 3.9))
+        cap = self.req("GET", "/capacity")[1]
+        self.assertEqual((cap["write_tps"], cap["read_tps"], cap["bytes_per_token"]),
+                         (cur["write_tps"], cur["read_tps"], cur["bytes_per_token"]))
+
 
 class LoadingInstalledList(unittest.TestCase):
     """The loading page answers ?installed=1 too (PLAN-serve-capacity-145): the same entries the running server
@@ -650,6 +735,77 @@ class LoadingInstalledList(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+
+# ------------------------------------------------------------------ the measured figures, end to end (step 4)
+
+class FastEngine(MockEngine):
+    """Answers fast with a long answer and reports the engine's own clock as its DONE does (the done block's
+    figures) - the speed facts' end-to-end pin.  The answer's words are all different: the loop guard would
+    otherwise end the repetition long before the answer's length."""
+
+    def __init__(self, tok, n=250, decode_s=5.0):
+        super().__init__(tok, " ".join(f"tok{i}" for i in range(n + 50)))
+        self.n, self.decode_s = n, decode_s
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.last_prompt = list(ids)
+        n = min(self.n, max_new or self.n)
+        t0 = time.time()
+        for t in self.script[:n]:
+            if cancel.is_set():
+                return
+            yield t
+        self.last = {"generated": n, "decode_ms": (self.decode_s + time.time() - t0) * 1000,
+                     "prompt_ms": len(ids) * 0.5, "reused": 0}
+
+
+class SpeedFacts(unittest.TestCase):
+    """A real request through the server fills the model's speed facts (PLAN-serve-capacity-145 step 4), and
+    /capacity and the loaded entry say them - the same figures from the one source."""
+
+    def setUp(self):
+        os.environ.pop("SAGUARO_RESTART_ON_UPDATE", None)
+        self.tok = ByteTokenizer()
+        self.engine = FastEngine(self.tok)
+        self.svc = make_service(self.engine, model_name="glm-5.3-flash")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.svc.config_path = str(glm_cfg(self.d))
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.gpus = mock.patch.object(M, "machine_gpus", return_value=[])
+        self.gpus.start()
+
+    def tearDown(self):
+        self.gpus.stop()
+        os.environ.pop("SAGUARO_RESTART_ON_UPDATE", None)
+        self.svc._blocked_stop.set()
+        if self.svc._blocked_watch is not None:
+            self.svc._blocked_watch.join(timeout=5)
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+
+    def test_a_real_request_fills_the_facts(self):
+        body = {"model": "glm-5.3-flash", "messages": [{"role": "user", "content": "x" * 4200}],
+                "max_tokens": 300}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            self.assertEqual(r.status, 200)
+            r.read()
+        f = self.svc.speed_facts["glm-5.3-flash"]
+        self.assertEqual(len(f["write"]), 1)
+        self.assertAlmostEqual(f["write"][0], 250 / 5.0, delta=2)     # (250 tokens over ~5 s of decode)
+        self.assertEqual(len(f["bpt"]), 1)
+        self.assertTrue(0.5 < f["bpt"][0] < 2.0)                      # (the request as sent over its tokens)
+        cap = json.loads(urllib.request.urlopen(self.base + "/capacity", timeout=10).read())
+        self.assertEqual(cap["write_tps"], round(f["write"][0], 1))
+        self.assertEqual(cap["bytes_per_token"], round(f["bpt"][0], 1))
+        data = json.loads(urllib.request.urlopen(self.base + "/v1/models?installed=1", timeout=10).read())["data"]
+        cur = [m for m in data if m["id"] == "glm-5.3-flash"][0]
+        self.assertEqual((cur["write_tps"], cur["bytes_per_token"]), (cap["write_tps"], cap["bytes_per_token"]))
 
 
 # ------------------------------------------------------------------ N2a: the start warning, through main()
