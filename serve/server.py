@@ -12076,12 +12076,11 @@ def _heap_trim_call():
     if _heap_trim_fn is None:
         try:
             import ctypes
-            import ctypes.util
-            fn = ctypes.CDLL(ctypes.util.find_library("c")).malloc_trim
+            fn = ctypes.CDLL(None).malloc_trim   # (this process's own libc; find_library starts ldconfig and gcc)
             fn.argtypes = [ctypes.c_size_t]
             fn.restype = ctypes.c_int
             _heap_trim_fn = fn
-        except (ImportError, OSError, AttributeError):
+        except (ImportError, OSError, AttributeError, TypeError):   # (TypeError: Windows has no CDLL(None))
             _heap_trim_fn = False
     return _heap_trim_fn
 
