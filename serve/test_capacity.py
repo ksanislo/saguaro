@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import capacity, gpu_map, models as M  # noqa: E402
+from serve import capacity, gpu_map, host_copies, models as M  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (CARD_IN_USE, ByteTokenizer, CardInUse, Conversation, LoadState, MockEngine,  # noqa: E402
                           RequestStat, Service, serve, serve_loading, unmanaged_key_warnings)
@@ -71,6 +71,26 @@ class FakeEngine(MockEngine):
 
     def exit_code(self):
         return self.code if not self.running else None
+
+
+class CopyEngine:
+    """One copy's engine for the two-copies test (host:glimmer's shape): `parallel` slots, alive, and nothing else
+    /capacity reads of a copy engine (multi, max_context, info).  Two of them behind one serve/host_copies.py
+    HostCopies are the "two copies" the plan's Tests section names."""
+
+    def __init__(self, cfg, *a, **kw):
+        self.multi = int(cfg.get("parallel") or 1)
+        self.max_context = int(cfg.get("ctx") or CTX)
+        self.info = {}
+        self.args = []
+        self.proc = self
+        self.up = True
+
+    def alive(self):
+        return self.up
+
+    def close(self):
+        self.up = False
 
 
 def make_service(engine, model_name="Test-Model-30B-A3B", **kw):
@@ -235,6 +255,34 @@ class CapacityAnswer(unittest.TestCase):
         self.assertEqual(out["queued"], 1)                       # (waiting, nothing read yet)
         self.assertEqual(out["paused"], 1)                       # (started, waiting to go on)
         self.assertEqual(out["idle_s"], 0)                       # (a request runs or waits)
+
+    def test_two_copies_count_together(self):
+        """The plan's "two copies" (host:glimmer with two copies is one of the named shared hosts): the engine
+        here is TWO 2-slot copies behind one serve/host_copies.py HostCopies, whose multi (4) is their sum.
+        slots.total is every copy's places together, and slots.busy / queued are the Service-wide answering chats
+        and waiting requests - all copies together, never one copy's figure (the regression this pins: a reading
+        that took a per-copy number).  The copies' VRAM lines are not aggregated (HostCopies has no vram), so
+        context.total/active/kept are LEFT OUT - the plan's "where they are missing: leave the field out"."""
+        with tempfile.TemporaryDirectory() as td:
+            eng = host_copies.HostCopies({"copies": [[0], [1]], "parallel": 2, "ctx": CTX, "session_dir": td},
+                                         make=CopyEngine)
+            svc = make_service(eng)
+            stat = RequestStat()
+            stat.started = time.time()
+            with svc.status_lock:
+                svc.current_requests, svc.running, svc.active = {stat}, {stat}, 1   # (one copy's chat answering)
+                svc.status["busy"] = True
+                svc.waiting.add(RequestStat())
+            try:
+                out = check_capacity(svc.capacity())
+                self.assertEqual(out["state"], "ready")
+                self.assertEqual(out["slots"], {"total": 4, "busy": 1, "advised": 4})   # (two 2-slot copies)
+                self.assertEqual(out["queued"], 1)
+                self.assertEqual(out["context"]["per_chat"], CTX)
+                for k in ("total", "active", "kept"):
+                    self.assertNotIn(k, out["context"])
+            finally:
+                eng.close()
 
     def test_active_and_kept_apart(self):
         """One chat answering, one idle held: active is the answering one's, kept the idle's; then both idle."""
