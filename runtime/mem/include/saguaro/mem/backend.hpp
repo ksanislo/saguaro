@@ -99,6 +99,10 @@ public:
     virtual BackendError vmm_map(int, void*, size_t, uint64_t) { return BackendError::unsupported; }
     virtual BackendError vmm_unmap(int, void*, size_t) { return BackendError::unsupported; }
     virtual BackendError vmm_set_access(int, void*, size_t, size_t) { return BackendError::unsupported; }
+    // true: a range must be mapped in pieces of ONE size. hipMemSetAccess (ROCm 7.1, hip_vm.cpp) adds up the
+    // range's pieces in the order of its own objects' addresses and refuses a size no running sum meets, so
+    // pieces of mixed sizes are refused or taken by chance.
+    virtual bool vmm_equal_pieces() const { return false; }
 
     virtual const char* name() const = 0;
 };

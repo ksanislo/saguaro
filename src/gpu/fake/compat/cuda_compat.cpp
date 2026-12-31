@@ -120,8 +120,8 @@ CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size) {
     return ::maya::gpu::fake::vmm_unmap((uint64_t) ptr, size);
 }
 
-CUresult CUDAAPI cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) {
-    return ::maya::gpu::fake::vmm_set_access(0, 0);
+CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size, const CUmemAccessDesc*, size_t) {
+    return ::maya::gpu::fake::vmm_set_access((uint64_t) ptr, size);
 }
 
 }  // extern "C"

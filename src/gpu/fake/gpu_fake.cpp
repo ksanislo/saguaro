@@ -63,6 +63,7 @@ struct State {
     std::vector<Range> ranges;                        // VMM address ranges
     std::unordered_map<uint64_t, Chunk> chunks;       // VMM physical chunks
     uint64_t next_handle = 1;
+    bool access_running_sum = false;                  // vmm_set_access answers as ROCm's hipMemSetAccess
     int fail_next = 0;                                // the next N allocation attempts refuse
     int fail_unreg_next = 0;                          // the next N host_unregister calls refuse (hip_chat_ram-145)
     int unreg_noop_next = 0;                          // the next N host_unregister calls answer success while the registration lives on (review MD)
@@ -810,7 +811,24 @@ Error vmm_unmap(uint64_t va, size_t bytes) {
     return kErrorInvalidValue;
 }
 
-Error vmm_set_access(uint64_t, size_t) { return kSuccess; }   // the fake's memory is always readable and writable
+void set_access_by_running_sum(bool on) {
+    std::lock_guard<std::mutex> g(mtx());
+    st().access_running_sum = on;
+}
+
+Error vmm_set_access(uint64_t va, size_t bytes) {   // (the fake's memory is always readable and writable)
+    std::lock_guard<std::mutex> g(mtx());
+    if (!st().access_running_sum) return kSuccess;
+    for (const Range& r : st().ranges) {
+        if (va < r.va || va >= r.va + r.bytes) continue;
+        size_t sum = 0;
+        for (const Mapping& m : r.maps)
+            if ((sum += m.bytes) >= bytes) break;
+        if (sum == bytes) return kSuccess;
+    }
+    set_err(kErrorInvalidValue);
+    return kErrorInvalidValue;
+}
 
 const void* vmm_resolve(const void* p) {
     std::lock_guard<std::mutex> g(mtx());

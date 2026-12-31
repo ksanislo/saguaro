@@ -320,6 +320,24 @@ int main() {
     }
 #endif
 
+    // A chat's card memory grows by uneven amounts under ROCm's access rule (mortar 12-31: "hipMemSetAccess refused",
+    // the grow tried again and again while the experts were thrown off the card).
+    {
+        maya::gpu::fake::set_access_by_running_sum(true);
+        auto seat = mem::make_device_part_memory();
+        const size_t G = 2u << 20, stride = 16 * G;
+        char* const b = (char*) seat->range_open(0, 2, stride);
+        CHECK(b != nullptr, "the card range opens");
+        if (b != nullptr) {
+            for (const size_t n : {(size_t) 3, (size_t) 4, (size_t) 9})
+                CHECK(seat->range_fit(b, n * G), "every run grows to %zu pieces", n);
+            CHECK(seat->range_held(b) == 2 * 9 * G, "held %zu", seat->range_held(b));
+            CHECK(seat->range_fit(b, 0) && seat->range_fit(b, G), "given back and taken again");
+            seat->range_close(b);
+        }
+        maya::gpu::fake::set_access_by_running_sum(false);
+    }
+
     if (fails) {
         std::fprintf(stderr, "store_hip_ram_test: %d checks failed\n", fails);
         return 1;

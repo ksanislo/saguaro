@@ -1219,7 +1219,7 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(store_hip_ram_test PRIVATE include runtime/conv/include runtime/mem/include
     runtime/exec/include runtime/sample/include runtime/artifact/include src/gpu/fake/compat src/gpu/fake)
   target_link_libraries(store_hip_ram_test PRIVATE maya_gpu_fake Threads::Threads)
-  target_compile_definitions(store_hip_ram_test PRIVATE SAGUARO_RANGE_LOCK=1
+  target_compile_definitions(store_hip_ram_test PRIVATE SAGUARO_RANGE_LOCK=1 SAGUARO_TEST_EQUAL_PIECES=1
     HIP_RAM_TEST_LOG="${CMAKE_CURRENT_BINARY_DIR}/store_hip_ram_test_stderr.log")
   add_test(NAME store_hip_ram_test COMMAND store_hip_ram_test)
   set_tests_properties(store_hip_ram_test PROPERTIES TIMEOUT 120)

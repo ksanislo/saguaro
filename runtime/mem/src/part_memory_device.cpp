@@ -289,8 +289,10 @@ private:
         cudaStream_t s = own_stream(dev);
         return s != nullptr && cudaMemsetAsync(p, 0, bytes, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
     }
-    // The chunks the first `want` bytes of every run lie in that hold no memory, as spans; a pinned span is one piece.
-    static std::vector<std::pair<size_t, size_t>> missing(const Range& r, size_t want) {
+    // The chunks the first `want` bytes of every run lie in that hold no memory, as spans; a pinned span is one piece,
+    // and so is a card's where the driver wants pieces of one size (Backend::vmm_equal_pieces).
+    std::vector<std::pair<size_t, size_t>> missing(const Range& r, size_t want) const {
+        const bool join = r.dev >= 0 && !be_->vmm_equal_pieces();
         std::vector<std::pair<size_t, size_t>> out;
         want = std::min(want, r.stride);
         size_t next = 0;
@@ -299,7 +301,7 @@ private:
             for (size_t c = std::max(next, at / r.gran); c < (at + want + r.gran - 1) / r.gran; ++c) {
                 next = c + 1;
                 if (r.held[c]) continue;
-                if (r.dev >= 0 && !out.empty() && out.back().second == c) ++out.back().second;
+                if (join && !out.empty() && out.back().second == c) ++out.back().second;
                 else out.push_back({c, c + 1});
             }
         }

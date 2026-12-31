@@ -213,6 +213,8 @@ Error vmm_release(uint64_t handle);
 Error vmm_map(uint64_t va, size_t bytes, size_t offset, uint64_t handle);
 Error vmm_unmap(uint64_t va, size_t bytes);
 Error vmm_set_access(uint64_t va, size_t bytes);
+/// ROCm's hipMemSetAccess: refused unless a running sum over the range's pieces, first one first, meets `bytes`.
+void set_access_by_running_sum(bool on);
 /// The chunk backing a device address inside a reserved range (nullptr when the address is not in one).
 const void* vmm_resolve(const void* p);
 

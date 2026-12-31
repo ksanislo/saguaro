@@ -544,6 +544,9 @@ public:
     BackendError vmm_set_access(int dev, void* base, size_t off, size_t bytes) override {
         return vmm_op_set_access(dev, base, off, bytes);
     }
+#if defined(SAGUARO_MEM_HIP_VMM) || defined(SAGUARO_TEST_EQUAL_PIECES)
+    bool vmm_equal_pieces() const override { return true; }
+#endif
 
     const char* name() const override { return "cuda"; }
 
