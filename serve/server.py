@@ -10434,7 +10434,7 @@ def make_handler(svc: Service):
             self.end_headers()
             self.answer_started = True
 
-        def _refuse_model(self, path, name, code, message):
+        def _refuse_model(self, path, name, code, message, tag=None):
             """F11: one log line per refusal - the path it came by, the name the request gave, the code and the
             reason, and who asked (as a switch's line does) - then the refusal itself: the one envelope of
             serve/errors.py on every path (PLAN-p5-errors-envelope: the Ollama /api's plain-string error and
@@ -10442,7 +10442,7 @@ def make_handler(svc: Service):
             them, as the envelope carries it).  404 -> ERR-5, 409 -> ERR-6.  False: the answer is sent and the
             request goes no further - it is never answered by the loaded model."""
             print(f'[saguaro] model refusal: {path}: "{name}" -> {code} ({self._who()}): {message}', flush=True)
-            self._err(errors.CONFLICT if code == 409 else errors.NOT_FOUND, message)
+            self._err(errors.CONFLICT if code == 409 else errors.NOT_FOUND, message, **({"code": tag} if tag else {}))
             return False
 
         def _model_names_check(self, name):
@@ -10532,6 +10532,11 @@ def make_handler(svc: Service):
             # the loaded model (F11), and every refusal one log line
             if not self._manage_need("load"):          # (PLAN-serve-key-rights-145: a switch is a load-class action -
                 return False                           #  a key without the right is told so first, whatever this server's state)
+            if hit.get("missing"):                      # (its config is here, its files are not: to a client - a gateway
+                #  with other machines - the same as not installed; the listing of installed models leaves it out too)
+                return self._refuse_model(path, name, 404,
+                                          f"model '{name}' not found: {hit['file']} is set up here, but "
+                                          f"{hit['missing']} - run the setup again to repair it", tag="model_not_found")
             loaded = run["file"] if run else svc.model
             if getattr(svc, "pin_model", False):
                 return self._refuse_model(path, name, 409,

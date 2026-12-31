@@ -166,6 +166,19 @@ class Gate(Served):
                     self.assertIn(want, b["error"]["message"])      # (the one envelope of serve/errors.py)
                 self.refusal_lines(log)
 
+    def test_a_model_whose_files_are_gone_is_not_found(self):
+        """Its config is here, its files are not: 404 model_not_found on every path, as for a name not installed."""
+        listing = self.svc.model_listing
+        gone = lambda *a, **k: [{**e, "ok": False, "missing": "its model files are not on this PC (/gone)"}  # noqa: E731
+                                if e["file"] == self.other.name else e for e in listing(*a, **k)]
+        with mock.patch.object(self.svc, "model_listing", gone):
+            for path, body in ALL + (("/models/load", {}),):
+                s, b, log = self.logged("POST", path, {**body, "model": self.other_public})
+                with self.subTest(path=path):
+                    self.assertEqual((s, b["error"].get("code")), (404, "model_not_found"))
+                    self.assertIn("/gone", b["error"]["message"])
+                    self.refusal_lines(log)
+
     def test_a_bad_model_field_is_not_a_refusal(self):
         """A "model" that is no string is no name: one rule reads it as no model named, on every path - the loaded
         model answers the chat routes (/v1/responses alone has a model-type validation of its own, which answers
