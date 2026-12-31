@@ -122,17 +122,28 @@ def retry_after_of(kind) -> int | None:
     return kind_of(kind).retry_after
 
 
+# request-facts-145 step 1 (CHOLLA-API "Errors"): the sizes a context_length_exceeded (ERR-1) carries beside the
+# envelope, so a gateway can act on the refusal.  from_exception copies them off the exception when it carries
+# them (serve.server.ContextOverflow); a value that is not known is LEFT OUT, never guessed.
+_SIZES = ("prompt_tokens", "max_tokens", "limit")
+
+
 def from_exception(e: BaseException, default=INVALID_REQUEST) -> dict:
     """The envelope for a raised error - the one conversion (the old serve/server.py error_body): an exception that
     names a kind (.kind) or an OpenAI code of the set (.code, as ContextOverflow's context_length_exceeded)
     answers with it; anything else is the `default` (ERR-2 for a request's own ValueError)."""
     k = getattr(e, "kind", None)
     if k is not None:
-        return envelope(kind_of(k), e)
-    code = getattr(e, "code", None)
-    if code in _BY_CODE:
-        return envelope(_BY_CODE[code], e)
-    return envelope(default, e)
+        kind = kind_of(k)
+    else:
+        kind = _BY_CODE.get(getattr(e, "code", None)) or kind_of(default)
+    body = envelope(kind, e)
+    if kind is CONTEXT_LENGTH_EXCEEDED:      # (the sizes belong to ERR-1 alone - never leaked onto another kind)
+        for field in _SIZES:
+            v = getattr(e, field, None)
+            if v is not None:
+                body["error"][field] = v
+    return body
 
 
 class SaguaroError(RuntimeError):

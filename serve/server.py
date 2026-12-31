@@ -1149,6 +1149,15 @@ class ContextOverflow(ValueError):
     context overflow and answer by compacting the conversation (#432)."""
     code = "context_length_exceeded"
 
+    def __init__(self, message, prompt_tokens=None, max_tokens=None, limit=None):
+        super().__init__(message)
+        # request-facts-145 step 1 (CHOLLA-API "Errors"): the sizes the 400 carries beside the envelope, so a
+        # gateway can act on the refusal.  A value that is not known stays None - errors.from_exception leaves it
+        # out of the body, never guessing it.
+        self.prompt_tokens = prompt_tokens
+        self.max_tokens = max_tokens
+        self.limit = limit
+
 
 class ConfigInvalid(RuntimeError):
     """The config's "settings" block failed validation (ERR-12 config_invalid, CFG-1): the load stops before the
@@ -7376,30 +7385,41 @@ class Service:
             self.embeddings.path = combined
         if turn is not None:
             turn.length = len(ids)
-        ctx = self.engine.max_context
+        reported = self.engine.max_context
+        ctx = reported
         if ctx <= 0:
-            if getattr(self.engine, "starting", False):   # (a reload / /models/load / a restart under way: the start
-                raise BadBody(503, "the model is starting; try again in a moment")   # has not reported its context)
             # F2: a failed start leaves max_context 0 (QFN's __init__ zeroes it before READY).  Size the request
             # against the last known context - the engine's known_ctx, or the one a failed restart kept - so it
             # reaches run(), which starts the engine again (ensure_engine, with its back-off), instead of answering
             # "the model is starting" for ever: the stuck server after three failed starts on the P40, 12-04.
+            # (request-facts-145 step 1: a reload / /models/load / a restart under way (#344) has not reported its
+            #  context yet either, but the last known one still sizes the request: a prompt too long for it is
+            #  refused at once - no load started, no wait taken.  The retryable 503 below stays for the requests
+            #  the context cannot refuse.)
             ctx = getattr(self.engine, "known_ctx", 0)
-            if ctx <= 0:
-                raise BadBody(503, "the model is starting; try again in a moment")
+        if ctx <= 0:
+            raise BadBody(503, "the model is starting; try again in a moment")
         room = ctx - CTX_SLACK - len(ids)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 raise ContextOverflow(f"maximum context length is {ctx} tokens; prompt "
                                       f"({len(ids)} tokens) leaves no room to answer in the context; requests are "
-                                      "never truncated")
+                                      "never truncated",
+                                      prompt_tokens=len(ids),
+                                      max_tokens=max_new if max_new and max_new > 0 else None,
+                                      limit=ctx - CTX_SLACK)
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 raise ContextOverflow(f"maximum context length is {ctx} tokens; prompt "
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
-                                      "are never truncated")
+                                      "are never truncated",
+                                      prompt_tokens=len(ids), max_tokens=max_new, limit=ctx - CTX_SLACK)
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
+        if ctx != reported and getattr(self.engine, "starting", False):
+            # (request-facts-145 step 1: the engine is starting with no context of its own yet - the request fits
+            #  the last known one, so it is not refused, but the engine is not READY: #344's retryable 503.)
+            raise BadBody(503, "the model is starting; try again in a moment")
         # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
         # (Muse Glimmer always thinks - "thinking off" is effort low, Q13 / llama.cpp #35191 - so its parser is
         # always in the reasoning state: the to=self channel is the reasoning, the other channels the answer.
@@ -10020,7 +10040,13 @@ def make_handler(svc: Service):
             except ValueError as e:
                 if self.answer_started:
                     raise
-                self._err(errors.INVALID_REQUEST, str(e))
+                if isinstance(e, ContextOverflow):
+                    # (request-facts-145 step 1: the too-long refusal goes through the one conversion - its
+                    #  context_length_exceeded code and the request's sizes ride the 400, as on every other
+                    #  answer path (#432); a plain ValueError below stays the ERR-2 it always was)
+                    self._json(errors.status_of(errors.CONTEXT_LENGTH_EXCEEDED), errors.from_exception(e))
+                else:
+                    self._err(errors.INVALID_REQUEST, str(e))
             except QE.EngineStuck as e:                 # the engine is still releasing GPU/RAM - on Windows a
                 if self.answer_started:                 #  child stuck in ExitProcess holds the card: a 503 that
                     raise                              #  says so, never a dropped connection (as /models/unload's
