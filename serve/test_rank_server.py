@@ -167,7 +167,7 @@ class CheckRequestRank(unittest.TestCase):
         # (a key capped on its priority still gets its rank's line - the two once-per-key sets are separate)
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
-            self.svc._note_priority_cap("agents", 2, 1)           # the priority's own line
+            self.svc._note_priority_cap("agents", 9, 5)           # the priority's own line
             self.rank_of({"rank": 8, "_key_label": "agents", "_key_max_rank": 3})
         text = log.getvalue()
         self.assertIn("priority high asked", text)
@@ -176,7 +176,7 @@ class CheckRequestRank(unittest.TestCase):
 
 class CheckRequestLegacyRank(unittest.TestCase):
     """rank-share-141 (D-018's old-class map): when the request names no rank, its queue level names it -
-    high / normal / low map to 8 / 5 / 2 (ranks.LEGACY_RANKS).  An explicit rank is never remapped; the
+    high / normal / low map to 9 / 5 / 0 (ranks.LEGACY_RANKS).  An explicit rank is never remapped; the
     principal's ceiling clamps the derived rank like any ask (SCHED-4)."""
 
     def setUp(self):
@@ -192,8 +192,8 @@ class CheckRequestLegacyRank(unittest.TestCase):
         self.svc.rank_ceiling = 8   # (the run's ceiling authorises rank 8; at the default 5 the map's 8 is
         self.assertEqual(self.rank_of({"priority": "high"}), 8)   # (clamped - the test below pins that case)
 
-    def test_low_maps_to_2(self):
-        self.assertEqual(self.rank_of({"priority": "low"}), 2)
+    def test_low_maps_to_0(self):
+        self.assertEqual(self.rank_of({"priority": "low"}), 0)
 
     def test_normal_maps_to_the_default_5(self):
         self.assertEqual(self.rank_of({"priority": "normal"}), 5)
@@ -201,8 +201,8 @@ class CheckRequestLegacyRank(unittest.TestCase):
 
     def test_the_header_level_maps_too(self):
         self.svc.rank_ceiling = 9
-        self.assertEqual(self.rank_of({"_priority_header": "high"}), 8)
-        self.assertEqual(self.rank_of({"_priority_header": "low"}), 2)
+        self.assertEqual(self.rank_of({"_priority_header": "high"}), 9)
+        self.assertEqual(self.rank_of({"_priority_header": "low"}), 0)
 
     def test_an_explicit_rank_is_never_remapped(self):
         self.svc.rank_ceiling = 9
@@ -215,17 +215,17 @@ class CheckRequestLegacyRank(unittest.TestCase):
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
             self.assertEqual(self.rank_of({"priority": "high"}), 5)
-        self.assertIn("rank 8 from the queue level, kept to the ceiling 5", log.getvalue())
+        self.assertIn("rank 9 from the queue level, kept to the ceiling 5", log.getvalue())
 
     def test_the_key_ceiling_clamps_the_mapped_rank(self):
         self.assertEqual(self.rank_of({"priority": "high", "_key_max_rank": 6}), 6)
-        self.assertEqual(self.rank_of({"priority": "low", "_key_max_rank": 1}), 1)
+        self.assertEqual(self.rank_of({"priority": "normal", "_key_max_rank": 2}), 2)
 
     def test_a_capped_level_maps_at_its_cap(self):
         # (the priority cap runs first: a key capped at normal maps its request at 5)
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
-            self.assertEqual(self.rank_of({"priority": "high", "_key_max_priority": 1}), 5)
+            self.assertEqual(self.rank_of({"priority": "high", "_key_max_priority": 5}), 5)
 
 
 if __name__ == "__main__":

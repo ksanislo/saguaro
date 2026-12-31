@@ -3161,8 +3161,10 @@ class StrataEngine:
             rank = None
         prio = sampling.get("_priority") if isinstance(sampling, dict) else None   # (P4: the request's queue level -
         if not (isinstance(prio, int) and not isinstance(prio, bool)              #  what Service.check_request
-                and PRIO_LOW <= prio <= PRIO_HIGH):                               #  resolved; None = none named)
+                and 0 <= prio <= 9):                                              #  resolved, 0-9; None = none named)
             prio = None
+        else:                                                                     # (this engine's own reads know three)
+            prio = PRIO_LOW if prio == 0 else PRIO_HIGH if prio >= 7 else PRIO_NORMAL
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)

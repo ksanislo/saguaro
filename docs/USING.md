@@ -24,7 +24,8 @@ Back to the [README](../README.md).
   (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)). Every route, field and answer code:
   below, and the Ollama-shaped model API in the same list.
 - **Priority:** an API request can ask to run ahead of, or behind, the others - `"priority": "high" | "normal" |
-  "low"` or the `X-Saguaro-Priority` header - so a person's question steps an agent's long answer aside at its next
+  "low"` or any number 0-9 - or the `X-Saguaro-Priority` header - so a person's question steps an agent's long
+  answer aside at its next
   token and continues from exactly where it stopped. An `api_key` entry can also be an object that gives a key its
   own default level and a ceiling it cannot pass - `{"key": "...", "priority": "low", "max_priority": "low", "name":
   "agents"}` - so you hand an agent a low, capped key while your own key stays normal. The Monitor shows each
@@ -34,14 +35,12 @@ Back to the [README](../README.md).
   at once, an answer being written takes it at its next pause point or from its next turn where the engine cannot
   pause - and a key may not raise a conversation above its own ceiling. Details:
   [SETTINGS.md](SETTINGS.md).
-- **Ranks:** a finer queue order than the three levels: a request can ask `"rank": 0-9` - the body field or the
-  `X-Saguaro-Rank` header, the body winning (the Ollama routes `/api/chat` and `/api/generate` read the header
-  only) - and waiting requests are ordered by rank, highest first; a waiting
-  request's rank rises slowly the longer it waits, and rank 0 runs only while nothing else runs or waits. A key's
-  `"max_rank"` and the run config's `"rank_ceiling"` cap what a request may ask: a higher ask is lowered, never
-  refused; anything that is not an integer 0-9 is a 400. A request that names no rank
-  takes its level's (high 8, normal 5, low 2, under the same ceiling); the levels keep their own step-aside
-  behaviour. Running answers share speed by rank only with `SAGUARO_RANK_SHARE=1`.
+- **Ranks:** the same scale under its other name: `"rank": 0-9` in the body or the `X-Saguaro-Rank` header (the body
+  wins; `/api/chat` and `/api/generate` read the header only). The highest number starts first; when every place is
+  taken, a running answer with a lower number is paused for it and goes on afterwards from the same token. Equal
+  numbers take turns after 60 seconds (`"fair_slice_s"`), and 0 runs only while nothing else runs or waits. A key's
+  `"max_rank"` or `"max_priority"`, else the run config's `"rank_ceiling"`, caps what a request may ask: a higher ask
+  is lowered, never refused; anything that is not an integer 0-9 is a 400.
   Details and an example: [SETTINGS.md](SETTINGS.md).
 - **Key rights:** an `api_key` entry's object can carry a `"manage"` right - what the key may do beyond chat and
   reads: `"none"` (no model management at all), `"load"` (load, unload, switch), `"all"` (download, delete and

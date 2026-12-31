@@ -358,8 +358,10 @@ config's `SAGUARO_ELASTIC_IDLE=1` and `SAGUARO_ELASTIC_IDLE_S` set it.
 
 **Request priority** (`priority`). A request can say how long it may hold the queue: the body field `"priority"` -
 `"high"`, `"normal"` (the default, today's behaviour) or `"low"` - or the `X-Saguaro-Priority` header, where
-the body wins when a request sends both. Those three are the only accepted names: anything else - `"background"`
-and `"idle"` included - is a 400 that names the three values. Every API takes it:
+the body wins when a request sends both. Since priority-range-145 `priority` and `rank` are the one 0-9 scale:
+the three names are 9 (high), 5 (normal) and 0 (low), and a number anywhere in 0-9 is accepted too, in the body
+or the header. Anything else - `"background"`, `"idle"`, a bool, a fraction, a number outside 0-9 - is a 400 that
+names the field. Every API takes it:
 `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat` and `/api/generate`. The run config's
 `"priority"` is the level a request that says nothing runs at. (OpenAI's `service_tier` is something else and does
 nothing here.) The queue then hands the engine to the highest priority waiting - first come first served inside one
@@ -374,13 +376,15 @@ the read stops between chunks again and this grace is what keeps a follow-up's w
 person's follow-up a few seconds after an answer finds the model where they left it. While it waits out the grace
 its keep-alives go on as usual; it is never dropped for waiting.
 
-A running answer gives its place up at once, at its next token: a `low` one whenever any `normal` or `high`
-request is running or waiting - even when a place is free, since `low` means "only while idle" and on a parallel
-engine it would otherwise keep the card's speed from the people using it (every running low answer steps aside,
-not one per waiter); a `normal` one only when a `high` request is waiting AND every place is taken, and then only
-as many as that waiter needs - the low ones, which step aside anyway, are what frees its place, so a normal one
-is cut only when there is no low one to give, and when more than one `normal` answer runs it is the one that
-started its turn LAST that gives its place up. A `high` answer never gives its place up. The giving-up is the way a
+A running answer gives its place up at once, at its next token. A 0 (`low`) does so whenever a request with a higher
+number runs or waits, even when a place is free: it means "only while idle". 1 to 8 do so only for a waiting request
+with a HIGHER number when every place is taken, and only as many as those requests need: the lowest number first,
+among equals the one whose turn started last. An answer that has just continued is not paused again for 5 seconds;
+the next one in that order gives its place instead. A 9 never gives its place up for another request. So more
+requests than places are fine: with 16 answers at 2 running, a question at 8 pauses one of them and starts at once.
+Requests with the SAME number take turns: one that has waited `"fair_slice_s"` seconds (run config, 0 = off; the
+environment's `SAGUARO_FAIR_SLICE_S` goes before it) gets the place of the equal one that has been running longest.
+Unset it is 60 where the engine runs several chats and keeps a paused one in memory, else 0. The giving-up is the way a
 fair slice does it (PAUSE where the engine can, else
 a cut), and without waiting for `SAGUARO_FAIR_SLICE_S`; when its turn comes back it resumes at exactly the token it
 reached - nothing it had written is generated again, and the thinking budget and the loop guard count from where it
@@ -388,7 +392,8 @@ got to - while it waits with keep-alives to its client. A prompt read is only cu
 stopped read alive - QFN while it runs solo (its conversation stays live at the token it reached; its batch slots
 drop a stopped read, so a batch read runs on) and GLM by its PAUSE - and an engine that would lose what it read
 finishes it. A request is never cut for one of its own or a lower priority, and requests
-with images are never cut at all, as today. Nothing is promoted by waiting by default: a low request waits
+with images are never cut at all, as today. Waiting moves a request of 1 to 6 up in the line only (one step a
+minute, three at most, never to 8 or 9) and pauses nobody; a 0 waits
 as long as a higher-priority one uses or waits for the model, however long - a paused or waiting request is never
 dropped or errored for waiting, it ends only when its client goes away, asks to stop, or the server stops (a pause
 past ten minutes says so once, `[saguaro] priority: a low answer has been paused for 10 min`); with
@@ -475,13 +480,12 @@ The ceiling: a request may LOWER its rank, never raise it past its principal's c
 (an `"api_key"` entry may carry it like `max_priority`, see *A key's own priority* above), else the run config's
 `"rank_ceiling"` (int 0-9, default 5; a bad value refuses to start the server), else 5. A higher ask is lowered
 to the ceiling and the log says so once per key (`[saguaro] rank 8 asked, kept to the ceiling 2 for key
- 'agents'`); a lower ask is kept. How the ranks and the levels relate: a request that names
-no rank takes its level's - high 8, normal 5, low 2 - under the same ceiling, so with the default ceiling a high
-request stays at 5; a rank the request names is used as it is. The priority levels
-keep their own behaviour (a low answer stepping aside at its next token, the H/N/L conversation control,
-`max_priority`): ranks do not move it, and the two coexist - a request's
-level still decides whether it may step a running answer aside, its rank decides who is admitted next from the
-waiting ones. `SAGUARO_PRIORITY_READS` (off by default) is about those levels' prompt reads, not ranks: on, the
+ 'agents'`); a lower ask is kept. `"rank"` and `"priority"` are the same number under two names: a request that sends
+both runs at its rank, one that sends only a priority has that rank, and `"max_priority"` alone is a key's ceiling for
+both. One difference is kept for old clients: the word `"high"` from a key without a ceiling of its own still steps
+others aside, while its rank stays under the server's ceiling. The H/N/L conversation control (it goes by
+`max_priority`) sets the number of a chat's next turns.
+`SAGUARO_PRIORITY_READS` (off by default) is about those levels' prompt reads, not ranks: on, the
 driver's read queue orders its waiters by the request's level - a high read goes first - and a lower read in
 flight gives way when a high request arrives; ranks order admission whether it is on or off.
 
@@ -3016,6 +3020,7 @@ Every user setting the server and the setup know, generated from `config/setting
 | `drafter` | string | `mtp` | one of: `mtp`, `dflash2`, `dmtp` | `--draft` | DRAFT-1 | How the model drafts (DRAFT-1): its own MTP block (the default), a DFlash2 drafter, or Qwen4-35B-A3B's DMTP block; the setup writes it into the engine's arguments. |
 | `drafting` | string | `auto` | one of: `auto`, `measure`, `on`, `off`, `mtp`, `dflash2` | `--drafting`, `--no-speed-calibration`, `drafting` | DRAFT-1 | Whether and how the drafter runs (DRAFT-1): the setup's auto - measured at the engine's start, measure - the speed calibration keeps it only if it is faster on this PC, on - draft with it, off - without it; the QFN engine reads the same config key with its own drafter choice (auto, mtp, dflash2 or off - strata_control/drafting.py's MODES; a value it does not know falls back to auto). |
 | `exit_on_fail` | bool | `false` |  | `--exit-on-fail` | CFG-1 | End the process when the model fails to load, instead of keeping the port up with the page that says what went wrong; under a supervisor the process ends on a failed load either way. |
+| `fair_slice_s` | float | `60.0` | float at least 0 | `fair_slice_s` | SCHED-8 | Equal requests take turns: one that has waited this many seconds gets the place of the one with the same priority that has been running longest; 0: off, an answer keeps its place to the end. Unset, 60 applies only where the engine runs several chats and keeps a paused one in memory. |
 | `fit_max_tokens` | bool | `false` |  | `--fit-max-tokens`, `fit_max_tokens` | ERR-2 | Clamp max_tokens to the remaining context instead of rejecting the request (the default rejects with a 400, ERR-2, like llama.cpp). |
 | `full_context_conversations` | int | `parallel` | int at least 0 |  | CTX-3 | How many conversations get a full-context guarantee - G, the CTX-3 guarantee's conversation count; "parallel" (the default) = every conversation, as 1.3.10. |
 | `gdn_p40` | bool | `true` |  |  | PLAT-1 | A decode window's GatedDeltaNet step on the Pascal kernel that loads every token's inputs while the head's state is on its way (was SAGUARO_GDN_P40): true (the default - on on a Pascal card, where the kernel's arch guard allows), false - gdn_step_norm_multi_kernel. Bitwise that kernel's values. The old env name is still read at load (one notice line) when the settings block does not name this key. |
