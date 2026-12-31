@@ -24,7 +24,7 @@ ignored.  All four plan items are fixed.  No GPU of any kind was used - no engin
 
 ## Tests (CPU-only, fake fetches, no network, no engine)
 
-- `tools.test_quant_tree_wiring` 65 ok (+13: `QuantOptionOwnNames` 3, `TreeLeafTakeAsks` 4, `TreeLeafTakeGivenDir` 5 - the question
+- `tools.test_quant_tree_wiring` 65 ok (+12: `QuantOptionOwnNames` 3, `TreeLeafTakeAsks` 4, `TreeLeafTakeGivenDir` 5 - the question
   before the download, --yes / --download-model, the note's order; the given-dir in place / missing / wrong sha256 / partial).
 - `tools.test_quant_tree` 17 ok.  Regressions: `test_setup_quant_choices` + `test_setup_download` 13 ok; `test_setup_preview` +
   `test_setup_menus` 48 ok; `test_unattended_start` 7 ok; `test_maya_metal` + `test_maya_models` 90 ok.
