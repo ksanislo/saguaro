@@ -1006,6 +1006,12 @@ bool HostLoop::open(Row& r) {
     // checkpoint stood on (it goes), and a slid window comes back over cell 0 (G4: after a failed restore or
     // unslide the record kept its split, and the write at 0 fell below it)
     if (mt.reuse == 0) store_.restart(*rec);
+    // chat-tags-145: the request's chat tags, kept beside the record's hint - display only, never the match.
+    // A record that went back to an earlier point (an edit, a branch) first loses the tags whose position lies
+    // past it: what they stood for is no longer there.  Then this request's tags join at the position its
+    // prompt ends at (a tag already there moves to the front; the 4 used last stay).
+    store_.prune_tags(*rec, (int64_t) rec->fed.size());
+    if (!r.req.tags.empty()) store_.tag(*rec, r.req.tags, (int64_t) r.req.prompt.size());
     r.rec = rec;
     r.hold.clear();
     r.reused = (int64_t) rec->fed.size();

@@ -1180,6 +1180,8 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
     }
     u64(r.img_keys.size());   // (last: a file from before them just ends here)
     for (uint64_t k : r.img_keys) u64(k);
+    u64(r.tags.size());   // chat-tags-145: the gateway's chat tags, most recent first (a file from before them carries the trailer right here)
+    for (const ChatTag& t : r.tags) u64(t.tag), u64((uint64_t) t.pos);
     return out;
 }
 
@@ -1217,6 +1219,8 @@ bool Store::plan_log(const Record& r, Save& s, std::string& err) const {
     u64(r.img_keys.size());
     for (const uint64_t k : r.img_keys) u64(k);
     u64(ckpt.size());
+    u64(r.tags.size());   // chat-tags-145: the gateway's chat tags (the head ends at the table: a commit from before them carries no tags)
+    for (const ChatTag& t : r.tags) u64(t.tag), u64((uint64_t) t.pos);
 
     const int64_t same = r.commit && r.same_mark == r.mark ? std::min(r.same, (int64_t) r.fed.size()) : 0;
     auto add = [&](uint64_t a, uint64_t b, uint64_t size, uint64_t skip, std::vector<Piece> at) {
@@ -1616,6 +1620,8 @@ Record* Store::fork(Record& r, int64_t pos, int64_t hint, std::string& err) {
         if (q.pos < pos) x->points.push_back(q);
     x->mark = r.mark;
     x->img_keys = r.img_keys;
+    for (const ChatTag& t : r.tags)   // chat-tags-145: the tags that stand at or before the fork's point
+        if (t.pos <= pos) x->tags.push_back(t);
     x->dirty = true;
     return x;
 }
@@ -1798,6 +1804,7 @@ void Store::go_back(Record& r) {
     } else if (!stands || !restore_checkpoint(r, err)) {
         restart(r);
     }
+    prune_tags(r, (int64_t) r.fed.size());   // chat-tags-145: a record that went back to an earlier point loses the tags past it
     r.dirty = true;
 }
 
@@ -1806,6 +1813,7 @@ void Store::restart(Record& r) {
     r.fed.clear();
     r.same = 0;
     r.img_keys.clear();
+    r.tags.clear();   // chat-tags-145: the chat starts over: the tags stood for what is no longer there
     r.ckpt_tokens.clear();
     r.ckpt_fixed.clear();
     r.points.clear();
@@ -1817,6 +1825,28 @@ void Store::restart(Record& r) {
     for (size_t i = 0; i < r.views.size(); ++i)
         if (windowed(i) && r.views[i].split > 0) r.views[i].split = 0, moved = true;
     if (moved) recount(r), ++stats_.unslides;
+}
+
+void Store::tag(Record& r, std::span<const uint64_t> tags, int64_t pos) {
+    claim(r);
+    // (reverse: each goes to the front, so the span lands at the front in its sent order - the first tag sent
+    //  is the most recent; one already there takes the new position and moves up)
+    for (auto it = tags.rbegin(); it != tags.rend(); ++it) {
+        const uint64_t t = *it;
+        auto at = std::find_if(r.tags.begin(), r.tags.end(), [t](const ChatTag& q) { return q.tag == t; });
+        if (at == r.tags.end()) {
+            if (r.tags.size() >= kMaxChatTags) r.tags.pop_back();
+            r.tags.insert(r.tags.begin(), ChatTag{t, pos});
+        } else
+            at->pos = pos, std::swap(*at, r.tags.front());
+    }
+    r.dirty = true;   // the tags are part of the record: its file is written with them anew
+}
+
+void Store::prune_tags(Record& r, int64_t pos) {
+    const size_t n = r.tags.size();
+    std::erase_if(r.tags, [pos](const ChatTag& q) { return q.pos > pos; });
+    if (r.tags.size() != n) r.dirty = true;   // (the tags are part of the record: its file goes stale with them)
 }
 
 bool Store::park(Record& r, std::string& err) {
@@ -2672,6 +2702,28 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
             return false;
         }
     }
+    // chat-tags-145: the gateway's chat tags, most recent first.  A file from before them carries the trailer
+    // right here (or ends) and takes none; a count past kMaxChatTags is not a count but a trailer's first bytes
+    r.tags.clear();
+    if (in.left() != 0 && in.left() != kTrailer) {
+        uint64_t nt = 0;
+        if (!in.u64(nt) || nt > kMaxChatTags || nt * 16 > in.left()) {
+            err = "conv: " + path + " is cut in its chat tags";
+            return false;
+        }
+        for (uint64_t i = 0; i < nt; ++i) {
+            uint64_t t = 0, p = 0;
+            if (!in.u64(t) || !in.u64(p)) {
+                err = "conv: " + path + " is cut in its chat tags";
+                return false;
+            }
+            r.tags.push_back(ChatTag{t, (int64_t) p});
+        }
+        if (in.left() != 0 && in.left() != kTrailer) {
+            err = "conv: " + path + " is cut in its chat tags";
+            return false;
+        }
+    }
     // the trailer (file_hash.hpp): a file from before it ends here and stands on its lengths
     if (in.left() == 0) return true;
     const uint64_t body = in.pos, have = in.hash.digest();
@@ -2747,6 +2799,19 @@ bool Store::read_commit(const LogFile& f, const LogCommit& c, const std::string&
     r.img_keys.resize(count(8));
     raw(r.img_keys.data(), r.img_keys.size() * 8);
     const uint64_t ckpt = u64();
+    // chat-tags-145: the gateway's chat tags, most recent first.  A commit from before them ends at the table
+    // right here and takes none; one that does not fill the head to the table fails as corrupt (the save
+    // before it may read)
+    r.tags.clear();
+    if (ok && at < table) {
+        const size_t nt = count(16);
+        ok = ok && nt <= kMaxChatTags;
+        for (size_t i = 0; ok && i < nt; ++i) {
+            const uint64_t t = u64();
+            const uint64_t p = u64();
+            r.tags.push_back(ChatTag{t, (int64_t) p});
+        }
+    }
     const size_t np = spec_.state.size();
     ok = ok && at == table && (ckpt == 0 || ckpt == np);
     r.commit = c.hash;

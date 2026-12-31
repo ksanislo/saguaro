@@ -284,6 +284,27 @@ void EngineServer::reader(sched::HostLoop& loop) {
                     if (it != b.sampling->end() && it->second.t == wire::Value::T::Int && it->second.i >= 0)
                         s.root_doc = it->second.i;
                 }
+                // chat-tags-145: the request's chat tags, comma-joined hex (the gateway's X-Saguaro-Chat-Tag):
+                // kept beside the record's hint, display only, never the match.  A tag that is not hex takes
+                // none - the same gate as the img_keys above (the server's own validation is the gate)
+                if (b.sampling) {
+                    if (auto it = b.sampling->find("ctag"); it != b.sampling->end() && it->second.t == wire::Value::T::Str) {
+                        const std::string v = it->second.s;
+                        size_t i = 0;
+                        bool ok = !v.empty();
+                        while (ok && i <= v.size()) {
+                            const size_t j = v.find(',', i);
+                            const std::string part =
+                                v.substr(i, j == std::string::npos ? std::string::npos : j - i);
+                            ok = !part.empty() && part.size() <= 16 &&
+                                 part.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+                            if (ok) s.tags.push_back((uint64_t) std::strtoull(part.c_str(), nullptr, 16));
+                            if (j == std::string::npos) break;
+                            i = j + 1;
+                        }
+                        if (!ok) s.tags.clear();
+                    }
+                }
                 loop.submit(std::move(s));
             } else if (kind == wire::Bstop::msg_kind) {
                 loop.cancel(wire::decode_bstop(f).slot);
