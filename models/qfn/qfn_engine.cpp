@@ -93,7 +93,6 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 // (qfn_store_test), and these four served the strata program's generate.cpp, which the host does not compile.)
 #include "saguaro_qfn/core/conversation_memory.hpp"
 #include "saguaro_qfn/core/park_policy.hpp"
-#include "saguaro_qfn/core/park_numa.hpp"   // X3: SAGUARO_PARK_NUMA - parked 16 MiB segments land on the parking thread's node
 #include "saguaro_qfn/core/ram_giveback_policy.hpp"   // P125y: expert RAM tier first, conversations second, grow back calm
 #include "saguaro_qfn/core/ple_auto.hpp"   // PLAN-ple-disk-stalls item 1: --ple-io auto's decision (the pure rule)
 #include "saguaro_qfn/core/park_release.hpp"
@@ -114,7 +113,6 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro/mem/gpu_queues.hpp"      // prime_hw_queues (moved from here)
 #include "saguaro/mem/host_arena.hpp"      // p3-memory-modes (MEM-11 / ARCH 5.6): the dedicated step's all-at-load ensure_all (the arena itself is layer.cpp's host_arena())
 #include "saguaro/platform/lock.hpp"       // p3-memory-modes (MEM-11, ARCH 5.7 "Host locking per OS"): the platform lock library - the mlock arena, the pin check's figures, the ERR-12 fix line
-#include "saguaro_qfn/core/numa_place.hpp"      // p3-plan-at-load (CTX-3a): the card's NUMA node (device_numa_node)
 #if defined(SAGUARO_GPU_METAL)
 #include "platform/mac_facts.hpp"   // p3-plan-at-load (CTX-3a): the engine's own macOS keep-free (arena_keep), the Metal pool's OS allowance (MU-5: the rule moved here from engine/arena_budget.h)
 #endif

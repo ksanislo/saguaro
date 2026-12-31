@@ -94,6 +94,21 @@ set(SAGUARO_QFN_SRC_SESSION
   src/core/session_dir.cpp
   src/core/session_log.cpp)
 
+# qfn-kv-145 step 2 (the map's S2, D3): the engine's elastic K/V driver - KvRoom, models/qfn's one file that is
+# the engine's K/V growth (--kv-grow: the K/V pools hold physical memory only for the cells the requests reach,
+# the expert cache's slots giving the room, qfn_kv_room.cpp's ensure/trim) - leaves the model host's build here.
+# The host's K/V is runtime/conv's Store's: the parts grow (Store::ensure_cells), the window slides a long chat's
+# older cells to the host tier and an idle chat parks (store.hpp:35's window rule; the family's side of it is
+# models/qfn/tests/qfn_store_test.cpp) - and KvRoom's only caller is generate.cpp's main()
+# (src/program/generate.cpp:997, its include at :276), which the host does not compile; no host TU names KvRoom.
+# So it rides the strata program's SOURCES - both backends' strata target, the SAGUARO_QFN_SRC_SESSION seat's
+# shape - and NOT saguaro_qfn_host's.  strata keeps it until S10 folds the engine's K/V growth away with
+# generate.cpp.  (The host's other wires to the engine's memory files - the expert cache's VMM arena, the load's
+# vmm reads, numa_placement's NUMA calls - stay: they need the shared VMM range layer and the NUMA seats
+# runtime/mem does not carry on this base yet; the report names them.)
+set(SAGUARO_QFN_SRC_KVROOM
+  ../../models/qfn/qfn_kv_room.cpp)
+
 # The CUDA / HIP seat of the engine: the .cu companions and the CUDA-only units.  (remote_expert_opt.cu,
 # mtp_gguf.cpp, dflash2.cpp, dmtp.cpp and nv_defaults.cpp are the CUDA / HIP tree's; conv_chunks.cpp is
 # PLAN-p3-conv-owned-kv's conversation-owned K/V chunks - the Metal build's step owns its K/V and does not
@@ -170,7 +185,6 @@ set(SAGUARO_QFN_SRC_PROGRAM
   ../../models/qfn/qfn_turbo.cpp
   ../../models/qfn/qfn_tier.cpp      # the adaptive expert tier, the resident RAM copy, the elastic K/V
   ../../models/qfn/qfn_resident.cpp
-  ../../models/qfn/qfn_kv_room.cpp
   ../../models/qfn/qfn_split.cpp    # the layer split's windows, shared with the model host
   src/program/load_helpers.cpp      # the helpers generate.cpp and the load share
   src/program/evict_experts.cpp
