@@ -2383,8 +2383,11 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
        ("" if family in ("qfn", "qwen4") and len(chosen) == 2 and QF.peer_pair(chosen) else
         f": the model's layers are split across the {len(chosen)}"      # (a mismatched pair: its layout comes later)
         if len(chosen) > 1 and family not in ("hy4", "ik2") else
-        f": {len(chosen)} cards as {len(chosen) // 2} pairs - the model host runs a copy of the model per pair "
-        "(tensor parallel), that many answers at once (inkling-copies-145)" if len(chosen) > 1 and family == "ik2"
+        # (an odd count says its leftover card too, as set_up_ik2 does - "not used (no partner)")
+        (f": {len(chosen)} cards as {len(chosen) // 2} pairs - the model host runs a copy of the model per pair "
+         "(tensor parallel), that many answers at once"
+         + ("; the last card has no partner and is not used" if len(chosen) % 2 else "")
+         + " (inkling-copies-145)") if len(chosen) > 1 and family == "ik2" \
         and IK2F.copies_cards(chosen) else
         ": the experts are split across the two (the first holds the rest)" if len(chosen) > 1 and family == "ik2"
         else ""))
