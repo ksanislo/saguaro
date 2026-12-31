@@ -1318,6 +1318,254 @@ void direct_fetch_counts(const fs::path& root) {
     fs::remove_all(d);
 }
 
+// ---- save-room-145: a full session folder stops refusing the newest chats.  dir_room drops the file of the
+// coldest record that may go - the file tier's first (a chat that left the RAM), then the records whose state is
+// wholly in RAM (their file is a copy beside the RAM one), each least recently used first, roots last - and the
+// chat stays, answerable from RAM and unsaved until it is used again or leaves the RAM.  A save that could never
+// fit is refused plainly with nothing evicted for it, and a refused turn save is not tried again for nothing.
+
+// How many times a line stands in what was said.
+int times(const std::string& s, const char* w) {
+    int n = 0;
+    for (size_t at = 0; (at = s.find(w, at)) != std::string::npos; at += std::strlen(w)) ++n;
+    return n;
+}
+
+// How many chats' files stand in a folder.
+int sgcv_files(const fs::path& d) {
+    int n = 0;
+    for (const auto& e : fs::directory_iterator(d))
+        if (e.path().extension() == ".sgcv") ++n;
+    return n;
+}
+
+void save_room_cases(const fs::path& root, const model::ModelSpec& s, FakeMemory& mem) {
+    // one chat's file: every record here holds two tokens and one fixed part, so every probe file is the same size
+    uint64_t one = 0;
+    {
+        const fs::path d = root / "save_room_probe";
+        fs::create_directories(d);
+        conv::StoreConfig c = cfg(d, 4, 8);
+        c.append = false;
+        c.dir_keep_free = 0;
+        conv::Store st(s, mem, c);
+        auto rs = make_records(st, 1);
+        std::string err;
+        CHECK(st.save(*rs[0], err), "probe save: %s", err.c_str());
+        one = fs::file_size(rs[0]->file);
+    }
+    CHECK(one > 0, "the probe's file has bytes");
+    if (!one) return;
+    // a folder of `chats` chats' worth, and a little slack over it: a save's need and a file's size are the same
+    // bytes, but the slack keeps the folder's arithmetic off a knife edge (always less than one chat)
+    const auto room_cfg = [&](const fs::path& d, int chats) {
+        conv::StoreConfig c = cfg(d, 10, 10);
+        c.append = false;
+        c.dir_keep_free = 0;
+        c.dir_cap = (uint64_t) chats * one + one / 4;
+        return c;
+    };
+    const auto no_cfg = [&](const fs::path& d, uint64_t cap) {
+        conv::StoreConfig c = cfg(d, 10, 10);
+        c.append = false;
+        c.dir_keep_free = 0;
+        c.dir_cap = cap;
+        return c;
+    };
+
+    // the newest chat's file: the coldest record whose state is wholly in RAM gives its file up, the chat stays
+    // answerable from RAM and unsaved - and is saved again when it is used
+    {
+        const fs::path d = root / "save_room_newest";
+        fs::create_directories(d);
+        conv::Store st(s, mem, room_cfg(d, 3));
+        auto rs = make_records(st, 3);
+        std::string err;
+        for (conv::Record* r : rs) CHECK(st.save(*r, err), "save: %s", err.c_str());
+        const std::vector<std::string> files = {rs[0]->file, rs[1]->file, rs[2]->file};
+        CHECK(fs::exists(files[0]) && fs::exists(files[1]) && fs::exists(files[2]), "three chats saved");
+        conv::Record* x = st.create(9, err);
+        CHECK(x != nullptr, "create: %s", err.c_str());
+        if (!x) return;
+        x->fed = {7, 8};
+        const std::string said = capture_stderr(d, [&] { CHECK(st.save(*x, err), "the newest chat saves: %s", err.c_str()); });
+        CHECK(!fs::exists(files[0]) && fs::exists(files[1]) && fs::exists(files[2]), "the coldest one's file gave its room");
+        CHECK(rs[0]->tier == conv::Tier::device && rs[0]->unsaved_for_room && rs[0]->file.empty() && rs[0]->commit == 0,
+              "the chat stays in RAM, unsaved (%d)", (int) rs[0]->tier);
+        CHECK(has(said, "the file of a chat of 2 tokens in RAM leaves for room"), "%s", said.c_str());
+        CHECK(st.match(std::vector<int32_t>{1, 100, 5}, 1).rec == rs[0], "the chat is still answerable from RAM");
+        // used again: its file is written again - and then the next coldest gives its room
+        rs[0]->fed.push_back(77);
+        rs[0]->dirty = true;
+        st.touch(*rs[0]);
+        CHECK(st.save(*rs[0], err), "the chat is saved when it is used again: %s", err.c_str());
+        CHECK(!rs[0]->dirty && !rs[0]->unsaved_for_room && fs::exists(rs[0]->file), "its file is here again");
+        CHECK(rs[1]->unsaved_for_room && !fs::exists(files[1]), "the next coldest gave its room");
+        CHECK(fs::exists(files[2]) && !rs[2]->unsaved_for_room && fs::exists(x->file), "the newer ones stand");
+    }
+
+    // the idle pass that would save it only to push another file out leaves it be (Store::rest_in_file)
+    {
+        const fs::path d = root / "save_room_rest";
+        fs::create_directories(d);
+        conv::Store st(s, mem, room_cfg(d, 1));
+        auto rs = make_records(st, 2);
+        std::string err;
+        CHECK(st.save(*rs[0], err), "save: %s", err.c_str());
+        CHECK(st.save(*rs[1], err), "save: %s", err.c_str());
+        CHECK(rs[0]->unsaved_for_room && !fs::exists(rs[0]->file), "the first one's file went for the newer one");
+        const uint64_t saves = st.stats().saves;
+        std::string why;
+        const uint64_t gave = st.rest_in_file(*rs[0], why);
+        CHECK(gave == 0 && has(why, "went for room"), "no churn: %llu / %s", (unsigned long long) gave, why.c_str());
+        CHECK(st.stats().saves == saves, "nothing was written to do it: %llu", (unsigned long long) st.stats().saves);
+        CHECK(fs::exists(rs[1]->file) && !rs[1]->unsaved_for_room, "the one that stands is saved");
+    }
+
+    // never a chat in use - and the file tier's files go before the in-RAM ones', the coldest of all first
+    {
+        const fs::path d = root / "save_room_order";
+        fs::create_directories(d);
+        conv::Store st(s, mem, room_cfg(d, 5));
+        std::string err;
+        auto rs = make_records(st, 3);   // Q the coldest, then P, then R (busy below)
+        conv::Record *Q = rs[0], *P = rs[1], *R = rs[2];
+        for (conv::Record* r : rs) CHECK(st.save(*r, err), "save: %s", err.c_str());
+        const std::vector<std::string> files = {Q->file, P->file, R->file};
+        CHECK(st.rest_in_file(*P, err) > 0 && P->tier == conv::Tier::file, "P leaves the card for its file");
+        R->busy = true;
+        // T: parked, and its bytes in RAM gone - part of its state is only in its file
+        conv::Record* T = st.create(11, err);
+        CHECK(T != nullptr && st.save(*T, err) && st.park(*T, err), "T: %s", err.c_str());
+        T->parked[0].clear();
+        // S: on the file tier and a read under way
+        conv::Record* S = st.create(12, err);
+        CHECK(S != nullptr && st.save(*S, err) && st.rest_in_file(*S, err) > 0, "S: %s", err.c_str());
+        S->fetch = std::make_shared<conv::Fetch>();
+        conv::Record* U = st.create(13, err);   // (the newest chat: the folder is at its limit, one file must go)
+        CHECK(U != nullptr, "create: %s", err.c_str());
+        U->fed = {13, 14};
+        const std::string p_file = P->file;
+        const std::string said = capture_stderr(d, [&] { CHECK(st.save(*U, err), "the newest saves: %s", err.c_str()); });
+        S->fetch = nullptr;
+        CHECK(!fs::exists(p_file), "the file-tier file went first, though Q is the coldest of all");
+        CHECK(fs::exists(files[0]) && fs::exists(files[2]) && fs::exists(S->file) && fs::exists(T->file),
+              "a chat in use, one being read and one whose bytes are only in the file all stand");
+        CHECK(!Q->unsaved_for_room && !R->unsaved_for_room && !T->unsaved_for_room, "they were not touched");
+        CHECK(has(said, "a saved conversation of 2 tokens leaves") && !has(said, "in RAM leaves for room"), "%s", said.c_str());
+        CHECK(st.records().size() == 5, "the dropped one is gone: %zu", st.records().size());
+    }
+
+    // a refused turn save is not tried again - and says nothing - until something changed
+    {
+        const fs::path d = root / "save_room_gated";
+        fs::create_directories(d);
+        conv::Store st(s, mem, room_cfg(d, 1));
+        std::string err;
+        conv::Record* A = make_records(st, 1).front();
+        CHECK(st.save(*A, err), "save: %s", err.c_str());
+        A->busy = true;   // (never a chat in use: nothing may go for its save)
+        conv::Record* X = st.create(9, err);
+        CHECK(X != nullptr, "create: %s", err.c_str());
+        X->fed = {9, 10};
+        const std::string said = capture_stderr(d, [&] {
+            CHECK(!st.turn_save(*X, err), "the save is refused");
+            CHECK(has(err, "size limit"), "the refusal says why: %s", err.c_str());
+        });
+        CHECK(times(said, "[host] turn save") == 1, "one line per chat and cause: %s", said.c_str());
+        CHECK(st.stats().room_refusals == 1, "one refused try: %llu", (unsigned long long) st.stats().room_refusals);
+        // the next turns: nothing changed, so nothing is tried and nothing is said
+        const std::string quiet = capture_stderr(d, [&] {
+            for (int i = 0; i < 5; ++i) CHECK(!st.turn_save(*X, err) && err.empty(), "gated: %s", err.c_str());
+        });
+        CHECK(quiet.empty() && st.stats().room_refusals == 1, "not tried again: %s / %llu", quiet.c_str(),
+              (unsigned long long) st.stats().room_refusals);
+        // used again (a new turn, a new stamp): tried again, and the same cause is not said twice
+        st.touch(*X);
+        CHECK(!st.turn_save(*X, err) && has(err, "size limit"), "tried again: %s", err.c_str());
+        CHECK(st.stats().room_refusals == 2, "%llu", (unsigned long long) st.stats().room_refusals);
+        X->fed.push_back(11);
+        const std::string again = capture_stderr(d, [&] { CHECK(!st.turn_save(*X, err), "tried again: %s", err.c_str()); });
+        CHECK(again.empty() && st.stats().room_refusals == 3, "the same cause is not said twice: %s", again.c_str());
+        // a file gone from the folder: the gate lifts and the save goes
+        A->busy = false;
+        st.drop(*A);
+        CHECK(st.turn_save(*X, err), "room now: %s", err.c_str());
+        st.wait_io();
+        CHECK(fs::exists(X->file) && !X->dirty && X->refused_cause.empty(), "the chat is saved");
+    }
+
+    // a chat larger than the whole limit: refused plainly, and nothing leaves for a save that could never fit
+    {
+        const fs::path d = root / "save_room_toobig";
+        fs::create_directories(d);
+        uint64_t two = 0;
+        {
+            conv::StoreConfig c = no_cfg(d, 0);   // (no limit: the chat is written)
+            conv::Store st(s, mem, c);
+            auto rs = make_records(st, 1);
+            std::string err;
+            CHECK(st.save(*rs[0], err), "save: %s", err.c_str());
+            two = fs::file_size(rs[0]->file);
+        }
+        CHECK(two > 0, "the chat that stands has bytes");
+        conv::Store st(s, mem, no_cfg(d, two / 2));
+        std::string err;
+        auto rs = make_records(st, 1);
+        rs[0]->fed.assign(1000, 5);   // (a file of more than the limit: its header alone is past it)
+        const std::string said = capture_stderr(d, [&] {
+            CHECK(!st.turn_save(*rs[0], err), "refused");
+            CHECK(has(err, "is larger than the session folder's size limit"), "%s", err.c_str());
+        });
+        CHECK(st.stats().room_refusals == 1 && times(said, "[host] turn save") == 1, "one refusal, one line: %s", said.c_str());
+        const std::string quiet = capture_stderr(d, [&] { CHECK(!st.turn_save(*rs[0], err) && err.empty(), "gated: %s", err.c_str()); });
+        CHECK(quiet.empty() && sgcv_files(d) == 1, "nothing left the folder: %s / %d files", quiet.c_str(), sgcv_files(d));
+    }
+
+    // a restart: the folder holds the newest chats; the one whose file went for room is not among them
+    {
+        const fs::path d = root / "save_room_restart";
+        fs::create_directories(d);
+        conv::StoreConfig c = room_cfg(d, 3);
+        conv::Store st(s, mem, c);
+        auto rs = make_records(st, 4);
+        std::string err;
+        for (conv::Record* r : rs) CHECK(st.save(*r, err), "save: %s", err.c_str());
+        CHECK(rs[0]->unsaved_for_room && !fs::exists(rs[0]->file), "the oldest one's file went");
+        CHECK(sgcv_files(d) == 3, "%d files stand", sgcv_files(d));
+        conv::Store fresh(s, mem, c);
+        const int loaded = fresh.load_dir();
+        CHECK(loaded == 3, "load_dir: %d", loaded);
+        CHECK(fresh.match(std::vector<int32_t>{4, 103, 5}, 4).rec != nullptr, "the newest chat comes back");
+        CHECK(fresh.match(std::vector<int32_t>{1, 100, 5}, 1).rec == nullptr, "the one whose file went is a new chat");
+    }
+
+    // no cascade: K chats and M turns each are K + K x M saves - no chat is written again only to push another out
+    {
+        const fs::path d = root / "save_room_cascade";
+        fs::create_directories(d);
+        constexpr int k = 3, turns = 4;
+        conv::Store st(s, mem, room_cfg(d, k));
+        std::string err;
+        auto rs = make_records(st, k);
+        for (conv::Record* r : rs) CHECK(st.save(*r, err), "save: %s", err.c_str());
+        const uint64_t saves = st.stats().saves, bytes = st.stats().save_bytes;
+        CHECK(saves == (uint64_t) k, "%llu saves", (unsigned long long) saves);
+        for (int t = 0; t < turns; ++t)
+            for (conv::Record* r : rs) {
+                r->fed.push_back((int32_t) (t + 1));
+                r->dirty = true;
+                st.touch(*r);
+                CHECK(st.save(*r, err), "turn %d: %s", t, err.c_str());
+            }
+        CHECK(st.stats().saves == (uint64_t) (k + k * turns), "K + K x M saves: %llu of %d",
+              (unsigned long long) st.stats().saves, k + k * turns);
+        CHECK(st.stats().save_bytes - bytes <= (uint64_t) (k * turns) * 8 * one, "no cascade of writes: %llu",
+              (unsigned long long) (st.stats().save_bytes - bytes));
+        CHECK(st.stats().room_refusals == 0, "no refusal: %llu", (unsigned long long) st.stats().room_refusals);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2268,6 +2516,7 @@ int main() {
     }
 
     exit_save_cases(root, s, mem);
+    save_room_cases(root, s, mem);
 
 #ifndef _WIN32
     growing_files(root);

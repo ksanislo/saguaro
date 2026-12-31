@@ -205,6 +205,20 @@ struct Record {
     std::vector<int64_t> same_points;
     bool older = false;              // its file's last save was damaged: the one before it came back, `fed` is that one's
     bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
+    // save-room-145: a save dir_room refused for want of room, and the state then - the record's stamp, its token
+    // count, the folder's epoch (a file gone from it since) and the replaced files the writer's flusher has taken
+    // away.  The periodic turn save is not tried again - and says nothing - until one of them changes
+    // (Store::turn_save); the refusal is said once per chat and cause, not once per try.  Empty cause: none stood.
+    uint64_t refused_stamp = 0;
+    size_t refused_tokens = 0;
+    uint64_t refused_epoch = 0;
+    uint64_t refused_flushed = 0;
+    std::string refused_cause;
+    // save-room-145: its file went for room (dir_room dropped it to make room for a newer save): the record
+    // counts as not saved - its RAM copy is the only one.  It is saved when it is used again, or when it has to
+    // leave the RAM (leave, the exit save, send out) - never at once only to push another file out (the idle
+    // passes that would save it only to do that leave it be: HostLoop::idle_for, Store::rest_in_file).
+    bool unsaved_for_room = false;
     std::chrono::steady_clock::time_point kept_at{};   // its rest was last tried and did not go (idle_at stays: the turn save waits by it)
     std::chrono::steady_clock::time_point unsaved_at{};   // its save last failed (tried again a delay later; idle_at stays)
     std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock; the epoch
@@ -258,6 +272,7 @@ struct StoreStats {
     uint64_t park_bytes = 0, restore_bytes = 0;
     double park_ms = 0, restore_ms = 0;
     uint64_t save_bytes = 0, save_bad = 0;   // written to the disk; append_verify's differing chunks
+    uint64_t room_refusals = 0;   // save-room-145: dir_room refused a save for want of room (each refused try)
     uint64_t window_grows = 0, window_gives = 0;   // SAGUARO_HOST_WINDOW_GROWS: the quiet point's grows / a need's
     uint64_t window_grow_bytes = 0, window_give_bytes = 0;   // gives, and the bytes each moved
 };
@@ -343,6 +358,14 @@ public:
     IoState fetch(Record& r);
     // Its file written in the background (true: under way, or the file is current; it stays on its tier).
     bool begin_save(Record& r, std::string& err);
+    // The periodic turn save's try (HostLoop::save_due).  begin_save, with the room refusals gated: a save dir_room
+    // refused for want of room is not tried again - and says nothing - until something changed (a file gone from
+    // the folder, the record used or dropped, a new turn: Record::refused_*), and its refusal is said once per
+    // chat and cause, not once per try.  True: the save is under way, or the file is current.  False, not begun:
+    // `err` empty - nothing changed since the refusal, no try made (the caller skips, says nothing); `err` set -
+    // the refusal's reason, said here when the cause is a new one for this record (a room refusal), or by the
+    // caller as before (any other failure).
+    bool turn_save(Record& r, std::string& err);
     // The local day's file writes are past write_budget: no turn save now; a chat that leaves the RAM and the exit write as usual.
     bool over_write_budget();
     // The record is about to be used: a write of it stops (it stays dirty and is written after its next turn).
@@ -496,7 +519,18 @@ private:
                      const std::vector<model::PartView>* direct = nullptr) const;
     bool read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes, std::string& err,
                   const std::vector<model::PartView>* direct = nullptr) const;
-    bool dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFreed* freed = nullptr);   // `replaces`: the file this save takes the place of   // QFN's make_room_locked
+    // `replaces`: the file this save takes the place of; `self`: the record whose save asks (its file is in use -
+    // it stays).  QFN's make_room_locked.
+    bool dir_room(uint64_t need, uint64_t replaces, std::string& err, RoomFreed* freed = nullptr, const Record* self = nullptr);
+    // save-room-145: whether a record's state is wholly in RAM - every part's bytes in its regions (device tier)
+    // or in its parked / kept bytes (host tier).  Only such a record's file may leave for room: dropping it
+    // leaves the chat answerable from RAM.  A part whose bytes are only in the file (a windowed part's RAM cells
+    // gone) disqualifies it - its file is the only copy of them.
+    bool ram_whole(const Record& r) const;
+    // save-room-145: a RAM record's file leaves for room - the record stays, its RAM copy the only one of it now.
+    void forget_file(Record& r);
+    // save-room-145: the room refusal, remembered on the record (turn_save's gate and its one line per cause).
+    void refuse_room(Record& r, const std::string& err);
     void leave(Record& r);      // its memory goes: to its file, or for good
     void to_file(Record& r);
     void lose(Record& r);       // its memory goes and could not be saved: it stays as its file has it, without one it is dropped
@@ -535,6 +569,9 @@ private:
     StoreConfig cfg_;
     std::vector<Record*> recs_;
     uint64_t next_id_ = 1, tick_ = 0;
+    uint64_t dir_epoch_ = 0;   // save-room-145: the folder's files changed - one left it on this thread (dir_room,
+                               // drop, load_dir's sweep).  A refused save's gate reads it: something gone means
+                               // room may have come back, the save may be tried again.
     StoreStats stats_;
     std::string write_day_;          // over_write_budget's local day and its landed bytes
     uint64_t day_written_ = 0;

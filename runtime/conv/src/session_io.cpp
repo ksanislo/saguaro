@@ -482,7 +482,8 @@ void SessionIo::flusher() {
                          f.old.empty() ? "" : " - the file it replaces stays");
         } else if (!f.old.empty()) {
             std::error_code ec;
-            std::filesystem::remove(f.old, ec);
+            if (std::filesystem::remove(f.old, ec))
+                replaced_gone_.fetch_add(1, std::memory_order_relaxed);   // (save-room-145: a file left the folder - turn_save's gate reads it)
         }
         lk.lock();
     }

@@ -2609,6 +2609,9 @@ conv::Record* HostLoop::idle_for(double s) {
     for (conv::Record* rec : store_.records()) {
         if (rec->busy || rec->root || rec->tier != conv::Tier::device || rec->idle_at == Clock::time_point{}) continue;
         if (rec->fed.empty() || (rec->dirty && (int64_t) rec->fed.size() < cfg_.save_min_tokens)) continue;
+        // (save-room-145) a clean chat whose file went for room is not saved again at once only to push another
+        // file out - it is saved when it is used again, or when it has to leave the RAM for good
+        if (!rec->dirty && rec->unsaved_for_room) continue;
         if (std::chrono::duration<double>(store_.now() - std::max(rec->idle_at, rec->kept_at)).count() < s) continue;
         if (!oldest || rec->idle_at < oldest->idle_at) oldest = rec;
     }
@@ -2643,8 +2646,11 @@ double HostLoop::save_due() {
         const double left = cfg_.save_delay_s - std::chrono::duration<double>(now - std::max(rec->idle_at, rec->unsaved_at)).count();
         if (left <= 0) {
             std::string err;
-            if (!store_.begin_save(*rec, err)) {
-                std::fprintf(stderr, "[host] turn save: %s\n", err.c_str());
+            if (!store_.turn_save(*rec, err)) {
+                // (save-room-145) a room refusal is gated in turn_save: nothing changed since it, nothing said
+                if (err.empty()) continue;
+                if (rec->refused_cause.empty())
+                    std::fprintf(stderr, "[host] turn save: %s\n", err.c_str());   // (not a room refusal: said every try, as before)
                 rec->unsaved_at = now;   // (tried again after another delay; the exit save tries too)
             }
             return 0;   // (one a call: beginning it may have dropped another record)
