@@ -85,7 +85,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
+from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, status_snapshot, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
 from serve.families import ds4_pictures, glimmer, glm_pictures, hy4_pictures, ik2_vision, ling_pictures, mistral5, mm3_pictures, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts, Inkling 2's, Ling's, GLM's, DeepSeek's and Hy4's picture facts)
@@ -1217,6 +1217,7 @@ NONFINITE = "non-finite"
 # what Service._sliced yields when the loop guard ends an answer (a loop that came back): run() ends it, "stop"
 LOOP_STOP = object()
 SEGMENT = object()          # separates one engine call's tokens from the next's in segments() (run's drain)
+_STAMP_UNSET = object()     # engine_stamp has not read build/<target>.stamp yet (fast-status-145 caches it)
 # ... and the answer it gets when that happens before any answer text (never a silent end after the thinking)
 LOOP_STOP_NOTE = "(The answer was stopped: the model kept repeating itself.)"
 # a request's max_tokens lowers the thinking budget only at or below this (Service.run)
@@ -4764,6 +4765,8 @@ class Service:
         #                                                  the idle stop sees it
         self.vision_lifecycle = VisionLifecycle(self)    # P11 server split: vision encoder lifecycle methods
         self.metrics_tracker = MetricsTracker(self)      # P11 server split: metrics and rate tracking methods
+        self._engine_stamp = _STAMP_UNSET                # (fast-status-145: the build stamp is read once)
+        self.status_snapshot = None                      # (fast-status-145: serve() starts it under SAGUARO_FAST_STATUS)
         self.updater = Updater(SAGUARO_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # (GLM-5.3 has no <|im_end|>) encodes to its TEXT pieces, whose ids occur inside ordinary answers -
@@ -6743,6 +6746,111 @@ class Service:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
         return self.metrics_tracker.metrics(all_requests)
+
+    # ---- fast-status-145: the status answers never wait for work.  With SAGUARO_FAST_STATUS the routes below
+    # answer from StatusSnapshot (serve/status_snapshot.py), a dict a background thread refreshes; these four
+    # build the very bodies the routes answer with, so the refresher and the live route cannot drift.  The snapshot
+    # read holds no lock across a read/load/tokenize/save, starts no child process and touches no disk in the
+    # request: the refresher does the disk (the build stamp, cached here) and the NVML (already the telemetry's
+    # background sampler) out of band.  OFF until measured: the routes answer live without it.
+
+    def engine_stamp(self):
+        """The engine's build stamp for /health, read ONCE (build/<target>.stamp does not change while this server
+        runs): the snapshot refresher must not read the disk on every refresh (fast-status-145)."""
+        if self._engine_stamp is _STAMP_UNSET:
+            eng = getattr(self, "engine", None)
+            self._engine_stamp = engine_build_stamp(
+                exe=(getattr(eng, "spawn", None) or getattr(eng, "args", None) or (None,))[0],
+                config_path=self.config_path)
+        return self._engine_stamp
+
+    def status_payload(self) -> dict:
+        """GET /status's body: what the model is doing right now (the route's own figures)."""
+        with self.status_lock:
+            s = dict(self.status)
+            answering = self.latest_request in self.current_requests
+        now = time.time()
+        if s.get("busy"):
+            s["elapsed_s"] = round(now - s["started"], 1)
+            if answering:
+                s["tokens_per_s"] = round(self._tok_s(), 1)
+                s["tokens_per_s_mean"] = round(self._tok_s_mean(), 1)
+        s.pop("started", None)
+        return s
+
+    def slots_payload(self) -> list:
+        """GET /slots's body: one row per conversation place the engine answers at once."""
+        loaded = not hasattr(self.engine, "alive") or self.engine.alive()
+        with self.status_lock:
+            busy = bool(self.status.get("busy"))
+            active = self.active
+        n_slots = max(1, int(getattr(self.engine, "multi", 0) or 0))
+        slots = [{"id": i, "n_ctx": self.engine.max_context,
+                  "is_processing": busy if n_slots == 1 else i < active} for i in range(n_slots)]
+        return slots if loaded else []
+
+    def models_payload(self) -> dict:
+        """GET /v1/models (and /models)'s body: the loaded model and its aliases, each under its own id."""
+        loaded = not hasattr(self.engine, "alive") or self.engine.alive()
+        model = {"id": self.model, "object": "model", "owned_by": "saguaro",
+                 "status": {"value": "loaded" if loaded else "unloaded"},
+                 "meta": {"n_ctx": self.engine.max_context},
+                 # (the same capacity under the name generic OpenAI-compatible
+                 # clients read on a model listing: DeepSeek Harness's pi-ai discovery,
+                 # open-webui, llama.cpp's server clients, ... - n_ctx stays above;
+                 # no max_output_tokens: a client asking for the whole context as output gets a 400)
+                 "context_length": self.engine.max_context,
+                 # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
+                 "architecture": {"input_modalities": ["text"] if not self.reads_images else
+                                  ["text", "image", "video"] if isinstance(self.vision, Vision) else
+                                  ["text", "image"],
+                                  "output_modalities": ["text"]}}
+        if self.aliases:                       # F11 (QFN #297): the aliases, each listed under its own
+            model["aliases"] = list(self.aliases)   # id - they are the loaded model's own names
+        data = [model, *({**model, "id": x, "alias_of": self.model} for x in self.aliases)]
+        return {"object": "list", "data": data if loaded or self.unloaded else []}
+
+    def health_payload(self) -> dict:
+        """GET /health's body: the run config's recommended settings and the server's state (the route's own)."""
+        rec = {k: v for k, v in self.sampling_defaults.items() if k in ("temperature", "top_p", "top_k", "min_p")}
+        if self.default_effort:   # (MiniMax's and Inkling's by their own names, Qwen3.8's by its three)
+            named = getattr(self.template, "minimax", False) or getattr(self.template, "inkling", False)
+            rec["reasoning_effort"] = (effort_name if named else effort_level)(
+                self.default_effort) or self.default_effort
+            if getattr(self.template, "forced_thinking", False):
+                rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
+            if getattr(self.template, "qwen4", False):   # (Qwen4's own words: low / high / xhigh)
+                rec["reasoning_effort"] = QWEN4_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
+            if getattr(self.template, "hy4", False):   # (Hy4-flash: the level it runs at, none / high)
+                rec["reasoning_effort"] = self.template.effort_shown(self.default_effort) or \
+                    rec["reasoning_effort"]
+        # Hy4-flash alone: its two levels (the page offers these and no others)
+        levels = self.template.thinking_levels() if getattr(self.template, "hy4", False) else None
+        over_alloc = (getattr(self.engine, "info", None) or {}).get("over_allocated")
+        pin_failed = (getattr(self.engine, "info", None) or {}).get("pin_failed")
+        ub = self._context_unbacked()      # (PLAN-ctx-overalloc-notice: the flag and the two figures)
+        return {"status": "updating" if self.updater.busy() else
+                        "reloading" if self.reloading() else "ok",
+                "max_context": self.engine.max_context, "model": self.model,
+                "max_text_file": text_file_limit(self.engine.max_context),
+                "model_label": self.model_label,
+                "model_name_pretty": self.model_name_pretty,
+                "model_quant": self.model_quant,
+                "images": self.reads_images, "api_key": bool(self.api_key), "defaults": rec,
+                "version": SAGUARO_VERSION, "mcp_tools": bool(self.mcp), "unloaded": self.unloaded,
+                "engine_stamp": self.engine_stamp(),
+                **({"overallocated": True} if over_alloc else {}),
+                **({"pin_failed": True} if pin_failed else {}),
+                **({"thinking_levels": levels} if levels else {}),
+                "history_thinking": bool(getattr(self.template, "keeps_thinking", False)),
+                "preserve_thinking": list(getattr(self.template, "preserve_thinking_modes",
+                                                   ("keep",))),
+                "capabilities": self.capabilities(), "supervisor": self.supervisor,
+                "engine_stale": self.engine_stale,
+                **({"copies": self.engine.copies_view()} if hasattr(self.engine, "copies_view") else {}),
+                "context_unbacked": bool(ub and ub["bytes"] > 0),
+                **({"unbacked_need_bytes": ub["need"],
+                    "unbacked_room_bytes": ub["room"]} if ub else {})}
 
     def _gpu_map(self, cards):
         """What fills each GPU (serve/gpu_map.py): the engine's VRAM lines and NVML's cards, with the engine's and the
@@ -10469,6 +10577,10 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            # fast-status-145: with SAGUARO_FAST_STATUS on, the status routes read the snapshot the server
+            # refreshes in the background (serve/status_snapshot.py); None with the switch off or before the
+            # first refresh lands - the routes answer live either way (the payload methods are the same code).
+            snap = svc.status_snapshot.get() if svc.status_snapshot is not None else None
             if path == "/models/sse":
                 self._models_sse()
                 return
@@ -10526,7 +10638,10 @@ def make_handler(svc: Service):
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     try:
-                        m = svc.metrics(all_requests="requests=all" in self.path)
+                        if "requests=all" in self.path:      # (the whole history stays live: rare, and large)
+                            m = svc.metrics(all_requests=True)
+                        else:
+                            m = snap["metrics"] if snap else svc.metrics()
                     except Exception:   # (said in the log - the handler's own traceback goes to a pipe nobody reads)
                         print("[saguaro] /metrics failed:\n" + traceback.format_exc(), flush=True)
                         raise
@@ -10564,70 +10679,9 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path == "/health":
-                # the run config's recommended settings: the web app's Chat defaults until its user picks their own
-                rec = {k: v for k, v in svc.sampling_defaults.items() if k in ("temperature", "top_p", "top_k", "min_p")}
-                if svc.default_effort:   # (MiniMax's and Inkling's by their own names, Qwen3.8's by its three)
-                    named = getattr(svc.template, "minimax", False) or getattr(svc.template, "inkling", False)
-                    rec["reasoning_effort"] = (effort_name if named else effort_level)(
-                        svc.default_effort) or svc.default_effort
-                    if getattr(svc.template, "forced_thinking", False):
-                        rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
-                    if getattr(svc.template, "qwen4", False):   # (Qwen4's own words: low / high / xhigh)
-                        rec["reasoning_effort"] = QWEN4_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
-                    if getattr(svc.template, "hy4", False):   # (Hy4-flash: the level it runs at, none / high)
-                        rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
-                            rec["reasoning_effort"]
-                # Hy4-flash alone: its two levels (the page offers these and no others)
-                levels = svc.template.thinking_levels() if getattr(svc.template, "hy4", False) else None
-                # (PLAN-build-stamp-1310 item 1: the engine's build stamp - which tree it was compiled from -
-                #  read from build/<target>.stamp beside it; None when there is none to show)
-                eng = getattr(svc, "engine", None)
-                eng_stamp = engine_build_stamp(exe=(getattr(eng, "spawn", None) or getattr(eng, "args", None) or (None,))[0],
-                                               config_path=svc.config_path)
-                # p3-plan-at-load (Ken 12-16) + p3-force UPDATE 1 (Ken 12-17, D-041): the engine's
-                #  over-allocation facts - overallocated: true when the load ran an over-allocated plan (INFO
-                #  over_allocated=1 at load: the load warned with the numbers and went on; the shortfall rides
-                #  in /metrics, among the engine's facts), pin_failed: true when a dedicated pin failed (the
-                #  load continues shared, never dedicated).  Absent until the engine says it (an older
-                #  engine's, or a load that has not planned yet) - tools/gate/run.py reads them to refuse an
-                #  unguaranteed engine even if the config was edited after the load.
-                over_alloc = (getattr(svc.engine, "info", None) or {}).get("over_allocated")
-                pin_failed = (getattr(svc.engine, "info", None) or {}).get("pin_failed")
-                ub = svc._context_unbacked()      # (PLAN-ctx-overalloc-notice: the flag and the two figures the
-                #  Monitor's red notice shows - the same live values as the Context bar's red tail)
-                self._json(200, {"status": "updating" if svc.updater.busy() else
-                                            "reloading" if svc.reloading() else "ok",
-                                  "max_context": svc.engine.max_context, "model": svc.model,
-                                  "max_text_file": text_file_limit(svc.engine.max_context),
-                                   "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Maya-S24")
-                                   "model_name_pretty": svc.model_name_pretty,   # (the two parts a page names with:
-                                   "model_quant": svc.model_quant,   #  "Qwen3.8 Flash Next" + "Q8_0"; None: not said)
-                                  "images": svc.reads_images, "api_key": bool(svc.api_key), "defaults": rec,
-                                  "version": SAGUARO_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
-                                  "engine_stamp": eng_stamp,
-                                  **({"overallocated": True} if over_alloc else {}),
-                                  **({"pin_failed": True} if pin_failed else {}),
-                                  **({"thinking_levels": levels} if levels else {}),
-                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it)
-                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
-                                   # PLAN-nc-preserve-thinking step 3: the preserve_thinking modes this run honours
-                                   # (chat_template_kwargs {"preserve_thinking": ...}); the rest are logged once
-                                   # and ignored, never silence
-                                   "preserve_thinking": list(getattr(svc.template, "preserve_thinking_modes",
-                                                                      ("keep",))),
-                                  "capabilities": svc.capabilities(), "supervisor": svc.supervisor,
-                                  "engine_stale": svc.engine_stale,
-                                  **({"copies": svc.engine.copies_view()} if hasattr(svc.engine, "copies_view") else {}),
-                                  # PLAN-ctx-overalloc-notice: whether this run's context is over-allocated (the
-                                  # config is never refused for it, it is flagged) and the two figures the
-                                  # Monitor's red notice shows - need against room, the red tail's own values.
-                                  # The flag is always there (false when the engine reports no whole-context
-                                  # figure or the RAM cannot be read); the figures ride it when there are some
-                                  # (int-14e: named context_unbacked on the 1.4 line - p3-force UPDATE 1,
-                                  #  D-041, retired the over_allocated key for the load's report, overallocated)
-                                  "context_unbacked": bool(ub and ub["bytes"] > 0),
-                                  **({"unbacked_need_bytes": ub["need"],
-                                      "unbacked_room_bytes": ub["room"]} if ub else {})})
+                # fast-status-145: the body is built by Service.health_payload (the same code, live or by the
+                # background snapshot); the route answers without a lock, a child process or a disk read
+                self._json(200, snap["health"] if snap else svc.health_payload())
             elif path == "/api/context":
                 # the dashboard's Context size: the range, the measured cost of the current size, a reload's state
                 if self._authorized():
@@ -10691,51 +10745,19 @@ def make_handler(svc: Service):
             elif path == "/status":
                 if not self._authorized():   # (it carries `tail`: the last 600 characters written)
                     return
-                with svc.status_lock:
-                    s = dict(svc.status)
-                    answering = svc.latest_request in svc.current_requests
-                now = time.time()
-                if s.get("busy"):
-                    s["elapsed_s"] = round(now - s["started"], 1)
-                    if answering:
-                        s["tokens_per_s"] = round(svc._tok_s(), 1)
-                        s["tokens_per_s_mean"] = round(svc._tok_s_mean(), 1)
-                s.pop("started", None)
-                self._json(200, s)
+                # fast-status-145: the body is built by Service.status_payload (live or by the snapshot)
+                self._json(200, snap["status"] if snap else svc.status_payload())
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
-                    loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
-                    model = {"id": svc.model, "object": "model", "owned_by": "saguaro",
-                             "status": {"value": "loaded" if loaded else "unloaded"},
-                             "meta": {"n_ctx": svc.engine.max_context},
-                             # (the same capacity under the name generic OpenAI-compatible
-                             # clients read on a model listing: DeepSeek Harness's pi-ai discovery,
-                             # open-webui, llama.cpp's server clients, ... - n_ctx stays above;
-                             # no max_output_tokens: a client asking for the whole context as output gets a 400)
-                             "context_length": svc.engine.max_context,
-                             # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
-                             "architecture": {"input_modalities": ["text"] if not svc.reads_images else
-                                              ["text", "image", "video"] if isinstance(svc.vision, Vision) else
-                                              ["text", "image"],
-                                              "output_modalities": ["text"]}}
-                    if svc.aliases:                       # F11 (QFN #297): the aliases, each listed under its own
-                        model["aliases"] = list(svc.aliases)   # id - they are the loaded model's own names
-                    data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
-                    self._json(200, {"object": "list", "data": data if loaded or svc.unloaded else []})
+                    # fast-status-145: the body is built by Service.models_payload (live or by the snapshot)
+                    self._json(200, snap["models"] if snap else svc.models_payload())
             elif path == "/props":
                 if self._authorized():
                     self._props()
             elif path == "/slots":
                 if self._authorized():
-                    loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
-                    with svc.status_lock:
-                        busy = bool(svc.status.get("busy"))
-                    n_slots = max(1, int(getattr(svc.engine, "multi", 0) or 0))
-                    with svc.status_lock:
-                        active = svc.active
-                    slots = [{"id": i, "n_ctx": svc.engine.max_context,
-                              "is_processing": busy if n_slots == 1 else i < active} for i in range(n_slots)]
-                    self._json(200, slots if loaded else [])
+                    # fast-status-145: the body is built by Service.slots_payload (live or by the snapshot)
+                    self._json(200, snap["slots"] if snap else svc.slots_payload())
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -11680,6 +11702,25 @@ SERVER_ENV = ("SAGUARO_ENGINE_STALL_S", "SAGUARO_REQUEST_QUIET_S", "SAGUARO_DRAI
     ("SAGUARO_DS4_RESTORE_POINTS", "SAGUARO_DS4_RESTORE_TAIL")
 
 
+def fast_status_on() -> bool:
+    """SAGUARO_FAST_STATUS (default OFF): with it on, the status routes (/health, /status, /slots, /v1/models,
+    /metrics) read a snapshot the server refreshes in the background (serve/status_snapshot.py) instead of
+    building their bodies in the request; the payload methods below build the very same bodies.  Off until
+    measured: off, the routes answer live exactly as before."""
+    v = os.environ.get("SAGUARO_FAST_STATUS")
+    return str(v or "").strip().lower() in ("1", "on", "true", "yes")
+
+
+def start_status_snapshot(svc) -> None:
+    """Start the background status-snapshot refresher when SAGUARO_FAST_STATUS is on (fast-status-145), once per
+    Service: serve() and take_over() both hand a Service the port, and only the first start begins the thread."""
+    if svc.status_snapshot is None and fast_status_on():
+        svc.status_snapshot = status_snapshot.StatusSnapshot(svc)
+        svc.status_snapshot.start()
+        print("[saguaro] SAGUARO_FAST_STATUS is on: /health, /status, /slots, /v1/models and /metrics read a "
+              "snapshot refreshed in the background every 0.2 s", flush=True)
+
+
 def apply_server_env(cfg: dict) -> None:
     """The config's "env" entries this server reads itself (`--env` puts every setting there; the rest go to the
     engine): in effect before it starts."""
@@ -11836,6 +11877,7 @@ def start_heap_trim() -> threading.Thread | None:
 
 def serve(svc: Service, host="127.0.0.1", port=8095, allow=()) -> ThreadingHTTPServer:
     svc.start_telemetry()
+    start_status_snapshot(svc)   # (fast-status-145: the status routes read the background snapshot)
     httpd = Server((host, port), make_handler(svc))
     httpd.allow = list(allow)
     svc.listen = (host, httpd.server_address[1])         # (the dashboard's Port setting starts from it)
@@ -11963,6 +12005,11 @@ class LoadState:
         self._pos = None                          # bytes of the log read so far (None: take the size on first look)
         self.log_start = 0                        # where this start's lines begin (the crash page's log tail)
         self._log_lock = threading.Lock()
+        # fast-status-145 (SAGUARO_FAST_STATUS): the last health() a background refresher built, so /health
+        # answers without reading the engine's log, the build stamp or the notes in the request; None until the
+        # refresher's first look (or with the switch off: the route then builds it live, as before)
+        self._health_snap = None
+        self._health_stop = threading.Event()
         if log_path:
             with contextlib.suppress(OSError):
                 self._pos = self.log_start = Path(log_path).stat().st_size
@@ -12071,6 +12118,27 @@ class LoadState:
                     #  i.e. not under a supervisor and only when saguaro.sh / START-SAGUARO.bat started this server)
                     out["again"] = Path(self.config_path).name
         return out
+
+    def start_health_refresher(self) -> None:
+        """fast-status-145 (SAGUARO_FAST_STATUS): build health() in the background every 0.2 s and swap the
+        finished dict in, so the loading page's /health answers without reading the engine's log, the build
+        stamp or the notes in the request.  take_over() stops it when the real service answers the port."""
+        def loop():
+            while not self._health_stop.is_set():
+                try:
+                    self._health_snap = self.health()
+                except Exception:   # noqa: BLE001 - a failed refresh keeps the last answer; never kill the thread
+                    pass
+                self._health_stop.wait(0.2)
+        threading.Thread(target=loop, name="load-status-snapshot", daemon=True).start()
+
+    def health_snapshot(self) -> dict:
+        """The last health() the refresher built; health() itself before the first one lands or with the switch
+        off (the route's own code either way)."""
+        return self._health_snap if self._health_snap is not None else self.health()
+
+    def stop_health_refresher(self) -> None:
+        self._health_stop.set()
 
     def models_listing(self) -> dict:
         """The /v1/models answer while a SWITCH loads (P125m): the model asked for, listed with status "loading" -
@@ -12299,7 +12367,7 @@ def make_loading_handler(state: LoadState):
             if self._static(path):
                 return
             if path == "/health":
-                body = state.health()
+                body = state.health_snapshot()   # (fast-status-145: the refresher's last health(), or health())
                 self._json(503, body)
                 if body.get("status") == "failed":
                     # (the supervisor has now heard it from us: main() may end) - after the answer left, never
@@ -12366,6 +12434,11 @@ def serve_loading(state: LoadState, host="127.0.0.1", port=8095, allow=()) -> Th
     networks answered (parse_allow) - set before the first connection, kept when the real service takes over."""
     httpd = Server((host, port), make_loading_handler(state))
     httpd.allow = list(allow)
+    if fast_status_on():   # (fast-status-145: /health reads the refresher's last health(); one line at load)
+        state.start_health_refresher()
+        httpd.load_snapshot_stop = state.stop_health_refresher
+        print("[saguaro] SAGUARO_FAST_STATUS is on: the loading page's /health reads a snapshot refreshed in "
+              "the background every 0.2 s", flush=True)
     threading.Thread(target=httpd.serve_forever, daemon=True, kwargs={"poll_interval": 0.05}).start()
     return httpd
 
@@ -12374,6 +12447,10 @@ def take_over(httpd, svc) -> None:
     """The real service takes the same listening socket: no gap, no second bind (issue #20 phase 1).  socketserver
     reads the handler class per connection, so the connection after this line gets the real handler."""
     svc.start_telemetry()
+    stop = getattr(httpd, "load_snapshot_stop", None)   # (fast-status-145: the loading page's refresher ends here)
+    if stop is not None:
+        stop()
+    start_status_snapshot(svc)   # (fast-status-145: the status routes read the background snapshot)
     svc.listen = (httpd.server_address[0], httpd.server_address[1])   # (the dashboard's Port setting starts from it)
     svc.http_server = httpd                              # (the Network setting follows the live allow list)
     httpd.response_service = svc
