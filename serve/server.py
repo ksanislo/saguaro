@@ -5881,7 +5881,8 @@ class Service:
         time, said so in the report.  The caller's log line prints the same words."""
         if self.last_error is None:
             self.last_error = {"code": errors.ENGINE_CRASHED.name,
-                               "message": f"the engine had stopped ({words})", "at": time.time()}
+                               "message": errors.safe_message(f"the engine had stopped ({words})"),
+                               "at": time.time()}
 
     def capacity_state(self) -> tuple:
         """(state, target, error) - the five states and no others (PLAN-serve-capacity-145): ready, loading,
@@ -10864,7 +10865,7 @@ def make_handler(svc: Service):
                     self.wfile.flush()
             except (JobError, KeyError) as exc:
                 payload = {"type": "error", "code": "event_history_unavailable", "param": None,
-                           "message": str(exc), "sequence_number": after + 1}
+                           "message": errors.safe_message(exc), "sequence_number": after + 1}
                 try:
                     self.wfile.write(b"event: error\ndata: " + json.dumps(payload).encode() + b"\n\n")
                 except OSError:
@@ -12220,13 +12221,13 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
                 why = str(e) if svc.stopping else f"{e}; the next request restarts it"
-                err = {"type": "error", "error": {"type": "api_error", "message": why}}
+                err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(why)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except WaitExpired as e:                          # ERR-10: the client's deadline ran out mid-stream
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+                err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(e)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+                err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(e)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
 
     return Handler
@@ -12662,7 +12663,7 @@ class LoadState:
         neither.  None while the load runs or went well."""
         if self.status != "failed":
             return None
-        err = {"message": self.error, "at": self.failed_at or time.time()}
+        err = {"message": errors.safe_message(self.error), "at": self.failed_at or time.time()}
         if self.failed_code:
             err = {"code": self.failed_code, **err}
         return err

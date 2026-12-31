@@ -151,6 +151,37 @@ class ClosedSet(unittest.TestCase):
         self.assertEqual(E.from_exception(plain)["error"]["saguaro_code"], "ERR-2")
         self.assertEqual(E.from_exception(plain, default=E.ENGINE_FAULT)["error"]["saguaro_code"], "ERR-9")
 
+    def test_safe_message_strips_paths_from_error_text(self):
+        """PLAN-capacity-facts-145 step 5: the server's own layout - a log, a config, a model file - never rides to
+        a client in error text; the log keeps the full text.  safe_message is the one helper every place that builds
+        an answer's "message" runs the text through.  A Windows drive, a UNC share and a home are paths by their
+        start; a POSIX run is a path when it ends in a file's extension.  An HTTP route, a model name and a version
+        string cross no separator into a file ending, so they stay, and a message with no path is sent byte for
+        byte."""
+        # a start failure's "(see <log>)" goes, the sentence stays
+        self.assertEqual(E.safe_message("the engine exited before it was ready (see /data/llm/engine.log)"),
+                         "the engine exited before it was ready")
+        # a Windows drive, a UNC share and a home are paths by their start
+        self.assertEqual(E.safe_message(r"the model C:\models\Qwen4-35B.gguf is missing"), "the model is missing")
+        self.assertEqual(E.safe_message("\\\\box\\share\\hold.json is held"), "is held")
+        self.assertEqual(E.safe_message("could not read ~/saguaro/config.json"), "could not read")
+        # a path elsewhere leaves the sentence but not the path
+        out = E.safe_message("the config /etc/saguaro/config.json was refused")
+        self.assertNotIn("/etc/saguaro/config.json", out)
+        self.assertIn("was refused", out)
+        # an HTTP route, a model name and a version string are not paths and stay
+        self.assertEqual(E.safe_message("GET /v1/models?installed=1 failed"), "GET /v1/models?installed=1 failed")
+        self.assertEqual(E.safe_message("the route /capacity and /v1/chat/completions"),
+                         "the route /capacity and /v1/chat/completions")
+        self.assertEqual(E.safe_message("Qwen4-35B-A3B-UD-Q4_K_XL version 1.4.5"),
+                         "Qwen4-35B-A3B-UD-Q4_K_XL version 1.4.5")
+        # a message with no path is sent byte for byte
+        self.assertEqual(E.safe_message("plain  message  unchanged "), "plain  message  unchanged ")
+        # the application: the one conversion every error answer goes through carries no path
+        body = E.from_exception(ValueError("the engine exited before it was ready (see /data/llm/engine.log)"))
+        self.assertNotIn("engine.log", body["error"]["message"])
+        self.assertNotIn("/data/", body["error"]["message"])
+
     def test_saguaro_error(self):
         e = E.SaguaroError("it ended badly")
         self.assertEqual((str(e), e.kind, e.status), ("it ended badly", E.INVALID_REQUEST, 400))
