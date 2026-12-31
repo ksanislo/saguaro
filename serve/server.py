@@ -1189,6 +1189,27 @@ def _memory_refusal(e: BaseException) -> bool:
     return isinstance(e, _MEMORY_REFUSAL)
 
 
+_QFN_DIED = None
+
+
+def _ended_by_itself(error: BaseException) -> bool:
+    """Did the engine end ON ITS OWN - a crash - rather than being ended on purpose (PLAN-capacity-facts-145 step
+    6: /capacity's error.code is engine_crashed only for a crash)?  The line engine's EngineStartFailed (it died
+    before it said READY) and either driver's EngineDied (the process ended, the OOM killer) ended by themselves;
+    the server ending the engine on purpose - EngineStopped (a shutdown, a switch, an unload), EngineFault (an answer
+    the engine ended over its own error), the QFN driver's EngineSilent (a silence timeout the server ended) - did
+    not.  The driver's classes (serve/qfn_engine.py - hand-edited source) are imported lazily and cached, as
+    _memory_refusal does."""
+    global _QFN_DIED
+    if _QFN_DIED is None:
+        from serve import qfn_engine as QE
+        _QFN_DIED = (QE.EngineDied, QE.EngineSilent)
+    qfn_died, qfn_silent = _QFN_DIED
+    if isinstance(error, (EngineStopped, EngineFault, qfn_silent)):
+        return False                              # (ended on purpose: a stop, a fault, a silence timeout)
+    return isinstance(error, (EngineStartFailed, EngineDied, qfn_died))
+
+
 def _job_error_kind(status: int):
     """The closed set's kind for a JobError / StoreBusy answered at this HTTP status (the branch review's F2):
     409 is an admin action against a busy state (ERR-6); 400 / 410 / 413 are the request's own - a parameter out
@@ -12555,9 +12576,12 @@ class LoadState:
         if self.exit_code is not None and not lines:
             lines = engine_log_tail(self.log_path, self.log_start)   # (died but attached no lines: its log has them)
         self.crash_lines = lines[-20:]
-        # PLAN-serve-capacity-145: /capacity's error code for this failure - the engine's own crash is ERR-14, a
-        # config the schema refuses is ERR-12; anything else (no engine died, no schema problem) says no code
-        self.failed_code = (errors.ENGINE_CRASHED.name if (self.exit_code is not None or self.crash_lines)
+        # PLAN-serve-capacity-145: /capacity's error code for this failure - the engine's own crash (ended ON ITS
+        # OWN, with its exit code or its last lines as the proof) is ERR-14, a config the schema refuses is ERR-12;
+        # anything else (an engine ended on purpose - a stop, a fault, a silence timeout - or no engine died, no
+        # schema problem) says no code
+        self.failed_code = (errors.ENGINE_CRASHED.name
+                            if (_ended_by_itself(error) and (self.exit_code is not None or self.crash_lines))
                             else errors.CONFIG_INVALID.name if isinstance(error, settings_schema.SettingsError)
                             else None)
 

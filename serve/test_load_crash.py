@@ -24,8 +24,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import models as models_mod  # noqa: E402  (SWITCH_FILE: the note the buttons leave)
 from serve import server as SV  # noqa: E402  (the module under test: its ROOT and helpers get patched)
-from serve.server import (EngineDied, EngineStartFailed, LoadState, StrataEngine, engine_exit_words,  # noqa: E402
-                          engine_log_tail, serve_loading)
+from serve.server import (EngineDied, EngineFault, EngineStartFailed, EngineStopped, LoadState, StrataEngine,  # noqa: E402
+                          engine_exit_words, engine_log_tail, serve_loading)
 from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs for the page's modules)
 from serve.test_starting import real_wait_s, req, wait_gone  # noqa: E402
 
@@ -171,6 +171,35 @@ class HealthOfACrash(unittest.TestCase):
         self.open()
         self.crash()
         self.assertNotIn("again", json.loads(req(self.base, "GET", "/health")[2]))
+
+
+class FailedCode(unittest.TestCase):
+    """PLAN-capacity-facts-145 step 6: /capacity's error.code is engine_crashed only for an engine that ended ON
+    ITS OWN - a crash - and not for one ended on purpose (a stop, a fault, a silence timeout), even when it carries
+    the same proof (an exit code, its last lines).  No GPU: fail() is called with the exceptions a start can raise."""
+
+    def test_the_code_is_engine_crashed_only_for_an_engine_that_ended_by_itself(self):
+        from serve import qfn_engine as QE
+
+        def code_for(error):
+            error.exit_code = -11                              # (the proof: a real exit code, however it ended)
+            error.lines = ["saguaro: FATAL: could not allocate 61 GB"]
+            state = LoadState("Test-Model", api_key="")
+            state.fail(error)
+            return state.failed_code
+
+        # ended by itself: the crash, from either driver
+        self.assertEqual(code_for(EngineStartFailed("the engine exited before it was ready")), "engine_crashed")
+        self.assertEqual(code_for(EngineDied("the engine ended")), "engine_crashed")
+        self.assertEqual(code_for(QE.EngineDied("the engine ended")), "engine_crashed")
+        # ended on purpose: a stop, a fault, a silence timeout - the same proof, but no crash code
+        self.assertIsNone(code_for(EngineStopped("the server stopped it")))
+        self.assertIsNone(code_for(EngineFault("a GPU fault ended the answer")))
+        self.assertIsNone(code_for(QE.EngineSilent("the engine said nothing")))
+        # no engine died at all: no code
+        state = LoadState("Test-Model", api_key="")
+        state.fail(RuntimeError("the model folder is gone"))
+        self.assertIsNone(state.failed_code)
 
 
 class LoadAgain(unittest.TestCase):
