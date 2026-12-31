@@ -5975,8 +5975,18 @@ class Service:
         ctx_out = {}
         if per_chat:
             ctx_out["per_chat"] = per_chat
-        if "context" in adv:
-            ctx_out["advised"] = adv["context"]
+        # (PLAN-capacity-facts-145 step 1: context.advised is the LAST KNOWN value of this model on this machine,
+        #  kept beside the remembered load times.  While the engine runs it is the figure computed now - remembered
+        #  for the next time this model is not loaded; a config change of that model drops the memory.  With the
+        #  engine not running it is the remembered figure, left out when this machine never loaded the model.)
+        if alive:
+            advised = adv.get("context")
+            if advised:
+                self._remember_advised(advised)
+        else:
+            advised = self._remembered_advised()
+        if advised:
+            ctx_out["advised"] = advised
         if panel:
             ctx_out["total"] = total
             ctx_out["active"] = panel["active"]["tokens"]
@@ -6063,6 +6073,43 @@ class Service:
                                            "read": collections.deque(maxlen=20),
                                            "bpt": collections.deque(maxlen=50)}
         return f
+
+    # ---- PLAN-capacity-facts-145 step 1: the last known context.advised of each model on this machine, kept
+    # ---- beside the remembered load times (the speed facts) and dropped when that model's config changes.
+
+    def _remember_advised(self, value) -> None:
+        """The figure /capacity just computed for the loaded model, remembered for the times it is not loaded -
+        with the run config's stamp: a config that changed since (however it changed - a write through the page
+        keeps mtime but not ctime) drops the remembered value at the next look."""
+        if not value:
+            return
+        f = self._speed_facts()
+        f["advised"] = value
+        f["advised_cfg"] = _cfg_stamp(self.config_path)
+
+    def _remembered_advised(self, model=None):
+        """The last known advised of one model (None: this machine never loaded it, or its config changed since -
+        the remembered value is dropped then, for good)."""
+        f = (self.speed_facts or {}).get(model or self.model)
+        if not f:
+            return None
+        v = f.get("advised")
+        if not v:
+            return None
+        if not _cfg_stamp_fresh(f.get("advised_cfg")):
+            f.pop("advised", None)
+            f.pop("advised_cfg", None)
+            return None
+        return v
+
+    def _remembered_advised_all(self) -> dict:
+        """{model name: last known advised} for ?installed=1 - the fresh ones; the stale ones drop here."""
+        out = {}
+        for name in list((self.speed_facts or {}).keys()):
+            v = self._remembered_advised(name)
+            if v:
+                out[name] = v
+        return out
 
     def _note_speeds(self, stat, prompt_n, n, read_n, eng_read, sampling, last) -> None:
         """PLAN-serve-capacity-145 step 4: this request's figures into the loaded model's speed facts.
@@ -11127,7 +11174,8 @@ def make_handler(svc: Service):
                     if q_installed in ("1", "true", "yes", "on"):
                         cap = svc.capacity()
                         out["data"] = capacity.installed_entries(
-                            svc.model_listing(), loaded_aliases=svc.aliases, advise=svc.advise,
+                            svc.model_listing(), loaded_aliases=svc.aliases,
+                            advised_seen=svc._remembered_advised_all(),
                             loaded_advised=(cap.get("context") or {}).get("advised"),
                             engine_alive=loaded,
                             error=cap.get("error") if cap.get("state") == "failed" else None,
@@ -12599,13 +12647,11 @@ class LoadState:
         adv = capacity.advise_facts(slots, per_chat, None, facts.get("advise"))
         if slots:
             out["slots"] = {"total": slots, "busy": 0, "advised": adv.get("slots", slots)}
-        ctx = {}
         if per_chat:
-            ctx["per_chat"] = per_chat
-        if "context" in adv:
-            ctx["advised"] = adv["context"]
-        if ctx:
-            out["context"] = ctx
+            # (PLAN-capacity-facts-145 step 1: context.advised is the LAST KNOWN value of this model on this
+            #  machine - the running server's memory beside the load times, which this page (a start of its own,
+            #  before any engine was there) does not have: left out, never guessed.)
+            out["context"] = {"per_chat": per_chat}
         out["queued"] = 0                            # (a request now gets the 503 that says the model is loading)
         out["paused"] = 0
         out["priority_range"] = [0, 9]
@@ -12624,11 +12670,33 @@ class LoadState:
         root = Path(self.config_path).parent if self.config_path else ROOT
         out = {"object": "list",
                "data": capacity.installed_entries(models.described(root, self.config_path),
-                                                  advise=(self.static_facts or {}).get("advise"),
                                                   engine_alive=self.status != "failed",
                                                   error=self.error_answer())}
         self._listing_cache = (now, out)
         return out
+
+
+def _cfg_stamp(path):
+    """(path, mtime_ns, size, ctime_ns) of a config file (PLAN-capacity-facts-145 step 1) - kept beside a
+    remembered advised; None when the file cannot be stat'd."""
+    try:
+        st = Path(path).stat()
+    except (OSError, TypeError, ValueError):
+        return None
+    return (str(path), st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+
+
+def _cfg_stamp_fresh(stamp) -> bool:
+    """A stamp still describing its file: None (no config known when the value was remembered) stays fresh; a
+    changed stat - mtime, size or ctime, however the file changed - or a gone file does not."""
+    if stamp is None:
+        return True
+    path, mtime_ns, size, ctime_ns = stamp
+    try:
+        st = Path(path).stat()
+    except (OSError, TypeError, ValueError):
+        return False
+    return (st.st_mtime_ns, st.st_size, st.st_ctime_ns) == (mtime_ns, size, ctime_ns)
 
 
 def notes_dir() -> Path:

@@ -397,6 +397,36 @@ class CapacityAnswer(unittest.TestCase):
         out = check_capacity(svc.capacity())
         self.assertEqual(out["context"]["advised"], CTX // 4)
 
+    def test_the_advised_is_remembered_beside_the_load_times(self):
+        """PLAN-capacity-facts-145 step 1: context.advised / context_advised is the LAST KNOWN value of each model
+        on this machine, kept beside the remembered load times: sent also while the model is not loaded; a model
+        never loaded on this machine gets none; a changed config of that model drops the remembered value."""
+        svc = self.svc(multi=4)
+        svc.advise = {"context": 4096}                       # (the owner's lower figure: the one computed now)
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["context"]["advised"], 4096)
+        self.assertEqual(svc._speed_facts()["advised"], 4096)          # (remembered beside the load times)
+        svc.engine.running = False
+        svc.unloaded = True                                   # (the idle unload ended the engine)
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "unloaded")
+        self.assertEqual(out["context"]["advised"], 4096)              # (still sent: the last known value)
+        rows = [{"file": "maya-x.json", "path": "/x/maya-x.json", "model": "Test-Model-30B-A3B",
+                 "ok": True, "running": False, "used": 1, "static": {"per_chat": CTX}},
+                {"file": "maya-y.json", "path": "/x/maya-y.json", "model": "Other-Model-8B",
+                 "ok": True, "running": False, "used": 0, "static": {"per_chat": 32768}}]
+        by_id = {e["id"]: e for e in capacity.installed_entries(rows, advised_seen=svc._remembered_advised_all())}
+        self.assertEqual(by_id["Test-Model-30B-A3B"]["context_advised"], 4096)   # (the remembered figure rides)
+        self.assertNotIn("context_advised", by_id["Other-Model-8B"])             # (never loaded: left out)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "maya-x.json"
+            cfg.write_text("{}", encoding="utf-8")
+            svc.config_path = str(cfg)
+            svc._remember_advised(4096)                        # (remembered under this config's stamp)
+            self.assertEqual(svc._remembered_advised(), 4096)
+            cfg.write_text('{"max_context": 8192}', encoding="utf-8")   # (the config changed)
+            self.assertIsNone(svc._remembered_advised())       # (dropped, for good)
+
     def test_abilities_and_images(self):
         out = check_capacity(self.svc().capacity())
         self.assertIs(out["images"], False)
