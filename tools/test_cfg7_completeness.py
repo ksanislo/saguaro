@@ -389,6 +389,9 @@ KEY_PINS = {
                       "show this server's value (the schema's default where the block leaves it out); the block's "
                       "name is the schema's container, not an entry"),
     },
+    "serve/auth.py": {
+        "api_key": K("api_key"),
+    },
     "serve/savings.py": {
         "live_prices": K("live_prices"),
     },
@@ -396,7 +399,6 @@ KEY_PINS = {
         "host_notes": X(DESC),                #  (serve/qfn_host.py's own lines, printed at the start)
         "aliases": K("aliases"),
         "allow": K("allow"),
-        "api_key": K("api_key"),
         "arch": X(DESC),
         "args": X(ENGINE_ARGS),
         "host_ignored": X("qfn_host.to_host's words for the start line, never in a file"),

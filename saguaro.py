@@ -9620,7 +9620,11 @@ def server_command(cfg_path: Path, a) -> tuple:
             args = cfg.get("args") or []
     port = a.port or cfg.get("port") or 8080
     host = a.host or cfg.get("host") or "127.0.0.1"
-    key = a.api_key or cfg.get("api_key")
+    from serve import auth  # noqa: E402  (the server's key checks: the one rule for which key a start runs
+    #  with - --api-key, then $SAGUARO_API_KEY, then the config's.  1.4.4: this line read the flag and the
+    #  config only, so a start whose key came from the environment warned "no API key" after every switch
+    #  while every route answered 401 without the key; serve/server.py's main reads it through the same one)
+    key = auth.first_key(a.api_key, cfg)
     cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--config", str(cfg_path),
            "--port", str(port)]
     if a.host:
@@ -9641,7 +9645,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     info = {"model": cfg.get("model_name", MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
             "label": start_label(cfg),                   # ("MiniMax M3.1 · Maya-XS": what the screen's card shows)
             "context": ctx, "dashboard": f"http://{here}:{port}/", "api": f"http://{here}:{port}/v1",
-            "log": cfg.get("log"), "key": (key or "").split(",")[0],      # (its dashboard reads /metrics with it)
+            "log": cfg.get("log"), "key": key,      # (its dashboard reads /metrics with it)
             "gpus": [int(g) for g in gpus if g.strip().isdigit()]}         # (its load: one part each, in this order)
     env = dict(os.environ, SAGUARO_RESTART_ON_UPDATE="1")  # (the dashboard may update Saguaro)
     if S.UI is not None:                               # (the setup's screen shows the same in its card, and reads

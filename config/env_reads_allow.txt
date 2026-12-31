@@ -968,6 +968,8 @@ saguaro.py	SAGUARO_SH
 saguaro.py	SAGUARO_UPDATE_REEXEC
 serve/admin.py	SAGUARO_MOCK_RELOAD_S
 serve/admin.py	SAGUARO_RESTART_ON_UPDATE
+serve/auth.py	SAGUARO_API_KEY
+serve/auth.py	SAGUARO_API_KEY_FILE
 serve/families/ik2.py	SAGUARO_IK2_SLOT_DIR
 serve/frontend.py	SAGUARO_DS4_KEEP_THINKING
 serve/httpserver.py	SAGUARO_HTTP_BACKLOG

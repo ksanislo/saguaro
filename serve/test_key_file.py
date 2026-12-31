@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -68,6 +69,31 @@ class KeyFile(unittest.TestCase):
                 self.assertIsNone(p.poll(), "the server ended")
                 time.sleep(0.2)
         self.assertEqual((models("from-file"), models("from-config"), models("")), (200, 401, 401))
+
+
+class TheStartsOwnKey(unittest.TestCase):
+    """auth.first_key: the one plain key saguaro.py's start text and screen use, whatever form the keys have."""
+
+    def first(self, given="", cfg=None, **env):
+        from serve import auth
+        with patch.dict(os.environ, env):
+            for k in ("SAGUARO_API_KEY", "SAGUARO_API_KEY_FILE"):
+                if k not in env:
+                    os.environ.pop(k, None)
+            return auth.first_key(given, cfg)
+
+    def test_every_form_and_the_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "keys.json"
+            f.write_text(json.dumps([{"key": "from-file", "name": "house"}, "second"]), encoding="utf-8")
+            self.assertEqual(self.first(cfg={"api_key": [{"key": "a", "manage": "none"}, "b"]}), "a")
+            self.assertEqual(self.first(cfg={"api_key": "k1,k2"}), "k1")
+            self.assertEqual(self.first(cfg={"api_key": "cfg"}, SAGUARO_API_KEY_FILE=str(f)), "from-file")
+            self.assertEqual(self.first(SAGUARO_API_KEY="env", SAGUARO_API_KEY_FILE=str(f)), "env")
+            self.assertEqual(self.first("flag", SAGUARO_API_KEY="env"), "flag")
+            f.write_text("{", encoding="utf-8")
+            self.assertEqual(self.first(cfg={"api_key": "cfg"}, SAGUARO_API_KEY_FILE=str(f)), "")
+            self.assertEqual(self.first(cfg={}), "")
 
 
 if __name__ == "__main__":

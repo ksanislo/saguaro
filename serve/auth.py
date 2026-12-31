@@ -21,12 +21,52 @@ models: an entry's "manage" field is "none", "load" or "all" (or absent - today'
 management route).  serve/server.py's key_entries validates the field at startup; the handler's
 _manage_need asks manage_allows and refuses with a 403 when a key lacks the right a route needs.
 
+`resolve_api_key` (PLAN-switch-direct-145 item 1) is the one rule for which key a start runs with -
+--api-key's value, then $SAGUARO_API_KEY, then the config's - used by serve/server.py's main and by
+saguaro.py's start text, so the two never disagree (1.4.4: the start text warned "no API key" after a
+switch while the environment's key was active and every route answered 401 without it).
+
 CPU only; no GPU, no engine, no card.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import os
+
+
+def resolve_api_key(given, cfg) -> str | list:
+    """The key a start runs with, in the server's own order: --api-key's value, then $SAGUARO_API_KEY (the
+    server's --api-key default reads it), then the config's "api_key".  One rule for serve/server.py's
+    main and saguaro.py's start text (PLAN-switch-direct-145 item 1).  Returns the key itself - callers
+    decide what to say about it, and none prints it or a part of it."""
+    if given:
+        return given
+    from_env = os.environ.get("SAGUARO_API_KEY", "")
+    if from_env:
+        return from_env
+    return (cfg or {}).get("api_key") or ""
+
+
+def first_key(given, cfg) -> str:
+    """One plain key of those a start runs with ("" = none): for saguaro.py's start text and its screen, which reads
+    /metrics with it.  The same order as the server: the flag, $SAGUARO_API_KEY, the key file, the config's.  A key
+    file that cannot be read gives "" here; the server says why and does not start."""
+    path = os.environ.get("SAGUARO_API_KEY_FILE")
+    if path:
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                cfg = {"api_key": json.load(f)}
+        except (OSError, ValueError, RecursionError):
+            cfg = {}
+    value = resolve_api_key(given, cfg)
+    for k in value if isinstance(value, list) else str(value).split(","):
+        k = k.get("key") if isinstance(k, dict) else k
+        if isinstance(k, str) and k.strip():
+            return k.strip()
+    return ""
+
 
 # the three rights a key entry's "manage" may name, weakest first (PLAN-serve-key-rights-145)
 MANAGE_LEVELS = ("none", "load", "all")
