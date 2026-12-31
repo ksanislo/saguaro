@@ -9401,7 +9401,11 @@ def server_command(cfg_path: Path, a) -> tuple:
             args = cfg.get("args") or []
     port = a.port or cfg.get("port") or 8080
     host = a.host or cfg.get("host") or "127.0.0.1"
-    key = a.api_key or cfg.get("api_key")
+    from serve import auth  # noqa: E402  (the server's key checks: the one rule for which key a start runs
+    #  with - --api-key, then $SAGUARO_API_KEY, then the config's.  1.4.4: this line read the flag and the
+    #  config only, so a start whose key came from the environment warned "no API key" after every switch
+    #  while every route answered 401 without the key; serve/server.py's main reads it through the same one)
+    key = auth.resolve_api_key(a.api_key, cfg)
     cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--config", str(cfg_path),
            "--port", str(port)]
     if a.host:

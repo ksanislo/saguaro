@@ -13624,7 +13624,9 @@ def main() -> int:
             print(f'[saguaro] "copies" is for {len(gpu_list(models.read(a.config)))} GPUs: this start runs one engine on '
                   f'--gpu {a.gpu}', flush=True)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
-    api_key = a.api_key or cfg.get("api_key", "")
+    api_key = auth.resolve_api_key(a.api_key, cfg)   # (PLAN-switch-direct-145 item 1: the one rule - --api-key,
+                                                     #  then $SAGUARO_API_KEY, then the config's - saguaro.py's
+                                                     #  start text reads it through the same function)
     try:
         allow = parse_allow(a.allow or cfg.get("allow"))
     except ValueError as e:
