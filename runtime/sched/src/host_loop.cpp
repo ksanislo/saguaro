@@ -556,7 +556,22 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         model_ms += ms;
         decode_due_ms_ = beside && reading_.empty() ? cfg_.decode_share * ms : 0;
         // (the order anew after every part: else a short prompt's last tokens wait for a long read's whole call)
-        if (beside || (m_.reads_yield() && read_order_.size() > 1)) return;
+        if (beside || (m_.reads_yield() && read_order_.size() > 1)) {
+            // (PLAN-first-word-rank-145) the only high one takes up to 2 pieces in a row: the decode steps
+            // between its pieces cost it (16 rows a step), so while it is the only high one it goes twice before
+            // the turn goes on.  At most 2, and only when this row's piece is not under way (an async call's own
+            // landing is its next piece): a lower answer is never stopped for longer than about 2 s - two
+            // by-time pieces, read_chunk's own bound while somebody decodes.
+            if (cfg_.rank_reads && ranked && reading_.empty() && r.used && r.phase == Phase::reading && !r.cancel
+                    && !r.hold.sits_out(now_ms()) && sole_top_reader(r, now)) {
+                const auto a2 = Clock::now();
+                if (read_one(r)) {
+                    model_ms += ms_between(a2, Clock::now());
+                    for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
+                }
+            }
+            return;
+        }
     }
 }
 
@@ -783,6 +798,18 @@ bool HostLoop::rank_paused(const Row& r, Clock::time_point now) const {
     if (!cfg_.rank_reads || r.phase != Phase::reading || r.cancel) return false;
     if (starved(r, now)) return false;
     return higher_rank_waits(row_rank(r, now), now);
+}
+
+// (PLAN-first-word-rank-145) r is the only high one: no queued request and no other reading row stands at r's
+// effective rank or above - then r may take a second piece in a row (read_rows), the decode steps between its
+// pieces costing it (16 rows a step)
+bool HostLoop::sole_top_reader(const Row& r, Clock::time_point now) const {
+    const int mine = row_rank(r, now);
+    for (const Pending& p : queue_)
+        if (effective_rank(p, now) >= mine) return false;
+    for (const Row& o : rows_)
+        if (o.used && !o.cancel && &o != &r && o.phase == Phase::reading && row_rank(o, now) >= mine) return false;
+    return true;
 }
 
 // (PLAN-first-word-rank-145) The pause's log line - one per pause, which chat, how long.  The pause is marked

@@ -5217,6 +5217,33 @@ void rank_read_cases(bool device) {
         CHECK(a_reads[1].size() > 1 && a_reads[1][1] < a_reads[0][1]);   // (on: the piece after the arrival is
                                                                           //  the by-time 768, not the whole chunk)
     }
+    {   // (PLAN step 4) the only high one takes up to 2 pieces in a row: with a long answer decoding beside, the
+        // rank-8 read reaches its first word in fewer steps than the off run (a decode step - 16 rows a step on
+        // the card - between its pieces costs it); the lower answer goes on all the same and answers right
+        int steps[2] = {0, 0};
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 3, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1);
+            const auto pa = prompt_of(91, 64), pb = prompt_of(92, 32), pc = prompt_of(93, 8);
+            r->submit(2, pc, 300, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 2);   // (the long answer)
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            int n = 0;
+            while (r->ev.s[0].toks.empty() && r->ev.s[0].error.empty() && n < 100000) {
+                if (!r->loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                ++n;
+            }
+            steps[on] = n;
+            r->run();
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length" && r->ev.s[2].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+            CHECK(r->ev.s[2].toks == toy::toy_greedy(pc, 300));   // (the lower answer went on and answered right)
+        }
+        std::fprintf(stderr, "[rank-reads] steps to the rank-8 read's first word beside a decoding answer: %d (off), "
+                     "%d (on)\n", steps[0], steps[1]);
+        CHECK(steps[1] < steps[0]);   // (on: two pieces in a row - fewer decode steps between them)
+    }
 }
 
 int main() {

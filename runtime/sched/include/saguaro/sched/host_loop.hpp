@@ -449,6 +449,7 @@ private:
     // (PLAN-first-word-rank-145) a strictly higher rank waits (queued) or runs (reading): the lower reads pause
     bool higher_rank_waits(int rank, Clock::time_point now) const;
     bool rank_paused(const Row& r, Clock::time_point now) const;
+    bool sole_top_reader(const Row& r, Clock::time_point now) const;
     void note_rank_pauses(Clock::time_point now);
     void find_state(Row& r);
     void keep_checkpoint(Row& r);
