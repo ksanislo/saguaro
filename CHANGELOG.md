@@ -38,6 +38,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `model_not_found` naming the models that are installed, on every API (`/v1/chat/completions`, `/v1/responses`,
   `/v1/messages`, the Ollama `/api`); a request that names no model, and the loaded model's own names and `"aliases"`, are
   answered as before. One log line per name.
+- **A failed restart no longer leaves the model stuck.** When the engine died and the cards were not free yet for the new start, every
+  later request got "the model is starting" and nothing started it any more. The next request now starts it again.
 - **One key file for all models** (`SAGUARO_API_KEY_FILE`). Keys with their own priority or rights could only stand in a
   model's config, so a switch to a model without them left the server without a key. The file holds for every model.
 - **Status answers never wait for work.** `/health`, `/status`, `/slots`, `/v1/models`, `/metrics` and the loading page's

@@ -597,6 +597,11 @@ class HostCopies:
         return str(self.copies[0].cfg.get("mmproj") or "")   #  engine carries it - the family's picture module reads the geometry from it)
 
     @property
+    def known_ctx(self) -> int:
+        """The last context reported, also while no copy runs (a failed restart): the next request starts them again."""
+        return max((c.engine.known_ctx for c in self.copies if c.engine is not None), default=0)
+
+    @property
     def max_context(self) -> int:
         return max((c.engine.max_context for c in self.copies if c.engine is not None), default=0)
 

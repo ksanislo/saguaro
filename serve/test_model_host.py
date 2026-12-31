@@ -564,6 +564,9 @@ out = sys.stdout.buffer
 out.write(handshake.engine_hello("toy", "0", "fake"))
 out.flush()
 read_frame()                                    # (the hello_ack)
+if MODE == "refuse":                            # (the cards are not free: it ends during its load)
+    print("saguaro-model: card 0 is short by 4.84 GiB", file=sys.stderr, flush=True)
+    sys.exit(1)
 out.write(wire.encode("info", {"entries": {"family": "toy", "multi": 1, "logprobs": 20}}))
 out.write(wire.encode("ready", {"max_context": 8192, "stop": True}))
 out.flush()
@@ -595,12 +598,17 @@ class FakeHostTest(unittest.TestCase):
     answer stays plain, and a host that writes a token without its row - or another token's - is refused with a
     clear sentence, never answered with a missing entry."""
 
-    def engine(self, mode):
+    def engine_args(self, mode):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         script = d / "fake_host"
         script.write_text(FAKE_HOST.replace("@PY@", sys.executable).replace("@ROOT@", str(ROOT)).replace("@MODE@", mode))
         script.chmod(0o755)
+        return [str(script)]
+
+    def engine(self, mode):
+        script = Path(self.engine_args(mode)[0])
+        d = script.parent
         cfg = {"engine": "model-host", "exe": str(script), "pack": "toy", "family": "toy"}
         e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(d / "host.log"))
         self.addCleanup(e.close)
@@ -627,6 +635,30 @@ class FakeHostTest(unittest.TestCase):
             run(e, [5, 6], 4, {"logprobs": True})
         self.assertIn("did not write the logprobs", str(cm.exception))
         self.assertTrue(e.alive())               # (the refusal is this request's: the host goes on)
+
+    def test_a_failed_restart_keeps_the_context(self):
+        # (mangonel, 12-31: killed, the restart found the cards not free yet - and every request after it got "the
+        #  model is starting" for ever, because the context was gone and no request reached the next start)
+        e = self.engine("ok")
+        n = e.max_context
+        self.assertGreater(n, 0)
+        good, e.args = e.args, self.engine_args("refuse")
+        e.proc.kill()
+        with self.assertRaises(RuntimeError):
+            e.restart()
+        self.assertEqual((e.max_context, e.known_ctx), (0, n))
+        self.assertFalse(e.alive())
+        from serve.frontend import ChatTemplate
+        from serve.server import ByteTokenizer, Service
+        svc = Service(e, ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        ids, _, _ = svc.prepare([{"role": "user", "content": "hi"}], None, {}, 8)    # (no 503: it goes to the start)
+        self.assertTrue(ids)
+        with self.assertRaises(RuntimeError):
+            svc.ensure_engine()
+        svc._start_failure = None                                    # (START_RETRY_S later, the cards free)
+        e.args = good
+        svc.ensure_engine()
+        self.assertEqual((e.alive(), e.max_context), (True, n))
 
     def test_qwen_s_finished_answers_are_remembered(self):
         # (a client sends the reply back without its thinking: the next prompt takes the engine's own tokens, serve/qfn_engine.py's TurnReuse)

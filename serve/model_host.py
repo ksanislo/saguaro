@@ -298,6 +298,7 @@ class ModelHostEngine:
     """One `saguaro-model` process, driven over wire 3."""
 
     QUIET_S = 0.5          # a heartbeat (None) when the slot has been quiet this long
+    known_ctx = 0          # the last context reported: outlives a failed restart, so the next request starts the host again
     PLACE_S = 120.0        # the bplace answer's wait, and how long the host may show no sign of life and stay ended
     ACT_EVERY_S = 0.5      # (host-slow-read-144) how often the place wait samples the host's CPU/disk while it waits
     DRAIN_S = 60.0         # an early leave's drain to its bdone
@@ -381,7 +382,7 @@ class ModelHostEngine:
             if name == "info":
                 self.info.update(fields.get("entries") or {})
             elif name == "ready":
-                self.max_context = int(fields.get("max_context") or 0)
+                self.max_context = self.known_ctx = int(fields.get("max_context") or 0)
                 break
             elif name == "fatal":
                 self._kill()
