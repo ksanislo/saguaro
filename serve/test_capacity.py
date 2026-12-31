@@ -127,6 +127,8 @@ def check_capacity(answer):
                      ("hardware", HARDWARE_SCHEMA)):
         if key in answer:
             check_shape(answer[key], sub, f"/capacity.{key}")
+    for card in (answer.get("hardware") or {}).get("cards") or ():
+        check_shape(card, CARD_SCHEMA, "/capacity.hardware.cards")
     return answer
 
 
@@ -480,6 +482,50 @@ class CapacityAnswer(unittest.TestCase):
         out = check_capacity(svc.capacity())
         self.assertAlmostEqual(out["load"]["eta_s"], 30.0, delta=2)   # (a context reload: the same model)
 
+    def test_hardware_from_the_background_reading(self):
+        """The contract's "hardware": the telemetry's own sampler's reading - at most 10 s old, never a reading
+        this request's path takes; vram_other is the card's used bytes minus this server's own engine's (NVML's
+        process list), left out where our own share is not known."""
+        svc = self.svc()
+        self.assertNotIn("hardware", check_capacity(svc.capacity()))    # (no telemetry: nothing to say)
+        svc.engine.proc = SimpleNamespace(pid=4321)
+        svc.telemetry = SimpleNamespace(now={
+            "sampled_at": time.time(),
+            "vram": [{"index": 0, "pci": "0000:01:00", "name": "Tesla T4", "used": 8 << 30, "total": 16 << 30,
+                      "procs": {4321: 5 << 30, 9999: 2 << 30}},
+                     {"index": 1, "pci": "0000:02:00", "name": "Tesla T4", "used": 1 << 30, "total": 16 << 30,
+                      "procs": None}],                                  # (a card NVML lists no processes for: AMD's)
+            "ram_total": 64 << 30, "ram_used": 20 << 30})
+        out = check_capacity(svc.capacity())
+        hw = out["hardware"]
+        self.assertEqual(hw["ram_total"], 64 << 30)
+        self.assertEqual(hw["ram_available"], 44 << 30)
+        card = hw["cards"][0]
+        self.assertEqual((card["name"], card["vram_total"], card["vram_used"]), ("Tesla T4", 16 << 30, 8 << 30))
+        self.assertEqual(card["vram_other"], 3 << 30)                   # (8 GiB used - the engine's 5 GiB)
+        self.assertNotIn("vram_other", hw["cards"][1])                  # (our own share not known: left out)
+        svc.telemetry.now["sampled_at"] = time.time() - 20              # (stale: the sampler died)
+        self.assertNotIn("hardware", check_capacity(svc.capacity()))
+
+    def test_display_figures_only_when_known(self):
+        """The entry's display-only figures - size_bytes, params, params_active, family - last in order, and a
+        value that is not known is left out, never guessed."""
+        rows = [{"file": "maya-x.json", "path": "/x/maya-x.json", "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
+                 "family": "qwen4", "ok": True, "running": True, "size_bytes": 123,
+                 "static": {"images": True}}]
+        e = capacity.installed_entries(rows)[0]
+        check_entry(e)
+        self.assertEqual((e["size_bytes"], e["params"], e["params_active"], e["family"]),
+                         (123, "35B", "3B", "qwen4"))
+        rows[0].pop("size_bytes")
+        rows[0].pop("family")
+        rows[0]["model"] = "GLM-5.3-Flash"
+        e = capacity.installed_entries(rows)[0]
+        check_entry(e)
+        for k in ("size_bytes", "params", "params_active", "family"):
+            self.assertNotIn(k, e)                                      # (the name says no parameters; the row says
+        self.assertEqual(e["id"], "GLM-5.3-Flash")                      #  neither the bytes nor the family)
+
 
 # ------------------------------------------------------------------ over HTTP: the route, the key, HEAD
 
@@ -691,6 +737,18 @@ class InstalledList(Served):
         cap = self.req("GET", "/capacity")[1]
         self.assertEqual((cap["write_tps"], cap["read_tps"], cap["bytes_per_token"]),
                          (cur["write_tps"], cur["read_tps"], cur["bytes_per_token"]))
+
+    def test_the_entry_says_the_bytes_the_config_really_loads(self):
+        """size_bytes (the display-only figure): the files this config REALLY loads - the pack's shards, the
+        drafter and the picture encoder when it uses them - never the whole folder (the page's own "size" counts
+        what the load does not read).  Stat only."""
+        pack = self.d / "GLM-5.3-Flash" / "Maya-M" / "pack"
+        (pack / "sources.json").write_text(json.dumps({"files": [{"name": "shard.gguf"}]}), encoding="utf-8")
+        (pack / "not-loaded.bin").write_bytes(b"y" * 500)          # (in the pack's folder: the load never reads it)
+        s, b = self.req("GET", "/v1/models?installed=1")
+        cur = [m for m in b["data"] if m["id"] == "glm-5.3-flash"][0]
+        self.assertEqual(cur["size_bytes"], 1000)                   # (the shard's bytes - not the folder's)
+        self.assertEqual(cur["family"], "glm")
 
 
 class LoadingInstalledList(unittest.TestCase):

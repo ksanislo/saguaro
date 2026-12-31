@@ -6011,6 +6011,10 @@ class Service:
         out["abilities"] = capacity.abilities_of(self.template, images=self.reads_images,
                                                  video=isinstance(self.vision, Vision))
         out["priority_range"] = [0, 9]                     # (the rank counts for running answers: they step aside)
+        hw = self._hardware()
+        if hw:
+            out["hardware"] = hw                           # (the contract's last field: a background reading,
+                                                           #  at most 10 s old - left out when it is not)
         return out
 
     def start_blocked_watch(self) -> None:
@@ -6084,6 +6088,52 @@ class Service:
         wb = (sampling or {}).get("_wire_bytes")
         if prompt_n >= 1000 and isinstance(wb, (int, float)) and not isinstance(wb, bool) and wb > 0:
             f["bpt"].append(wb / prompt_n)
+
+    def _hardware(self) -> dict | None:
+        """/capacity's "hardware" (the contract): the cards and the RAM as the telemetry's own sampler reads them
+        - a background reading, never one this request's path takes - and never older than 10 s (a stale reading
+        says nothing: the field is left out).  "vram_other": what other programs hold on the card - the card's
+        used bytes minus this server's own engine's and picture encoder's, as NVML's own process list tells them
+        (gpu_map.held_by); left out where our own share is not known (NVML lists no processes - an AMD card's, a
+        pid namespace the server does not share).  A figure that is not known is left out, never guessed."""
+        tele = getattr(self, "telemetry", None)
+        now = getattr(tele, "now", None) or {}
+        at = now.get("sampled_at")
+        if not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - at > 10.0:
+            return None
+        out = {}
+        cards = now.get("vram")
+        if isinstance(cards, list) and cards:
+            listed = {pid for c in cards if isinstance(c, dict) for pid in (c.get("procs") or {})}
+            v = self.vision
+            vproc = getattr(v, "proc", None) if v is not None else None
+            mine = nvml_pids(getattr(getattr(self.engine, "proc", None), "pid", None), listed) \
+                | nvml_pids(getattr(vproc, "pid", None), listed)
+            cl = []
+            for c in cards:
+                if not isinstance(c, dict):
+                    continue
+                used, total = c.get("used"), c.get("total")
+                if not isinstance(used, (int, float)) or isinstance(used, bool) \
+                        or not isinstance(total, (int, float)) or isinstance(total, bool):
+                    continue                       # (a card the sampler cannot read: nothing to say)
+                card = {"vram_total": int(total), "vram_used": int(used)}
+                if c.get("name"):
+                    card["name"] = str(c["name"])
+                procs = c.get("procs") if isinstance(c.get("procs"), dict) else None
+                if procs:
+                    ours = gpu_map.held_by(procs, mine)
+                    if ours is not None:
+                        card["vram_other"] = max(0, int(used) - int(ours))
+                cl.append(card)                  # (total and used are known: the card is worth saying)
+            if cl:
+                out["cards"] = cl
+        rt, ru = now.get("ram_total"), now.get("ram_used")
+        if isinstance(rt, (int, float)) and not isinstance(rt, bool) and rt > 0 \
+                and isinstance(ru, (int, float)) and not isinstance(ru, bool):
+            out["ram_total"] = int(rt)
+            out["ram_available"] = int(max(0, rt - ru))
+        return out or None
 
     def delete_leftover(self, path) -> dict:
         """The Models page's files no model uses: one deleted (models.delete_leftover)."""

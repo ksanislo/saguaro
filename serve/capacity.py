@@ -89,7 +89,9 @@ def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=Non
     loaded model's own (the full dict /capacity just answered - the one source), the others what their config
     alone says (images).  The measured figures (load_s, read_tps, write_tps, bytes_per_token) ride on their
     model's entry from `speeds` - {model name: {"load_s", "write", "read", "bpt"}} the server's per-model facts -
-    only where known.  A figure that is not known is LEFT OUT, never guessed."""
+    only where known.  The display-only figures come last: "size_bytes" (the files the config really loads, the
+    row's own figure), "params" and "params_active" from the model's name, "family" the config's own.  A figure
+    that is not known is LEFT OUT, never guessed."""
     out, seen = [], set()
     for r in sorted(rows or (), key=lambda r: (not r.get("running"), -(r.get("used") or 0))):
         if not r.get("ok"):
@@ -138,6 +140,17 @@ def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=Non
                 e["bytes_per_token"] = round(bpt, 1)
         if error and r.get("running"):
             e["error"] = dict(error)           # (the host's model: the last load's failure, gone after a good load)
+        # (the display-only figures, last in order - the router's Models page shows them beside every model;
+        #  a value that is not known is left out, never guessed)
+        if r.get("size_bytes"):
+            e["size_bytes"] = int(r["size_bytes"])
+        total, active = params_of(name)
+        if total:
+            e["params"] = total
+        if active:
+            e["params_active"] = active
+        if r.get("family"):
+            e["family"] = str(r["family"])
         out.append(e)
     return out
 

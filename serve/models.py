@@ -1223,6 +1223,10 @@ def describe(path: Path, running: str | None) -> dict:
             "port": cfg.get("port"), "script": script,
             "folder": str(pack.parent) if pack else str(gguf.parent) if gguf else None,
             "size": hy4_size(cfg) if family(cfg) == "hy4" else folder_size(pack) if pack else files_size(gguf),
+            # (PLAN-serve-capacity-145: ?installed=1's size_bytes - the bytes of the files this config REALLY
+            #  loads, never the whole folder (the "size" above is the page's own figure); stat only, the file
+            #  list cached by the config's mtime.  None: no file statable - left out, never guessed.)
+            "size_bytes": loaded_size(path, cfg),
             "ok": why is None, "missing": why,
             **({"needs": needs(cfg)} if needs(cfg) else {}),
             **({"host": True} if CV.is_model_host(cfg) else {}),   # (the page shows the model host's settings)
@@ -1595,6 +1599,60 @@ def hy4_pack_files(pack: Path) -> list:
     except (OSError, IndexError):
         return []
     return out
+
+
+_load_files_cache: dict = {}
+
+
+def _loaded_files(path: Path, cfg: dict) -> list:
+    """The files this config really loads, as paths (PLAN-serve-capacity-145's size_bytes): its pack's shards (the
+    pack's own list), the GGUF an engine reads in place, the drafter and the picture encoder when the config uses
+    them - never the whole folder (the pack's folder holds what the load does not read).  The list is the expensive
+    part (the pack's sources.json is read), so it is cached by the config's mtime; the sizes are stat'd every call."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = None
+    hit = _load_files_cache.get(str(path))
+    if hit and hit[0] == mtime:
+        return hit[1]
+    files, seen = [], set()
+    pack = pack_of(cfg)
+    if pack:
+        files += pack_shards(pack)
+    else:
+        gguf = model_file_of(cfg)
+        if gguf:
+            files.append(gguf)
+    extra = [drafter_of(cfg), *vision_files(cfg)]
+    args = cfg.get("args") or []
+    extra += [Path(p) for p in (flag(args, "--mmproj"), flag(args, "--model-draft")) if isinstance(p, str) and p]
+    for p in extra:
+        if p:
+            files.append(p)
+    out = []
+    for p in files:
+        r = _res(p)
+        if r is not None and str(r) not in seen:
+            seen.add(str(r))
+            out.append(r)
+    _load_files_cache[str(path)] = (mtime, out)
+    return out
+
+
+def loaded_size(path: Path, cfg: dict) -> int | None:
+    """The bytes on disk of the files this config really loads (the router's Models page shows them beside every
+    installed model): the weights of all its shards, the drafter and the picture encoder when the config uses
+    them, the GGUF an engine reads in place - never the whole folder.  Stat only, no file is read.  None when not
+    one of the files is statable (a value that is not known is left out, never guessed)."""
+    total, n = 0, 0
+    for p in _loaded_files(path, cfg):
+        try:
+            total += p.stat().st_size
+            n += 1
+        except OSError:
+            continue
+    return total if n else None
 
 
 def runs_from(cfg: dict) -> list:
