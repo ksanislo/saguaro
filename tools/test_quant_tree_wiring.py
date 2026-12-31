@@ -580,21 +580,35 @@ class TreeLeafTakeAsks(unittest.TestCase):
 
     LEAF = "unsloth/GLM-5.3-Flash-GGUF:UD-IQ2_XXS"   # (a GLM catalog leaf the setup does not pack)
 
-    def _run(self, *, yes=False, download_model=False, answer="n", asked=None):
+    def _run(self, *, yes=False, download_model=False, answer="n", asked=None, events=None):
         import tempfile
         called, lines = [], []
         names = ("tree_download", "say", "ok", "models_folder")
         orig = {n: getattr(maya, n) for n in names}
         ask_orig = maya.ask
+
+        def _say(*a):
+            t = " ".join(map(str, a))
+            lines.append(t)
+            if events is not None:
+                events.append(("say", t))
+
+        def _ask(q, o, dflt, y):
+            if asked is not None:
+                asked.append((q, dflt, y))
+            if events is not None:
+                events.append(("ask", q))
+            return answer
+
         maya.tree_download = lambda a, mid, leaf, d: (called.append((mid, leaf, str(d))), True)[1]
-        maya.say = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.say = _say
         maya.ok = lambda *a: lines.append(" ".join(map(str, a)))
         maya.models_folder = None                     # (set inside the temp folder below)
         try:
             with tempfile.TemporaryDirectory() as td:
                 maya.models_folder = lambda a, inst: pathlib.Path(td)
                 if asked is not None:
-                    maya.ask = lambda q, o, dflt, y: (asked.append((q, dflt, y)), answer)[1]
+                    maya.ask = _ask
                 a = _A(preview=False, backend="cuda", yes=yes, download_model=download_model)
                 a._tree_leaf = ("glm", self.LEAF)
                 rc = maya.tree_leaf_setup(a)
@@ -639,6 +653,17 @@ class TreeLeafTakeAsks(unittest.TestCase):
         self.assertEqual(len(called), 1, "--download-model downloads without asking")
         self.assertEqual(called[0][0], "glm")
         self.assertEqual(called[0][1], self.LEAF)
+
+    def test_the_open_item_is_said_before_the_question(self):
+        # (PLAN item 4: a pick the setup cannot write a config for yet - said BEFORE the download question)
+        asked, events = [], []
+        rc, called, _asked, text, _td = self._run(answer="y", asked=asked, events=events)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(called), 1, "the yes answer downloads")
+        kinds = [e[0] for e in events]
+        self.assertIn("ask", kinds)
+        note = next(i for i, e in enumerate(events) if e[0] == "say" and "open item" in e[1])
+        self.assertLess(note, kinds.index("ask"), "the open item must be said before the download question")
 
 
 class TreeLeafTakeGivenDir(unittest.TestCase):

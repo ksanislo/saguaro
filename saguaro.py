@@ -7486,9 +7486,11 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
     is missing - the option is never ignored); otherwise the setup ASKS before it downloads,
     as offer_download does (PLAN-quant-no-surprise-download-145 item 2): the size, the folder and the free space
     are in the question, --yes answers it no and --download-model answers it yes; without a yes the setup ends
-    with the command that would download it.  With the yes the file and the companions the pick carries go into
-    the model folder - resumable, sha256- and disk-checked as the setup's own downloads are (PLAN item 4) - and
-    the open item (the family's pack / config wiring for the file) is said plainly.  label: how the leaf is named
+    with the command that would download it.  The open item - the family's pack / config wiring for the file is
+    not written yet, so the file lands and the setup ends there - is said BEFORE the question, not after (PLAN
+    item 4).  With the yes the file and the companions the pick carries go into
+    the model folder - resumable, sha256- and disk-checked as the setup's own downloads are (PLAN item 4 of
+    all-quants-setup-141).  label: how the leaf is named
     in the lines ("--quant <leaf>" from --quant, the leaf alone from a menu's pick)."""
     plan = QT.fetch_plan(model_id, leaf)
     said = "preview" if getattr(a, "preview", False) else "check"
@@ -7544,6 +7546,11 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
         say("  The exact commands (resumable: running them again continues an interrupted download):")
         for c in cmds:
             say("    " + shell_join(c))
+        # (item 4: a pick the setup cannot write a config for yet - said BEFORE the download question, not after)
+        say("  The family's pack / config wiring for this published file is an open item "
+            "(REPORT-all-quants-setup-141.md): the engine's config for it is not written yet - the file lands and "
+            "the setup ends there.  A file the setup packs end to end is one of the tree's recommended picks "
+            "(the * leaf).")
         if not getattr(a, "download_model", None) and ask(
                 f"  Download about {total:.0f} GB now into {d} ({free:.0f} GB free there)? (y/n)",
                 ["y", "n"], "n", a.yes) != "y":              # (--yes takes the default: no)
@@ -7558,9 +7565,6 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
              f"check the network and the file's name - {ME} --setup --model {model_id} --quant <leaf> lists the "
              "tree's files")
     ok(f"{leaf} is in {d}")
-    say("The files are downloaded and checked, but the family's pack / config wiring for this published file is an "
-        "open item (REPORT-all-quants-setup-141.md): the engine's config for it is not written yet.  A file the "
-        "setup packs end to end is one of the tree's recommended picks (the * leaf).")
 
 
 def tree_leaf_setup(a) -> int:
