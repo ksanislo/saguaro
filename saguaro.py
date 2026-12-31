@@ -2082,9 +2082,6 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
             want = [int(x) for x in str(a.gpus).split(",") if x.strip()] if a.gpus else [a.gpu]
         except ValueError:
             fail(f"--gpus takes GPU numbers as nvidia-smi numbers them, e.g. --gpus 0,1, not {a.gpus!r}")
-        if family == "ik2" and len(want) > 2 and not IK2F.copies_cards([byid.get(i, {}) for i in want]):
-            fail(f"{IK2_SHOWN} runs on one GPU or two: --gpu 0, or --gpus 0,1 (or four or more of the 16 GB class "
-                 "as copies - the model host runs a pair each: --gpus 0,1,2,3)")
         if family in ("qfn", "qwen4") and len(want) > QF.MAX_SPLIT:
             over = want[QF.MAX_SPLIT:]                  # (the entries past the split's reach, named, not dropped -
             fail(f"{QFN_SHOWN} splits its layers across up to {QF.MAX_SPLIT} GPUs - more than {QF.MAX_GROUP} are "  #  many-cards-145 item 2's word
@@ -2104,6 +2101,11 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
             if i not in byid or int(byid[i]["arch"]) < min_cc:
                 fail(f"GPU {i} cannot be used" + ("" if i in byid else " (not found)"),
                      "use one of: " + ", ".join(str(g["index"]) for g in usable))
+        if family == "ik2" and len(want) > 2 and not IK2F.copies_cards([byid[i] for i in want]):
+            # (after the loop above: --gpus 0,1,9 on a 2-card box names the card that is not there, not the copies
+            #  suggestion - REVIEW-RESULT inkling-copies-145 N2)
+            fail(f"{IK2_SHOWN} runs on one GPU or two: --gpu 0, or --gpus 0,1 (or four or more of the 16 GB class "
+                 "as copies - the model host runs a pair each: --gpus 0,1,2,3)")
         return [byid[i] for i in want]
     if family == "ik2":
         return choose_ik2_gpus(a, usable)
