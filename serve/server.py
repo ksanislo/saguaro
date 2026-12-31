@@ -4725,7 +4725,6 @@ class Service:
         self.last_request_end = None
         self.engine_ready_at = time.time()
         self.last_error = None
-        self.paused_n = 0                                # requests paused for a higher priority now (/capacity's "paused")
         self._card_blocked = None
         self._blocked_watch = None
         self._blocked_stop = threading.Event()             # (PLAN-serve-capacity-145: the card watch's stop)
