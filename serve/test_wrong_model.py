@@ -152,7 +152,7 @@ class Gate(Served):
         for path, body in CHATS:
             s, b, log = self.logged("POST", path, {**body, "model": self.other_public})
             with self.subTest(path=path):
-                self.assertEqual(s, 409)
+                self.assertEqual((s, b["error"]["code"]), (409, "model_switch_refused"))
                 msg = b["error"]["message"]
                 for want in (self.other_public, "load-by-name", self.svc.model):
                     self.assertIn(want, msg)
@@ -165,6 +165,14 @@ class Gate(Served):
                 for want in (self.other_public, self.svc.model):
                     self.assertIn(want, b["error"]["message"])      # (the one envelope of serve/errors.py)
                 self.refusal_lines(log)
+
+    def test_held_cards_are_a_503_to_try_again(self):
+        from serve import driver
+        held = mock.patch.object(self.svc, "switch_model", side_effect=driver.CardsHeld("the cards are held: a test"))
+        with held, mock.patch.dict("os.environ", {"SAGUARO_RESTART_ON_UPDATE": "1"}):
+            s, b, log = self.logged("POST", *[(p, {**d, "model": self.other_public}) for p, d in OLLAMA][0])
+        self.assertEqual((s, b["error"]["code"]), (503, "cards_held"))
+        self.refusal_lines(log)
 
     def test_a_model_whose_files_are_gone_is_not_found(self):
         """Its config is here, its files are not: 404 model_not_found on every path, as for a name not installed."""

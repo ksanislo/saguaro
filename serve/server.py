@@ -10442,7 +10442,9 @@ def make_handler(svc: Service):
             them, as the envelope carries it).  404 -> ERR-5, 409 -> ERR-6.  False: the answer is sent and the
             request goes no further - it is never answered by the loaded model."""
             print(f'[saguaro] model refusal: {path}: "{name}" -> {code} ({self._who()}): {message}', flush=True)
-            self._err(errors.CONFLICT if code == 409 else errors.NOT_FOUND, message, **({"code": tag} if tag else {}))
+            tag = tag or ("model_switch_refused" if code == 409 else None)   # (a gateway may try another host on it)
+            self._err({409: errors.CONFLICT, 503: errors.MODEL_LOADING}.get(code, errors.NOT_FOUND), message,
+                      **({"code": tag} if tag else {}))
             return False
 
         def _model_names_check(self, name):
@@ -10567,7 +10569,7 @@ def make_handler(svc: Service):
                 try:
                     svc.switch_model(hit["file"])
                 except driver.CardsHeld as e:
-                    return self._refuse_model(path, name, 503, str(e))
+                    return self._refuse_model(path, name, 503, str(e), tag="cards_held")   # (for now: Retry-After)
                 except ValueError as e:
                     return self._refuse_model(path, name, 409, str(e))
                 self._switch_log("Models page" if load else ("Ollama /api" if plain else "OpenAI load-by-name"),

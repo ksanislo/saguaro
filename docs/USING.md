@@ -159,7 +159,7 @@ are stored only when the request says `"store": true`.
 **`/v1/chat/completions` reads:** `model` (checked on every answer path - `/v1/responses` and `/v1/messages` too,
 and the Ollama `/api/chat` / `/api/generate`: the loaded model's own names are answered - its `/v1/models` id, its
 config's stem, the model's name, an `"aliases"` one; a name for another installed model switches the server with
-`load_by_name` on and is a 409 naming the loaded model with it off, pinned, or under a supervisor that owns the
+`load_by_name` on and is a 409 `model_switch_refused` naming the loaded model with it off, pinned, or under a supervisor that owns the
 switches; one whose files are no longer on this PC is a 404 `model_not_found`; a name no installed model has is answered by the loaded model, supervised or not - so Claude Code, the
 OpenAI SDKs and other tools can point at this server with whatever model name they send (`claude-...`, `gpt-4o`,
 `default`; under llama-swap, its own id or alias for this model), each such name logged once (`[saguaro] model 'X' is
