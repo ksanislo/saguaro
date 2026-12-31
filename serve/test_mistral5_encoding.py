@@ -22,6 +22,7 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 from serve import server
 from serve import mistral5_encoding as M
@@ -579,6 +580,37 @@ class Serving(unittest.TestCase):
         self.assertEqual(msgs[2]["tool_call_id"], "toolu_1")
         prompt = public().render(msgs, tools=tools, **kw)
         self.assertIn("[TOOL_RESULTS]21C[/TOOL_RESULTS]", prompt)
+
+
+class SmallLimit(unittest.TestCase):
+    """small-limit-answer-145: max_tokens 400 with thinking "off" (this model always thinks) must reach an answer."""
+
+    def ask(self, limit, **more):
+        svc, eng, tok = service("[THINK]" + " ".join(f"{i * i % 9973} is step {i}," for i in range(600)), "The answer.")
+        eng.closes_thinking = False                                       # (as the model host: the server closes it)
+        svc.think_budget = more.pop("budget", 0)
+        got = answer(svc, {"messages": ASK, "max_tokens": limit, "chat_template_kwargs": {"enable_thinking": False}})
+        return got, eng, svc
+
+    def test_a_tiny_limit_closes_the_thinking(self):
+        got, eng, svc = self.ask(400)
+        self.assertEqual(got["content"], "The answer.")
+        self.assertIn(svc.think_end_id, eng.prompts[-1])
+
+    def test_a_large_limit_is_left_alone(self):
+        got, eng, _ = self.ask(4096)
+        self.assertEqual((got["content"], len(eng.prompts)), ("", 1))
+
+    def test_the_least_thinking_per_family(self):
+        off = ("qwen", "deepseek", "ernie", "minimax", "hy4", "inkling", "glm_effort", "forced_thinking")
+        flags = dict.fromkeys(off + ("glimmer", "mistral5"), False)
+        def floor(source="", **on):
+            return ChatTemplate.thinking_floor(SimpleNamespace(**{**flags, **on}, source=source))
+        for name in off:
+            self.assertEqual(floor(**{name: True}), "off", name)
+        self.assertEqual((floor(glimmer=True), floor(mistral5=True)), ("low", "low"))
+        self.assertEqual((floor("{% if enable_thinking %}"), floor("plain")), ("off", "none"))
+        self.assertEqual(public().thinking_floor(), "low")
 
 
 class ServingHttp(unittest.TestCase):

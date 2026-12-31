@@ -212,6 +212,20 @@ class ChatTemplate:
         """Hy4-flash: the two levels it is made for (none / high) - /health's "thinking_levels".  None otherwise."""
         return ["none", "high"] if self.hy4 else None
 
+    def thinking_floor(self) -> str:
+        """The least a request can ask of this model's thinking - the per-model "thinking" fact a capacity report
+        reads (small-limit-answer-145 step 4): "off" - thinking can be turned off (the template has an off of its own,
+        or the server closes the block the template opens for it: GLM's effort, the forced one's, ERNIE's closed think
+        block, and every template that reads enable_thinking - Qwen3.x's, Ling's); "low" - it always thinks and its
+        "thinking off" effort is the least (Muse Glimmer's and NemoChonk's: Q13 / llama.cpp #35191 and the mistral5
+        port, there is no off); "none" - the template has no thinking at all, the model never thinks."""
+        if self.glimmer or self.mistral5:
+            return "low"
+        if self.deepseek or self.ernie or self.minimax or self.hy4 or self.inkling or self.glm_effort \
+                or self.qwen or self.forced_thinking or "enable_thinking" in self.source:
+            return "off"
+        return "none"
+
     def opens_thinking(self, prompt: str) -> bool:
         """Whether a rendered prompt ends in an open thinking block (Hy4-flash: its suffixed <think:..>)."""
         end = prompt.rstrip()

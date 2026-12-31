@@ -23,6 +23,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 - **Tool calls: values have the type the tool asks for.** Models that write Python's `False`, `None` or `{'a': 1}` in a tool
   call (Qwen4 does) came through as text, so a program could take "False" for true. Booleans, null, numbers, lists and
   objects are now converted by the tool's own schema, streamed or not; text stays exactly as written.
+- **A small answer limit leaves room for the answer.** A model that always thinks (NemoChonk, Glimmer) could spend all of a
+  small `max_tokens` (1,024 or less) on thinking and return nothing. The thinking now ends in time; larger limits stay as they were.
 
 ### Saguaro 1.4.4 (2026-12-30)
 
