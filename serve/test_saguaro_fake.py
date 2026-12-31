@@ -208,11 +208,11 @@ class SaguaroFakeTest(unittest.TestCase):
         def run(name, ids, prio):
             done[name] = self.ask_first(ids, 8, {"_priority": prio})
 
-        a = threading.Thread(target=run, args=("normal", normal_ids, QE.PRIO_NORMAL))
+        a = threading.Thread(target=run, args=("normal", normal_ids, 5))
         a.start()
         self.assertTrue(self.wait_for_log("BGEN 0 4000"), "the normal read started")
         time.sleep(0.15)                                     # the normal read is under way
-        b = threading.Thread(target=run, args=("high", high_ids, QE.PRIO_HIGH))
+        b = threading.Thread(target=run, args=("high", high_ids, 9))
         b.start()
         a.join(60)
         b.join(60)
@@ -244,11 +244,11 @@ class SaguaroFakeTest(unittest.TestCase):
         def run(name, ids, prio):
             done[name] = self.ask_first(ids, 8, {"_priority": prio})
 
-        a = threading.Thread(target=run, args=("normal", normal_ids, QE.PRIO_NORMAL))
+        a = threading.Thread(target=run, args=("normal", normal_ids, 5))
         a.start()
         self.assertTrue(self.wait_for_log("BGEN 0 4000"), "the normal read started")
         time.sleep(0.15)
-        b = threading.Thread(target=run, args=("high", high_ids, QE.PRIO_HIGH))
+        b = threading.Thread(target=run, args=("high", high_ids, 9))
         b.start()
         a.join(60)
         b.join(60)
@@ -308,15 +308,15 @@ class SaguaroFakeTest(unittest.TestCase):
         def run(name, ids, prio):
             done[name] = self.ask_first(ids, 8, {"_priority": prio})
 
-        a = threading.Thread(target=run, args=("normal", normal_ids, QE.PRIO_NORMAL))
+        a = threading.Thread(target=run, args=("normal", normal_ids, 5))
         a.start()
         self.assertTrue(self.wait_for_log("BGEN 0 4000"), "the normal read started")
         time.sleep(0.15)
-        b = threading.Thread(target=run, args=("high", high_ids, QE.PRIO_HIGH))
+        b = threading.Thread(target=run, args=("high", high_ids, 9))
         b.start()
         a.join(60)
         b.join(60)
-        run("low", low_ids, QE.PRIO_LOW)                      # sequential, after both ended
+        run("low", low_ids, 0)                      # sequential, after both ended
         self.assertEqual(done["normal"][1], MF.answer_tokens(normal_ids, 8))
         self.assertEqual(done["high"][1], MF.answer_tokens(high_ids, 8))
         self.assertEqual(self.log_lines(), want,

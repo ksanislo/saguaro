@@ -37,6 +37,7 @@ class WireCppReplay(unittest.TestCase):
             exe = Path(d) / "wire_replay_test"
             build = subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                                     f"-I{ROOT / 'runtime' / 'wire'}",
+                                    f"-I{ROOT / 'include'}",
                                     str(REPLAY_CPP), str(CODEC_CPP), str(HANDSHAKE_CPP),
                                     "-o", str(exe)],
                                    capture_output=True, text=True, timeout=300)

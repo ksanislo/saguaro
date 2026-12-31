@@ -102,7 +102,7 @@ class KeyPriorityCeilingOnConversationControl(unittest.TestCase):
             # a key without a ceiling: the control works as it always did
             s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "high"}, key="sk-admin-one")
             self.assertEqual((s, b["priority"]), (200, "high"))
-            self.assertEqual(self.row_level(cid), 2)
+            self.assertEqual(self.row_level(cid), 9)
             # a wrong level: the same 400 a request's field gets, ceiling or not, nothing half-set
             s, b = self.post(f"/api/conversations/{cid}/priority", {"priority": "urgent"}, key="sk-agent-two")
             self.assertEqual(s, 400)

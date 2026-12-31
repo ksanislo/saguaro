@@ -82,7 +82,7 @@ inline constexpr const char* kSettingsKeys[] = {
     "cors_origins", "open_browser", "tokenizer", "exit_on_fail", "mcp_servers", "mcp",
     "model_management", "load_by_name", "pin_model", "fit_max_tokens", "loop_guard", "priority",
     "priority_idle_s", "rank_ceiling", "turn_log", "sampling", "reasoning_effort", "thinking_budget",
-    "aliases", "strict_model_names", "live_prices",
+    "aliases", "strict_model_names", "live_prices", "advise", "fair_slice_s",
     // settings-1311-env-to-toml: 1.3.11's reads, converted - the kernel switches' names and the setup's
     // no_peer (config/settings.toml's converted section; the kernel readers take the switches from
     // saguaro_qfn/core/kernel_settings.hpp's store, which generate.cpp publishes from the loaded settings)

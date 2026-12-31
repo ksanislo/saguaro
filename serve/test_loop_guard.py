@@ -556,8 +556,12 @@ def kept_block(test, content, head=HEAD, after=""):
     return body
 
 
-def run(svc, max_new=3000, sampling=None, thinking=False, prompt="go"):
-    """svc.run's stream: (reasoning text, content text, done, [(content chars so far, engine tokens then)])."""
+def run(svc, max_new=3000, sampling=None, thinking=False, prompt="go", tiny=None):
+    """svc.run's stream: (reasoning text, content text, done, [(content chars so far, engine tokens then)]).
+    `tiny`: the limit up to which a small max_tokens keeps room for the answer (0: the thinking runs to the cap)."""
+    if tiny is not None:
+        with mock.patch("serve.server.THINK_TINY_LIMIT", tiny):
+            return run(svc, max_new, sampling, thinking, prompt)
     ids = svc.tok.encode(prompt)
     reasoning, content, seen, done = "", "", [], None
     for kind, val in svc.run(ids, thinking, None, max_new, dict(sampling or {}), threading.Event()):
@@ -745,7 +749,7 @@ class Server(unittest.TestCase):
                             think_end=think_end)
         svc = self.service(eng)
         with mock.patch.dict(os.environ, {"SAGUARO_LOOP_GUARD_HESITATION": "1"}):   # (off by default: on for the test)
-            reasoning, content, done, _ = run(svc, thinking=True, max_new=600)
+            reasoning, content, done, _ = run(svc, thinking=True, max_new=600, tiny=0)
         self.assertGreater(len(reasoning), 200)                  # (cut at the close - token 256 - mid-stub)
         self.assertTrue((ACTION_STUBS + "\n\n").startswith(reasoning))
         self.assertEqual(content.strip(), "The numbers: 1017, 245.")
@@ -766,7 +770,7 @@ class Server(unittest.TestCase):
         eng = LoopingEngine(tok, ACTION_STUBS + "\n\n", "\n\n", think_end=think_end)
         svc = self.service(eng)
         with mock.patch.dict(os.environ, {"SAGUARO_LOOP_GUARD_HESITATION": "0"}):
-            reasoning, content, done, _ = run(svc, thinking=True, max_new=450)
+            reasoning, content, done, _ = run(svc, thinking=True, max_new=450, tiny=0)
         self.assertEqual(done["finish"], "length")               # (no close: it runs to the cap - and the cap is
         self.assertEqual(len(eng.calls), 1)                      # below the newline tail's own exact loop at ~502)
         self.assertEqual(svc.loop_guard_counts["detected"], 0)
@@ -781,7 +785,7 @@ class Server(unittest.TestCase):
         svc = self.service(eng)
         with mock.patch.dict(os.environ):
             os.environ.pop("SAGUARO_LOOP_GUARD_HESITATION", None)
-            reasoning, content, done, _ = run(svc, thinking=True, max_new=450)
+            reasoning, content, done, _ = run(svc, thinking=True, max_new=450, tiny=0)
         self.assertEqual(done["finish"], "length")
         self.assertEqual(len(eng.calls), 1)
         self.assertEqual(svc.loop_guard_counts["detected"], 0)
@@ -798,7 +802,7 @@ class Server(unittest.TestCase):
         with mock.patch.dict(os.environ):
             apply_server_env({"env": {"SAGUARO_LOOP_GUARD_HESITATION": "0"}})
             self.assertEqual(os.environ["SAGUARO_LOOP_GUARD_HESITATION"], "0")
-            reasoning, content, done, _ = run(svc, thinking=True, max_new=450)
+            reasoning, content, done, _ = run(svc, thinking=True, max_new=450, tiny=0)
         self.assertEqual(done["finish"], "length")
         self.assertEqual(len(eng.calls), 1)
         self.assertEqual(svc.loop_guard_counts["detected"], 0)

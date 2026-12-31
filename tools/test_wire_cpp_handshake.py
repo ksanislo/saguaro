@@ -38,6 +38,7 @@ class WireCppHandshake(unittest.TestCase):
             exe = Path(d) / "wire_handshake_test"
             build = subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                                     f"-I{ROOT / 'runtime' / 'wire'}",
+                                    f"-I{ROOT / 'include'}",
                                     str(TEST_CPP), str(HS_CPP), str(CODEC_CPP), "-o", str(exe)],
                                    capture_output=True, text=True, timeout=300)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)

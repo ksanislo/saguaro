@@ -39,6 +39,7 @@ class WireCppFuzz(unittest.TestCase):
             build = subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                                     "-DSAGUARO_WIRE_FUZZ_MAIN",
                                     f"-I{ROOT / 'runtime' / 'wire'}",
+                                    f"-I{ROOT / 'include'}",
                                     str(FUZZ_CPP), str(CODEC_CPP), str(HANDSHAKE_CPP),
                                     "-o", str(exe)],
                                    capture_output=True, text=True, timeout=300)

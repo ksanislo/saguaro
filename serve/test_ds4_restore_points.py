@@ -195,7 +195,7 @@ class RestorePoints(unittest.TestCase):
         svc = svc or self.svc
         request = {"messages": messages, **extra}
         msgs, schemas, kw = openai_to_messages(request, deepseek=True)
-        ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 50)
+        ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 1100)
         with unittest.mock.patch.dict(os.environ, env):
             for k in (ON, TAIL):
                 if k not in env:
