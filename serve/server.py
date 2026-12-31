@@ -8873,6 +8873,9 @@ class Service:
                     print(f"[saguaro] this request waited {waited:.0f} s for the engine "
                           f"({self.fifo.waiting()} request(s) behind it)", flush=True)
                 if cancel.is_set():
+                    finish = "cancel"                  # (PLAN-request-list-145: the row GET /requests keeps reads this
+                    #  word, and it opened as "length" - left stale here a request cut before the engine took it would
+                    #  be a row saying "error" with no code; the done event below has always said "cancel")
                     yield "done", {"finish": "cancel", "completion_tokens": 0}
                     return
                 if self.stopping:
@@ -8884,6 +8887,8 @@ class Service:
                 # starts by itself when the memory frees
                 yield from self._ensure_engine(cancel, stat)
                 if cancel.is_set():
+                    finish = "cancel"                  # (PLAN-request-list-145: as above - cut before the engine took
+                    #  it, so the row says "cancelled", not the stale "length" this variable opened with)
                     yield "done", {"finish": "cancel", "completion_tokens": 0}
                     return
                 with self.status_lock:
