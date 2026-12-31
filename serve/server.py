@@ -339,6 +339,15 @@ START_RETRY_S = max(0.0, float(os.environ.get("SAGUARO_START_RETRY_S", "30") or 
 # foreign process holds the card - the request WAITS (it is never refused: ERR-8's gpu_busy is gone) and the load
 # starts by itself when the memory frees.  No load is attempted while the foreign process holds it (the game wins).
 CARD_IN_USE = "card in use by another program"
+# PLAN-capacity-facts-145 step 2: /capacity's "blocked" carries a reason CODE (the contract's closed pair) and a
+# one-sentence message for people.  cards_in_use: a foreign program holds the cards' memory (MEM-9's CardInUse).
+# cards_held: the cards are RESERVED - a live hold file (tools/card_hold.py), the very one the start already obeys.
+BLOCKED_CARDS_IN_USE = "cards_in_use"
+BLOCKED_CARDS_HELD = "cards_held"
+BLOCKED_MESSAGES = {
+    BLOCKED_CARDS_IN_USE: "another program is using the cards; the model loads by itself when the memory frees",
+    BLOCKED_CARDS_HELD: "the cards are reserved for a while (a test); use another host, or try here again later",
+}
 # The engine's `--plan --json` - the memory plan's need, what a load requires, measured against the card's free
 # memory before any load (MEM-9).  A plan is a manifest read, so seconds bound it; a start that cannot get the
 # answer in that time measures nothing and starts as today.
@@ -1464,6 +1473,27 @@ def _memory_refusal(e: BaseException) -> bool:
         from serve import qfn_engine as QE
         _MEMORY_REFUSAL = QE.EngineOutOfVram
     return isinstance(e, _MEMORY_REFUSAL)
+
+
+_QFN_DIED = None
+
+
+def _ended_by_itself(error: BaseException) -> bool:
+    """Did the engine end ON ITS OWN - a crash - rather than being ended on purpose (PLAN-capacity-facts-145 step
+    6: /capacity's error.code is engine_crashed only for a crash)?  The line engine's EngineStartFailed (it died
+    before it said READY) and either driver's EngineDied (the process ended, the OOM killer) ended by themselves;
+    the server ending the engine on purpose - EngineStopped (a shutdown, a switch, an unload), EngineFault (an answer
+    the engine ended over its own error), the QFN driver's EngineSilent (a silence timeout the server ended) - did
+    not.  The driver's classes (serve/qfn_engine.py - hand-edited source) are imported lazily and cached, as
+    _memory_refusal does."""
+    global _QFN_DIED
+    if _QFN_DIED is None:
+        from serve import qfn_engine as QE
+        _QFN_DIED = (QE.EngineDied, QE.EngineSilent)
+    qfn_died, qfn_silent = _QFN_DIED
+    if isinstance(error, (EngineStopped, EngineFault, qfn_silent)):
+        return False                              # (ended on purpose: a stop, a fault, a silence timeout)
+    return isinstance(error, (EngineStartFailed, EngineDied, qfn_died))
 
 
 def _job_error_kind(status: int):
@@ -6135,7 +6165,8 @@ class Service:
         time, said so in the report.  The caller's log line prints the same words."""
         if self.last_error is None:
             self.last_error = {"code": errors.ENGINE_CRASHED.name,
-                               "message": f"the engine had stopped ({words})", "at": time.time()}
+                               "message": errors.safe_message(f"the engine had stopped ({words})"),
+                               "at": time.time()}
 
     def capacity_state(self) -> tuple:
         """(state, target, error) - the five states and no others (PLAN-serve-capacity-145): ready, loading,
@@ -6211,8 +6242,8 @@ class Service:
                     eta = prev - (now - since)
                     if eta > 0:
                         out["load"]["eta_s"] = round(eta, 1)
-        if err:
-            out["error"] = err                          # (the last failure, kept until the next good load clears it)
+        if err and state == "failed":
+            out["error"] = err                          # (the contract: only while the state is failed)
         held = self._card_blocked             # (once: the watch may clear it in between)
         if held and state != "ready":
             out["blocked"] = dict(held)   # (a foreign program holds the cards: any state but ready)
@@ -6239,8 +6270,18 @@ class Service:
         ctx_out = {}
         if per_chat:
             ctx_out["per_chat"] = per_chat
-        if "context" in adv:
-            ctx_out["advised"] = adv["context"]
+        # (PLAN-capacity-facts-145 step 1: context.advised is the LAST KNOWN value of this model on this machine,
+        #  kept beside the remembered load times.  While the engine runs it is the figure computed now - remembered
+        #  for the next time this model is not loaded; a config change of that model drops the memory.  With the
+        #  engine not running it is the remembered figure, left out when this machine never loaded the model.)
+        if alive:
+            advised = adv.get("context")
+            if advised:
+                self._remember_advised(advised)
+        else:
+            advised = self._remembered_advised()
+        if advised:
+            ctx_out["advised"] = advised
         if panel:
             ctx_out["total"] = total
             ctx_out["active"] = panel["active"]["tokens"]
@@ -6294,11 +6335,44 @@ class Service:
             self._poll_blocked()
             self._blocked_stop.wait(self.blocked_poll_s)
 
+    def _card_hold_why(self):
+        """The hold's refusal words when a live hold covers this server's cards - the hold file the start already
+        obeys (tools/card_hold.py, the same config and the same check `_card_hold_gate` runs); None when no hold
+        covers them or no config is known to check.  Never raises: a watch's reading that fails says nothing."""
+        cfg = self.card_hold_cfg
+        if cfg is None and self.config_path:
+            try:
+                cfg = models.read(Path(self.config_path))
+            except Exception:   # noqa: BLE001 - a config that will not read names no cards: no hold to see
+                cfg = None
+        if cfg is None:
+            return None
+        try:
+            # (the notes on the ignored holds are the start gate's to print - a poll every few seconds would
+            #  only repeat them; the watch itself says nothing but the block)
+            why, _notes = card_hold.check_start(card_hold.cards_of_config(cfg))
+            return why
+        except Exception:   # noqa: BLE001 - a hold reading that fails says nothing, never a block
+            return None
+
+    def _set_blocked(self, reason: str) -> None:
+        """/capacity's "blocked" for one cause: the reason CODE and its one-sentence message for people, with
+        "since" the FIRST notice's time (a poll that finds the same cause again leaves it standing; a cause that
+        changes keeps the first notice's "since" and takes the new reason).  The whole dict is swapped in one
+        step, never edited under a reader."""
+        prev = self._card_blocked
+        if prev is not None and prev.get("reason") == reason:
+            return
+        since = prev["since"] if prev else time.time()
+        self._card_blocked = {"reason": reason, "message": BLOCKED_MESSAGES[reason], "since": since}
+
     def _poll_blocked(self) -> None:
-        """One look of the watch: the engine running, or the card's memory back - the block lifts; a foreign
-        program still holds the cards while nothing is loaded - /capacity says blocked, since the FIRST notice
-        (the same CardInUse a waiting request's heartbeats carry, MEM-9 / D-038).  Never in a request's path:
-        this runs on the watch's own thread, every few seconds."""
+        """One look of the watch: the engine running, or the card's memory back - the block lifts; a reservation
+        of the cards (a live hold file, the one the start obeys) or a foreign program holding them while nothing
+        is loaded - /capacity says blocked, since the FIRST notice (the same CardInUse a waiting request's
+        heartbeats carry, MEM-9 / D-038).  The hold is looked for first: a reserved card refuses the start at
+        once, before the card's free memory is measured.  Never in a request's path: this runs on the watch's
+        own thread, every few seconds."""
         try:
             alive = not hasattr(self.engine, "alive") or self.engine.alive()
         except Exception:   # noqa: BLE001 - an engine that raises about being alive reads as ended
@@ -6306,12 +6380,14 @@ class Service:
         if alive:
             self._card_blocked = None
             return
+        if self._card_hold_why():
+            self._set_blocked(BLOCKED_CARDS_HELD)
+            return
         try:
             self._check_card_room()
             self._card_blocked = None
         except CardInUse:
-            if self._card_blocked is None:
-                self._card_blocked = {"reason": CARD_IN_USE, "since": time.time()}
+            self._set_blocked(BLOCKED_CARDS_IN_USE)
         except Exception:   # noqa: BLE001 - a reading that fails says nothing, never a block
             pass
 
@@ -6327,6 +6403,43 @@ class Service:
                                            "read": collections.deque(maxlen=20),
                                            "bpt": collections.deque(maxlen=50)}
         return f
+
+    # ---- PLAN-capacity-facts-145 step 1: the last known context.advised of each model on this machine, kept
+    # ---- beside the remembered load times (the speed facts) and dropped when that model's config changes.
+
+    def _remember_advised(self, value) -> None:
+        """The figure /capacity just computed for the loaded model, remembered for the times it is not loaded -
+        with the run config's stamp: a config that changed since (however it changed - a write through the page
+        keeps mtime but not ctime) drops the remembered value at the next look."""
+        if not value:
+            return
+        f = self._speed_facts()
+        f["advised"] = value
+        f["advised_cfg"] = _cfg_stamp(self.config_path)
+
+    def _remembered_advised(self, model=None):
+        """The last known advised of one model (None: this machine never loaded it, or its config changed since -
+        the remembered value is dropped then, for good)."""
+        f = (self.speed_facts or {}).get(model or self.model)
+        if not f:
+            return None
+        v = f.get("advised")
+        if not v:
+            return None
+        if not _cfg_stamp_fresh(f.get("advised_cfg")):
+            f.pop("advised", None)
+            f.pop("advised_cfg", None)
+            return None
+        return v
+
+    def _remembered_advised_all(self) -> dict:
+        """{model name: last known advised} for ?installed=1 - the fresh ones; the stale ones drop here."""
+        out = {}
+        for name in list((self.speed_facts or {}).keys()):
+            v = self._remembered_advised(name)
+            if v:
+                out[name] = v
+        return out
 
     def _note_speeds(self, stat, prompt_n, n, read_n, eng_read, sampling, last) -> None:
         """PLAN-serve-capacity-145 step 4: this request's figures into the loaded model's speed facts.
@@ -11325,7 +11438,7 @@ def make_handler(svc: Service):
                     self.wfile.flush()
             except (JobError, KeyError) as exc:
                 payload = {"type": "error", "code": "event_history_unavailable", "param": None,
-                           "message": str(exc), "sequence_number": after + 1}
+                           "message": errors.safe_message(exc), "sequence_number": after + 1}
                 try:
                     self.wfile.write(b"event: error\ndata: " + json.dumps(payload).encode() + b"\n\n")
                 except OSError:
@@ -11608,7 +11721,7 @@ def make_handler(svc: Service):
                         out["data"] = capacity.installed_entries(
                             snap["listing"] if (snap or {}).get("listing") is not None else svc.model_listing(),
                             loaded_aliases=svc.aliases,
-                            advise=svc.advise,
+                            advised_seen=svc._remembered_advised_all(),
                             loaded_advised=(cap.get("context") or {}).get("advised"),
                             engine_alive=loaded,
                             error=cap.get("error") if cap.get("state") == "failed" else None,
@@ -12605,13 +12718,13 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
                 why = str(e) if svc.stopping else f"{e}; the next request restarts it"
-                err = {"type": "error", "error": {"type": "api_error", "message": why}}
+                err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(why)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except WaitExpired as e:                          # ERR-10: the client's deadline ran out mid-stream
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+                err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(e)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+                err = {"type": "error", "error": {"type": "api_error", "message": errors.safe_message(e)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
 
     return Handler
@@ -12962,9 +13075,12 @@ class LoadState:
         if self.exit_code is not None and not lines:
             lines = engine_log_tail(self.log_path, self.log_start)   # (died but attached no lines: its log has them)
         self.crash_lines = lines[-20:]
-        # PLAN-serve-capacity-145: /capacity's error code for this failure - the engine's own crash is ERR-14, a
-        # config the schema refuses is ERR-12; anything else (no engine died, no schema problem) says no code
-        self.failed_code = (errors.ENGINE_CRASHED.name if (self.exit_code is not None or self.crash_lines)
+        # PLAN-serve-capacity-145: /capacity's error code for this failure - the engine's own crash (ended ON ITS
+        # OWN, with its exit code or its last lines as the proof) is ERR-14, a config the schema refuses is ERR-12;
+        # anything else (an engine ended on purpose - a stop, a fault, a silence timeout - or no engine died, no
+        # schema problem) says no code
+        self.failed_code = (errors.ENGINE_CRASHED.name
+                            if (_ended_by_itself(error) and (self.exit_code is not None or self.crash_lines))
                             else errors.CONFIG_INVALID.name if isinstance(error, settings_schema.SettingsError)
                             else None)
 
@@ -13091,7 +13207,7 @@ class LoadState:
         neither.  None while the load runs or went well."""
         if self.status != "failed":
             return None
-        err = {"message": self.error, "at": self.failed_at or time.time()}
+        err = {"message": errors.safe_message(self.error), "at": self.failed_at or time.time()}
         if self.failed_code:
             err = {"code": self.failed_code, **err}
         return err
@@ -13123,13 +13239,11 @@ class LoadState:
         adv = capacity.advise_facts(slots, per_chat, None, facts.get("advise"))
         if slots:
             out["slots"] = {"total": slots, "busy": 0, "advised": adv.get("slots", slots)}
-        ctx = {}
         if per_chat:
-            ctx["per_chat"] = per_chat
-        if "context" in adv:
-            ctx["advised"] = adv["context"]
-        if ctx:
-            out["context"] = ctx
+            # (PLAN-capacity-facts-145 step 1: context.advised is the LAST KNOWN value of this model on this
+            #  machine - the running server's memory beside the load times, which this page (a start of its own,
+            #  before any engine was there) does not have: left out, never guessed.)
+            out["context"] = {"per_chat": per_chat}
         out["queued"] = 0                            # (a request now gets the 503 that says the model is loading)
         out["paused"] = 0
         out["priority_range"] = [0, 9]
@@ -13137,10 +13251,11 @@ class LoadState:
 
     def installed_listing(self) -> dict:
         """GET /v1/models?installed=1 while the engine is not there yet (PLAN-serve-capacity-145): the same
-        entries the running server lists - the config being loaded first, under "loaded": true, the others from
-        their configs - so the gateway's list is steady across the load, the switch and the idle unload and only
-        "loaded" differs.  Files only, cached 2 s while the load runs (the page and the gateway poll it; a failed
-        load is always re-read); a figure that is not known is left out, never guessed."""
+        entries the running server lists - the config being loaded first - so the gateway's list is steady across
+        the load, the switch and the idle unload.  While THIS page answers (loading, switching, failed) no engine
+        is loaded, so every entry is "loaded": false (PLAN-capacity-facts-145 step 4); only the entries' other
+        figures stay steady.  Files only, cached 2 s while the load runs (the page and the gateway poll it; a
+        failed load is always re-read); a figure that is not known is left out, never guessed."""
         now = time.time()
         hit = self._listing_cache
         if hit and self.status == "loading" and now - hit[0] < 2.0:
@@ -13148,11 +13263,33 @@ class LoadState:
         root = Path(self.config_path).parent if self.config_path else ROOT
         out = {"object": "list",
                "data": capacity.installed_entries(models.described(root, self.config_path),
-                                                  advise=(self.static_facts or {}).get("advise"),
-                                                  engine_alive=self.status != "failed",
+                                                  engine_alive=False,
                                                   error=self.error_answer())}
         self._listing_cache = (now, out)
         return out
+
+
+def _cfg_stamp(path):
+    """(path, mtime_ns, size, ctime_ns) of a config file (PLAN-capacity-facts-145 step 1) - kept beside a
+    remembered advised; None when the file cannot be stat'd."""
+    try:
+        st = Path(path).stat()
+    except (OSError, TypeError, ValueError):
+        return None
+    return (str(path), st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+
+
+def _cfg_stamp_fresh(stamp) -> bool:
+    """A stamp still describing its file: None (no config known when the value was remembered) stays fresh; a
+    changed stat - mtime, size or ctime, however the file changed - or a gone file does not."""
+    if stamp is None:
+        return True
+    path, mtime_ns, size, ctime_ns = stamp
+    try:
+        st = Path(path).stat()
+    except (OSError, TypeError, ValueError):
+        return False
+    return (st.st_mtime_ns, st.st_size, st.st_ctime_ns) == (mtime_ns, size, ctime_ns)
 
 
 def notes_dir() -> Path:
@@ -13393,8 +13530,8 @@ def make_loading_handler(state: LoadState):
                 q_installed = parse_qs(urlsplit(self.path).query).get("installed", [""])[0].lower()
                 if q_installed in ("1", "true", "yes", "on"):
                     # (PLAN-serve-capacity-145: the same entries the running server lists - the config being
-                    #  loaded first, under "loaded": true - so the gateway's list is steady across the load,
-                    #  the switch and the idle unload and only "loaded" differs)
+                    #  loaded first - so the gateway's list is steady across the load, the switch and the idle
+                    #  unload; while this page answers no engine is loaded, so every entry is "loaded": false)
                     if self._authorized():
                         self._json(200, state.installed_listing())
                     return

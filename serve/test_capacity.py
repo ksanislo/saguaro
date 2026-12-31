@@ -26,8 +26,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import capacity, gpu_map, host_copies, models as M  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (CARD_IN_USE, ByteTokenizer, CardInUse, Conversation, LoadState, MockEngine,  # noqa: E402
-                          RequestStat, Service, serve, serve_loading, unmanaged_key_warnings)
+from serve.server import (BLOCKED_CARDS_HELD, BLOCKED_CARDS_IN_USE, BLOCKED_MESSAGES, CARD_IN_USE,  # noqa: E402
+                          ByteTokenizer, CardInUse, Conversation, LoadState, MockEngine, RequestStat, Service,
+                          serve, serve_loading, unmanaged_key_warnings)
 from serve.test_models import Served, glm_cfg  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -115,7 +116,7 @@ SLOTS_SCHEMA = {"total": int, "busy": int, "advised": int}
 CONTEXT_SCHEMA = {"per_chat": int, "advised": int, "total": int, "active": int, "kept": int}
 ERROR_SCHEMA = {"code": str, "message": str, "at": (int, float)}
 LOAD_SCHEMA = {"since": (int, float), "eta_s": (int, float), "share": (int, float)}
-BLOCKED_SCHEMA = {"reason": str, "since": (int, float)}
+BLOCKED_SCHEMA = {"reason": str, "message": str, "since": (int, float)}
 ABILITIES_SCHEMA = {"images": bool, "video": bool, "tools": bool, "thinking": str, "thinking_levels": list}
 ENTRY_SCHEMA = {"id": str, "object": str, "loaded": bool, "aliases": list, "context_length": int,
                 "context_advised": int, "slots": int, "images": bool, "quant": str, "abilities": dict,
@@ -340,6 +341,26 @@ class CapacityAnswer(unittest.TestCase):
         self.assertIn("exit code 137", out["error"]["message"])
         self.assertIsInstance(out["error"]["at"], float)
 
+    def test_error_only_while_the_state_is_failed(self):
+        """PLAN-capacity-facts-145 step 3: the contract - "error ... failed; ... gone after the next good load".
+        The last failure is said only while the state IS failed; a load that starts after it (loading, switching)
+        hides it until that load ends.  No GPU."""
+        svc = self.svc()
+        svc.engine.running = False
+        svc.unloaded = False                              # (the engine dead without an unload: failed)
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "failed")
+        self.assertIn("error", out)                       # (failed: the last failure is said)
+        svc.reload = {"state": "running", "from": CTX, "to": CTX // 2, "started": time.time()}
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "loading")
+        self.assertNotIn("error", out)                    # (a load now in flight: the failure is hidden)
+        svc.reload = None
+        svc.model_restart = {"to": "other.json", "model": "Other-Model-8B", "why": "switch", "started": time.time()}
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "switching")
+        self.assertNotIn("error", out)                    # (a switch in flight: still hidden)
+
     def test_unloaded_keeps_the_static_facts(self):
         svc = self.svc(multi=2)
         svc.engine.running = False                      # (the idle unload ends the engine, then says so)
@@ -397,6 +418,36 @@ class CapacityAnswer(unittest.TestCase):
         out = check_capacity(svc.capacity())
         self.assertEqual(out["context"]["advised"], CTX // 4)
 
+    def test_the_advised_is_remembered_beside_the_load_times(self):
+        """PLAN-capacity-facts-145 step 1: context.advised / context_advised is the LAST KNOWN value of each model
+        on this machine, kept beside the remembered load times: sent also while the model is not loaded; a model
+        never loaded on this machine gets none; a changed config of that model drops the remembered value."""
+        svc = self.svc(multi=4)
+        svc.advise = {"context": 4096}                       # (the owner's lower figure: the one computed now)
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["context"]["advised"], 4096)
+        self.assertEqual(svc._speed_facts()["advised"], 4096)          # (remembered beside the load times)
+        svc.engine.running = False
+        svc.unloaded = True                                   # (the idle unload ended the engine)
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "unloaded")
+        self.assertEqual(out["context"]["advised"], 4096)              # (still sent: the last known value)
+        rows = [{"file": "maya-x.json", "path": "/x/maya-x.json", "model": "Test-Model-30B-A3B",
+                 "ok": True, "running": False, "used": 1, "static": {"per_chat": CTX}},
+                {"file": "maya-y.json", "path": "/x/maya-y.json", "model": "Other-Model-8B",
+                 "ok": True, "running": False, "used": 0, "static": {"per_chat": 32768}}]
+        by_id = {e["id"]: e for e in capacity.installed_entries(rows, advised_seen=svc._remembered_advised_all())}
+        self.assertEqual(by_id["Test-Model-30B-A3B"]["context_advised"], 4096)   # (the remembered figure rides)
+        self.assertNotIn("context_advised", by_id["Other-Model-8B"])             # (never loaded: left out)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "maya-x.json"
+            cfg.write_text("{}", encoding="utf-8")
+            svc.config_path = str(cfg)
+            svc._remember_advised(4096)                        # (remembered under this config's stamp)
+            self.assertEqual(svc._remembered_advised(), 4096)
+            cfg.write_text('{"max_context": 8192}', encoding="utf-8")   # (the config changed)
+            self.assertIsNone(svc._remembered_advised())       # (dropped, for good)
+
     def test_abilities_and_images(self):
         out = check_capacity(self.svc().capacity())
         self.assertIs(out["images"], False)
@@ -441,7 +492,8 @@ class CapacityAnswer(unittest.TestCase):
         svc._poll_blocked()
         out = check_capacity(svc.capacity())
         self.assertEqual(out["state"], "failed")
-        self.assertEqual(out["blocked"]["reason"], CARD_IN_USE)
+        self.assertEqual(out["blocked"]["reason"], BLOCKED_CARDS_IN_USE)   # (the reason is a CODE)
+        self.assertEqual(out["blocked"]["message"], BLOCKED_MESSAGES[BLOCKED_CARDS_IN_USE])   # (one sentence, people)
         since = out["blocked"]["since"]
         self.assertIsInstance(since, float)
         svc._poll_blocked()                            # (still held: since stays the first notice's)
@@ -453,6 +505,41 @@ class CapacityAnswer(unittest.TestCase):
         svc._check_card_room = held
         svc._poll_blocked()
         self.assertNotIn("blocked", svc.capacity())
+
+    def test_blocked_while_a_hold_reserves_the_cards(self):
+        """PLAN-capacity-facts-145 step 2: cards_held - a reservation of the cards, the hold file the start
+        already obeys (tools/card_hold.py).  The watch looks for it BEFORE the card's free memory: a reserved card
+        refuses the load at once, and the card-room check never runs.  A real hold in a temporary folder - no GPU."""
+        import card_hold as CH
+        with tempfile.TemporaryDirectory() as td:
+            hold_dir = Path(td) / "cards.hold.d"
+            hold_dir.mkdir()
+            old_dir = os.environ.get(CH.DIR_ENV)
+            old_tok = os.environ.pop(CH.TOKEN_ENV, None)      # (not the holder: the server sees the hold)
+            os.environ[CH.DIR_ENV] = str(hold_dir)
+            room = []
+            try:
+                CH.take("the 1.4.5 gate", who="manager", cards="all", for_s=600, env={CH.DIR_ENV: str(hold_dir)})
+                svc = self.svc()
+                svc.engine.running = False                    # (nothing loaded: the watch looks)
+                svc.card_hold_cfg = {"gpu": [0]}              # (the config whose cards a hold is checked against)
+                svc._check_card_room = lambda: room.append(True)
+                svc._poll_blocked()
+                out = check_capacity(svc.capacity())
+                self.assertEqual(out["blocked"]["reason"], BLOCKED_CARDS_HELD)
+                self.assertEqual(out["blocked"]["message"], BLOCKED_MESSAGES[BLOCKED_CARDS_HELD])
+                self.assertEqual(room, [])                    # (the card-room check never ran while the hold covered)
+                CH.release(env={CH.DIR_ENV: str(hold_dir)})   # (the hold ends: the block lifts)
+                svc._poll_blocked()
+                self.assertNotIn("blocked", svc.capacity())
+                self.assertEqual(room, [True])                # (the card-room check runs once the hold is gone)
+            finally:
+                if old_dir is None:
+                    os.environ.pop(CH.DIR_ENV, None)
+                else:
+                    os.environ[CH.DIR_ENV] = old_dir
+                if old_tok is not None:
+                    os.environ[CH.TOKEN_ENV] = old_tok
 
     def test_the_watch_thread_looks_by_itself(self):
         svc = self.svc()
@@ -467,7 +554,7 @@ class CapacityAnswer(unittest.TestCase):
             while time.time() < end and svc._card_blocked is None:
                 time.sleep(0.02)
             self.assertIsNotNone(svc._card_blocked)     # (the thread noticed the block by itself, off the
-            self.assertEqual(svc._card_blocked["reason"], CARD_IN_USE)     #  request path)
+            self.assertEqual(svc._card_blocked["reason"], BLOCKED_CARDS_IN_USE)     #  request path)
         finally:
             svc._blocked_stop.set()
             svc._blocked_watch.join(timeout=5)
@@ -856,8 +943,9 @@ class InstalledList(Served):
 
 class LoadingInstalledList(unittest.TestCase):
     """The loading page answers ?installed=1 too (PLAN-serve-capacity-145): the same entries the running server
-    lists - the config being loaded first, under "loaded": true - so the gateway's list is steady across the
-    load, and a failed load leaves nothing loaded."""
+    lists - the config being loaded first - so the gateway's list is steady across the load.  While THIS page
+    answers no engine is loaded, so every entry is "loaded": false (PLAN-capacity-facts-145 step 4); a failed
+    load leaves its error on the entry."""
 
     def test_steady_while_the_engine_loads(self):
         with tempfile.TemporaryDirectory() as td:
@@ -879,12 +967,24 @@ class LoadingInstalledList(unittest.TestCase):
                     check_entry(e)
                 by_id = {m["id"]: m for m in out["data"]}
                 self.assertEqual(out["data"][0]["id"], "Target-9B")     # (the config being loaded first)
-                self.assertTrue(by_id["Target-9B"]["loaded"])           # (it is on its way)
+                self.assertFalse(by_id["Target-9B"]["loaded"])          # (the loading page answers: nothing loaded yet)
                 self.assertFalse(by_id["Other-8B"]["loaded"])
                 self.assertEqual(by_id["Target-9B"]["context_length"], 65536)
                 self.assertNotIn("context_length", by_id["Other-8B"])   # (N1: it names none - left out)
                 again = json.loads(urllib.request.urlopen(base + "/v1/models?installed=1", timeout=10).read())
                 self.assertEqual(again["data"], out["data"])            # (the 2 s cache: steady)
+                # (P125m: the other half of a model switch - the page answers in "switching"; still nothing loaded)
+                state_sw = LoadState("Target-9B", api_key="", port=0, config_path=str(d / "maya-target.json"),
+                                     switching=True)
+                httpd_sw = serve_loading(state_sw, port=0)
+                try:
+                    base_sw = f"http://127.0.0.1:{httpd_sw.server_address[1]}"
+                    sw = json.loads(urllib.request.urlopen(base_sw + "/v1/models?installed=1", timeout=10).read())
+                    self.assertFalse(any(m["loaded"] for m in sw["data"]))   # (switching: nothing loaded)
+                    self.assertEqual(sw["data"][0]["id"], "Target-9B")
+                finally:
+                    httpd_sw.shutdown()
+                    httpd_sw.server_close()
                 state.fail(RuntimeError("the engine would not start"))
                 failed = json.loads(urllib.request.urlopen(base + "/v1/models?installed=1", timeout=10).read())
                 self.assertFalse(any(m["loaded"] for m in failed["data"]))   # (a failed load: nothing loaded)

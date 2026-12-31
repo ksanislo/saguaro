@@ -26,6 +26,7 @@ closed set's word.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 
@@ -99,11 +100,39 @@ def kind_of(name_or_kind) -> Kind:
     return k
 
 
+# PLAN-capacity-facts-145 step 5: the server's own layout - a log file, a config, a model file - never rides to a
+# client in error text; the server's log keeps the full text.  A path here is a Windows drive (C:\... or C:/...),
+# a UNC share (\\server\...), a home (~/... or ~\...), or a run that crosses a directory separator and ends in a
+# short file extension (.log, .gguf, .json, ...).  An HTTP route (/v1/models, /capacity), a model name and a
+# version string cross no separator into a file ending, so they are left alone.
+_SAFE_PATH = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\|~[/\\])[^\s)\]},;]*"               # a drive, a UNC share or a home: a path by its start
+    r"|[/\\]?(?:[\w.+-]+[/\\])+[\w.+-]*\.\w{1,8}(?![\w])"       # a run with a folder and a file's ending
+)
+_SEE_RE = re.compile(r"\(\s*see\s*\)\.?")                        # the "(see <log>)" a start failure leaves behind
+_EMPTY_PAREN_RE = re.compile(r"\(\s*\)")                         # any parenthesis the path removal emptied
+_SPACE_RE = re.compile(r"\s{2,}")
+
+
+def safe_message(text) -> str:
+    """Error text for an answer with any filesystem path taken out (PLAN-capacity-facts-145 step 5): the log, the
+    config, the model file are the server's own layout and never reach a client - the server's log keeps the full
+    text.  HTTP routes (/v1/models, /capacity), model names and version strings are not paths and stay.  A message
+    that carries no path comes back exactly as it was."""
+    s = str(text)
+    cleaned = _SAFE_PATH.sub("", s)
+    if cleaned == s:
+        return s                                     # (no path in it: the message is sent byte for byte)
+    cleaned = _SEE_RE.sub("", cleaned)
+    cleaned = _EMPTY_PAREN_RE.sub("", cleaned)
+    return _SPACE_RE.sub(" ", cleaned).strip()
+
+
 def envelope(kind, message, **extra) -> dict:
     """The one error body: {"error": {message, type, code?, saguaro_code, **extra}}.  `extra` carries what a site's
     own answer adds (a published flag, the model being loaded) - never a field that replaces the kind's."""
     k = kind_of(kind)
-    err = {"message": str(message), "type": k.type}
+    err = {"message": safe_message(message), "type": k.type}
     if k.code:
         err["code"] = k.code
     err["saguaro_code"] = k.saguaro_code

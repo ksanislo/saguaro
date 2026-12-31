@@ -71,7 +71,7 @@ def advise_facts(slots_total, per_chat, total, advise, backed=None) -> dict:
 # ------------------------------------------------------------------ GET /v1/models?installed=1's entries
 
 
-def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=None, engine_alive=None,
+def installed_entries(rows, loaded_aliases=None, advised_seen=None, loaded_advised=None, engine_alive=None,
                       error=None, abilities=None, speeds=None) -> list:
     """The ?installed=1 entries (ref/CHOLLA-API.md's shape), one per installed model - the loaded one first, then
     the most recently used; a config whose files or engine are missing is LEFT OUT; two configs with the same model
@@ -80,18 +80,21 @@ def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=Non
     never the file's name where they differ (the plan's pin; match_name takes both, the listing says the one the
     model card and /capacity's "model" use).  Every figure comes from the config ITSELF (N1: a config that names
     no context gets no context_length, never the page's default 32768).  Aliases ride in their model's entry,
-    never an entry of their own.  context_advised only where it is lower than context_length: for the loaded row
-    the figure /capacity just computed (loaded_advised - the one source), for the others the config's own rule.
-    "loaded" is the host's model with its engine running - engine_alive False (the idle unload ended it, a load
-    failed) leaves every entry loaded false while the entries themselves stay steady, and the loading page says
-    True (the config being loaded is on its way).  "error" (the last load's failure, the one source /capacity's
-    error comes from) rides on the host's model's entry and is gone after the next good load.  "abilities": the
-    loaded model's own (the full dict /capacity just answered - the one source), the others what their config
-    alone says (images).  The measured figures (load_s, read_tps, write_tps, bytes_per_token) ride on their
-    model's entry from `speeds` - {model name: {"load_s", "write", "read", "bpt"}} the server's per-model facts -
-    only where known.  The display-only figures come last: "size_bytes" (the files the config really loads, the
-    row's own figure), "params" and "params_active" from the model's name, "family" the config's own.  A figure
-    that is not known is LEFT OUT, never guessed."""
+    never an entry of their own.  context_advised only where it is lower than context_length (PLAN-capacity-facts-
+    145 step 1): the last known advised of this model ON THIS MACHINE - `advised_seen`, {model name: figure} the
+    server remembers beside the remembered load times (a changed config of that model drops it) - for the loaded
+    row the figure /capacity just computed (loaded_advised - the one source).  A model never loaded on this
+    machine gets none (left out, never guessed from the config's rule).  "loaded" is the host's model with its
+    engine running - engine_alive False (the idle unload ended it, a load failed, or the loading page answers while
+    the engine is not there yet) leaves every entry loaded false while the entries themselves stay steady.
+    "error" (the last load's failure, the one source /capacity's error comes from) rides on the host's
+    model's entry and is gone after the next good load.
+    "abilities": the loaded model's own (the full dict /capacity just answered - the one source), the others what
+    their config alone says (images).  The measured figures (load_s, read_tps, write_tps, bytes_per_token) ride on
+    their model's entry from `speeds` - {model name: {"load_s", "write", "read", "bpt"}} the server's per-model
+    facts - only where known.  The display-only figures come last: "size_bytes" (the files the config really
+    loads, the row's own figure), "params" and "params_active" from the model's name, "family" the config's own.
+    A figure that is not known is LEFT OUT, never guessed."""
     out, seen = [], set()
     for r in sorted(rows or (), key=lambda r: (not r.get("running"), -(r.get("used") or 0))):
         if not r.get("ok"):
@@ -112,9 +115,7 @@ def installed_entries(rows, loaded_aliases=None, advise=None, loaded_advised=Non
         ctx = st.get("per_chat")
         if ctx:
             e["context_length"] = int(ctx)
-        advised = loaded_advised if r.get("running") else None
-        if advised is None:
-            advised = advise_facts(st.get("slots"), ctx, None, advise).get("context")
+        advised = loaded_advised if r.get("running") else (advised_seen or {}).get(name)
         if ctx and advised and int(advised) < int(ctx):
             e["context_advised"] = int(advised)
         if st.get("slots"):
