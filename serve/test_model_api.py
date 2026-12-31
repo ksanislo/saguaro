@@ -438,7 +438,7 @@ class InstalledListing(Served):
             s, b = self.req("POST", "/v1/chat/completions", body, {"x-api-key": "k-none"})
         self.assertEqual(s, 403)
         self.assertEqual((b["error"]["type"], b["error"]["saguaro_code"]), ("permission_error", "ERR-4"))
-        self.assertNotIn("code", b["error"])               # (ERR-4 carries no OpenAI-compatible code)
+        self.assertEqual(b["error"]["code"], "model_load_not_allowed")   # (a gateway asks another host then)
         self.assertIn("may not load, unload or switch models", b["error"]["message"])
         self.assertIn("manage refusal:", buf.getvalue())
         self.assertNotIn("k-none", buf.getvalue())          # (the log names the key by its name, never the key)

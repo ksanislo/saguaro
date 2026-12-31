@@ -497,15 +497,19 @@ def _closure_of(side: dict) -> list:
 class UpdateGlue(unittest.TestCase):
     """do_update on test_update_cli's fake install: the tree stamp's verdict is "current" for both engines (their
     stamp records are the tree's); the object check then tells the two apart - GLM's carries a manifest whose
-    object is not the tree's (clean rebuild), DeepSeek's carries none (a pre-BLD-5 engine: nothing to do)."""
+    object is not the tree's (clean rebuild), DeepSeek's carries none (a pre-BLD-5 engine: nothing to do).  The
+    install carries the model host too (9836a03dcb: an engine whose paired host is missing or not this tree's is
+    rebuilt for the pairing - without the host here every rebuild would be for that, not for what the test is
+    about)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(dir=_scratch_root()))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def _current_stamps(self, inst):
-        for t in ("maya", "maya-ds4"):
-            BS.write_stamp(inst.build / f"{t}.stamp", t, {}, BS.compute_stamp(inst.root, t, {}))
+        (inst.build / "saguaro-model").write_text("host")     # (the mate engine_targets pairs a HOST_PAIRED engine
+        for t in ("maya", "maya-ds4", "saguaro-model"):       #  with: there, and its stamp the tree's, so the
+            BS.write_stamp(inst.build / f"{t}.stamp", t, {}, BS.compute_stamp(inst.root, t, {}))   # mate holds
 
     def test_a_stale_object_engine_takes_the_clean_rebuild(self):
         inst = FakeInstall(self.tmp / "prod")
@@ -534,8 +538,9 @@ class UpdateGlue(unittest.TestCase):
 
     def test_a_legacy_engine_builds_nothing(self):
         inst = FakeInstall(self.tmp / "prod")
-        self._current_stamps(inst)                                # (both stamps current; neither has a manifest:
-        built = []                                                #  every pre-BLD-5 engine answers as before)
+        self._current_stamps(inst)                                # (both engines' stamps current, the model host
+        built = []                                                #  there; neither has a manifest: every pre-BLD-5
+                                                                  #  engine answers as before)
         rc = inst.run_update(built)
         self.assertEqual((rc, built), (0, []))
 

@@ -296,9 +296,9 @@ int main() {
 
     // ---- commit on a full card: the refusal leaves the books whole and the earlier commit stands
     {
-        gf::Config small = c;
-        small.vram_bytes = 6 * M;   // three 2 MiB units of room
-        gf::configure(small);
+        gf::Config tiny = c;
+        tiny.vram_bytes = 6 * M;   // three 2 MiB units of room
+        gf::configure(tiny);
         sm::VmmRange r;
         std::string err;
         check(r.open(real.get(), 0, 16 * M, 2 * M, err), "open on the small card");

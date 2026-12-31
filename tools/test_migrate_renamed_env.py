@@ -78,6 +78,40 @@ CONVERTED = {
     "SAGUARO_SM61_DENSE_MMQ_SKIP": "sm61_dense_mmq_skip",
 }
 
+# the env names 1.4 deleted with no setting, pinned.  The source is serve/server.py's DELETED_ENV_NAMES
+# (serve/server.py:4247), which MR.deleted_names() reads from the source with ast; this pin is the drift
+# guard, not the source - the same pattern CONVERTED above carries.  Every name is verified dead (read
+# nowhere): only comments recording the deletion, tests asserting it is gone, and tools/names_scan.py's
+# DEAD_NAMES ledger mention them; the engines read none - the test below checks SWITCHES for every name.
+DELETED = frozenset({
+    "SAGUARO_ALLOWED_HOSTS",
+    "SAGUARO_DROP_CACHE_ON_EXIT",
+    "SAGUARO_GLM_BESIDE_STREAM",
+    "SAGUARO_GLM_CPU_PIN",
+    "SAGUARO_GLM_KDA_GRAPH",
+    "SAGUARO_GLM_MULTI_BOUNDARY",
+    "SAGUARO_HY4_FETCH",
+    "SAGUARO_HY4_FETCH_FILE",
+    "SAGUARO_HY4_FETCH_GB",
+    "SAGUARO_HY4_FETCH_MEASURE",
+    "SAGUARO_HY4_FETCH_PROF",
+    "SAGUARO_HY4_PSTREAM",
+    "SAGUARO_HY4_PSTREAM_HEAD_GB",
+    "SAGUARO_HY4_PSTREAM_MIN_T",
+    "SAGUARO_HY4_PSTREAM_VERIFY",
+    "SAGUARO_KEEP_EMPTY_TURNS",
+    "SAGUARO_LINK_PICK",
+    "SAGUARO_LINK_PICK_MARGIN",
+    "SAGUARO_MM3_POOL_REGISTER",
+    "SAGUARO_NO_PRESET",
+    "SAGUARO_OFFLINE",
+    "SAGUARO_OWNER_ATTEST_KEY",
+    "SAGUARO_REPLICA_START",
+    "SAGUARO_REPLY_REUSE",
+    "SAGUARO_SM75_Q8G_ROWS",
+    "SAGUARO_TELEMETRY_KEY",
+})
+
 
 def run_main(argv) -> tuple:
     out, err = io.StringIO(), io.StringIO()
@@ -111,15 +145,12 @@ class TheDeletedNames(unittest.TestCase):
     def setUp(self):
         self.deleted = MR.deleted_names()
 
-    def test_it_carries_the_14_and_none_renamed(self):
-        self.assertEqual(len(self.deleted), 14)
+    def test_it_carries_the_verified_deleted_set_and_none_renamed(self):
+        self.assertEqual(set(self.deleted), DELETED)   # (the pin above: every name 1.4 deleted with no setting)
         for name in self.deleted:
             self.assertTrue(name.startswith("SAGUARO_"), name)
             self.assertNotIn(name, MR.rename_table(), name)
             self.assertNotIn(name, SWITCHES, f"{name}: read nowhere, deleted in 1.4")
-        self.assertIn("SAGUARO_ALLOWED_HOSTS", self.deleted)
-        self.assertIn("SAGUARO_SM75_Q8G_ROWS", self.deleted)
-        self.assertIn("SAGUARO_GLM_BESIDE_STREAM", self.deleted)   # (p7-glm-port-1: only "on" remains)
 
 
 class ThePlanConfig(unittest.TestCase):

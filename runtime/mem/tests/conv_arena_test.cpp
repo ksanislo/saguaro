@@ -304,10 +304,10 @@ int main() {
     // ---- a full card (the plan's step 4's full card): the pool takes the card's every granule, the next is
     // refused, and the refusal leaves the books whole - the conversation then grows into the whole card.
     {
-        gf::Config small;
-        small.vram_bytes = 8 * M;   // the whole card: 4 granules of the fake's 2 MiB
-        small.device_count = 1;
-        gf::configure(small);
+        gf::Config tiny;
+        tiny.vram_bytes = 8 * M;   // the whole card: 4 granules of the fake's 2 MiB
+        tiny.device_count = 1;
+        gf::configure(tiny);
         sm::ConvArena pool;
         check(pool.init({0}, 1, real.get()), "init on the small card");
         check(pool.fill(0, 8 * M), "fill takes the whole card");

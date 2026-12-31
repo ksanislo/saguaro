@@ -427,8 +427,7 @@ constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
 // are 16 columns wide; the rows past nc hold whatever they hold - their outputs are never read).  EXL3_WM70_TOKENS:
 // the engine's define - MiniMax's pack picks it, the other families take it once measured; without it the pre-sm_80
 // token path is this file's CUDA-core FMA, or exl3_legacy.cu's kernels through use_legacy.
-#if defined(EXL3_WM70_TOKENS) && !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && \
-    __CUDA_ARCH__ < 800
+#if defined(EXL3_WM70_TOKENS) && !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
 #define EXL3_WM70 1
 #endif
 #if defined(EXL3_WM70)

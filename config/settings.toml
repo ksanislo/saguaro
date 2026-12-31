@@ -367,6 +367,7 @@ doc = "Unload the model after this many seconds without requests, so other progr
 [settings.advise]
 type = "table"
 env = false
+replaces = ["advise"]
 rule = "CFG-1"
 doc = "The owner's context advice for the gateway (GET /capacity's slots.advised and context.advised): what the gateway may place here at once, and the context per chat it places with (CFG-1).  Never above the real values - a figure above them is the real one - and a block that is not this shape is ignored with one log line."
 

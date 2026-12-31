@@ -10633,7 +10633,9 @@ def make_handler(svc: Service):
                        '(these need "manage": "all")')
             print(f'[saguaro] manage refusal: {self.path.split("?")[0]} needs "manage": "{need}", '
                   f'key {label!r} has "{lvl}" ({self._who()})', flush=True)
-            self._err(errors.PERMISSION, msg)
+            # (a gateway tells it from any other 403: another host may do it)
+            self._err(errors.PERMISSION, msg,
+                      code="model_load_not_allowed" if need == "load" else "model_manage_not_allowed")
             return False
 
         def _mapi_gate(self, manage=None) -> bool:

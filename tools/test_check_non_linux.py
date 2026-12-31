@@ -126,13 +126,15 @@ GENERATE_CPP = """#include "saguaro_qfn/kernels/fixture.hpp"
 int main() { strata::kernels::f_shared(0); return 0; }
 """
 
-# MU-8: the Mac build's host sources are read from engines/qfn's one source list - every set the check needs,
-# the fixture's entries in the ones it fills (an empty set(...) is a legal entry: the parser takes its empty list)
+# MU-8: the Mac build's host sources and the strata executable's own sources are read from engines/qfn's one
+# source list - every set the check needs (the Metal host sets plus the strata target's), the fixture's entries in
+# the ones it fills (an empty set(...) is a legal entry: the parser takes its empty list)
 QFN_SRC_SETS = ("SAGUARO_QFN_SRC_CORE", "SAGUARO_QFN_SRC_ENGINE", "SAGUARO_QFN_SRC_ENGINE_METAL",
                 "SAGUARO_QFN_SRC_PREFILL_HOST", "SAGUARO_QFN_SRC_NGRAM", "SAGUARO_QFN_SRC_SPEC",
                 "SAGUARO_QFN_SRC_SCHED", "SAGUARO_QFN_SRC_SCHED_GPU", "SAGUARO_QFN_SRC_PLATFORM",
                 "SAGUARO_QFN_SRC_MODEL", "SAGUARO_QFN_SRC_MEM", "SAGUARO_QFN_SRC_SERVE",
-                "SAGUARO_QFN_SRC_METAL_EXTRA")
+                "SAGUARO_QFN_SRC_METAL_EXTRA", "SAGUARO_QFN_SRC_PROGRAM", "SAGUARO_QFN_SRC_SESSION",
+                "SAGUARO_QFN_SRC_KVROOM")
 
 
 def qfn_sources_cmake(entries_by_set: dict) -> str:
