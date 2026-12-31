@@ -43,3 +43,7 @@ works on 0-9 (lowest first, among equals the last started, only as many as neede
 second), claim_yield(level=) gives equals their turn after "fair_slice_s" (60 where paused chats stay in memory), rank and priority are one number (rank wins, max_priority
 alone is the key's ceiling for both), waiting moves 1-6 up in the line only. serve/test_priority_scale.py: 11 tests. For the review: races between _claimed, _yields and _held when a
 runner ends, is cancelled or its client leaves between the claim and yield_place; a fair slice beside a priority pause; regrade_held during a claim.
+
+Review 1 answered by the manager: F1 (keeps_stopped_read counts: the shared host takes turns after 60 s), F2 (_claim / _unclaim: a claim belongs to its runner, counted once, gone with
+its release), F4 (5 s rest for equal turns too), N1. F3: /capacity (merged on the integration) already derives paused = queued - waiting. F5: on purpose, only 0 has the idle rule.
+Ceilings: none = "high" still pauses others, its rank stays at 5; max_priority 9 alone = 9 for both; max_rank lower than max_priority = the rank's own cap; "low" key = 0, never higher.

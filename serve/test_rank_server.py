@@ -176,7 +176,7 @@ class CheckRequestRank(unittest.TestCase):
 
 class CheckRequestLegacyRank(unittest.TestCase):
     """rank-share-141 (D-018's old-class map): when the request names no rank, its queue level names it -
-    high / normal / low map to 8 / 5 / 2 (ranks.LEGACY_RANKS).  An explicit rank is never remapped; the
+    high / normal / low map to 9 / 5 / 0 (ranks.LEGACY_RANKS).  An explicit rank is never remapped; the
     principal's ceiling clamps the derived rank like any ask (SCHED-4)."""
 
     def setUp(self):

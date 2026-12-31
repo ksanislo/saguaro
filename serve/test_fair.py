@@ -232,6 +232,20 @@ class FairLockYields(unittest.TestCase):
             lock.acquire(units=1)
         return lock
 
+    def claims(self, lock, n):
+        """n runners, a thread each as in the server, ask one after the other; all of them still run at the end."""
+        got, end, threads = [], threading.Event(), []
+        for i in range(n):
+            t = threading.Thread(target=lambda: (got.append(lock.claim_yield(0.0)), end.wait(5)))
+            t.start()
+            threads.append(t)
+            while len(got) <= i:
+                time.sleep(0.001)
+        end.set()
+        for t in threads:
+            t.join()
+        return got
+
     def test_one_waiter_takes_one_place(self):
         lock = self.full()
         lock.enqueue(units=1)
@@ -244,7 +258,7 @@ class FairLockYields(unittest.TestCase):
         lock = self.full()
         lock.enqueue(units=1)
         lock.enqueue(units=1)
-        self.assertEqual([lock.claim_yield(0.0) for _ in range(3)], [True, True, False])
+        self.assertEqual(self.claims(lock, 3), [True, True, False])
 
     def test_nobody_waiting_or_a_place_free_nobody_yields(self):
         lock = self.full()
@@ -267,7 +281,7 @@ class FairLockYields(unittest.TestCase):
     def test_a_request_for_all_places_takes_all(self):
         lock = self.full()
         lock.enqueue(units=None)                                # an image encode, a reload
-        self.assertEqual([lock.claim_yield(0.0) for _ in range(5)], [True] * 4 + [False])
+        self.assertEqual(self.claims(lock, 5), [True] * 4 + [False])
 
 
 class FairSlicesParallel(unittest.TestCase):

@@ -167,6 +167,39 @@ class Scale(unittest.TestCase):
         self.assertEqual(self.cuts(), [])
 
 
+    def test_a_runner_that_ends_with_its_claim_leaves_nothing_behind(self):
+        self.f = FairLock(1)
+        f, out = self.f, []
+
+        def two():
+            f.wait_turn(f.enqueue(1, 2), 1)
+            while not f.step_aside(2):
+                time.sleep(0.004)
+            f.step_aside(2)                                           # (asked twice: counted once)
+            out.append(f._yields)
+            f.release(1, 2)                                           # (its client left: it never gives the place up)
+        t = threading.Thread(target=two)
+        t.start()
+        time.sleep(0.05)
+        self.add("eight", 8)
+        t.join(5)
+        self.until(("run", "eight"))
+        self.assertEqual((out, f._yields), ([1], 0))
+        self.add("nine", 9)
+        self.until(("run", "nine"))                                   # (and the next one is still let in)
+
+    def test_one_that_just_went_on_keeps_its_place_from_equals_too(self):
+        self.f = FairLock(1)
+        self.add("two", 2, slice_s=0.02)
+        h = self.add("eight", 8)
+        self.until(("run", "eight"))
+        h.end.set()
+        self.until(("go on", "two"))
+        self.add("two-b", 2)
+        time.sleep(0.3)
+        self.assertEqual(self.cuts(), ["two"])
+
+
 class Settings(unittest.TestCase):
     def test_the_level_of_a_request_is_any_number(self):
         for n in range(10):
@@ -181,6 +214,7 @@ class Settings(unittest.TestCase):
             self.assertEqual(fair_slice_seconds(None, keeps), 60.0)
             self.assertEqual(fair_slice_seconds(0.0, keeps), 0.0)
             self.assertEqual(fair_slice_seconds(20.0, keeps), 20.0)
+            self.assertEqual(fair_slice_seconds(None, SimpleNamespace(multi=16, keeps_stopped_read=True)), 60.0)
             for other in (None, SimpleNamespace(multi=0, can_pause=True), SimpleNamespace(multi=4, can_pause=False)):
                 self.assertEqual(fair_slice_seconds(None, other), 0.0)
             __import__("os").environ["SAGUARO_FAIR_SLICE_S"] = "7"

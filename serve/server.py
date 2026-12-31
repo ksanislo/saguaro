@@ -651,7 +651,7 @@ tick decision: a low one gives its place up whenever a higher one runs OR waits 
     1 to 8 only for a waiting higher one that does not fit (the lowest first, among equals the last started)."""
 
     REST_S = 5.0                                               # an answer that continued is not paused again this long
-    AGE_S = 60.0                                               # levels 1-8: one step up in the LINE per this many seconds
+    AGE_S = 60.0                                               # levels 1-6: one step up in the LINE per this many seconds
 
     def __init__(self, capacity: int = 1):
         self._cv = threading.Condition(threading.Lock())
@@ -790,18 +790,32 @@ tick decision: a low one gives its place up whenever a higher one runs OR waits 
             if need <= 0:
                 return False
             if level is not None:
+                if now - self._rest.get(tid, -1e9) < self.REST_S:
+                    return False                                 # (it has only just gone on)
                 mine = [t for lvl, t in self._held if lvl == level and t not in self._claimed]
                 late = int(now - min(e[2] for e in ws) - slice_s)    # (a runner that cannot stop: the next one, 1 s on)
                 if tid in mine and mine.index(tid) >= need + late:
                     return False
-            self._yields += 1
-            self._claimed.add(tid)
+            self._claim(tid)
             return True
+
+    def _claim(self, tid):
+        """(under the lock) This runner gives its place up: counted once until its claim ends."""
+        if tid not in self._claimed:
+            self._claimed.add(tid)
+            self._yields += 1
+
+    def _unclaim(self):
+        """(under the lock) This runner's claim ends, if it has one: it gave its place up, kept it, or is over (a client
+        that left in between: a claim left behind would count as a place on its way out for ever)."""
+        tid = threading.get_ident()
+        if tid in self._claimed:
+            self._claimed.discard(tid)
+            self._yields -= 1
 
     def unclaim_yield(self):
         with self._cv:
-            self._yields = max(0, self._yields - 1)
-            self._claimed.discard(threading.get_ident())
+            self._unclaim()
 
     def regrade_held(self, p: int):
         """(the runner's own thread, at a pause point - task f1) its running grant moves to level p: the
@@ -896,8 +910,7 @@ tick decision: a low one gives its place up whenever a higher one runs OR waits 
                 late = int(now - min(e[2] for e in ws))
                 if tid in order and order.index(tid) >= need + late:
                     return False
-            self._yields += 1                                   # (counted: the place is on its way out)
-            self._claimed.add(tid)
+            self._claim(tid)                                    # (counted: the place is on its way out)
             return True
 
     def highest_active(self):
@@ -921,8 +934,7 @@ tick decision: a low one gives its place up whenever a higher one runs OR waits 
             self._queue.append(me)
             self._used -= min(k, self._used)
             self._unhold(p)                               # (waiting in line again, not running: the idle rule -
-            self._yields = max(0, self._yields - 1)       #  and its OWN grant entry goes: the pairs are the key)
-            self._claimed.discard(threading.get_ident())
+            self._unclaim()                               #  and its OWN grant entry goes: the pairs are the key)
             self._rest.pop(threading.get_ident(), None)
             self._cv.notify_all()
         return me
@@ -981,7 +993,7 @@ tick decision: a low one gives its place up whenever a higher one runs OR waits 
                       f"{self.capacity}): the engine's conversations changed while it ran", flush=True)
                 k = self._used
             self._used -= k
-            self._claimed.discard(threading.get_ident())
+            self._unclaim()
             self._rest.pop(threading.get_ident(), None)
             if priority is None:
                 if self._held:                            # (no level given: this thread's own newest grant - and
@@ -1123,7 +1135,7 @@ def fair_slice_seconds(setting: float | None = None, engine=None) -> float:
     if setting is not None:
         return setting
     several = getattr(engine, "multi", 0) or getattr(engine, "batch", 0)
-    keeps = getattr(engine, "can_pause", False) or getattr(engine, "keeps_stopped_batch_read", False)
+    keeps = any(getattr(engine, k, False) for k in ("can_pause", "keeps_stopped_read", "keeps_stopped_batch_read"))
     return FAIR_SLICE_S if isinstance(several, int) and several > 1 and keeps else 0.0
 
 
@@ -4968,7 +4980,7 @@ class Service:
             req["_max_wait_s"] = secs
         # P5 item 4 (SCHED-4, D-035): the request's rank 0-9.  The body's "rank", else the X-Saguaro-Rank header
         # the handler passed in (the body wins); the request names no rank, its queue level names it (rank-share-
-        # 141, D-018's old-class map: high / normal / low -> 8 / 5 / 2, ranks.LEGACY_RANKS, so the old classes
+        # 141, D-018's old-class map: high / normal / low -> 9 / 5 / 0, ranks.LEGACY_RANKS, so the old classes
         # carry their precedence into the rank system - the decode share and the rank-ordered admission - without
         # a client asking one; normal -> 5 is the default, so only a high/low level changes anything, and an
         # explicit rank is never remapped).  The principal's ceiling - the key's own "max_rank", else the run
