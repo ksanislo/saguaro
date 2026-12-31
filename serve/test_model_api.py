@@ -73,6 +73,15 @@ class Pure(unittest.TestCase):
                 self.assertEqual(model_api.find_config(d, n), p, n)
             for n in ("", None, "../x", "nope", "maya-"):
                 self.assertIsNone(model_api.find_config(d, n), n)
+            # request-facts-145 step 5: find_config takes a name in any case - the one lookup match_name runs -
+            # and between two configs whose names differ only in case the request's exact spelling wins
+            self.assertEqual(model_api.find_config(d, p.stem.upper()), p)
+            twin, twin_upper = d / "saguaro-twin.json", d / "saguaro-Twin.json"
+            for q in (twin, twin_upper):
+                q.write_text('{"exe": "/b/saguaro-qfn", "args": ["x"]}')
+            self.assertEqual(model_api.find_config(d, "saguaro-twin"), twin)
+            self.assertEqual(model_api.find_config(d, "saguaro-Twin"), twin_upper)
+            self.assertIn(model_api.find_config(d, "TWIN"), (twin, twin_upper))   # (no exact spelling: either of the two)
 
 
 class Api(Served):

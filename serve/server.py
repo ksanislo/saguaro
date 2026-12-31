@@ -10161,17 +10161,28 @@ def make_handler(svc: Service):
             served id /v1/models shows, the config's aliases, its config's stem and the model's own name -
             case-insensitive, with ":latest" / ".json" / the leading family name tolerated, as the listings show
             them; `hit` then its listing row, None when no config of it is listed), "other" for another installed
-            model (`hit` its row), "unknown" for a name no installed model has.  An empty name is "loaded": no
-            model named, the loaded model answers those."""
+            model (`hit` its row), "unknown" for a name no installed model has.  A name in any case is the name it
+            spells case-insensitively, on the one lookup (model_api.match_name, find_config's twin); two ids that
+            differ only in case are told apart by the request's exact spelling (spelled_as): it wins, and with no
+            exact spelling the loaded model answers.  The loaded model's own names keep shadowing whatever else is
+            installed under a near-identical name (alias_collisions, review N2): spelled exactly they are answered
+            with no listing read at all, in another case they are answered unless the request spells another
+            installed model's name exactly.  An empty name is "loaded": no model named, the loaded model answers
+            those."""
             if not name:
                 return "loaded", None, None
-            if model_api.name_key(name) in {model_api.name_key(n) for n in svc.model_names()}:
-                return "loaded", None, None                    # (the loaded model's served id or an alias)
+            names = svc.model_names()
+            if model_api.exact_key(name) in {model_api.exact_key(n) for n in names}:
+                return "loaded", None, None                # (the loaded model's served id or an alias, as it is spelled here)
             entries = svc.model_listing()
             run = next((m for m in entries if m["running"]), None)
             hit = model_api.match_name(name, entries)
             if hit is not None and run is not None and hit["file"] == run["file"]:
                 return "loaded", hit, run                    # (the loaded model by its config's stem or model_name)
+            if model_api.name_key(name) in {model_api.name_key(n) for n in names}:
+                if hit is not None and model_api.spelled_as(name, hit):
+                    return "other", hit, run                  # (two ids differing only in case: the exact spelling wins)
+                return "loaded", None, None                   # (the loaded model's served id or an alias, in another case)
             return ("other", hit, run) if hit is not None else ("unknown", None, run)
 
         def _strict_refusal(self, name):

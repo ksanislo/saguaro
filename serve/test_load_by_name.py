@@ -50,7 +50,9 @@ class Setting(unittest.TestCase):
 
 class Match(unittest.TestCase):
     """match_name: the config's stem or the model's own name, case-insensitive, with or without ":latest" / ".json"
-    / the leading "maya-" - the ids /v1/models and /api/tags show."""
+    / the leading "maya-" - the ids /v1/models and /api/tags show; between names that differ only in case the
+    request's exact spelling wins (request-facts-145 step 5), and with none matching exactly the listing's first
+    match is the one."""
 
     def test_config_stem(self):
         self.assertIs(match_name("maya-maya-m", ENTRIES), ENTRIES[0])
@@ -63,6 +65,18 @@ class Match(unittest.TestCase):
         self.assertIs(match_name("glm-5.3-flash", ENTRIES), ENTRIES[0])
         self.assertIs(match_name("Qwen3.8-Flash-Next", ENTRIES), ENTRIES[1])
         self.assertIs(match_name(" qwen3.8-flash-next:latest ", ENTRIES), ENTRIES[1])
+
+    def test_the_exact_spelling_wins_between_names_differing_only_in_case(self):
+        entries = [{"file": "maya-twin-a.json", "model": "Twin-Model"},
+                   {"file": "maya-twin-b.json", "model": "twin-model"}]
+        self.assertIs(match_name("twin-model", entries), entries[1])       # (the request spells twin-b's id exactly)
+        self.assertIs(match_name("Twin-Model", entries), entries[0])
+        self.assertIs(match_name("twin-model:latest", entries), entries[1])   # (":latest" aside, the spelling is exact)
+        self.assertIs(match_name("TWIN-MODEL", entries), entries[0])        # (no exact spelling: the listing's first)
+        stems = [{"file": "saguaro-Twin.json", "model": "a"}, {"file": "saguaro-twin.json", "model": "b"}]
+        self.assertIs(match_name("saguaro-twin", stems), stems[1])          # (the config's name tells them apart too)
+        self.assertIs(match_name("saguaro-Twin", stems), stems[0])
+        self.assertIs(match_name("TWIN", stems), stems[0])                  # (a display name, no exact spelling: first)
 
     def test_config_name_beats_another_models_name(self):
         entries = ENTRIES + [{"file": "glm-5.3-flash.json", "model": "something else"}]
