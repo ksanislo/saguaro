@@ -415,6 +415,7 @@ KEY_PINS = {
         "lib_dirs": X(DESC),
         "live_prices": K("live_prices"),
         "load_by_name": K("load_by_name"),
+        "strict_model_names": K("strict_model_names"),
         "log": X(DESC),
         "log_max_mb": X(DESC),          # (PLAN-log-size-145: the log's size cap, the descriptor's own key beside "log")
         "loop_guard": K("loop_guard"),

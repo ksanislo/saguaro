@@ -951,6 +951,7 @@ runtime/mem/include/saguaro/mem/gpu_queues.hpp	SAGUARO_HIP_QUEUE_PRIME
 runtime/mem/src/device_arena_backend.cpp	SAGUARO_HIP_VMM
 saguaro.py	SAGUARO_ALLOW
 saguaro.py	SAGUARO_API_KEY
+saguaro.py	SAGUARO_API_KEY_FILE
 saguaro.py	SAGUARO_DS4_DRAFTER
 saguaro.py	SAGUARO_DS4_SLOT_DIR
 saguaro.py	SAGUARO_ELASTIC_SLOTS
@@ -1000,6 +1001,7 @@ serve/savings.py	SAGUARO_LIVE_PRICES
 serve/savings.py	SAGUARO_SAVINGS_PATH
 serve/server.py	SAGUARO_ALLOW
 serve/server.py	SAGUARO_API_KEY
+serve/server.py	SAGUARO_API_KEY_FILE
 serve/server.py	SAGUARO_CACHE_CLEAR_API
 serve/server.py	SAGUARO_CANCEL_STOP
 serve/server.py	SAGUARO_CARD_WAIT_S

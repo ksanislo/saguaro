@@ -9540,7 +9540,8 @@ def settings_refusal(cfg_path: Path, a=None) -> str | None:
     can connect where nothing reads it), else None.  The start's own flags and environment count as the server counts
     them; names keys, never a value."""
     given = {"host": getattr(a, "host", None),
-             "api_key": getattr(a, "api_key", None) or os.environ.get("SAGUARO_API_KEY"),
+             "api_key": getattr(a, "api_key", None) or os.environ.get("SAGUARO_API_KEY")
+             or os.environ.get("SAGUARO_API_KEY_FILE"),
              "allow": os.environ.get("SAGUARO_ALLOW") or getattr(a, "allow", None)}
     return settings_schema.connection_refusal(read_json(cfg_path), given)
 

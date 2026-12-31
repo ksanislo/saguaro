@@ -76,7 +76,7 @@ COMPLETE_KEYS = {"aliases", "allow", "api_key", "attn_p40", "backend", "cors_ori
                  "sm61_hc_fp32_rows", "sm61_batch_gdn", "sm61_batch_attn", "sm61_prompt_mmq",
                  "spec_pipe", "spec_pipe_adapt", "spec_pipe_chain",
                  "spec_pipe_copy", "spec_pipe_copy_rows", "spec_pipe_gate", "spec_pipe_gate_lo", "spec_pipe_rows",
-                 "spec_pipe_rows_lo", "thinking_budget", "tokenizer", "topk_p40", "turbo",
+                 "spec_pipe_rows_lo", "strict_model_names", "thinking_budget", "tokenizer", "topk_p40", "turbo",
                  "turn_log", "user_args", "vision", "vram_cap_mib", "vram_elastic", "vram_reserve_mib"}
 
 EXPECTED_DEFAULTS = {
@@ -148,6 +148,7 @@ EXPECTED_DEFAULTS = {
     "spec_pipe_gate_lo": 0.2,
     "spec_pipe_rows": 4,
     "spec_pipe_rows_lo": 2,
+    "strict_model_names": False,
     "thinking_budget": "model",
     "tokenizer": "",
     "topk_p40": True,

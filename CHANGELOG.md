@@ -30,6 +30,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `model_not_found` naming the models that are installed, on every API (`/v1/chat/completions`, `/v1/responses`,
   `/v1/messages`, the Ollama `/api`); a request that names no model, and the loaded model's own names and `"aliases"`, are
   answered as before. One log line per name.
+- **One key file for all models** (`SAGUARO_API_KEY_FILE`). Keys with their own priority or rights could only stand in a
+  model's config, so a switch to a model without them left the server without a key. The file holds for every model.
 - **Status answers never wait for work.** `/health`, `/status`, `/slots`, `/v1/models`, `/metrics` and the loading page's
   `/health` read a snapshot the server refreshes in the background instead of building their bodies in the request - the
   same answers, but a poll stays fast while a long prompt is read or tokenized (`SAGUARO_FAST_STATUS=0`

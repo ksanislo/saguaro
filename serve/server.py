@@ -9915,6 +9915,19 @@ def key_entries(value) -> list[dict]:
     return entries
 
 
+def key_file(path: str) -> list:
+    """SAGUARO_API_KEY_FILE: the server's keys in a file of their own, in "api_key"'s list form, the same for every model
+    this server switches to.  A file that cannot be read or holds no key ends the start: never an open server instead."""
+    try:
+        keys = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if not isinstance(keys, list) or not key_entries(keys):
+            raise ValueError('it needs a list with at least one key: [{"key": "...", "name": "..."}]')
+    except (OSError, ValueError, RecursionError) as e:
+        why = "not valid JSON" if isinstance(e, json.JSONDecodeError) else e.strerror if isinstance(e, OSError) else e
+        raise SystemExit(f"[saguaro] SAGUARO_API_KEY_FILE {path}: {why}")
+    return keys
+
+
 def key_list(value) -> list[str]:
     """The API keys the server accepts (Strata #1344): llama.cpp's form, several separated by commas ("k1,k2"), or a
     list in the config ("api_key": ["k1", "k2"], for a key that contains a comma); an object entry (see key_entries)
@@ -13918,7 +13931,8 @@ def main() -> int:
             print(f'[saguaro] "copies" is for {len(gpu_list(models.read(a.config)))} GPUs: this start runs one engine on '
                   f'--gpu {a.gpu}', flush=True)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
-    api_key = a.api_key or cfg.get("api_key", "")
+    keys_at = os.environ.get("SAGUARO_API_KEY_FILE")
+    api_key = a.api_key or (key_file(keys_at) if keys_at else cfg.get("api_key", ""))
     try:
         allow = parse_allow(a.allow or cfg.get("allow"))
     except ValueError as e:
