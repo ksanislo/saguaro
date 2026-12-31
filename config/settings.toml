@@ -712,6 +712,14 @@ replaces = ["aliases"]
 rule = "ERR-5"
 doc = "Other names this model answers to - the loaded model's own names, served by the gate (ERR-5 names what is not found); an alias that is another installed model's name is warned at the start."
 
+[settings.strict_model_names]
+type = "bool"
+default = false
+env = false
+replaces = ["strict_model_names"]
+rule = "ERR-5"
+doc = "Strict model names: a request whose \"model\" no installed model has - and that is not one of the loaded model's \"aliases\" - is refused with a 404 model_not_found naming the installed models instead of being answered by the loaded model (SAGUARO_STRICT_MODEL_NAMES=1 also turns it on); off (the default): the loaded model answers such names, one log line per name."
+
 [settings.live_prices]
 type = "bool"
 default = false
