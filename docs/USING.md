@@ -21,8 +21,10 @@ Back to the [README](../README.md).
   has - `claude-...`, `gpt-4o` - is answered by the loaded model). Tool calls are
   streamed as the model writes them, and a long prompt's reading progress too when a request asks for it
   (`"return_progress": true`). A web page served from another address can call it too once you allow its address
-  (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)). Every route, field and answer code:
-  below, and the Ollama-shaped model API in the same list.
+  (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)). A request can name itself -
+  `X-Saguaro-Client` (up to 32 characters of `A-Z`, `a-z`, `0-9`, `.`, `_` or `-`; anything else is ignored): the
+  Monitor shows the name beside its rows and the request's log line carries it - display and log only, never rights
+  or order. Every route, field and answer code: below, and the Ollama-shaped model API in the same list.
 - **Priority:** an API request can ask to run ahead of, or behind, the others - `"priority": "high" | "normal" |
   "low"` or the `X-Saguaro-Priority` header - so a person's question steps an agent's long answer aside at its next
   token and continues from exactly where it stopped. An `api_key` entry can also be an object that gives a key its

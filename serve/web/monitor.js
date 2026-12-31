@@ -48,8 +48,8 @@ export function prioCapped(j, who) {
   toast("warn", "The key's ceiling",
         `This API key may not raise a conversation above ${j.priority}, so ${who} is ${j.priority}.`, 6000);
 }
-const PrioBadge = ({p, via}) => { const x = priorityTag(p);   // (via: the request's key, by its NAME - never the key)
-  const tip = x ? (via ? `${x[2]} · via key "${via}"` : x[2]) : null;
+const PrioBadge = ({p, via, client}) => { const x = priorityTag(p);   // (via: the request's key, by its NAME - never the key; client: X-Saguaro-Client's name, request-facts-145)
+  const tip = x ? [x[2], via ? `via key "${via}"` : null, client ? `client "${client}"` : null].filter(Boolean).join(" · ") : null;
   return x ? html`<span class=${`prio prio--${x[0]}`} title=${tip}>${x[1]}</span>` : html`<span class="muted">–</span>`; };
 // the Conversations row's control (task f1, ADDENDUM 4): the badge, and on hover/focus/tap the H / N / L
 // choices beside it - setting one POSTs the conversation's own priority, which beats what the conversation's
@@ -313,6 +313,7 @@ function Now({m}) {
     const tip = [`${who}${words ? ` ${words}` : ""}`,
                  c.priority && c.priority !== "normal" ? `${c.priority} priority` : null,
                  c.key ? `key "${c.key}"` : null,
+                 c.client ? `client "${c.client}"` : null,
                  turboBadge(c.turbo) ? `Turbo ${turboBadge(c.turbo)}` : null].filter(Boolean).join(" · ");
     return html`<div class="nrow">
       <${StateBadge} tone=${tone} text=${text} title=${btitle}/>
@@ -1068,7 +1069,7 @@ function Requests({m}) {
         const pre = r.prefill_tok_s != null ? r.prefill_tok_s
           : r.prompt_ms > 0 && r.prompt_tokens > (r.reused || 0) ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null;
         return html`<tr key=${`${r.time}-${r.api || ""}-${r.output_tokens}`}>
-          <td><${PrioBadge} p=${r.priority} via=${r.key}/></td>
+          <td><${PrioBadge} p=${r.priority} via=${r.key} client=${r.client}/></td>
           <td class="l">${t}</td>
           <td class="l">${r.finish === "stop" ? html`<span class="dot d-ok"></span>${text}`
             : r.finish == null ? html`<span class="dot d-muted"></span>${text}`

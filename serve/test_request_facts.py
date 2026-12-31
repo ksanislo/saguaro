@@ -14,12 +14,18 @@ Step 3: POST /v1/messages/count_tokens - Anthropic's counter on families.count_t
 body in, {"input_tokens": n} out, the same template as the real /v1/messages request renders, the door's key
 /v1/messages' own, and nothing waited for: a request in flight holds the engine, the counter answers anyway.
 
+Step 4: X-Saguaro-Client - the client's own name, up to 32 characters [A-Za-z0-9._-]: the Monitor's rows show
+it beside the request and the request's log line names it; display and log only, never rights or order, and
+anything that is not the name is ignored.
+
 Against the mock engine, CPU only, no GPU, no pack.
 
     python -m unittest serve.test_request_facts -v
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import threading
@@ -88,6 +94,10 @@ class ServedFacts(unittest.TestCase):
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, json.loads(e.read())
+
+    def get(self, path, timeout=15):
+        with urllib.request.urlopen(self.base + path, timeout=timeout) as r:
+            return json.loads(r.read())
 
     def queued(self):
         with self.svc.status_lock:
@@ -492,6 +502,83 @@ class CountedWhileHeld(ServedFacts):
             self.engine.release.set()
             t.join(10)
         self.assertEqual(done["r1"][0], 200, done["r1"])         # the holder answered once released
+
+
+class ClientName(ServedFacts):
+    """Step 4: X-Saguaro-Client - the client's own name.  The Monitor's rows show it beside the request and the
+    request's log line names it; display and log only, never rights or order, and anything that is not the name
+    (over 32 characters, or outside [A-Za-z0-9._-]) is ignored - the request is never refused for it."""
+
+    def test_the_name_rides_the_row_and_the_log_line(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            s, b = self.post("/v1/chat/completions",
+                             {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}],
+                              "max_tokens": 4},
+                             headers={"X-Saguaro-Client": "opencode"})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.get("/metrics")["requests"][0]["client"], "opencode")   # (the Monitor's row)
+        self.assertIn("client=opencode", buf.getvalue())                              # (the request's log line)
+
+    def test_every_answer_route_carries_it(self):
+        name, msgs = self.svc.model, [{"role": "user", "content": "hi"}]
+        routes = [("/v1/chat/completions", {"model": name, "messages": msgs, "max_tokens": 4}, "openai-rt"),
+                  ("/v1/messages", {"model": name, "messages": msgs, "max_tokens": 4}, "anthropic-rt"),
+                  ("/v1/responses", {"model": name, "input": "hi", "max_output_tokens": 4}, "responses-rt"),
+                  ("/api/chat", {"model": name, "messages": msgs, "stream": False,
+                                 "options": {"num_predict": 4}}, "ollama-rt")]
+        for path, body, client in routes:
+            with self.subTest(route=path):
+                s, b = self.post(path, body, headers={"X-Saguaro-Client": client})
+                self.assertEqual(s, 200, b)
+                self.assertEqual(self.get("/metrics")["requests"][0]["client"], client)
+
+    def test_a_name_that_is_not_a_name_is_ignored(self):
+        body = {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}
+        for bad in ("x" * 33, "has space", "slash/es", "ünicode", ""):
+            with self.subTest(bad=bad):
+                s, b = self.post("/v1/chat/completions", body, headers={"X-Saguaro-Client": bad})
+                self.assertEqual(s, 200, b)                          # (never a refusal: display and log only)
+                self.assertIsNone(self.get("/metrics")["requests"][0]["client"])
+        s, b = self.post("/v1/chat/completions", body, headers={"X-Saguaro-Client": "z" * 32})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.get("/metrics")["requests"][0]["client"], "z" * 32)   # (32 is the cap, and it is kept)
+
+
+class ClientNameLive(ServedFacts):
+    """Step 4 on the Monitor's live rows: a request in the engine and the one in line behind it each carry their
+    own name while the engine is held."""
+
+    engine_cls = HoldingEngine
+
+    def test_the_live_rows_carry_the_names(self):
+        done = {}
+
+        def ask(tag, **extra):
+            done[tag] = self.post("/v1/chat/completions",
+                                  {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}],
+                                   "max_tokens": 8, **extra},
+                                  headers={"X-Saguaro-Client": tag}, timeout=30)
+        t1 = threading.Thread(target=ask, args=("holder",))
+        t1.start()
+        self.assertTrue(self.engine.held.wait(5), "the first request should hold the engine")
+        t2 = threading.Thread(target=ask, args=("waiter",), kwargs={"max_wait_s": 30})
+        t2.start()
+        try:
+            chats = []
+            for _ in range(100):                           # up to ~5 s for the waiter to take its place in the line
+                chats = self.get("/metrics")["live"]["chats"]
+                if any(c["state"] == "queued" for c in chats):
+                    break
+                time.sleep(0.05)
+            by_client = {c.get("client"): c for c in chats}
+            self.assertEqual(set(by_client), {"holder", "waiter"})               # (both rows are named, no others)
+            self.assertEqual(by_client["waiter"]["state"], "queued")             # (the one in line behind the holder)
+        finally:
+            self.engine.release.set()
+            t1.join(15)
+            t2.join(15)
+        self.assertEqual((done["holder"][0], done["waiter"][0]), (200, 200))     # (both answered once released)
 
 
 if __name__ == "__main__":

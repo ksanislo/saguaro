@@ -27,6 +27,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `model_not_found` naming the models that are installed, on every API (`/v1/chat/completions`, `/v1/responses`,
   `/v1/messages`, the Ollama `/api`); a request that names no model, and the loaded model's own names and `"aliases"`, are
   answered as before. One log line per name.
+- **The errors and requests a gateway can act on.** The too-long 400 carries the request's sizes; every 5xx and every
+  stream's error event carries `"started"` (was any of the prompt read - may another host take it);
+  `POST /v1/messages/count_tokens` counts an Anthropic prompt; `X-Saguaro-Client` names a request in the Monitor and its log line.
 
 ### Saguaro 1.4.4 (2026-12-30)
 

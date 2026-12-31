@@ -4310,6 +4310,11 @@ CLIENT_META_HEADERS = (("X-Session-Id", "x-session-id"), ("x-session-affinity", 
                        ("x-parent-session-id", "x-parent-session-id"), ("X-Title", "x-title"),
                        ("User-Agent", "user-agent"))
 
+# request-facts-145 step 4 (CHOLLA-API "Requests"): X-Saguaro-Client - the client's own name, a name of up to
+# 32 characters of [A-Za-z0-9._-]; anything else is ignored (display and log only, never rights or order).
+# The charset is what keeps the log line and the page whole, so a name that passes it is never escaped again.
+CLIENT_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+
 
 def client_identity(headers, req) -> dict | None:
     """The identity fields a request carries beside its prompt (PLAN-conv-titles step 1): the session headers
@@ -4504,6 +4509,8 @@ class RequestStat:
         self.rank_cap = None       # (the ceiling of a rank its queue level named; None: the client named the rank)
         self.key_name = None       # (1.2.5: the name of the API key that authenticated this request - what the
         #  Monitor shows beside its priority instead of the key; None: the server has no key, or it has no name)
+        self.client = None         # (request-facts-145 step 4: the client's own name from X-Saguaro-Client - the
+        #  Monitor's rows show it beside the request, the request's log line names it; None: the client gave none)
         self.prio, self.fifo_prio = PRIORITY_NORMAL, PRIORITY_NORMAL    # (task f1: the level its step-aside
         #  decisions run at NOW, and the level its current FIFO grant / place-in-line was taken at.  A
         #  conversation's own priority moves the first from its next tick on (set_conv_priority updates it);
@@ -4573,6 +4580,7 @@ class RequestStat:
                 "priority": self.priority, "paused_for_priority": self.paused_for_priority,   # (R122: the tag, and
                 #  its words while it waits: "paused for a higher-priority request")
                 "key": self.key_name,                 # (1.2.5: the key that asked, by its name - never the key)
+                "client": self.client,                # (request-facts-145 step 4: the client's own name, if it sent one)
                 "max_tokens": self.max_tokens, "prompt_read": pr[0] if pr else None, "prompt_total": pr[1] if pr else None,
                 "prefill_tok_s": round(self.read_rate_1s, 1) if not self.first_token and self.read_rate_1s else None,
                 "prefill_shared": self.read_shared,     # (it read beside another chat: that rate is a shared clock's)
@@ -6165,6 +6173,7 @@ class Service:
                          "state": "queued", "phase": None,
                           "priority": st.priority, "paused_for_priority": st.paused_for_priority,   # (R122)
                           "key": st.key_name,           # (1.2.5: the key's name beside its priority)
+                          "client": st.client,          # (request-facts-145 step 4: the client's own name)
                          "prompt_tokens": st.prompt_tokens or None, "prompt_read": None, "prompt_total": None,
                          "generated": 0, "max_tokens": st.max_tokens, "tok_s": None, "prefill_tok_s": None,
                          "turbo": dict(st.turbo) if st.turbo else None,
@@ -8255,6 +8264,7 @@ class Service:
         stat.turbo = turbo_live.turbo_of(sampling)      # (the Monitor's Turbo badge shows its options)
         stat.id, stat.api = next(self._req_ids), (sampling or {}).get("_api")
         stat.key_name = (sampling or {}).get("_key_name")   # (1.2.5: the key's name beside its priority in the Monitor)
+        stat.client = (sampling or {}).get("_client")       # (request-facts-145 step 4: the client's own name, for the Monitor's rows and the log line)
         stat.rank = (sampling or {}).get("_rank")           # (P5 item 4: the request's rank - the per-rank
         #  expert counters count it; a caller that never went through check_request leaves it None = the default 5)
         stat.rank_cap = (sampling or {}).get("_rank_cap")
@@ -8881,6 +8891,7 @@ class Service:
                         "spec_off": stat.spec_off,
                         "priority": stat.priority,      # (R122: the level it queued and answered at)
                         "key": stat.key_name,           # (1.2.5: the key that asked, by name - never the key)
+                        "client": stat.client,          # (request-facts-145 step 4: the client's own name, if it sent one)
                         "turbo": dict(stat.turbo) if stat.turbo else None,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
@@ -8927,8 +8938,9 @@ class Service:
                     # the base's (no tag), so the OFF path is byte-identical; one print either way (the line's
                     # stdout interleaving is unchanged).
                     _p_suffix = f" prio={PRIORITY_NAMES[request_priority(sampling)]}" if priority_reads_on() else ""
+                    _c_suffix = f" client={stat.client}" if stat.client else ""   # (request-facts-145 step 4: the request's log line names it)
                     print(f"[saguaro] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
-                          f"({finish}, cancel={cancel.is_set()}){hit_msg}{_p_suffix}", flush=True)
+                          f"({finish}, cancel={cancel.is_set()}){hit_msg}{_p_suffix}{_c_suffix}", flush=True)
                     if priority_reads_on() and now - self._prio_log_t >= 30.0:   # (P4: the tally split by priority,
                         print(f"[saguaro] {prio_log(self.prio_stats)}", flush=True)   #  at most one line per 30 s)
                         self._prio_log_t = now
@@ -10324,6 +10336,7 @@ def make_handler(svc: Service):
             self._priority_header(oreq)
             self._max_wait_header(oreq)                          # (SCHED-11: the client's deadline for its waits)
             self._rank_header(oreq)                             # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
+            self._client_header(oreq)                            # (request-facts-145: X-Saguaro-Client, for the Monitor's rows and the log line)
             self._client_meta(oreq)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
@@ -11310,6 +11323,17 @@ def make_handler(svc: Service):
             if e and e.get("max_rank") is not None:
                 req["_key_max_rank"] = e["max_rank"]
 
+        def _client_header(self, req: dict):
+            """The X-Saguaro-Client header onto the request (request-facts-145 step 4, CHOLLA-API "Requests"):
+            the client's own name - the Monitor's rows show it beside the request and the request's log line
+            names it.  A name of up to 32 characters [A-Za-z0-9._-]; anything else is ignored, never refused
+            (display and log only, never rights or order - and the charset is what keeps the log line and the
+            page whole, so nothing unsafe is ever stored).  `_client` is the server's own field, like
+            `_rank_header`."""
+            h = self.headers.get("X-Saguaro-Client")
+            if h is not None and CLIENT_NAME_RE.fullmatch(h):
+                req["_client"] = h
+
         def _client_meta(self, req: dict):
             """PLAN-conv-titles step 1: the client's identity fields - the session headers and the body's
             prompt_cache_key / user / metadata.* (client_identity) - onto the request as `_client_meta`, the
@@ -11508,6 +11532,7 @@ def make_handler(svc: Service):
             self._priority_header(sampling)
             self._max_wait_header(sampling)                      # (SCHED-11: the client's deadline for its waits)
             self._rank_header(sampling)                          # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
+            self._client_header(sampling)                        # (request-facts-145: X-Saguaro-Client, for the Monitor's rows and the log line)
             # (PLAN-conv-titles: the client's identity fields - read off the request as sent: normalize_request
             #  drops prompt_cache_key / metadata, and the headers are the handler's)
             sampling["_client_meta"] = client_identity(self.headers, req)
@@ -11597,6 +11622,7 @@ def make_handler(svc: Service):
             self._priority_header(req)
             self._max_wait_header(req)                           # (SCHED-11: the client's deadline for its waits)
             self._rank_header(req)                               # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
+            self._client_header(req)                             # (request-facts-145: X-Saguaro-Client, for the Monitor's rows and the log line)
             self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
@@ -11731,6 +11757,7 @@ def make_handler(svc: Service):
             self._priority_header(req)
             self._max_wait_header(req)                           # (SCHED-11: the client's deadline for its waits)
             self._rank_header(req)                               # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
+            self._client_header(req)                             # (request-facts-145: X-Saguaro-Client, for the Monitor's rows and the log line)
             self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
