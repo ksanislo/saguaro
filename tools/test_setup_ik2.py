@@ -639,12 +639,22 @@ class Steps(unittest.TestCase):
         from serve import host_copies as HC, models as M
         self.assertEqual([c["gpu"] for c in HC.copy_configs(cfg, cfg["gpu"], {0, 1, 2, 3})], [[0, 1], [2, 3]])
         self.assertEqual(M.family(cfg), "ik2")
+        keep = self.root / "var" / "models" / d.name / "slots"     # (each copy its folder in it: a restart keeps chats)
+        self.assertEqual((cfg["session_dir"], keep.is_dir()), (str(keep), True))
+        self.assertEqual([c["session_dir"] for c in HC.copy_configs(cfg, cfg["gpu"], {0, 1, 2, 3})],
+                         [str(keep / "copy-0"), str(keep / "copy-1")])
         cfg["env"]["MINE"] = "1"                               # (a setup again keeps this file's own env)
         path.write_text(json.dumps(cfg), encoding="utf-8")
         _, cfg = write(vision=None)
         self.assertEqual((cfg["env"]["MINE"], cfg["api_key"]), ("1", "k"))
         self.assertNotIn("vision_exe", cfg)
         self.assertNotIn("mmproj", cfg)
+        cfg["session_dir"] = "/mine"                           # (a folder of the user's own stays)
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertEqual(write()[1]["session_dir"], "/mine")
+        self.assertEqual(write(args(env=["SAGUARO_IK2_SLOT_DIR=/asked"]))[1]["session_dir"], "/asked")
+        path.unlink()
+        self.assertNotIn("session_dir", write(args(session_saves="off"))[1])
 
     def test_pictures_without_their_reader_are_said(self):
         from tools import config_values as CV
@@ -672,9 +682,14 @@ class Steps(unittest.TestCase):
             self.assertEqual(maya.ik2_copies_pairs([t4(i) for i in range(4)]), ([[0, 1], [2, 3]], []))
 
     def test_copies_context(self):
-        self.assertEqual(F.pair_context(t4(0)["vram_gb"]), 131072)
-        self.assertTrue(F.pair_fits(t4(0)["vram_gb"], 262144, rows=1))
-        self.assertFalse(F.pair_fits(t4(0)["vram_gb"], 262144, rows=2))
+        self.assertEqual(F.pair_context(t4(0)["vram_gb"]), 65536)     # (ECC on: 15 GB, no room for 2 x 131072)
+        self.assertTrue(F.pair_fits(t4(0)["vram_gb"], 131072, rows=1))
+        self.assertFalse(F.pair_fits(t4(0)["vram_gb"], 131072, rows=2))
+        # (the engine's own verdict on two pairs of T4s, 12-30: 2 x 262144 refused with 16.62 of 15.22 GiB, up to 170225)
+        self.assertEqual(F.pair_context(16.0, experts_gib=14.71), 131072)
+        self.assertFalse(F.pair_fits(16.0, 262144, experts_gib=14.71, rows=2))
+        self.assertTrue(F.pair_fits(16.0, 262144, experts_gib=14.71, rows=1))
+        self.assertTrue(F.pair_fits(16.0, 168000, experts_gib=14.71, rows=2))
 
     def test_set_up_takes_the_copies(self):
         d, gguf = self.files()
@@ -691,7 +706,7 @@ class Steps(unittest.TestCase):
                             write_run_script=lambda p, port: p.with_name("run.sh")):
             path = maya.set_up_ik2(args(), {})
         cfg = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual((built, cfg["copies"], cfg["max_context"]), ([maya.MODEL_HOST_TARGET], [[0, 1], [2, 3]], 131072))
+        self.assertEqual((built, cfg["copies"], cfg["max_context"]), ([maya.MODEL_HOST_TARGET], [[0, 1], [2, 3]], 65536))
 
     def test_two_pairs_keep_two_configs(self):
         """U2b step 3, the live 4 x T4 box's shape: the [0, 1] pair and the [2, 3] pair each get their own config

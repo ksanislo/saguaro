@@ -356,6 +356,9 @@ def recommended_context(vram_gb: float, kv: str = DEFAULT_KV, hip: bool = False,
 #  the cards is owed (the manager's).  The reservation below is the engine's own, found on the cards 12-30: it books
 #  the WHOLE-context K/V of every guaranteed conversation a card serves, not one - see pair_fits.)
 PAIR_KV = "fp8"
+PAIR_FIXED_GIB = 5.27                                        # a card's share beside the experts and the K/V: the dense
+                                                             #  weights, buffers, fixed state, the logits' card (the
+                                                             #  engine's own count on T4 pairs, 12-30: 12.62 - 14.71 / 2)
 PAIR_CHUNK = 2048                                            # (checked on two pairs of T4s, 12-30)
 PAIR_ROWS = 2                                                # the copies' parallel: serve/host_copies.py:4 - "parallel
                                                              #  is per copy", so each engine books PAIR_ROWS chats
@@ -365,7 +368,7 @@ def pair_fits(vram_gb: float, ctx: int, kv: str = PAIR_KV, experts_gib: float = 
     """Whether a tensor-parallel pair of these cards holds the model and the K/V the engine reserves at `ctx` with
     every expert in VRAM - the engine's own booking (models/ik2/ik2_spec.hpp:483 "the dense counted whole",
     runtime/mem planner.hpp:331,345-347): the dense weights count WHOLE on each card of the pair and only the experts
-    split (DENSE_GIB and experts_gib / 2 a card), the K/V splits over the two too (KV_BYTES[kv] / 2 a token a card,
+    split (PAIR_FIXED_GIB and experts_gib / 2 a card), the K/V splits over the two too (KV_BYTES[kv] / 2 a token a card,
     ~8 KB in FP8 - ik2_spec.hpp:434,456 KD = KV / tp), and the engine reserves the whole-context K/V of `rows`
     guaranteed conversations per card (its slots = the config's parallel, planner.hpp:331; serve/host_copies.py:4 -
     parallel is per copy), so rows * ctx * KV_BYTES[kv] / 2.  TWO_ROOM_GIB of room beside each card's experts,
@@ -374,7 +377,7 @@ def pair_fits(vram_gb: float, ctx: int, kv: str = PAIR_KV, experts_gib: float = 
     if not vram_gb:
         return True                                          # (a card whose VRAM is not known: the engine measures)
     room = float(vram_gb) - MARGIN_GIB - TWO_ROOM_GIB
-    need = DENSE_GIB + float(experts_gib) / 2 + rows * ctx * KV_BYTES.get(kv, KV_BYTES["f16"]) / 2 / GIB
+    need = PAIR_FIXED_GIB + float(experts_gib) / 2 + rows * ctx * KV_BYTES.get(kv, KV_BYTES["f16"]) / 2 / GIB
     return room >= need
 
 
