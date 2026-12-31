@@ -5244,6 +5244,34 @@ void rank_read_cases(bool device) {
                      "%d (on)\n", steps[0], steps[1]);
         CHECK(steps[1] < steps[0]);   // (on: two pieces in a row - fewer decode steps between them)
     }
+    {   // (PLAN step 5) four high reads at once (four voice questions): read together where the family can
+        // (toy-join's reads_together 4), not one after the other - with the switch on every read call is a
+        // shared one taking all four (4 parts a call); off: one part a call, one after the other
+        int calls[2] = {0, 0}, parts[2] = {0, 0}, per_conv[2] = {0, 0};
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 4, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1, "toy-join");
+            const auto p0 = prompt_of(101, 32), p1 = prompt_of(102, 32), p2 = prompt_of(103, 32), p3 = prompt_of(104, 32);
+            r->submit(0, p0, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->submit(1, p1, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->submit(2, p2, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->submit(3, p3, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->run();
+            const std::vector<int32_t> ps[4] = {p0, p1, p2, p3};
+            for (const int s : {0, 1, 2, 3}) {
+                CHECK(r->ev.s[s].finish == "length");
+                CHECK(r->ev.s[s].toks == toy::toy_greedy(ps[s], 2));
+            }
+            auto& c = toy::read_counts_of(*r->model);
+            calls[on] = c.calls, parts[on] = c.parts;
+            per_conv[on] = c.by_conv.empty() ? 0 : (int) c.by_conv.begin()->second;
+        }
+        std::fprintf(stderr, "[rank-reads] four high reads at once: read calls %d (off), %d (on); parts %d/%d; "
+                     "one conversation's parts %d/%d\n", calls[0], calls[1], parts[0], parts[1], per_conv[0], per_conv[1]);
+        CHECK(parts[0] == calls[0]);                   // (off: one part a call - the lone path, one after the other)
+        CHECK(calls[1] > 0 && parts[1] == 4 * calls[1]);   // (on: every call is shared by all four - together)
+        CHECK(per_conv[1] * 4 == parts[1]);            // (each of the four read the same number of chunks)
+    }
 }
 
 int main() {

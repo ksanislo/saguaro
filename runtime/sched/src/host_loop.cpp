@@ -511,7 +511,11 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         const auto s = std::count_if(read_order_.begin(), read_order_.end(), [&](const Row* r) { return starved(*r, now); });
         if (m_.reads_together() > 1 && s > 0 && (size_t) s < read_order_.size()) starved_part_ = cfg_.read_turn;
     }
-    if (read_order_.size() > 1 && !decoding() && m_.reads_yield() && starved_part_ == 0) {   // one alone first (lone_seq_): it answers while the others are read
+    // (PLAN-first-word-rank-145 step 5) with the switch on and the family able to read rows together, the lone
+    // path stands aside: four high reads at once (four voice questions) are read together where the family can
+    // (reads_together), not one after the other - read_group below takes them in one call
+    if (read_order_.size() > 1 && !decoding() && m_.reads_yield() && starved_part_ == 0
+            && !(cfg_.rank_reads && m_.reads_together() > 1)) {   // one alone first (lone_seq_): it answers while the others are read
         const auto left = [](const Row* r) { return r->req.prompt.size() - r->rec->fed.size(); };
         auto lone = std::find_if(read_order_.begin(), read_order_.end(), [&](const Row* r) { return r->req.seq == lone_seq_; });
         if (lone == read_order_.end() || std::any_of(read_order_.begin(), read_order_.end(), [&](const Row* r) {
@@ -535,7 +539,11 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
     // the prompt path reads them in shared chunks (qfn_read.cpp's run_shared).  A family says how many rows
     // one call takes through Model::reads_together; 1: every row goes its usual way, as before.
     const bool join = cfg_.read_join && m_.reads_yield();
-    if ((reads_beside() || join) && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
+    // (PLAN-first-word-rank-145 step 5) with the switch on, the group goes even without read_join or a read
+    // beside a decode: four high reads at once are read together where the family can (reads_together), not
+    // one after the other - QFN's br_feed feeds the waiting reads' pieces with the running ones
+    // (generate.cpp:12265)
+    if ((reads_beside() || join || cfg_.rank_reads) && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
         for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
         return;
     }
