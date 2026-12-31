@@ -9,6 +9,7 @@ in, which had no test.  Headless: patched cards, the setup's own MODELS and the 
 """
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import sys
 import types
@@ -33,6 +34,9 @@ class _A:
         self.preview = kw.get("preview", False)
         self.check = kw.get("check", False)
         self.models_dir = kw.get("models_dir", None)
+        self.gguf_dir = kw.get("gguf_dir", None)
+        self.model_dir = kw.get("model_dir", None)
+        self.download_model = kw.get("download_model", False)
 
 
 def _patch_hardware(cards, ram):
@@ -190,8 +194,42 @@ class TreeLeafSetupPreview(unittest.TestCase):
             for n, fn in orig.items():
                 setattr(maya, n, fn)
 
+    def test_preview_with_a_given_dir_says_the_real_run_would_look_there_first(self):
+        # (REVIEW-RESULT N2: the given-dir block (PLAN item 3) runs after this guard, so the preview's line would
+        #  say a download into the models folder where the real run looks in --gguf-dir / --model-dir first - the
+        #  line says what the real run would do: the files used in place when they are the ones, else a refusal)
+        lines = []
+
+        def boom(*a, **k):
+            raise AssertionError("nothing may be downloaded, fetched or written under --preview, given dir or not")
+
+        names = ("tree_download", "fetch", "fetch_files", "say", "ok", "models_folder")
+        orig = {n: getattr(maya, n) for n in names}
+        maya.tree_download = boom
+        maya.fetch = boom
+        maya.fetch_files = boom
+        maya.models_folder = boom                     # (the given folder stands in for it: not reached)
+        maya.say = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.ok = lambda *a: lines.append(" ".join(map(str, a)))
+        try:
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                a = _A(preview=True, backend="cuda")
+                a.gguf_dir = td
+                a._tree_leaf = ("glm", self.LEAF)
+                rc = maya.tree_leaf_setup(a)
+            self.assertEqual(rc, 0)
+            text = "\n".join(lines)
+            self.assertIn(td, text)
+            self.assertIn("used in place", text)
+            self.assertIn("refusal", text)
+            self.assertNotIn("would download", text)  # (the models folder's download is not what the run would do)
+        finally:
+            for n, fn in orig.items():
+                setattr(maya, n, fn)
+
     def test_without_preview_routes_to_tree_download(self):
-        # (the real path is unchanged: --quant <catalog leaf> without --preview still downloads through tree_download)
+        # (the real path is unchanged - with the yes item 2's question asks for: --download-model answers it yes)
         import tempfile
         called = {}
         names = ("tree_download", "say", "ok", "models_folder")
@@ -203,6 +241,7 @@ class TreeLeafSetupPreview(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 maya.models_folder = lambda a, inst: pathlib.Path(td)
                 a = _A(preview=False, backend="cuda")
+                a.download_model = True
                 a._tree_leaf = ("glm", self.LEAF)
                 rc = maya.tree_leaf_setup(a)
                 self.assertEqual(rc, 0)
@@ -565,6 +604,190 @@ class TreeLeafTakeCheck(unittest.TestCase):
             for n, fn in orig.items():
                 setattr(maya, n, fn)
             maya.say, maya.ok = say_orig, ok_orig
+
+
+class TreeLeafTakeAsks(unittest.TestCase):
+    """PLAN-quant-no-surprise-download-145 item 2: tree_leaf_take asks before it downloads, like offer_download -
+    the size, the folder and the free space are in the question; --yes answers it no, --download-model answers it
+    yes; without a yes the setup ends with the command that would download it.  Headless: a fake tree_download /
+    ask; no GPU, no network."""
+
+    LEAF = "unsloth/GLM-5.3-Flash-GGUF:UD-IQ2_XXS"   # (a GLM catalog leaf the setup does not pack)
+
+    def _run(self, *, yes=False, download_model=False, answer="n", asked=None, events=None):
+        import tempfile
+        called, lines = [], []
+        names = ("tree_download", "say", "ok", "models_folder")
+        orig = {n: getattr(maya, n) for n in names}
+        ask_orig = maya.ask
+
+        def _say(*a):
+            t = " ".join(map(str, a))
+            lines.append(t)
+            if events is not None:
+                events.append(("say", t))
+
+        def _ask(q, o, dflt, y):
+            if asked is not None:
+                asked.append((q, dflt, y))
+            if events is not None:
+                events.append(("ask", q))
+            return answer
+
+        maya.tree_download = lambda a, mid, leaf, d: (called.append((mid, leaf, str(d))), True)[1]
+        maya.say = _say
+        maya.ok = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.models_folder = None                     # (set inside the temp folder below)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                maya.models_folder = lambda a, inst: pathlib.Path(td)
+                if asked is not None:
+                    maya.ask = _ask
+                a = _A(preview=False, backend="cuda", yes=yes, download_model=download_model)
+                a._tree_leaf = ("glm", self.LEAF)
+                rc = maya.tree_leaf_setup(a)
+                text = "\n".join(lines)
+            return rc, called, asked or [], text, td
+        finally:
+            for n, fn in orig.items():
+                setattr(maya, n, fn)
+            maya.ask = ask_orig
+
+    def test_the_question_comes_before_the_download_and_a_no_ends_it(self):
+        asked = []
+        rc, called, asked, text, td = self._run(answer="n", asked=asked)
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, [], "a no answer must not download")
+        self.assertEqual(len(asked), 1, asked)
+        q, default, yes = asked[0]
+        self.assertEqual((default, yes), ("n", False))
+        self.assertIn("GB", q)                       # (the size ...)
+        self.assertIn("glm", q)                      # (the folder ...)
+        self.assertIn("free", q)                     # (and the free space ...)
+        self.assertIn("Nothing was downloaded", text)
+        self.assertIn("curl", text)                  # (the command that would download it, said at the end)
+
+    def test_yes_answers_the_question_no(self):
+        # (the real ask: --yes takes the default - no - with no input at all)
+        rc, called, _asked, text, _td = self._run(yes=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, [], "--yes must not download")
+        self.assertIn("Nothing was downloaded", text)
+
+    def test_download_model_answers_yes_without_asking(self):
+        def boom(*a, **k):
+            raise AssertionError("--download-model must not ask")
+        ask_orig = maya.ask
+        maya.ask = boom
+        try:
+            rc, called, _asked, _text, _td = self._run(download_model=True)
+        finally:
+            maya.ask = ask_orig
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(called), 1, "--download-model downloads without asking")
+        self.assertEqual(called[0][0], "glm")
+        self.assertEqual(called[0][1], self.LEAF)
+
+    def test_the_open_item_is_said_before_the_question(self):
+        # (PLAN item 4: a pick the setup cannot write a config for yet - said BEFORE the download question)
+        asked, events = [], []
+        rc, called, _asked, text, _td = self._run(answer="y", asked=asked, events=events)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(called), 1, "the yes answer downloads")
+        kinds = [e[0] for e in events]
+        self.assertIn("ask", kinds)
+        note = next(i for i, e in enumerate(events) if e[0] == "say" and "open item" in e[1])
+        self.assertLess(note, kinds.index("ask"), "the open item must be said before the download question")
+
+
+class TreeLeafTakeGivenDir(unittest.TestCase):
+    """PLAN-quant-no-surprise-download-145 item 3: --gguf-dir / --model-dir given and the pick is a published file -
+    the option is never ignored: the files there are used in place when they are the ones, else a plain refusal
+    naming what is missing.  A fake fetch_plan (one small file, a real sha256); headless, no GPU, no network."""
+
+    LEAF = "unsloth/GLM-5.3-Flash-GGUF:UD-IQ2_XXS"   # (a GLM catalog leaf the setup does not pack)
+    NAME = "GLM-5.3-Flash-UD-IQ2_XXS.gguf"
+    CONTENT = b"test data"
+
+    def _run(self, *, content=None, drop=False, wrong_sha=False, option="gguf_dir"):
+        import tempfile
+        called, lines, failures = [], [], []
+        names = ("tree_download", "say", "ok", "warn", "rotational")
+        orig = {n: getattr(maya, n) for n in names}
+        ask_orig, fail_orig, plan_orig = maya.ask, maya.fail, maya.QT.fetch_plan
+
+        def boom(*a, **k):
+            raise AssertionError("the option is honoured: no download question may be asked")
+
+        def boom_folder(a, inst):
+            raise AssertionError("the option is honoured: the models folder is not needed")
+
+        maya.tree_download = lambda a, mid, leaf, d: (called.append((mid, leaf)), True)[1]
+        maya.say = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.ok = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.warn = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.rotational = lambda p: False
+        maya.fail = lambda msg, hint="": (failures.append((msg, hint)),
+                                          (_ for _ in ()).throw(SystemExit(1)))
+        maya.ask = boom
+        maya.models_folder = boom_folder
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                sha = hashlib.sha256(content if content is not None else self.CONTENT).hexdigest()
+                plan = {"repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "r" * 40,
+                        "files": [{"path": self.NAME, "size": len(self.CONTENT),
+                                   "sha256": "0" * 64 if wrong_sha else sha, "role": "model"}],
+                        "companions": [], "total_gb": len(self.CONTENT) / 1e9}
+                maya.QT.fetch_plan = lambda mid, leaf, catalog_dir=None: plan
+                src = pathlib.Path(td) / "given"
+                src.mkdir()
+                if not drop:
+                    (src / self.NAME).write_bytes(self.CONTENT if content is None else content)
+                a = _A(preview=False, backend="cuda")
+                setattr(a, option, str(src))
+                a._tree_leaf = ("glm", self.LEAF)
+                try:
+                    maya.tree_leaf_take(a, "glm", self.LEAF, "--quant UD-IQ2_XXS")
+                    rc = 0
+                except SystemExit as e:
+                    rc = e.code
+                text = "\n".join(lines)
+            return rc, called, failures, text
+        finally:
+            for n, fn in orig.items():
+                setattr(maya, n, fn)
+            maya.ask, maya.fail, maya.QT.fetch_plan = ask_orig, fail_orig, plan_orig
+
+    def test_the_files_there_are_used_in_place(self):
+        rc, called, failures, text = self._run()
+        self.assertEqual((rc, called, failures), (0, [], []))
+        self.assertIn("used in place", text)
+        self.assertIn("open item", text)            # (the note still says what the file cannot do yet)
+
+    def test_model_dir_is_honoured_too(self):
+        rc, called, failures, text = self._run(option="model_dir")
+        self.assertEqual((rc, called, failures), (0, [], []))
+        self.assertIn("used in place", text)
+
+    def test_a_missing_file_is_refused_naming_it(self):
+        rc, called, failures, _text = self._run(drop=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(called, [], "a refusal must not download")
+        self.assertEqual(len(failures), 1)
+        self.assertIn("does not hold all of", failures[0][0])
+        self.assertIn(self.NAME, failures[0][0])
+
+    def test_a_file_that_is_not_the_one_is_refused(self):
+        rc, called, failures, _text = self._run(wrong_sha=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(called, [], "a refusal must not download")
+        self.assertIn("sha256 does not match", failures[0][0])
+
+    def test_a_partial_file_names_its_size(self):
+        rc, called, failures, _text = self._run(content=b"short")
+        self.assertEqual(rc, 1)
+        self.assertEqual(called, [], "a refusal must not download")
+        self.assertIn("not the file", failures[0][0])
 
 
 class ChooseDs4Tree(unittest.TestCase):
@@ -998,6 +1221,76 @@ class ChooseModelTree(unittest.TestCase):
             _restore_hardware(orig)
         self.assertTrue(ended and "NVIDIA GPUs only" in ended[0], ended)
         self.assertTrue(any("not taken on this PC" in w and "NVIDIA GPUs only" in w for w in warned), warned)
+
+
+class QuantOptionOwnNames(unittest.TestCase):
+    """PLAN-quant-no-surprise-download-145 item 1: a name that is one of the family's own quants - any case
+    ("UD-Q4_K_XL"), also "unsloth:UD-Q4_K_XL" where our pinned files are unsloth's - takes the family's own path
+    (quant_option sets the flow's quant flag; tree_leaf_is_flow says flow; tree_route answers as the flow key).
+    The pinned revision and the maker's newest one may differ - the catalog carries the repo's newer publish of
+    the same repo - the name still means ours.  Checked over EVERY own quant of EVERY family: the own branches of
+    QT.TABLES, the publishers read from each family's pin manifest (own_pin_owner)."""
+
+    # the tree's model id, the family's --model name (family_of_model reads it) and the flag quant_option_own sets
+    FAMILIES = {
+        "glm": ("Maya-S24", "model"),
+        "ds4-1017": (maya.DS4, "ds4_quant"),
+        "ds4-1214": (maya.DS4_1214, "ds4_quant"),
+        "mm3": (maya.MM3, "mm3_quant"),
+        "qfn": (maya.QFN, "qfn_quant"),
+        "qwen4": (maya.QWEN4, "qwen4_key"),
+        "ik2": (maya.IK2, "ik2_quant"),
+        "glimmer": (maya.GLIMMER, "_tree_pack"),
+        "nemochonk": (maya.NEMOCHONK, "_tree_pack"),
+    }
+
+    def _route(self, model_id, spec):
+        model, flag = self.FAMILIES[model_id]
+        a = _A(model=model)
+        a.quant = spec
+        why = maya.quant_option(a)
+        self.assertIsNone(why, why)
+        self.assertFalse(getattr(a, "_tree_leaf", None), f"{model_id} --quant {spec}: a catalog path, not the own")
+        return getattr(a, flag, None)
+
+    def test_every_own_quant_of_every_family_takes_the_own_path(self):
+        for model_id, (model, _flag) in self.FAMILIES.items():
+            t = QT.table(model_id)
+            self.assertIsNotNone(t, model_id)
+            for _maker, files in t["own"]:
+                for leaf, shown, _gb, _blurb in files:
+                    forms = [leaf, leaf.upper(), leaf.lower(), shown, shown.upper(), shown.lower()]
+                    owner = maya.own_pin_owner(model_id, leaf)
+                    self.assertIsNotNone(owner, f"{model_id}/{leaf}: no pinned maker read")
+                    forms += [f"{owner}:{leaf}", f"{owner}:{shown}", f"{owner}:{leaf.upper()}"]
+                    want_key = f"{maya.qwen4_covered_model('qwen4')}-{leaf}" if model_id == "qwen4" else leaf
+                    for spec in dict.fromkeys(forms):
+                        with self.subTest(model_id=model_id, spec=spec):
+                            self.assertEqual(self._route(model_id, spec), want_key)
+                            self.assertTrue(maya.tree_leaf_is_flow(model_id, spec), spec)
+                            self.assertEqual(maya.tree_route(_A(model=model), model_id, spec), leaf)
+
+    def test_the_mangonel_command_takes_the_own_path(self):
+        # (12-30 on mangonel with 1.4.4-rc1: --model qwen3.8-flash-next --quant UD-Q4_K_XL --gguf-dir <the four
+        #  pinned shards> started a 115 GB download of the catalog's newer unsloth upload and would have ended
+        #  without a config; UD-Q4_K_XL is the family's own quant - the pinned revision's - and takes the flow)
+        a = _A(model="qwen3.8-flash-next")
+        a.quant = "UD-Q4_K_XL"
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual(a.model, maya.QFN)
+        self.assertIsNone(maya.quant_option(a))
+        self.assertEqual(a.qfn_quant, "ud-q4_k_xl")
+        self.assertFalse(getattr(a, "_tree_leaf", None))
+
+    def test_a_publisher_form_where_the_pin_is_another_makers_is_not_own(self):
+        # (the mirror image: qwen4's own Q8_0 is ggml-org's - "unsloth:Q8_0" is the catalog's unsloth file, not
+        #  ours, and keeps the catalog's path: the publisher form answers only where our pins are that maker's)
+        a = _A(model=maya.QWEN4)
+        a.quant = "unsloth:Q8_0"
+        self.assertIsNone(maya.quant_option(a))
+        self.assertFalse(getattr(a, "qwen4_key", None))
+        self.assertEqual(getattr(a, "_tree_leaf", None), ("qwen4", "unsloth/Qwen4-35B-A3B-GGUF:Q8_0"))
+        self.assertFalse(maya.tree_leaf_is_flow("qwen4", "unsloth:Q8_0"))
 
 
 if __name__ == "__main__":

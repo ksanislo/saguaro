@@ -7338,7 +7338,87 @@ def tree_leaf_is_flow(model_id: str, leaf: str) -> bool:
             f = next((x for x in b.files if x.leaf == leaf), None)
             if f is not None:
                 break
-    return f is not None and f.kind in ("own", "alias")
+    if f is not None and f.kind in ("own", "alias"):
+        return True
+    return own_quant_leaf(model_id, leaf) is not None   # (PLAN item 1: a name of the family's own quant - any case,
+                                                         #  "publisher:<name>" where our pinned files are that
+                                                         #  maker's - is the flow's own leaf, not a catalog file)
+
+
+def own_pin_owner(model_id: str, leaf: str) -> str | None:
+    """The Hugging Face maker (the repo's owner, lower-cased) of the files the setup pins for the family's own quant
+    - PLAN item 1's "publisher:<quant>" form answers only where our pinned files are that maker's.  Read from the
+    family's own pin manifest, never from the catalog: the catalog's same-named entry can be the maker's newer
+    publish of the repo at another revision (the pinned revision and the newest one may differ, the name still
+    means ours).  None where the pin cannot be read - the form then never routes to the own path."""
+    try:
+        if model_id == "glm":
+            repo = (MODELS.get(leaf) or {}).get("repo") or ""
+        elif model_id in ("ds4-1017", "ds4-1214"):
+            man = read_json(DS4_GGUF_MANIFEST)          # (the maya / abliterated sections are the top level's for
+            if leaf in DS4_MAYA:                        #  both checkpoints - 1214's own section names no Maya files)
+                repo = (man.get("maya") or {}).get("repo") or ""
+            elif leaf in DS4_ABL:
+                repo = (man.get("abliterated") or {}).get("repo") or ""
+            elif leaf == "exl3":
+                repo = read_json(DS4_MANIFEST).get("repo") or ""
+            else:
+                repo = ""
+        elif model_id == "mm3":
+            man = read_json(MM3_GGUF_MANIFEST if leaf in ("gguf-xs", "gguf-s") else MM3_MANIFEST)
+            repo = man.get("repo") or ""
+        elif model_id == "qfn":
+            man = read_json(QFN_MANIFEST)
+            repo = ((man.get("quants") or {}).get(leaf) or {}).get("repo") or man.get("repo") or ""
+        elif model_id == "qwen4":
+            repo = ""
+            for e in (Q.qwen4_catalog().get("models") or {}).values():
+                repo = ((e.get("quants") or {}).get(leaf) or {}).get("repo") or (e.get("gguf") or {}).get("repo") or ""
+                if repo:
+                    break
+        elif model_id == "ik2":
+            man = read_json(IK2_MANIFEST)
+            st = man.get("strata") or {}
+            repo = (st.get("repo") if leaf in (st.get("packs") or {}) else man.get("repo")) or ""
+        elif model_id in ("glimmer", "nemochonk"):
+            cat = read_json(ROOT / "tools" / model_id / "models.json")
+            groups = [cat] if model_id == "glimmer" else list((cat.get("models") or {}).values())
+            repo = ""
+            for g in groups:
+                repo = next((f.get("repo") for f in ((g.get("packs") or {}).get(leaf) or {}).get("files") or []
+                             if f.get("repo")), "")
+                if repo:
+                    break
+        else:
+            return None
+        return repo.split("/")[0].lower() or None
+    except (OSError, ValueError, AttributeError, TypeError, SystemExit):  # noqa: BLE001 - an unreadable pin: none
+        return None
+
+
+def own_quant_leaf(model_id: str, spec: str) -> str | None:
+    """The family flow's own quant key a --quant-style spec names (PLAN item 1: the name still means ours).  Any
+    case, the flow key itself ("ud-q4_k_xl"), the quant as shown ("UD-Q4_K_XL"), or "publisher:<name>" where the
+    files the setup pins for that own quant are the publisher's ("unsloth:UD-Q4_K_XL"; the catalog's same-named
+    entry may be the maker's newer publish at another revision - that file is NOT what the name means here).
+    None when no own quant answers it (the tree's own resolution stands)."""
+    t = QT.table(model_id)
+    if not t or not spec:
+        return None
+    s = str(spec).strip().lower()
+    own = [(leaf, shown) for _maker, files in (t.get("own") or []) for leaf, shown, _gb, _blurb in files]
+    for leaf, shown in own:
+        if s == leaf.lower() or s == shown.lower():
+            return leaf
+    if s.count(":") == 1:
+        pub, _, name = s.partition(":")
+        for leaf, shown in own:
+            if name not in (leaf.lower(), shown.lower()):
+                continue
+            owner = own_pin_owner(model_id, leaf)
+            if owner and owner == pub:
+                return leaf
+    return None
 
 
 # The families whose model has a file tree (the nine catalogs; hy4 / ling / ERNIE have none - their menus stand).
@@ -7358,13 +7438,39 @@ def family_of_model(a) -> str | None:
             IK2: "ik2", GLIMMER: "glimmer", NEMOCHONK: "nemochonk"}.get(m)
 
 
+def quant_option_own(a, family: str, key: str) -> None:
+    """--quant named the family flow's own quant (its own branch's key, an alias's flow key, or a name of it under
+    PLAN item 1's rule): set that flow's quant flag, so the existing tested download / pack / config path runs
+    unchanged - the --gguf-dir / --model-dir the flow itself honours with it."""
+    if family == "glm":
+        a.model = key                                  # (GLM's leaf is a MODELS key: the model IS the quant)
+    elif family == "deepseek":
+        a.ds4_quant = key
+    elif family == "minimax":
+        a.mm3_quant = key
+    elif family == "qfn":
+        a.qfn_quant = key
+    elif family == "qwen4":
+        # (qwen4_choice's key is a "<model>-<quant>" pair - Q.qwen4_split reads it; the tree's flow key is
+        #  the quant part, and the model is the one the tree's catalog covers - qwen4_covered_model)
+        m = qwen4_covered_model("qwen4")
+        a.qwen4_key = f"{m}-{key}" if m else key
+    elif family == "ik2":
+        a.ik2_quant = key
+    else:                                              # glimmer / nemochonk: the pack the flow's menu offers
+        a._tree_pack = key
+
+
 def quant_option(a) -> str | None:
     """--quant as typed -> the model's tree leaf, routed in place (PLAN item 1: --quant names any leaf directly).
     The leaf is resolved against the family --model names; a leaf that is the family flow's own quant (its own
     branch's key, or a catalog file the alias maps to a flow key) is set as that flow's quant flag, so the existing
-    tested download / pack / config path runs unchanged.  A catalog leaf the setup does not yet pack is recorded on
-    a._tree_leaf for the download step (tree_download) and the setup says plainly the pack / config wiring is an
-    open item.  --yes is not needed here: --quant already names the leaf.  Returns an error string, or None."""
+    tested download / pack / config path runs unchanged.  A name of one of the family's own quants takes the own
+    path under PLAN item 1's rule too - any case ("UD-Q4_K_XL"), or "publisher:<name>" where the files the setup
+    pins for that quant are the publisher's: the pinned revision and the maker's newest one may differ, the name
+    still means ours.  A catalog leaf the setup does not yet pack is recorded on a._tree_leaf for the download step
+    (tree_download) and the setup says plainly the pack / config wiring is an open item.  --yes is not needed here:
+    --quant already names the leaf.  Returns an error string, or None."""
     leaf = getattr(a, "quant", None)
     if not leaf:
         return None
@@ -7373,6 +7479,10 @@ def quant_option(a) -> str | None:
         return (f"--quant {leaf}: --model must name a model with a file tree - {', '.join(TREE_FAMILIES)} "
                 "(Hy4, Ling and ERNIE have no tree; --model-dir / --gguf-dir name a file of your own)")
     model_id = tree_model_id(a, family)
+    own = own_quant_leaf(model_id, leaf)               # (PLAN item 1: a name of an own quant is the flow's own
+    if own is not None:                                #  leaf - the catalog's newer publish of the repo never
+        quant_option_own(a, family, own)               #  takes it from the name)
+        return None
     resolved = QT.resolve(model_id, leaf)
     if resolved is None:
         tree = QT.build(model_id, None, None)
@@ -7381,25 +7491,23 @@ def quant_option(a) -> str | None:
         return (f"--quant {leaf}: not a file of {model_id}'s tree - one of " + ", ".join(leaves[:14]) +
                 (" ..." if len(leaves) > 14 else "") + f", or a name of your own with --model-dir / --gguf-dir")
     if tree_leaf_is_flow(model_id, resolved):
-        if family == "glm":
-            a.model = resolved                         # (GLM's leaf is a MODELS key: the model IS the quant)
-        elif family == "deepseek":
-            a.ds4_quant = resolved
-        elif family == "minimax":
-            a.mm3_quant = resolved
-        elif family == "qfn":
-            a.qfn_quant = resolved
-        elif family == "qwen4":
-            # (qwen4_choice's key is a "<model>-<quant>" pair - Q.qwen4_split reads it; the tree's flow key is
-            #  the quant part, and the model is the one the tree's catalog covers - qwen4_covered_model)
-            m = qwen4_covered_model("qwen4")
-            a.qwen4_key = f"{m}-{resolved}" if m else resolved
-        elif family == "ik2":
-            a.ik2_quant = resolved
-        else:                                          # glimmer / nemochonk: the pack the flow's menu offers
-            a._tree_pack = resolved
+        quant_option_own(a, family, resolved)
         return None
     a._tree_leaf = (model_id, resolved)                # (a published file the setup does not yet pack)
+    return None
+
+
+def tree_file_missing(e: dict, f: Path) -> str | None:
+    """Why a file of a catalog pick is not usable in a --gguf-dir / --model-dir folder (PLAN item 3), or None when
+    it is the one: not there, its size is not the published one (still being downloaded, or not the file), or its
+    sha256 does not match the published one.  e: a fetch_plan entry ({path, size, sha256, role})."""
+    if not f.exists():
+        return "not there"
+    if e["size"] and f.stat().st_size != e["size"]:
+        return (f"is {f.stat().st_size / 1e9:.1f} of {e['size'] / 1e9:.1f} GB"
+                " (still being downloaded, or not the file)")
+    if e.get("sha256") and not sha256_ok(f, e["sha256"]):
+        return "the sha256 does not match the published one"
     return None
 
 
@@ -7407,15 +7515,30 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
     """The download a catalog-only leaf means - tree_leaf_setup's body, shared with the in-flow pick (tree_route):
     under --preview (and --check) the download is said, never done - the preview's contract is "no download, no
     change" (REVIEW-RESULT F3; it runs before run_preview's fetch / models_folder patches, so it must not reach
-    tree_download or models_folder at all) and --check checks only; otherwise the file and the companions the pick
-    carries go into the model folder - resumable, sha256- and disk-checked as the setup's own downloads are (PLAN
-    item 4) - and the open item (the family's pack / config wiring for the file) is said plainly.  label: how the
-    leaf is named in the lines ("--quant <leaf>" from --quant, the leaf alone from a menu's pick)."""
+    tree_download or models_folder at all) and --check checks only - with --gguf-dir / --model-dir given the line
+    says the real run would look in that folder first (REVIEW-RESULT N2), not into the models folder; a --gguf-dir
+    / --model-dir folder is looked in first (PLAN item 3: its files are used in place when they are the ones, else
+    the setup refuses naming what is missing - the option is never ignored); otherwise the setup ASKS before it
+    downloads, as offer_download does (PLAN-quant-no-surprise-download-145 item 2): the size, the folder and the
+    free space are in the question, --yes answers it no and --download-model answers it yes; without a yes the setup ends
+    with the command that would download it.  The open item - the family's pack / config wiring for the file is
+    not written yet, so the file lands and the setup ends there - is said BEFORE the question, not after (PLAN
+    item 4).  With the yes the file and the companions the pick carries go into
+    the model folder - resumable, sha256- and disk-checked as the setup's own downloads are (PLAN item 4 of
+    all-quants-setup-141).  label: how the leaf is named
+    in the lines ("--quant <leaf>" from --quant, the leaf alone from a menu's pick)."""
     plan = QT.fetch_plan(model_id, leaf)
     said = "preview" if getattr(a, "preview", False) else "check"
+    given = getattr(a, "gguf_dir", None) or getattr(a, "model_dir", None)
     if getattr(a, "preview", False) or getattr(a, "check", False):
         say(f"{label}: {plan['repo']}" if plan else f"{label}")
-        if plan:
+        if plan and given:
+            # (REVIEW-RESULT N2: the real run looks in the given folder first - the line says that, not a
+            #  download into the models folder the option keeps away)
+            say(f"  {said}: --gguf-dir / --model-dir names {given}, so the real run would look in that folder "
+                "first - the files used in place when they are the ones, else a plain refusal naming what is "
+                "missing; nothing is fetched, written or checked here")
+        elif plan:
             n = len(plan["files"]) + len(plan["companions"])
             say(f"  {said}: would download {leaf}'s {n} file(s), about {plan['total_gb']:.0f} GB with the "
                 "companions the pick carries, into the models folder - nothing is fetched, written or checked here")
@@ -7425,17 +7548,64 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
         say("  the family's pack / config wiring for a published file like this is an open item "
             "(REPORT-all-quants-setup-141.md)")
         return
+    # (item 3: --gguf-dir / --model-dir given and the pick is a published file - the option is never ignored: the
+    #  files there are used in place when they are the ones, else a plain refusal naming what is missing)
+    if plan and given:
+        src = Path(given).expanduser().resolve()
+        if src.is_file():
+            src = src.parent
+        missing = [(src / Path(e["path"]).name, why) for e in plan["files"] + plan["companions"]
+                   for why in (tree_file_missing(e, src / Path(e["path"]).name),) if why]
+        if missing:
+            f, why = missing[0]
+            fail(f"{src} does not hold all of {leaf}'s files ({f.name}: {why})",
+                 f"the folder has to hold every file of the pick - {leaf} - or leave --gguf-dir / --model-dir out "
+                 f"and {ME} downloads them")
+        ok(f"{leaf}: your files in {src}, used in place (each against its published sha256 where one is pinned)")
+        if rotational(src):
+            warn(f"{src} is on a spinning hard disk: the engine reads experts from these files while it answers - "
+                 "use an NVMe SSD")
+        say("The files are yours and checked, but the family's pack / config wiring for this published file is an "
+            "open item (REPORT-all-quants-setup-141.md): the engine's config for it is not written yet.  A file the "
+            "setup packs end to end is one of the tree's recommended picks (the * leaf).")
+        return
     models = models_folder(a, {})
     d = models / model_id / re.sub(r"[^A-Za-z0-9._-]+", "-", leaf)
     say(f"{label}: {plan['repo']}" if plan else f"{label}")
+    if plan:
+        # (item 2: the question before the download - the size, the folder and the free space in it, the exact
+        #  commands beside it; --yes takes "n" as at the model's own download, --download-model answers yes)
+        entries = plan["files"] + plan["companions"]
+        total = sum(e["size"] for e in entries) / 1e9
+        free = shutil.disk_usage(existing(d)).free / 1e9
+        cmds = [["mkdir"] + ([] if WIN else ["-p"]) + [str(d)]] + \
+            [["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(d / e["path"]),
+              hf_url(plan["repo"], plan["revision"], "", e["path"])] for e in entries]
+        say(f"  {len(entries)} file{'s' if len(entries) != 1 else ''}, about {total:.0f} GB with the companions "
+            f"the pick carries, into")
+        say(f"    {d}   ({free:.0f} GB free there)")
+        say("  The exact commands (resumable: running them again continues an interrupted download):")
+        for c in cmds:
+            say("    " + shell_join(c))
+        # (item 4: a pick the setup cannot write a config for yet - said BEFORE the download question, not after)
+        say("  The family's pack / config wiring for this published file is an open item "
+            "(REPORT-all-quants-setup-141.md): the engine's config for it is not written yet - the file lands and "
+            "the setup ends there.  A file the setup packs end to end is one of the tree's recommended picks "
+            "(the * leaf).")
+        if not getattr(a, "download_model", None) and ask(
+                f"  Download about {total:.0f} GB now into {d} ({free:.0f} GB free there)? (y/n)",
+                ["y", "n"], "n", a.yes) != "y":              # (--yes takes the default: no)
+            say()
+            say("Nothing was downloaded.  The command that would download it:")
+            for c in cmds[1:]:
+                say("    " + shell_join(c))
+            say(f"({ME} --setup --download-model answers yes to this question without asking.)")
+            return
     if not tree_download(a, model_id, leaf, d):
         fail(f"{leaf} could not be downloaded",
              f"check the network and the file's name - {ME} --setup --model {model_id} --quant <leaf> lists the "
              "tree's files")
     ok(f"{leaf} is in {d}")
-    say("The files are downloaded and checked, but the family's pack / config wiring for this published file is an "
-        "open item (REPORT-all-quants-setup-141.md): the engine's config for it is not written yet.  A file the "
-        "setup packs end to end is one of the tree's recommended picks (the * leaf).")
 
 
 def tree_leaf_setup(a) -> int:
@@ -7453,10 +7623,15 @@ def tree_leaf_setup(a) -> int:
 def tree_route(a, model_id: str, leaf: str) -> str:
     """A tree pick into the family's path (PLAN item 1's routing - the one --quant reads too, quant_option): a leaf
     that is the family flow's own quant (its "own" branch's key, or a catalog file the alias maps to a flow key)
-    returns as the flow key, unchanged - the family's tested download / pack / config path runs.  A catalog file
+    returns as the flow key, unchanged - the family's tested download / pack / config path runs; a name of an own
+    quant under PLAN item 1's rule (any case, "publisher:<name>" where our pins are that maker's) answers as the
+    flow's own key.  A catalog file
     the setup does not yet pack is downloaded with the companions the pick carries (tree_download) and the
     open-item note is said - under --preview / --check said, never done - and the setup ends there (SystemExit 0,
     as --quant's tree_leaf_setup does): there is no config to write for a file the setup does not pack yet."""
+    own = own_quant_leaf(model_id, leaf)               # (PLAN item 1: a name of an own quant answers as the
+    if own is not None:                                #  flow's own key - the flow gets its own leaf, not the
+        return own                                     #  name as typed)
     if tree_leaf_is_flow(model_id, leaf):
         return leaf
     tree_leaf_take(a, model_id, leaf, leaf)
@@ -7546,9 +7721,11 @@ def model_step(a, models: Path, choice: tuple):
     return d, shards, quant
 
 
-def drafter_step(models: Path) -> Path:
-    """The DFlash2 drafter's file in the models folder (GLM-5.3-Flash-DFlash2/): downloaded and its sha256 checked
-    unless it is there already."""
+def drafter_step(a, models: Path) -> Path | None:
+    """The DFlash2 drafter's file in the models folder (GLM-5.3-Flash-DFlash2/): the setup ASKS before it downloads
+    (PLAN-quant-no-surprise-download-145 item 2: the size and the exact commands beside the question, --yes answers
+    no, --download-model answers yes), then downloads and sha256-checks it unless it is there already.  None: not
+    downloaded - the config drafts with the model's MTP block instead (write_config: dflash None means "mtp")."""
     dst = models / "GLM-5.3-Flash-DFlash2" / DFLASH["file"]
     size = dst.stat().st_size if dst.exists() else 0
     if size == DFLASH["bytes"] and sha256_ok(dst, DFLASH["sha256"]):
@@ -7558,8 +7735,22 @@ def drafter_step(models: Path) -> Path:
         dst.unlink()
     say(f"  the DFlash2 drafter: {DFLASH['bytes'] / 1e9:.1f} GB from Hugging Face ({DFLASH['repo']}; license "
         f"{DFLASH['license']}: non-commercial use only)")
-    fetch(hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"]), dst, DFLASH["sha256"],
-          what="the DFlash2 drafter")
+    url = hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"])
+    cmds = [["mkdir"] + ([] if WIN else ["-p"]) + [str(dst.parent)],
+            ["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(dst), url]]
+    say("  The exact commands (resumable: running them again continues an interrupted download):")
+    for c in cmds:
+        say("    " + shell_join(c))
+    if not a.download_model and ask(f"  Download about {DFLASH['bytes'] / 1e9:.0f} GB now? (y/n)",
+                                    ["y", "n"], "n", a.yes) != "y":   # (--yes takes the default: no)
+        say()
+        say("Nothing was downloaded.  The command that would download it:")
+        say("    " + shell_join(cmds[1]))
+        say(f"({ME} --setup --download-model answers yes to this question without asking.)")
+        warn("the DFlash2 drafter was not downloaded: the config drafts with the model's MTP block instead "
+             f"({ME} --setup --draft mtp makes that the setting for good)")
+        return None
+    fetch(url, dst, DFLASH["sha256"], what="the DFlash2 drafter")
     ok(f"the DFlash2 drafter: {dst}")
     return dst
 
@@ -10984,7 +11175,7 @@ def _set_up(a, prev: dict) -> Path | None:
     if got is None:
         return None
     d, shards, quant = got
-    dflash = drafter_step(models) if draft == "dflash2" else None
+    dflash = drafter_step(a, models) if draft == "dflash2" else None
     pack = metal_tokenizer_step(a, d, shards, quant) if metal else pack_step(a, d, shards, llama, quant)       # 6
     vision = vision_step(a, pc, meta, llama, d, quant, models, shards)  # 7
     cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash,
