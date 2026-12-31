@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "saguaro/json_depth.hpp"   // maya::kMaxJsonDepth: the one depth limit (PLAN-engine-json-depth-146)
+
 namespace strata::core::dmtp_json {
 
 struct J {
@@ -59,11 +61,14 @@ struct Parser {
         else ++p;
         return out;
     }
-    J val() {
+    // depth is the value's nesting level (the root value is 1): a container deeper than
+    // maya::kMaxJsonDepth is this parser's error (ok = false), never a stack overflow
+    J val(int depth) {
         J v;
         ws();
         if (p >= e) { ok = false; return v; }
         if (*p == '{') {
+            if (depth > maya::kMaxJsonDepth) { ok = false; return v; }
             v.k = J::Obj;
             ++p;
             ws();
@@ -75,19 +80,20 @@ struct Parser {
                 ws();
                 if (p >= e || *p != ':') { ok = false; break; }
                 ++p;
-                v.o.emplace_back(std::move(key), val());
+                v.o.emplace_back(std::move(key), val(depth + 1));
                 ws();
                 if (p < e && *p == ',') { ++p; continue; }
                 if (p < e && *p == '}') { ++p; break; }
                 ok = false;
             }
         } else if (*p == '[') {
+            if (depth > maya::kMaxJsonDepth) { ok = false; return v; }
             v.k = J::Arr;
             ++p;
             ws();
             if (p < e && *p == ']') { ++p; return v; }
             while (ok) {
-                v.a.push_back(val());
+                v.a.push_back(val(depth + 1));
                 ws();
                 if (p < e && *p == ',') { ++p; continue; }
                 if (p < e && *p == ']') { ++p; break; }
@@ -115,7 +121,7 @@ struct Parser {
 
 inline bool parse(const std::string& text, J& out) {
     Parser ps{text.data(), text.data() + text.size()};
-    out = ps.val();
+    out = ps.val(1);
     return ps.ok;
 }
 

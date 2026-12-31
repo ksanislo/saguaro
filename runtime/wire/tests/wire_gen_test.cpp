@@ -15,6 +15,8 @@
 //   * the strings survive their escapes (quotes, newlines, UTF-8).
 #include "wire_gen.hpp"
 
+#include "saguaro/json_depth.hpp"   // maya::kMaxJsonDepth: the one depth limit (PLAN-engine-json-depth-146)
+
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -386,6 +388,48 @@ int main() {
         f3.push_back(Bgen::msg_kind);
         f3.insert(f3.end(), str_slot.begin(), str_slot.end()); f3.push_back(0);
         CHECK(throws([&] { decode_bgen(f3); }));
+    }
+
+    // ---- the depth limit (PLAN-engine-json-depth-146): a header nested deeper than
+    // maya::kMaxJsonDepth is a wire_error, never a stack overflow - JsonParse descends one frame per
+    // level, and the plan's CPU probes crashed it at 100K and 5M levels (10 MB of "[...]", inside
+    // kMaxFrame).  A header the limit does not bind still decodes. ----
+    {
+        auto frame_of = [](const std::string& hdr) {
+            std::vector<uint8_t> f;
+            const uint32_t len = 1 + (uint32_t) hdr.size() + 1;
+            for (int i = 0; i < 4; ++i) f.push_back((uint8_t) (len >> (8 * i)));
+            f.push_back(Bgen::msg_kind);
+            f.insert(f.end(), hdr.begin(), hdr.end());
+            f.push_back(0);
+            return f;
+        };
+        // an array chain nested `levels` deep as the whole header: the root value is level 1
+        auto deep = [](int levels) {
+            std::string s;
+            s.reserve((size_t) levels * 2 + 8);
+            s.append((size_t) levels, '[');
+            s.append((size_t) levels, ']');
+            return s;
+        };
+        const std::string want = "nested deeper than " + std::to_string(maya::kMaxJsonDepth) + " levels";
+        auto throws_depth = [&](const std::string& hdr) {
+            try { decode_bgen(frame_of(hdr)); } catch (const wire_error& e) {
+                return std::string(e.what()).find(want) != std::string::npos;
+            }
+            return false;
+        };
+        CHECK(throws_depth(deep(maya::kMaxJsonDepth + 1)));   // one level past: the parser's error
+        CHECK(throws_depth(deep(1000)));                      // the plan's 1K probe depth
+        CHECK(throws_depth(deep(100000)));                    // the plan's 100K probe depth (SIGSEGV before)
+        CHECK(throws_depth(deep(5000000)));                   // the plan's 5M probe depth (SIGSEGV before)
+        {   // a valid bgen header whose extra key carries 255 nested arrays (its outermost at level 2,
+            // the innermost at 256): the limit does not bind, the frame decodes as it did before
+            const std::string hdr = "{\"slot\":1,\"max_new\":2,\"deep\":" + deep(maya::kMaxJsonDepth - 1) + "}";
+            const Bgen m = decode_bgen(frame_of(hdr));
+            CHECK(m.slot && *m.slot == 1);
+            CHECK(m.max_new == 2);
+        }
     }
 
     // ---- the cap binds ENCODE too (p5-wire-schema N2, p5-fuzz-replay F1) ----

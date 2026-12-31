@@ -324,6 +324,12 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
   target_include_directories(loop_adapter_test PRIVATE include)
   add_test(NAME loop_adapter_test COMMAND loop_adapter_test)
+  # engine-json-depth-146: the looped adapter loader's JSON reader (the header loop_adapter.cu's parser
+  # moved to, code motion only) descends no deeper than maya::kMaxJsonDepth: a safetensors header or
+  # sidecar nested past it is refused (false), never a stack overflow (header-only, CPU only)
+  add_executable(loop_adapter_json_test src/kernels/loop_adapter_json_test.cpp)
+  target_include_directories(loop_adapter_json_test PRIVATE include)
+  add_test(NAME loop_adapter_json_test COMMAND loop_adapter_json_test)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
@@ -672,6 +678,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(recorded_facts_test tests/core/recorded_facts_test.cpp)
   target_include_directories(recorded_facts_test PRIVATE include "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
   add_test(NAME recorded_facts_test COMMAND recorded_facts_test)
+  # engine-json-depth-146: the DMTP loader's JSON reader (the header dmtp.cpp's parser moved to, code
+  # motion only) descends no deeper than maya::kMaxJsonDepth: a config.json or safetensors header
+  # nested past it is refused (false), never a stack overflow (header-only, CPU: no checkpoint, no GPU)
+  add_executable(dmtp_json_test tests/core/dmtp_json_test.cpp)
+  target_include_directories(dmtp_json_test PRIVATE include)
+  add_test(NAME dmtp_json_test COMMAND dmtp_json_test)
   # the load-time plan's glue (P3, p3-plan-at-load; CTX-3, CTX-3a, MEM-4, ERR-12): the verdict (valid /
   # over-allocated / physically infeasible - Ken 12-16: an over-allocated context is never refused), the
   # ERR-12 and warning lines, the named-overhead constants and the fact parsers (header-only, CPU; the

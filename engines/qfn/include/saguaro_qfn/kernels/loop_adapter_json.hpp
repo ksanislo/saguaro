@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "saguaro/json_depth.hpp"   // maya::kMaxJsonDepth: the one depth limit (PLAN-engine-json-depth-146)
+
 namespace strata::kernels::loop_adapter_json {
 
 struct JsonVal {
@@ -58,7 +60,9 @@ struct JsonParser {
         return true;
     }
 
-    bool parse_val(JsonVal& out) {
+    // depth is the value's nesting level (the root value is 1): a container deeper than
+    // maya::kMaxJsonDepth is this parser's error (false), never a stack overflow
+    bool parse_val(JsonVal& out, int depth) {
         skip_ws();
         if (p >= end) return false;
         if (*p == '"') {
@@ -66,6 +70,7 @@ struct JsonParser {
             return parse_str(out.str);
         }
         if (*p == '{') {
+            if (depth > maya::kMaxJsonDepth) return false;
             out.type = JsonVal::kObj;
             ++p;
             skip_ws();
@@ -77,7 +82,7 @@ struct JsonParser {
                 if (p >= end || *p != ':') return false;
                 ++p;
                 JsonVal v;
-                if (!parse_val(v)) return false;
+                if (!parse_val(v, depth + 1)) return false;
                 out.obj.emplace(std::move(k), std::move(v));
                 skip_ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -86,13 +91,14 @@ struct JsonParser {
             }
         }
         if (*p == '[') {
+            if (depth > maya::kMaxJsonDepth) return false;
             out.type = JsonVal::kArr;
             ++p;
             skip_ws();
             if (p < end && *p == ']') { ++p; return true; }
             for (;;) {
                 JsonVal v;
-                if (!parse_val(v)) return false;
+                if (!parse_val(v, depth + 1)) return false;
                 out.arr.push_back(std::move(v));
                 skip_ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -120,7 +126,7 @@ struct JsonParser {
 
 inline bool parse_json(const std::string& text, JsonVal& root) {
     JsonParser jp{text.data(), text.data() + text.size()};
-    return jp.parse_val(root);
+    return jp.parse_val(root, 1);
 }
 
 }  // namespace strata::kernels::loop_adapter_json
