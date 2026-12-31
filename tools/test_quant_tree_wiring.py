@@ -33,6 +33,9 @@ class _A:
         self.preview = kw.get("preview", False)
         self.check = kw.get("check", False)
         self.models_dir = kw.get("models_dir", None)
+        self.gguf_dir = kw.get("gguf_dir", None)
+        self.model_dir = kw.get("model_dir", None)
+        self.download_model = kw.get("download_model", False)
 
 
 def _patch_hardware(cards, ram):
@@ -191,7 +194,7 @@ class TreeLeafSetupPreview(unittest.TestCase):
                 setattr(maya, n, fn)
 
     def test_without_preview_routes_to_tree_download(self):
-        # (the real path is unchanged: --quant <catalog leaf> without --preview still downloads through tree_download)
+        # (the real path is unchanged - with the yes item 2's question asks for: --download-model answers it yes)
         import tempfile
         called = {}
         names = ("tree_download", "say", "ok", "models_folder")
@@ -203,6 +206,7 @@ class TreeLeafSetupPreview(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 maya.models_folder = lambda a, inst: pathlib.Path(td)
                 a = _A(preview=False, backend="cuda")
+                a.download_model = True
                 a._tree_leaf = ("glm", self.LEAF)
                 rc = maya.tree_leaf_setup(a)
                 self.assertEqual(rc, 0)
@@ -565,6 +569,75 @@ class TreeLeafTakeCheck(unittest.TestCase):
             for n, fn in orig.items():
                 setattr(maya, n, fn)
             maya.say, maya.ok = say_orig, ok_orig
+
+
+class TreeLeafTakeAsks(unittest.TestCase):
+    """PLAN-quant-no-surprise-download-145 item 2: tree_leaf_take asks before it downloads, like offer_download -
+    the size, the folder and the free space are in the question; --yes answers it no, --download-model answers it
+    yes; without a yes the setup ends with the command that would download it.  Headless: a fake tree_download /
+    ask; no GPU, no network."""
+
+    LEAF = "unsloth/GLM-5.3-Flash-GGUF:UD-IQ2_XXS"   # (a GLM catalog leaf the setup does not pack)
+
+    def _run(self, *, yes=False, download_model=False, answer="n", asked=None):
+        import tempfile
+        called, lines = [], []
+        names = ("tree_download", "say", "ok", "models_folder")
+        orig = {n: getattr(maya, n) for n in names}
+        ask_orig = maya.ask
+        maya.tree_download = lambda a, mid, leaf, d: (called.append((mid, leaf, str(d))), True)[1]
+        maya.say = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.ok = lambda *a: lines.append(" ".join(map(str, a)))
+        maya.models_folder = None                     # (set inside the temp folder below)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                maya.models_folder = lambda a, inst: pathlib.Path(td)
+                if asked is not None:
+                    maya.ask = lambda q, o, dflt, y: (asked.append((q, dflt, y)), answer)[1]
+                a = _A(preview=False, backend="cuda", yes=yes, download_model=download_model)
+                a._tree_leaf = ("glm", self.LEAF)
+                rc = maya.tree_leaf_setup(a)
+                text = "\n".join(lines)
+            return rc, called, asked or [], text, td
+        finally:
+            for n, fn in orig.items():
+                setattr(maya, n, fn)
+            maya.ask = ask_orig
+
+    def test_the_question_comes_before_the_download_and_a_no_ends_it(self):
+        asked = []
+        rc, called, asked, text, td = self._run(answer="n", asked=asked)
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, [], "a no answer must not download")
+        self.assertEqual(len(asked), 1, asked)
+        q, default, yes = asked[0]
+        self.assertEqual((default, yes), ("n", False))
+        self.assertIn("GB", q)                       # (the size ...)
+        self.assertIn("glm", q)                      # (the folder ...)
+        self.assertIn("free", q)                     # (and the free space ...)
+        self.assertIn("Nothing was downloaded", text)
+        self.assertIn("curl", text)                  # (the command that would download it, said at the end)
+
+    def test_yes_answers_the_question_no(self):
+        # (the real ask: --yes takes the default - no - with no input at all)
+        rc, called, _asked, text, _td = self._run(yes=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, [], "--yes must not download")
+        self.assertIn("Nothing was downloaded", text)
+
+    def test_download_model_answers_yes_without_asking(self):
+        def boom(*a, **k):
+            raise AssertionError("--download-model must not ask")
+        ask_orig = maya.ask
+        maya.ask = boom
+        try:
+            rc, called, _asked, _text, _td = self._run(download_model=True)
+        finally:
+            maya.ask = ask_orig
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(called), 1, "--download-model downloads without asking")
+        self.assertEqual(called[0][0], "glm")
+        self.assertEqual(called[0][1], self.LEAF)
 
 
 class ChooseDs4Tree(unittest.TestCase):

@@ -7467,10 +7467,13 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
     """The download a catalog-only leaf means - tree_leaf_setup's body, shared with the in-flow pick (tree_route):
     under --preview (and --check) the download is said, never done - the preview's contract is "no download, no
     change" (REVIEW-RESULT F3; it runs before run_preview's fetch / models_folder patches, so it must not reach
-    tree_download or models_folder at all) and --check checks only; otherwise the file and the companions the pick
-    carries go into the model folder - resumable, sha256- and disk-checked as the setup's own downloads are (PLAN
-    item 4) - and the open item (the family's pack / config wiring for the file) is said plainly.  label: how the
-    leaf is named in the lines ("--quant <leaf>" from --quant, the leaf alone from a menu's pick)."""
+    tree_download or models_folder at all) and --check checks only; otherwise the setup ASKS before it downloads,
+    as offer_download does (PLAN-quant-no-surprise-download-145 item 2): the size, the folder and the free space
+    are in the question, --yes answers it no and --download-model answers it yes; without a yes the setup ends
+    with the command that would download it.  With the yes the file and the companions the pick carries go into
+    the model folder - resumable, sha256- and disk-checked as the setup's own downloads are (PLAN item 4) - and
+    the open item (the family's pack / config wiring for the file) is said plainly.  label: how the leaf is named
+    in the lines ("--quant <leaf>" from --quant, the leaf alone from a menu's pick)."""
     plan = QT.fetch_plan(model_id, leaf)
     said = "preview" if getattr(a, "preview", False) else "check"
     if getattr(a, "preview", False) or getattr(a, "check", False):
@@ -7488,6 +7491,30 @@ def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
     models = models_folder(a, {})
     d = models / model_id / re.sub(r"[^A-Za-z0-9._-]+", "-", leaf)
     say(f"{label}: {plan['repo']}" if plan else f"{label}")
+    if plan:
+        # (item 2: the question before the download - the size, the folder and the free space in it, the exact
+        #  commands beside it; --yes takes "n" as at the model's own download, --download-model answers yes)
+        entries = plan["files"] + plan["companions"]
+        total = sum(e["size"] for e in entries) / 1e9
+        free = shutil.disk_usage(existing(d)).free / 1e9
+        cmds = [["mkdir"] + ([] if WIN else ["-p"]) + [str(d)]] + \
+            [["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(d / e["path"]),
+              hf_url(plan["repo"], plan["revision"], "", e["path"])] for e in entries]
+        say(f"  {len(entries)} file{'s' if len(entries) != 1 else ''}, about {total:.0f} GB with the companions "
+            f"the pick carries, into")
+        say(f"    {d}   ({free:.0f} GB free there)")
+        say("  The exact commands (resumable: running them again continues an interrupted download):")
+        for c in cmds:
+            say("    " + shell_join(c))
+        if not getattr(a, "download_model", None) and ask(
+                f"  Download about {total:.0f} GB now into {d} ({free:.0f} GB free there)? (y/n)",
+                ["y", "n"], "n", a.yes) != "y":              # (--yes takes the default: no)
+            say()
+            say("Nothing was downloaded.  The command that would download it:")
+            for c in cmds[1:]:
+                say("    " + shell_join(c))
+            say(f"({ME} --setup --download-model answers yes to this question without asking.)")
+            return
     if not tree_download(a, model_id, leaf, d):
         fail(f"{leaf} could not be downloaded",
              f"check the network and the file's name - {ME} --setup --model {model_id} --quant <leaf> lists the "
@@ -7611,9 +7638,11 @@ def model_step(a, models: Path, choice: tuple):
     return d, shards, quant
 
 
-def drafter_step(models: Path) -> Path:
-    """The DFlash2 drafter's file in the models folder (GLM-5.3-Flash-DFlash2/): downloaded and its sha256 checked
-    unless it is there already."""
+def drafter_step(a, models: Path) -> Path | None:
+    """The DFlash2 drafter's file in the models folder (GLM-5.3-Flash-DFlash2/): the setup ASKS before it downloads
+    (PLAN-quant-no-surprise-download-145 item 2: the size and the exact commands beside the question, --yes answers
+    no, --download-model answers yes), then downloads and sha256-checks it unless it is there already.  None: not
+    downloaded - the config drafts with the model's MTP block instead (write_config: dflash None means "mtp")."""
     dst = models / "GLM-5.3-Flash-DFlash2" / DFLASH["file"]
     size = dst.stat().st_size if dst.exists() else 0
     if size == DFLASH["bytes"] and sha256_ok(dst, DFLASH["sha256"]):
@@ -7623,8 +7652,22 @@ def drafter_step(models: Path) -> Path:
         dst.unlink()
     say(f"  the DFlash2 drafter: {DFLASH['bytes'] / 1e9:.1f} GB from Hugging Face ({DFLASH['repo']}; license "
         f"{DFLASH['license']}: non-commercial use only)")
-    fetch(hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"]), dst, DFLASH["sha256"],
-          what="the DFlash2 drafter")
+    url = hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"])
+    cmds = [["mkdir"] + ([] if WIN else ["-p"]) + [str(dst.parent)],
+            ["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(dst), url]]
+    say("  The exact commands (resumable: running them again continues an interrupted download):")
+    for c in cmds:
+        say("    " + shell_join(c))
+    if not a.download_model and ask(f"  Download about {DFLASH['bytes'] / 1e9:.0f} GB now? (y/n)",
+                                    ["y", "n"], "n", a.yes) != "y":   # (--yes takes the default: no)
+        say()
+        say("Nothing was downloaded.  The command that would download it:")
+        say("    " + shell_join(cmds[1]))
+        say(f"({ME} --setup --download-model answers yes to this question without asking.)")
+        warn("the DFlash2 drafter was not downloaded: the config drafts with the model's MTP block instead "
+             f"({ME} --setup --draft mtp makes that the setting for good)")
+        return None
+    fetch(url, dst, DFLASH["sha256"], what="the DFlash2 drafter")
     ok(f"the DFlash2 drafter: {dst}")
     return dst
 
@@ -11007,7 +11050,7 @@ def _set_up(a, prev: dict) -> Path | None:
     if got is None:
         return None
     d, shards, quant = got
-    dflash = drafter_step(models) if draft == "dflash2" else None
+    dflash = drafter_step(a, models) if draft == "dflash2" else None
     pack = metal_tokenizer_step(a, d, shards, quant) if metal else pack_step(a, d, shards, llama, quant)       # 6
     vision = vision_step(a, pc, meta, llama, d, quant, models, shards)  # 7
     cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash, shards[0] if metal else None,
