@@ -114,7 +114,7 @@ class RankEndToEnd(unittest.TestCase):
                 hold.wait(10)
                 yield from real(ids, max_new, sampling, cancel, embeddings)
             self.engine.generate = generate
-            a = threading.Thread(target=lambda: done.append(self.ask({"rank": 5, "priority": "high"})))
+            a = threading.Thread(target=lambda: done.append(self.ask({"rank": 9})))   # (9: nothing cuts it)
             a.start()
             self.assertTrue(first.wait(10))
             b = threading.Thread(target=lambda: done.append(self.ask({})))
@@ -128,7 +128,7 @@ class RankEndToEnd(unittest.TestCase):
             a.join(10)
             b.join(10)
         self.assertEqual(done, ["ok", "ok"])
-        self.assertEqual(sorted(c["_rank"] for c in self.engine.calls), [5, 9])
+        self.assertEqual(sorted(c["_rank"] for c in self.engine.calls), [9, 9])
 
 
 if __name__ == "__main__":

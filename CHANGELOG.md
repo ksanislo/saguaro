@@ -19,8 +19,11 @@ Pascal cards - these off by default, the fixes on:
 
 What changes for whom:
 
-- **Priority and rank are the one 0-9 scale** (priority-range-145): `"priority"` takes `"high"` / `"normal"` / `"low"` (9 / 5 / 0) or any number 0-9, and a request that names no rank runs at its level itself.
-- **A number is accepted** wherever the three priority words were - `"priority": 7`, the `X-Saguaro-Priority` header, the Monitor's and the conversation routes; the old names and fields keep working.
+- **One priority scale, 0 to 9.** `"priority"`, `"rank"` and their headers are the same number; `"low"`, `"normal"` and
+  `"high"` are 0, 5 and 9. When every place is taken, a waiting request with a higher number gets one at once: the
+  lowest running answer is paused and goes on from the same token afterwards. Before, only `"high"` paused others.
+- **Equal requests take turns.** With more requests than places, one that has waited 60 seconds gets the place of the
+  one running longest (`"fair_slice_s"`, 0 = off), where the engine keeps paused chats in memory.
 - **Setup and the server start with Python 3.10 again** (Ubuntu 22.04's own): they needed a module that came with 3.11.
 - **Ling-3.2-air runs on the model host** on one or two NVIDIA cards under Linux; your config starts without a change.
   It drafts with its MTP layer on the host. On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to

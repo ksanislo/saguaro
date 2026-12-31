@@ -582,6 +582,15 @@ replaces = ["priority_idle_s"]
 rule = "SCHED-8"
 doc = "The idle rule (SCHED-8): a low-priority request starts, or resumes after a pause, only when nothing normal or high runs or waits and none finished within this many seconds (the default 5); 0: no grace."
 
+[settings.fair_slice_s]
+type = "float"
+min = 0
+default = 60.0
+env = false
+replaces = ["fair_slice_s"]
+rule = "SCHED-8"
+doc = "Equal requests take turns: one that has waited this many seconds gets the place of the one with the same priority that has been running longest; 0: off, an answer keeps its place to the end. Unset, 60 applies only where the engine runs several chats and keeps a paused one in memory."
+
 [settings.rank_ceiling]
 type = "int"
 min = 0

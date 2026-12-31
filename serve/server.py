@@ -641,15 +641,17 @@ class FairLock:
     without slot_admit / VLEND - takes them all (the default, and `with`).  Places go in arrival order: a waiter for all of them holds back the ones behind
     it, so it is not starved.
 
-    Entries carry a priority (`enqueue(units, priority)`, `acquire(priority=...)`, high 2 / normal 1 / low 0,
+    Entries carry a priority (`enqueue(units, priority)`, `acquire(priority=...)`, 0 to 9: low 0, normal 5, high 9,
     normal the default): the highest priority is granted first, FIFO inside one priority, and an all-places waiter
     holds back the ones behind it of its own or a lower priority - with equal priorities the order is the plain
     FIFO's, unchanged.  A low waiter older than SAGUARO_PRIORITY_AGE_S counts as normal (aging), and a low one
     starts or resumes only while the model is idle (SAGUARO_PRIORITY_IDLE_S, `_idle_wait`); `waiting(above=p)`
     counts the waiters that would step ahead of a runner at level p, and `step_aside(p)` is the runner's own
-tick decision: a low one gives its place up whenever a normal or high one runs OR waits - even when a place
-     is free - a normal one only for a waiting high one that does not fit (claim_yield's counting, and of several
-     running normals it is the one that started last), a high never."""
+tick decision: a low one gives its place up whenever a higher one runs OR waits - even when a place is free -
+    1 to 8 only for a waiting higher one that does not fit (the lowest first, among equals the last started)."""
+
+    REST_S = 5.0                                               # an answer that continued is not paused again this long
+    AGE_S = 60.0                                               # levels 1-8: one step up in the LINE per this many seconds
 
     def __init__(self, capacity: int = 1):
         self._cv = threading.Condition(threading.Lock())
@@ -664,6 +666,8 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
         #  aside for a waiting high one (Ken's "then the normal one that started last", `_last_normal`), and the
         #  ident is how a runner names itself about that without a handle plumbed through _turn and _sliced - a
         #  request's whole run, FIFO turn included, lives on one thread
+        self._claimed: set = set()                             # the runners (threads) on their way out: who else must give
+        self._rest: dict = {}                                  # thread -> when it continued: not cut again for REST_S
         self._last_finish = 0.0                                # when the last normal or high request ended (release
         #  with its priority): the idle rule's grace counts from here; 0: since before the process started
 
@@ -694,8 +698,11 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
     def _eff(self, e) -> int:
         """What priority a waiter counts at now: with SAGUARO_PRIORITY_AGE_S > 0 a low one that has waited
         that long has aged into normal; 0 (the default) = no promotion by waiting (an entry from before the
-        priorities is normal)."""
+        priorities is normal).  Levels 1-6 move up in the line a step per AGE_S, 3 at most and never to 8 or 9; that
+        orders the line only - who is cut goes by the level asked for (step_aside)."""
         p = e[4] if len(e) > 4 else PRIORITY_NORMAL
+        if PRIORITY_LOW < p < 7:
+            return min(7, p + min(3, int((time.monotonic() - e[2]) / self.AGE_S)))
         age = priority_age_seconds()
         if p == PRIORITY_LOW and 0 < age <= time.monotonic() - e[2]:
             return PRIORITY_NORMAL
@@ -764,31 +771,37 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
             self._queue.append(me)
         return me
 
-    def claim_yield(self, slice_s: float, above: int | None = None) -> bool:
+    def claim_yield(self, slice_s: float, above: int | None = None, level: int | None = None) -> bool:
         """The fair slices' decision, made one runner at a time: True when this runner should give its place up now,
-        and then counted until it does (yield_place) or says it did not (unclaim_yield).  Without the count, every
-        runner past its slice saw the same waiter and gave up its place for it: with 4 conversations running, one
-        short request cut all 4, each to read all it had written again.  The waiters that count are the ones that
-        asked for a place (a request that has not run yet), and those a slice put back in line once they have waited
-        a slice themselves (long answers still take turns); what they need, less the places free and the runners
-        already on their way out, is how many more runners give up a place.
+        and then counted until it does (yield_place) or says it did not (unclaim_yield) - without the count every
+        runner past its slice gave up its place for the same waiter.  The waiters that count are the ones that have
+        not run yet, and those a slice put back in line once they have waited a slice themselves; what they need,
+        less the places free and the runners already on their way out, is how many more runners give up a place.
 
-        `above` (R122): a priority preemption counts only the waiters above that level - a runner is never cut for
-        its own or a lower priority; with it left out (the fair slices) every waiter counts, as before."""
-        now = time.monotonic()
+        `above`: only the waiters above that level.  `level` (the equal ones' turns): only the waiters of exactly
+        that level that have waited a slice, and the runner of it that started its turn FIRST gives its place."""
+        now, tid = time.monotonic(), threading.get_ident()
         with self._cv:
-            need = sum(min(e[1], self.capacity) for e in self._queue
-                       if (above is None or self._eff(e) > above)
-                       and (not (len(e) > 3 and e[3]) or now - e[2] >= slice_s))
+            ws = [e for e in self._queue if (above is None or self._eff(e) > above)
+                  and (level is None or (e[4] == level and now - e[2] >= slice_s))
+                  and (not (len(e) > 3 and e[3]) or now - e[2] >= slice_s)]
             free = 0 if self._one and self._used > 0 else self.capacity - self._used
-            if need - free - self._yields > 0:
-                self._yields += 1
-                return True
-            return False
+            need = sum(min(e[1], self.capacity) for e in ws) - free - self._yields
+            if need <= 0:
+                return False
+            if level is not None:
+                mine = [t for lvl, t in self._held if lvl == level and t not in self._claimed]
+                late = int(now - min(e[2] for e in ws) - slice_s)    # (a runner that cannot stop: the next one, 1 s on)
+                if tid in mine and mine.index(tid) >= need + late:
+                    return False
+            self._yields += 1
+            self._claimed.add(tid)
+            return True
 
     def unclaim_yield(self):
         with self._cv:
             self._yields = max(0, self._yields - 1)
+            self._claimed.discard(threading.get_ident())
 
     def regrade_held(self, p: int):
         """(the runner's own thread, at a pause point - task f1) its running grant moves to level p: the
@@ -850,41 +863,42 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
             return None
         return self._held.pop() if self._held else None
 
-    def _last_normal(self):
-        """The thread that took its turn last among the running NORMAL grants - `_held` is appended in grant
-        order, so the newest NORMAL entry names the one that started last (Ken's "then the normal one that
-        started last" steps aside for a waiting high one); None with no normal running. Called under the lock."""
-        for lvl, _tid in reversed(self._held):
-            if lvl == PRIORITY_NORMAL:
-                return _tid
-        return None
-
     def step_aside(self, p: int, slice_s: float = 0.0) -> bool:
-        """The runner's preemption decision on its token tick (R122, Ken's "who steps aside, exactly"): True when
-        a runner at level p gives its place up now.  A LOW one does so whenever ANY normal or high request runs
-        or waits - even when a place is free: low is "only while idle", and with parallel > 1 it would otherwise
-        keep the card's speed from the people using it (every low runner steps aside on its own, all of them,
-        while a person is around).  A NORMAL one only for a waiting HIGH one that does
-        fit - `claim_yield`'s counting cuts just as many runners as that waiter needs, and a free place is its
-        place, not a reason to cut anybody; when more than one normal runs, the one that STEPS ASIDE is the one
-        that started its turn LAST (Ken's choice of victim, `_last_normal`) - an earlier one keeps its place and
-        an earlier runner's tick simply does not claim.  A HIGH one never.  A True claims the decision like
-        `claim_yield` does: the runner then either gives its place up (`yield_place`) or says it did not
-        (`unclaim_yield`); the low one's claim needs no need/free arithmetic - it gives its place up beside a
-        running person, where nobody is waiting at all."""
+        """The runner's preemption decision on its token tick: True when a runner at level p gives its place up now.
+        0 does so whenever ANY higher request runs or waits, even when a place is free: it is "only while idle".
+        1 to 8 only for a waiting HIGHER one that finds no free place, and only as many as those waiters need: the
+        lowest level first, among equals the one that started its turn LAST; one that has just continued rests
+        REST_S.  A runner that cannot stop (a picture, a read that keeps nothing) must not block the waiter: after
+        each second the next one in that order may give its place too.  The levels are the ones asked for, never
+        aged ones: waiting moves a request up in the line, it cuts nobody.  True claims the decision: the runner
+        then gives its place up (`yield_place`) or says it did not (`unclaim_yield`)."""
         if p >= PRIORITY_HIGH:
             return False
-        if p == PRIORITY_LOW:
-            with self._cv:
-                if not (self._idle_wait(PRIORITY_LOW) != 0.0        # a normal or high holds a place, or the grace
+        tid = threading.get_ident()
+        with self._cv:
+            if p == PRIORITY_LOW:
+                if not (self._idle_wait(PRIORITY_LOW) != 0.0        # a higher one holds a place, or the grace
                         or any(self._eff(e) > PRIORITY_LOW for e in self._queue)):   # (aged ones count)
                     return False
-                self._yields += 1                               # (counted, as a fair slice's claim is: the place
-                return True                                     #  is on its way out - nobody else must give one)
-        with self._cv:
-            if self._last_normal() != threading.get_ident():
-                return False                        # (a normal that started earlier: not this one's place to give)
-        return self.waiting(above=p) > 0 and self.claim_yield(slice_s, above=p)
+            else:
+                ws = [e for e in self._queue if e[4] > p]
+                if not ws:
+                    return False
+                now = time.monotonic()
+                free = 0 if self._one and self._used > 0 else self.capacity - self._used
+                need = sum(min(e[1], self.capacity) for e in ws) - free - self._yields
+                if need <= 0 or now - self._rest.get(tid, -1e9) < self.REST_S:
+                    return False
+                top = max(e[4] for e in ws)
+                order = [t for _, _, t in sorted((lvl, -i, t) for i, (lvl, t) in enumerate(self._held)
+                                                 if lvl < top and t not in self._claimed
+                                                 and now - self._rest.get(t, -1e9) >= self.REST_S)]
+                late = int(now - min(e[2] for e in ws))
+                if tid in order and order.index(tid) >= need + late:
+                    return False
+            self._yields += 1                                   # (counted: the place is on its way out)
+            self._claimed.add(tid)
+            return True
 
     def highest_active(self):
         """The highest priority running or waiting (waiters aged), None with nothing at all: whose name a
@@ -908,6 +922,8 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
             self._used -= min(k, self._used)
             self._unhold(p)                               # (waiting in line again, not running: the idle rule -
             self._yields = max(0, self._yields - 1)       #  and its OWN grant entry goes: the pairs are the key)
+            self._claimed.discard(threading.get_ident())
+            self._rest.pop(threading.get_ident(), None)
             self._cv.notify_all()
         return me
 
@@ -934,6 +950,8 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
                     me[1] = min(me[1], self.capacity)
                     self._used += me[1]
                     self._held.append((p, threading.get_ident()))   # (running at p: the idle rule counts it, and
+                    if len(me) > 3 and me[3]:
+                        self._rest[threading.get_ident()] = time.monotonic()   # (it continues: its rest)
                     self._cv.notify_all()                   #  the start order names who steps aside first)
                     return True
                 left = None if end is None else end - time.monotonic()
@@ -963,6 +981,8 @@ tick decision: a low one gives its place up whenever a normal or high one runs O
                       f"{self.capacity}): the engine's conversations changed while it ran", flush=True)
                 k = self._used
             self._used -= k
+            self._claimed.discard(threading.get_ident())
+            self._rest.pop(threading.get_ident(), None)
             if priority is None:
                 if self._held:                            # (no level given: this thread's own newest grant - and
                     self._unhold(None)                    #  the newest at all when it holds none of them here,
@@ -1077,13 +1097,34 @@ def wait_events(items, empty, waited=None):
             close()
 
 
-def fair_slice_seconds() -> float:
-    """SAGUARO_FAIR_SLICE_S: a request that has been answering this long while others wait gives the engine to the next
-    one and queues again behind them (0, the default: it keeps the engine to the end, as before)."""
-    try:
-        return max(0.0, float(os.environ.get("SAGUARO_FAIR_SLICE_S", "0") or 0))
-    except ValueError:
-        return 0.0
+FAIR_SLICE_S = 60.0
+
+
+def fair_slice_setting(cfg: dict | None) -> float | None:
+    """The run config's "fair_slice_s": seconds until equal requests take turns (0 = off); None: not set."""
+    v = (cfg or {}).get("fair_slice_s")
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < float("inf"):
+        raise ValueError('"fair_slice_s": a number of seconds, 0 = off')
+    return float(v)
+
+
+def fair_slice_seconds(setting: float | None = None, engine=None) -> float:
+    """SAGUARO_FAIR_SLICE_S, else the config's "fair_slice_s": a request that has been answering this long gives its
+    place to one of the same priority that has waited this long, and queues again behind it (0: it keeps its place to
+    the end).  Unset: 60 where the engine runs several chats and keeps a paused one in memory, else 0."""
+    env = os.environ.get("SAGUARO_FAIR_SLICE_S")
+    if env not in (None, ""):
+        try:
+            return max(0.0, float(env))
+        except ValueError:
+            return 0.0
+    if setting is not None:
+        return setting
+    several = getattr(engine, "multi", 0) or getattr(engine, "batch", 0)
+    keeps = getattr(engine, "can_pause", False) or getattr(engine, "keeps_stopped_batch_read", False)
+    return FAIR_SLICE_S if isinstance(several, int) and several > 1 and keeps else 0.0
 
 
 def fair_read_seconds() -> float:
@@ -1572,7 +1613,7 @@ def request_priority(sampling) -> int:
     """The level this request runs at: what Service.check_request put in "_priority" (R122); a caller that never
     went through it (an older integration, a test) is normal."""
     p = (sampling or {}).get("_priority")
-    return p if p in (PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW) else PRIORITY_NORMAL
+    return p if isinstance(p, int) and not isinstance(p, bool) and PRIORITY_LOW <= p <= PRIORITY_HIGH else PRIORITY_NORMAL
 
 
 def client_stop_strings(req: dict | None) -> list[str]:
@@ -4942,6 +4983,8 @@ class Service:
             want, where = req.get("_rank_header"), "X-Saguaro-Rank header"
         ceiling = req.get("_key_max_rank")
         if ceiling is None:
+            ceiling = req.get("_key_max_priority")          # (one scale: either name on the key is its ceiling)
+        if ceiling is None:
             ceiling = self.rank_ceiling
         if want is None:
             rank = level   # (priority-range-145: priority and rank are the one 0-9 scale - the level IS the rank)
@@ -4951,6 +4994,8 @@ class Service:
             self._note_rank_cap(req.get("_key_label"), rank, ceiling, derived=want is None)
             rank = ceiling
         req["_rank"] = rank
+        if want is not None:                   # (the same number: it decides who starts and who steps aside too)
+            req["_priority"] = rank if cap is None else min(rank, cap)
         if want is None:                        # (named by the level: a conversation's own level moves it, under this)
             req["_rank_cap"] = ceiling
         # PLAN-p124s: the model's live Turbo (control panel, sidecar) is the web app's own chats' setting only - an
@@ -7726,7 +7771,8 @@ class Service:
                 smp_call = {**(smp_call or {}), "_rank": stat.rank, "_priority": stat.prio}   # (the conversation's own)
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
-            slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
+            slice_s = fair_slice_seconds(getattr(self, "fair_slice_s", None), self.engine)
+            t0, cut, pausing, claimed = None, False, False, False
             preempt, pos = None, None                   # (R122: the pause and its read position belong to THIS
             #  engine call: left over from an earlier one, a plain fair slice would be logged as a priority pause)
             act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
@@ -7864,7 +7910,7 @@ class Service:
                             break
                     if slice_s > 0 and not pausing and not emb and not self.stopping and len(produced) < max_new \
                             and self.fifo.waiting() and time.monotonic() - t0 >= slice_s \
-                            and self.fifo.claim_yield(slice_s):     # (one runner a waiter, not every runner)
+                            and self.fifo.claim_yield(slice_s, level=prio):   # (one runner a waiter, of its own level)
                         claimed = True
                         if getattr(self.engine, "can_pause", False):
                             # PAUSE: the engine keeps the state with what it wrote; the tokens it still writes
@@ -13952,6 +13998,7 @@ def main() -> int:
     if svc.priority_default is not None:
         print(f"[saguaro] request priority when a request names none: {prio_name(svc.priority_default)}",
               flush=True)
+    svc.fair_slice_s = fair_slice_setting(cfg)
     rank_ceiling = rank_ceiling_setting(cfg)            # (P5 item 4, SCHED-4: "rank_ceiling" - the principal's
     if rank_ceiling is not None:                        #  ceiling a request's rank is capped at; None = the 5)
         svc.rank_ceiling = rank_ceiling
