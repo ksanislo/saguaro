@@ -13,6 +13,11 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.5 (not released)
 
+- **One priority scale, 0 to 9.** `"priority"`, `"rank"` and their headers are the same number; `"low"`, `"normal"` and
+  `"high"` are 0, 5 and 9. When every place is taken, a waiting request with a higher number gets one at once: the
+  lowest running answer is paused and goes on from the same token afterwards. Before, only `"high"` paused others.
+- **Equal requests take turns.** With more requests than places, one that has waited 60 seconds gets the place of the
+  one running longest (`"fair_slice_s"`, 0 = off), where the engine keeps paused chats in memory.
 - **Windows: the shared engine builds with Microsoft's compiler, and a chat no longer ends before its first word.** One helper
   could not be compiled there (#75), and the engine read its input as text, so a chat's bytes could end it (#77). Thanks to
   Maro-Valenday, who found both causes.
@@ -111,11 +116,6 @@ Pascal cards - these off by default, the fixes on:
 
 What changes for whom:
 
-- **One priority scale, 0 to 9.** `"priority"`, `"rank"` and their headers are the same number; `"low"`, `"normal"` and
-  `"high"` are 0, 5 and 9. When every place is taken, a waiting request with a higher number gets one at once: the
-  lowest running answer is paused and goes on from the same token afterwards. Before, only `"high"` paused others.
-- **Equal requests take turns.** With more requests than places, one that has waited 60 seconds gets the place of the
-  one running longest (`"fair_slice_s"`, 0 = off), where the engine keeps paused chats in memory.
 - **Setup and the server start with Python 3.10 again** (Ubuntu 22.04's own): they needed a module that came with 3.11.
 - **Ling-3.2-air runs on the model host** on one or two NVIDIA cards under Linux; your config starts without a change.
   It drafts with its MTP layer on the host. On a Tesla P40 it writes at 35 to 37 tokens/s where 1.4.3 writes at 24 to
