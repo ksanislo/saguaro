@@ -16,6 +16,10 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 - **One engine with every model in it.** On Linux with NVIDIA or AMD cards each install now builds the same `saguaro-model`,
   with all supported model families in it. Until now it was built with some of them, depending on what was installed. An
   update rebuilds it. Which program serves a model by default has not changed with this.
+- **Qwen on one card answers several chats faster without any setting** ([#32](https://github.com/ksanislo/saguaro/issues/32)). `SAGUARO_BATCH_SELF_COMMIT=1` and
+  `SAGUARO_PIPED_MTP_MAX=4` are now what one card does by itself: 3 to 17 % faster with 4 or more chats answering at once
+  (RX 9070 XT, Tesla P40), prose 4 to 15 %, the same with 1 or 2. The quality check passed on both cards. A value you set yourself
+  still wins, and models split over several cards keep what they had.
 
 ### Saguaro 1.4.4 (2026-12-30)
 

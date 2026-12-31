@@ -32,6 +32,7 @@ engines/qfn/include/saguaro_qfn/core/pin_budget.hpp	SAGUARO_TEST_PIN_BUDGET_MIB
 engines/qfn/include/saguaro_qfn/core/pin_budget.hpp	SAGUARO_TEST_PIN_LEFT_KIB
 engines/qfn/include/saguaro_qfn/core/pinned_ring.hpp	SAGUARO_TEST_PAGEABLE
 engines/qfn/include/saguaro_qfn/core/route_window.hpp	SAGUARO_ROUTE_WIN
+engines/qfn/include/saguaro_qfn/core/self_commit_default.hpp	SAGUARO_BATCH_SELF_COMMIT
 engines/qfn/include/saguaro_qfn/core/slot_give_guard.hpp	SAGUARO_DEBUG_SLOT_GUARD
 engines/qfn/include/saguaro_qfn/core/sm120_series.hpp	SAGUARO_SM120_PERF
 engines/qfn/include/saguaro_qfn/core/sm75_series.hpp	SAGUARO_SM75_PERF
@@ -777,12 +778,12 @@ engines/qfn/tools/_paths.py	SAGUARO_INSTALL_DIR
 engines/qfn/tools/vision/strata_vision.cpp	SAGUARO_READ_AHEAD
 engines/qfn/tools/vision/strata_vision.cpp	SAGUARO_VISION_ARCH_CHECK
 models/fake/saguaro_fake.py	SAGUARO_FAKE_ADMIT_WHY
+models/qfn/piped_mtp_default.hpp	SAGUARO_PIPED_MTP_MAX
 models/qfn/qfn_batch_stall.cpp	SAGUARO_ADAPT_EVICT_SYNC
 models/qfn/qfn_batch_stall.cpp	SAGUARO_ADAPT_LAG
 models/qfn/qfn_batch_stall.cpp	SAGUARO_ADAPT_NOWAIT
 models/qfn/qfn_batch_stall.cpp	SAGUARO_ADAPT_OVERLAP
 models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_DRAFTS
-models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_MAX
 models/qfn/qfn_draft.cpp	SAGUARO_QFN_STEP_TRACE
 models/qfn/qfn_draft.cpp	SAGUARO_SPLIT_MTP_BATCH
 models/qfn/qfn_engine.cpp	SAGUARO_ADAPT_CALLBACK_WARMUP
@@ -790,6 +791,7 @@ models/qfn/qfn_engine.cpp	SAGUARO_ARENA_MMAP
 models/qfn/qfn_engine.cpp	SAGUARO_ARENA_RELEASE
 models/qfn/qfn_engine.cpp	SAGUARO_AUX_CPUS
 models/qfn/qfn_engine.cpp	SAGUARO_BATCH_MTP
+models/qfn/qfn_engine.cpp	SAGUARO_BATCH_SELF_COMMIT
 models/qfn/qfn_engine.cpp	SAGUARO_BATCH_SLOT_RECLAIM
 models/qfn/qfn_engine.cpp	SAGUARO_COLD_OVERLAP
 models/qfn/qfn_engine.cpp	SAGUARO_DEC_BATCH
@@ -943,6 +945,8 @@ models/qfn/qfn_tier.cpp	SAGUARO_HIP_ADAPT_KERNEL_COPY
 models/qfn/qfn_turbo.cpp	SAGUARO_RAM_ADAPT
 models/qfn/qfn_turbo_registry.cpp	SAGUARO_ROUTE_PRIOR
 models/qfn/qfn_turbo_registry.cpp	SAGUARO_ROUTE_RESIDENT
+models/qfn/tests/qfn_spec_test.cpp	SAGUARO_BATCH_SELF_COMMIT
+models/qfn/tests/qfn_spec_test.cpp	SAGUARO_PIPED_MTP_MAX
 runtime/mem/include/saguaro/mem/gpu_queues.hpp	SAGUARO_HIP_QUEUE_PRIME
 runtime/mem/src/device_arena_backend.cpp	SAGUARO_HIP_VMM
 saguaro.py	SAGUARO_ALLOW

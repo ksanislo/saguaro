@@ -5,6 +5,7 @@
 
 #include "qfn_engine.hpp"
 #include "qfn_split.hpp"
+#include "piped_mtp_default.hpp"   // selfcommit-default-145 step 2: SAGUARO_PIPED_MTP_MAX default helper
 
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "platform/mac/mac_memory.hpp"
@@ -4153,10 +4154,7 @@ int QfnEngine::load_sessions() {
         const char* v = std::getenv("SAGUARO_PIPED_MTP");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    const int piped_mtp_max = [] {
-        const char* v = std::getenv("SAGUARO_PIPED_MTP_MAX");
-        return v != nullptr && v[0] != '\0' ? std::atoi(v) : 2;
-    }();
+    const int piped_mtp_max = strata::qfn::piped_mtp_max_default(stages.size() <= 1, 0);   // (0: the site's today's pass-through atoi)
     const char* batch_mtp_env = std::getenv("SAGUARO_BATCH_MTP");
     bool& batch_mtp = state_.batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
     // SAGUARO_PIPED_MTP=1: the pipelined slot groups run --batch-mtp's drafts (it implies --batch-mtp on a layer split)
@@ -4610,11 +4608,25 @@ int QfnEngine::load_sessions() {
         std::fprintf(stderr, "saguaro generate: SAGUARO_RANK_SHARE: the decode windows' draft depth follows the rank "
                              "weight (w(r) = 2^((r-5)/2)) while answers share the card; a slot never sits out past "
                              "8 steps\n");
-    if (batch_mtp && o.batch > 0)
+    if (batch_mtp && o.batch > 0) {
+        // selfcommit-default-145 (N1): name the two settings' values ACTUALLY in force - a hand value wins, and then
+        // it is not a default (the line's own "at most %d decode" already prints the MTP_MAX value in force).
+        std::string defaults_note;
+        if (stages.size() <= 1) {
+            const char* sc = std::getenv("SAGUARO_BATCH_SELF_COMMIT");
+            const char* mm = std::getenv("SAGUARO_PIPED_MTP_MAX");
+            const bool sc_hand = sc != nullptr && sc[0] != '\0';
+            const bool mm_hand = mm != nullptr && mm[0] != '\0';
+            if (!sc_hand && !mm_hand) defaults_note = " (defaults: selfcommit on, MTP_MAX 4)";
+            else if (!sc_hand) defaults_note = " (default: selfcommit on; SAGUARO_PIPED_MTP_MAX set by hand)";
+            else if (!mm_hand) defaults_note = std::string(" (default: MTP_MAX 4; selfcommit ") + (sc[0] == '0' ? "off" : "on") + " by hand)";
+            else defaults_note = std::string(" (selfcommit ") + (sc[0] == '0' ? "off" : "on") + ", SAGUARO_PIPED_MTP_MAX by hand)";
+        }
         std::fprintf(stderr, "saguaro generate: --batch-mtp: %d group%s of %d slots: up to %d drafts for a conversation alone, %d each "
                              "beside others (SAGUARO_PIPED_MTP_DRAFTS) while at most %d decode (SAGUARO_PIPED_MTP_MAX), windows of "
-                             "up to %d rows\n", n_groups, n_groups == 1 ? "" : "s", o.batch / n_groups, plan_limits.mtp_alone,
-                     pm_drafts, piped_mtp_max, pm_group_rows);
+                             "up to %d rows%s\n", n_groups, n_groups == 1 ? "" : "s", o.batch / n_groups, plan_limits.mtp_alone,
+                     pm_drafts, piped_mtp_max, pm_group_rows, defaults_note.c_str());
+    }
     if (fast_lane_max > 0)
         std::fprintf(stderr, "saguaro generate: SAGUARO_FAST_LANE: a read of at most %lld tokens goes through "
                              "its group's windows, %d rows a window (SAGUARO_FAST_LANE_MAX)\n", (long long) fast_lane_max,

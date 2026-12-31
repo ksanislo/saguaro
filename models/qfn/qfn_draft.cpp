@@ -4,10 +4,9 @@
 #include "qfn_faults.hpp"
 #include "qfn_lookup.hpp"
 #include "qfn_step.hpp"
-
 #include "qfn_engine.hpp"
 #include "qfn_state.hpp"
-
+#include "piped_mtp_default.hpp"   // selfcommit-default-145 step 2: SAGUARO_PIPED_MTP_MAX default helper
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn//core/mtp.hpp"
 #include "saguaro_qfn/core/native_head.hpp"
@@ -183,8 +182,7 @@ bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
     m->alone = std::min(o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec, narrow) - 1;
     const char* d = std::getenv("SAGUARO_PIPED_MTP_DRAFTS");
     m->beside = std::clamp(d != nullptr && d[0] != '\0' ? std::atoi(d) : last > 0 ? o.spec - 1 : 1, 1, std::max(o.spec - 1, 1));
-    const char* x = std::getenv("SAGUARO_PIPED_MTP_MAX");
-    m->most = x != nullptr && x[0] != '\0' ? std::max(1, std::atoi(x)) : 2;
+    m->most = strata::qfn::piped_mtp_max_default(last <= 1, 1);   // (1: the site's today's clamp, std::max(1, atoi))
     m->batched = strata::program::draft_kv::split_env_on(std::getenv("SAGUARO_SPLIT_MTP_BATCH"));
 
     const OnDevice on(m->owner.device());

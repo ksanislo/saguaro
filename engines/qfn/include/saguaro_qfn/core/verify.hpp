@@ -27,6 +27,7 @@
 
 #include "saguaro_qfn/core/expert_source.hpp"
 #include "saguaro_qfn/core/layer.hpp"
+#include "saguaro_qfn/core/self_commit_default.hpp"   // selfcommit-default-145: the SAGUARO_BATCH_SELF_COMMIT decision
 #include "saguaro_qfn/core/session.hpp"
 #include "saguaro_qfn/kernels/loop_adapter.hpp"
 #include "saguaro_qfn/kernels/sampler.hpp"
@@ -748,6 +749,11 @@ private:
     unsigned* qcnt_ = nullptr;             ///< S26 SAGUARO_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
+    /// selfcommit-default-145: SAGUARO_BATCH_SELF_COMMIT's decision for this stage (the layout, D-069): a hand value
+    /// wins; unset = on on one card, off on a layer split (self_commit_default.hpp; g_ null before init: off).
+    bool self_commit_on() const {
+        return strata::core::self_commit_default_on(lb_, le_, g_ != nullptr ? g_->n_layers : 0);
+    }
     int handoff_rows_ = 0;               ///< set_handoff_rows (0: kVerifyMaxT)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
