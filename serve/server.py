@@ -10358,6 +10358,12 @@ def parse_cors_origins(value) -> list[str]:
     return [o.strip().rstrip("/") for o in value]
 
 
+def row_started(stat) -> bool:
+    """The contract's "started" of a request: a prompt token read or an answer token written.  False = another host may
+    still take it."""
+    return bool(stat.read_pos > 0 or stat.first_token is not None)
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -10469,6 +10475,68 @@ def make_handler(svc: Service):
             return bool(cid) and any(getattr(s, "cid", None) == cid and
                                      (s.had_to_wait or s.paused_for_priority)
                                      for s in list(svc.running) + list(svc.waiting))
+
+        def _wait_beats(self, req):
+            """(wait-lines-145 steps 1-2, CHOLLA-API "Keep-alive while a streamed request waits or is paused"): the
+            keep-alive comment writer of ONE streamed request - the three SSE APIs (chat completions, messages,
+            responses); the Ollama streams have no comments and keep none of this.  While the request waits for the
+            engine - queued in the FIFO for its turn, or a place given up and none held (a higher priority's cut,
+            a fair slice: `had_to_wait` with `at_engine` False) or paused for one - a quiet beat (the stream's
+            None item) is the waiting line, at most every `queue_ping_seconds()` (2 s as ever):
+            ": saguaro waiting started=false" while no prompt token is read yet - another machine may take the
+            request - or ": saguaro waiting started=true" from the first prompt token read or the first answer
+            token written (the request-facts-145 rule: read_pos > 0 or first_token), then "; " and words for
+            people.  When it starts or goes on, ": saguaro running" rides the next beat once - a wait the client
+            never saw (a turn granted before the first beat) says neither line.  The waiting line IS the beat's
+            keep-alive while it waits; a request that never waits keeps the plain ": keep-alive" comment on every
+            beat, byte for byte as before.  Returns (quiet, real): quiet() the comment of a None item, real()
+            what a real item's beat adds before it."""
+            last = [0.0]        # the last waiting line's time; 0.0: the first goes at the wait's first beat
+            seen = [False]      # the client has seen a wait of this request: a running line ends it, once
+
+            def row():
+                """The request's own live row, by its cid - the Monitor's two sets are every live turn.  The cid
+                is read per beat, not at build time: the chat stream's generator stamps it on the request when
+                it first runs, which is after this writer is built."""
+                cid = (req or {}).get("_cid")
+                if not cid:
+                    return None
+                for s in list(svc.running) + list(svc.waiting):
+                    if getattr(s, "cid", None) == cid:
+                        return s
+                return None
+
+            def waits(s):
+                """Is it waiting for the engine NOW: in the FIFO for its turn, a place given up and none held, or
+                paused for a higher priority?  (A prompt read running is not a wait; neither is a tool round's
+                heartbeat - the request holds its engine place through both.)"""
+                return bool(s is not None and (s.paused_for_priority or s in svc.waiting
+                                               or (s.had_to_wait and not s.at_engine)))
+
+            def quiet():
+                s = row()
+                if waits(s):
+                    seen[0] = True
+                    now = time.monotonic()
+                    if now - last[0] >= queue_ping_seconds():
+                        last[0] = now
+                        words = ("; paused for a higher-priority request" if s.paused_for_priority
+                                 else "; waiting for the engine")
+                        started = row_started(s)    # (step 3: the one place, request-facts-145's rule)
+                        self.wfile.write((f": saguaro waiting started={'true' if started else 'false'}"
+                                          f"{words}\n\n").encode())
+                    return                                      # (the waiting line is this beat's keep-alive)
+                if seen[0]:
+                    seen[0] = False
+                    self.wfile.write(b": saguaro running\n\n")  # (step 2: it started or went on - once)
+                self.wfile.write(b": keep-alive\n\n")
+
+            def real():
+                if seen[0] and not waits(row()):
+                    seen[0] = False
+                    self.wfile.write(b": saguaro running\n\n")
+
+            return quiet, real
 
         def _collect_wait(self, make, name: str, cancel, paused, waited, code_of=lambda out: 200):
             """A non-streaming answer collected on a side thread. R122 (Ken's decision on the trigger): a client
@@ -12216,10 +12284,12 @@ def make_handler(svc: Service):
                                               code_of=lambda out: 500 if out["status"] == "failed" else 200)
                 first = next(events)
                 self._sse()
+                beat, going = self._wait_beats(sampling)       # (wait-lines-145: the waiting line while it waits)
                 for item in itertools.chain([first], events):
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        beat()
                     else:
+                        going()
                         name, data = item
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
                                          json.dumps(data, ensure_ascii=False).encode() + b"\n\n")
@@ -12336,10 +12406,12 @@ def make_handler(svc: Service):
                                         "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
             self._sse()
             try:
+                beat, going = self._wait_beats(req)            # (wait-lines-145: the waiting line while it waits)
                 for c in wait_events(chunks, empty_chat_chunk, lambda: self._cid_waited(req)):
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        beat()                                # an SSE comment: clients ignore it
                     else:
+                        going()
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -12441,11 +12513,13 @@ def make_handler(svc: Service):
                                           lambda: self._cid_paused(req), waited=lambda: self._cid_waited(req))
             self._sse()
             try:
+                beat, going = self._wait_beats(req)            # (wait-lines-145: the waiting line while it waits)
                 for item in wait_events(events, lambda: ("ping", {"type": "ping"}),
                                         lambda: self._cid_waited(req)):
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        beat()
                     else:
+                        going()
                         name, e = item
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
                                          json.dumps(e, ensure_ascii=False).encode() + b"\n\n")

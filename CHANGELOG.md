@@ -77,6 +77,10 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   lists every installed model in the same shape - the exact name a request must send, its aliases, context and
   slots, what it can do, its size on disk and its measured figures - steady while the model loads, switches or is
   idle-unloaded. Saguaro never chooses a model on its own: the choice stays with the caller.
+- **A stream that waits says whether it has started**: while a streamed request waits for the engine, its
+  keep-alive comment becomes `: saguaro waiting started=false` until the first prompt token is read - another
+  machine may take the request - or `started=true` once a token is read or written, and `: saguaro running` rides
+  once when it starts or goes on; a client that ignores SSE comments sees nothing change.
 
 ### Saguaro 1.4.4 (2026-12-30)
 
