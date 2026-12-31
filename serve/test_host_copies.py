@@ -87,6 +87,15 @@ class ConfigsTest(unittest.TestCase):
     def test_one_engine_is_as_before(self):
         self.assertNotIn("--copies", model_host.host_args({"exe": "x", "pack": "p"}))
 
+    def test_the_mmproj_is_the_copies_own(self):
+        # (inkling-copies-145 step 1: the family's picture module reads the geometry from the engine's mmproj
+        # (serve/families/ik2_vision.py's prepare_pictures) - HostCopies carries the config's own, as the one
+        # engine does (serve/model_host.py:330), and every copy's config names it (its tower loads from it))
+        e = hc.HostCopies({"copies": [[0], [1]], "parallel": 1, "mmproj": "/m/mmproj.gguf"}, make=NoEngine)
+        self.assertEqual(e.mmproj, "/m/mmproj.gguf")
+        self.assertEqual([c.cfg["mmproj"] for c in e.copies], ["/m/mmproj.gguf", "/m/mmproj.gguf"])
+        self.assertEqual(hc.HostCopies({"copies": [[0]], "parallel": 1}, make=NoEngine).mmproj, "")
+
 
 class NoEngine:
     """An engine that only says what it is."""
