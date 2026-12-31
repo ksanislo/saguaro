@@ -42,6 +42,10 @@ int main(int argc, char** argv) {
     //  the program - they read the file, they never run it; --engines is for a person asking what this build carries)
     if (argc == 2 && std::string(argv[1]) == "--engines") {
         int bad = 0;
+        bad |= std::puts("saguaro-model: carries the Glimmer family") < 0;
+#if !defined(SAGUARO_GPU_METAL)
+        bad |= std::puts("saguaro-model: carries the NemoChonk family") < 0;
+#endif
 #if defined(SAGUARO_QFN_HOST_ENGINE)   // (it serves Qwen's configs)
         bad |= std::puts("saguaro-model: carries the QFN engine") < 0;
 #endif
