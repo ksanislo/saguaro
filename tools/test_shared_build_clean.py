@@ -143,6 +143,16 @@ class BuiltOnce(unittest.TestCase):
             SG.clean_build_done("maya-ds4", {}, "s", False)
             self.assertEqual(SG.engines_clean_step(both, True, False), {})
 
+    def test_the_shared_engine_stays_before_qwen_s_build_too(self):
+        # (mangonel, 12-31: Inkling's config built saguaro-model, then Qwen's build moved build/qfn aside and compiled
+        #  the same 550 files again, 25 minutes)
+        with tempfile.TemporaryDirectory(dir=_scratch()) as t, patch.object(SG, "BUILT_NOW", set()), \
+                patch.object(SG.BS, "write_stamp"), patch.object(SG, "exe_for_target", return_value=Path(t)):
+            both = ["saguaro-qfn", "saguaro-model"]
+            self.assertEqual(SG.engines_clean_step(both, False, True)["clean"][-1], "saguaro-model")   # (an old one goes)
+            SG.clean_build_done("saguaro-model", {}, "s", True)
+            self.assertEqual(SG.engines_clean_step(both, False, True), {})
+
 
 class CleanStep(unittest.TestCase):
     """cmake_steps runs the clean once, between the configure and the build - never again on the build's retry."""

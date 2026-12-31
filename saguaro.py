@@ -3430,8 +3430,8 @@ def engines_clean_step(targets: list, clean: bool, from_clean: bool) -> dict:
     """cmake_steps' clean for a clean rebuild; after build/qfn was moved aside the model host's outputs go too.  An
     engine this run has built already stays (BUILT_NOW): an update with DeepSeek and Qwen compiled saguaro-model from
     scratch twice, once for each."""
-    drop = [t for t in targets if (str(BUILD), t) not in BUILT_NOW] if clean else [t for t in targets if t == MODEL_HOST_TARGET and from_clean
-                                  and len(targets) > 1 and exe_for_target(t).exists()]
+    drop = [t for t in targets if (str(BUILD), t) not in BUILT_NOW and
+            (clean or (t == MODEL_HOST_TARGET and from_clean and len(targets) > 1 and exe_for_target(t).exists()))]
     return {"clean": target_clean_step(BUILD, *drop)} if drop else {}
 
 
