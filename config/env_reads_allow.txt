@@ -1002,6 +1002,8 @@ serve/server.py	SAGUARO_ALLOW
 serve/server.py	SAGUARO_API_KEY
 serve/server.py	SAGUARO_CACHE_CLEAR_API
 serve/server.py	SAGUARO_CANCEL_STOP
+serve/server.py	SAGUARO_CARD_WAIT_S
+serve/server.py	SAGUARO_CARD_WAIT_STEP_S
 serve/server.py	SAGUARO_DEBUG
 serve/server.py	SAGUARO_DRAIN_S
 serve/server.py	SAGUARO_DS4_RESTORE_TURNS

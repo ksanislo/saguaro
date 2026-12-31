@@ -343,6 +343,13 @@ CARD_IN_USE = "card in use by another program"
 # memory before any load (MEM-9).  A plan is a manifest read, so seconds bound it; a start that cannot get the
 # answer in that time measures nothing and starts as today.
 PLAN_NEED_QUERY_S = 30.0
+# PLAN start-waits-for-cards-145 (mangonel 12-30): a load whose plan fits the cards' TOTAL memory but not what is
+# free now, while another process still holds memory on them (the server before, giving its cards back), WAITS and
+# looks again - every CARD_WAIT_STEP_S, up to CARD_WAIT_S - saying once who holds how much; the load goes on when
+# the memory frees.  A plan that would not fit empty cards is not waited for (the start's own line speaks, as
+# today).  `0` lifts the bound: the wait then ends only on the client's own deadline, as before this card.
+CARD_WAIT_S = max(0.0, float(os.environ.get("SAGUARO_CARD_WAIT_S", "120") or 0))
+CARD_WAIT_STEP_S = max(0.05, float(os.environ.get("SAGUARO_CARD_WAIT_STEP_S", "2") or 2))
 
 
 def _plan_json(text: str):
@@ -377,6 +384,215 @@ def _plan_mib(value):
         return int(int(value) >> 20)
     except (TypeError, ValueError):
         return None
+
+
+# ---- the card check's parts (PLAN start-waits-for-cards-145): the ONE check, out of the Service --------------
+#
+# Every load path asks the same question - the plan's per-card must-stay need against each card's free memory
+# (MEM-9 / D-038) - and the parts below are the one implementation of it: Service's methods are delegators, and a
+# start's card wait (wait_cards_room) reads the same readings through the same comparison.  Written down here
+# because two call sites share them, not because the check is anyone else's to rewrite.
+
+def cards_free_mib(now, own_pids=()):
+    """{card index: (free MiB, total MiB)} from a telemetry reading - the Monitor's map of a GPU's source - with
+    `own_pids` (this server's own engine's pids) counted as free (it gives the memory back): an idle unload's engine
+    is gone but the driver may still list its memory, and that is ours, not foreign.  (Only the engine's: a resident
+    picture encoder holds its VRAM for good, and counting it would hide a card that really is short.)  None when the
+    reading cannot say (no card readings, no GPU, a Mac's unified memory): today's start measures nothing."""
+    cards = now.get("vram") if isinstance(now, dict) else None
+    if not isinstance(cards, list) or not cards:
+        return None
+    ours = set(own_pids or ())
+    out = {}
+    for c in cards:
+        if not isinstance(c, dict):
+            return None
+        used, total, index = c.get("used"), c.get("total"), c.get("index")
+        if not isinstance(used, (int, float)) or not isinstance(total, (int, float)):
+            return None
+        if not isinstance(index, int) or isinstance(index, bool):
+            return None
+        procs = c.get("procs") if isinstance(c.get("procs"), dict) else {}
+        for pid in ours:
+            held = procs.get(pid)
+            if isinstance(held, int) and not isinstance(held, bool) and held > 0:
+                used -= held
+        out[index] = (int((total - used) // (1 << 20)), int(total // (1 << 20)))   # (a float reading: no >>)
+    return out or None
+
+
+def plan_card_index(dev_id, env):
+    """The card the telemetry reads for the plan's device `dev_id`: the engine's own numbering, mapped through
+    the CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES the spawn's environment carries (child_env: the config's
+    cards, in the order the engine stages them).  With no such variable the engine sees every card in the
+    driver's order, so its device is the card.  None when the environment names no such card."""
+    visible = []
+    for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+        v = (env or {}).get(key)
+        if v:
+            try:
+                visible = [int(x) for x in str(v).split(",") if str(x).strip() != ""]
+            except ValueError:
+                return None              # (a list this cannot read: no card to measure against)
+            break
+    try:
+        d = int(dev_id)
+    except (TypeError, ValueError):
+        return None
+    if d < len(visible):
+        return visible[d]
+    return d if not visible else None
+
+
+def card_room_short(cards, free, env, index_of):
+    """The card check's core: every card's free memory against the load's must-stay need on it, card by card.
+    The worst shortfall - the (index, free MiB, must MiB) with the least room - or None when nothing is short,
+    when a card can never hold its must (the must over the card's own capacity: the start's own line speaks,
+    D-041 - over-allocation is reported, never refused, and waiting cannot help), or when the reading cannot say
+    (a card the telemetry does not read: nothing to measure against)."""
+    short = []
+    for c in cards:
+        idx = index_of(c["id"], env)
+        reading = free.get(idx)
+        if reading is None:
+            return None                  # (a card the telemetry does not read: nothing to measure against)
+        card_free, card_total = reading
+        if (c["cap_mib"] is not None and c["must_mib"] > c["cap_mib"]) or c["must_mib"] > card_total:
+            continue                     # (this card can never hold it: the start's own line speaks)
+        if card_free < c["must_mib"]:
+            short.append((idx, card_free, c["must_mib"]))
+    if not short:
+        return None
+    return min(short, key=lambda x: x[2] - x[1])
+
+
+def card_holder_words(now, idx, own_pids=()):
+    """', held by pid N (M MiB)' - the largest process `own_pids` does not name holding memory on card `idx`, out
+    of the reading's per-card procs ("" when the reading cannot say: an AMD card's processes are not listed).  The
+    start's card wait says it once; the refusal's words carry it (PLAN start-waits-for-cards-145)."""
+    best = None
+    for c in (now.get("vram") if isinstance(now, dict) else None) or []:
+        if not isinstance(c, dict) or c.get("index") != idx:
+            continue
+        procs = c.get("procs") if isinstance(c.get("procs"), dict) else {}
+        for pid, held in procs.items():
+            if pid in own_pids or not isinstance(held, (int, float)) or isinstance(held, bool) or held <= 0:
+                continue
+            if best is None or held > best[1]:
+                best = (pid, held)
+    if best is None:
+        return ""
+    return f", held by pid {best[0]} ({int(best[1]) >> 20} MiB)"
+
+
+def ask_plan_cards(cmd, env=None, cwd=None):
+    """The engine's plan answer as the per-card must-stay need, or None: no plan mode, it could not run, or its
+    answer carries no per-card must (a planner from before `must_bytes`: no wait).  The one question both the
+    server's card check (Service._ask_plan_cards) and a start's card wait (wait_cards_room) ask."""
+    kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+    try:
+        # stdin is not the server's: the plan is a one-shot question, and a program that reads its stdin (the
+        # test fakes that answer every flag by serving) would sit on it until the timeout
+        r = subprocess.run(cmd, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=PLAN_NEED_QUERY_S, **kw)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None                      # (no plan mode, or it could not run: today's start)
+    if r.returncode != 0:
+        return None
+    plan = _plan_json(r.stdout or "")
+    if plan is None:
+        return None
+    devices = plan.get("devices")
+    if not isinstance(devices, list) or not devices:
+        return None
+    out = []
+    for d in devices:
+        if not isinstance(d, dict):
+            return None
+        must = _plan_mib(d.get("must_bytes"))
+        if must is None:
+            return None                  # (an engine whose planner has no must_bytes: no wait)
+        out.append({"id": d.get("id"), "must_mib": must, "cap_mib": _plan_mib(d.get("have_bytes")) or None})
+        # (a card so full that the planner could not open it reads 0: its size is the telemetry's to say)
+    return out or None
+
+
+def start_plan_query(kind: str, cfg: dict, config_path):
+    """The plan question THIS start's engine would answer - (cmd, env, cwd), or None when there is no plan to ask
+    (a mock, a config the command names nothing for the plan to read).  The one question the start's card wait
+    (wait_cards_room) asks and the reload's card check asks (Service._ask_plan_cards), in the shape each engine is
+    spawned with: the model host plans from its own command line (host_args is the whole question - it has no
+    --settings-file), the QFN (batch) engine reads the run config's "settings" block (--settings-file <config>),
+    and a line engine reads whatever config its args carry.  None is today's start: nothing to measure against."""
+    if not cfg or kind == "mock":
+        return None
+    if kind == "host":
+        return model_host.host_args(cfg) + ["--plan", "--json"], child_env(cfg), None
+    if kind == "batch":
+        from serve import qfn_engine as QE            # (serve/qfn_engine.py: the QFN driver's own child_env)
+        if not config_path:
+            return None
+        exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+        return [str(exe), "--plan", "--settings-file", str(config_path), "--json"], QE.child_env(cfg), cfg.get("cwd")
+    if kind == "line":
+        args = [str(x) for x in (cfg.get("args") or [])]
+        settings = None
+        for i, x in enumerate(args[:-1]):
+            if x == "--settings-file":
+                settings = args[i + 1]
+                break
+        if settings is None:
+            return None                  # (the engine's --plan needs a config: exit 2 without it - today's start)
+        return [str(cfg["exe"]), "--plan", "--settings-file", str(settings), "--json"], child_env(cfg), cfg.get("cwd")
+    return None
+
+
+def wait_cards_room(kind: str, cfg: dict, config_path, telemetry=None) -> None:
+    """PLAN start-waits-for-cards-145 (mangonel 12-30): the start's card wait - the ONE card check (card_room_short,
+    what every load path asks, via ask_plan_cards for the question) with a wait around it, for the load that happens
+    before any engine exists: a first start, a model switch's start (the engine before must have left the cards
+    before this one plans), a reload's start.  The server that ran before this one may still be giving its cards'
+    memory back when this one plans: the plan fits the cards' TOTAL and not what is free now, and a foreign process
+    holds the memory - so wait and look again (every CARD_WAIT_STEP_S, up to CARD_WAIT_S), saying ONCE who holds how
+    much, and go on when the memory frees.  A plan that would not fit empty cards is NOT waited for (the engine's
+    own line speaks, as today); without a plan question or a card reading there is nothing to measure against
+    (today's start).  When the time runs out the card is still held: CardInUse, the holder named - the load fails
+    with the holder in its words, and from a request's load the next start may try again after START_RETRY_S (F2),
+    never a dead end.  `telemetry`: the card readings (a test's stand-in; a Telemetry of the config's cards when
+    None - start=False, read on each look)."""
+    asked = start_plan_query(kind, cfg, config_path)
+    if not asked:
+        return
+    cmd, env, cwd = asked
+    cards = ask_plan_cards(cmd, env=env, cwd=cwd)
+    if not cards:
+        return                              # (no plan to measure against: today's start)
+    if telemetry is None:
+        from serve.telemetry import Telemetry
+        cards_cfg = gpu_list(cfg)
+        telemetry = Telemetry(start=False, gpu_index=(cards_cfg or [0])[0], gpu_indices=cards_cfg,
+                              amd=cfg.get("backend") == "hip", intel=cfg.get("backend") == "intel")
+    t0 = time.monotonic()
+    said = False
+    while True:
+        now = telemetry.sample()
+        free = cards_free_mib(now)
+        if not free:
+            return                          # (the reading cannot say: today's start)
+        short = card_room_short(cards, free, env, plan_card_index)
+        if short is None:
+            return                          # (room for the load, or a card that can never hold it: go on)
+        idx, card_free, must = short
+        if not said:
+            said = True
+            bound = f", at most {CARD_WAIT_S:g} s" if CARD_WAIT_S else ""
+            print(f"[saguaro] the cards are still being emptied: card {idx} has {card_free} MiB free and this load "
+                  f"needs {must} MiB of it{card_holder_words(now, idx)} - the load waits for the memory to come "
+                  f"back, looking every {CARD_WAIT_STEP_S:g} s{bound}", flush=True)
+        if CARD_WAIT_S and time.monotonic() - t0 >= CARD_WAIT_S:
+            raise CardInUse(f"card {idx} has {card_free} MiB free and the load needs {must} MiB of it"
+                            f"{card_holder_words(now, idx)}: {CARD_IN_USE}")
+        time.sleep(CARD_WAIT_STEP_S)
 
 
 def text_file_limit(context: int) -> int:
@@ -5313,62 +5529,20 @@ class Service:
     def _ask_plan_cards(self, spawn):
         """The engine's plan answer as the per-card must-stay need, or None: no plan mode, no settings file, it
         could not run, or its answer carries no per-card must (a planner from before `must_bytes`: no wait).  The
-        engine's own environment and folder, as its start gets them - the cards in it are the config's cards."""
+        engine's own environment and folder, as its start gets them - the cards in it are the config's cards.  The
+        question itself is ask_plan_cards' - the one the start's card wait asks too (PLAN start-waits-for-cards)."""
         exe, cwd, _log = spawn[0], spawn[2], None
         env = spawn[4] if len(spawn) > 4 else None
         ask = getattr(self.engine, "plan_question", None)   # (the model host plans from its own command line)
         cfg = None if ask else self._settings_file_of(spawn)
         if not ask and not cfg:
             return None                      # (the engine's --plan needs the config: exit 2 without it)
-        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
-        try:
-            # stdin is not the server's: the plan is a one-shot question, and a program that reads its stdin (the
-            # test fakes that answer every flag by serving) would sit on it until the timeout
-            r = subprocess.run(ask or [str(exe), "--plan", "--settings-file", str(cfg), "--json"], cwd=cwd or None,
-                               env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               timeout=PLAN_NEED_QUERY_S, **kw)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return None                      # (no plan mode, or it could not run: today's start)
-        if r.returncode != 0:
-            return None
-        plan = _plan_json(r.stdout or "")
-        if plan is None:
-            return None
-        devices = plan.get("devices")
-        if not isinstance(devices, list) or not devices:
-            return None
-        out = []
-        for d in devices:
-            if not isinstance(d, dict):
-                return None
-            must = _plan_mib(d.get("must_bytes"))
-            if must is None:
-                return None                  # (an engine whose planner has no must_bytes: no wait)
-            out.append({"id": d.get("id"), "must_mib": must, "cap_mib": _plan_mib(d.get("have_bytes")) or None})
-            # (a card so full that the planner could not open it reads 0: its size is the telemetry's to say)
-        return out or None
+        return ask_plan_cards(ask or [str(exe), "--plan", "--settings-file", str(cfg), "--json"], env=env, cwd=cwd)
 
     def _plan_card_index(self, dev_id, env):
-        """The card the telemetry reads for the plan's device `dev_id`: the engine's own numbering, mapped through
-        the CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES the spawn's environment carries (child_env: the config's
-        cards, in the order the engine stages them).  With no such variable the engine sees every card in the
-        driver's order, so its device is the card.  None when the environment names no such card."""
-        visible = []
-        for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
-            v = (env or {}).get(key)
-            if v:
-                try:
-                    visible = [int(x) for x in str(v).split(",") if str(x).strip() != ""]
-                except ValueError:
-                    return None              # (a list this cannot read: no card to measure against)
-                break
-        try:
-            d = int(dev_id)
-        except (TypeError, ValueError):
-            return None
-        if d < len(visible):
-            return visible[d]
-        return d if not visible else None
+        """The card the telemetry reads for the plan's device (the module function's words): the engine's own
+        numbering, mapped through the spawn environment's CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES."""
+        return plan_card_index(dev_id, env)
 
     def _own_gpu_pids(self) -> set:
         """The pids of this server's own GPU processes whose memory comes back: the model's engine WHILE its proc
@@ -5387,35 +5561,17 @@ class Service:
     def _cards_free_mib(self):
         """{card index: (free MiB, total MiB)} from the telemetry's own card readings - the Monitor's map of a GPU's
         source - with this server's own engine's bytes counted as free (it gives the memory back).  None when the
-        telemetry cannot say (no card readings, no GPU, a Mac's unified memory): today's start measures nothing."""
-        now = getattr(getattr(self, "telemetry", None), "now", None) or {}
-        cards = now.get("vram")
-        if not isinstance(cards, list) or not cards:
-            return None
-        ours = self._own_gpu_pids()
-        out = {}
-        for c in cards:
-            if not isinstance(c, dict):
-                return None
-            used, total, index = c.get("used"), c.get("total"), c.get("index")
-            if not isinstance(used, (int, float)) or not isinstance(total, (int, float)):
-                return None
-            if not isinstance(index, int) or isinstance(index, bool):
-                return None
-            procs = c.get("procs") if isinstance(c.get("procs"), dict) else {}
-            for pid in ours:
-                held = procs.get(pid)
-                if isinstance(held, int) and not isinstance(held, bool) and held > 0:
-                    used -= held
-            out[index] = (int((total - used) // (1 << 20)), int(total // (1 << 20)))   # (a float reading: no >>)
-        return out or None
+        telemetry cannot say (no card readings, no GPU, a Mac's unified memory): today's start measures nothing.
+        The reading itself is cards_free_mib's - the one the start's card wait reads too."""
+        return cards_free_mib(getattr(getattr(self, "telemetry", None), "now", None) or {}, self._own_gpu_pids())
 
     def _check_card_room(self):
         """MEM-9 (the unloaded clause) / D-038, before any load: every card's free memory against the load's
-        must-stay need on it, card by card.  Short - a foreign process holds the memory (the model is unloaded, so
-        what it holds is not ours): CardInUse.  No load is attempted while it holds (the game wins); the request
-        waits and the load starts by itself when the memory frees.  Without a plan need or a free-memory reading
-        there is nothing to measure against: today's start."""
+        must-stay need on it, card by card (card_room_short - the one check every load path asks).  Short - a
+        foreign process holds the memory (the model is unloaded, so what it holds is not ours): CardInUse, the
+        holder named (PLAN start-waits-for-cards-145).  No load is attempted while it holds (the game wins); the
+        request waits and the load starts by itself when the memory frees.  Without a plan need or a free-memory
+        reading there is nothing to measure against: today's start."""
         cards = self._plan_cards()
         if not cards:
             return
@@ -5424,21 +5580,13 @@ class Service:
             return
         spawn = getattr(self.engine, "spawn", None) or ()
         env = spawn[4] if len(spawn) > 4 else None      # (the engine's own environment: the config's cards in it)
-        short = []
-        for c in cards:
-            idx = self._plan_card_index(c["id"], env)
-            reading = free.get(idx)
-            if reading is None:
-                return                       # (a card the telemetry does not read: nothing to measure against)
-            card_free, card_total = reading
-            if (c["cap_mib"] is not None and c["must_mib"] > c["cap_mib"]) or c["must_mib"] > card_total:
-                continue                     # (this card can never hold it: the start's own line speaks)
-            if card_free < c["must_mib"]:
-                short.append((idx, card_free, c["must_mib"]))
-        if not short:
+        short = card_room_short(cards, free, env, plan_card_index)
+        if short is None:
             return
-        idx, card_free, must = min(short, key=lambda x: x[2] - x[1])
-        raise CardInUse(f"card {idx} has {card_free} MiB free and the load needs {must} MiB of it: {CARD_IN_USE}")
+        idx, card_free, must = short
+        now = getattr(getattr(self, "telemetry", None), "now", None) or {}
+        raise CardInUse(f"card {idx} has {card_free} MiB free and the load needs {must} MiB of it"
+                        f"{card_holder_words(now, idx, self._own_gpu_pids())}: {CARD_IN_USE}")
 
     def _ensure_engine(self, cancel, stat):
         """ensure_engine from a request's turn (Service._answer), with MEM-9 / D-038's wait: a start that finds the
@@ -5446,8 +5594,16 @@ class Service:
         a heartbeat every QUEUE_PING_S carrying the reason ("card in use by another program"), and the load starts
         by itself when the memory frees.  The client's own deadline (SCHED-11: X-Saguaro-Max-Wait / max_wait_s, the
         queue wait's deadline) ends the wait as wait_expired (ERR-10); without one there is none.  Every other
-        start failure keeps today's F2 shape (a clean 503 with the reason)."""
+        start failure keeps today's F2 shape (a clean 503 with the reason).
+
+        PLAN start-waits-for-cards-145 item 2: the wait is not without end either.  When the card is still held after
+        CARD_WAIT_S (the server's own bound, where the client set no earlier deadline), the failure is remembered -
+        F2, as a dead engine's - with the holder named, and the request ends as the clean 503 "trying again in about
+        START_RETRY_S s": the next request tries again once that has passed (by then the memory may have freed), so
+        a card a program holds for good is a retry, never a dead end.  CARD_WAIT_S = 0 lifts the bound (the wait then
+        ends only on the client's own deadline or cancel, as before this card)."""
         said = False
+        waited_from = None
         while True:
             try:
                 self.ensure_engine()
@@ -5460,6 +5616,12 @@ class Service:
                 deadline = getattr(cancel, "_strata_queue_deadline", None) if cancel is not None else None
                 if deadline is not None and time.monotonic() >= deadline:
                     raise WaitExpired("the inference queue wait deadline expired; retry later") from None
+                if waited_from is None:
+                    waited_from = time.monotonic()
+                if CARD_WAIT_S and time.monotonic() - waited_from >= CARD_WAIT_S:
+                    why = " ".join(str(e).split())       # (the holder's words _check_card_room named)
+                    self._start_failure = (time.monotonic(), why)   # (F2: the next request tries again after START_RETRY_S)
+                    raise EngineDied(f"the engine did not start ({why}); trying again in about {START_RETRY_S:.0f} s") from None
                 if not said:
                     said = True
                     stat.had_to_wait = True             # (R122's mark: it waits for the model - the non-streaming
@@ -13727,6 +13889,12 @@ def main() -> int:
                     from None                               #  the load with a bare "No module named ..."
             tok = ST.Tokenizer.from_dir(tpath)              # with the pack's own pre-tokenizer (GLM: glm4, #27)
         hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+        # PLAN start-waits-for-cards-145 (mangonel 12-30): the cards may still be being emptied by the program that
+        # ran before this start (the server before, a switch's): the ONE card check with a wait around it, before any
+        # engine is spawned - so a plan that fits the cards' total but not what is free now waits for the memory to
+        # come back instead of planning into a held card and failing for good.  A plan that would not fit empty cards
+        # is not waited for (the engine's own line speaks); no plan question or reading is today's start.
+        wait_cards_room(kind, cfg, a.config)
         vcfg = None                                         # (the normalized vision config the line branch's vision_plan produces; None for batch/mock)
         if kind == "line":
             vision = None
