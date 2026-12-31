@@ -5957,8 +5957,11 @@ class Service:
                     eta = prev - (now - since)
                     if eta > 0:
                         out["load"]["eta_s"] = round(eta, 1)
-        if err:
-            out["error"] = err                          # (the last failure, kept until the next good load clears it)
+        if err and state == "failed":
+            # (the contract: "error ... failed; ... gone after the next good load" - the last failure is said
+            #  only while the state IS failed; a load that starts after a failure (loading/switching) hides it
+            #  until that load ends, and the installed entries' error follows the same state.)
+            out["error"] = err
         if self._card_blocked and state != "ready":
             out["blocked"] = dict(self._card_blocked)   # (a foreign program holds the cards: any state but ready)
         with self.status_lock:

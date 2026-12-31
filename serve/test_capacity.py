@@ -341,6 +341,26 @@ class CapacityAnswer(unittest.TestCase):
         self.assertIn("exit code 137", out["error"]["message"])
         self.assertIsInstance(out["error"]["at"], float)
 
+    def test_error_only_while_the_state_is_failed(self):
+        """PLAN-capacity-facts-145 step 3: the contract - "error ... failed; ... gone after the next good load".
+        The last failure is said only while the state IS failed; a load that starts after it (loading, switching)
+        hides it until that load ends.  No GPU."""
+        svc = self.svc()
+        svc.engine.running = False
+        svc.unloaded = False                              # (the engine dead without an unload: failed)
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "failed")
+        self.assertIn("error", out)                       # (failed: the last failure is said)
+        svc.reload = {"state": "running", "from": CTX, "to": CTX // 2, "started": time.time()}
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "loading")
+        self.assertNotIn("error", out)                    # (a load now in flight: the failure is hidden)
+        svc.reload = None
+        svc.model_restart = {"to": "other.json", "model": "Other-Model-8B", "why": "switch", "started": time.time()}
+        out = check_capacity(svc.capacity())
+        self.assertEqual(out["state"], "switching")
+        self.assertNotIn("error", out)                    # (a switch in flight: still hidden)
+
     def test_unloaded_keeps_the_static_facts(self):
         svc = self.svc(multi=2)
         svc.engine.running = False                      # (the idle unload ends the engine, then says so)
