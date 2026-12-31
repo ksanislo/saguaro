@@ -36,6 +36,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `/health` read a snapshot the server refreshes in the background instead of building their bodies in the request - the
   same answers, but a poll stays fast while a long prompt is read or tokenized (`SAGUARO_FAST_STATUS=0`
   turns it off).
+- **A small answer limit leaves room for the answer.** A model that always thinks (NemoChonk, Glimmer) could spend all of a
+  small `max_tokens` (1,024 or less) on thinking and return nothing. The thinking now ends in time; larger limits stay as they were.
 
 ### Saguaro 1.4.4 (2026-12-30)
 
