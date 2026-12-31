@@ -1804,6 +1804,7 @@ void Store::go_back(Record& r) {
     } else if (!stands || !restore_checkpoint(r, err)) {
         restart(r);
     }
+    prune_tags(r, (int64_t) r.fed.size());   // chat-tags-145: a record that went back to an earlier point loses the tags past it
     r.dirty = true;
 }
 
@@ -1828,7 +1829,9 @@ void Store::restart(Record& r) {
 
 void Store::tag(Record& r, std::span<const uint64_t> tags, int64_t pos) {
     claim(r);
-    for (auto it = tags.rbegin(); it != tags.rend(); ++it) {   // (the last one sent ends up at the front)
+    // (reverse: each goes to the front, so the span lands at the front in its sent order - the first tag sent
+    //  is the most recent; one already there takes the new position and moves up)
+    for (auto it = tags.rbegin(); it != tags.rend(); ++it) {
         const uint64_t t = *it;
         auto at = std::find_if(r.tags.begin(), r.tags.end(), [t](const ChatTag& q) { return q.tag == t; });
         if (at == r.tags.end()) {

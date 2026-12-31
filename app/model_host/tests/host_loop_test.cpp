@@ -426,7 +426,7 @@ struct Rig {
     }
     void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0,
                 int lp_top = -1, int last_n = 0, float rep = 1.0f, float freq = 0.0f, float pres = 0.0f,
-                int64_t root_doc = -1, float top_p = 0.95f) {
+                int64_t root_doc = -1, float top_p = 0.95f, std::vector<uint64_t> tags = {}, int64_t hint = 0) {
         sched::Submit s;
         s.slot = slot;
         s.prompt = std::move(prompt);
@@ -441,6 +441,8 @@ struct Rig {
         s.params.penalty_freq = freq;
         s.params.penalty_present = pres;
         s.root_doc = root_doc;
+        s.tags = std::move(tags);   // chat-tags-145: the request's chat tags (display only, beside the hint)
+        s.hint = hint;
         if (stop >= 0) s.stop = {stop};
         loop->submit(std::move(s));
     }
@@ -5072,6 +5074,61 @@ void slow_read_chat_bound_case(bool device) {
     toy::faults().read_hold_ms = 0;
 }
 
+// chat-tags-145: the request's chat tags (the wire's bgen k=v `ctag=`) ride into open() beside the record's
+// hint - display only, never the match.  They are kept (the newest first), pruned when the record goes back
+// past them (an edit), and two chats keep their own.  (The file round-trip and the 4-tag cap are conv::Store's,
+// tested in store_test; here the wiring through open() is what stands.)
+void chat_tags_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), chat tags" : "host seat, chat tags";
+    auto by_hint = [](conv::Store& s, int64_t hint) -> conv::Record* {
+        for (conv::Record* r : s.records())
+            if (r->hint == hint) return r;
+        return nullptr;
+    };
+    {   // a tag stands where its prompt ended; a continuing turn's tags lead in their sent order, the older follows
+        Rig r(device, 2, 3);
+        const auto p1 = prompt_of(31, 23);
+        r.submit(0, p1, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, {0x11}, 5);
+        r.run();
+        auto* rec = by_hint(*r.store, 5);
+        CHECK(rec && rec->tags.size() == 1 && rec->tags[0].tag == 0x11 && rec->tags[0].pos == (int64_t) p1.size());
+        const auto t2 = cat(cat(p1, r.ev.s[0].toks), prompt_of(4, 5));
+        r.submit(1, t2, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, {0x22, 0x33}, 5);
+        r.run();
+        rec = by_hint(*r.store, 5);
+        CHECK(rec && rec->tags.size() == 3 && rec->tags[0].tag == 0x22 && rec->tags[1].tag == 0x33 &&
+              rec->tags[2].tag == 0x11);
+        CHECK(rec && rec->tags[0].pos == (int64_t) t2.size() && rec->tags[2].pos == (int64_t) p1.size());
+    }
+    {   // an edit rolls the record back to its checkpoint: the tag past it goes, the earlier ones stand
+        Rig r(device, 2, 3);
+        const auto p1 = prompt_of(31, 23);
+        r.submit(0, p1, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, {0xAA}, 5);
+        r.run();
+        const auto t2 = cat(cat(p1, r.ev.s[0].toks), prompt_of(4, 5));
+        r.submit(1, t2, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, {0xBB}, 5);
+        r.run();
+        auto edited = r.ev.s[1].toks;
+        edited[2] = (edited[2] + 5) % toy::kVocab;
+        const auto t3 = cat(cat(t2, edited), prompt_of(5, 4));
+        r.submit(2, t3, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, {0xCC}, 5);
+        r.run();
+        auto* rec = by_hint(*r.store, 5);
+        CHECK(rec && rec->tags.size() == 2 && rec->tags[0].tag == 0xCC && rec->tags[1].tag == 0xAA);
+    }
+    {   // two chats keep their own tags
+        Rig r(device, 2, 3);
+        r.submit(0, prompt_of(31, 23), 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, {0x11}, 5);
+        r.run();
+        r.submit(1, prompt_of(32, 23), 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, {0x22}, 6);
+        r.run();
+        auto* a = by_hint(*r.store, 5);
+        auto* b = by_hint(*r.store, 6);
+        CHECK(a && a->tags.size() == 1 && a->tags[0].tag == 0x11);
+        CHECK(b && b->tags.size() == 1 && b->tags[0].tag == 0x22);
+    }
+}
+
 int main() {
     sweep_stale_temp_dirs();
 #ifndef _WIN32
@@ -5110,7 +5167,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), recover_beside_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), adopt_room_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d), giveway_family_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), recover_cases(d), recover_beside_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), adopt_room_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d), giveway_family_cases(d), chat_tags_cases(d);
     sampling_parse_case();
     read_join_cases(false);
     read_join_cases(true);

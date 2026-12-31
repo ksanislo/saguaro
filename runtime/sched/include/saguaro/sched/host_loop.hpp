@@ -203,6 +203,10 @@ struct Submit {
                                       // only while its own keys are a prefix of these, so a changed
                                       // picture is another chat (conv::Store's match / Record::img_keys).
                                       // Empty: a text request, or a client that sends none.
+    std::vector<uint64_t> tags;   // chat-tags-145: the request's chat tags (the wire's bgen k=v `ctag=`:
+                                  // comma-joined 16-hex, one or two), kept beside the record's hint, display
+                                  // only (conv::Store::tag / Record::tags) - never the match.  Empty: the
+                                  // client sent none, or the tags were malformed (the server's gate).
 };
 
 // The loop's outputs, in wire 3's words (the EngineServer writes them as frames; the tests record them).
