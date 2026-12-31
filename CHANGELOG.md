@@ -55,6 +55,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   address and the port.
 - **A full folder of saved chats no longer refuses the newest ones.** On a PC with more RAM than the folder's limit the
   chat used last could never be saved once the folder was full; now the chats used longest ago make room for it.
+- **An update builds each engine once.** With several models installed, an update could delete the shared engine it had
+  just compiled and compile it again for the next model.
 - **A question gets its first word sooner while long texts are read.** On the shared engine the reads now go by the
   request's priority: a lower one's long read pauses at its next piece until the higher one has its first word (4 x T4,
   two 68K reads and 11 answers running: 4.6 s -> 2.7 s). `SAGUARO_HOST_RANK_READS=0` turns it off.

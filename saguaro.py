@@ -3427,8 +3427,10 @@ def engine_mate(target: str, meta: dict) -> str | None:
 
 
 def engines_clean_step(targets: list, clean: bool, from_clean: bool) -> dict:
-    """cmake_steps' clean for a clean rebuild; after build/qfn was moved aside the model host's outputs go too."""
-    drop = targets if clean else [t for t in targets if t == MODEL_HOST_TARGET and from_clean
+    """cmake_steps' clean for a clean rebuild; after build/qfn was moved aside the model host's outputs go too.  An
+    engine this run has built already stays (BUILT_NOW): an update with DeepSeek and Qwen compiled saguaro-model from
+    scratch twice, once for each."""
+    drop = [t for t in targets if (str(BUILD), t) not in BUILT_NOW] if clean else [t for t in targets if t == MODEL_HOST_TARGET and from_clean
                                   and len(targets) > 1 and exe_for_target(t).exists()]
     return {"clean": target_clean_step(BUILD, *drop)} if drop else {}
 
@@ -3583,9 +3585,13 @@ def clean_build_start(target: str, clean: bool) -> bool:
     return bool(clean) or fresh
 
 
+BUILT_NOW: set = set()       # (build folder, target): the engines this run of saguaro.py has built
+
+
 def clean_build_done(target: str, stamp_opts: dict, stamp: str, from_clean: bool) -> None:
     """A build of `target` worked: build/<target>.stamp (PLAN-build-stamp-1310 item 1) and, when it was from a clean
     build dir (clean_build_start), build/<target>.clean holding the same stamp - what the card gate's GS reads."""
+    BUILT_NOW.add((str(BUILD), target))
     BS.write_stamp(BUILD / f"{target}.stamp", target, stamp_opts, stamp)
     if from_clean:
         BS.write_clean_marker(BUILD, target, stamp)

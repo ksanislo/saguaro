@@ -130,6 +130,20 @@ class RealNinjaFolder(unittest.TestCase):
             self.assertEqual(SG.engine_outputs_missing(self.qfn), [self.qfn, self.kq])
 
 
+class BuiltOnce(unittest.TestCase):
+    """An update with DeepSeek and Qwen on one build folder: the second engine's clean leaves the shared one."""
+
+    def test_an_engine_this_run_built_is_not_cleaned(self):
+        with patch.object(SG, "BUILT_NOW", set()), patch.object(SG.BS, "write_stamp"):
+            both = ["maya-ds4", "saguaro-model"]
+            self.assertEqual(SG.engines_clean_step(both, True, False)["clean"][-2:], both)
+            SG.clean_build_done("saguaro-model", {}, "s", False)
+            clean = SG.engines_clean_step(both, True, False)["clean"]
+            self.assertEqual((clean[-1], "saguaro-model" in clean), ("maya-ds4", False))
+            SG.clean_build_done("maya-ds4", {}, "s", False)
+            self.assertEqual(SG.engines_clean_step(both, True, False), {})
+
+
 class CleanStep(unittest.TestCase):
     """cmake_steps runs the clean once, between the configure and the build - never again on the build's retry."""
 
@@ -195,7 +209,8 @@ class CompileLines(unittest.TestCase):
             build, got = root / "build", []
             with contextlib.ExitStack() as st:
                 for name, val in (("BUILD", build), ("STAMP", build / "MAYA-BUILD.json"), ("ROOT", root),
-                                  ("MODEL_HOST_EXE", build / "saguaro-model"), ("EXE", build / "saguaro-glm"), ("WIN", False)):
+                                  ("MODEL_HOST_EXE", build / "saguaro-model"), ("EXE", build / "saguaro-glm"), ("WIN", False),
+                                  ("BUILT_NOW", set())):
                     st.enter_context(patch.object(SG, name, val))
                 for name, val in (("pick_cmake", "cmake"), ("cached_generator", None), ("toolkit_root_defs", []),
                                   ("cuda_lib_dirs", []), ("say", None), ("ok", None), ("venv_tool", "/venv/ninja"),
