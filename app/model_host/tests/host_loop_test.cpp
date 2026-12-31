@@ -5107,6 +5107,59 @@ void rank_read_cases(bool device) {
         CHECK(after[0][0] < after[1][0]);   // (off: today's order - the shorter, admitted first, reads first)
         CHECK(after[1][1] < after[0][1]);   // (on: the highest effective rank's read goes first)
     }
+    {   // the pause: while the rank-8 one reads, the rank-5 read stops at its next piece and goes on after the
+        // rank-8 one's first token (its state kept - nothing read twice); off: both read on as today
+        bool clean[2] = {true, true}, paused_only_up[2] = {false, false};
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 2, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; }, 1, 1);
+            const auto pa = prompt_of(71, 64), pb = prompt_of(72, 64);
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[0].read.empty());
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);   // (rank 8, the longer one now)
+            const int at = (int) r->ev.reads.size();
+            r->run();
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));   // (nothing read twice: both answers right)
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+            for (const int slot : {0, 1}) {   // (no read twice: each slot's read positions grow)
+                int64_t last = -1;
+                for (const auto& e : r->ev.order) {
+                    if (e.first != slot || e.second < 0) continue;
+                    if (e.second <= last) clean[on] = false;
+                    last = e.second;
+                }
+            }
+            // on: between the rank-8 one's arrival and its first token only its reads go - the rank-5 read is paused
+            const auto tail = std::vector<int>(r->ev.reads.begin() + at, r->ev.reads.end());
+            const auto tok = std::find(tail.begin(), tail.end(), -1);
+            paused_only_up[on] = tok != tail.end() && std::none_of(tail.begin(), tok, [](int s) { return s == 0; });
+        }
+        CHECK(clean[0] && clean[1]);
+        std::fprintf(stderr, "[rank-reads] the paused read's pieces all after the higher one's first token: %s (on); "
+                     "nothing read twice: %s %s\n", paused_only_up[1] ? "yes" : "no", clean[0] ? "yes" : "no",
+                     clean[1] ? "yes" : "no");
+        CHECK(paused_only_up[1]);
+        CHECK(!paused_only_up[0]);   // (off: today - the lower read goes on beside the higher one)
+    }
+    {   // the starvation guard: the rank-8 one waits in the queue (one row only) - the lower read never stops for
+        // more than read_starve_s without a piece: it gets one at least every read_starve_s and goes on, then the
+        // higher one is admitted (off: today's path, both answer as before)
+        for (const bool on : {false, true}) {
+            auto r = std::make_unique<Rig>(device, 1, 0, 8, 64, "", 8, -1, toy::kContext, nullptr, 0,
+                  [on](conv::StoreConfig&, sched::HostConfig& hc) { hc.rank_reads = on; hc.read_starve_s = 0.05; }, 1, 1);
+            const auto pa = prompt_of(73, 32), pb = prompt_of(74, 8);
+            r->submit(0, pa, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 5);
+            while (r->ev.s[0].read.empty() && r->ev.s[0].error.empty()) r->loop->step();
+            CHECK(!r->ev.s[0].read.empty());
+            r->submit(1, pb, 2, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, -1, 0.95f, 8);
+            r->run(200000);
+            CHECK(r->ev.s[0].finish == "length" && r->ev.s[1].finish == "length");
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(pa, 2));
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(pb, 2));
+        }
+    }
 }
 
 int main() {

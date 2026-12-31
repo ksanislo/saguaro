@@ -361,6 +361,8 @@ private:
         // (PLAN-read-company-144) the last moment another row was in use (a cancelled one too) or a request was
         // queued during this read (epoch: never - the read keeps its whole chunk)
         Clock::time_point company_at{};
+        // (PLAN-first-word-rank-145) when this read's pause for a higher rank began (epoch: not paused)
+        Clock::time_point rank_paused_at{};
     };
     // One step under way: a group of the decoding chats, from its drafts to its picks.
     struct Group {
@@ -444,6 +446,10 @@ private:
     static int aged_rank(int rank, double wait_s, double age_step_s);
     int row_rank(const Row& r, Clock::time_point now) const;
     bool ranks_differ(Clock::time_point now) const;
+    // (PLAN-first-word-rank-145) a strictly higher rank waits (queued) or runs (reading): the lower reads pause
+    bool higher_rank_waits(int rank, Clock::time_point now) const;
+    bool rank_paused(const Row& r, Clock::time_point now) const;
+    void note_rank_pauses(Clock::time_point now);
     void find_state(Row& r);
     void keep_checkpoint(Row& r);
     bool emit(Row& r, int32_t tok, const sample::LogprobRow* lp = nullptr);   // true when the reply ended at this token
