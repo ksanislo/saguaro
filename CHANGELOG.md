@@ -13,6 +13,14 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.5 (not released)
 
+- **A model's name in a config says which quant it is.** A new setup writes the model's own name with its quant -
+  `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS`, `Ling-3.2-air-Maya-S-IQ2_XXS`, `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL` -
+  where it wrote the plain family name, so two quants of one model can sit beside each other in one Saguaro and a
+  router can tell them apart. A config written before keeps its name: the id you gave a client keeps working.
+- **Two quants of one model no longer overwrite each other's config.** Where a second quant would have written over
+  the first's config file it gets one of its own beside it (`saguaro-ds4-1017-ud-iq2_xxs.json` beside
+  `saguaro-ds4.json`): DeepSeek's quants, ERNIE's tiers, Ling's GGUFs of your own, and NemoChonk's and Glimmer's
+  packs. A file an install already has keeps its name.
 - **One engine with every model in it.** On Linux with NVIDIA or AMD cards each install now builds the same `saguaro-model`,
   with all supported model families in it. Until now it was built with some of them, depending on what was installed. An
   update rebuilds it. Which program serves a model by default has not changed with this.
