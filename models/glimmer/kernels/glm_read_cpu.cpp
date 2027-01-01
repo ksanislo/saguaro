@@ -33,5 +33,19 @@ void glm_read_mm_prepare(const void*, void*, int64_t, int64_t, void*) {
 void glm_read_mm(int, const void*, const void*, float*, int64_t, int64_t, int64_t, void*) {
     throw std::runtime_error("glm_read_mm: not in this build");
 }
+bool glm_read_qkvg_supported(int, const void*, const void*, const void*, const void*, int64_t, int64_t, int64_t,
+                             int64_t, int64_t) {
+    return false;
+}
+void glm_read_qkvg(const void*, const void*, const void*, const void*, const void*, float*, float*, float*, float*,
+                   int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_qkvg: not in this build");
+}
+bool glm_read_up_gate_swiglu_supported(int, const void*, int, const void*, int64_t, int64_t, int64_t) {
+    return false;
+}
+void glm_read_up_gate_swiglu(const void*, const void*, const void*, void*, int64_t, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_up_gate_swiglu: not in this build");
+}
 
 }  // namespace glimmer::kernels

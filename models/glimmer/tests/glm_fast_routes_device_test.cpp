@@ -55,6 +55,8 @@
 
 #include "saguaro/kernels/mmvq_tc.hpp"
 #include "saguaro/kernels/native_mmvq.hpp"
+#include "../kernels/glm_read.hpp"
+#include "../kernels/head.hpp"
 
 #include <cuda_runtime.h>
 
@@ -64,6 +66,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -122,9 +125,9 @@ Cmp compare(const float* got, const float* want, size_t n) {
     Cmp c;
     double max_abs = 0, max_want = 0;
     for (size_t k = 0; k < n; ++k) {
-        if (!std::isfinite(want[k])) {
-            if (std::isfinite(got[k])) c.rel = INFINITY;
-            continue;
+        if (!std::isfinite(want[k]) || !std::isfinite(got[k])) {
+            c.rel = INFINITY;
+            return c;
         }
         const double e = std::fabs((double) got[k] - (double) want[k]);
         if (e > max_abs) max_abs = e;
@@ -238,6 +241,285 @@ int exact_check(void* stream) {
         });
     }
     for (void* p : {dw, dxq, dxt, (void*) dy}) cudaFree(p);
+
+    // Comparator NaN rejection sanity check
+    {
+        const float nan_v = std::nanf(""), one_v = 1.0f;
+        const bool nan_ok = !std::isfinite(compare(&nan_v, &one_v, 1).rel) &&
+                            !std::isfinite(compare(&one_v, &nan_v, 1).rel);
+        bad += !nan_ok;
+        std::printf("  comparator NaN guard: %s\n", nan_ok ? "OK" : "FAIL");
+    }
+
+    // Q4_K_CONST Planar + Fused Q+GATE+K+V + Fused UP+GATE->SwiGLU->dp4a::act parity test (sm_61..72 DP4A path)
+    const bool prev_q4k = mmvq_tc_q4k_const_on();
+    mmvq_tc_set_q4k_const(true);
+    if (mmvq_tc_q4k_const_on()) {
+        const int n_in = 1024, bpr = n_in / 256, max_m = 209;
+        auto make_const_mat = [&](int rows_out, uint32_t seed) {
+            std::vector<uint8_t> raw((size_t) rows_out * bpr * 144u, 0);
+            uint32_t st = seed;
+            auto rnd = [&] {
+                st = st * 1664525u + 1013904223u;
+                return st;
+            };
+            for (int b = 0; b < rows_out * bpr; ++b) {
+                uint8_t* p = raw.data() + (size_t) b * 144u;
+                uint16_t du = (uint16_t) (0x1c00 + (rnd() & 0x01ff));
+                uint16_t dmu = (uint16_t) (0x1400 + (rnd() & 0x01ff));
+                std::memcpy(p, &du, 2);
+                std::memcpy(p + 2, &dmu, 2);
+                uint8_t sc = (uint8_t) (1 + (rnd() & 15));
+                uint8_t mn = (uint8_t) (1 + (rnd() & 31));
+                for (int j = 0; j < 4; ++j) {
+                    p[4 + j] = (uint8_t) ((sc & 63) | ((sc >> 4) << 6));
+                    p[8 + j] = (uint8_t) ((mn & 63) | ((mn >> 4) << 6));
+                    p[12 + j] = (uint8_t) ((sc & 15) | ((mn & 15) << 4));
+                }
+                for (int i = 0; i < 128; ++i) p[16 + i] = (uint8_t) (rnd() >> 16);
+            }
+            return raw;
+        };
+        auto raw_main = make_const_mat(1024, 101);
+        const size_t nb_main = (size_t) 1024 * bpr;
+        bool ok_pos = mmvq_tc_q4k_is_const_host(raw_main.data(), nb_main);
+        auto raw_mut = raw_main;
+        raw_mut[144 * 7 + 5] ^= 1;
+        bool ok_neg = !mmvq_tc_q4k_is_const_host(raw_mut.data(), nb_main);
+        std::vector<uint8_t> packed_main(mmvq_tc_q4k_const_bytes(nb_main));
+        bool ok_try_pos = mmvq_tc_try_pack_q4k_const_host(raw_main.data(), nb_main, packed_main.data());
+        std::vector<uint8_t> packed_mut(mmvq_tc_q4k_const_bytes(nb_main));
+        bool ok_try_neg = !mmvq_tc_try_pack_q4k_const_host(raw_mut.data(), nb_main, packed_mut.data());
+        bad += !(ok_pos && ok_neg && ok_try_pos && ok_try_neg);
+        std::printf("  q4k_const detect: pos=%d neg=%d try_pos=%d try_neg=%d (%s)\n", (int) ok_pos, (int) ok_neg,
+                    (int) ok_try_pos, (int) ok_try_neg,
+                    (ok_pos && ok_neg && ok_try_pos && ok_try_neg) ? "OK" : "FAIL");
+
+        std::vector<float> hx_c((size_t) max_m * n_in);
+        for (size_t i = 0; i < hx_c.size(); ++i)
+            hx_c[i] = ((float) ((i * 2654435761u) & 0xffffu) / 32768.0f - 1.0f) * 0.25f;
+        float *d_xc = nullptr, *d_yr = nullptr, *d_yp = nullptr;
+        void *d_raw_w = nullptr, *d_pk_w = nullptr, *d_xqc = nullptr, *d_xtc = nullptr;
+        if (cudaMalloc(&d_xc, hx_c.size() * 4) != cudaSuccess ||
+            cudaMalloc(&d_yr, (size_t) max_m * 1024 * 4) != cudaSuccess ||
+            cudaMalloc(&d_yp, (size_t) max_m * 1024 * 4) != cudaSuccess ||
+            cudaMalloc(&d_raw_w, raw_main.size()) != cudaSuccess ||
+            cudaMalloc(&d_pk_w, packed_main.size()) != cudaSuccess ||
+            cudaMalloc(&d_xqc, q8_1_bytes(n_in, max_m)) != cudaSuccess ||
+            cudaMalloc(&d_xtc, mmq_tc_act_bytes(n_in, max_m)) != cudaSuccess)
+            die("cudaMalloc q4k_const");
+        cudaMemcpy(d_xc, hx_c.data(), hx_c.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_raw_w, raw_main.data(), raw_main.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pk_w, packed_main.data(), packed_main.size(), cudaMemcpyHostToDevice);
+        mmvq_tc_register_q4k_const(d_pk_w, n_in, 1024);
+
+        const int widths[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 64, 128};
+        for (int m : widths) {
+            quantize_q8_1(d_xc, d_xqc, n_in, m, stream);
+            if (m <= 64) {
+                mmvq_tc_prepare(d_xqc, d_xtc, n_in, m, stream);
+                mmvq_tc(12, d_raw_w, d_xtc, d_yr, n_in, 1024, m, stream);
+                mmvq_tc(12, d_pk_w, d_xtc, d_yp, n_in, 1024, m, stream);
+            } else {
+                mmq_tc_prepare(d_xqc, d_xtc, n_in, m, stream);
+                mmq_tc(12, d_raw_w, d_xtc, d_yr, n_in, 1024, m, stream);
+                mmq_tc(12, d_pk_w, d_xtc, d_yp, n_in, 1024, m, stream);
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) die("q4k_const sync");
+            std::vector<float> hr((size_t) m * 1024), hp((size_t) m * 1024);
+            cudaMemcpy(hr.data(), d_yr, hr.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hp.data(), d_yp, hp.size() * 4, cudaMemcpyDeviceToHost);
+            const Cmp c = compare(hp.data(), hr.data(), hr.size());
+            const bool ok = c.rel <= 1e-5;
+            bad += !ok;
+            std::printf("  q4k_const single m=%3d: rel=%.2e (%s)\n", m, c.rel, ok ? "OK" : "FAIL");
+        }
+
+        // Fused Q+GATE+K+V test (nq=1024, ng=1024, nk=256, nv=256)
+        auto raw_g = make_const_mat(1024, 202), raw_k = make_const_mat(256, 303), raw_v = make_const_mat(256, 404);
+        std::vector<uint8_t> pk_g(mmvq_tc_q4k_const_bytes((size_t) 1024 * bpr));
+        std::vector<uint8_t> pk_k(mmvq_tc_q4k_const_bytes((size_t) 256 * bpr));
+        std::vector<uint8_t> pk_v(mmvq_tc_q4k_const_bytes((size_t) 256 * bpr));
+        mmvq_tc_pack_q4k_const_host(raw_g.data(), (size_t) 1024 * bpr, pk_g.data());
+        mmvq_tc_pack_q4k_const_host(raw_k.data(), (size_t) 256 * bpr, pk_k.data());
+        mmvq_tc_pack_q4k_const_host(raw_v.data(), (size_t) 256 * bpr, pk_v.data());
+        void *d_pg = nullptr, *d_pk = nullptr, *d_pv = nullptr;
+        float *d_yg = nullptr, *d_yk = nullptr, *d_yv = nullptr, *d_yg2 = nullptr, *d_yk2 = nullptr, *d_yv2 = nullptr;
+        if (cudaMalloc(&d_pg, pk_g.size()) != cudaSuccess || cudaMalloc(&d_pk, pk_k.size()) != cudaSuccess ||
+            cudaMalloc(&d_pv, pk_v.size()) != cudaSuccess ||
+            cudaMalloc(&d_yg, (size_t) max_m * 1024 * 4) != cudaSuccess ||
+            cudaMalloc(&d_yg2, (size_t) max_m * 1024 * 4) != cudaSuccess ||
+            cudaMalloc(&d_yk, (size_t) max_m * 256 * 4) != cudaSuccess ||
+            cudaMalloc(&d_yk2, (size_t) max_m * 256 * 4) != cudaSuccess ||
+            cudaMalloc(&d_yv, (size_t) max_m * 256 * 4) != cudaSuccess ||
+            cudaMalloc(&d_yv2, (size_t) max_m * 256 * 4) != cudaSuccess)
+            die("cudaMalloc qkvg");
+        cudaMemcpy(d_pg, pk_g.data(), pk_g.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pk, pk_k.data(), pk_k.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pv, pk_v.data(), pk_v.size(), cudaMemcpyHostToDevice);
+        mmvq_tc_register_q4k_const(d_pg, n_in, 1024);
+        mmvq_tc_register_q4k_const(d_pk, n_in, 256);
+        mmvq_tc_register_q4k_const(d_pv, n_in, 256);
+
+        for (int m : {1, 6, 16, 64, 128}) {
+            quantize_q8_1(d_xc, d_xqc, n_in, m, stream);
+            if (m <= 64) {
+                mmvq_tc_prepare(d_xqc, d_xtc, n_in, m, stream);
+                mmvq_tc(12, d_pk_w, d_xtc, d_yr, n_in, 1024, m, stream);
+                mmvq_tc(12, d_pg, d_xtc, d_yg, n_in, 1024, m, stream);
+                mmvq_tc(12, d_pk, d_xtc, d_yk, n_in, 256, m, stream);
+                mmvq_tc(12, d_pv, d_xtc, d_yv, n_in, 256, m, stream);
+                mmvq_tc_qkvg(d_pk_w, d_pg, d_pk, d_pv, d_xtc, d_yp, d_yg2, d_yk2, d_yv2, n_in, 1024, 1024, 256, 256, m,
+                             stream);
+            } else {
+                mmq_tc_prepare(d_xqc, d_xtc, n_in, m, stream);
+                mmq_tc(12, d_pk_w, d_xtc, d_yr, n_in, 1024, m, stream);
+                mmq_tc(12, d_pg, d_xtc, d_yg, n_in, 1024, m, stream);
+                mmq_tc(12, d_pk, d_xtc, d_yk, n_in, 256, m, stream);
+                mmq_tc(12, d_pv, d_xtc, d_yv, n_in, 256, m, stream);
+                mmq_tc_qkvg(d_pk_w, d_pg, d_pk, d_pv, d_xtc, d_yp, d_yg2, d_yk2, d_yv2, n_in, 1024, 1024, 256, 256, m,
+                            stream);
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) die("qkvg sync");
+            auto chk_pair = [&](const float* da, const float* db, size_t n) {
+                std::vector<float> ha(n), hb(n);
+                cudaMemcpy(ha.data(), da, n * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hb.data(), db, n * 4, cudaMemcpyDeviceToHost);
+                return compare(ha.data(), hb.data(), n).rel;
+            };
+            double er = std::max({chk_pair(d_yr, d_yp, (size_t) m * 1024),
+                                  chk_pair(d_yg, d_yg2, (size_t) m * 1024),
+                                  chk_pair(d_yk, d_yk2, (size_t) m * 256),
+                                  chk_pair(d_yv, d_yv2, (size_t) m * 256)});
+            const bool ok = er <= 1e-5;
+            bad += !ok;
+            std::printf("  q4k_const qkvg   m=%3d: rel=%.2e (%s)\n", m, er, ok ? "OK" : "FAIL");
+        }
+
+        // Small-matrix (total_out < 1024) sentinel-filled tail check for C=1,8,9,16,17,24,25,32 (single + quad)
+        {
+            auto raw_s256 = make_const_mat(256, 505);
+            auto raw_s128 = make_const_mat(128, 606);
+            std::vector<uint8_t> pk_s256(mmvq_tc_q4k_const_bytes((size_t) 256 * bpr));
+            std::vector<uint8_t> pk_s128(mmvq_tc_q4k_const_bytes((size_t) 128 * bpr));
+            mmvq_tc_pack_q4k_const_host(raw_s256.data(), (size_t) 256 * bpr, pk_s256.data());
+            mmvq_tc_pack_q4k_const_host(raw_s128.data(), (size_t) 128 * bpr, pk_s128.data());
+            void *d_rs256 = nullptr, *d_ps256 = nullptr, *d_ps128 = nullptr;
+            if (cudaMalloc(&d_rs256, raw_s256.size()) != cudaSuccess ||
+                cudaMalloc(&d_ps256, pk_s256.size()) != cudaSuccess ||
+                cudaMalloc(&d_ps128, pk_s128.size()) != cudaSuccess)
+                die("cudaMalloc small tail");
+            cudaMemcpy(d_rs256, raw_s256.data(), raw_s256.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_ps256, pk_s256.data(), pk_s256.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_ps128, pk_s128.data(), pk_s128.size(), cudaMemcpyHostToDevice);
+            mmvq_tc_register_q4k_const(d_ps256, n_in, 256);
+            mmvq_tc_register_q4k_const(d_ps128, n_in, 128);
+            // Distinct per-column activation scales so any column overwrite fails loudly
+            std::vector<float> hx_col((size_t) 32 * n_in);
+            for (int c = 0; c < 32; ++c) {
+                const float scale = 0.05f * (float) (c + 1);
+                for (int i = 0; i < n_in; ++i)
+                    hx_col[(size_t) c * n_in + i] = scale * (((i + c) & 1) ? 1.0f : -0.75f);
+            }
+            cudaMemcpy(d_xc, hx_col.data(), hx_col.size() * 4, cudaMemcpyHostToDevice);
+            std::vector<float> sentinel((size_t) 32 * 256, -1.0f);
+            for (int m : {1, 8, 9, 16, 17, 24, 25, 32}) {
+                quantize_q8_1(d_xc, d_xqc, n_in, m, stream);
+                mmvq_tc_prepare(d_xqc, d_xtc, n_in, m, stream);
+                cudaMemcpy(d_yr, sentinel.data(), (size_t) m * 256 * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_yp, sentinel.data(), (size_t) m * 256 * 4, cudaMemcpyHostToDevice);
+                mmvq_tc(12, d_rs256, d_xtc, d_yr, n_in, 256, m, stream);
+                mmvq_tc(12, d_ps256, d_xtc, d_yp, n_in, 256, m, stream);
+                if (cudaDeviceSynchronize() != cudaSuccess) die("small tail single sync");
+                std::vector<float> hr((size_t) m * 256), hp((size_t) m * 256);
+                cudaMemcpy(hr.data(), d_yr, hr.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hp.data(), d_yp, hp.size() * 4, cudaMemcpyDeviceToHost);
+                const Cmp c = compare(hp.data(), hr.data(), hr.size());
+                const bool ok = c.rel <= 1e-5;
+                bad += !ok;
+                std::printf("  q4k_const small256 m=%2d: rel=%.2e (%s)\n", m, c.rel, ok ? "OK" : "FAIL");
+                if (m != 8) {
+                    // Small quad: total_out = 256 + 256 + 128 + 128 = 768 (< 1024)
+                    cudaMemcpy(d_yg2, sentinel.data(), (size_t) m * 256 * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_yk2, sentinel.data(), (size_t) m * 128 * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_yv2, sentinel.data(), (size_t) m * 128 * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_yp, sentinel.data(), (size_t) m * 256 * 4, cudaMemcpyHostToDevice);
+                    mmvq_tc(12, d_ps128, d_xtc, d_yk, n_in, 128, m, stream);
+                    mmvq_tc_qkvg(d_ps256, d_ps256, d_ps128, d_ps128, d_xtc, d_yp, d_yg2, d_yk2, d_yv2, n_in, 256, 256,
+                                 128, 128, m, stream);
+                    if (cudaDeviceSynchronize() != cudaSuccess) die("small tail quad sync");
+                    std::vector<float> hq((size_t) m * 256), hg((size_t) m * 256), hk1((size_t) m * 128),
+                        hk2((size_t) m * 128), hv2((size_t) m * 128);
+                    cudaMemcpy(hq.data(), d_yp, hq.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hg.data(), d_yg2, hg.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hk1.data(), d_yk, hk1.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hk2.data(), d_yk2, hk2.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hv2.data(), d_yv2, hv2.size() * 4, cudaMemcpyDeviceToHost);
+                    const double er = std::max({compare(hq.data(), hr.data(), hr.size()).rel,
+                                                compare(hg.data(), hr.data(), hr.size()).rel,
+                                                compare(hk2.data(), hk1.data(), hk1.size()).rel,
+                                                compare(hv2.data(), hk1.data(), hk1.size()).rel});
+                    const bool qok = er <= 1e-5;
+                    bad += !qok;
+                    std::printf("  q4k_const quad768  m=%2d: rel=%.2e (%s)\n", m, er, qok ? "OK" : "FAIL");
+                }
+            }
+            // Raw-kernel refusal guard: packed pointers must never reach raw gemv / gemv_q_i8 / head
+            bool ref_gemv = false, ref_i8 = false, ref_head = false;
+            try { gemv(12, d_ps256, d_xc, d_yp, n_in, 256, 1, stream); } catch (const std::runtime_error&) { ref_gemv = true; }
+            try { gemv_q_i8(12, d_ps256, d_xqc, d_yp, n_in, 256, 1, stream); } catch (const std::runtime_error&) { ref_i8 = true; }
+            try { glimmer::kernels::head(12, d_ps256, d_xc, d_yp, n_in, 256, 1, 1, 0, 256, 1.0f, 0.0f, stream); } catch (const std::runtime_error&) { ref_head = true; }
+            const bool ref_ok = ref_gemv && ref_i8 && ref_head;
+            bad += !ref_ok;
+            std::printf("  q4k_const raw-refusal: gemv=%d i8=%d head=%d (%s)\n", (int) ref_gemv, (int) ref_i8,
+                        (int) ref_head, ref_ok ? "OK" : "FAIL");
+            // Restore original hx_c on device
+            cudaMemcpy(d_xc, hx_c.data(), hx_c.size() * 4, cudaMemcpyHostToDevice);
+            mmvq_tc_unregister_q4k_const(d_ps256);
+            mmvq_tc_unregister_q4k_const(d_ps128);
+            cudaFree(d_rs256);
+            cudaFree(d_ps256);
+            cudaFree(d_ps128);
+        }
+
+        // Fused UP+GATE->SwiGLU->dp4a::act test vs production glm_read_swiglu (including partial tiles 33, 65, 209)
+        void *d_act_ref = nullptr, *d_act_fus = nullptr, *d_swq = nullptr;
+        const size_t act_out_bytes = mmq_tc_act_bytes(1024, max_m);
+        if (cudaMalloc(&d_act_ref, act_out_bytes) != cudaSuccess ||
+            cudaMalloc(&d_act_fus, act_out_bytes) != cudaSuccess ||
+            cudaMalloc(&d_swq, q8_1_bytes(1024, max_m)) != cudaSuccess)
+            die("cudaMalloc swiglu_mm");
+        for (int m : {33, 64, 65, 128, 209}) {
+            quantize_q8_1(d_xc, d_xqc, n_in, m, stream);
+            mmq_tc_prepare(d_xqc, d_xtc, n_in, m, stream);
+            mmq_tc(12, d_pk_w, d_xtc, d_yr, n_in, 1024, m, stream);
+            mmq_tc(12, d_pg, d_xtc, d_yg, n_in, 1024, m, stream);
+            glimmer::kernels::glm_read_swiglu(d_yg, d_yr, d_swq, 1024, m, stream);
+            mmq_tc_prepare(d_swq, d_act_ref, 1024, m, stream);
+            mmq_tc_up_gate_swiglu(d_pk_w, d_pg, d_xtc, d_act_fus, n_in, 1024, m, stream);
+            mmq_tc(12, d_pk_w, d_act_ref, d_yp, 1024, 1024, m, stream);
+            mmq_tc(12, d_pk_w, d_act_fus, d_yg2, 1024, 1024, m, stream);
+            if (cudaDeviceSynchronize() != cudaSuccess) die("swiglu_mm sync");
+            std::vector<float> ha((size_t) m * 1024), hb((size_t) m * 1024);
+            cudaMemcpy(ha.data(), d_yp, ha.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hb.data(), d_yg2, hb.size() * 4, cudaMemcpyDeviceToHost);
+            const Cmp c = compare(ha.data(), hb.data(), ha.size());
+            const bool ok = c.rel <= 1e-4;
+            bad += !ok;
+            std::printf("  q4k_const swiglu m=%3d: rel=%.2e (%s)\n", m, c.rel, ok ? "OK" : "FAIL");
+        }
+        cudaFree(d_act_ref);
+        cudaFree(d_act_fus);
+        cudaFree(d_swq);
+        mmvq_tc_unregister_q4k_const(d_pk_w);
+        mmvq_tc_unregister_q4k_const(d_pg);
+        mmvq_tc_unregister_q4k_const(d_pk);
+        mmvq_tc_unregister_q4k_const(d_pv);
+        for (void* p : {d_raw_w, d_pk_w, d_pg, d_pk, d_pv, d_xqc, d_xtc, (void*) d_xc, (void*) d_yr, (void*) d_yp,
+                        (void*) d_yg, (void*) d_yg2, (void*) d_yk, (void*) d_yk2, (void*) d_yv, (void*) d_yv2})
+            cudaFree(p);
+    }
+    mmvq_tc_set_q4k_const(prev_q4k);
     return bad;
 }
 

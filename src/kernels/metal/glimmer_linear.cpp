@@ -201,4 +201,14 @@ void swiglu_i8(const float*, const float*, float*, void*, int64_t, int64_t, void
 void sandwich_i8(const float*, const float*, const float*, const float*, float, float, float*, float*, void*, int64_t, int64_t,
                  void*) { no_int8(); }
 
+bool q4k_const_pack_on() { return false; }
+bool q4k_is_const_host(const void*, std::size_t) { return false; }
+void q4k_const_pack_host(const void*, std::size_t, void*) {
+    throw std::runtime_error("maya::kernels::q4k_const_pack_host: not supported on Metal backend");
+}
+bool q4k_const_try_pack_host(const void*, std::size_t, void*) { return false; }
+void q4k_const_register(const void*, int64_t, int64_t) {}
+void q4k_const_unregister(const void*) {}
+bool q4k_const_is_packed(const void*) { return false; }
+
 }  // namespace maya::kernels

@@ -524,5 +524,25 @@ void glm_read_mm(int type, const void* w, const void* xt, float* y, int64_t n_in
                  void* stream) {
     maya::kernels::mmq_tc(type, w, xt, y, (int) n_in, (int) n_out, (int) rows, stream);
 }
+bool glm_read_qkvg_supported(int type, const void* wq, const void* wg, const void* wk, const void* wv,
+                             int64_t n_in, int64_t nq, int64_t ng, int64_t nk, int64_t nv) {
+    return maya::kernels::mmq_tc_qkvg_supported(type, wq, wg, wk, wv, (int) n_in, (int) nq, (int) ng, (int) nk,
+                                                (int) nv);
+}
+void glm_read_qkvg(const void* wq, const void* wg, const void* wk, const void* wv, const void* xt,
+                   float* yq, float* yg, float* yk, float* yv, int64_t n_in, int64_t nq, int64_t ng,
+                   int64_t nk, int64_t nv, int64_t rows, void* stream) {
+    maya::kernels::mmq_tc_qkvg(wq, wg, wk, wv, xt, yq, yg, yk, yv, (int) n_in, (int) nq, (int) ng, (int) nk,
+                               (int) nv, (int) rows, stream);
+}
+bool glm_read_up_gate_swiglu_supported(int type_up, const void* w_up, int type_gt, const void* w_gt,
+                                       int64_t n_in, int64_t n_out, int64_t rows) {
+    return maya::kernels::mmq_tc_up_gate_swiglu_supported(type_up, w_up, type_gt, w_gt, (int) n_in, (int) n_out,
+                                                         (int) rows);
+}
+void glm_read_up_gate_swiglu(const void* w_up, const void* w_gt, const void* act_in, void* act_out,
+                             int64_t n_in, int64_t n_out, int64_t rows, void* stream) {
+    maya::kernels::mmq_tc_up_gate_swiglu(w_up, w_gt, act_in, act_out, (int) n_in, (int) n_out, (int) rows, stream);
+}
 
 }  // namespace glimmer::kernels

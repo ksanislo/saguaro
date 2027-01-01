@@ -260,4 +260,14 @@ void sandwich_i8(const float* y, const float* xin, const float* post_w, const fl
     if (preq != nullptr) quantize_act_i8(pre, preq, n, rows, stream);
 }
 
+bool q4k_const_pack_on() { return false; }
+bool q4k_is_const_host(const void*, std::size_t) { return false; }
+void q4k_const_pack_host(const void*, std::size_t, void*) {
+    throw std::runtime_error("maya::kernels::q4k_const_pack_host: not supported on CPU backend");
+}
+bool q4k_const_try_pack_host(const void*, std::size_t, void*) { return false; }
+void q4k_const_register(const void*, int64_t, int64_t) {}
+void q4k_const_unregister(const void*) {}
+bool q4k_const_is_packed(const void*) { return false; }
+
 }  // namespace maya::kernels::cpu

@@ -1,11 +1,19 @@
 // src/kernels/cuda/mmvq_tc.cu - see include/saguaro/kernels/mmvq_tc.hpp.  A HIP build takes mmvq_tc_rdna4.cuh instead.
 #include "saguaro/kernels/mmvq_tc.hpp"
+#include "saguaro/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #if !defined(__HIPCC__)
 #include <cuda_fp16.h>
@@ -416,6 +424,78 @@ Units device_units() {
     return cc[dev] >= 75 ? kMma : cc[dev] >= 61 ? kDp4a : kNone;
 }
 
+bool& q4k_const_flag() {
+    static bool on = [] {
+        const char* v = std::getenv("GLM_Q4K_CONST");
+        const bool enabled = v != nullptr && v[0] == '1';
+        if (enabled)
+            std::fprintf(stderr,
+                         "glimmer: GLM_Q4K_CONST=1: sm_61 Q4_K_CONST Planar packing and fused projections enabled\n");
+        return enabled;
+    }();
+    return on;
+}
+
+struct Q4KConstEntry {
+    const void* ptr;
+    int n_in;
+    int n_out;
+};
+
+struct Q4KConstRegistry {
+    std::mutex mu;
+    std::vector<Q4KConstEntry> entries;
+    std::atomic<int> count{0};
+
+    void add(const void* p, int n_in, int n_out) {
+        if (p == nullptr) return;
+        std::lock_guard<std::mutex> lk(mu);
+        for (Q4KConstEntry& e : entries) {
+            if (e.ptr == p) {
+                e.n_in = n_in;
+                e.n_out = n_out;
+                return;
+            }
+        }
+        entries.push_back({p, n_in, n_out});
+        std::sort(entries.begin(), entries.end(),
+                  [](const Q4KConstEntry& a, const Q4KConstEntry& b) { return a.ptr < b.ptr; });
+        count.store(int(entries.size()), std::memory_order_release);
+    }
+
+    void remove(const void* p) {
+        if (p == nullptr) return;
+        std::lock_guard<std::mutex> lk(mu);
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [p](const Q4KConstEntry& e) { return e.ptr == p; }),
+                      entries.end());
+        count.store(int(entries.size()), std::memory_order_release);
+    }
+
+    bool find(const void* p, int n_in, int n_out) {
+        if (count.load(std::memory_order_acquire) == 0 || p == nullptr) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = std::lower_bound(entries.begin(), entries.end(), p,
+                                   [](const Q4KConstEntry& e, const void* key) { return e.ptr < key; });
+        return it != entries.end() && it->ptr == p && it->n_in == n_in && it->n_out == n_out;
+    }
+
+    bool has(const void* p) {
+        if (count.load(std::memory_order_acquire) == 0 || p == nullptr) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = std::lower_bound(entries.begin(), entries.end(), p,
+                                   [](const Q4KConstEntry& e, const void* key) { return e.ptr < key; });
+        return it != entries.end() && it->ptr == p;
+    }
+};
+
+Q4KConstRegistry& q4k_const_registry() {
+    static Q4KConstRegistry reg;
+    return reg;
+}
+
+bool q4k_const_lookup(const void* p, int n_in, int n_out) { return q4k_const_registry().find(p, n_in, n_out); }
+
 #include "mmvq_tc_dp4a.cuh"
 
 }  // namespace
@@ -505,6 +585,173 @@ void mmq_tc(int type, const void* weights, const void* x_tc, float* y, int n_in,
 void mmvq_tc_tune(int ksplit, int groups) {
     g_ksplit = ksplit;
     g_groups = groups;
+}
+
+bool mmvq_tc_q4k_const_on() { return device_units() == kDp4a && q4k_const_flag(); }
+
+void mmvq_tc_set_q4k_const(bool on) { q4k_const_flag() = on; }
+
+bool mmvq_tc_q4k_is_const_host(const void* raw_q4k, std::size_t n_blocks) {
+    if (raw_q4k == nullptr || n_blocks == 0) return false;
+    const auto* p = static_cast<const uint8_t*>(raw_q4k);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        uint32_t w1, w2, w3;
+        std::memcpy(&w1, p + b * 144u + 4u, 4);
+        std::memcpy(&w2, p + b * 144u + 8u, 4);
+        std::memcpy(&w3, p + b * 144u + 12u, 4);
+        const uint32_t sc0 = w1 & 0x3f3f3f3fu;
+        const uint32_t mn0 = w2 & 0x3f3f3f3fu;
+        const uint32_t sc1 = (w3 & 0x0f0f0f0fu) | ((w1 & 0xc0c0c0c0u) >> 2);
+        const uint32_t mn1 = ((w3 >> 4) & 0x0f0f0f0fu) | ((w2 & 0xc0c0c0c0u) >> 2);
+        const uint32_t sc_rep = (sc0 & 0xffu) * 0x01010101u;
+        const uint32_t mn_rep = (mn0 & 0xffu) * 0x01010101u;
+        if (((sc0 ^ sc_rep) | (sc1 ^ sc_rep) | (mn0 ^ mn_rep) | (mn1 ^ mn_rep)) != 0u) return false;
+    }
+    return true;
+}
+
+void mmvq_tc_pack_q4k_const_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar) {
+    const auto* src = static_cast<const uint8_t*>(raw_q4k);
+    auto* qs_out = static_cast<uint8_t*>(dst_planar);
+    auto* hdr_out = reinterpret_cast<float2*>(qs_out + n_blocks * 128u);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = src + b * 144u;
+        uint16_t du = 0, dmu = 0;
+        std::memcpy(&du, blk, 2);
+        std::memcpy(&dmu, blk + 2, 2);
+        const uint32_t sc = blk[4] & 0x3fu;
+        const uint32_t mn = blk[8] & 0x3fu;
+        const float ds = maya::kernels::f32_from_f16(du);
+        const float dm = maya::kernels::f32_from_f16(dmu);
+        hdr_out[b] = make_float2(ds * float(sc), -(dm * float(mn)));
+        std::memcpy(qs_out + b * 128u, blk + 16u, 128u);
+    }
+}
+
+bool mmvq_tc_try_pack_q4k_const_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar) {
+    if (raw_q4k == nullptr || dst_planar == nullptr || n_blocks == 0) return false;
+    const auto* src = static_cast<const uint8_t*>(raw_q4k);
+    auto* qs_out = static_cast<uint8_t*>(dst_planar);
+    auto* hdr_out = reinterpret_cast<float2*>(qs_out + n_blocks * 128u);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = src + b * 144u;
+        uint32_t w0, w1, w2, w3;
+        std::memcpy(&w0, blk, 4);
+        std::memcpy(&w1, blk + 4u, 4);
+        std::memcpy(&w2, blk + 8u, 4);
+        std::memcpy(&w3, blk + 12u, 4);
+        const uint32_t sc0 = w1 & 0x3f3f3f3fu;
+        const uint32_t mn0 = w2 & 0x3f3f3f3fu;
+        const uint32_t sc1 = (w3 & 0x0f0f0f0fu) | ((w1 & 0xc0c0c0c0u) >> 2);
+        const uint32_t mn1 = ((w3 >> 4) & 0x0f0f0f0fu) | ((w2 & 0xc0c0c0c0u) >> 2);
+        const uint32_t sc = sc0 & 0xffu;
+        const uint32_t mn = mn0 & 0xffu;
+        const uint32_t sc_rep = sc * 0x01010101u;
+        const uint32_t mn_rep = mn * 0x01010101u;
+        if (((sc0 ^ sc_rep) | (sc1 ^ sc_rep) | (mn0 ^ mn_rep) | (mn1 ^ mn_rep)) != 0u) return false;
+        const float ds = maya::kernels::f32_from_f16(uint16_t(w0 & 0xffffu));
+        const float dm = maya::kernels::f32_from_f16(uint16_t(w0 >> 16));
+        hdr_out[b] = make_float2(ds * float(sc), -(dm * float(mn)));
+        std::memcpy(qs_out + b * 128u, blk + 16u, 128u);
+    }
+    return true;
+}
+
+void mmvq_tc_register_q4k_const(const void* dev_ptr, int n_in, int n_out) {
+    q4k_const_registry().add(dev_ptr, n_in, n_out);
+}
+
+void mmvq_tc_unregister_q4k_const(const void* dev_ptr) { q4k_const_registry().remove(dev_ptr); }
+
+bool mmvq_tc_is_q4k_const(const void* dev_ptr) { return q4k_const_registry().has(dev_ptr); }
+
+bool mmvq_tc_qkvg_supported(int type, const void* wq, const void* wg, const void* wk, const void* wv,
+                            int n_in, int nq, int ng, int nk, int nv, int ncols) {
+    if (device_units() != kDp4a || type != 12 || !q4k_const_flag()) return false;
+    if (n_in <= 0 || n_in % 256 != 0 || ncols < 1 || ncols > kMmvqTcMaxRows || ncols == 8) return false;
+    if (nq <= 0 || ng <= 0 || nk <= 0 || nv <= 0) return false;
+    if ((nq | ng | nk | nv) & 63) return false;
+    return q4k_const_lookup(wq, n_in, nq) && q4k_const_lookup(wg, n_in, ng) &&
+           q4k_const_lookup(wk, n_in, nk) && q4k_const_lookup(wv, n_in, nv);
+}
+
+void mmvq_tc_qkvg(const void* wq, const void* wg, const void* wk, const void* wv, const void* x_tc,
+                  float* yq, float* yg, float* yk, float* yv, int n_in, int nq, int ng, int nk, int nv, int ncols,
+                  void* stream) {
+    dp4a::run_q4k_const_quad(wq, wg, wk, wv, x_tc, yq, yg, yk, yv, n_in, nq, ng, nk, nv, ncols,
+                             static_cast<cudaStream_t>(stream));
+    launch_check();
+}
+
+bool mmq_tc_qkvg_supported(int type, const void* wq, const void* wg, const void* wk, const void* wv,
+                           int n_in, int nq, int ng, int nk, int nv) {
+    return mmvq_tc_qkvg_supported(type, wq, wg, wk, wv, n_in, nq, ng, nk, nv, 1);
+}
+
+void mmq_tc_qkvg(const void* wq, const void* wg, const void* wk, const void* wv, const void* x_tc,
+                 float* yq, float* yg, float* yk, float* yv, int n_in, int nq, int ng, int nk, int nv, int ncols,
+                 void* stream) {
+    dp4a::run_q4k_const_quad(wq, wg, wk, wv, x_tc, yq, yg, yk, yv, n_in, nq, ng, nk, nv, ncols,
+                             static_cast<cudaStream_t>(stream));
+    launch_check();
+}
+
+bool mmq_tc_up_gate_swiglu_supported(int type_up, const void* w_up, int type_gt, const void* w_gt, int n_in,
+                                     int n_out, int ncols) {
+    if (device_units() != kDp4a || type_up != 12 || type_gt != 12 || !q4k_const_flag()) return false;
+    if (n_in <= 0 || n_in % 256 != 0 || n_out <= 0 || n_out % 256 != 0 || ncols <= 32) return false;
+    return q4k_const_lookup(w_up, n_in, n_out) && q4k_const_lookup(w_gt, n_in, n_out);
+}
+
+void mmq_tc_up_gate_swiglu(const void* w_up, const void* w_gt, const void* act_in, void* act_out, int n_in,
+                           int n_out, int ncols, void* stream) {
+    dp4a::run_q4k_const_up_gate_swiglu(w_up, w_gt, act_in, act_out, n_in, n_out, ncols,
+                                       static_cast<cudaStream_t>(stream));
+    launch_check();
+}
+
+#else
+
+bool mmvq_tc_q4k_const_on() { return false; }
+
+void mmvq_tc_set_q4k_const(bool) {}
+
+bool mmvq_tc_q4k_is_const_host(const void*, std::size_t) { return false; }
+
+void mmvq_tc_pack_q4k_const_host(const void*, std::size_t, void*) {
+    throw std::runtime_error("mmvq_tc_pack_q4k_const_host: not supported on this backend");
+}
+
+bool mmvq_tc_try_pack_q4k_const_host(const void*, std::size_t, void*) { return false; }
+
+void mmvq_tc_register_q4k_const(const void*, int, int) {}
+
+void mmvq_tc_unregister_q4k_const(const void*) {}
+
+bool mmvq_tc_is_q4k_const(const void*) { return false; }
+
+bool mmvq_tc_qkvg_supported(int, const void*, const void*, const void*, const void*, int, int, int, int, int, int) {
+    return false;
+}
+
+void mmvq_tc_qkvg(const void*, const void*, const void*, const void*, const void*, float*, float*, float*, float*,
+                  int, int, int, int, int, int, void*) {
+    throw std::runtime_error("mmvq_tc_qkvg: not supported on this backend");
+}
+
+bool mmq_tc_qkvg_supported(int, const void*, const void*, const void*, const void*, int, int, int, int, int) {
+    return false;
+}
+
+void mmq_tc_qkvg(const void*, const void*, const void*, const void*, const void*, float*, float*, float*, float*,
+                 int, int, int, int, int, int, void*) {
+    throw std::runtime_error("mmq_tc_qkvg: not supported on this backend");
+}
+
+bool mmq_tc_up_gate_swiglu_supported(int, const void*, int, const void*, int, int, int) { return false; }
+
+void mmq_tc_up_gate_swiglu(const void*, const void*, const void*, void*, int, int, int, void*) {
+    throw std::runtime_error("mmq_tc_up_gate_swiglu: not supported on this backend");
 }
 
 #endif

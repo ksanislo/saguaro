@@ -142,5 +142,16 @@ size_t glm_read_mm_bytes(int64_t n_in, int64_t rows);
 void glm_read_mm_prepare(const void* xq, void* xt, int64_t n_in, int64_t rows, void* stream);
 void glm_read_mm(int type, const void* w, const void* xt, float* y, int64_t n_in, int64_t n_out, int64_t rows,
                  void* stream);
+/// Single-launch fused Q+GATE+K+V over registered Q4_K_CONST Planar matrices in prefill.
+bool glm_read_qkvg_supported(int type, const void* wq, const void* wg, const void* wk, const void* wv,
+                             int64_t n_in, int64_t nq, int64_t ng, int64_t nk, int64_t nv);
+void glm_read_qkvg(const void* wq, const void* wg, const void* wk, const void* wv, const void* xt,
+                   float* yq, float* yg, float* yk, float* yv, int64_t n_in, int64_t nq, int64_t ng,
+                   int64_t nk, int64_t nv, int64_t rows, void* stream);
+/// Single-launch fused UP+GATE -> SiLU -> dp4a::act over registered Q4_K_CONST Planar matrices in prefill.
+bool glm_read_up_gate_swiglu_supported(int type_up, const void* w_up, int type_gt, const void* w_gt,
+                                       int64_t n_in, int64_t n_out, int64_t rows);
+void glm_read_up_gate_swiglu(const void* w_up, const void* w_gt, const void* act_in, void* act_out,
+                             int64_t n_in, int64_t n_out, int64_t rows, void* stream);
 
 }  // namespace glimmer::kernels
