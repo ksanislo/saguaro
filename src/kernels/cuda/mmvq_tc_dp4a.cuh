@@ -26,6 +26,58 @@ __global__ void prepare_kernel(const Q81* __restrict__ x, char* __restrict__ out
     reinterpret_cast<float2*>(o + 256)[b & 7] = make_float2(d, float(s));
 }
 
+/// One warp per (column, 32-value block): quantizes FP32 values directly into dp4a::act (320 B / 256 vals),
+/// skipping intermediate Q8_1 storage and prepare_kernel. 0-ULP bitwise identical to quantize_q8_1 + prepare_kernel.
+__device__ __forceinline__ void write_dp4a_block_warp(float v, char* out, int nb, int c, int b, bool live) {
+    const int lane = int(threadIdx.x) & 31;
+    char* const o = out + (std::size_t(c) * (nb >> 3) + (b >> 3)) * kColBytes;
+    if (!live) {
+        reinterpret_cast<int8_t*>(o)[(b & 7) * 32 + lane] = 0;
+        if (lane == 0) reinterpret_cast<float2*>(o + 256)[b & 7] = make_float2(0.0f, 0.0f);
+        return;
+    }
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float d_raw = fminf(__fdiv_rn(amax, 127.0f), 65504.0f);
+    const int8_t q = amax == 0.0f ? int8_t(0) : int8_t(fmaxf(-127.0f, fminf(127.0f, roundf(__fdiv_rn(v, d_raw)))));
+    reinterpret_cast<int8_t*>(o)[(b & 7) * 32 + lane] = q;
+    int s = int(q);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (lane == 0) {
+        const float d_f16 = maya::kernels::f32_from_f16(maya::kernels::f16_from_f32(d_raw));
+        reinterpret_cast<float2*>(o + 256)[b & 7] = make_float2(d_f16, float(s));
+    }
+}
+
+__global__ void prepare_f32_kernel(const float* __restrict__ x, char* __restrict__ out, int nb, int ncols, int cols) {
+    const int id = int(blockIdx.x) * int(blockDim.x >> 5) + int(threadIdx.x >> 5);
+    if (id >= cols * nb) return;
+    const int lane = int(threadIdx.x) & 31, c = id / nb, b = id % nb;
+    const bool live = c < ncols;
+    const float v = live ? x[(std::size_t(c) * nb + b) * 32 + lane] : 0.0f;
+    write_dp4a_block_warp(v, out, nb, c, b, live);
+}
+
+template <bool DoubleSilu>
+__global__ void prepare_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      float* __restrict__ act_out, char* __restrict__ out, int nb, int ncols, int cols) {
+    const int id = int(blockIdx.x) * int(blockDim.x >> 5) + int(threadIdx.x >> 5);
+    if (id >= cols * nb) return;
+    const int lane = int(threadIdx.x) & 31, c = id / nb, b = id % nb;
+    const bool live = c < ncols;
+    float v = 0.0f;
+    if (live) {
+        const std::size_t idx = (std::size_t(c) * nb + b) * 32 + lane;
+        const float g = gate[idx];
+        const float sg = DoubleSilu ? float(double(g) / (1.0 + exp(-double(g)))) : (g / (1.0f + expf(-g)));
+        v = sg * up[idx];
+        if (act_out != nullptr) act_out[idx] = v;
+    }
+    write_dp4a_block_warp(v, out, nb, c, b, live);
+}
+
 // A 256-value block: its bytes, where the code quads start; the fifth bits stand at byte 16
 struct Q4 {
     static constexpr int kBytes = 144, kData = 16;
@@ -267,6 +319,87 @@ __global__ void mv_kernel(const char* __restrict__ w, const char* __restrict__ a
 #endif
 }
 
+/// Low-register single-column narrow form (C=1): loads the column's 64-value activation pair once per step, then
+/// streams one weight row at a time with inline 4/5-bit unpack (no SMEM, no barriers, 0-ULP identical to mv_kernel).
+template <typename F, int R, int MinBlocks>
+__global__ __launch_bounds__(128, MinBlocks) void mv_kernel_opt_c1(const char* __restrict__ w, const char* __restrict__ act,
+                                                                   float* __restrict__ y, int n_in, int n_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 750
+    constexpr float kBase = 12582912.0f;
+    const int l = int(threadIdx.x) & 31, bpr = n_in / 256;
+    const int row0 = (int(blockIdx.x) * int(blockDim.x >> 5) + int(threadIdx.x >> 5)) * R;
+    if (row0 >= n_out) return;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const int row_bytes = bpr * F::kBytes;
+    const int max_r = n_out - 1 - row0;
+    const char* const pw0 = w + std::size_t(row0) * row_bytes;
+    for (int at = l; at < 4 * bpr; at += 32) {
+        const int kb = at >> 2, p = at & 3, wo = kb * F::kBytes, ao = kb * kColBytes;
+        const char* const x = act + ao;
+        const int4 a00 = *reinterpret_cast<const int4*>(x + 64 * p);
+        const int4 a01 = *reinterpret_cast<const int4*>(x + 64 * p + 16);
+        const int4 a10 = *reinterpret_cast<const int4*>(x + 64 * p + 32);
+        const int4 a11 = *reinterpret_cast<const int4*>(x + 64 * p + 48);
+        const float4 sf = *reinterpret_cast<const float4*>(x + 256 + 16 * p);
+        const int bit0 = 8 * (2 * (p & 1));
+        const int bit1 = bit0 + 8;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const char* const pwr = pw0 + std::size_t(r < max_r ? r : max_r) * row_bytes + wo;
+            const uint4 hd = *reinterpret_cast<const uint4*>(pwr);
+            const uint4 v0 = *reinterpret_cast<const uint4*>(pwr + F::kData + 32 * p);
+            const uint4 v1 = *reinterpret_cast<const uint4*>(pwr + F::kData + 32 * p + 16);
+            const uint4 hi0 = F::kHigh ? *reinterpret_cast<const uint4*>(pwr + 16) : make_uint4(0, 0, 0, 0);
+            const uint4 hi1 = F::kHigh ? *reinterpret_cast<const uint4*>(pwr + 32) : make_uint4(0, 0, 0, 0);
+            const half2 dd = *reinterpret_cast<const half2*>(&hd.x);
+            const float ds = __low2float(dd), dm = __high2float(dd);
+            const uint32_t sc = p >= 2 ? (hd.w & 0x0f0f0f0fu) | ((hd.y & 0xc0c0c0c0u) >> 2) : hd.y & 0x3f3f3f3fu;
+            const uint32_t mn = p >= 2 ? ((hd.w >> 4) & 0x0f0f0f0fu) | ((hd.z & 0xc0c0c0c0u) >> 2) : hd.z & 0x3f3f3f3fu;
+            {
+                const float fs = ds * float((sc >> bit0) & 0xffu);
+                const float fm = -(dm * float((mn >> bit0) & 0xffu));
+                const float base = -(fs * kBase);
+                int d = 0x4b400000;
+                d = __dp4a(int(low4(v0.x, hi0.x, 2 * p, F::kHigh)), a00.x, d);
+                d = __dp4a(int(low4(v0.y, hi0.y, 2 * p, F::kHigh)), a00.y, d);
+                d = __dp4a(int(low4(v0.z, hi0.z, 2 * p, F::kHigh)), a00.z, d);
+                d = __dp4a(int(low4(v0.w, hi0.w, 2 * p, F::kHigh)), a00.w, d);
+                d = __dp4a(int(low4(v1.x, hi1.x, 2 * p, F::kHigh)), a01.x, d);
+                d = __dp4a(int(low4(v1.y, hi1.y, 2 * p, F::kHigh)), a01.y, d);
+                d = __dp4a(int(low4(v1.z, hi1.z, 2 * p, F::kHigh)), a01.z, d);
+                d = __dp4a(int(low4(v1.w, hi1.w, 2 * p, F::kHigh)), a01.w, d);
+                acc[r] = fmaf(sf.x, fmaf(fm, sf.y, fmaf(fs, __int_as_float(d), base)), acc[r]);
+            }
+            {
+                const float fs = ds * float((sc >> bit1) & 0xffu);
+                const float fm = -(dm * float((mn >> bit1) & 0xffu));
+                const float base = -(fs * kBase);
+                int d = 0x4b400000;
+                d = __dp4a(int(low4(v0.x >> 4, hi0.x, 2 * p + 1, F::kHigh)), a10.x, d);
+                d = __dp4a(int(low4(v0.y >> 4, hi0.y, 2 * p + 1, F::kHigh)), a10.y, d);
+                d = __dp4a(int(low4(v0.z >> 4, hi0.z, 2 * p + 1, F::kHigh)), a10.z, d);
+                d = __dp4a(int(low4(v0.w >> 4, hi0.w, 2 * p + 1, F::kHigh)), a10.w, d);
+                d = __dp4a(int(low4(v1.x >> 4, hi1.x, 2 * p + 1, F::kHigh)), a11.x, d);
+                d = __dp4a(int(low4(v1.y >> 4, hi1.y, 2 * p + 1, F::kHigh)), a11.y, d);
+                d = __dp4a(int(low4(v1.z >> 4, hi1.z, 2 * p + 1, F::kHigh)), a11.z, d);
+                d = __dp4a(int(low4(v1.w >> 4, hi1.w, 2 * p + 1, F::kHigh)), a11.w, d);
+                acc[r] = fmaf(sf.z, fmaf(fm, sf.w, fmaf(fs, __int_as_float(d), base)), acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], off);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        if (l == r && row0 + r < n_out) y[row0 + r] = acc[r];
+#endif
+}
+
 /// The form for one to two groups of 16 columns, where the weights' bandwidth still counts: a step is a whole 256-value
 /// block, so the weights come in runs of 128 bytes a row (in mm_kernel's runs of 32 they come at a fraction of the
 /// card's rate).  They stand packed in shared memory.
@@ -430,10 +563,49 @@ void launch_narrow(const void* w, const char* act, float* y, int n_in, int n_out
                                                                                    n_in, n_out, ncols);
 }
 
+template <typename F, int C>
+void launch_narrow_opt(const void* w, const char* act, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    constexpr int kW = 4;
+    if constexpr (C == 1) {
+        if (n_out >= 1024 && n_in <= 8192) {
+            constexpr int kR = 4;
+            constexpr int kMinB = F::kHigh ? 4 : 8;
+            mv_kernel_opt_c1<F, kR, kMinB><<<unsigned((n_out + kR * kW - 1) / (kR * kW)), kW * 32, 0, s>>>(
+                static_cast<const char*>(w), act, y, n_in, n_out);
+            return;
+        }
+        mv_kernel<F, 4, 1><<<unsigned((n_out + 4 * kW - 1) / (4 * kW)), kW * 32, 0, s>>>(
+            static_cast<const char*>(w), act, y, n_in, n_out, ncols);
+        return;
+    } else if (n_out < 1024) {
+        // Halve R from 4 to 2 on narrow projections (e.g. k/v) to double grid waves across Pascal SMs.
+        constexpr int kR = 2;
+        mv_kernel<F, kR, C><<<unsigned((n_out + kR * kW - 1) / (kR * kW)), kW * 32, 0, s>>>(
+            static_cast<const char*>(w), act, y, n_in, n_out, ncols);
+    } else {
+        constexpr int kR = 4;
+        mv_kernel<F, kR, C><<<unsigned((n_out + kR * kW - 1) / (kR * kW)), kW * 32, 0, s>>>(
+            static_cast<const char*>(w), act, y, n_in, n_out, ncols);
+    }
+}
+
 void prepare(const void* xq, void* xt, int n_in, int ncols, int cols, cudaStream_t s) {
     const int nb = n_in / 32;
     prepare_kernel<<<unsigned((cols * nb + 31) / 32), 256, 0, s>>>(static_cast<const Q81*>(xq), static_cast<char*>(xt), nb,
                                                                  ncols, cols);
+}
+
+void prepare_f32(const float* x, void* xt, int n_in, int ncols, int cols, cudaStream_t s) {
+    const int nb = n_in / 32;
+    prepare_f32_kernel<<<unsigned((cols * nb + 7) / 8), 256, 0, s>>>(x, static_cast<char*>(xt), nb, ncols, cols);
+}
+
+template <bool DoubleSilu = true>
+void prepare_swiglu(const float* gate, const float* up, float* act_out, void* xt, int n_in, int ncols, int cols,
+                    cudaStream_t s) {
+    const int nb = n_in / 32;
+    prepare_swiglu_kernel<DoubleSilu><<<unsigned((cols * nb + 7) / 8), 256, 0, s>>>(
+        gate, up, act_out, static_cast<char*>(xt), nb, ncols, cols);
 }
 
 template <typename F>
@@ -453,10 +625,26 @@ void run_as(const void* w, const char* act, float* y, int n_in, int n_out, int n
         return launch<F>(form, w, act, y, n_in, n_out, ncols, s);
     }
     if (ncols > 8 && !few) return launch_tile<F>(w, act, y, n_in, n_out, ncols, s);
+    const bool opt = sm61_dp4a_flag();
     for (int c = 0; c < ncols; c += 8) {
         const int n = min(8, ncols - c);
-        const auto go = n == 1 ? launch_narrow<F, 1> : n == 2 ? launch_narrow<F, 2> : n <= 4 ? launch_narrow<F, 4> : launch_narrow<F, 8>;
-        go(w, act + std::size_t(c) * (n_in / 256) * kColBytes, y + std::size_t(c) * n_out, n_in, n_out, n, s);
+        const char* const act_c = act + std::size_t(c) * (n_in / 256) * kColBytes;
+        float* const y_c = y + std::size_t(c) * n_out;
+        if (!opt) {
+            const auto go = n == 1 ? launch_narrow<F, 1> : n == 2 ? launch_narrow<F, 2> : n <= 4 ? launch_narrow<F, 4> : launch_narrow<F, 8>;
+            go(w, act_c, y_c, n_in, n_out, n, s);
+        } else {
+            switch (n) {
+                case 1: launch_narrow_opt<F, 1>(w, act_c, y_c, n_in, n_out, n, s); break;
+                case 2: launch_narrow_opt<F, 2>(w, act_c, y_c, n_in, n_out, n, s); break;
+                case 3: launch_narrow_opt<F, 3>(w, act_c, y_c, n_in, n_out, n, s); break;
+                case 4: launch_narrow_opt<F, 4>(w, act_c, y_c, n_in, n_out, n, s); break;
+                case 5: launch_narrow_opt<F, 5>(w, act_c, y_c, n_in, n_out, n, s); break;
+                case 6: launch_narrow_opt<F, 6>(w, act_c, y_c, n_in, n_out, n, s); break;
+                case 7: launch_narrow_opt<F, 7>(w, act_c, y_c, n_in, n_out, n, s); break;
+                default: launch_narrow_opt<F, 8>(w, act_c, y_c, n_in, n_out, n, s); break;
+            }
+        }
     }
 }
 

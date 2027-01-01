@@ -112,6 +112,13 @@ void glm_read_mm_prepare(const void* xq, void* xt, int64_t n_in, int64_t rows, v
     mt::launch("glm_read", kReadSource, "read_prepare", PrepArgs{xq, xt, (uint32_t) blocks}, {(uint32_t) ((blocks + 255) / 256)}, 256, stream);
     mt::sync("glm_read_mm_prepare", stream);
 }
+bool glm_read_mm_direct_on() { return false; }
+void glm_read_mm_prepare_f32(const float*, void*, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_mm_prepare_f32: not on Metal");
+}
+void glm_read_swiglu_prepare(const float*, const float*, void*, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_swiglu_prepare: not on Metal");
+}
 void glm_read_mm(int type, const void* w, const void* xt, float* y, int64_t n_in, int64_t n_out, int64_t rows, void* stream) {
     if (!glm_read_mm_supported(type, w, n_in)) throw std::invalid_argument("glm_read_mm: Q4_K only on Metal");
     const MmArgs a{w, xt, y, maya::kernels::weight_bytes(type, n_in, 1), (uint64_t) (n_in / 32 * kXtBlock), (uint32_t) n_in, (uint32_t) n_out, (uint32_t) rows};

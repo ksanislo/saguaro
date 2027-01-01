@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
     struct Shape { const char* name; int in, out; };
     const Shape shapes[] = {{"q/gate", 6656, 2048}, {"k/v", 6656, 128}, {"o", 2048, 6656},
                             {"up/gg", 6656, 9984}, {"down", 9984, 6656}, {"head", 6656, 101024}};
-    const int rows_all[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64};
+    const int rows_all[] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64};
     const std::size_t bb = type == 12 ? 144 : 176;
     const std::size_t wmax = std::size_t(101024) * 26 * bb;
     std::mt19937 rng(7);

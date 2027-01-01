@@ -122,9 +122,9 @@ Cmp compare(const float* got, const float* want, size_t n) {
     Cmp c;
     double max_abs = 0, max_want = 0;
     for (size_t k = 0; k < n; ++k) {
-        if (!std::isfinite(want[k])) {
-            if (std::isfinite(got[k])) c.rel = INFINITY;
-            continue;
+        if (!std::isfinite(want[k]) || !std::isfinite(got[k])) {
+            c.rel = INFINITY;
+            return c;
         }
         const double e = std::fabs((double) got[k] - (double) want[k]);
         if (e > max_abs) max_abs = e;
@@ -227,11 +227,141 @@ int exact_check(void* stream) {
                 native_q8_1_interleave(dxq, dxt, n_in, n, stream);
                 native_mmvq_il(t, dw, dxq, dxt, dy, n_in, n_out, n, stream);
             });
-        for (int n : {2, 8, 16, 20, 32, 64})
+        for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 32, 64})
             if (tc) check("mmvq_tc", n, n > 16 ? 1e-3 : 2e-5, [&] {
                 mmvq_tc_prepare(dxq, dxt, n_in, n, stream);
                 mmvq_tc(t, dw, dxt, dy, n_in, n_out, n, stream);
             });
+        // Bitwise 0-ULP A/B parity on sm_61..72 (DP4A): stock vs GLM_SM61_DP4A=1 + direct FP32 prepare,
+        // covering both R=2 (n_out=128, 256) and R=4 (n_out=4096) dispatch branches.
+        if (tc) {
+            const bool saved = mmvq_tc_sm61_dp4a_on();
+            mmvq_tc_set_sm61_dp4a(true);
+            const bool is_dp4a = mmvq_tc_sm61_dp4a_on();
+            if (is_dp4a) {
+                std::vector<float> y_stock((size_t) rows * n_out), y_opt((size_t) rows * n_out);
+                float* dx_dev = nullptr;
+                void* dxt2 = nullptr;
+                if (cudaMalloc((void**) &dx_dev, x.size() * 4) != cudaSuccess || cudaMalloc(&dxt2, xt) != cudaSuccess)
+                    die("dp4a_ab buffers");
+                cudaMemcpy(dx_dev, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+                for (int no : {128, 256, n_out}) {
+                    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16}) {
+                        mmvq_tc_set_sm61_dp4a(false);
+                        mmvq_tc_prepare(dxq, dxt, n_in, n, stream);
+                        mmvq_tc(t, dw, dxt, dy, n_in, no, n, stream);
+                        if (cudaDeviceSynchronize() != cudaSuccess) die("dp4a stock");
+                        cudaMemcpy(y_stock.data(), dy, (size_t) n * no * 4, cudaMemcpyDeviceToHost);
+
+                        mmvq_tc_set_sm61_dp4a(true);
+                        mmvq_tc_prepare_f32(dx_dev, dxt2, n_in, n, stream);
+                        mmvq_tc(t, dw, dxt2, dy, n_in, no, n, stream);
+                        if (cudaDeviceSynchronize() != cudaSuccess) die("dp4a opt");
+                        cudaMemcpy(y_opt.data(), dy, (size_t) n * no * 4, cudaMemcpyDeviceToHost);
+
+                        const bool bit_eq = std::memcmp(y_stock.data(), y_opt.data(), (size_t) n * no * 4) == 0;
+                        bad += !bit_eq;
+                        if (no == n_out || !bit_eq || n == 1 || n == 6 || n == 16)
+                            std::printf("  type %d dp4a_ab_bit o=%4d %2d rows: %s\n", t, no, n,
+                                        bit_eq ? "0-ULP BIT-EXACT" : "FAIL (diff)");
+                    }
+                }
+                if (t == 12) {
+                    // Direct decode swiglu_tc + sandwich_tc + public qkv_gate xq contract (rows=6)
+                    constexpr int rn = 6;
+                    float *dg = nullptr, *du = nullptr, *da = nullptr, *dr = nullptr, *dp = nullptr,
+                          *dpw = nullptr, *dprw = nullptr, *dy2 = nullptr;
+                    void *dxq_ref = nullptr, *dxq_chk = nullptr;
+                    const size_t xq6 = q8_1_bytes(n_in, rn);
+                    if (cudaMalloc((void**) &dg, (size_t) rn * n_in * 4) != cudaSuccess ||
+                        cudaMalloc((void**) &du, (size_t) rn * n_in * 4) != cudaSuccess ||
+                        cudaMalloc((void**) &da, (size_t) rn * n_in * 4) != cudaSuccess ||
+                        cudaMalloc((void**) &dr, (size_t) rn * n_in * 4) != cudaSuccess ||
+                        cudaMalloc((void**) &dp, (size_t) rn * n_in * 4) != cudaSuccess ||
+                        cudaMalloc((void**) &dpw, (size_t) n_in * 4) != cudaSuccess ||
+                        cudaMalloc((void**) &dprw, (size_t) n_in * 4) != cudaSuccess ||
+                        cudaMalloc((void**) &dy2, (size_t) rn * n_out * 4) != cudaSuccess ||
+                        cudaMalloc(&dxq_ref, xq6) != cudaSuccess || cudaMalloc(&dxq_chk, xq6) != cudaSuccess)
+                        die("dp4a direct prep buffers");
+                    cudaMemcpy(dg, x.data(), (size_t) rn * n_in * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(du, x.data() + (size_t) rn * n_in, (size_t) rn * n_in * 4, cudaMemcpyHostToDevice);
+                    std::vector<float> hw_n((size_t) n_in, 1.0f);
+                    for (int i = 0; i < n_in; ++i) hw_n[(size_t) i] = 0.5f + 0.0001f * (float) (i % 97);
+                    cudaMemcpy(dpw, hw_n.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dprw, hw_n.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice);
+
+                    // 1) swiglu_tc vs stock swiglu + gemv_q
+                    mmvq_tc_set_sm61_dp4a(false);
+                    swiglu(dg, du, da, dxq_ref, n_in, rn, stream);
+                    gemv_q(12, dw, dxq_ref, dy, n_in, 256, rn, stream);
+                    mmvq_tc_set_sm61_dp4a(true);
+                    bool sw_tc = swiglu_tc(dg, du, nullptr, dxq_chk, n_in, rn, stream);
+                    gemv_q_shared(12, dw, sw_tc ? nullptr : dxq_chk, dy2, n_in, 256, rn, stream, &sw_tc);
+                    if (cudaDeviceSynchronize() != cudaSuccess) die("swiglu_tc parity");
+                    cudaMemcpy(y_stock.data(), dy, (size_t) rn * 256 * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(y_opt.data(), dy2, (size_t) rn * 256 * 4, cudaMemcpyDeviceToHost);
+                    const bool sw_ok = sw_tc && std::memcmp(y_stock.data(), y_opt.data(), (size_t) rn * 256 * 4) == 0;
+                    bad += !sw_ok;
+                    std::printf("  type 12 swiglu_tc     %2d rows: %s\n", rn, sw_ok ? "0-ULP BIT-EXACT" : "FAIL");
+
+                    // 2) sandwich_tc vs stock sandwich + gemv_q
+                    mmvq_tc_set_sm61_dp4a(false);
+                    sandwich(dg, du, dpw, dprw, 1e-6f, 1e-6f, dr, dp, dxq_ref, n_in, rn, stream);
+                    gemv_q(12, dw, dxq_ref, dy, n_in, 256, rn, stream);
+                    mmvq_tc_set_sm61_dp4a(true);
+                    bool sa_tc = sandwich_tc(dg, du, dpw, dprw, 1e-6f, 1e-6f, dr, dp, dxq_chk, n_in, rn, stream);
+                    gemv_q_shared(12, dw, sa_tc ? nullptr : dxq_chk, dy2, n_in, 256, rn, stream, &sa_tc);
+                    if (cudaDeviceSynchronize() != cudaSuccess) die("sandwich_tc parity");
+                    cudaMemcpy(y_stock.data(), dy, (size_t) rn * 256 * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(y_opt.data(), dy2, (size_t) rn * 256 * 4, cudaMemcpyDeviceToHost);
+                    const bool sa_ok = sa_tc && std::memcmp(y_stock.data(), y_opt.data(), (size_t) rn * 256 * 4) == 0;
+                    bad += !sa_ok;
+                    std::printf("  type 12 sandwich_tc   %2d rows: %s\n", rn, sa_ok ? "0-ULP BIT-EXACT" : "FAIL");
+
+                    // 3) public qkv_gate fills xq identically to quantize_q8_1 even with GLM_SM61_DP4A=1
+                    cudaMemset(dxq_chk, 0x5A, xq6);
+                    quantize_q8_1(dg, dxq_ref, n_in, rn, stream);
+                    qkv_gate(12, dw, dw, dw, dw, dg, dxq_chk, dy, dy2, dy, dy2, n_in, 256, 256, 128, 128, rn, stream);
+                    if (cudaDeviceSynchronize() != cudaSuccess) die("qkv_gate xq contract");
+                    std::vector<uint8_t> hq1(xq6), hq2(xq6);
+                    cudaMemcpy(hq1.data(), dxq_ref, xq6, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hq2.data(), dxq_chk, xq6, cudaMemcpyDeviceToHost);
+                    const bool qg_ok = std::memcmp(hq1.data(), hq2.data(), xq6) == 0;
+                    bad += !qg_ok;
+                    std::printf("  type 12 qkv_gate xq   %2d rows: %s\n", rn, qg_ok ? "0-ULP BIT-EXACT" : "FAIL");
+
+                    for (void* p : {(void*) dg, (void*) du, (void*) da, (void*) dr, (void*) dp, (void*) dpw,
+                                    (void*) dprw, (void*) dy2, dxq_ref, dxq_chk})
+                        cudaFree(p);
+                }
+                cudaFree(dx_dev);
+                cudaFree(dxt2);
+            }
+            // Shortened DFlash-style reuse: 16 rows followed by 6 rows through gemv_q_shared (tests both sm_61 & sm_75+)
+            if (t == 12) {
+                for (bool opt_mode : {false, true}) {
+                    mmvq_tc_set_sm61_dp4a(opt_mode);
+                    std::vector<float> y_indep((size_t) 6 * 256), y_reused((size_t) 6 * 256);
+                    float* dy_tmp = nullptr;
+                    if (cudaMalloc((void**) &dy_tmp, (size_t) 16 * 256 * 4) != cudaSuccess) die("df2_short dy");
+                    // Independent 6-row reference
+                    gemv_q(12, dw, dxq, dy_tmp, n_in, 256, 6, stream);
+                    if (cudaDeviceSynchronize() != cudaSuccess) die("df2_short indep");
+                    cudaMemcpy(y_indep.data(), dy_tmp, (size_t) 6 * 256 * 4, cudaMemcpyDeviceToHost);
+                    // Shared 16-row K/V then 6-row Q (exact final-layer DFlash single-chat pattern)
+                    bool qkv_tc = false;
+                    gemv_q_shared(12, dw, dxq, dy_tmp, n_in, 256, 16, stream, &qkv_tc);
+                    gemv_q_shared(12, dw, dxq, dy_tmp, n_in, 256, 6, stream, &qkv_tc);
+                    if (cudaDeviceSynchronize() != cudaSuccess) die("df2_short reused");
+                    cudaMemcpy(y_reused.data(), dy_tmp, (size_t) 6 * 256 * 4, cudaMemcpyDeviceToHost);
+                    cudaFree(dy_tmp);
+                    const bool ok = std::memcmp(y_indep.data(), y_reused.data(), (size_t) 6 * 256 * 4) == 0;
+                    bad += !ok;
+                    std::printf("  type 12 df2_short 16->6 opt=%d: %s\n", (int) opt_mode, ok ? "0-ULP BIT-EXACT" : "FAIL");
+                }
+            }
+            mmvq_tc_set_sm61_dp4a(saved);
+        }
         if (tc) check("mmq_tc", 64, 1e-3, [&] {
             mmq_tc_prepare(dxq, dxt, n_in, 64, stream);
             mmq_tc(t, dw, dxt, dy, n_in, n_out, 64, stream);

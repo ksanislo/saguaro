@@ -74,4 +74,9 @@ void head_q(int type, const void* w, const void* xq, float* win, int64_t n_in, i
             int64_t rows, int64_t width, int64_t vocab_off, int64_t vocab_len, float logit_scale,
             float softcap, void* stream);
 
+/// Quantize FP32 x (into xq or directly into dp4a::act on sm_61..72) and run head_q in one call.
+void head_from_f32_q(int type, const void* w, const float* x, void* xq, float* win, int64_t n_in, int64_t vocab,
+                     int64_t rows, int64_t width, int64_t vocab_off, int64_t vocab_len, float logit_scale,
+                     float softcap, void* stream);
+
 }  // namespace glimmer::kernels

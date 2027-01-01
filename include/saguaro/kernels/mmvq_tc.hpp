@@ -36,4 +36,18 @@ void mmq_tc(int ggml_type, const void* weights, const void* x_tc, float* y, int 
 /// Benchmarks: (dot products: the first figure is a tile shape, 1 ..) warps sharing a tile's K (1, 2, 4, 8) and groups of 8 columns a launch (1, 2); 0 = the measured choice.
 void mmvq_tc_tune(int ksplit, int groups);
 
+/// Pascal / Volta (sm_61..72) DP4A Q4_K/Q5_K optimization switch (`GLM_SM61_DP4A=1`, off by default):
+/// enables hybrid mv_kernel dispatch (64-reg C=1, R=2 on narrow projections), exact narrow widths C=3,5,6,7,
+/// and direct FP32/SwiGLU/sandwich -> dp4a::act emission with shared tc_ready (0-ULP bit-exact to stock).
+bool mmvq_tc_sm61_dp4a_on();
+void mmvq_tc_set_sm61_dp4a(bool on);
+
+/// Fused quantize + dp4a::act layout directly from FP32 activations (0-ULP bitwise identical to quantize_q8_1 + prepare_kernel).
+void mmvq_tc_prepare_f32(const float* x, void* x_tc, int n_in, int ncols, void* stream);
+void mmq_tc_prepare_f32(const float* x, void* x_tc, int n_in, int ncols, void* stream);
+/// Fused silu(gate) * up + quantize + dp4a::act layout directly into x_tc (optional FP32 act_out if non-null).
+void mmvq_tc_prepare_swiglu(const float* gate, const float* up, float* act_out, void* x_tc, int n_in, int ncols,
+                            void* stream);
+void mmq_tc_prepare_swiglu(const float* gate, const float* up, void* x_tc, int n_in, int ncols, void* stream);
+
 }  // namespace maya::kernels

@@ -381,6 +381,38 @@ __global__ void read_swiglu_kernel(const float* __restrict__ gate, const float* 
     ((int8_t*) o + 4)[l] = amax == 0.0f ? (int8_t) 0 : (int8_t) fmaxf(-127.0f, fminf(127.0f, roundf(x / d)));
 }
 
+#if !defined(__HIPCC__)
+/// Fused prefill silu(gate) * up directly into dp4a::act (320 B / 256 vals); compiled in this non-fast-math TU
+/// so FP32 expf and division match read_swiglu_kernel bit for bit (0-ULP identical to glm_read_swiglu + mmq_tc_prepare).
+__global__ void read_swiglu_dp4a_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                        char* __restrict__ out, int nb, int ncols, int cols) {
+    const int id = int(blockIdx.x) * int(blockDim.x >> 5) + int(threadIdx.x >> 5);
+    if (id >= cols * nb) return;
+    const int lane = int(threadIdx.x) & 31, c = id / nb, b = id % nb;
+    char* const o = out + ((size_t) c * (size_t) (nb >> 3) + (size_t) (b >> 3)) * 320;
+    if (c >= ncols) {
+        ((int8_t*) o)[(b & 7) * 32 + lane] = 0;
+        if (lane == 0) reinterpret_cast<float2*>(o + 256)[b & 7] = make_float2(0.0f, 0.0f);
+        return;
+    }
+    const size_t idx = ((size_t) c * (size_t) nb + (size_t) b) * 32 + (size_t) lane;
+    const float g = gate[idx], x = g / (1.0f + expf(-g)) * up[idx];
+    float amax = fabsf(x);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float d_raw = fminf(amax / 127.0f, 65504.0f);
+    const int8_t q = amax == 0.0f ? (int8_t) 0 : (int8_t) fmaxf(-127.0f, fminf(127.0f, roundf(x / d_raw)));
+    ((int8_t*) o)[(b & 7) * 32 + lane] = q;
+    int s = (int) q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (lane == 0) {
+        const float d_f16 = maya::kernels::f32_from_f16(maya::kernels::f16_from_f32(d_raw));
+        reinterpret_cast<float2*>(o + 256)[b & 7] = make_float2(d_f16, (float) s);
+    }
+}
+#endif
+
 }  // namespace
 
 void glm_read_swiglu(const float* gate, const float* up, void* xq, int64_t n, int64_t rows, void* stream) {
@@ -519,6 +551,29 @@ bool glm_read_mm_supported(int type, const void* w, int64_t n_in) {
 size_t glm_read_mm_bytes(int64_t n_in, int64_t rows) { return maya::kernels::mmq_tc_act_bytes((int) n_in, (int) rows); }
 void glm_read_mm_prepare(const void* xq, void* xt, int64_t n_in, int64_t rows, void* stream) {
     maya::kernels::mmq_tc_prepare(xq, xt, (int) n_in, (int) rows, stream);
+}
+bool glm_read_mm_direct_on() { return maya::kernels::mmvq_tc_sm61_dp4a_on(); }
+void glm_read_mm_prepare_f32(const float* x, void* xt, int64_t n_in, int64_t rows, void* stream) {
+    maya::kernels::mmq_tc_prepare_f32(x, xt, (int) n_in, (int) rows, stream);
+}
+void glm_read_swiglu_prepare(const float* gate, const float* up, void* xt, int64_t n, int64_t rows, void* stream) {
+#if !defined(__HIPCC__)
+    if (n <= 0 || n % 256 != 0 || rows < 1)
+        throw std::invalid_argument("glm_read_swiglu_prepare: n must be a multiple of 256");
+    const int nb = (int) (n / 32);
+    const int cols = (int) ((rows + 63) / 64 * 64);
+    read_swiglu_dp4a_kernel<<<(unsigned) ((cols * nb + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+        gate, up, (char*) xt, nb, (int) rows, cols);
+    check("glm_read_swiglu_prepare");
+#else
+    (void) gate;
+    (void) up;
+    (void) xt;
+    (void) n;
+    (void) rows;
+    (void) stream;
+    throw std::runtime_error("glm_read_swiglu_prepare: DP4A CUDA devices only");
+#endif
 }
 void glm_read_mm(int type, const void* w, const void* xt, float* y, int64_t n_in, int64_t n_out, int64_t rows,
                  void* stream) {

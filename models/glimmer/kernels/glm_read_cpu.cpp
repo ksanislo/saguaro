@@ -30,6 +30,13 @@ size_t glm_read_mm_bytes(int64_t, int64_t) { return 0; }
 void glm_read_mm_prepare(const void*, void*, int64_t, int64_t, void*) {
     throw std::runtime_error("glm_read_mm: not in this build");
 }
+bool glm_read_mm_direct_on() { return false; }
+void glm_read_mm_prepare_f32(const float*, void*, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_mm: not in this build");
+}
+void glm_read_swiglu_prepare(const float*, const float*, void*, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_mm: not in this build");
+}
 void glm_read_mm(int, const void*, const void*, float*, int64_t, int64_t, int64_t, void*) {
     throw std::runtime_error("glm_read_mm: not in this build");
 }
