@@ -304,7 +304,7 @@ if(MAYA_BUILD_TESTS)
     # manager's cards, never in the CPU ctest's glimmer label.
     add_executable(glm_fast_routes_device_test tests/glm_fast_routes_device_test.cpp)
     target_include_directories(glm_fast_routes_device_test PRIVATE ${_maya_gpu_include_directories})
-    target_link_libraries(glm_fast_routes_device_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+    target_link_libraries(glm_fast_routes_device_test PRIVATE glimmer_head glimmer_kernels maya_kernels ${_maya_gpu_runtime_target})
     add_test(NAME glm_fast_routes_device_test COMMAND glm_fast_routes_device_test)
     set_tests_properties(glm_fast_routes_device_test PROPERTIES LABELS glimmer-device
                          SKIP_RETURN_CODE 77 TIMEOUT 900)

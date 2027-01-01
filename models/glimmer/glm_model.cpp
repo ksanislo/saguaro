@@ -513,6 +513,8 @@ struct GlimmerModel::Impl {
         drafter.reset();
         df2.reset();
         members.clear();
+        for (const void* p : q4k_const_ptrs) mk::q4k_const_unregister(p);
+        q4k_const_ptrs.clear();
         for (auto& [dev, p] : uploads) {
             gm::set_device(dev);
             gm::dev_free(p);
@@ -581,6 +583,11 @@ struct GlimmerModel::Impl {
 
     // the weights (the backend's pointer space; the embedding host)
     std::vector<std::pair<int, void*>> uploads;   // (card, allocation)
+    std::vector<const void*> q4k_const_ptrs;      // registered Q4_K_CONST Planar pointers
+    std::vector<uint8_t> q4k_pack_scratch;        // reusable host scratch during load-time packing
+    std::unordered_map<const void*, bool> q4k_const_checked;   // uniformity verified during slab pre-sizing
+    size_t q4k_const_count = 0, q4k_const_saved = 0;
+    bool listing_for_slab = false;                // true only during do_bind() slab pre-sizing
     char* slab = nullptr;                         // the lone card's one weight allocation: the next free byte
     size_t slab_left = 0, slab_expect = 0;
     // The placement's host_ffn matrices.  The host lets the last ModelConfig::host_units_loaded of them stand on the
@@ -819,11 +826,57 @@ struct GlimmerModel::Impl {
         gm::h2d(d, src, nb);
         return d;
     }
+    bool q4k_planar_eligible(int type, int64_t n_in, int64_t n_out) const {
+        return gm::device_backend() && quant_path && mk::q4k_const_pack_on() && !placement.cpu_slice() &&
+               type == mk::kQ4_K && n_in > 0 && n_in % 256 == 0 && n_in <= 33280 && n_out > 0;
+    }
+    const void* upload_matrix_bytes(int dev, const void* src, int type, int64_t n_in, int64_t n_out, size_t raw_nb,
+                                    uint64_t* acct) {
+        if (q4k_planar_eligible(type, n_in, n_out)) {
+            const size_t n_blocks = (size_t) n_out * (size_t) (n_in / 256);
+            if (n_blocks * 144u == raw_nb) {
+                const size_t packed_nb = mk::q4k_const_packed_bytes(n_blocks);
+                if (listing) {
+                    bool is_const = false;
+                    if (listing_for_slab && src != nullptr) {
+                        auto it = q4k_const_checked.find(src);
+                        if (it != q4k_const_checked.end()) {
+                            is_const = it->second;
+                        } else {
+                            is_const = mk::q4k_is_const_host(src, n_blocks);
+                            q4k_const_checked.emplace(src, is_const);
+                        }
+                    }
+                    const size_t sz = is_const ? packed_nb : raw_nb;
+                    if (acct) *acct += sz;
+                    return keep(dev, nullptr, sz);
+                }
+                const auto it = q4k_const_checked.find(src);
+                if (it == q4k_const_checked.end() || it->second) {
+                    q4k_pack_scratch.resize(packed_nb);
+                    if (mk::q4k_const_try_pack_host(src, n_blocks, q4k_pack_scratch.data())) {
+                        if (acct) *acct += packed_nb;
+                        const void* d = keep(dev, q4k_pack_scratch.data(), packed_nb);
+                        mk::q4k_const_register(d, n_in, n_out);
+                        q4k_const_ptrs.push_back(d);
+                        ++q4k_const_count;
+                        q4k_const_saved += (raw_nb - packed_nb);
+                        return d;
+                    }
+                }
+            }
+        }
+        if (acct) *acct += raw_nb;
+        if (!gm::device_backend() && !listing) return src;
+        return keep(dev, src, raw_nb);
+    }
     const void* upload(int dev, const gl::LoadedFile& f, const std::string& name, int* type, uint64_t* acct) {
         const maya::TensorInfo* t = tensor(f, name);
         if (type) *type = (int) t->type;
         const void* src = f.file->tensor_data(*t);
         const size_t nb = tensor_bytes(*t);
+        if (t->shape.size() == 2 && (int) t->type == mk::kQ4_K)
+            return upload_matrix_bytes(dev, src, (int) t->type, (int64_t) t->shape[0], (int64_t) t->shape[1], nb, acct);
         if (acct) *acct += nb;
         if (!gm::device_backend() && !listing) return src;
         return keep(dev, src, nb);
@@ -837,9 +890,7 @@ struct GlimmerModel::Impl {
         if (type) *type = (int) t->type;
         const size_t rb = tensor_bytes(*t) / (size_t) t->shape[1];
         const char* src = (const char*) f.file->tensor_data(*t) + (size_t) r0 * rb;
-        if (acct) *acct += (size_t) n * rb;
-        if (!gm::device_backend() && !listing) return src;
-        return keep(dev, src, (size_t) n * rb);
+        return upload_matrix_bytes(dev, src, (int) t->type, (int64_t) t->shape[0], n, (size_t) n * rb, acct);
     }
     // Columns [c0, c0 + n) of every row (the row split's input cut): whole blocks of the row's type.
     const void* upload_cols(int dev, const gl::LoadedFile& f, const std::string& name, int64_t c0, int64_t n,
@@ -856,12 +907,24 @@ struct GlimmerModel::Impl {
                                      ") is not whole " + std::to_string(be) + "-element blocks");
         const size_t rb = (size_t) (n_in / be) * (size_t) bb, cb = (size_t) (n / be) * (size_t) bb;
         const size_t off = (size_t) (c0 / be) * (size_t) bb;
-        if (listing) return keep(dev, nullptr, (size_t) n_out * cb);
+        if (listing) {
+            bool is_const = false;
+            if (listing_for_slab && q4k_planar_eligible((int) t->type, n, n_out)) {
+                const char* src = (const char*) f.file->tensor_data(*t);
+                const size_t row_blocks = (size_t) (n / 256);
+                is_const = true;
+                for (int64_t r = 0; r < n_out && is_const; ++r)
+                    is_const = mk::q4k_is_const_host(src + (size_t) r * rb + off, row_blocks);
+            }
+            const size_t sz =
+                is_const ? mk::q4k_const_packed_bytes((size_t) n_out * (size_t) (n / 256)) : (size_t) n_out * cb;
+            if (acct) *acct += sz;
+            return keep(dev, nullptr, sz);
+        }
         std::vector<char> h((size_t) n_out * cb);
         const char* src = (const char*) f.file->tensor_data(*t);
         for (int64_t r = 0; r < n_out; ++r) std::memcpy(h.data() + (size_t) r * cb, src + (size_t) r * rb + off, cb);
-        if (acct) *acct += h.size();
-        return keep(dev, h.data(), h.size());
+        return upload_matrix_bytes(dev, h.data(), (int) t->type, n, n_out, h.size(), acct);
     }
     const float* upload_f32(int dev, const gl::LoadedFile& f, const std::string& name, uint64_t* acct) {
         const maya::TensorInfo* t = tensor(f, name);
@@ -1429,11 +1492,14 @@ struct GlimmerModel::Impl {
 
         make_members();
         if (slabbed()) {
+            gm::set_device(M(0).g.dev);
             std::vector<size_t> all;
             listing = &all;
+            listing_for_slab = true;
             bind_member(M(0), nullptr);
             if (with_drafter) bind_drafter(M(0), nullptr);
             listing = nullptr;
+            listing_for_slab = false;
             for (const size_t b : all) slab_expect += slab_bytes(b);
             held.clear();
             make_members();
@@ -1446,6 +1512,17 @@ struct GlimmerModel::Impl {
             gm::set_device(dm.g.dev);
             bind_drafter(dm, &weight_bytes_of[(size_t) placement.drafter_member]);
             dm.w.d.n_taps = n_taps;
+        }
+        q4k_pack_scratch.clear();
+        q4k_pack_scratch.shrink_to_fit();
+        q4k_const_checked.clear();
+        if (q4k_const_count > 0) {
+            for (int i = 0; i < placement.n(); ++i) {
+                gm::set_device(M(i).g.dev);
+                mk::gemv_q_reserve(nullptr);
+            }
+            std::fprintf(stderr, "glimmer: Q4_K_CONST Planar packed %zu tensors (%.1f MiB VRAM saved)\n",
+                         q4k_const_count, (double) q4k_const_saved / (1024.0 * 1024.0));
         }
         build_handoffs();
 
@@ -2500,10 +2577,17 @@ struct GlimmerModel::Impl {
         void *const xq = r.b[R::XQ].p, *const xt = r.b[R::XT].p;
         mk::quantize_q8_1(r.f(R::CUR), xq, E, m, s);
         gk::glm_read_mm_prepare(xq, xt, E, m, s);
-        gk::glm_read_mm(W.type_q, W.w_q, xt, r.f(R::Q), E, qd, m, s);
-        gk::glm_read_mm(W.type_gate, W.w_gate, xt, r.f(R::GATE), E, qd, m, s);
-        gk::glm_read_mm(W.type_k, W.w_k, xt, r.f(R::KK), E, kd, m, s);
-        gk::glm_read_mm(W.type_v, W.w_v, xt, r.f(R::VV), E, kd, m, s);
+        const int shared = W.shared_qkvg();
+        if (shared == mk::kQ4_K &&
+            gk::glm_read_qkvg_supported(shared, W.w_q, W.w_gate, W.w_k, W.w_v, E, qd, qd, kd, kd)) {
+            gk::glm_read_qkvg(W.w_q, W.w_gate, W.w_k, W.w_v, xt, r.f(R::Q), r.f(R::GATE), r.f(R::KK), r.f(R::VV),
+                              E, qd, qd, kd, kd, m, s);
+        } else {
+            gk::glm_read_mm(W.type_q, W.w_q, xt, r.f(R::Q), E, qd, m, s);
+            gk::glm_read_mm(W.type_gate, W.w_gate, xt, r.f(R::GATE), E, qd, m, s);
+            gk::glm_read_mm(W.type_k, W.w_k, xt, r.f(R::KK), E, kd, m, s);
+            gk::glm_read_mm(W.type_v, W.w_v, xt, r.f(R::VV), E, kd, m, s);
+        }
         mk::glimmer_qk_rms_norm(r.f(R::Q), W.q_norm, r.f(R::QN), m * heads, hd, eps, s);
         mk::glimmer_qk_rms_norm(r.f(R::KK), W.k_norm, r.f(R::KN), m * kvn, hd, eps, s);
         const bool local = is_local[(size_t) il] != 0;
@@ -2566,11 +2650,19 @@ struct GlimmerModel::Impl {
         void *const xq = r.b[R::XQ].p, *const xt = r.b[R::XT].p;
         mk::sandwich(r.f(R::Y), x, W.post_attn_norm, W.ffn_norm, post_eps, eps, r.f(R::RES), r.f(R::PRE), xq, E, m, s);
         gk::glm_read_mm_prepare(xq, xt, E, m, s);
-        with_ffn(W, 0, W.w_up, s, [&](const void* p) { gk::glm_read_mm(W.type_up, p, xt, r.f(R::UP), E, fn, m, s); });
-        with_ffn(W, 1, W.w_gg, s, [&](const void* p) { gk::glm_read_mm(W.type_gg, p, xt, r.f(R::GT), E, fn, m, s); });
-        gk::glm_read_swiglu(r.f(R::GT), r.f(R::UP), xq, fn, m, s);
-        gk::glm_read_mm_prepare(xq, xt, fn, m, s);
-        with_ffn(W, 2, W.w_down, s, [&](const void* p) { gk::glm_read_mm(W.type_down, p, xt, r.f(R::DOWN), fn, E, m, s); });
+        if (W.host[0] < 0 && W.host[1] < 0 && r.b[R::UP].bytes >= gk::glm_read_mm_bytes(fn, m) &&
+            gk::glm_read_up_gate_swiglu_supported(W.type_up, W.w_up, W.type_gg, W.w_gg, E, fn, m)) {
+            gk::glm_read_up_gate_swiglu(W.w_up, W.w_gg, xt, r.b[R::UP].p, E, fn, m, s);
+            with_ffn(W, 2, W.w_down, s, [&](const void* p) {
+                gk::glm_read_mm(W.type_down, p, r.b[R::UP].p, r.f(R::DOWN), fn, E, m, s);
+            });
+        } else {
+            with_ffn(W, 0, W.w_up, s, [&](const void* p) { gk::glm_read_mm(W.type_up, p, xt, r.f(R::UP), E, fn, m, s); });
+            with_ffn(W, 1, W.w_gg, s, [&](const void* p) { gk::glm_read_mm(W.type_gg, p, xt, r.f(R::GT), E, fn, m, s); });
+            gk::glm_read_swiglu(r.f(R::GT), r.f(R::UP), xq, fn, m, s);
+            gk::glm_read_mm_prepare(xq, xt, fn, m, s);
+            with_ffn(W, 2, W.w_down, s, [&](const void* p) { gk::glm_read_mm(W.type_down, p, xt, r.f(R::DOWN), fn, E, m, s); });
+        }
     }
 
     // A pass's taps: [row][tap][E] on the drafter's card, [tap][row][E] pinned for those of the stages before it.

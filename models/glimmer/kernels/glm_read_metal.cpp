@@ -118,5 +118,19 @@ void glm_read_mm(int type, const void* w, const void* xt, float* y, int64_t n_in
     mt::launch("glm_read", kReadSource, "read_mm_q4k", a, {(uint32_t) ((n_out + 63) / 64), (uint32_t) ((rows + 31) / 32)}, 128, stream);
     mt::sync("glm_read_mm", stream);
 }
+bool glm_read_qkvg_supported(int, const void*, const void*, const void*, const void*, int64_t, int64_t, int64_t,
+                             int64_t, int64_t) {
+    return false;
+}
+void glm_read_qkvg(const void*, const void*, const void*, const void*, const void*, float*, float*, float*, float*,
+                   int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_qkvg: not on Metal");
+}
+bool glm_read_up_gate_swiglu_supported(int, const void*, int, const void*, int64_t, int64_t, int64_t) {
+    return false;
+}
+void glm_read_up_gate_swiglu(const void*, const void*, const void*, void*, int64_t, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_up_gate_swiglu: not on Metal");
+}
 
 }  // namespace glimmer::kernels

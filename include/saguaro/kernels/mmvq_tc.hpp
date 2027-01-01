@@ -36,4 +36,38 @@ void mmq_tc(int ggml_type, const void* weights, const void* x_tc, float* y, int 
 /// Benchmarks: (dot products: the first figure is a tile shape, 1 ..) warps sharing a tile's K (1, 2, 4, 8) and groups of 8 columns a launch (1, 2); 0 = the measured choice.
 void mmvq_tc_tune(int ksplit, int groups);
 
+/// True on sm_61..72 (DP4A path) when GLM_Q4K_CONST=1 is enabled (load-time lossless Q4_K_CONST Planar repacking
+/// and fused Q+GATE+K+V / prefill UP+GATE->SwiGLU->dp4a::act projections).  Off by default.
+bool mmvq_tc_q4k_const_on();
+void mmvq_tc_set_q4k_const(bool on);
+/// Exact lossless check: returns true iff every block in raw_q4k (n_blocks * 144 B) has constant sc[0..7] & mn[0..7].
+bool mmvq_tc_q4k_is_const_host(const void* raw_q4k, std::size_t n_blocks);
+/// Byte size of a packed Q4_K_CONST Planar tensor: n_blocks * 136 B (128 B qs_plane + 8 B float2 hdr_plane).
+inline constexpr std::size_t mmvq_tc_q4k_const_bytes(std::size_t n_blocks) noexcept { return n_blocks * 136u; }
+/// Repack raw Q4_K blocks (verified const via mmvq_tc_q4k_is_const_host) into 128B-aligned qs_plane + float2 hdr_plane.
+void mmvq_tc_pack_q4k_const_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar);
+/// Single-pass verify + pack: returns true iff every block is const and writes packed planar output into dst_planar.
+bool mmvq_tc_try_pack_q4k_const_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar);
+/// Register / unregister a device Q4_K_CONST Planar weight pointer in the DP4A dispatch registry.
+void mmvq_tc_register_q4k_const(const void* dev_ptr, int n_in, int n_out);
+void mmvq_tc_unregister_q4k_const(const void* dev_ptr);
+bool mmvq_tc_is_q4k_const(const void* dev_ptr);
+
+/// Single-launch fused Q+GATE+K+V over 4 registered Q4_K_CONST Planar matrices sharing one dp4a::act buffer.
+bool mmvq_tc_qkvg_supported(int ggml_type, const void* wq, const void* wg, const void* wk, const void* wv,
+                            int n_in, int nq, int ng, int nk, int nv, int ncols);
+void mmvq_tc_qkvg(const void* wq, const void* wg, const void* wk, const void* wv, const void* x_tc,
+                  float* yq, float* yg, float* yk, float* yv, int n_in, int nq, int ng, int nk, int nv, int ncols,
+                  void* stream);
+bool mmq_tc_qkvg_supported(int ggml_type, const void* wq, const void* wg, const void* wk, const void* wv,
+                           int n_in, int nq, int ng, int nk, int nv);
+void mmq_tc_qkvg(const void* wq, const void* wg, const void* wk, const void* wv, const void* x_tc,
+                 float* yq, float* yg, float* yk, float* yv, int n_in, int nq, int ng, int nk, int nv, int ncols,
+                 void* stream);
+/// Single-launch prefill fused UP+GATE -> SiLU -> dp4a::act over 2 registered Q4_K_CONST Planar matrices.
+bool mmq_tc_up_gate_swiglu_supported(int type_up, const void* w_up, int type_gt, const void* w_gt, int n_in,
+                                     int n_out, int ncols);
+void mmq_tc_up_gate_swiglu(const void* w_up, const void* w_gt, const void* act_in, void* act_out, int n_in,
+                           int n_out, int ncols, void* stream);
+
 }  // namespace maya::kernels

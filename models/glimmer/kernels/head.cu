@@ -153,6 +153,8 @@ void head(int type, const void* w, const float* x, float* win, int64_t n_in, int
           float softcap, void* stream) {
     require(type, n_in);
     require_shard(vocab, width, vocab_off, vocab_len);
+    if (maya::kernels::q4k_const_is_packed(w))
+        throw std::runtime_error("glimmer::kernels::head: refusing raw Q4_K kernel on Q4_K_CONST packed weights");
     if (rows <= 0) return;
     const int64_t wr = (int64_t) weight_bytes(type, n_in, 1);
     const float inv_cap = head_inv_cap(softcap);
@@ -198,6 +200,8 @@ void head_q(int type, const void* w, const void* xq, float* win, int64_t n_in, i
             return;
         }
     }
+    if (maya::kernels::q4k_const_is_packed(w))
+        throw std::runtime_error("glimmer::kernels::head_q: refusing raw Q4_K fallback on Q4_K_CONST packed weights");
     for (int64_t r0 = 0; r0 < rows; r0 += row_chunk(rows)) {
         const int64_t rc = rows - r0 < row_chunk(rows) ? rows - r0 : row_chunk(rows);
         const int64_t n = rc * vocab_len;

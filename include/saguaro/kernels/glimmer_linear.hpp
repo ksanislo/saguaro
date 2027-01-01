@@ -202,6 +202,15 @@ void gemv(int type, const void* w, const float* x, float* y, std::int64_t n_in, 
 void gemv_q(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
             std::int64_t rows, void* stream);
 
+/// True on sm_61 when GLM_Q4K_CONST=1 load-time Q4_K_CONST Planar repacking is enabled.
+bool q4k_const_pack_on();
+bool q4k_is_const_host(const void* raw_q4k, std::size_t n_blocks);
+void q4k_const_pack_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar);
+bool q4k_const_try_pack_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar);
+void q4k_const_register(const void* dev_ptr, std::int64_t n_in, std::int64_t n_out);
+void q4k_const_unregister(const void* dev_ptr);
+bool q4k_const_is_packed(const void* dev_ptr);
+
 /// One layer's four projections in one call: q (rows, n_q), the attention output gate (rows, n_gate),
 /// k and v (rows, n_k / n_v).  The activation is quantised ONCE into xq and all four read that one
 //  buffer, which is the fusion's whole point - four projections, one quantisation pass.
@@ -344,6 +353,21 @@ inline void gemv_q(int type, const void* w, const void* xq, float* y, std::int64
                   std::int64_t rows, void* stream) {
     cpu::gemv_q(type, w, xq, y, n_in, n_out, rows, stream);
 }
+inline bool q4k_const_pack_on() { return cpu::q4k_const_pack_on(); }
+inline bool q4k_is_const_host(const void* raw_q4k, std::size_t n_blocks) {
+    return cpu::q4k_is_const_host(raw_q4k, n_blocks);
+}
+inline void q4k_const_pack_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar) {
+    cpu::q4k_const_pack_host(raw_q4k, n_blocks, dst_planar);
+}
+inline bool q4k_const_try_pack_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar) {
+    return cpu::q4k_const_try_pack_host(raw_q4k, n_blocks, dst_planar);
+}
+inline void q4k_const_register(const void* dev_ptr, std::int64_t n_in, std::int64_t n_out) {
+    cpu::q4k_const_register(dev_ptr, n_in, n_out);
+}
+inline void q4k_const_unregister(const void* dev_ptr) { cpu::q4k_const_unregister(dev_ptr); }
+inline bool q4k_const_is_packed(const void* dev_ptr) { return cpu::q4k_const_is_packed(dev_ptr); }
 inline void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
                     const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
                     std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
@@ -399,6 +423,9 @@ inline void sandwich_i8(const float* y, const float* xin, const float* post_w, c
     cpu::sandwich_i8(y, xin, post_w, pre_w, eps_post, eps, res_out, pre, preq, n, rows, stream);
 }
 #endif
+
+/// Byte size of a packed Q4_K_CONST Planar tensor: 136 bytes per 256-value block.
+inline constexpr std::size_t q4k_const_packed_bytes(std::size_t n_blocks) noexcept { return n_blocks * 136u; }
 
 // ---- the per-arch-class activation-path setting (Q4 step 2).  The default is q8_1 on every class
 // until G2 decides per arch (the G2 bar is the manager's; PLAN-glimmer Q4 / GR7: per-token INT8

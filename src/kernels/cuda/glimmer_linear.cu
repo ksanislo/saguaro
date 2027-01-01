@@ -432,6 +432,8 @@ void quantize_q8_1(const float* x, void* xq, int64_t n_in, int64_t rows, void* s
 void gemv(int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t rows,
           void* stream) {
     require(type, n_in);
+    if (mmvq_tc_is_q4k_const(w))
+        throw std::runtime_error("maya::kernels::gemv: refusing raw Q4_K kernel on Q4_K_CONST packed weights");
     if (rows <= 0) return;
     const int64_t wr = (int64_t) weight_bytes(type, n_in, 1);
     for (int64_t r0 = 0; r0 < rows; r0 += row_chunk(rows)) {
@@ -490,8 +492,13 @@ void gemv_q_routed(int type, const void* w, const void* xq, float* y, int64_t n_
                     sync("maya::kernels::gemv_q", stream);
                     continue;
                 }
+                if (mmvq_tc_is_q4k_const(w))
+                    throw std::runtime_error(
+                        "maya::kernels::gemv_q: Q4_K_CONST packed weights require mmvq_tc scratch (refusing raw fallback)");
                 rc = glm_mmvq::route_group(rc);   // the family's plain kernels, 8 rows at a time
             }
+            if (mmvq_tc_is_q4k_const(w))
+                throw std::runtime_error("maya::kernels::gemv_q: refusing raw Q4_K kernel on Q4_K_CONST packed weights");
             if (route == glm_mmvq::kMmvqIl) {
                 // QFN's interleaved shape (verify.cpp:1812-1825): the copy of the group's q8_1 blocks, then
                 // the rows-a-warp kernel over it.  No scratch (allocation failed): the family's plain
@@ -511,6 +518,8 @@ void gemv_q_routed(int type, const void* w, const void* xq, float* y, int64_t n_
         }
         return;
     }
+    if (mmvq_tc_is_q4k_const(w))
+        throw std::runtime_error("maya::kernels::gemv_q: refusing raw Q4_K kernel on Q4_K_CONST packed weights");
     const int64_t wr = (int64_t) weight_bytes(type, n_in, 1);
     const int64_t xr = (int64_t) q8_1_row_bytes(n_in);
     for (int64_t r0 = 0; r0 < rows; r0 += row_chunk(rows)) {
@@ -542,12 +551,49 @@ void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, cons
               int64_t n_q, int64_t n_gate, int64_t n_k, int64_t n_v, int64_t rows, void* stream) {
     require(type, n_in);
     quantize_q8_1(x, xq, n_in, rows, stream);
+    if (rows >= 1 && rows <= kMmvqTcMaxRows && glm_mmvq_on() && glm_mmvq_routes(type, n_in, n_q) &&
+        glm_mmvq::tc_takes(device_cc(), type, rows, n_in, n_q) &&
+        mmvq_tc_qkvg_supported(type, wq, w_gate, wk, wv, (int) n_in, (int) n_q, (int) n_gate, (int) n_k,
+                               (int) n_v, (int) rows)) {
+        void* const s = routed_stream(stream);
+        uint8_t* const xt = tc_scratch(mmvq_tc_act_bytes((int) n_in, (int) rows), s);
+        if (xt != nullptr) {
+            mmvq_tc_prepare(xq, xt, (int) n_in, (int) rows, s);
+            mmvq_tc_qkvg(wq, w_gate, wk, wv, xt, y_q, y_gate, y_k, y_v, (int) n_in, (int) n_q, (int) n_gate,
+                         (int) n_k, (int) n_v, (int) rows, s);
+            check("maya::kernels::qkv_gate");
+            sync("maya::kernels::qkv_gate", stream);
+            return;
+        }
+    }
     bool tc_ready = false;
     gemv_q_routed(type, wq, xq, y_q, n_in, n_q, rows, stream, &tc_ready);
     gemv_q_routed(type, w_gate, xq, y_gate, n_in, n_gate, rows, stream, &tc_ready);
     gemv_q_routed(type, wk, xq, y_k, n_in, n_k, rows, stream, &tc_ready);
     gemv_q_routed(type, wv, xq, y_v, n_in, n_v, rows, stream, &tc_ready);
 }
+
+bool q4k_const_pack_on() { return glm_mmvq_on() && device_cc() == 61 && mmvq_tc_q4k_const_on(); }
+
+bool q4k_is_const_host(const void* raw_q4k, std::size_t n_blocks) {
+    return mmvq_tc_q4k_is_const_host(raw_q4k, n_blocks);
+}
+
+void q4k_const_pack_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar) {
+    mmvq_tc_pack_q4k_const_host(raw_q4k, n_blocks, dst_planar);
+}
+
+bool q4k_const_try_pack_host(const void* raw_q4k, std::size_t n_blocks, void* dst_planar) {
+    return mmvq_tc_try_pack_q4k_const_host(raw_q4k, n_blocks, dst_planar);
+}
+
+void q4k_const_register(const void* dev_ptr, int64_t n_in, int64_t n_out) {
+    mmvq_tc_register_q4k_const(dev_ptr, (int) n_in, (int) n_out);
+}
+
+void q4k_const_unregister(const void* dev_ptr) { mmvq_tc_unregister_q4k_const(dev_ptr); }
+
+bool q4k_const_is_packed(const void* dev_ptr) { return mmvq_tc_is_q4k_const(dev_ptr); }
 
 void silu_mul(const float* gate, const float* up, float* act, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -624,6 +670,8 @@ void quantize_act_i8(const float* x, void* xq, int64_t n_in, int64_t rows, void*
 void gemv_q_i8(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out,
                int64_t rows, void* stream) {
     require(type, n_in);
+    if (mmvq_tc_is_q4k_const(w))
+        throw std::runtime_error("maya::kernels::gemv_q_i8: refusing raw Q4_K kernel on Q4_K_CONST packed weights");
     if (rows <= 0) return;
     const int64_t wr = (int64_t) weight_bytes(type, n_in, 1);
     const int64_t xr = (int64_t) act_i8_row_bytes(n_in);
