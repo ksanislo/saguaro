@@ -211,4 +211,29 @@ void head_q(int type, const void* w, const void* xq, float* win, int64_t n_in, i
     }
 }
 
+void head_from_f32_q(int type, const void* w, const float* x, void* xq, float* win, int64_t n_in, int64_t vocab,
+                     int64_t rows, int64_t width, int64_t vocab_off, int64_t vocab_len, float logit_scale,
+                     float softcap, void* stream) {
+    require(type, n_in);
+    require_shard(vocab, width, vocab_off, vocab_len);
+    if (rows <= 0) return;
+    if (maya::kernels::gemv_q_dp4a_direct(type, n_in, vocab_len, rows)) {
+        const bool in_place = width == 1 && vocab_len == vocab;
+        float* const dot = in_place ? win : dot_scratch((size_t) rows * (size_t) vocab_len * sizeof(float), stream);
+        if (dot != nullptr) {
+            maya::kernels::gemv_q_from_f32(type, w, x, xq, dot, n_in, vocab_len, rows, stream);
+            const float inv_cap = head_inv_cap(softcap);
+            const int64_t n = rows * vocab_len;
+            const int blocks = (int) ((n + kThreads - 1) / kThreads);
+            head_epilogue_kernel<<<blocks, (int) kThreads, 0, (cudaStream_t) stream>>>(
+                dot, win, vocab, width, vocab_off, vocab_len, logit_scale, softcap, inv_cap, rows);
+            check("glimmer::kernels::head_from_f32_q");
+            sync("glimmer::kernels::head_from_f32_q", stream);
+            return;
+        }
+    }
+    quantize_q8_1(x, xq, n_in, rows, stream);
+    head_q(type, w, xq, win, n_in, vocab, rows, width, vocab_off, vocab_len, logit_scale, softcap, stream);
+}
+
 }  // namespace glimmer::kernels

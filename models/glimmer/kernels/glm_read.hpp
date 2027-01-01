@@ -140,6 +140,10 @@ void glm_read_swiglu(const float* gate, const float* up, void* xq, int64_t n, in
 bool glm_read_mm_supported(int type, const void* w, int64_t n_in);
 size_t glm_read_mm_bytes(int64_t n_in, int64_t rows);
 void glm_read_mm_prepare(const void* xq, void* xt, int64_t n_in, int64_t rows, void* stream);
+/// Direct FP32 / SwiGLU -> dp4a::act preparation on sm_61..72 when GLM_SM61_DP4A=1 is enabled.
+bool glm_read_mm_direct_on();
+void glm_read_mm_prepare_f32(const float* x, void* xt, int64_t n_in, int64_t rows, void* stream);
+void glm_read_swiglu_prepare(const float* gate, const float* up, void* xt, int64_t n, int64_t rows, void* stream);
 void glm_read_mm(int type, const void* w, const void* xt, float* y, int64_t n_in, int64_t n_out, int64_t rows,
                  void* stream);
 

@@ -115,6 +115,43 @@ void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, cons
     gemv_q(type, wv, xq, y_v, n_in, n_v, rows, stream);
 }
 
+void qkv_gate_direct(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                     const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v, int64_t n_in,
+                     int64_t n_q, int64_t n_gate, int64_t n_k, int64_t n_v, int64_t rows, void* stream) {
+    qkv_gate(type, wq, w_gate, wk, wv, x, xq, y_q, y_gate, y_k, y_v, n_in, n_q, n_gate, n_k, n_v, rows, stream);
+}
+
+void gemv_q_shared(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t rows,
+                   void* stream, bool*) {
+    gemv_q(type, w, xq, y, n_in, n_out, rows, stream);
+}
+
+bool gemv_q_dp4a_direct(int, int64_t, int64_t, int64_t) { return false; }
+
+bool prepare_tc_from_f32(const float*, int64_t, int64_t, void*) { return false; }
+
+void gemv_q_from_f32(int type, const void* w, const float* x, void* xq, float* y, int64_t n_in, int64_t n_out,
+                     int64_t rows, void* stream) {
+    quantize_q8_1(x, xq, n_in, rows, stream);
+    gemv_q(type, w, xq, y, n_in, n_out, rows, stream);
+}
+
+bool swiglu_tc(const float* gate, const float* up, float* act, void* actq, int64_t n, int64_t rows, void* stream) {
+    if (act != nullptr) swiglu(gate, up, act, actq, n, rows, stream);
+    return false;
+}
+
+bool sandwich_tc(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post, float eps,
+                 float* res_out, float* pre, void* preq, int64_t n, int64_t rows, void* stream) {
+    sandwich(y, xin, post_w, pre_w, eps_post, eps, res_out, pre, preq, n, rows, stream);
+    return false;
+}
+
+bool sandwich_mmq_tc(const float*, const float*, const float*, const float*, float, float, float*, float*, void*,
+                     int64_t, int64_t, void*) {
+    return false;
+}
+
 void silu_mul(const float* gate, const float* up, float* act, int64_t n, void* stream) {
     (void) stream;
     for (int64_t i = 0; i < n; ++i) act[i] = detail::silu_f(gate[i]) * up[i];

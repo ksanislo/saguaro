@@ -1731,9 +1731,9 @@ struct GlimmerModel::Impl {
         const int64_t qd = w.d.qdim, kd = w.d.kdim;
         const int shared = W.shared_qkvg();
         if (quant_path && shared >= 0) {
-            // the four share one type: the fused projection, as before (the published packs' case)
-            mk::qkv_gate(shared, W.w_q, W.w_gate, W.w_k, W.w_v, w.f(B_CUR), w.p[B_XQ], w.f(B_Q), w.f(B_GATE),
-                         w.f(B_KK), w.f(B_VV), E, qd, qd, kd, kd, m, stream);
+            // the four share one type: the fused projection (B_XQ is not read afterward, so direct dp4a::act is safe)
+            mk::qkv_gate_direct(shared, W.w_q, W.w_gate, W.w_k, W.w_v, w.f(B_CUR), w.p[B_XQ], w.f(B_Q), w.f(B_GATE),
+                                w.f(B_KK), w.f(B_VV), E, qd, qd, kd, kd, m, stream);
         } else if (quant_path) {
             // the mixed pack (issue #65): the activation quantised once - the fusion's whole point stays -
             // and the four projections each by their own type: the same calls qkv_gate makes, unfused
@@ -1767,8 +1767,7 @@ struct GlimmerModel::Impl {
                                  shapes, local ? fmt.ring : fmt.global, splits, bufs, w.f(B_AOUT), w.f(B_GATED),
                                  nullptr, stream);
         if (quant_path) {
-            mk::quantize_q8_1(w.f(B_GATED), w.p[B_GATEDQ], qd, m, stream);
-            mk::gemv_q(W.type_o, W.w_o, w.p[B_GATEDQ], w.f(B_Y), qd, E, m, stream);
+            mk::gemv_q_from_f32(W.type_o, W.w_o, w.f(B_GATED), w.p[B_GATEDQ], w.f(B_Y), qd, E, m, stream);
         } else {
             mk::gemv(W.type_o, W.w_o, w.f(B_GATED), w.f(B_Y), qd, E, m, stream);
         }
@@ -1782,16 +1781,29 @@ struct GlimmerModel::Impl {
         host_ring.release(s);
     }
 
-    // The card's FFN rows (after the first sandwich has written res / pre / preq).
-    void ffn_card(Member& mb, int64_t il, int64_t m, void* stream) {
+    // The card's FFN rows (after the first sandwich has written res / pre / preq or direct dp4a::act).
+    void ffn_card(Member& mb, int64_t il, int64_t m, void* stream, bool pre_tc_ready = false) {
         Work& w = mb.w;
         const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
         const int64_t fn = w.d.f_n;
         if (quant_path) {
-            with_ffn(W, 0, W.w_up, stream, [&](const void* p) { mk::gemv_q(W.type_up, p, w.p[B_PREQ], w.f(B_UP), E, fn, m, stream); });
-            with_ffn(W, 1, W.w_gg, stream, [&](const void* p) { mk::gemv_q(W.type_gg, p, w.p[B_PREQ], w.f(B_GT), E, fn, m, stream); });
-            mk::swiglu(w.f(B_GT), w.f(B_UP), w.f(B_ACT), w.p[B_ACTQ], fn, m, stream);
-            with_ffn(W, 2, W.w_down, stream, [&](const void* p) { mk::gemv_q(W.type_down, p, w.p[B_ACTQ], w.f(B_DOWN), fn, E, m, stream); });
+            bool tc_ready = pre_tc_ready;
+            with_ffn(W, 0, W.w_up, stream, [&](const void* p) {
+                mk::gemv_q_shared(W.type_up, p, pre_tc_ready ? nullptr : w.p[B_PREQ], w.f(B_UP), E, fn, m, stream,
+                                  &tc_ready);
+            });
+            with_ffn(W, 1, W.w_gg, stream, [&](const void* p) {
+                mk::gemv_q_shared(W.type_gg, p, pre_tc_ready ? nullptr : w.p[B_PREQ], w.f(B_GT), E, fn, m, stream,
+                                  &tc_ready);
+            });
+            bool act_tc_ready = false;
+            if (mk::gemv_q_dp4a_direct(W.type_down, fn, E, m))
+                act_tc_ready = mk::swiglu_tc(w.f(B_GT), w.f(B_UP), nullptr, w.p[B_ACTQ], fn, m, stream);
+            if (!act_tc_ready) mk::swiglu(w.f(B_GT), w.f(B_UP), w.f(B_ACT), w.p[B_ACTQ], fn, m, stream);
+            with_ffn(W, 2, W.w_down, stream, [&](const void* p) {
+                mk::gemv_q_shared(W.type_down, p, act_tc_ready ? nullptr : w.p[B_ACTQ], w.f(B_DOWN), fn, E, m, stream,
+                                  act_tc_ready ? &act_tc_ready : nullptr);
+            });
         } else {
             with_ffn(W, 0, W.w_up, stream, [&](const void* p) { mk::gemv(W.type_up, p, w.f(B_PRE), w.f(B_UP), E, fn, m, stream); });
             with_ffn(W, 1, W.w_gg, stream, [&](const void* p) { mk::gemv(W.type_gg, p, w.f(B_PRE), w.f(B_GT), E, fn, m, stream); });
@@ -1876,10 +1888,19 @@ struct GlimmerModel::Impl {
                     Member& mb = M(mi);
                     gm::set_device(mb.g.dev);
                     const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
-                    mk::sandwich(mb.w.f(B_Y), mb.w.f(mb.w.xin), W.post_attn_norm, W.ffn_norm, post_eps, eps,
-                                 mb.w.f(B_RES), mb.w.f(B_PRE), quant_path ? mb.w.p[B_PREQ] : nullptr, E, m, nullptr);
+                    const bool can_ffn_tc = quant_path && !(placement.cpu_slice() && !tp) &&
+                                            mk::gemv_q_dp4a_direct(W.type_up, E, mb.w.d.f_n, m) &&
+                                            mk::gemv_q_dp4a_direct(W.type_gg, E, mb.w.d.f_n, m);
+                    const bool pre_tc_ready =
+                        can_ffn_tc
+                            ? mk::sandwich_tc(mb.w.f(B_Y), mb.w.f(mb.w.xin), W.post_attn_norm, W.ffn_norm, post_eps, eps,
+                                              mb.w.f(B_RES), mb.w.f(B_PRE), mb.w.p[B_PREQ], E, m, nullptr)
+                            : (mk::sandwich(mb.w.f(B_Y), mb.w.f(mb.w.xin), W.post_attn_norm, W.ffn_norm, post_eps, eps,
+                                            mb.w.f(B_RES), mb.w.f(B_PRE), quant_path ? mb.w.p[B_PREQ] : nullptr, E, m,
+                                            nullptr),
+                               false);
                     if (placement.cpu_slice() && !tp) ffn_with_cpu(mb, il, m);
-                    else ffn_card(mb, il, m, nullptr);
+                    else ffn_card(mb, il, m, nullptr, pre_tc_ready);
                 }
                 if (tp) all_reduce(st, B_DOWN, m);
                 for (int mi : st.members) {
@@ -1939,9 +1960,8 @@ struct GlimmerModel::Impl {
         float* out = direct ? win : mb.w.f(B_HWIN);
         const int64_t vocab = direct ? V : mb.g.v_n;
         if (quant_path) {
-            mk::quantize_q8_1(h, mb.w.p[B_HQ], E, n, stream);
-            gk::head_q(mb.type_head, mb.w_head, mb.w.p[B_HQ], out, E, vocab, n, 1, 0, vocab, logit_scale, softcap,
-                       stream);
+            gk::head_from_f32_q(mb.type_head, mb.w_head, h, mb.w.p[B_HQ], out, E, vocab, n, 1, 0, vocab, logit_scale,
+                                softcap, stream);
         } else {
             gk::head(mb.type_head, mb.w_head, h, out, E, vocab, n, 1, 0, vocab, logit_scale, softcap, stream);
         }
@@ -2078,9 +2098,16 @@ struct GlimmerModel::Impl {
     void seg_sandwich1(Member& mb, int64_t il, void* stream) {
         Work& w = mb.w;
         const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
-        mk::sandwich(w.f(B_Y), w.f(w.xin), W.post_attn_norm, W.ffn_norm, post_eps, eps, w.f(B_RES), w.f(B_PRE),
-                     quant_path ? w.p[B_PREQ] : nullptr, E, staged_m, stream);
-        ffn_card(mb, il, staged_m, stream);
+        const bool can_ffn_tc = quant_path && mk::gemv_q_dp4a_direct(W.type_up, E, w.d.f_n, staged_m) &&
+                                mk::gemv_q_dp4a_direct(W.type_gg, E, w.d.f_n, staged_m);
+        const bool pre_tc_ready =
+            can_ffn_tc
+                ? mk::sandwich_tc(w.f(B_Y), w.f(w.xin), W.post_attn_norm, W.ffn_norm, post_eps, eps, w.f(B_RES),
+                                  w.f(B_PRE), w.p[B_PREQ], E, staged_m, stream)
+                : (mk::sandwich(w.f(B_Y), w.f(w.xin), W.post_attn_norm, W.ffn_norm, post_eps, eps, w.f(B_RES),
+                                w.f(B_PRE), quant_path ? w.p[B_PREQ] : nullptr, E, staged_m, stream),
+                   false);
+        ffn_card(mb, il, staged_m, stream, pre_tc_ready);
     }
     void seg_sandwich2(Member& mb, int64_t il, void* stream) {
         Work& w = mb.w;
@@ -2498,8 +2525,12 @@ struct GlimmerModel::Impl {
         const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
         const int64_t qd = mb.w.d.qdim, kd = mb.w.d.kdim, heads = mb.w.d.heads, kvn = mb.w.d.kv_n;
         void *const xq = r.b[R::XQ].p, *const xt = r.b[R::XT].p;
-        mk::quantize_q8_1(r.f(R::CUR), xq, E, m, s);
-        gk::glm_read_mm_prepare(xq, xt, E, m, s);
+        if (gk::glm_read_mm_direct_on()) {
+            gk::glm_read_mm_prepare_f32(r.f(R::CUR), xt, E, m, s);
+        } else {
+            mk::quantize_q8_1(r.f(R::CUR), xq, E, m, s);
+            gk::glm_read_mm_prepare(xq, xt, E, m, s);
+        }
         gk::glm_read_mm(W.type_q, W.w_q, xt, r.f(R::Q), E, qd, m, s);
         gk::glm_read_mm(W.type_gate, W.w_gate, xt, r.f(R::GATE), E, qd, m, s);
         gk::glm_read_mm(W.type_k, W.w_k, xt, r.f(R::KK), E, kd, m, s);
@@ -2552,8 +2583,12 @@ struct GlimmerModel::Impl {
         }
         gm::event_record(mb.g.dev, r.kv[k], s);
         mk::glimmer_out_gate(r.f(R::AOUT), r.f(R::GATE), nullptr, r.f(R::GATED), m * qd, s);
-        mk::quantize_q8_1(r.f(R::GATED), xq, qd, m, s);
-        gk::glm_read_mm_prepare(xq, xt, qd, m, s);
+        if (gk::glm_read_mm_direct_on()) {
+            gk::glm_read_mm_prepare_f32(r.f(R::GATED), xt, qd, m, s);
+        } else {
+            mk::quantize_q8_1(r.f(R::GATED), xq, qd, m, s);
+            gk::glm_read_mm_prepare(xq, xt, qd, m, s);
+        }
         gk::glm_read_mm(W.type_o, W.w_o, xt, r.f(R::Y), qd, E, m, s);
     }
 
@@ -2564,12 +2599,19 @@ struct GlimmerModel::Impl {
         const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
         const int64_t fn = mb.w.d.f_n;
         void *const xq = r.b[R::XQ].p, *const xt = r.b[R::XT].p;
-        mk::sandwich(r.f(R::Y), x, W.post_attn_norm, W.ffn_norm, post_eps, eps, r.f(R::RES), r.f(R::PRE), xq, E, m, s);
-        gk::glm_read_mm_prepare(xq, xt, E, m, s);
+        if (!mk::sandwich_mmq_tc(r.f(R::Y), x, W.post_attn_norm, W.ffn_norm, post_eps, eps, r.f(R::RES), r.f(R::PRE),
+                                 xt, E, m, s)) {
+            mk::sandwich(r.f(R::Y), x, W.post_attn_norm, W.ffn_norm, post_eps, eps, r.f(R::RES), r.f(R::PRE), xq, E, m, s);
+            gk::glm_read_mm_prepare(xq, xt, E, m, s);
+        }
         with_ffn(W, 0, W.w_up, s, [&](const void* p) { gk::glm_read_mm(W.type_up, p, xt, r.f(R::UP), E, fn, m, s); });
         with_ffn(W, 1, W.w_gg, s, [&](const void* p) { gk::glm_read_mm(W.type_gg, p, xt, r.f(R::GT), E, fn, m, s); });
-        gk::glm_read_swiglu(r.f(R::GT), r.f(R::UP), xq, fn, m, s);
-        gk::glm_read_mm_prepare(xq, xt, fn, m, s);
+        if (gk::glm_read_mm_direct_on()) {
+            gk::glm_read_swiglu_prepare(r.f(R::GT), r.f(R::UP), xt, fn, m, s);
+        } else {
+            gk::glm_read_swiglu(r.f(R::GT), r.f(R::UP), xq, fn, m, s);
+            gk::glm_read_mm_prepare(xq, xt, fn, m, s);
+        }
         with_ffn(W, 2, W.w_down, s, [&](const void* p) { gk::glm_read_mm(W.type_down, p, xt, r.f(R::DOWN), fn, E, m, s); });
     }
 

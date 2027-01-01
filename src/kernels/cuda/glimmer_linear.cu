@@ -339,6 +339,90 @@ __global__ void sandwich_wide_kernel(const float* __restrict__ y, const float* _
     }
 }
 
+/// One warp per (row, 32-value block): quantizes FP32 values directly into dp4a::act (320 B / 256 vals).
+__device__ __forceinline__ void quantize_dp4a_act_warp(float x, char* act_tc, int nb, int c, int b) {
+    const int lane = (int) (threadIdx.x & 31);
+    char* const o = act_tc + ((size_t) c * (size_t) (nb >> 3) + (size_t) (b >> 3)) * 320;
+    float amax = fabsf(x);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float d_raw = fminf(amax / 127.0f, 65504.0f);
+    const int8_t q = amax == 0.0f ? (int8_t) 0 : (int8_t) fmaxf(-127.0f, fminf(127.0f, roundf(x / d_raw)));
+    ((int8_t*) o)[(b & 7) * 32 + lane] = q;
+    int s = (int) q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+    if (lane == 0) {
+        const float d_f16 = maya::kernels::f32_from_f16(maya::kernels::f16_from_f32(d_raw));
+        reinterpret_cast<float2*>(o + 256)[b & 7] = make_float2(d_f16, (float) s);
+    }
+}
+
+/// Sandwich directly emitting dp4a::act into act_tc (and zeroing padded columns rows..cols-1) on sm_61..72.
+__global__ void sandwich_wide_dp4a_kernel(const float* __restrict__ y, const float* __restrict__ xin,
+                                          const float* __restrict__ post_w, const float* __restrict__ pre_w,
+                                          float eps_post, float eps, float* __restrict__ res_out,
+                                          float* __restrict__ pre, char* __restrict__ act_tc, int n, int rows) {
+    const int t = (int) threadIdx.x;
+    const int c = (int) blockIdx.x;
+    const int nb = n >> 5;
+    if (c >= rows) {
+        const int lane = t & 31;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = t + j * (int) kWideNorm;
+            if (i >= n) break;
+            const int b = i >> 5;
+            char* const o = act_tc + ((size_t) c * (size_t) (nb >> 3) + (size_t) (b >> 3)) * 320;
+            ((int8_t*) o)[(b & 7) * 32 + lane] = 0;
+            if (lane == 0) reinterpret_cast<float2*>(o + 256)[b & 7] = make_float2(0.0f, 0.0f);
+        }
+        return;
+    }
+    const size_t at = (size_t) c * (size_t) n;
+    __shared__ float ws[kWideNorm / 32];
+    auto total = [&](float acc) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        if ((t & 31) == 0) ws[t >> 5] = acc;
+        __syncthreads();
+        float s = 0.0f;
+        for (unsigned w = 0; w < kWideNorm / 32; ++w) s += ws[w];
+        __syncthreads();
+        return s;
+    };
+    float a[8], b[8], wp[8], wn[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = t + j * (int) kWideNorm;
+        const bool in = i < n;
+        a[j] = in ? y[at + i] : 0.0f;
+        b[j] = in ? xin[at + i] : 0.0f;
+        wp[j] = in && post_w ? post_w[i] : 1.0f;
+        wn[j] = in && pre_w ? pre_w[i] : 1.0f;
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc += a[j] * a[j];
+    const float sc1 = detail::rms_scale(total(acc) / (float) n, eps_post);
+    acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        a[j] = detail::rms_elem(a[j], sc1, wp[j]) + b[j];
+        acc += a[j] * a[j];
+    }
+    const float sc2 = detail::rms_scale(total(acc) / (float) n, eps);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = t + j * (int) kWideNorm;
+        if (i >= n) break;
+        const float v = detail::rms_elem(a[j], sc2, wn[j]);
+        res_out[at + i] = a[j];
+        pre[at + i] = v;
+        quantize_dp4a_act_warp(v, act_tc, nb, c, i >> 5);
+    }
+}
+
 __global__ void silu_mul_kernel(const float* gate, const float* up, float* act, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) act[i] = detail::silu_f(gate[i]) * up[i];
@@ -392,10 +476,15 @@ uint8_t* il_scratch(std::size_t bytes, void* stream) {
 
 // mmvq_tc's activation copy: made once, sized for 64 rows of 33280 values (the drafter's five taps), so a captured
 // graph never meets an allocation or a moved buffer.  nullptr: a wider matrix, or no room.
+constexpr std::size_t kTcScratchBytes = std::size_t(64 / 8) * (33280 / 32) * 320;
 uint8_t* tc_scratch(std::size_t bytes, void* stream) {
-    constexpr std::size_t kBytes = std::size_t(64 / 8) * (33280 / 32) * 320;
     static StreamScratch s;
-    return bytes > kBytes ? nullptr : (uint8_t*) s.get(kBytes, stream);
+    return bytes > kTcScratchBytes ? nullptr : (uint8_t*) s.get(kTcScratchBytes, stream);
+}
+
+int dp4a_mv_cols(int ncols) {
+    const int groups = ncols > 32 ? 8 : ncols > 16 ? 4 : (ncols + 7) / 8;
+    return 8 * groups;
 }
 
 // The stream a routed call enqueues on: the caller's, or the legacy one when the caller passed null
@@ -475,7 +564,7 @@ void gemv_q_routed(int type, const void* w, const void* xq, float* y, int64_t n_
         for (int64_t r0 = 0; r0 < rows; r0 += rc) {
             rc = glm_mmvq::route_group(cc, type, rows - r0, n_in, n_out);
             const glm_mmvq::Route route = glm_mmvq::route(glm_mmvq_on(), cc, type, rc, n_in, n_out, true);
-            const uint8_t* const xg = (const uint8_t*) xq + (size_t) r0 * (size_t) xr;
+            const uint8_t* const xg = xq != nullptr ? (const uint8_t*) xq + (size_t) r0 * (size_t) xr : nullptr;
             float* const yg = y + (size_t) r0 * (size_t) n_out;
             if (route == glm_mmvq::kMmvqTc) {
                 uint8_t* const xt = mmvq_tc_supported(type, w, (int) n_in, (int) rc)
@@ -532,6 +621,46 @@ void gemv_q(int type, const void* w, const void* xq, float* y, int64_t n_in, int
     gemv_q_routed(type, w, xq, y, n_in, n_out, rows, stream, nullptr);
 }
 
+void gemv_q_shared(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t rows,
+                   void* stream, bool* tc_ready) {
+    const bool allow = mmvq_tc_sm61_dp4a_on();
+    gemv_q_routed(type, w, xq, y, n_in, n_out, rows, stream, allow ? tc_ready : nullptr);
+}
+
+bool gemv_q_dp4a_direct(int type, int64_t n_in, int64_t n_out, int64_t rows) {
+    if (!mmvq_tc_sm61_dp4a_on()) return false;
+    if (rows < 1 || rows > kMmvqTcMaxRows || n_in <= 0 || n_in % 256 != 0) return false;
+    if (!glm_mmvq_routes(type, n_in, n_out)) return false;
+    if (!glm_mmvq::tc_takes(device_cc(), type, rows, n_in, n_out)) return false;
+    return mmvq_tc_act_bytes((int) n_in, (int) rows) <= kTcScratchBytes;
+}
+
+bool prepare_tc_from_f32(const float* x, int64_t n_in, int64_t rows, void* stream) {
+    if (!mmvq_tc_sm61_dp4a_on()) return false;
+    if (rows < 1 || rows > kMmvqTcMaxRows || n_in <= 0 || n_in % 256 != 0) return false;
+    void* const s = routed_stream(stream);
+    uint8_t* const xt = tc_scratch(mmvq_tc_act_bytes((int) n_in, (int) rows), s);
+    if (xt == nullptr) return false;
+    mmvq_tc_prepare_f32(x, xt, (int) n_in, (int) rows, s);
+    check("maya::kernels::prepare_tc_from_f32");
+    sync("maya::kernels::prepare_tc_from_f32", stream);
+    return true;
+}
+
+void gemv_q_from_f32(int type, const void* w, const float* x, void* xq, float* y, int64_t n_in, int64_t n_out,
+                     int64_t rows, void* stream) {
+    require(type, n_in);
+    if (rows <= 0) return;
+    if (gemv_q_dp4a_direct(type, n_in, n_out, rows) && mmvq_tc_supported(type, w, (int) n_in, (int) rows) &&
+        prepare_tc_from_f32(x, n_in, rows, stream)) {
+        bool tc_ready = true;
+        gemv_q_routed(type, w, nullptr, y, n_in, n_out, rows, stream, &tc_ready);
+        return;
+    }
+    quantize_q8_1(x, xq, n_in, rows, stream);
+    gemv_q_routed(type, w, xq, y, n_in, n_out, rows, stream, nullptr);
+}
+
 // The fusion is the composition, as on the CPU backend: the activation quantised once, all four reading
 // that one buffer.  (The bitwise fused-vs-unfused check in models/glimmer's tests/linear_test.cpp holds
 // here too, the entries being the same launches in the same order.)  The four gemv_q calls are the routed
@@ -549,6 +678,28 @@ void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, cons
     gemv_q_routed(type, wv, xq, y_v, n_in, n_v, rows, stream, &tc_ready);
 }
 
+void qkv_gate_direct(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                     const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v, int64_t n_in,
+                     int64_t n_q, int64_t n_gate, int64_t n_k, int64_t n_v, int64_t rows, void* stream) {
+    require(type, n_in);
+    bool tc_ready = false;
+    const bool direct = gemv_q_dp4a_direct(type, n_in, n_q, rows) &&
+                        mmvq_tc_supported(type, wq, (int) n_in, (int) rows) &&
+                        mmvq_tc_supported(type, w_gate, (int) n_in, (int) rows) &&
+                        mmvq_tc_supported(type, wk, (int) n_in, (int) rows) &&
+                        mmvq_tc_supported(type, wv, (int) n_in, (int) rows) &&
+                        prepare_tc_from_f32(x, n_in, rows, stream);
+    if (direct) {
+        tc_ready = true;
+    } else {
+        quantize_q8_1(x, xq, n_in, rows, stream);
+    }
+    gemv_q_routed(type, wq, direct ? nullptr : xq, y_q, n_in, n_q, rows, stream, &tc_ready);
+    gemv_q_routed(type, w_gate, direct ? nullptr : xq, y_gate, n_in, n_gate, rows, stream, &tc_ready);
+    gemv_q_routed(type, wk, direct ? nullptr : xq, y_k, n_in, n_k, rows, stream, &tc_ready);
+    gemv_q_routed(type, wv, direct ? nullptr : xq, y_v, n_in, n_v, rows, stream, &tc_ready);
+}
+
 void silu_mul(const float* gate, const float* up, float* act, int64_t n, void* stream) {
     if (n <= 0) return;
     const int blocks = (int) ((n + kThreads - 1) / kThreads);
@@ -561,6 +712,22 @@ void swiglu(const float* gate, const float* up, float* act, void* actq, int64_t 
             void* stream) {
     silu_mul(gate, up, act, rows * n, stream);
     if (actq != nullptr) quantize_q8_1(act, actq, n, rows, stream);
+}
+
+bool swiglu_tc(const float* gate, const float* up, float* act, void* actq, int64_t n, int64_t rows,
+               void* stream) {
+    if (rows > 0 && n > 0 && n % 256 == 0 && rows <= kMmvqTcMaxRows && mmvq_tc_sm61_dp4a_on()) {
+        void* const s = routed_stream(stream);
+        uint8_t* const xt = tc_scratch(mmvq_tc_act_bytes((int) n, (int) rows), s);
+        if (xt != nullptr) {
+            mmvq_tc_prepare_swiglu(gate, up, act, xt, (int) n, (int) rows, s);
+            check("maya::kernels::swiglu_tc");
+            sync("maya::kernels::swiglu_tc", stream);
+            return true;
+        }
+    }
+    if (act != nullptr) swiglu(gate, up, act, actq, n, rows, stream);
+    return false;
 }
 
 void rms_norm(const float* x, const float* w, float eps, int64_t n, int64_t rows, float* y,
@@ -587,6 +754,39 @@ void sandwich(const float* y, const float* xin, const float* post_w, const float
         y, xin, post_w, pre_w, eps_post, eps, res_out, pre, (uint8_t*) preq, n, quant);
     check("maya::kernels::sandwich");
     sync("maya::kernels::sandwich", stream);
+}
+
+bool sandwich_tc(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                 float eps, float* res_out, float* pre, void* preq, int64_t n, int64_t rows, void* stream) {
+    if (rows > 0 && n > 0 && n % 256 == 0 && n <= (int64_t) kWideNorm * 8 && rows <= kMmvqTcMaxRows &&
+        mmvq_tc_sm61_dp4a_on()) {
+        void* const s = routed_stream(stream);
+        uint8_t* const xt = tc_scratch(mmvq_tc_act_bytes((int) n, (int) rows), s);
+        if (xt != nullptr) {
+            const int cols = dp4a_mv_cols((int) rows);
+            sandwich_wide_dp4a_kernel<<<(unsigned) cols, kWideNorm, 0, (cudaStream_t) s>>>(
+                y, xin, post_w, pre_w, eps_post, eps, res_out, pre, (char*) xt, (int) n, (int) rows);
+            check("maya::kernels::sandwich_tc");
+            sync("maya::kernels::sandwich_tc", stream);
+            return true;
+        }
+    }
+    sandwich(y, xin, post_w, pre_w, eps_post, eps, res_out, pre, preq, n, rows, stream);
+    return false;
+}
+
+bool sandwich_mmq_tc(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                     float eps, float* res_out, float* pre, void* x_tc, int64_t n, int64_t rows, void* stream) {
+    if (rows > 0 && n > 0 && n % 256 == 0 && n <= (int64_t) kWideNorm * 8 && x_tc != nullptr &&
+        mmvq_tc_sm61_dp4a_on()) {
+        const int cols = ((int) rows + 63) / 64 * 64;
+        sandwich_wide_dp4a_kernel<<<(unsigned) cols, kWideNorm, 0, (cudaStream_t) stream>>>(
+            y, xin, post_w, pre_w, eps_post, eps, res_out, pre, (char*) x_tc, (int) n, (int) rows);
+        check("maya::kernels::sandwich_mmq_tc");
+        sync("maya::kernels::sandwich_mmq_tc", stream);
+        return true;
+    }
+    return false;
 }
 
 // The embedding read is the CPU backend's, verbatim: the row dequantised on the host, then the weightless

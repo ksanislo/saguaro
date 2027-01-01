@@ -28,4 +28,11 @@ void head_q(int type, const void* w, const void* xq, float* win, int64_t n_in, i
     run(true, type, w, xq, win, n_in, vocab, rows, width, vocab_off, vocab_len, logit_scale, softcap, stream);
 }
 
+void head_from_f32_q(int type, const void* w, const float* x, void* xq, float* win, int64_t n_in, int64_t vocab,
+                     int64_t rows, int64_t width, int64_t vocab_off, int64_t vocab_len, float logit_scale,
+                     float softcap, void* stream) {
+    quantize_q8_1(x, xq, n_in, rows, stream);
+    head_q(type, w, xq, win, n_in, vocab, rows, width, vocab_off, vocab_len, logit_scale, softcap, stream);
+}
+
 }  // namespace glimmer::kernels

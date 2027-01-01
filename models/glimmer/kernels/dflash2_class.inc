@@ -16,7 +16,7 @@ inline bool df2_routes(int type, int64_t n_in, int64_t n_out, const uint8_t* xq)
 /// their shape: df2_gemv_wide when it is on, today's one thread per output in double
 /// when it is off.  So the switch decides the whole drafter, as the plan's step 4 asks.
 void df2_proj(int type, const void* w, const float* x, const uint8_t* xq, float* y, int64_t n_in,
-              int64_t n_out, int64_t rows, void* stream) {
+              int64_t n_out, int64_t rows, void* stream, bool* tc_ready = nullptr) {
     if (type == kF32 || type == maya::kernels::kBF16) {
         if (maya::kernels::glm_mmvq_on())
             df2_gemv_wide(type, w, x, y, n_in, n_out, rows, stream);
@@ -24,11 +24,23 @@ void df2_proj(int type, const void* w, const float* x, const uint8_t* xq, float*
             gemv(type, w, x, y, n_in, n_out, rows, stream);   // today's path, byte for byte
         return;
     }
-    if (!maya::kernels::glm_mmvq_routes(type, n_in, n_out) || xq == nullptr) {
+    if (!maya::kernels::glm_mmvq_routes(type, n_in, n_out) || (xq == nullptr && (tc_ready == nullptr || !*tc_ready))) {
         gemv(type, w, x, y, n_in, n_out, rows, stream);   // today's path, byte for byte
         return;
     }
-    gemv_q(type, w, xq, y, n_in, n_out, rows, stream);
+    maya::kernels::gemv_q_shared(type, w, xq, y, n_in, n_out, rows, stream, tc_ready);
+}
+
+bool df2_prepare_act(int type, const float* x, uint8_t* xq, int64_t n_in, int64_t n_out, int64_t rows, void* stream,
+                     bool& tc_ready) {
+    tc_ready = false;
+    if (maya::kernels::gemv_q_dp4a_direct(type, n_in, n_out, rows) &&
+        maya::kernels::prepare_tc_from_f32(x, n_in, rows, stream)) {
+        tc_ready = true;
+        return true;
+    }
+    quantize_q8_1(x, xq, n_in, rows, stream);
+    return false;
 }
 
 /// Rows [skip, skip + keep) of each of `m` blocks of `block` rows, put together in dst (dst and src apart).
@@ -290,15 +302,20 @@ void Dflash2::context_chats(const float* taps, const DFlash2Chat* chats, int64_t
         xcuda_memcpy_h2d(pos_, host_pos.data() + r0, (size_t) c * sizeof(std::int32_t), stream_);
         df2_rope_table(pos_, c, g_.rope_theta, HD, ctx_tab_, stream_);
         const bool fc_r = df2_routes(w_.matrix_type, tap_n, N, xq);
-        if (fc_r) quantize_q8_1(t, xq, tap_n, c, stream_);
-        df2_proj(w_.matrix_type, w_.fc, t, fc_r ? xq : nullptr, ctx_a_, tap_n, N, c, stream_);
+        bool fc_tc = false;
+        const bool fc_dir = fc_r && df2_prepare_act(w_.matrix_type, t, xq, tap_n, N, c, stream_, fc_tc);
+        df2_proj(w_.matrix_type, w_.fc, t, fc_r && !fc_dir ? xq : nullptr, ctx_a_, tap_n, N, c, stream_,
+                 fc_r ? &fc_tc : nullptr);
         rms_norm(ctx_a_, w_.enc_norm, g_.eps, N, c, ctx_a_, stream_);
-        // the per-layer K and V read the encoder output: quantise it once, then both read that buffer
+        // the per-layer K and V read the encoder output: quantise (or prepare dp4a::act) once, then all L layers share it
         const bool kv_r = df2_routes(w_.matrix_type, N, NKV * HD, xq);
-        if (kv_r) quantize_q8_1(ctx_a_, xq, N, c, stream_);
+        bool kv_tc = false;
+        const bool kv_dir = kv_r && df2_prepare_act(w_.matrix_type, ctx_a_, xq, N, NKV * HD, c, stream_, kv_tc);
         for (int64_t l = 0; l < L; ++l) {
-            df2_proj(w_.matrix_type, w_.k[l], ctx_a_, kv_r ? xq : nullptr, ctx_k_, N, NKV * HD, c, stream_);
-            df2_proj(w_.matrix_type, w_.v[l], ctx_a_, kv_r ? xq : nullptr, ctx_v_, N, NKV * HD, c, stream_);
+            df2_proj(w_.matrix_type, w_.k[l], ctx_a_, kv_r && !kv_dir ? xq : nullptr, ctx_k_, N, NKV * HD, c, stream_,
+                     kv_r ? &kv_tc : nullptr);
+            df2_proj(w_.matrix_type, w_.v[l], ctx_a_, kv_r && !kv_dir ? xq : nullptr, ctx_v_, N, NKV * HD, c, stream_,
+                     kv_r ? &kv_tc : nullptr);
             Rings kr{}, vr{};
             for (int64_t i = 0; i < m; ++i) {
                 kr.at[i] = chats[i].ring + (size_t) l * 2 * (size_t) NKV * (size_t) slots * (size_t) HD;
@@ -381,16 +398,25 @@ void Dflash2::block_pass(const DFlash2Chat* chats, int64_t m, int64_t want, floa
         // k, v and q read xn2_ - the attention prepare convolution's output - so it is quantised once
         // here and the three read that one buffer (a gathered q quantises its own rows)
         const bool qkv_r = df2_routes(w_.matrix_type, N, NH * HD, xq);
-        if (qkv_r) quantize_q8_1(xn2_, xq, N, R, stream_);
-        df2_proj(w_.matrix_type, w_.k[l], xn2_, qkv_r ? xq : nullptr, k_, N, NKV * HD, R, stream_);
-        df2_proj(w_.matrix_type, w_.v[l], xn2_, qkv_r ? xq : nullptr, v_, N, NKV * HD, R, stream_);
+        bool qkv_tc = false;
+        const bool qkv_dir = qkv_r && df2_prepare_act(w_.matrix_type, xn2_, xq, N, NH * HD, R, stream_, qkv_tc);
+        df2_proj(w_.matrix_type, w_.k[l], xn2_, qkv_r && !qkv_dir ? xq : nullptr, k_, N, NKV * HD, R, stream_,
+                 qkv_r ? &qkv_tc : nullptr);
+        df2_proj(w_.matrix_type, w_.v[l], xn2_, qkv_r && !qkv_dir ? xq : nullptr, v_, N, NKV * HD, R, stream_,
+                 qkv_r ? &qkv_tc : nullptr);
         const float *xs = xn2_, *dyn = dyn_, *res = inpL_;
+        bool q_dir = qkv_dir;
         if (gather) {
             gather_rows(xn_, xn2_, N, m, B, 0, q, stream_);
-            if (qkv_r) quantize_q8_1(xn_, xq, N, Q, stream_);
+            q_dir = qkv_r && df2_prepare_act(w_.matrix_type, xn_, xq, N, NH * HD, Q, stream_, qkv_tc);
             xs = xn_;
+        } else if (Q != R && !q_dir) {
+            // Row-count change without row-major dp4a::act (e.g. sm_75+ where scales follow all groups):
+            // never reuse the R-row scratch layout for Q rows.
+            qkv_tc = false;
         }
-        df2_proj(w_.matrix_type, w_.q[l], xs, qkv_r ? xq : nullptr, q_, N, NH * HD, Q, stream_);
+        df2_proj(w_.matrix_type, w_.q[l], xs, qkv_r && !q_dir ? xq : nullptr, q_, N, NH * HD, Q, stream_,
+                 qkv_r ? &qkv_tc : nullptr);
         if (gather) {   // xn_ and mlp_ are free from here to the FFN
             gather_rows(xn_, dyn_, projected, m, B, 0, q, stream_);
             gather_rows(mlp_, inpL_, N, m, B, 0, q, stream_);
@@ -400,8 +426,10 @@ void Dflash2::block_pass(const DFlash2Chat* chats, int64_t m, int64_t want, floa
         norm_rope_rows(q_, k_, w_.q_norm[l], w_.k_norm[l], tab_, qn_, kblk_, R, B, q, NH, NKV, HD, g_.eps, stream_);
         attention_rows(qn_, ac, m, kblk_, v_, slots, g_.window, B, q, NH, NKV, HD, g_.causal, ao_, stream_);
         const bool o_r = df2_routes(w_.matrix_type, NH * HD, N, xq);
-        if (o_r) quantize_q8_1(ao_, xq, NH * HD, Q, stream_);
-        df2_proj(w_.matrix_type, w_.o[l], ao_, o_r ? xq : nullptr, o_, NH * HD, N, Q, stream_);
+        bool o_tc = false;
+        const bool o_dir = o_r && df2_prepare_act(w_.matrix_type, ao_, xq, NH * HD, N, Q, stream_, o_tc);
+        df2_proj(w_.matrix_type, w_.o[l], ao_, o_r && !o_dir ? xq : nullptr, o_, NH * HD, N, Q, stream_,
+                 o_r ? &o_tc : nullptr);
         conv_rows(o_, dyn + (size_t) g_.conv_kernel * (size_t) groups, projected,
                   w_.attn_conv_base[l] + (size_t) N * (size_t) g_.conv_kernel, res, inpL_, Q, q, N,
                   g_.conv_group, g_.conv_kernel, stream_);
@@ -412,13 +440,23 @@ void Dflash2::block_pass(const DFlash2Chat* chats, int64_t m, int64_t want, floa
         // gate and up read xn2_ again - the FFN prepare convolution rewrote it - so it is quantised
         // again here and the two read that one buffer
         const bool gu_r = df2_routes(w_.matrix_type, N, I, xq);
-        if (gu_r) quantize_q8_1(xn2_, xq, N, Q, stream_);
-        df2_proj(w_.matrix_type, w_.gate[l], xn2_, gu_r ? xq : nullptr, gate_, N, I, Q, stream_);
-        df2_proj(w_.matrix_type, w_.up[l], xn2_, gu_r ? xq : nullptr, up_, N, I, Q, stream_);
-        swiglu(gate_, up_, act_, nullptr, I, Q, stream_);
+        bool gu_tc = false;
+        const bool gu_dir = gu_r && df2_prepare_act(w_.matrix_type, xn2_, xq, N, I, Q, stream_, gu_tc);
+        df2_proj(w_.matrix_type, w_.gate[l], xn2_, gu_r && !gu_dir ? xq : nullptr, gate_, N, I, Q, stream_,
+                 gu_r ? &gu_tc : nullptr);
+        df2_proj(w_.matrix_type, w_.up[l], xn2_, gu_r && !gu_dir ? xq : nullptr, up_, N, I, Q, stream_,
+                 gu_r ? &gu_tc : nullptr);
         const bool d_r = df2_routes(w_.matrix_type, I, N, xq);
-        if (d_r) quantize_q8_1(act_, xq, I, Q, stream_);
-        df2_proj(w_.matrix_type, w_.down[l], act_, d_r ? xq : nullptr, mlp_, I, N, Q, stream_);
+        bool d_tc = false;
+        if (d_r && maya::kernels::gemv_q_dp4a_direct(w_.matrix_type, I, N, Q) &&
+            maya::kernels::swiglu_tc(gate_, up_, nullptr, nullptr, I, Q, stream_)) {
+            d_tc = true;
+            df2_proj(w_.matrix_type, w_.down[l], act_, nullptr, mlp_, I, N, Q, stream_, &d_tc);
+        } else {
+            swiglu(gate_, up_, act_, nullptr, I, Q, stream_);
+            if (d_r) quantize_q8_1(act_, xq, I, Q, stream_);
+            df2_proj(w_.matrix_type, w_.down[l], act_, d_r ? xq : nullptr, mlp_, I, N, Q, stream_);
+        }
         conv_rows(mlp_, dyn_ + (size_t) g_.conv_kernel * (size_t) groups, projected,
                   w_.ffn_conv_base[l] + (size_t) N * (size_t) g_.conv_kernel, inpL_, inpL_, Q, q, N,
                   g_.conv_group, g_.conv_kernel, stream_);
@@ -466,9 +504,8 @@ void Dflash2::select_pass(const float* fn, int64_t fn_rows, const DFlash2Chat* c
     uint8_t* const hxq = maya::kernels::glm_mmvq_on() ? xq_scratch((size_t) T * q8_1_row_bytes(N)) : nullptr;
     const bool h_r = df2_routes(hd.type, N, hd.vocab, hxq);
     if (h_r) {
-        quantize_q8_1(rows, hxq, N, T, stream_);
-        head_q(hd.type, hd.w, hxq, hd.win, N, hd.vocab, T, hd.width, 0, hd.vocab, hd.logit_scale,
-               hd.softcap, stream_);
+        head_from_f32_q(hd.type, hd.w, rows, hxq, hd.win, N, hd.vocab, T, hd.width, 0, hd.vocab, hd.logit_scale,
+                        hd.softcap, stream_);
     } else {
         head(hd.type, hd.w, rows, hd.win, N, hd.vocab, T, hd.width, 0, hd.vocab, hd.logit_scale,
              hd.softcap, stream_);

@@ -201,6 +201,32 @@ void gemv(int type, const void* w, const float* x, float* y, std::int64_t n_in, 
           std::int64_t rows, void* stream);
 void gemv_q(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
             std::int64_t rows, void* stream);
+/// gemv_q sharing a caller-tracked tc_ready flag across multiple matrices reading the same activation (e.g. FFN up/gate,
+/// DFlash-2 k/v/q and gate/up).  Ignored on backends without mmvq_tc.
+void gemv_q_shared(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
+                   std::int64_t rows, void* stream, bool* tc_ready);
+/// True on sm_61..72 when GLM_SM61_DP4A=1 is enabled and direct FP32/SwiGLU/sandwich -> dp4a::act is eligible.
+bool gemv_q_dp4a_direct(int type, std::int64_t n_in, std::int64_t n_out, std::int64_t rows);
+/// Quantize FP32 x directly into mmvq_tc's stream scratch (dp4a::act layout) on sm_61..72.  Returns true if prepared
+/// (caller then passes tc_ready=true to gemv_q_shared); false leaves scratch untouched and caller falls back to q8_1.
+bool prepare_tc_from_f32(const float* x, std::int64_t n_in, std::int64_t rows, void* stream);
+/// Quantize FP32 x and run gemv_q in one call: uses direct FP32 -> dp4a::act on sm_61..72 when eligible, else
+/// quantize_q8_1 + gemv_q.
+void gemv_q_from_f32(int type, const void* w, const float* x, void* xq, float* y, std::int64_t n_in,
+                     std::int64_t n_out, std::int64_t rows, void* stream);
+/// SwiGLU emitting directly into mmvq_tc's stream scratch (dp4a::act) on sm_61..72 when eligible (act may be null to
+/// skip writing unused FP32 output); returns true if tc_scratch is ready, else runs swiglu(..., actq) and returns false.
+bool swiglu_tc(const float* gate, const float* up, float* act, void* actq, std::int64_t n,
+               std::int64_t rows, void* stream);
+/// Sandwich emitting directly into mmvq_tc's stream scratch (dp4a::act) on sm_61..72 when eligible; returns true if
+/// tc_scratch is ready (preq skipped), else runs sandwich(..., preq) and returns false.
+bool sandwich_tc(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                 float eps, float* res_out, float* pre, void* preq, std::int64_t n, std::int64_t rows,
+                 void* stream);
+/// Prefill sandwich emitting directly into caller's mmq_tc activation buffer x_tc on sm_61..72 when eligible.
+bool sandwich_mmq_tc(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                     float eps, float* res_out, float* pre, void* x_tc, std::int64_t n, std::int64_t rows,
+                     void* stream);
 
 /// One layer's four projections in one call: q (rows, n_q), the attention output gate (rows, n_gate),
 /// k and v (rows, n_k / n_v).  The activation is quantised ONCE into xq and all four read that one
@@ -213,6 +239,12 @@ void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, cons
               const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
               std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
               std::int64_t n_v, std::int64_t rows, void* stream);
+/// Same four projections as qkv_gate, but callers that do not read `xq` afterward allow sm_61..72
+/// (GLM_SM61_DP4A=1) to quantize FP32 `x` directly into dp4a::act scratch and skip writing `xq`.
+void qkv_gate_direct(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                     const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
+                     std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
+                     std::int64_t n_v, std::int64_t rows, void* stream);
 #if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
 }  // namespace cpu
 #endif
@@ -344,12 +376,47 @@ inline void gemv_q(int type, const void* w, const void* xq, float* y, std::int64
                   std::int64_t rows, void* stream) {
     cpu::gemv_q(type, w, xq, y, n_in, n_out, rows, stream);
 }
+inline void gemv_q_shared(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
+                          std::int64_t rows, void* stream, bool* tc_ready) {
+    cpu::gemv_q_shared(type, w, xq, y, n_in, n_out, rows, stream, tc_ready);
+}
+inline bool gemv_q_dp4a_direct(int type, std::int64_t n_in, std::int64_t n_out, std::int64_t rows) {
+    return cpu::gemv_q_dp4a_direct(type, n_in, n_out, rows);
+}
+inline bool prepare_tc_from_f32(const float* x, std::int64_t n_in, std::int64_t rows, void* stream) {
+    return cpu::prepare_tc_from_f32(x, n_in, rows, stream);
+}
+inline void gemv_q_from_f32(int type, const void* w, const float* x, void* xq, float* y, std::int64_t n_in,
+                            std::int64_t n_out, std::int64_t rows, void* stream) {
+    cpu::gemv_q_from_f32(type, w, x, xq, y, n_in, n_out, rows, stream);
+}
+inline bool swiglu_tc(const float* gate, const float* up, float* act, void* actq, std::int64_t n,
+                      std::int64_t rows, void* stream) {
+    return cpu::swiglu_tc(gate, up, act, actq, n, rows, stream);
+}
+inline bool sandwich_tc(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                        float eps, float* res_out, float* pre, void* preq, std::int64_t n, std::int64_t rows,
+                        void* stream) {
+    return cpu::sandwich_tc(y, xin, post_w, pre_w, eps_post, eps, res_out, pre, preq, n, rows, stream);
+}
+inline bool sandwich_mmq_tc(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                            float eps, float* res_out, float* pre, void* x_tc, std::int64_t n, std::int64_t rows,
+                            void* stream) {
+    return cpu::sandwich_mmq_tc(y, xin, post_w, pre_w, eps_post, eps, res_out, pre, x_tc, n, rows, stream);
+}
 inline void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
                     const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
                     std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
                     std::int64_t n_v, std::int64_t rows, void* stream) {
     cpu::qkv_gate(type, wq, w_gate, wk, wv, x, xq, y_q, y_gate, y_k, y_v, n_in, n_q, n_gate, n_k, n_v, rows,
                   stream);
+}
+inline void qkv_gate_direct(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                            const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
+                            std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
+                            std::int64_t n_v, std::int64_t rows, void* stream) {
+    cpu::qkv_gate_direct(type, wq, w_gate, wk, wv, x, xq, y_q, y_gate, y_k, y_v, n_in, n_q, n_gate, n_k, n_v, rows,
+                         stream);
 }
 inline void swiglu(const float* gate, const float* up, float* act, void* actq, std::int64_t n,
                   std::int64_t rows, void* stream) {

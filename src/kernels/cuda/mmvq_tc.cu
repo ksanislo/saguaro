@@ -1,9 +1,12 @@
 // src/kernels/cuda/mmvq_tc.cu - see include/saguaro/kernels/mmvq_tc.hpp.  A HIP build takes mmvq_tc_rdna4.cuh instead.
 #include "saguaro/kernels/mmvq_tc.hpp"
+#include "saguaro/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -17,6 +20,19 @@ namespace maya::kernels {
 namespace {
 
 int g_ksplit = 0, g_groups = 0; // mmvq_tc_tune
+
+// GLM_SM61_DP4A=1: Pascal/Volta (sm_61..72) 0-ULP DP4A optimizations (off by default).
+bool& sm61_dp4a_flag() {
+    static bool on = [] {
+        const char* v = std::getenv("GLM_SM61_DP4A");
+        const bool set = v != nullptr && v[0] == '1';
+        if (set)
+            std::fprintf(stderr, "glimmer: GLM_SM61_DP4A=1 on: Pascal/Volta hybrid mv_kernel, exact C=1..8 widths, "
+                                 "and direct dp4a::act emission\n");
+        return set;
+    }();
+    return on;
+}
 
 struct Q81 {
     half2 ds;
@@ -505,6 +521,67 @@ void mmq_tc(int type, const void* weights, const void* x_tc, float* y, int n_in,
 void mmvq_tc_tune(int ksplit, int groups) {
     g_ksplit = ksplit;
     g_groups = groups;
+}
+
+bool mmvq_tc_sm61_dp4a_on() { return device_units() == kDp4a && sm61_dp4a_flag(); }
+
+void mmvq_tc_set_sm61_dp4a(bool on) { sm61_dp4a_flag() = on; }
+
+void mmvq_tc_prepare_f32(const float* x, void* x_tc, int n_in, int ncols, void* stream) {
+    require_shape(n_in, ncols);
+    if (device_units() != kDp4a) throw std::runtime_error("mmvq_tc_prepare_f32: DP4A devices only");
+    const int groups = act_groups(ncols);
+    dp4a::prepare_f32(x, x_tc, n_in, ncols, 8 * groups, static_cast<cudaStream_t>(stream));
+    launch_check();
+}
+
+void mmq_tc_prepare_f32(const float* x, void* x_tc, int n_in, int ncols, void* stream) {
+    if (n_in <= 0 || n_in % 256 != 0 || ncols < 1)
+        throw std::invalid_argument("mmq_tc_prepare_f32: n_in must be a multiple of 256");
+    if (device_units() != kDp4a) throw std::runtime_error("mmq_tc_prepare_f32: DP4A devices only");
+    const int groups = (ncols + 63) / 64 * 8;
+    dp4a::prepare_f32(x, x_tc, n_in, ncols, 8 * groups, static_cast<cudaStream_t>(stream));
+    launch_check();
+}
+
+void mmvq_tc_prepare_swiglu(const float* gate, const float* up, float* act_out, void* x_tc, int n_in, int ncols,
+                            void* stream) {
+    require_shape(n_in, ncols);
+    if (device_units() != kDp4a) throw std::runtime_error("mmvq_tc_prepare_swiglu: DP4A devices only");
+    const int groups = act_groups(ncols);
+    dp4a::prepare_swiglu<true>(gate, up, act_out, x_tc, n_in, ncols, 8 * groups, static_cast<cudaStream_t>(stream));
+    launch_check();
+}
+
+void mmq_tc_prepare_swiglu(const float* gate, const float* up, void* x_tc, int n_in, int ncols, void* stream) {
+    if (n_in <= 0 || n_in % 256 != 0 || ncols < 1)
+        throw std::invalid_argument("mmq_tc_prepare_swiglu: n_in must be a multiple of 256");
+    if (device_units() != kDp4a) throw std::runtime_error("mmq_tc_prepare_swiglu: DP4A devices only");
+    const int groups = (ncols + 63) / 64 * 8;
+    dp4a::prepare_swiglu<false>(gate, up, nullptr, x_tc, n_in, ncols, 8 * groups, static_cast<cudaStream_t>(stream));
+    launch_check();
+}
+
+#else
+
+bool mmvq_tc_sm61_dp4a_on() { return false; }
+
+void mmvq_tc_set_sm61_dp4a(bool) {}
+
+void mmvq_tc_prepare_f32(const float*, void*, int, int, void*) {
+    throw std::runtime_error("mmvq_tc_prepare_f32: not supported on this backend");
+}
+
+void mmq_tc_prepare_f32(const float*, void*, int, int, void*) {
+    throw std::runtime_error("mmq_tc_prepare_f32: not supported on this backend");
+}
+
+void mmvq_tc_prepare_swiglu(const float*, const float*, float*, void*, int, int, void*) {
+    throw std::runtime_error("mmvq_tc_prepare_swiglu: not supported on this backend");
+}
+
+void mmq_tc_prepare_swiglu(const float*, const float*, void*, int, int, void*) {
+    throw std::runtime_error("mmq_tc_prepare_swiglu: not supported on this backend");
 }
 
 #endif
